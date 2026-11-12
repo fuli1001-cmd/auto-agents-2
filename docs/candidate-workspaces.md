@@ -150,6 +150,15 @@ Implemented components:
   original invocation and current consent. This consumes the already reserved
   task round. Historical applied-source inspection instead requires its existing
   scoped recovery permit and completed evidence journal; it dispatches no author.
+- A bounded historical-source capture primitive observes an owned old worktree
+  only when its terminal JSON operation, current plan, actual source hash and
+  unused dispatched repair permit agree. It preserves original checkpoint bytes,
+  binary/ignored/untracked files and executable modes without changing the old
+  source, index, HEAD, refs or counters. Git marker identity is verified separately
+  from source. Pending process records, unclassified runtime material, private
+  input paths, partial prepared operations, unsupported types/modes and concurrent
+  source/HEAD changes block capture. The receipt is explicitly an unaccepted input
+  observation; wiring it to a new author remains separate work.
 - README authoring edits its own final candidate. Managed agent/runtime instructions
   are exact static derivations on that directory, including safe creation of new
   documents and their required parents. An interrupted exact postimage is reused;

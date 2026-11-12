@@ -272,7 +272,8 @@ def delta(before, after):
             for path in sorted(left.keys() | right.keys()) if left.get(path) != right.get(path)]
 
 
-def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_paths=(), placeholders=(), expected_root=None):
+def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_paths=(), placeholders=(), expected_root=None,
+            legacy_git_marker=None):
     """Enumerate every entry without following links or consulting Git/ignore rules.
 
     Unsafe types are observations, never read targets. Sensitive path conflicts
@@ -292,6 +293,14 @@ def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_p
             info = os.stat(name, dir_fd=parent, follow_symlinks=False)
             result[path] = _stat_identity(info)
             mode = stat.S_IMODE(info.st_mode)
+            if path == ".git" and legacy_git_marker is not None:
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or [info.st_dev, info.st_ino, mode, info.st_size] != legacy_git_marker["identity"]):
+                    raise StateConflict("Retained legacy Git marker changed")
+                with regular_file(parent, name) as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != legacy_git_marker["hash"]:
+                        raise StateConflict("Retained legacy Git marker changed")
+                continue
             if path in placeholders:
                 placeholder = placeholders[path]
                 if placeholder.get("identity") not in (None, [info.st_dev, info.st_ino]):
