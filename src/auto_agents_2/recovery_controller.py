@@ -1012,14 +1012,17 @@ class RecoveryController:
         try:
             if schema in {EvidencePlanPatch, EvidencePlanMetadata}:
                 patch = materialize(proposal, plan, patch_context)
-                materialization = record_materialization(engine.artifacts, "recovery/patch/" + identity,
-                    baseline["source_hash"], plan, proposal, patch, patch_context,
-                    **(plans.author_receipts(rid, candidate_pending) if metadata else {}))
-                materialization_key = "recovery/patch-materialization/" + identity
-                saved = self.store.get(rid, materialization_key)
-                if saved is not None and saved != materialization:
-                    raise StateConflict("Frozen plan materialization changed")
-                self.store.checkpoint(rid, materialization_key, materialization)
+                if metadata:
+                    materialization = plans.materialization(rid, identity, candidate_pending, plan,
+                        proposal, patch, patch_context, baseline["source_hash"])
+                else:
+                    materialization = record_materialization(engine.artifacts, "recovery/patch/" + identity,
+                        baseline["source_hash"], plan, proposal, patch, patch_context)
+                    materialization_key = "recovery/patch-materialization/" + identity
+                    saved = self.store.get(rid, materialization_key)
+                    if saved is not None and saved != materialization:
+                        raise StateConflict("Frozen plan materialization changed")
+                    self.store.checkpoint(rid, materialization_key, materialization)
             if patch.evidence_contract is None:
                 raise AA2Error("New plan patch requires a complete evidence_contract; preserve and formally regenerate the proposal")
             validate_timing_references(patch, patch_context)
@@ -1034,7 +1037,12 @@ class RecoveryController:
                     from .candidate_workspace import execution_scope
                     final_ref, environment = await engine._candidate_environment(candidate_ref, rid, plan, patch_context)
                     if final_ref != candidate_ref:
-                        raise StateConflict("Plan coverage generated new source; retain it for explicit metadata resealing")
+                        candidate_pending = plans.environment_outcome(rid, candidate_pending, final_ref)
+                        candidate_ref = final_ref
+                        proposal = EvidencePlanMetadata.model_validate(candidate_pending["proposal"])
+                        patch = materialize(proposal, plan, patch_context)
+                        materialization = plans.materialization(rid, identity, candidate_pending, plan,
+                            proposal, patch, patch_context, baseline["source_hash"])
                     binding = engine.authoring.candidates.execution_binding(candidate_ref, checks, environment=environment.execution_binding())
                     with execution_scope(binding, engine.authoring.candidates):
                         evidence = await engine._run_checks(rid, checks, author_work, environment) if checks else []
@@ -1057,6 +1065,10 @@ class RecoveryController:
             for task in candidate.tasks:
                 verification_commands(task.checks, author_work, candidate.runtime_prepare)
             verification_commands([*candidate.final_checks, *candidate.runtime_probes], author_work, candidate.runtime_prepare, prepare_all=True)
+        except StateConflict:
+            # An unknown environment or damaged controller receipt is not a
+            # rejected model proposal and cannot authorize another attempt.
+            raise
         except AA2Error as exc:
             self._reject_patch(rid, active, failure, identity, {"patch": patch.model_dump(), "validation_error": str(exc)})
             return False

@@ -224,6 +224,7 @@ class DerivationReceipt(Record):
     delta: list[dict]
     runtime_artifacts: list[dict] = []
     cleanup: dict
+    intent: dict | None = None
 
 
 class ExecutionBinding(Record):
@@ -551,6 +552,62 @@ class CandidateWorkspace:
         self._save(updated, data)
         return updated
 
+    def _completed_generated_paths(self, ref, data, seal, spec):
+        """Only an owned, pre-reserved and completed generator can extend source scope."""
+        if not data.get("derivations") and seal.origin != "controller":
+            return set()
+        if data.get("pending_derivation"):
+            raise StateConflict("Incomplete derivation cannot authorize generated source")
+        expected = data.get("author_seal")
+        if expected not in data["seals"]:
+            raise StateConflict("Generated source lost its owned author seal")
+        try:
+            author = SourceSeal.model_validate(self.artifacts.json(expected))
+            if (author.origin != "author" or author.candidate != ref.id or author.source != ref.source
+                    or author.predecessor != data["input_seal"]):
+                raise StateConflict("Generated source has no matching original author observation")
+            previous = author
+            proven = {}
+            for item in data.get("derivations", []):
+                receipt = DerivationReceipt.model_validate(self.artifacts.json(item))
+                current = SourceSeal.model_validate(self.artifacts.json(receipt.output_seal))
+                changes = delta(previous.entries, current.entries)
+                if (receipt.candidate != ref.id or receipt.input_seal != expected
+                        or receipt.output_seal not in data["seals"] or current.predecessor != expected
+                        or current.candidate != ref.id or current.source != ref.source
+                        or current.directory_identity != ref.directory_identity or current.root_mode != ref.directory_mode
+                        or current.origin != "controller" or current.author_delta != author.author_delta
+                        or receipt.cleanup.get("status") != "cleaned" or not receipt.cleanup.get("identity")
+                        or current.cleanup != receipt.cleanup or receipt.delta != changes
+                        or not receipt.outputs or len(set(receipt.outputs)) != len(receipt.outputs)
+                        or not set(receipt.outputs) <= set(spec.generated_paths)):
+                    raise StateConflict("Generated source does not match its exact completed derivation chain")
+                owned = False
+                if receipt.intent is not None:
+                    if receipt.intent not in data.get("derivation_intents", []):
+                        raise StateConflict("Generated source refers to an unowned generator intent")
+                    intent = self.artifacts.json(receipt.intent)
+                    owned = (intent.get("version") == 1 and intent.get("candidate") == ref.id
+                        and intent.get("input_seal") == expected and intent.get("outputs") == receipt.outputs
+                        and intent.get("generator") == receipt.generator
+                        and intent.get("generator_version") == receipt.generator_version)
+                    if not owned:
+                        raise StateConflict("Generated source differs from its reserved generator")
+                for change in changes:
+                    path, before, after = change["path"], change["before"], change["after"]
+                    parent = (before is None and after and after["kind"] == "directory"
+                              and any(output.startswith(path + "/") for output in receipt.outputs))
+                    if path not in receipt.outputs and not parent:
+                        raise StateConflict("Generator receipt contains an undeclared source delta")
+                    # A later unproven write cannot inherit an earlier receipt's authority.
+                    proven[path] = owned
+                expected, previous = receipt.output_seal, current
+            if expected != ref.seal or previous.model_dump() != seal.model_dump():
+                raise StateConflict("Generated source chain does not reach the current seal")
+            return {path for path, owned in proven.items() if owned}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StateConflict("Generated source evidence is missing or corrupt") from exc
+
     def precheck(self, ref):
         from .stage_responsibilities import validate_stage_writes
         from .workspace import path_allowed, protected_change_path
@@ -570,12 +627,12 @@ class CandidateWorkspace:
                 raise PolicyViolation("Candidate mode cannot be faithfully delivered by Git")
             if entry["kind"] == "directory" and not any(p.startswith(path + "/") for p in seal.entries):
                 raise PolicyViolation("Git cannot deliver an independent empty directory")
-        writes = []
-        for change in seal.delta:
+        generated = self._completed_generated_paths(ref, data, seal, spec)
+        def author_scope(change):
             path = change["path"]
             entries = [item for item in (change["before"], change["after"]) if item]
             if all(item["kind"] == "directory" for item in entries):
-                continue  # Descendant membership and directory modes checked above.
+                return  # Descendant membership and directory modes checked above.
             if not path_allowed(path, spec.allowed_paths):
                 raise PolicyViolation("Candidate changed a path outside its accepted scope: " + path)
             if spec.stage == "clarify":
@@ -589,15 +646,42 @@ class CandidateWorkspace:
                     raise PolicyViolation("Plan author can only edit its plan document")
             else:
                 validate_stage_writes(spec.stage, [change], spec.allowed_paths)
+        for change in seal.author_delta:
+            author_scope(change)
+        writes = []
+        for change in seal.delta:
+            entries = [item for item in (change["before"], change["after"]) if item]
+            if all(item["kind"] == "directory" for item in entries):
+                continue
+            if change["path"] not in generated:
+                author_scope(change)
             writes.append(change)
         protected_paths = [c["path"] for c in writes if protected_change_path(c["path"])
                            or Path(c["path"]).name in {".gitignore", ".gitattributes"}]
         receipt = self.artifacts.put({"version": 1, "candidate": ref.id, "seal": ref.seal,
             "spec": digest(spec.model_dump()), "protected_paths": protected_paths,
-            "delta": seal.delta}, "candidate_precheck")
+            "delta": seal.delta, **({"generated_scope": {"derivations": data["derivations"],
+                "intents": [self.artifacts.json(item)["intent"] for item in data["derivations"]
+                            if self.artifacts.json(item).get("intent") is not None]}} if generated else {})},
+            "candidate_precheck")
         data.update(status="PRECHECKED", precheck=receipt)
         self._save(ref, data)
         return receipt
+
+    def _require_generated_scope(self, ref, data, seal):
+        precheck = self.artifacts.json(data["precheck"])
+        proof = precheck.get("generated_scope")
+        if proof is None:
+            return  # Old prechecks never granted an out-of-author-scope exception.
+        if (precheck.get("spec") != digest(data["spec"])
+                or proof.get("derivations") != data.get("derivations")
+                or any(item not in data.get("derivation_intents", []) for item in proof.get("intents", []))):
+            raise StateConflict("Generated source scope evidence changed after precheck")
+        # A new pending generator cannot grant scope here. Validate only the
+        # completed prefix underlying this exact input seal; its future outputs
+        # still require finish_derivation and another precheck.
+        completed = {key: value for key, value in data.items() if key != "pending_derivation"}
+        self._completed_generated_paths(ref, completed, seal, CandidateSpec.model_validate(data["spec"]))
 
     def document(self, ref, path):
         canonical(path)
@@ -660,6 +744,7 @@ class CandidateWorkspace:
         precheck = self.artifacts.json(data["precheck"])
         if precheck["seal"] != ref.seal:
             raise StateConflict("Acceptance precheck is stale")
+        self._require_generated_scope(ref, data, seal)
         gates = data.get("gates", {})
         for name in required:
             receipt = self.artifacts.json(gates[name]) if name in gates else {}
@@ -693,7 +778,8 @@ class CandidateWorkspace:
         data = self.record(ref)
         if data["status"] not in {"PRECHECKED", "EXECUTION_AUTHORIZED"}:
             raise StateConflict("Execution requires candidate precheck")
-        self.verify_seal(ref, ref.seal)
+        seal = self.verify_seal(ref, ref.seal)
+        self._require_generated_scope(ref, data, seal)
         precheck = self.artifacts.json(data["precheck"])
         if precheck["seal"] != ref.seal:
             raise StateConflict("Protection precheck belongs to another source generation")
@@ -765,6 +851,7 @@ class CandidateWorkspace:
     def execution_binding(self, ref, commands, *, mounts=None, environment=None):
         data = self.execution_state(ref)
         seal = self.verify_seal(ref, ref.seal)
+        self._require_generated_scope(ref, data, seal)
         gate = data.get("execution_gate")
         if not gate or self.artifacts.json(gate).get("seal") != ref.seal:
             raise StateConflict("Execution gate is stale")
@@ -815,6 +902,8 @@ class CandidateWorkspace:
         intent = {"version": 1, "candidate": ref.id, "generator": generator, "generator_version": version,
                   "input_seal": ref.seal, "outputs": sorted(outputs), "execution": execution}
         data["pending_derivation"] = intent
+        intent_ref = self.artifacts.put(intent, "candidate_derivation_intent")
+        data["derivation_intents"] = [*data.get("derivation_intents", []), intent_ref]
         self._save(ref, data)
         return intent
 
@@ -906,7 +995,9 @@ class CandidateWorkspace:
         output_seal = self.artifacts.put(seal.model_dump(), "source_seal")
         receipt = DerivationReceipt(candidate=ref.id, generator=intent["generator"],
             generator_version=intent["generator_version"], input_seal=ref.seal, output_seal=output_seal,
-            outputs=intent["outputs"], delta=changed, runtime_artifacts=list(runtime_artifacts), cleanup=cleanup)
+            outputs=intent["outputs"], delta=changed, runtime_artifacts=list(runtime_artifacts), cleanup=cleanup,
+            intent=next((item for item in data.get("derivation_intents", [])
+                         if self.artifacts.json(item) == intent), None))
         receipt_ref = self.artifacts.put(receipt.model_dump(), "candidate_derivation")
         updated = ref.model_copy(update={"seal": output_seal})
         data.update(ref=updated.model_dump(), seals=[*data["seals"], output_seal],

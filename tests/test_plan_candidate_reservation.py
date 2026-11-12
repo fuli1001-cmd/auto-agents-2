@@ -1,5 +1,7 @@
 """Plan author reservations retain actual files and cannot replay on input drift."""
 import asyncio
+import json
+from pathlib import Path
 
 import pytest
 from test_plan_proposals import sample
@@ -8,6 +10,8 @@ from test_recovery_policy import ready
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.plan_candidates import PlanCandidates
 from auto_agents_2.plan_proposals import PROTOCOL_KEY, EvidencePlanMetadata, protocol
+from auto_agents_2.util import digest
+from auto_agents_2.workspace import git
 
 
 class Author:
@@ -83,3 +87,43 @@ async def test_input_drift_retains_response_without_another_plan_author(tmp_path
         await plans.author(rid, "fixture/1", work, context)
     assert agent.calls == 1 and engine.store.get(rid, plans.key("fixture/1"))["phase"] == "reserved"
     assert engine.store.get(rid, "invocation/recovery/patch/fixture/1/workspace/1")["result"]
+
+
+@pytest.mark.parametrize('completion', ['completed', 'started'])
+async def test_plan_environment_consumer_reconciles_only_a_completed_owned_seal(tmp_path, completion):
+    engine, rid, work, context, agent = setup(tmp_path)
+    (work / 'package.json').write_text('{"name":"fixture","version":"1.0.0"}')
+    git(work, 'add', 'package.json')
+    git(work, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+        'commit', '-qm', 'fixture node manifest')
+    plans = PlanCandidates(engine)
+    proposal, original, pending = await plans.author(rid, 'fixture/1', work, context)
+    assert 'package-lock.json' in pending['spec']['generated_paths']
+    with engine.store.connect() as db:
+        old_wire = engine.store.checkpoint_wire_bytes_db(db, rid, plans.key('fixture/1'))
+    invocation = engine.store.get(rid, 'invocation/recovery/patch/fixture/1/workspace/1')
+    candidates = engine.authoring.candidates
+    intent = candidates.begin_derivation(original, generator='fixture-environment-lock', version='1',
+                                        outputs=['package-lock.json'])
+    Path(original.source, 'package-lock.json').write_text('{"name":"fixture","lockfileVersion":3,"packages":{}}')
+    updated, _ = candidates.finish_derivation(original, intent,
+        cleanup={'status': 'cleaned', 'identity': 'controlled-static-generator-fixture'})
+    engine.store.checkpoint(rid, 'candidate-environment/' + original.id, {
+        'status': completion, 'final_seal': updated.seal, 'plan_hash': digest(engine.store.get(rid, 'plan'))})
+    if completion != 'completed':
+        with pytest.raises(StateConflict, match='environment derivation is incomplete'):
+            plans.environment_outcome(rid, pending, updated)
+        assert engine.store.get(rid, plans.key('fixture/1')) == pending
+    else:
+        result = plans.environment_outcome(rid, pending, updated)
+        assert result['candidate']['source'] == original.source
+        assert result['proposal']['document_refs'][0]['seal'] == updated.seal
+        assert result['proposal']['document_refs'][0]['object'] == proposal.document_refs[0]['object']
+        archived = engine.artifacts.bytes(result['environment_transition']['previous_wire'])
+        assert archived == old_wire and json.loads(archived) == pending
+        assert plans.environment_outcome(rid, result, updated) == result
+        assert not candidates.record(updated).get('acceptance')
+        with pytest.raises(StateConflict):
+            candidates.execution_binding(updated, [])  # The required supplemental protection review remains separate.
+    assert agent.calls == 1
+    assert engine.store.get(rid, 'invocation/recovery/patch/fixture/1/workspace/1') == invocation

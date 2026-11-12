@@ -11,6 +11,17 @@ UPSTREAM = ("provider_research", "authority/accepted/clarify", "authority/accept
             "authority/accepted/design", "authority/accepted/plan")
 
 
+def require_environment_completion(rid, pending, get):
+    transition = pending.get("environment_transition")
+    if transition:
+        ref = CandidateRef.model_validate(pending["candidate"])
+        completion = get("candidate-environment/" + ref.id) or {}
+        if (ref.run != rid or transition.get("output") != ref.model_dump()
+                or completion.get("status") != "completed" or completion.get("final_seal") != ref.seal
+                or transition.get("completion_hash") != digest(completion)):
+            raise StateConflict("Recorded plan environment completion changed; preserve it without reinstalling")
+
+
 class PlanCandidates:
     def __init__(self, engine):
         self.engine, self.store = engine, engine.store
@@ -20,7 +31,8 @@ class PlanCandidates:
     def key(identity):
         return "candidate/plan-amendment/" + identity
 
-    def require_inputs(self, rid, integration, pending):
+    def require_inputs(self, rid, integration, pending, *, verify_source=True):
+        require_environment_completion(rid, pending, lambda key: self.store.get(rid, key))
         if (str(integration) != pending["integration"]
                 or git(integration, "rev-parse", "HEAD") != pending["base_commit"]
                 or tree_hash(integration) != pending["source_hash"]
@@ -28,9 +40,77 @@ class PlanCandidates:
                 or {key: digest(self.store.get(rid, key)) for key in UPSTREAM} != pending["upstream_receipts"]
                 or self.store.task_origin_state(rid) != pending["origin_state"]):
             raise StateConflict("Plan author baseline, authority, answers or task budgets changed; preserve its reservation")
-        if pending.get("candidate"):
+        if verify_source and pending.get("candidate"):
             ref = CandidateRef.model_validate(pending["candidate"])
             self.candidates.verify_seal(ref, ref.seal)
+
+    def environment_outcome(self, rid, pending, ref):
+        """Consume only a completed owned derivation; never retry environment work."""
+        original = CandidateRef.model_validate(pending["candidate"])
+        completion = self.store.get(rid, "candidate-environment/" + original.id, {})
+        transition = pending.get("environment_transition")
+        if transition and (transition.get("output") != original.model_dump()
+                or transition.get("completion_hash") != digest(completion)):
+            raise StateConflict("Recorded plan environment completion changed; preserve it without reinstalling")
+        if ref == original:
+            return pending
+        self.require_inputs(rid, Path(pending["integration"]), pending, verify_source=False)
+        if (pending.get("review_binding") or completion.get("status") != "completed"
+                or completion.get("plan_hash") != pending["spec"]["contracts"]["base_plan"]
+                or completion.get("final_seal") != ref.seal
+                or self.candidates.derived_ref(original) != ref):
+            raise StateConflict("Plan environment derivation is incomplete or no longer matches its original inputs")
+        data = self.candidates.record(ref)
+        if data.get("acceptance") or data.get("pending_derivation"):
+            raise StateConflict("Plan environment cannot reinterpret an accepted or unfinished candidate")
+        old = pending["proposal"].get("document_refs", [])
+        document = self.candidates.document(ref, "docs/aa2/plan.md").model_dump()
+        if (len(old) != 1 or old[0].get("seal") != original.seal
+                or old[0].get("object") != document["object"] or old[0].get("path") != document["path"]):
+            raise StateConflict("Environment generation changed the authored plan document")
+        key = self.key(pending["spec"]["operation"].removeprefix("recovery/patch/"))
+        with self.store.connect() as db:
+            previous_wire = self.store.checkpoint_wire_bytes_db(db, rid, key)
+        history = {"input": original.model_dump(), "output": ref.model_dump(),
+            "completion_hash": digest(completion),
+            "previous_wire": self.engine.artifacts.put(previous_wire, "plan_environment_consumer_history")}
+        updated = {**pending, "candidate": ref.model_dump(),
+            "proposal": {**pending["proposal"], "document_refs": [document]}, "environment_transition": history}
+        self.require_inputs(rid, Path(pending["integration"]), updated)
+        self.store.checkpoint(rid, key, updated)
+        return updated
+
+    def materialization(self, rid, identity, pending, previous, proposal, patch, context, source_hash):
+        """Advance only the document seal of a completed environment derivation."""
+        from .plan_proposals import materialize, record_materialization
+        operation = "recovery/patch/" + identity
+        key = "recovery/patch-materialization/" + identity
+        receipts = self.author_receipts(rid, pending)
+        current = record_materialization(self.engine.artifacts, operation, source_hash,
+            previous, proposal, patch, context, **receipts)
+        saved = self.store.get(rid, key)
+        if saved is not None and saved != current:
+            if not pending.get("environment_transition") or saved.get("version") != 2:
+                raise StateConflict("Frozen plan materialization changed")
+            old_ref = CandidateRef.model_validate(saved["candidate"])
+            old = EvidencePlanMetadata.model_validate(self.engine.artifacts.json(saved["proposal"]))
+            if (self.candidates.derived_ref(old_ref) != receipts["candidate"]
+                    or old.model_dump(exclude={"document_refs"}) != proposal.model_dump(exclude={"document_refs"})
+                    or len(old.document_refs) != 1 or old.document_refs[0].get("seal") != old_ref.seal
+                    or old.document_refs[0].get("object") != proposal.document_refs[0].get("object")):
+                raise StateConflict("Plan materialization cannot replace a different authored proposal")
+            expected = record_materialization(self.engine.artifacts, operation, source_hash, previous,
+                old, materialize(old, previous, context), context, **{**receipts, "candidate": old_ref})
+            if saved != expected:
+                raise StateConflict("Prior plan materialization no longer matches its frozen author")
+            with self.store.connect() as db:
+                old_wire = self.store.checkpoint_wire_bytes_db(db, rid, key)
+            history = {"record": saved, "wire": self.engine.artifacts.put(old_wire, "plan_materialization_history")}
+            self.store.checkpoints(rid, {key: current,
+                "recovery/patch-materialization-history/" + identity + "/" + digest(saved): history})
+        elif saved is None:
+            self.store.checkpoint(rid, key, current)
+        return current
 
     async def author(self, rid, identity, integration, context, *, permit=None):
         key = self.key(identity)
@@ -41,8 +121,13 @@ class PlanCandidates:
             if git(integration, "status", "--porcelain", "--untracked-files=all"):
                 raise StateConflict("Plan author needs its accepted integration baseline; preserve unfinished source for its recovery owner")
             operation = "recovery/patch/" + identity
+            from .profiles import ProjectProfile
+            profile = ProjectProfile.detect(integration, self.engine.config.load().project_profile)
+            generated = [(root.relative_to(integration) / name).as_posix() for root in profile.node_roots
+                         for name in ("package-lock.json", "next-env.d.ts")]
             spec = CandidateSpec(run=rid, operation=operation, stage="plan", purpose="plan_amendment",
                 generation=1, allowed_paths=["docs/aa2/plan.md"], sensitive_paths=self.engine.config.load().sensitive_paths,
+                generated_paths=generated,
                 permits=[permit] if permit else [],
                 contracts={"base_plan": digest(self.store.get(rid, "plan")),
                            "authority": digest(self.engine.authority.identity(rid))})
@@ -56,6 +141,9 @@ class PlanCandidates:
         if (pending.get("version") != 1 or pending.get("output_protocol") != "workspace-files-v1"
                 or pending.get("context") != context or pending["spec"]["permits"] != ([permit] if permit else [])):
             raise StateConflict("Plan author reservation differs from its frozen request or permit")
+        if pending.get("candidate"):
+            current = self.candidates.derived_ref(CandidateRef.model_validate(pending["candidate"]))
+            pending = self.environment_outcome(rid, pending, current)
         self.require_inputs(rid, integration, pending)
         if not pending.get("proposal"):
             outcome = await self.engine.authoring.generate(CandidateSpec.model_validate(pending["spec"]),
@@ -189,6 +277,7 @@ def validate_candidate_journal(store, rid, journal, get):
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise StateConflict("Plan activation candidate evidence is missing or corrupt; preserve its journal and source") from exc
     pending = get(journal["candidate_reservation"]) or {}
+    require_environment_completion(rid, pending, get)
     if (pending.get("candidate") != ref.model_dump() or pending.get("base_commit") != journal["base_commit"]
             or pending.get("source_hash") != journal["source_hash"]
             or data.get("status") not in {"COMMITTED", "INTEGRATED"}

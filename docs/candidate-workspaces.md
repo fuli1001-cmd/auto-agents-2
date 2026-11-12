@@ -58,7 +58,7 @@ Implemented components:
   Activation and publication bind current authority, answers, upstream receipts
   and cumulative budgets. Unaccepted task candidates retain their original seals
   and state instead of using public Git as a recovery snapshot. Downstream task
-  baseline continuation and generated-source coverage resealing remain incomplete.
+  baseline continuation remains incomplete.
 - Contract-correction journals retain the complete writer workspace contract and
   separately bind the reviewed candidate view. Pre-edit and post-edit project
   views are allowed to differ only through those exact source receipts. Rehashing
@@ -71,6 +71,13 @@ Implemented components:
   untracked-file preimage after the new plan has become tracked. Concurrent edits
   remain in place and block continuation. This does not complete the separate
   migration of retained task sources into new recording-repair candidates.
+- Verification-only amendments consume completed environment derivations on the
+  original candidate directory. The plan document keeps its exact bytes while its
+  reference advances to the derived seal. Materialization advances only through
+  that owned chain and archives prior consumer/receipt bytes. A restart after
+  environment completion reuses the stopped author and completed installation;
+  unknown preparation remains blocked. Environment-receipt drift after review
+  also blocks activation.
 - Clarification writes its actual requirement document and records controller
   acceptance annotations as a separate exact static derivation. Existing-coverage
   checks run in that same source after protection and coverage-review gates.
@@ -212,6 +219,14 @@ and blocks progress. Git, SQLite and filesystem operations are not one atomic
 transaction.
 
 ## Validation scope
+
+Declared generator paths are not author permissions. Scope beyond an author's
+allowed paths requires a controller intent reserved before generation, an owned
+contiguous derivation chain, exact output deltas and confirmed cleanup. Author
+deltas are checked separately. Generated test/config changes still require
+independent protection review. The execution and acceptance gates retain the
+precheck's generation evidence; replacing that proof cannot reopen permission.
+Older receipts without an owned intent do not gain an expanded scope.
 
 Provider permission migration has a separate, fail-closed admission interface.
 `provider_permissions` defines registered roles, exact writer bindings, mount and
