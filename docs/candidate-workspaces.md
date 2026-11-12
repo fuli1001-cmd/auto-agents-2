@@ -85,9 +85,19 @@ Implemented components:
   are rejected before execution. A scoped repair edits its initialized merged
   candidate; an explicit unused inspection permit can instead initialize a clean
   merged source for protection, checks and independent acceptance without another
-  author or implementation round. Plan/authority transitions, older unversioned
-  task sources and same-baseline accepted-candidate rechecks remain separate
-  unfinished migration work.
+  author or implementation round. Plan/authority transitions and older unversioned
+  task sources remain separate unfinished migration work.
+- A same-baseline task inspection uses the original accepted source directory,
+  environment and immutable acceptance. An exact unused inspection permit reserves
+  fresh formal checks and an independent review; it never reopens the writer or
+  increases implementation rounds. Its separate completion receipt binds the old
+  acceptance and new observations. Publication atomically checks the candidate,
+  permit, environment, budgets, task state, current authority and submitted answers,
+  and verifies source bytes again inside that transaction. Interrupted publication
+  reuses completed checks and review; altered completion evidence blocks recovery.
+  This path currently requires unchanged contracts and a permit bound to that
+  exact source. Cross-source descendant and authority-transition recovery still
+  require their own migration work.
 - Clarification writes its actual requirement document and records controller
   acceptance annotations as a separate exact static derivation. Existing-coverage
   checks run in that same source after protection and coverage-review gates.
@@ -260,9 +270,14 @@ Editable `.codex` and `.agents` source is not hidden or made read-only to suppre
 native discovery. The experimental Codex layer uses exact-cwd untrusted project
 controls and explicitly classifies image generation and discovery features.
 Synthetic installed-native queries observed stable effective settings, but also
-observed a newly created repo skill as enabled. A controlled inherited dummy FD
-also reached a native sandbox command. These are unresolved capability gaps,
-not production credential-leak findings or proof of a complete boundary. Controlled
+observed a newly created repo skill as enabled. A controlled wrapper inside the
+outer isolation deliberately opened a dummy private file, made its descriptor
+inheritable and passed it to the native CLI; the descriptor reached a native
+sandbox command. This is a counterexample to native revocation of caller-granted
+descriptors, not evidence of a production launcher leak. The production supervisor
+uses a non-inheritable control descriptor and closes other descriptors at launch;
+the complete launch chain and native CLI-owned private descriptor lifecycle still
+need qualification. These observations are not proof of a complete boundary. Controlled
 IPv4, IPv6 and Unix connection denials do not resolve those gaps. Antigravity's
 account-dependent unsandboxed rules are not treated as a universal escape barrier.
 

@@ -45,7 +45,7 @@ class ReviewEvidence:
                 "phase": "pending", "observation": digest(checks), "checks": checks}})
         return True
 
-    def complete(self, rid, key, checks, *, updates=None):
+    def complete(self, rid, key, checks, *, updates=None, guards=None, authority_sources=None, source_candidate=None):
         """Consume only this observation after its review/issue handoff is durable.
 
         Result updates and release share a transaction. A stale completion cannot
@@ -54,6 +54,24 @@ class ReviewEvidence:
         import json
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            def get(name):
+                if name == "authority/submitted-answers":
+                    return self.store._submitted_answers(db, rid)
+                row = checkpoint_query_db(db, 'SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key=?',
+                                          (rid, name), wire_index=0).fetchone()
+                return json.loads(row[0]) if row else None
+            if any(get(name) != value for name, value in (guards or {}).items()):
+                raise StateConflict("Review publication inputs changed; preserve the retained observation")
+            if authority_sources is not None:
+                from .review_authority import source_identity
+                if source_identity(get) != authority_sources:
+                    raise StateConflict("Review authority or submitted answers changed before publication")
+            if source_candidate is not None:
+                from .candidate_workspace import CandidateRef, CandidateWorkspace
+                ref = CandidateRef.model_validate(source_candidate)
+                if ref.run != rid:
+                    raise StateConflict("Review publication candidate belongs to another run")
+                CandidateWorkspace(self.store, None).verify_seal(ref, ref.seal)
             row = checkpoint_query_db(db, 'SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key=?', (rid, key), wire_index=0).fetchone()
             current = json.loads(row[0]) if row else {}
             if current and current.get("observation") != digest(checks):

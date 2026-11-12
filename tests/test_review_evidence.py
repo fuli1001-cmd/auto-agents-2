@@ -219,14 +219,14 @@ async def test_task_review_receives_applied_candidate_history_and_architecture_r
 async def test_final_review_receives_current_public_comparisons_and_design_receipt(tmp_path):
     observed = []
     class Agent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "verify":
                 assert context["design_review"]["status"] == "approved"
                 assert context["source_history"]["source_hash"] == tree_hash(workspace)
                 report = workflow.artifacts.json(context["source_history"]["artifact"])
                 assert "tests/test_calc.py" in report["current"] and report["snapshots"]
                 observed.append(operation)
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
     project = tmp_path / "project"
     project.mkdir()
     requirements = tmp_path / "requirements.txt"
@@ -250,7 +250,7 @@ async def test_controller_review_questions_reach_design_review_without_asking_us
             self.refreshes = 0
             self.reviewed = False
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "design":
                 if "controller_feedback" in context:
                     self.refreshes += 1
@@ -265,7 +265,7 @@ async def test_controller_review_questions_reach_design_review_without_asking_us
                 self.reviewed = True
             if stage == "plan":
                 assert self.reviewed and context["design_review"]["status"] == "approved"
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = Agent()
     workflow, rid = pending_run(tmp_path, agent)

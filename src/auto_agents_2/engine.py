@@ -3484,6 +3484,12 @@ class WorkflowEngine:
         if saved.get("output_protocol") == "workspace-files-v1":
             if saved["contracts"] != contracts:
                 raise StateConflict("Candidate task baseline or authority changed; retain its source and evidence for reconciliation")
+            if saved.get("candidate_recheck") and not saved.get("commit"):
+                from .task_rechecks import require_recheck
+                require_recheck(self, rid, task, saved, base)
+            elif saved.get("phase") == "reverify" and saved["base"] == base:
+                from .task_rechecks import prepare_recheck
+                saved = prepare_recheck(self, rid, task, saved, base)
             if saved["base"] != base:
                 from .task_baselines import prepare_candidate_recheck, prepare_candidate_repair
                 saved = (prepare_candidate_recheck(self, rid, task, saved, base, state)
@@ -3491,6 +3497,9 @@ class WorkflowEngine:
             if saved.get("commit"):
                 ref = CandidateRef.model_validate(saved["candidate"])
                 candidates.verify_seal(ref, ref.seal)
+                if saved.get("candidate_recheck"):
+                    from .task_rechecks import require_completed
+                    require_completed(self, rid, task, saved)
                 self.recovery_policy.require_task_outcome(rid, saved, task.id)
                 return saved["commit"]
         if saved.get("phase") == "rejected":
@@ -3595,7 +3604,7 @@ class WorkflowEngine:
         # Accepted/committed candidates reconcile Git without reinstalling,
         # rerunning checks or obtaining another review.
         data = candidates.record(ref)
-        if data.get("acceptance"):
+        if data.get("acceptance") and not saved.get("candidate_recheck"):
             if saved.get("phase") == "reverify":
                 raise StateConflict("A new verification request cannot reuse the prior acceptance; preserve its candidate and permit")
             commit = self.workspaces.accept_candidate(candidates, ref, data["acceptance"], f"aa2: {task.title}")
@@ -3659,15 +3668,31 @@ class WorkflowEngine:
                 checks_ref = self.artifacts.put({"binding": binding.model_dump(), "checks": saved["checks"],
                     "observation": observation}, "candidate_formal_checks")
                 review_ref = self.artifacts.put(self.store.get(rid, "invocation/" + review_key), "candidate_implementation_review")
-                candidates.retain_gate(ref, "formal_checks", [checks_ref], passed=True)
-                candidates.retain_gate(ref, "implementation_review", [review_ref], passed=True)
-                acceptance = candidates.accept(ref, {**change.model_dump(), "output_protocol": "workspace-files-v1"})
+                if saved.get("candidate_recheck"):
+                    from .task_rechecks import require_recheck
+                    require_recheck(self, rid, task, saved, base)
+                    saved["recheck_receipt"] = self.artifacts.put({"version": 1,
+                        "candidate": ref.model_dump(), "reservation": saved["candidate_recheck"],
+                        "original_acceptance": data["acceptance"], "checks": checks_ref, "review": review_ref},
+                        "candidate_task_recheck")
+                    self.store.checkpoint(rid, key, saved)
+                    acceptance = data["acceptance"]
+                else:
+                    candidates.retain_gate(ref, "formal_checks", [checks_ref], passed=True)
+                    candidates.retain_gate(ref, "implementation_review", [review_ref], passed=True)
+                    acceptance = candidates.accept(ref, {**change.model_dump(), "output_protocol": "workspace-files-v1"})
                 commit = self.workspaces.accept_candidate(candidates, ref, acceptance, f"aa2: {task.title}")
+        guards, sources = None, None
+        if saved.get("candidate_recheck"):
+            from .task_rechecks import publication_guards
+            guards, sources = publication_guards(self, rid, task, saved, base)
         saved.update(commit=commit, phase="accepted", candidate=ref.model_dump(), workspace=ref.source)
         updates = {key: saved, state_key: {**state, "implementation": "accepted", "evidence": "valid"}}
         updates.update(self.recovery_policy.task_outcome_updates(rid, saved, task.id,
             {"status": "verified", "commit": commit, "source_hash": saved["source_hash"], "evidence": key}))
-        ReviewEvidence(self.store).complete(rid, consumer_key(task), saved.get("checks", []), updates=updates)
+        ReviewEvidence(self.store).complete(rid, consumer_key(task), saved.get("checks", []), updates=updates,
+            guards=guards, authority_sources=sources,
+            source_candidate=ref.model_dump() if saved.get("candidate_recheck") else None)
         self._task_progress(rid, task, saved, checked=True, approved=True)
         return commit
 

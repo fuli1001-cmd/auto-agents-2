@@ -207,7 +207,7 @@ async def test_recheck_cannot_use_prior_acceptance_as_new_verification(tmp_path,
     saved.pop("commit")
     saved["phase"] = "reverify"
     workflow.store.checkpoint(rid, key, saved)
-    with pytest.raises(StateConflict, match="prior acceptance"):
+    with pytest.raises(StateConflict, match="Prior acceptance"):
         await workflow._task(rid, task, base, plan, {"specification": {}})
     assert len(agent.calls) == 3 and len(prepared) == 1
     assert "commit" not in workflow.store.get(rid, key)

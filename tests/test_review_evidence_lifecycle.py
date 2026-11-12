@@ -207,7 +207,7 @@ def reviewing_agent(project, captures, operations, *, advance=False):
     class Reviewing(CodingAgent):
         advanced = False
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             rows = context.get("checks") or context.get("evidence")
             if stage in {"review", "verify"} and isinstance(rows, list):
                 workflow.resources.collect_artifacts()
@@ -215,7 +215,7 @@ def reviewing_agent(project, captures, operations, *, advance=False):
                     for attachment in row.get("attachments", []):
                         assert workflow.artifacts.bytes(attachment["artifact"])
                 operations.append(operation)
-            result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
             if advance and operation == "final-review" and not self.advanced:
                 self.advanced = True
                 (project / "user.txt").write_text("concurrent work")
@@ -235,7 +235,8 @@ async def test_workflow_handoff_task_final_reuse_and_reintegration(tmp_path, mon
     commit(project)
     first = await workflow.start(str(requirements))
     assert first["status"] == "SUCCEEDED"
-    assert {"develop/task/T1/review", "final-review", "reintegration-review/1"} <= set(operations)
+    assert {"final-review", "reintegration-review/1"} <= set(operations)
+    assert any(operation.startswith("develop/task/T1/candidate-review/") for operation in operations)
     assert all(workflow.artifacts.released(ref) for ref in captures)
     second = await workflow.start(str(requirements))
     assert second["status"] == "SUCCEEDED" and second["data"]["outcome"] == "NO_CHANGES"
