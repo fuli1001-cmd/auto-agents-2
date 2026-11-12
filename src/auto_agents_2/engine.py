@@ -2465,7 +2465,7 @@ class WorkflowEngine:
                                         candidate, candidate_hash, environment)
 
     async def _verify_final(self, rid, work, plan, context, result, assessment, verification_only,
-                            candidate, candidate_hash, environment, *, candidate_ref=None):
+                            candidate, candidate_hash, environment, *, candidate_ref=None, review_operation="final-review"):
         verify_key = digest([candidate_hash, environment.fingerprint, plan.model_dump(), assessment,
                              self.store.get(rid, "prototype_approval", {}), context.get("provider_research", {}),
                              *([candidate_ref.model_dump()] if candidate_ref is not None else [])])
@@ -2528,7 +2528,7 @@ class WorkflowEngine:
                                                "implemented_visuals": visuals,
                                                "approved_prototype_visuals": self.store.get(rid, "prototype_approval", {}).get("visuals", []),
                                                "prototype_approval": context.get("prototype_approval", {})},
-                                    ReviewResult, work, rid, "final-review", fresh=True,
+                                    ReviewResult, work, rid, review_operation, fresh=True,
                                     **({"interactive_retry": False, "workspace_access": self._final_review_access(candidate_ref)}
                                        if candidate_ref is not None else {}))
         if not review.approved:
@@ -3443,11 +3443,15 @@ class WorkflowEngine:
                 self.store.publish_candidate_stage(rid, "plan", pending, candidates.record(ref), sources, updates)
         return document.model_dump()
 
-    async def _candidate_environment(self, ref, rid, plan, review_context, *, coverage_commands=()):
+    async def _candidate_environment(self, ref, rid, plan, review_context, *, coverage_commands=(), require_current=None):
         """Prepare dependencies and finite source generators on the authored directory."""
         from .candidate_workspace import execution_scope
         from .environment import Environment
         candidates = self.authoring.candidates
+        def current():
+            if require_current is not None:
+                require_current()
+        current()
         work = Path(ref.source)
         contract_hash = (digest(plan.model_dump()) if plan is not None else
                          digest({"purpose": "existing_coverage", "commands": [c.model_dump() for c in coverage_commands]}))
@@ -3482,23 +3486,30 @@ class WorkflowEngine:
                     mounts.append(row)
         candidates.prepare_runtime(ref, mounts)
         binding = candidates.execution_binding(ref, [])
+        current()
         environment = await self.environments.ensure_candidate(binding, profile.name,
             plan.environment_file if plan else "", plan.requirements_file if plan else "")
+        current()
         for directory in profile.node_roots:
             name = directory.relative_to(work).as_posix()
             binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())
             if not (directory / "package-lock.json").is_file():
+                current()
                 ref, _ = await self.environments.generate_candidate_lock(binding, environment, name)
                 await self.authoring.review_protection(ref, review_context)
                 binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())
+            current()
             await self.environments.install_candidate_node(binding, environment, name)
+            current()
             binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())
             ref, receipt = await self.environments.generate_candidate_types(binding, environment, name)
             if receipt:
                 await self.authoring.review_protection(ref, review_context)
+            current()
         binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())
         with execution_scope(binding, candidates):
             environment = await self.environments.with_resolution(work, environment)
+        current()
         self.store.checkpoint(rid, key, {"version": 1, "status": "completed", "final_seal": ref.seal,
             "plan_hash": contract_hash, "environment": {"prefix": str(environment.prefix),
                 "fingerprint": environment.fingerprint, "resolution": environment.resolution,
@@ -4316,7 +4327,8 @@ class WorkflowEngine:
 
     async def _reintegrate_delivery(self, rid, journal):
         if journal.get("candidate_binding") or journal.get("identity_version") == 3:
-            raise StateConflict("Candidate delivery reintegration requires its direct-source continuation; preserve the journal")
+            from .candidate_delivery import CandidateDelivery
+            return await CandidateDelivery(self).reintegrate(rid, journal)
         work = Path(journal["work"])
         incoming = journal["incoming"]
         unfinished = self.store.get(rid, "candidate/delivery-repair", {})

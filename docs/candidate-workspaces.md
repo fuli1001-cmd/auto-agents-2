@@ -173,10 +173,22 @@ Implemented components:
   a substitute checkout. The completion receipt retains this binding and README
   metadata. Historical README JSON can continue only from its persisted operation;
   unknown or missing new-protocol markers cannot select that path. Version 3 never
-  enters legacy publication upgrade. Its reintegration and repair remain blocked
-  until their direct-source continuation is implemented.
+  enters legacy publication upgrade.
+- A clean delivery reintegration computes a private merge against the actual Git
+  common ancestor, preserving work accepted before the README author began.
+  An owned initialization observation creates a controller-only validation input;
+  it cannot issue a writer lease or expand documentation-author scope. Protection,
+  environment preparation, final checks and independent review use that merged
+  source. Its private commit retains both the advanced target and prior accepted
+  candidate as parents. Exact publication guards retain the old source, normative
+  documents, submitted answers, verification ownership and cumulative budgets.
+  A counter change cannot create a replacement episode. Completed private merge,
+  source creation, acceptance, Git handoff and consumer publication reconcile on
+  restart without repeating completed work. Upstream contract or approval-source
+  changes block this path before installation. Conflict and runtime repair still
+  require their remaining direct-source integration.
 
-Remaining integration work includes delivery repair and reintegration,
+Remaining integration work includes delivery conflict/runtime repair and its legacy bridge,
 recording task repair, authority-transition and older task recovery, private execution-file
 input mounts, remaining environment/generator recovery, parallel baseline continuations,
 cross-source descendant rechecks, remaining legacy-operation admission, and candidate retirement. These are required migration work,

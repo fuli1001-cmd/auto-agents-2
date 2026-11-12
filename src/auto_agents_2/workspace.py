@@ -493,13 +493,17 @@ class WorkspaceManager:
             candidates.store.checkpoint(ref.run, key, completed)
         return completed
 
-    def merge_candidate_trees(self, candidates, ref, snapshot, incoming):
+    def merge_candidate_trees(self, candidates, ref, snapshot, incoming, *, common_ancestor=False):
         """Compute a private public-source merge; no ref or acceptance is published."""
         from .candidate_workspace import canonical
         from .readview import sensitive
         if candidates.store.root != self.root or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", incoming):
             raise StateConflict("Baseline merge requires its owned project and exact incoming commit")
         data = candidates.record(ref)
+        if common_ancestor:
+            candidates.execution_state(ref)
+            if not data.get("acceptance") or not data.get("commit"):
+                raise StateConflict("Delivery ancestry merge requires its already accepted source")
         seal = candidates.verify_seal(ref, ref.seal)
         key = "candidate-recovery-snapshot/" + ref.id + "/" + ref.seal["hash"]
         if (snapshot != candidates.store.get(ref.run, key) or snapshot.get("phase") != "completed"
@@ -556,7 +560,21 @@ class WorkspaceManager:
                 raise StateConflict("Private merge projection differs from its input tree")
             return tree
 
-        base_tree = public_tree(data["baseline"]["public"])
+        ancestor = None
+        if common_ancestor:
+            ancestors = controller.run("merge-base", "--all", snapshot["commit"], incoming).decode().splitlines()
+            if len(ancestors) != 1:
+                raise StateConflict("Delivery merge has no unique common ancestor; preserve both accepted histories")
+            ancestor = ancestors[0]
+            base_entries = {}
+            for path, entry in controller.entries(ancestor).items():
+                canonical(path)
+                if (not sensitive(Path(path), data["spec"]["sensitive_paths"]) and not set(Path(path).parts) & EXCLUDED
+                        and entry["mode"] in {"100644", "100755"}):
+                    base_entries[path] = entry
+            base_tree = public_tree(base_entries)
+        else:
+            base_tree = public_tree(data["baseline"]["public"])
         incoming_tree, retained_tree = public_tree(public), public_tree(retained)
         controller.run("-c", "core.autocrlf=false", "read-tree", "--reset", "-u", incoming_tree)
         status, _ = controller.run("-c", "core.autocrlf=false", "-c", "rerere.enabled=false",
@@ -593,6 +611,9 @@ class WorkspaceManager:
             "incoming_public_tree": incoming_tree, "retained_public_tree": retained_tree,
             "tree": tree, "conflict_tree": conflict_tree, "conflicts": conflicts, "workspace": str(source), "index": str(controller.index),
             "inherited": inherited}
+        if common_ancestor:
+            result["ancestry"] = {"kind": "accepted_delivery_common_ancestor", "commit": ancestor,
+                                  "acceptance": data["acceptance"], "accepted_commit": data["commit"]}
         receipt = candidates.artifacts.put(result, "candidate_baseline_merge")
         candidates.store.checkpoint(ref.run, "candidate-baseline-merge/" + receipt["hash"], {
             "version": 1, "receipt": receipt, "candidate": ref.model_dump(),
@@ -613,6 +634,17 @@ class WorkspaceManager:
         control = self.root / "candidate-control" / ref.run / ref.id
         controller = CandidateGit(self.project, Path(ref.source), control)
         tree = controller.build_tree(data["baseline"], seal, candidates.artifacts)
+        parents = [data["baseline"]["commit"]]
+        if data["spec"]["purpose"] in {"delivery_recheck", "delivery_repair"} and data.get("initialization"):
+            from .candidate_workspace import CandidateRef, CandidateSpec
+            initialization = candidates.artifacts.json(data["initialization"])
+            candidates.require_initialization(CandidateSpec.model_validate(data["spec"]), parents[0],
+                CandidateRef.model_validate(data["parent"]), {**initialization, "receipt": data["initialization"]})
+            ancestry = initialization.get("ancestry", {})
+            if ancestry.get("kind") != "accepted_delivery_common_ancestor":
+                raise StateConflict("Delivery commit lost its accepted merge ancestry")
+            if ancestry["accepted_commit"] not in parents:
+                parents.append(ancestry["accepted_commit"])
         intent = data.get("commit_intent")
         if intent is None:
             target = f"refs/aa2/{ref.run}/candidates/{ref.id}"
@@ -620,12 +652,12 @@ class WorkspaceManager:
             if before:
                 raise StateConflict("An unowned candidate ref already exists")
             intent = {"version": 1, "seal": ref.seal, "acceptance": acceptance, "tree": tree,
-                "parents": [data["baseline"]["commit"]], "message": message.rstrip("\n") + "\n",
+                "parents": parents, "message": message.rstrip("\n") + "\n",
                 "date": datetime.now(timezone.utc).isoformat(), "ref": target, "before": ""}
             data["commit_intent"] = intent
             candidates._save(ref, data)
         if (intent["tree"] != tree or intent["seal"] != ref.seal or intent["acceptance"] != acceptance
-                or intent["parents"] != [data["baseline"]["commit"]]):
+                or intent["parents"] != parents):
             raise StateConflict("Candidate commit intent changed")
         commit = controller.commit(intent)
         if data.get("commit") and data["commit"] != commit:

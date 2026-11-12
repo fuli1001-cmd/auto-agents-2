@@ -426,6 +426,13 @@ class CandidateWorkspace:
                     or self.record(parent)["spec"]["sensitive_paths"] != spec.sensitive_paths):
                 raise StateConflict("Candidate initialization lacks its exact owned merge and repair purpose")
             self.verify_seal(parent, parent.seal)
+            ancestry = initialization.get("ancestry")
+            if ancestry is not None:
+                accepted = self.execution_state(parent)
+                if (ancestry.get("kind") != "accepted_delivery_common_ancestor"
+                        or ancestry.get("acceptance") != accepted.get("acceptance")
+                        or ancestry.get("accepted_commit") != accepted.get("commit")):
+                    raise StateConflict("Delivery merge lost its original accepted input")
             return tree
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise StateConflict("Candidate initialization evidence is unavailable or corrupt") from exc
@@ -584,6 +591,8 @@ class CandidateWorkspace:
 
     def begin_write(self, ref, *, attempt):
         data = self.record(ref)
+        if data["spec"]["purpose"] == "delivery_recheck":
+            raise StateConflict("Controller delivery inspection cannot issue an author lease")
         if data["status"] != "PREPARED":
             raise StateConflict("Candidate already dispatched; reconcile it without another writer")
         self.verify_seal(ref, ref.seal)
@@ -695,6 +704,20 @@ class CandidateWorkspace:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise StateConflict("Generated source evidence is missing or corrupt") from exc
 
+    def _delivery_recheck_paths(self, ref, data, spec):
+        if spec.purpose != "delivery_recheck":
+            return set()
+        if spec.stage != "readme" or data.get("writer"):
+            raise StateConflict("Delivery recheck is a controller-only final source")
+        self.require_initialization_observation(ref, data)
+        initial = self.artifacts.json(data["initialization"])
+        if initial.get("conflicts") or not initial.get("ancestry"):
+            raise StateConflict("Delivery inspection requires a clean accepted-history merge")
+        self.require_initialization(spec, data["baseline"]["commit"], CandidateRef.model_validate(data["parent"]),
+                                    {**initial, "receipt": data["initialization"]})
+        seal = SourceSeal.model_validate(self.artifacts.json(data["input_seal"]))
+        return {row["path"] for row in seal.delta}
+
     def precheck(self, ref):
         from .stage_responsibilities import validate_stage_writes
         from .workspace import path_allowed, protected_change_path
@@ -717,6 +740,7 @@ class CandidateWorkspace:
             if entry["kind"] == "directory" and not any(p.startswith(path + "/") for p in seal.entries):
                 raise PolicyViolation("Git cannot deliver an independent empty directory")
         generated = self._completed_generated_paths(ref, data, seal, spec)
+        accepted_merge = self._delivery_recheck_paths(ref, data, spec)
         def author_scope(change):
             path = change["path"]
             entries = [item for item in (change["before"], change["after"]) if item]
@@ -742,14 +766,15 @@ class CandidateWorkspace:
             entries = [item for item in (change["before"], change["after"]) if item]
             if all(item["kind"] == "directory" for item in entries):
                 continue
-            if change["path"] not in generated:
+            if change["path"] not in generated and change["path"] not in accepted_merge:
                 author_scope(change)
             writes.append(change)
         protected_paths = [c["path"] for c in writes if protected_change_path(c["path"])
                            or Path(c["path"]).name in {".gitignore", ".gitattributes"}]
         receipt = self.artifacts.put({"version": 1, "candidate": ref.id, "seal": ref.seal,
             "spec": digest(spec.model_dump()), "protected_paths": protected_paths,
-            "delta": seal.delta, **({"generated_scope": {"derivations": data["derivations"],
+            "delta": seal.delta, **({"accepted_merge": data["initialization"]} if spec.purpose == "delivery_recheck" else {}),
+            **({"generated_scope": {"derivations": data["derivations"],
                 "intents": [self.artifacts.json(item)["intent"] for item in data["derivations"]
                             if self.artifacts.json(item).get("intent") is not None]}} if generated else {})},
             "candidate_precheck")
@@ -759,6 +784,12 @@ class CandidateWorkspace:
 
     def _require_generated_scope(self, ref, data, seal):
         precheck = self.artifacts.json(data["precheck"])
+        if precheck.get("spec") != digest(data["spec"]):
+            raise StateConflict("Candidate scope or contracts changed after precheck")
+        if precheck.get("accepted_merge") is not None:
+            if precheck["accepted_merge"] != data.get("initialization"):
+                raise StateConflict("Accepted delivery merge changed after precheck")
+            self._delivery_recheck_paths(ref, data, CandidateSpec.model_validate(data["spec"]))
         proof = precheck.get("generated_scope")
         if proof is None:
             return  # Old prechecks never granted an out-of-author-scope exception.

@@ -10,13 +10,14 @@ GENERATOR = "environment_lock_exports"
 VERSION = "1"
 FILES = {"aa2-pip.lock": "requirements.lock", "aa2-conda.lock": "conda-explicit.lock"}
 CONTRACT = digest({"version": VERSION, "generator": GENERATOR, "files": FILES})
+PURPOSES = {("readme", "documentation"), ("readme", "delivery_recheck")}
 
 
 def reserve(engine, ref, environment):
     """Freeze exact controller outputs, without granting an author any new path."""
     candidates = engine.authoring.candidates
     data = candidates.execution_state(ref)
-    if (data["spec"]["stage"] != "readme" or data["spec"]["purpose"] != "documentation"
+    if ((data["spec"]["stage"], data["spec"]["purpose"]) not in PURPOSES
             or data["spec"]["contracts"].get(GENERATOR) != CONTRACT):
         raise StateConflict("Candidate did not declare the finite environment export contract")
     candidates.execution_binding(ref, [], environment=environment.execution_binding())
@@ -66,7 +67,7 @@ def output_proof(candidates, ref, data, generator, version, path):
         fingerprint = environment["fingerprint"]
         allowed = {"docs/aa2/environments/" + fingerprint + "/" + target for target in FILES.values()}
         if (proof.get("version") != 1 or proof.get("contract") != CONTRACT
-                or data["spec"]["stage"] != "readme" or data["spec"]["purpose"] != "documentation"
+                or (data["spec"]["stage"], data["spec"]["purpose"]) not in PURPOSES
                 or data["spec"]["contracts"].get(GENERATOR) != CONTRACT or proof.get("spec_hash") != digest(data["spec"])
                 or initial.model_copy(update={"seal": ref.seal}) != ref or initial.seal not in data["seals"]
                 or completion != proof["environment_completion"] or completion.get("status") != "completed"

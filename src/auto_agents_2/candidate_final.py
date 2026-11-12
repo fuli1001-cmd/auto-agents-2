@@ -16,11 +16,16 @@ KEY = "candidate/readme"
 
 
 class CandidateFinal:
-    def __init__(self, engine):
-        self.engine, self.store = engine, engine.store
+    def __init__(self, engine, *, key=KEY):
+        self.engine, self.store, self.key = engine, engine.store, key
         self.candidates, self.artifacts = engine.authoring.candidates, engine.artifacts
+        self.guards = {}
 
     def require_inputs(self, rid, integration, pending):
+        if any(self.store.get(rid, key) != value for key, value in self.guards.items()):
+            raise StateConflict("Final candidate's owning operation changed; preserve its source and observations")
+        if self.store.get(rid, "verify/candidate") != pending.get("publication_binding", pending.get("previous_verification_binding")):
+            raise StateConflict("Final verification ownership changed; preserve both candidate bindings")
         if (self.engine.authority.identity(rid) != pending["authority_sources"]
                 or digest(self.store.get(rid, "provider_research")) != pending["research"]
                 or self.store.task_origin_state(rid) != pending["origin_state"]):
@@ -44,11 +49,11 @@ class CandidateFinal:
             step = {"input": ref.model_dump(), "path": path,
                     "text": self.artifacts.put(render(Path(ref.source)).encode("utf-8"), "controller_source_output")}
             pending["static"] = {**pending.get("static", {}), name: step}
-            self.store.checkpoint(rid, KEY, pending)
+            self.store.checkpoint(rid, self.key, pending)
         ref, receipt = self.candidates.derive_text(CandidateRef.model_validate(step["input"]),
             generator=name, version="1", path=path, text=self.artifacts.bytes(step["text"]).decode("utf-8"))
         pending.update(candidate=ref.model_dump(), static={**pending["static"], name: {**step, "receipt": receipt}})
-        self.store.checkpoint(rid, KEY, pending)
+        self.store.checkpoint(rid, self.key, pending)
         return ref
 
     def completed_static(self, pending, step):
@@ -66,7 +71,7 @@ class CandidateFinal:
 
     async def prepare(self, rid, integration, plan, context):
         from .engine import Replan
-        pending = self.store.get(rid, KEY)
+        pending = self.store.get(rid, self.key)
         if pending is None:
             if self.store.get(rid, "readme"):
                 raise StateConflict("Published final documentation lost its original candidate journal; do not author again")
@@ -85,8 +90,9 @@ class CandidateFinal:
                 "base": git(integration, "rev-parse", "HEAD"), "baseline_hash": tree_hash(integration),
                 "spec": spec.model_dump(), "authority_sources": self.engine.authority.identity(rid),
                 "research": digest(self.store.get(rid, "provider_research")), "origin_state": self.store.task_origin_state(rid),
+                "previous_verification_binding": self.store.get(rid, "verify/candidate"),
                 "request": {**context, "project": self.engine.contexts.build(integration)}}
-            self.store.checkpoint(rid, KEY, pending)
+            self.store.checkpoint(rid, self.key, pending)
         if (pending.get("output_protocol") != "workspace-files-v1"
                 or pending.get("spec", {}).get("contracts", {}).get("plan") != digest(plan.model_dump())):
             raise StateConflict("Final documentation lost its explicit protocol or plan binding")
@@ -96,7 +102,7 @@ class CandidateFinal:
                                                           pending["base"], pending["request"])
             self.candidates.document(outcome.candidate_ref, "README.md")
             pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=outcome.metadata.model_dump(), phase="sealed")
-            self.store.checkpoint(rid, KEY, pending)
+            self.store.checkpoint(rid, self.key, pending)
         document = DocumentMetadata.model_validate(pending["metadata"])
         if document.questions:
             await self.engine._questions(rid, "readme", document.questions, digest(document.model_dump()))
@@ -106,7 +112,7 @@ class CandidateFinal:
         if data.get("acceptance"):
             return pending, ref, self.environment(rid, pending)
         with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
-            if data["status"] == "AUTHOR_SEALED":
+            if data["status"] in {"AUTHOR_SEALED", "INITIALIZED"}:
                 self.candidates.precheck(ref)
             if not pending.get("environment_completion"):
                 ref = self.static(rid, pending, "agent_instructions", "AGENTS.md",
@@ -114,18 +120,20 @@ class CandidateFinal:
                 ref = self.static(rid, pending, "runtime_instructions", "README.md", self.engine._runtime_instruction_text)
                 if self.candidates.record(ref)["status"] == "PRECHECKED":
                     await self.engine.authoring.review_protection(ref, pending["request"])
+                self.require_inputs(rid, integration, pending)
                 profile = ProjectProfile.detect(Path(ref.source), self.engine.config.load().project_profile)
                 if profile.has_frontend and not plan.runtime_prepare:
                     raise Replan("plan", "Frontend delivery requires runtime_prepare commands for the primary workdir")
-                ref, environment = await self.engine._candidate_environment(ref, rid, plan, pending["request"])
+                ref, environment = await self.engine._candidate_environment(ref, rid, plan, pending["request"],
+                    require_current=lambda: self.require_inputs(rid, integration, pending))
                 pending.update(candidate=ref.model_dump(), environment_completion=self.store.get(rid, "candidate-environment/" + ref.id))
-                self.store.checkpoint(rid, KEY, pending)
+                self.store.checkpoint(rid, self.key, pending)
             environment = self.environment(rid, pending)
             export = pending.get("exports")
             if export is None:
                 export = candidate_exports.reserve(self.engine, ref, environment)
                 pending["exports"] = export
-                self.store.checkpoint(rid, KEY, pending)
+                self.store.checkpoint(rid, self.key, pending)
             proof = self.artifacts.json(export)
             for path, body in sorted(proof["outputs"].items()):
                 name = "environment_export/" + path
@@ -136,18 +144,18 @@ class CandidateFinal:
                 if step is None:
                     step = {"input": ref.model_dump(), "path": path, "text": body}
                     pending["static"] = {**pending.get("static", {}), name: step}
-                    self.store.checkpoint(rid, KEY, pending)
+                    self.store.checkpoint(rid, self.key, pending)
                 ref, receipt = self.candidates.derive_text(CandidateRef.model_validate(step["input"]),
                     generator=candidate_exports.GENERATOR, version=candidate_exports.VERSION,
                     path=path, text=self.artifacts.bytes(body).decode("utf-8"))
                 pending.update(candidate=ref.model_dump(), static={**pending["static"], name: {**step, "receipt": receipt}})
-                self.store.checkpoint(rid, KEY, pending)
+                self.store.checkpoint(rid, self.key, pending)
             if self.candidates.record(ref)["status"] == "PRECHECKED":
                 await self.engine.authoring.review_protection(ref, pending["request"])
         self.require_inputs(rid, integration, pending)
         pending["metadata"] = document.model_copy(update={"output_protocol": "workspace-files-v1",
             "document_refs": [self.candidates.document(ref, "README.md").model_dump()]}).model_dump()
-        self.store.checkpoint(rid, KEY, pending)
+        self.store.checkpoint(rid, self.key, pending)
         return pending, ref, environment
 
     def environment(self, rid, pending):
@@ -194,7 +202,9 @@ class CandidateFinal:
             raise PrototypeBrowserError(error, results)
         return results
 
-    async def execute(self, rid, integration, plan, context, result, assessment, verification_only):
+    async def execute(self, rid, integration, plan, context, result, assessment, verification_only, *,
+                      deliver=True, publication_guards=None):
+        self.guards = publication_guards or {}
         pending, ref, environment = await self.prepare(rid, integration, plan, context)
         work = Path(ref.source)
         data = self.candidates.record(ref)
@@ -204,14 +214,16 @@ class CandidateFinal:
             with execution_scope(binding, self.candidates):
                 candidate_hash = tree_hash(work)
                 final = await self.engine._verify_final(rid, work, plan, context, result, assessment, verification_only,
-                    None, candidate_hash, environment, candidate_ref=ref)
+                    None, candidate_hash, environment, candidate_ref=ref,
+                    review_operation=pending.get("review_operation", "final-review"))
                 self.require_inputs(rid, integration, pending)
                 checks = self.artifacts.put({"binding": binding.model_dump(), "checks": final["checks"]}, "candidate_formal_checks")
-                review = self.artifacts.put(self.store.get(rid, "invocation/final-review"), "candidate_final_review")
+                review = self.artifacts.put(self.store.get(rid, "invocation/" + pending.get("review_operation", "final-review")),
+                                            "candidate_final_review")
                 self.candidates.retain_gate(ref, "formal_checks", [checks], passed=True)
                 self.candidates.retain_gate(ref, "final_review", [review], passed=True)
                 pending["final"] = final
-                self.store.checkpoint(rid, KEY, pending)
+                self.store.checkpoint(rid, self.key, pending)
                 self.candidates.accept(ref, pending["metadata"])
         elif not pending.get("final"):
             raise StateConflict("Accepted final candidate lost its independently verified consumer result")
@@ -222,24 +234,33 @@ class CandidateFinal:
         self.require_inputs(rid, integration, pending)
         final = pending["final"]
         current = self.candidates.record(ref)
-        guards = {KEY: pending, "workspace-candidate/" + ref.id: current,
+        guards = {self.key: pending, "workspace-candidate/" + ref.id: current,
             "candidate-environment/" + ref.id: pending["environment_completion"],
             "candidate-environment-exports/" + ref.id: pending["exports"],
             "provider_research": self.store.get(rid, "provider_research"),
             "verify/identity": final["verification_identity"], "verify/checks": final["checks"],
-            "verify/visuals": final["visual_checkpoint"], "automation/final-round": final["observation_round"]}
+            "verify/visuals": final["visual_checkpoint"], "automation/final-round": final["observation_round"],
+            "verify/candidate": pending.get("publication_binding", pending.get("previous_verification_binding"))}
+        guards.update(publication_guards or {})
         policy = self.engine.workspaces.checkout_policy(integration, sorted(self.engine.workspaces.entries(commit)))
         delivery_binding = {"version": 1, "candidate": ref.model_dump(), "acceptance": current["acceptance"],
             "commit": commit, "source_hash": final["checks"][0]["source_hash"], "handoff": current["handoff_receipt"]}
         ReviewEvidence(self.store).complete(rid, consumer_key(), final["checks"], guards=guards,
             authority_sources=pending["authority_sources"], source_candidate=ref.model_dump(), updates={
-                KEY: {**pending, "phase": "published", "commit": commit}, "readme": pending["metadata"],
+                self.key: {**pending, "phase": "published", "commit": commit, "publication_binding": delivery_binding},
+                "readme": pending["metadata"],
                 "verify/review": final["review"], "verify/review_identity": final["review_identity"],
                 "verify/checkout_policy": policy, "verify/candidate": delivery_binding}, origin_state=pending["origin_state"])
         self.engine._final_progress(rid, plan, final["observation_round"], frontend=result.frontend,
                                    visuals=final["visuals"], approved=True)
         self.engine._task_approval_context(rid, integration, context)
         self.store.update(rid, external_dependencies=bool(context.get("provider_research", {}).get("sources")))
+        if not deliver:
+            return {"identity_version": 3, "candidate": commit,
+                "candidate_tree": self.candidates.record(ref)["commit_intent"]["tree"], "work": str(integration),
+                "source_hash": tree_hash(integration), "validation": final["verification_identity"],
+                "candidate_binding": delivery_binding, "environment": {"prefix": str(environment.prefix),
+                    "fingerprint": environment.fingerprint, "resolution": environment.resolution}}
         return await self.engine.delivery.finish(rid, candidate=commit, work=integration, environment=environment, plan=plan,
             outcome="NO_CHANGES" if verification_only else "DELIVERED", candidate_binding=delivery_binding)
 

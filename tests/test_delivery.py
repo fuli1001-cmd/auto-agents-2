@@ -197,29 +197,168 @@ async def test_runtime_failure_and_cancel_preserve_published_source(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_target_advance_is_reintegrated_and_reverified(tmp_path):
+@pytest.mark.parametrize("boundary", [None, "after_acceptance", "after_git", "authority", "budget", "upstream_source",
+                                      "protection_answer", "binding", "after_merge", "after_create", "after_publication"])
+async def test_target_advance_is_reintegrated_and_reverified(tmp_path, monkeypatch, boundary):
     project, requirements = fixture(tmp_path)
 
+    verified_sources = []
     class AdvancingAgent(CodingAgent):
         advanced = False
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
-            result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+            result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
+            if stage == "verify":
+                from auto_agents_2.candidate_workspace import current_execution
+                binding = current_execution()
+                assert binding is not None and binding.candidate.source == str(workspace)
+                verified_sources.append(str(workspace))
+            if self.advanced:
+                assert stage not in {"implement", "readme"}, "A clean reintegration cannot dispatch another author"
+            if boundary == "authority" and operation.startswith("reintegration-review/"):
+                question = workflow.store.request(run_id, "clarify/reintegration/0", "Concurrent requirement?", "fixture")
+                workflow.store.answer(question["id"], "Preserve the new requirement")
+            if boundary == "binding" and operation.startswith("reintegration-review/"):
+                binding = workflow.store.get(run_id, "verify/candidate")
+                workflow.store.checkpoint(run_id, "verify/candidate", {**binding, "source_hash": "concurrent-binding"})
+            if boundary == "protection_answer" and context.get("review_kind") == "test_changes" and context.get("candidate_seal"):
+                candidate_id = workflow.artifacts.json(context["candidate_seal"])["candidate"]
+                if workflow.store.get(run_id, "workspace-candidate/" + candidate_id)["spec"]["purpose"] == "delivery_recheck":
+                    question = workflow.store.request(run_id, "clarify/protection/0", "Concurrent requirement?", "fixture")
+                    workflow.store.answer(question["id"], "Preserve the new requirement")
             if operation == "final-review" and not self.advanced:
                 self.advanced = True
                 (project / "user.txt").write_text("concurrent work")
-                commit(project)
+                if boundary == "upstream_source":
+                    path = project / "docs/requirements/concurrent.md"
+                    path.parent.mkdir(parents=True)
+                    path.write_text("Preserve this new specification\n")
+                self.incoming = commit(project)
             return result
 
     workflow = engine(project, AdvancingAgent())
+    from auto_agents_2.sandbox import SandboxRunner
+    workflow.sandbox = SandboxRunner(workflow.store.root)
+    workflow.verifier.sandbox = workflow.sandbox
+    workflow.authoring.agent.sandbox = workflow.sandbox
+    def no_json(*args, **kwargs):
+        raise AssertionError("Candidate delivery must never apply JSON file bodies")
+    monkeypatch.setattr("auto_agents_2.engine.apply_prepared", no_json)
+    async def retain_boundary(rid, failure):
+        raise failure
+    monkeypatch.setattr(workflow, "_wait_prerequisite", retain_boundary)
+    from auto_agents_2.candidate_workspace import current_execution
+    from auto_agents_2.review_evidence import ReviewEvidence
+    checked, prepared = [], []
+    checks = workflow._checks
+    ensure = workflow.environments.ensure_candidate
+    async def counted_checks(*args, **kwargs):
+        binding = current_execution()
+        if binding and workflow.authoring.candidates.record(binding.candidate)["spec"]["purpose"] == "delivery_recheck":
+            checked.append(binding.candidate.source)
+        return await checks(*args, **kwargs)
+    async def counted_environment(binding, *args, **kwargs):
+        if workflow.authoring.candidates.record(binding.candidate)["spec"]["purpose"] == "delivery_recheck":
+            prepared.append(binding.candidate.source)
+        return await ensure(binding, *args, **kwargs)
+    monkeypatch.setattr(workflow, "_checks", counted_checks)
+    monkeypatch.setattr(workflow.environments, "ensure_candidate", counted_environment)
+    accept = workflow.authoring.candidates.accept
+    create = workflow.authoring.candidates.create
+    merge = workflow.workspaces.merge_candidate_trees
+    complete = ReviewEvidence.complete
+    created, merged = [], []
+    def interrupted_create(spec, *args, **kwargs):
+        ref = create(spec, *args, **kwargs)
+        if spec.purpose == "delivery_recheck":
+            created.append(ref.id)
+            if boundary == "after_create":
+                raise asyncio.CancelledError()
+        return ref
+    def interrupted_merge(*args, **kwargs):
+        result = merge(*args, **kwargs)
+        if kwargs.get("common_ancestor"):
+            merged.append(result["receipt"])
+            if boundary == "after_merge":
+                raise asyncio.CancelledError()
+        return result
+    def interrupted_accept(ref, metadata):
+        result = accept(ref, metadata)
+        if boundary == "after_acceptance" and workflow.authoring.candidates.record(ref)["spec"]["purpose"] == "delivery_recheck":
+            raise asyncio.CancelledError()
+        return result
+    def interrupted_publication(service, rid, key, checks, **kwargs):
+        if any(name.startswith("candidate/delivery-recheck/") for name in (kwargs.get("updates") or {})):
+            if boundary == "after_git":
+                raise asyncio.CancelledError()
+            if boundary == "budget":
+                journal = workflow.store.get(rid, "delivery/journal")
+                workflow.store.checkpoint(rid, "delivery/journal", {**journal, "reintegrations": 2})
+        result = complete(service, rid, key, checks, **kwargs)
+        if boundary == "after_publication" and any(name.startswith("candidate/delivery-recheck/")
+                                                   for name in (kwargs.get("updates") or {})):
+            raise asyncio.CancelledError()
+        return result
+    monkeypatch.setattr(workflow.authoring.candidates, "create", interrupted_create)
+    monkeypatch.setattr(workflow.workspaces, "merge_candidate_trees", interrupted_merge)
+    monkeypatch.setattr(workflow.authoring.candidates, "accept", interrupted_accept)
+    monkeypatch.setattr(ReviewEvidence, "complete", interrupted_publication)
     (project / "initial.txt").write_text("initial")
     baseline = commit(project)
-    result = await workflow.start(str(requirements))
+    if boundary in {"authority", "budget", "upstream_source", "protection_answer", "binding"}:
+        from auto_agents_2.faults import HumanIntervention
+        with pytest.raises(HumanIntervention):
+            await workflow.start(str(requirements))
+        rid = workflow.store.current()["id"]
+        assert git(project, "rev-parse", "HEAD") == workflow.agent.incoming
+        assert not (project / "calc.py").exists() and (project / "user.txt").read_text() == "concurrent work"
+        assert len(prepared) == len(checked) == (0 if boundary in {"upstream_source", "protection_answer"} else 1)
+        assert workflow.store.get(rid, "delivery/journal")["reintegrations"] == (2 if boundary == "budget" else 1)
+        assert workflow.store.get(rid, "rounds/T1")["round"] == 1
+        assert [s for s, _ in workflow.agent.calls].count("implement") == 1
+        assert [s for s, _ in workflow.agent.calls].count("readme") == 1
+        if boundary in {"authority", "protection_answer"}:
+            assert workflow.store.submitted_answers(rid)[-1]["answer"] == "Preserve the new requirement"
+        if boundary == "upstream_source":
+            assert (project / "docs/requirements/concurrent.md").read_text() == "Preserve this new specification\n"
+        if boundary in {"budget", "binding"}:
+            calls = list(workflow.agent.calls)
+            with pytest.raises(HumanIntervention):
+                await workflow.start()
+            assert workflow.agent.calls == calls and len(prepared) == len(checked) == 1
+            if boundary == "binding":
+                assert workflow.store.get(rid, "verify/candidate")["source_hash"] == "concurrent-binding"
+        assert not list((workflow.store.root / "processes").glob("*.json"))
+        return
+    if boundary in {"after_acceptance", "after_git", "after_merge", "after_create", "after_publication"}:
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(str(requirements))
+        assert len(checked) == len(prepared) == (0 if boundary in {"after_merge", "after_create"} else 1)
+        assert workflow.store.get(workflow.store.current()["id"], "delivery/journal")["reintegrations"] == 1
+        monkeypatch.setattr(workflow.authoring.candidates, "accept", accept)
+        monkeypatch.setattr(ReviewEvidence, "complete", complete)
+        if boundary == "after_merge":
+            def no_merge(*args, **kwargs):
+                raise AssertionError("Completed private merge must be reconciled, not run again")
+            monkeypatch.setattr(workflow.workspaces, "merge_candidate_trees", no_merge)
+        if boundary == "after_create":
+            def no_create(*args, **kwargs):
+                raise AssertionError("Completed source initialization must be reused")
+            monkeypatch.setattr(workflow.authoring.candidates, "create", no_create)
+        result = await workflow.start()
+    else:
+        result = await workflow.start(str(requirements))
     assert result["status"] == "SUCCEEDED"
     assert (project / "user.txt").read_text() == "concurrent work"
     assert workflow.workspaces.is_ancestor(baseline, git(project, "rev-parse", "HEAD"))
     assert [s for s, _ in workflow.agent.calls].count("verify") == 2
     assert workflow.store.get(result["id"], "delivery/receipt")["reintegrations"] == 1
+    assert len(set(verified_sources)) == 2
+    assert len(checked) == len(prepared) == 1 and checked == prepared
+    assert len(created) == len(merged) == 1
+    assert (project / "calc.py").read_text() == "def add(a, b):\n    return a + b\n"
+    assert len(git(project, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]) == 2
+    assert not list((workflow.store.root / "processes").glob("*.json"))
 
 
 def test_partial_git_recovery_only_repairs_journal_images(tmp_path):
@@ -313,7 +452,7 @@ async def test_conflict_fix_is_reviewed_and_never_applied_in_primary_workdir(tmp
     project, requirements = fixture(tmp_path)
 
     class ConflictAgent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if operation == "final-review":
                 (project / "calc.py").write_text("# user comment\ndef add(a, b):\n    return 0\n")
                 commit(project)
@@ -322,7 +461,7 @@ async def test_conflict_fix_is_reviewed_and_never_applied_in_primary_workdir(tmp
                 assert (project / "calc.py").read_text().endswith("return 0\n")
                 return ImplementationResult(summary="retain user comment and accepted addition", changes=[
                     Change(path="calc.py", content="# user comment\ndef add(a, b):\n    return a + b\n")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     workflow = engine(project, ConflictAgent())
     (project / "calc.py").write_text("def add(a, b):\n    raise NotImplementedError\n")
@@ -340,12 +479,12 @@ async def test_reintegration_budget_survives_restarts(tmp_path):
     class AlwaysAdvancing(CodingAgent):
         advances = 0
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "verify":
                 self.advances += 1
                 (project / f"external-{self.advances}.txt").write_text("concurrent")
                 commit(project)
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = AlwaysAdvancing()
     workflow = engine(project, agent)
@@ -395,13 +534,13 @@ async def test_runtime_source_fix_returns_to_isolated_verification(tmp_path):
     project, requirements = fixture(tmp_path)
 
     class RuntimeRepairAgent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if operation.startswith("delivery-repair/"):
                 assert workspace != project
                 assert "# runtime ready" not in (project / "calc.py").read_text()
                 return ImplementationResult(summary="runtime correction", changes=[
                     Change(path="calc.py", content="# runtime ready\ndef add(a,b):\n    return a + b\n")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     workflow = engine(project, RuntimeRepairAgent())
     checks = workflow.delivery.runtime
@@ -494,12 +633,12 @@ async def test_usage_ledger_and_receipt_survive_artifact_compaction(tmp_path):
     project, requirements = fixture(tmp_path)
 
     class MeteredAgent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             attempt = str(len(self.calls))
             store = Store(project)
             store.event(run_id, "agent.started", {"attempt": attempt})
             store.add_usage(run_id, "fixture", attempt, "usage", {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5, "complete": True})
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = MeteredAgent()
     workflow = engine(project, agent)
