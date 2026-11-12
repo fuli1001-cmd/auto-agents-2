@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Protocol
 
@@ -42,6 +43,13 @@ MOUNT_LIMIT_DIAGNOSTIC = "provider 只读材料挂载超过沙箱参数上限"
 CONTEXT_LIMIT_DIAGNOSTIC = "provider 会话超过模型上下文容量"
 MODEL_UNAVAILABLE_DIAGNOSTIC = "provider 所选模型不可用或不受支持"
 
+_workspace_access = ContextVar("provider_workspace_access", default=None)
+
+
+def _writer_access(operation):
+    value = _workspace_access.get()
+    return value[1] if value and value[0] == operation and value[1].mode == "candidate_write" else None
+
 
 OUTPUT_LIMIT_DIAGNOSTIC = "provider response incomplete (max_output_tokens)"
 
@@ -75,7 +83,7 @@ def diagnostic_summary(text: str) -> str:
 
 class Agent(Protocol):
     async def invoke(self, stage: str, context: dict, schema: type[BaseModel],
-                     workspace: Path, run_id: str, operation: str, fresh: bool = False) -> BaseModel: ...
+                     workspace: Path, run_id: str, operation: str, fresh: bool = False, *, access) -> BaseModel: ...
 
 
 class EventDecoder:
@@ -232,7 +240,13 @@ class ProviderRouter:
             identity = "unavailable"  # The router retains normal fallback handling.
         return digest(["selected-provider-v1", candidate, identity])
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
+        if access is not None and access.mode == "candidate_write":
+            token = _workspace_access.set((operation, access))
+            try:
+                return await self._invoke_author(stage, context, schema, workspace, run_id, operation, access)
+            finally:
+                _workspace_access.reset(token)
         from .research_replacement import guard_provider
         guard_provider(self.store, run_id)
         incident = Incident(self.store, run_id)
@@ -246,6 +260,42 @@ class ProviderRouter:
             if completed and completed != previous and not isinstance(exc, PostCommitError):
                 raise PostCommitError("Provider result saved; resume reconciles completion without redispatch") from exc
             raise
+
+    async def _invoke_author(self, stage, context, schema, workspace, run_id, operation, access):
+        from .authoring import AUTHOR_SCHEMAS
+        from .candidate_workspace import CandidateWorkspace
+        from .faults import StateConflict
+        from .research_replacement import guard_provider
+        guard_provider(self.store, run_id)
+        if Incident(self.store, run_id).active():
+            raise StateConflict("A retained restricted incident requires its original protocol and handoff")
+        cfg = self.config.load()
+        candidates = CandidateWorkspace(self.store, ResourceManager(self.store, cfg.cleanup))
+        data = candidates.record(access.candidate)
+        if (workspace != Path(access.candidate.source) or run_id != access.candidate.run
+                or data["status"] != "WRITING" or data["writer"]["lease"] != access.lease
+                or data["input_seal"] != access.input_seal
+                or AUTHOR_SCHEMAS.get((stage, access.purpose)) is not schema):
+            raise StateConflict("Writer invocation does not match its controller capability")
+        identity = digest([stage, context, strict_schema(schema), access.model_dump()])
+        key = "candidate-dispatch/" + access.lease
+        saved = self.store.get(run_id, key)
+        if saved:
+            if saved.get("input") != identity:
+                raise StateConflict("Candidate dispatch inputs changed")
+            retained = self.store.get(run_id, "invocation/" + operation, {})
+            if (retained.get("workspace_access") == digest(access.model_dump()) and retained.get("result")
+                    and self.store.get(run_id, "candidate-cleanup/" + data["writer"]["attempt"])):
+                return schema.model_validate(retained["result"])
+            raise StateConflict("Candidate attempt already reserved or failed; preserve source, counts and refusal")
+        candidates.verify_seal(access.candidate, access.input_seal)
+        effective = self.effective(stage, cfg.active_provider)
+        self.store.checkpoint(run_id, key, {"version": 1, "input": identity, "status": "reserved",
+            "provider": effective["provider"], "model": effective["model"], "effort": effective["effort"],
+            "config_hash": effective["fingerprint"], "attempt": data["writer"]["attempt"]})
+        # A failed writer never enters the ordinary retry/failover loop. Even
+        # no final message may accompany filesystem side effects.
+        return await self._call(effective, stage, context, schema, workspace, run_id, operation, True)
 
     async def _invoke_candidates(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         cfg = self.config.load()
@@ -415,6 +465,7 @@ class ProviderRouter:
             raise
 
     async def _call_with_materials(self, eff, stage, context, schema, workspace, run_id, operation, fresh):
+        access = _writer_access(operation)
         scope = current_call(self.store, run_id, stage, operation)
         if scope is not None:
             from .output_limit_runtime import require_binding
@@ -426,6 +477,7 @@ class ProviderRouter:
             raise ConfigurationError(f"No installed provider transport: {eff['kind']}")
         transport = self.transports[eff["kind"]]
         input_identity = invocation_identity(stage, context, schema, workspace, self.config.load(),
+                                            **({"source_hash": digest(access.input_seal)} if access else {}),
                                             execution=digest(["selected-provider-v1", eff["provider"], eff["fingerprint"]]))
         aid = identifier("attempt")
         root = self.store.root / "attempts" / run_id / aid
@@ -445,9 +497,14 @@ class ProviderRouter:
             task_title = context["task"].get("title", "") if isinstance(context.get("task"), dict) else ""
             prepared = self._prepare_context(stage, context, workspace, run_id, operation, input_identity)
             context = prepared.payload
-            workspace = create_view(workspace, root / "workspace", self.config.load().sensitive_paths,
-                                    **({"maintenance": False} if scope is not None or is_review(stage) else {}))
-            review_materials = ReviewMaterials(workspace) if is_review(stage) else None
+            if access:
+                # Only the current public Git snapshot is immutable. The source
+                # itself is the writer's real candidate and is never duplicated.
+                review_materials = ReviewMaterials(workspace.parent / "public-git")
+            else:
+                workspace = create_view(workspace, root / "workspace", self.config.load().sensitive_paths,
+                                        **({"maintenance": False} if scope is not None or is_review(stage) else {}))
+                review_materials = ReviewMaterials(workspace) if is_review(stage) else None
             if scope is not None:
                 from .output_limit_runtime import prepared_tree
                 workspace_view_manifest = prepared_tree(workspace)
@@ -499,7 +556,12 @@ class ProviderRouter:
             if prompt_context.get("evidence_materials") is not context.get("evidence_materials"):
                 attach(prompt_context["evidence_materials"])
             context["context_files"] = sorted(referenced)
-            prompt, family = self.compiler.compile(stage, prompt_context, eff["model"], eff["prompt_profile"])
+            if access:
+                from .authoring import author_instructions
+                prompt = author_instructions(stage) + "\n<context>\n" + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>"
+                family = "workspace-files-v1"
+            else:
+                prompt, family = self.compiler.compile(stage, prompt_context, eff["model"], eff["prompt_profile"])
             if scope is not None and scope.role == "correction":
                 prompt += "\n\n" + CORRECTION
             prompt_file = root / "prompt.txt"
@@ -568,15 +630,17 @@ class ProviderRouter:
                     review_materials.admit_projection(projected, destination)
                 material["review_inputs"] = review_materials.record()
                 self.store.checkpoint(run_id, "materials/" + presentation_owner, material)
+            if access:
+                readonly_overlays.append((workspace.parent / "public-git", workspace / ".git"))
             argv = transport.argv(eff, workspace, schema_file, out / "result.json", delivery.text, previous,
-                                  assets, context_files)
+                                  assets, context_files, **({"access": access} if access else {}))
             env = dict(eff["environment"])
             cache_invocation = {"attempt": aid, "operation": operation, "provider": eff["provider"],
                                 "session_key": session_key, "input_identity": input_identity}
             if scope is not None:
                 cache_invocation.update(workspace_view_root=str(workspace), workspace_view_manifest=workspace_view_manifest,
                     artifact_projection_manifests={str(source): prepared_tree(source) for source, _ in readonly_overlays})
-            overlays = self._session_overlay(eff, run_id, presentation_owner + VIEW_VERSION + PROMPT_VERSION + CONTEXT_VERSION + eff["fingerprint"] + digest(self.config.load().sensitive_paths),
+            overlays = self._session_overlay(eff, run_id, presentation_owner + (aid if access else "") + VIEW_VERSION + PROMPT_VERSION + CONTEXT_VERSION + eff["fingerprint"] + digest(self.config.load().sensitive_paths),
                                              cache_invocation=cache_invocation)
             secret_values = [v for k, v in env.items() if any(s in k.upper() for s in ("TOKEN", "SECRET", "API_KEY", "PASSWORD"))]
             self.store.event(run_id, "agent.started", {"attempt": aid, "operation": operation, "stage": stage,
@@ -648,8 +712,8 @@ class ProviderRouter:
                         [self.config.project, original_workspace], readonly_overlays)
                 if review_materials is not None:
                     review_materials.verify()
-                process = await self.sandbox.spawn(argv, workspace, env, [out], reads, overlays,
-                                                   hidden=[self.config.project, original_workspace],
+                process = await self.sandbox.spawn(argv, workspace, env, [out, *([workspace] if access else [])], reads, overlays,
+                                                   hidden=[self.config.project] if access else [self.config.project, original_workspace],
                                                    readonly_overlays=readonly_overlays,
                                                    **({"_incident_launch": managed_launch} if scope is not None else {}))
                 self.store.event(run_id, "agent.spawned", {"attempt": aid, "pid": process.pid})
@@ -691,6 +755,8 @@ class ProviderRouter:
                         reader.cancel()
                     await asyncio.gather(*readers, return_exceptions=True)
                 failure_phase = "terminal_validation"
+                if access and ("result.denied_actions" in failure_facts.sources or not failure_facts.projection_complete):
+                    raise ProviderError("Candidate native refusal or incomplete failure observation; preserve the operation")
                 if process.returncode != 0 or decoder.error or not decoder.finished:
                     message = decoder.error or getattr(decoder, "stream_error", "") or "".join(errors)
                     diagnostic = diagnostic_summary(message)
@@ -719,6 +785,11 @@ class ProviderRouter:
                     validate(json.loads(response), strict_schema(schema))
                     result = schema.model_validate(remap_references(json.loads(response), prepared.reference_map, materials=prepared.payload))
                 except (ValueError, ValidationError) as exc:
+                    if access:
+                        unaccepted = ArtifactStore(self.store.root).put(response, "unaccepted_author_metadata")
+                        self.store.checkpoint(run_id, "candidate-invalid-metadata/" + access.lease,
+                            {"version": 1, "attempt": aid, "response": unaccepted,
+                             "workspace_access": digest(access.model_dump())})
                     raise InvalidStructuredResponse("Invalid structured response: schema validation failed") from exc
                 if review_materials is not None:
                     try:
@@ -733,6 +804,7 @@ class ProviderRouter:
                     f"provider-result/{operation}": {"attempt": aid, "artifact": artifact, "usage": decoder.usage.model_dump()},
                     f"invocation/{operation}": {"attempt": aid, "provider": eff["provider"], "identity": input_identity, "result": result.model_dump(mode="json"), "artifact": artifact,
                                                 "cleanup_record": str(process.record),
+                                                **({"workspace_access": digest(access.model_dump())} if access else {}),
                                                 **({"review_inputs_hash": review_materials.record()["hash"]}
                                                    if review_materials is not None else {}),
                                                 **({"incident_launch": launch} if scope is not None else {})},
@@ -777,9 +849,22 @@ class ProviderRouter:
                     if isinstance(failure_error, ProviderError):
                         failure_error.evidence = failure_evidence([ref])
 
+                def save_candidate_cleanup():
+                    if access is None:
+                        return
+                    from .candidate_workspace import CandidateWorkspace
+                    data = CandidateWorkspace(self.store, resource_manager).record(access.candidate)
+                    if process is None or not process.cleanup_confirmed:
+                        return  # Unknown remains occupied; no fabricated not-started proof.
+                    self.store.checkpoint(run_id, "candidate-cleanup/" + data["writer"]["attempt"], {
+                        "version": 1, "attempt": data["writer"]["attempt"], "transport_attempt": aid,
+                        "status": "cleaned", "supervisor": str(process.record), "lease": access.lease,
+                        "outcome": outcome})
+
                 await finalize_async(
                     *([save_failure] if outcome == "error" else []),
                     *([lambda: self.sandbox.stop(process)] if process else []),
+                    save_candidate_cleanup,
                     lambda: self.store.add_usage(run_id, eff["provider"], aid, "invocation", decoder.usage.model_dump()),
                     lambda: self.store.event(run_id, "agent.finished", {"attempt": aid, "complete": decoder.finished,
                         "outcome": outcome, "last_output": last_output,
@@ -791,7 +876,7 @@ class ProviderRouter:
                 if outcome == "success" and process is not None and cache_invocation.get("handle"):
                     from .native_cache import seal
                     seal(resource_manager, cache_invocation["handle"], process)
-                if (cancellation is not None and process.cleanup_confirmed
+                if (access is None and cancellation is not None and process.cleanup_confirmed
                         and not getattr(cancellation, "__notes__", ())
                         and not decoder.finished and not decoder.error and not getattr(decoder, "stream_error", "")
                         and not decoder.messages and not errors

@@ -27,11 +27,15 @@ class SandboxRunner:
         if not Path(self.binary).is_file():
             raise PolicyViolation("bubblewrap 不可用；请在 aa2 专用环境安装后运行 aa2 doctor")
         for source, destination in readonly_overlays or []:
-            if (source.absolute() != source.resolve() or not source.is_dir()
+            if (source.absolute() != source.resolve() or not (source.is_dir() or source.is_file())
                     or not source.resolve().is_relative_to(self.root)
                     or destination.absolute() != destination.resolve()
                     or destination == self.root or not destination.is_relative_to(self.root)):
                 raise PolicyViolation("Read-only overlays must use owned state subdirectories")
+        destinations = [destination for _, destination in readonly_overlays or []]
+        if any(left == right or left.is_relative_to(right) or right.is_relative_to(left)
+               for index, left in enumerate(destinations) for right in destinations[index + 1:]):
+            raise PolicyViolation("Read-only overlay destinations must not overlap")
         cmd = [self.binary, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc",
                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
         user_home = Path.home()
@@ -91,8 +95,6 @@ class SandboxRunner:
             if (path.is_relative_to(self.root) and path.exists()
                     and not any(path.is_relative_to(destination) for _, destination in readonly_overlays or [])):
                 cmd += ["--ro-bind", str(path), str(path)]
-        for source, destination in readonly_overlays or []:
-            cmd += ["--ro-bind", str(source), str(destination)]
         for path in writable:
             if path.absolute() != path.resolve() or not any(path.resolve().is_relative_to(root) for root in (self.root, cwd.resolve())):
                 raise PolicyViolation(f"Writable mount must be an owned path without symlinks: {path}")
@@ -105,6 +107,23 @@ class SandboxRunner:
             if source.absolute() != source.resolve() or not source.resolve().is_relative_to(self.root):
                 raise PolicyViolation("Provider session overlays must be owned by the controller")
             cmd += ["--bind", str(source.resolve()), str(destination)]
+        # Last mounts win in bwrap. A writable source/session ancestor must never
+        # reopen immutable Git, evidence, accepted contracts or exact input files.
+        for source, destination in readonly_overlays or []:
+            cmd += ["--ro-bind", str(source), str(destination)]
+        # Hidden tmpfs mounts are absence views, not extra writable workspaces.
+        # Nonrecursive remount preserves explicitly restored writable children.
+        masked = [user_home, *(path.resolve() for path in hidden or [] if path.exists())]
+        if cache is not None and cache.enabled and cache.root.exists():
+            masked.append(cache.root)
+        masked.append(self.root)
+        # A later ancestor tmpfs hides earlier descendant mounts. Remounting an
+        # obscured path would make bwrap recreate it after the ancestor became
+        # read-only (notably the original view of a nested material probe).
+        visible_masks = [path for index, path in enumerate(masked)
+                         if not any(path.is_relative_to(later) for later in masked[index + 1:])]
+        for path in visible_masks:
+            cmd += ["--remount-ro", str(path)]
         cmd += ["--chdir", str(cwd.resolve()), "--", *argv]
         return cmd
 

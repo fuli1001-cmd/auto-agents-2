@@ -27,7 +27,8 @@ class ResourceManager:
         resolved = path.resolve()
         if path.absolute() != resolved or not resolved.is_relative_to(self.store.root.resolve()):
             raise PolicyViolation("Managed resources cannot use symlinked paths")
-        allowed = [self.store.root / p for p in ("tmp", "worktrees", "environments", "cache", "attempts", "sessions", "recovery")]
+        allowed = [self.store.root / p for p in ("tmp", "worktrees", "environments", "cache", "attempts", "sessions", "recovery",
+                                               "candidates", "candidate-control")]
         if not any(resolved.is_relative_to(p.resolve()) and resolved != p.resolve() for p in allowed):
             raise PolicyViolation(f"Unmanaged resource path: {path}")
         if path.is_symlink():

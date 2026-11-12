@@ -243,6 +243,57 @@ class ImplementationResult(Record):
     recovery_request: RecoveryRequest | None = None
 
 
+# Author wire contracts. Legacy *Result classes above remain byte-compatible
+# readers for persisted json-changes-v1 operations, never file-transfer adapters.
+class IntakeMetadata(Record):
+    summary: str
+    questions: list[str | UserQuestion] = []
+    requirements: list[Requirement] = []
+    coverage: list[Coverage] = []
+    verification: list[Command] = []
+    frontend: bool = False
+    ui_changes: bool = True
+    prototype_paths: list[str] = []
+    visual_brief: VisualBrief | None = None
+
+
+class DocumentMetadata(Record):
+    summary: str
+    questions: list[str | UserQuestion] = []
+    sources: list[SourceEvidence] = []
+    browser_actions: list[BrowserAction] = []
+    design_selection: list[DesignSelection] = []
+
+    @model_validator(mode="after")
+    def browser_action_sequence(self):
+        validate_browser_actions(self.browser_actions)
+        return self
+
+
+class PlanMetadata(Record):
+    summary: str
+    mode: Literal["implementation", "verification_only"] = "implementation"
+    tasks: list[TaskSpec]
+    final_checks: list[Command] = Field(min_length=1)
+    environment_file: str = ""
+    requirements_file: str = ""
+    preview: PreviewSpec | None = None
+    runtime_prepare: list[Command] = []
+    runtime_probes: list[Command] = []
+    evidence_contract: EvidenceContract
+
+    @model_validator(mode="after")
+    def task_mode(self):
+        if bool(self.tasks) != (self.mode == "implementation"):
+            raise ValueError("Task membership must match the plan mode")
+        return self
+
+
+class ImplementationMetadata(Record):
+    summary: str
+    recovery_request: RecoveryRequest | None = None
+
+
 class Finding(Record):
     severity: Literal["blocking", "major", "minor"]
     location: str

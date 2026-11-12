@@ -36,6 +36,7 @@ from .util import SECRET, contained, digest, scrub_text
 from .workspace import tree_hash
 
 verification_operation = ContextVar("verification_operation", default=None)
+candidate_execution = ContextVar("candidate_execution_binding", default=None)
 
 
 class VerificationRefreshNeeded(VerificationPreparationError):
@@ -61,6 +62,51 @@ class VerificationService:
         self.root, self.sandbox = root, sandbox
         self.resources = resources or ResourceManager(Store(root.parent), Cleanup())
         self.artifacts = ArtifactStore(root)
+
+    async def run_candidate(self, binding, environment=None):
+        """Run against the actual author directory, binding complete source identity.
+
+        Runtime overlay consumers are not yet migrated. Reject them at this
+        boundary instead of validating an empty placeholder or a copied tree.
+        """
+        from .candidate_workspace import CandidateWorkspace, source_identity_scope
+        from .faults import StateConflict
+        candidates = CandidateWorkspace(self.resources.store, self.resources)
+        ref = binding.candidate
+        expected = candidates.execution_binding(ref, binding.commands, mounts=binding.mounts,
+                                                 environment=binding.environment)
+        if binding != expected:
+            raise StateConflict("Formal verification binding changed")
+        if binding.mounts:
+            raise PolicyViolation("Candidate runtime mount consumers require migration before execution")
+        if any(command.get("outputs") for command in binding.commands):
+            raise PolicyViolation("Candidate build outputs require registered runtime mappings")
+        if binding.environment != {"fingerprint": environment.fingerprint if environment else "host"}:
+            raise StateConflict("Formal verification environment does not match its binding")
+        key = "candidate-verification/" + digest(binding.model_dump())
+        store = self.resources.store
+        saved = store.get(ref.run, key)
+        if saved:
+            if saved.get("status") != "completed":
+                raise StateConflict("Candidate verification has no durable completion; do not replay commands")
+            candidates.verify_seal(ref, binding.seal)
+            return [CheckResult.model_validate(row) for row in saved["checks"]]
+        store.checkpoint(ref.run, key, {"version": 1, "status": "started", "binding": binding.model_dump()})
+        token = verification_operation.set(key)
+        capability = candidate_execution.set(binding)
+        try:
+            with source_identity_scope(ref, candidates.record(ref)["spec"]["sensitive_paths"]):
+                results = await self.run([Command.model_validate(row) for row in binding.commands],
+                                         Path(ref.source), environment)
+        finally:
+            candidate_execution.reset(capability)
+            verification_operation.reset(token)
+        # A success-shaped legacy CheckResult cannot hide an ignored file/mode
+        # drift: complete collector identity is checked again before publication.
+        candidates.verify_seal(ref, binding.seal)
+        store.checkpoint(ref.run, key, {"version": 1, "status": "completed", "binding": binding.model_dump(),
+                                       "checks": [result.model_dump() for result in results]})
+        return results
 
     async def run(self, commands: list[Command], workspace: Path, environment: Environment | None = None) -> list[CheckResult]:
         from .build_publication import BuildPublication
@@ -198,6 +244,8 @@ class VerificationService:
         outputs = [scratch, cwd / ".pytest_cache", cwd / ".next", cwd / "dist", cwd / "test-results",
                    *(cwd / "node_modules" / name for name in sorted(NODE_RUNTIME_CACHES))]
         outputs = [path for path in outputs if path not in {destination for _, destination in overlays}]
+        if candidate_execution.get() is not None:
+            outputs = [scratch]
         start = time.monotonic()
         from .config import ConfigStore
         configuration = ConfigStore(self.root.parent)

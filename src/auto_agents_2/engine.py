@@ -1356,7 +1356,7 @@ class WorkflowEngine:
             self.store.checkpoint(rid, "invocation-drift/" + key, {"source_hash": source_before,
                 "proposal": self.artifacts.put(result.model_dump(mode="json"), "unaccepted_proposal")})
             from .prompt_rules import is_review
-            raise PolicyViolation("Review source is stale; preserving the old response and user changes"
+            raise PolicyViolation("Review source is stale because source changed; preserving the old response and user changes"
                                   if is_review(stage) else
                                   "Workspace changed while generating a candidate; preserving user changes")
         result = self._validate_stage_response(result, stage, context, rid)

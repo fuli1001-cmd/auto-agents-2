@@ -1,0 +1,132 @@
+# Direct-edit candidate contract
+
+`workspace-files-v1` separates author output, controller observation, execution
+authorization, verification, acceptance and Git integration. A candidate source
+directory is both the author's editable output and the formal execution source.
+Creating a seal or Git object does not accept the candidate.
+
+## Implementation boundary
+
+The candidate API is under development. The normal workflow has **not yet switched
+to it**. Existing stage and recovery handlers still use their original persisted
+proposal contracts. This development revision is not a deployment or task-resume
+candidate for the completed architecture migration.
+
+Implemented components:
+
+- `candidate_workspace`: owned source directories, durable writer reservations,
+  complete collection, immutable seals, cumulative deltas, scope/type/mode
+  precheck, protection gates, exact generator output accounting and document refs.
+- `authoring`: explicit stage/purpose registration, metadata-only dispatch,
+  retained transport completion and independent protection review.
+- Provider transports: same-directory candidate writes, independent native
+  sessions, final read-only public Git mounts, and no writer retry/failover.
+- `CandidateGit`: private indexes, complete raw binary trees, checkout byte
+  checks, deterministic private commits and ref compare-and-swap reconciliation.
+- `VerificationService.run_candidate`: complete source identity before and after
+  commands, durable observations and the same source directory. Runtime overlays
+  and build outputs are currently rejected by this entry point; they must not
+  fall back to copied execution source.
+
+Remaining integration work includes all production author stage handlers,
+research-recovery and plan-amendment metadata, budget-authorized read-only metadata
+correction, execution runtime mappings and environment generation, acceptance and
+integration journals, plan activation, parallel baseline refresh, explicit legacy
+operation admission, and candidate retirement. These are required migration work,
+not optional follow-up features. The legacy APIs must not serve as a fallback for
+a failed new author operation.
+
+## Ownership and storage
+
+Each candidate owns `source`, `public-git` and `runtime` directories below the
+controller's candidate root. Its real Git index is in a separate candidate-control
+directory. Registration and resource holds precede filesystem creation. Holds
+remain across failed calls, cleanup uncertainty and terminal-run collection.
+
+Business records use versioned Store checkpoints and schema 9. Source bytes use
+ArtifactStore objects. Historical wire bytes and legacy proposal schemas are not
+rewritten. Unknown versions or missing candidate bindings stop progress.
+
+Baseline construction materializes ordinary admitted Git blobs as independent
+files. Secret paths, nonpublic entries and unsupported existing types are retained
+as private baseline Git entries; they are not copied into the author view or
+interpreted as deletions. Public snapshot Git contains one public commit, without
+real history, remotes, hooks or alternates. Controller Git operations always name
+the actual Git directory, source directory and candidate index explicitly.
+
+## Writer and observation boundaries
+
+An author receives one exclusive writer lease, a frozen input seal and an explicit
+stage/purpose contract. Unknown purposes cannot obtain a writer. Native model,
+effort, approval and network settings remain user configuration. An explicitly
+read-only Codex native policy is a capability gap, not an instruction to override
+that policy. Antigravity does not receive automatic edit approval or expanded
+permission settings.
+
+The supervisor cleanup acknowledgement, source seal and metadata response are
+separate durable facts. A process exit or missing final message cannot establish
+absence of writes. Failed or denied writer operations retain their source and
+dispatch reservation; a new session, candidate ID or ordinary retry does not
+release that operation. Valid retained responses are reconciled before any new
+dispatch. Attempt cleanup does not own candidate source lifetime.
+
+The collector uses descriptor-relative, no-follow traversal. It enumerates
+ignored and untracked files, binary bytes, directories and modes. Only exact
+controller-registered mount placeholders are omitted. Sensitive path conflicts
+stop before reading or archiving their bodies. Unsafe links, hardlinks and special
+files are observed without following them and rejected at precheck. Independent
+empty directories and modes Git cannot faithfully deliver are rejected.
+
+Each file is read and archived through the same descriptor, with identity checks
+before and after capture. A second complete traversal checks membership and file
+identity. Incomplete enumeration never produces a complete seal. These checks
+detect drift; they do not replace managed writer cleanup.
+
+## Execution and derivation
+
+An author seal remains immutable. Controller-generated source creates a successor
+seal and derivation receipt with the exact input, generator version, output paths,
+actual delta and cleanup identity. Undeclared source changes retain the pending
+intent and stop progress. Generation cannot relabel author-written caches or
+dependencies as controller output.
+
+Formal installation, build, test, browser and preview entry points must consume
+the candidate's execution gate. A machine-checked empty protected delta can
+produce a no-change receipt. Otherwise independent protection review must approve
+the actual sealed delta first. A protected generated lock or declaration requires
+supplemental review before the next consumer executes. Author self-run results
+cannot populate formal checks or acceptance receipts.
+
+Runtime mappings must distinguish source, dependency inputs and generated runtime
+outputs. A mapping cannot hide a sealed source member. Host inspection and sandbox
+execution must resolve the same backing input. A missing mapping is an explicit
+capability gap, never permission to execute a different source copy.
+
+## Git and recovery
+
+Private indexes start with the accepted baseline tree. Inherited nonpublic entries
+remain intact. Complete approved source membership replaces public entries;
+ignored files and raw binary bytes are included. The resulting tree is compared
+with the complete expected mapping before commit construction. External checkout
+conversions are rejected. Any checkout representation change must become a
+pre-validation controller derivation, not a post-acceptance normalization.
+
+Commit identity includes tree, parents, fixed metadata and ref preimage. Repeating
+the same intent produces the same commit. An already matching ref reconciles a
+Git-success/recording-interruption boundary. A third ref postimage is preserved
+and blocks progress. Git, SQLite and filesystem operations are not one atomic
+transaction.
+
+## Validation scope
+
+The candidate tests exercise actual filesystem edits, ignored binary Git objects,
+mode and type rejection, cleanup holds, enumeration races, interrupted recording,
+private-ref reconciliation, protected execution and derived-source drift. Provider
+script fixtures use real bubblewrap for both native transport formats. They prove
+controller and sandbox behavior; they do not establish live native-provider
+compatibility or full workflow migration.
+
+Full completion requires every author stage, all original independent/human
+gates, old recovery evidence, runtime/environment bindings, publication journals
+and both real provider smoke paths to pass their source-bound checks. A partial
+development test result must never be reported as that completion.

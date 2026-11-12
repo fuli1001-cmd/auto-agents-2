@@ -37,7 +37,7 @@ class CLITransport(Protocol):
     def native_home(self, environment: dict) -> Path: ...
     def encode_prompt(self, prompt: str) -> bytes: ...
     def argv(self, effective: dict, workspace: Path, schema: Path, output: Path,
-             prompt: str, previous: str | None, images: list[Path], context_files=()) -> list[str]: ...
+             prompt: str, previous: str | None, images: list[Path], context_files=(), *, access=None) -> list[str]: ...
 
 
 class CodexTransport:
@@ -79,7 +79,10 @@ class CodexTransport:
     def encode_prompt(self, prompt):
         return prompt.encode()
 
-    def argv(self, effective, workspace, schema, output, prompt, previous, images, context_files=()):
+    def argv(self, effective, workspace, schema, output, prompt, previous, images, context_files=(), *, access=None):
+        writable = access is not None and access.mode == "candidate_write"
+        if writable:
+            self.require_candidate_capability(effective)
         args = [effective["binary"], "exec"]
         if effective["native_profile"]:
             args += ["-p", effective["native_profile"]]
@@ -88,13 +91,35 @@ class CodexTransport:
                 args += ["-m", effective["model"]]
             if effective["effort"]:
                 args += ["-c", f"model_reasoning_effort={effective['effort']}"]
-        args += ["-s", "read-only", "-C", str(workspace)]
+        args += ["-s", "workspace-write" if writable else "read-only", "-C", str(workspace)]
         for asset in images:
             args += ["-i", str(asset)]
         args += effective["args"] + ["--json", "--output-schema", str(schema), "-o", str(output)]
         if previous:
             args += ["resume", previous]
         return args + ["-"]
+
+    def require_candidate_capability(self, effective):
+        """Do not override an explicitly stricter selected native sandbox policy."""
+        import tomllib
+
+        from .errors import PolicyViolation
+        for path in self.input_files(effective):
+            if path.suffix != ".toml":
+                continue
+            try:
+                body = tomllib.loads(native_input_bytes(path).decode())
+            except (ValueError, UnicodeError):
+                raise PolicyViolation("Selected native candidate policy cannot be inspected") from None
+            policies = [body]
+            profile = effective.get("native_profile")
+            if profile:
+                policies.append(body.get("profiles", {}).get(profile, {}))
+            if any(policy.get("sandbox_mode") == "read-only" for policy in policies):
+                raise PolicyViolation("Selected native policy forbids candidate writes; explicit configuration required")
+        if any(arg in {"-s", "--sandbox", "--full-auto", "--dangerously-bypass-approvals-and-sandbox"}
+               or "sandbox_mode" in arg or arg.startswith("--sandbox=") for arg in effective["args"]):
+            raise PolicyViolation("Native args conflict with the explicit candidate access contract")
 
 
 class AntigravityTransport:
@@ -108,7 +133,7 @@ class AntigravityTransport:
     def encode_prompt(self, prompt):
         return (json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n").encode()
 
-    def argv(self, effective, workspace, schema, output, prompt, previous, images, context_files=()):
+    def argv(self, effective, workspace, schema, output, prompt, previous, images, context_files=(), *, access=None):
         args = [effective["binary"], "--input-format", "stream-json", "--output-format", "stream-json", "--json-schema", str(schema), "--print-timeout", "0"]
         for directory in sorted({str(p.parent) for p in [*images, *context_files]}):
             args += ["--add-dir", directory]

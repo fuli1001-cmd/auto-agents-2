@@ -143,6 +143,10 @@ def tree_hash(root: Path) -> str:
 
 
 def source_manifest(root: Path) -> dict:
+    from .candidate_workspace import scoped_source_manifest
+    candidate = scoped_source_manifest(root)
+    if candidate is not None:
+        return candidate
     paths, _ = _tree_paths(root)
     return {p: input_entry(root / p, root) for p in sorted(paths)}
 
@@ -292,6 +296,134 @@ def apply_prepared(root: Path, prepared: list[dict]):
 
 def apply_changes(root: Path, changes: list[Change], scopes: list[str], *, protected: bool = True, contracts: bool = False):
     apply_prepared(root, prepare_changes(root, changes, scopes, protected=protected, contracts=contracts))
+
+
+class CandidateGit:
+    """Explicit controller Git context. Never discover HEAD through author .git.
+
+    Raw blobs bypass attributes/filters. A private index starts with the accepted
+    tree and inherits nonpublic entries; the sealed public membership replaces
+    only the admitted baseline membership. No execution source is copied.
+    """
+
+    def __init__(self, project, source, control):
+        self.project, self.source, self.control = project, source, control
+        self.git_dir = Path(git(project, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        self.index = control / "index"
+
+    def run(self, *args, raw=None, env=None, git_dir=None, index=None):
+        variables = git_environment(env)
+        variables["GIT_INDEX_FILE"] = str(index or self.index)
+        result = subprocess.run(["git", "--literal-pathspecs", "--git-dir=" + str(git_dir or self.git_dir),
+            "--work-tree=" + str(self.source), "-c", "core.hooksPath=/dev/null",
+            "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.fsmonitor=false",
+            "-c", "core.untrackedCache=false", *args], input=raw, capture_output=True,
+            env=variables, timeout=120)
+        if result.returncode:
+            # Native configuration, file contents and filter output are not logs.
+            raise StateConflict("Controller candidate Git operation failed: " + args[0])
+        return result.stdout
+
+    def tree(self, commit):
+        return self.run("rev-parse", "--verify", commit + "^{tree}").decode().strip()
+
+    def entries(self, tree):
+        result = {}
+        for row in self.run("ls-tree", "-rz", tree).split(b"\0"):
+            if row:
+                meta, path = row.split(b"\t", 1)
+                mode, kind, oid = meta.decode("ascii").split()
+                try:
+                    path = path.decode("utf-8")
+                except UnicodeError:
+                    raise PolicyViolation("Candidate Git baseline has non-UTF-8 paths") from None
+                result[path] = {"mode": mode, "kind": kind, "oid": oid}
+        return result
+
+    def blob(self, oid):
+        return self.run("cat-file", "blob", oid)
+
+    def public_snapshot(self, destination, entries, artifacts):
+        destination.mkdir()
+        # No templates, remote, alternates, native Git configuration or history.
+        result = subprocess.run(["git", "-c", "init.templateDir=", "init", "--bare", str(destination)],
+                                env=git_environment(), capture_output=True, timeout=120)
+        if result.returncode:
+            raise StateConflict("Could not initialize public snapshot Git")
+        opts = {"git_dir": destination, "index": self.control / "public-index"}
+        self.run("config", "core.bare", "false", **opts)
+        self.run("read-tree", "--empty", **opts)
+        rows = []
+        for path, entry in sorted(entries.items()):
+            if entry["kind"] == "file":
+                raw = artifacts.bytes(entry["object"])
+                oid = self.run("hash-object", "-w", "--stdin", raw=raw, **opts).strip()
+                rows.append(entry["git_mode"].encode() + b" " + oid + b"\t" + path.encode() + b"\0")
+        self.run("update-index", "-z", "--index-info", raw=b"".join(rows), **opts)
+        tree = self.run("write-tree", **opts).decode().strip()
+        head = self.run("-c", "user.name=aa2", "-c", "user.email=aa2@localhost", "commit-tree", tree,
+                        raw=b"Public candidate baseline\n", **opts).decode().strip()
+        self.run("update-ref", "refs/heads/main", head, **opts)
+        self.run("symbolic-ref", "HEAD", "refs/heads/main", **opts)
+
+    def build_tree(self, baseline, seal, artifacts):
+        self.run("read-tree", baseline["tree"])
+        expected = dict(baseline["inherited"])
+        rows = []
+        for path in sorted(baseline["public"]):
+            rows.append(b"0 " + b"0" * len(baseline["tree"]) + b"\t" + path.encode() + b"\0")
+        for path, entry in sorted(seal.entries.items()):
+            if entry["kind"] == "directory":
+                continue
+            if entry["kind"] != "file" or entry["mode"] not in {0o644, 0o755}:
+                raise PolicyViolation("Unsafe candidate entry cannot enter a Git tree")
+            raw = artifacts.bytes(entry["object"])
+            if digest(raw) != entry["hash"] or len(raw) != entry["size"]:
+                raise StateConflict("Candidate archive changed before Git tree construction")
+            oid = self.run("hash-object", "-w", "--stdin", raw=raw).decode().strip()
+            expected[path] = {"mode": entry["git_mode"], "kind": "blob", "oid": oid}
+            rows.append(entry["git_mode"].encode() + b" " + oid.encode() + b"\t" + path.encode() + b"\0")
+        self.run("update-index", "-z", "--index-info", raw=b"".join(rows))
+        tree = self.run("write-tree").decode().strip()
+        if self.entries(tree) != expected:
+            raise StateConflict("Private candidate tree differs from complete expected membership")
+        self.require_checkout_bytes(tree, seal)
+        return tree
+
+    def require_checkout_bytes(self, tree, seal):
+        """Never accept raw verified bytes that publication would transform."""
+        for path, entry in seal.entries.items():
+            if entry["kind"] != "file":
+                continue
+            attributes = self.run("check-attr", "-z", "filter", "ident", "working-tree-encoding", "--", path).split(b"\0")
+            if any(attributes[i] not in {b"unspecified", b"unset"} for i in range(2, len(attributes) - 1, 3)):
+                raise PolicyViolation("Candidate checkout requires an unsupported external conversion")
+            converted = self.run("cat-file", "--filters", tree + ":" + path)
+            if digest(converted) != entry["hash"]:
+                raise StateConflict("Checkout changes candidate bytes; a pre-validation derivation is required")
+
+    def commit(self, intent):
+        if (not intent["ref"].startswith("refs/aa2/") or ".." in intent["ref"]
+                or any(not oid or any(c not in "0123456789abcdef" for c in oid)
+                       for oid in [intent["tree"], *intent["parents"]])):
+            raise PolicyViolation("Candidate commit intent must use private refs and exact Git object identities")
+        env = {**git_environment(), "GIT_AUTHOR_DATE": intent["date"], "GIT_COMMITTER_DATE": intent["date"]}
+        args = ["-c", "user.name=aa2", "-c", "user.email=aa2@localhost", "commit-tree", intent["tree"]]
+        for parent in intent["parents"]:
+            args += ["-p", parent]
+        commit = self.run(*args, raw=intent["message"].encode(), env=env).decode().strip()
+        if self.tree(commit) != intent["tree"]:
+            raise StateConflict("Candidate commit tree differs from intent")
+        parents = self.run("rev-list", "--parents", "-n", "1", commit).decode().split()[1:]
+        if parents != intent["parents"]:
+            raise StateConflict("Candidate commit parents differ from intent")
+        current = self.run("for-each-ref", "--format=%(objectname)", intent["ref"]).decode().strip()
+        if current == commit:
+            return commit  # Git succeeded before the durable consumer recorded it.
+        if current != intent["before"]:
+            raise StateConflict("Candidate ref has an unknown third postimage; preserve it")
+        self.run("update-ref", intent["ref"], commit, current or "0" * len(commit))
+        return commit
 
 
 class WorkspaceManager:
