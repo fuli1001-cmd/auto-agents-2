@@ -83,7 +83,7 @@ async def test_resolver_failure_preserves_refusal_or_returns_to_research(tmp_pat
     from auto_agents_2.research_acquisition import CURRENT, ResearchRecoveryDocument
 
     class ResearchAgent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "provider_research":
                 self.calls.append((stage, fresh))
                 if status == 503 and "controller_research_acquisition" in context:
@@ -96,7 +96,7 @@ async def test_resolver_failure_preserves_refusal_or_returns_to_research(tmp_pat
                             "missing_information": ["Working approved resolver route or supplied authoritative material"]})
                 return DocumentResult(summary="research", document="# Research\nRetain candidate.",
                     sources=[SourceEvidence(url="https://docs.example/reference", claim="fixture")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     monkeypatch.setattr("auto_agents_2.network.PublicHTTPTransport", lambda **kwargs: httpx.MockTransport(
         lambda request: httpx.Response(status, text="EXAMPLE_NOT_A_SUCCESS")))

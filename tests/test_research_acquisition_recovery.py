@@ -148,7 +148,7 @@ class RecoveryAgent(ApprovingAgent):
         self.mode = mode
         self.contexts = []
 
-    async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+    async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
         if stage == "provider_research":
             self.authors += 1
             if self.authors == 1:
@@ -189,7 +189,7 @@ class RecoveryAgent(ApprovingAgent):
             return authority_review(context)
         if stage == "design":
             raise asyncio.CancelledError()
-        return await super().invoke(stage, context, schema, work, rid, operation, fresh)
+        return await super()._respond(stage, context, schema, work, rid, operation, fresh)
 
 
 def scenario(tmp_path, monkeypatch, mode="alternative"):
@@ -219,12 +219,18 @@ async def test_source_failure_returns_to_research_and_requires_independent_accep
     pointer = workflow.store.get(rid, CURRENT)
     record = workflow.store.get(rid, pointer["key"])
     assert len(record["claims"]) == 2 and len({row["id"] for row in record["claims"]}) == 2
-    assert record["claims"] == claim_rows(publication().model_dump())
+    original = workflow.artifacts.json(record["original_candidate"])
+    assert original["output_protocol"] == "workspace-files-v1"
+    assert original["sources"] == publication().model_dump()["sources"]
+    assert workflow.artifacts.read(original["document_refs"][0]["object"]) == publication().document
+    assert record["claims"] == claim_rows(original)
     assert len(record["attempts"]) == 1 and record["completed"]["review_key"]
     assert workflow.store.get(rid, "provider_research")["acquisition_resolution"]["status"] == "ready"
     assert workflow.authority.accepted(rid, "provider_research", workflow.store.get(rid, "provider_research"))
     history = workflow.store.get(rid, "recovery/gate-history/0")
-    assert history["checkpoints"]["candidate/provider_research"]["document"] == publication().model_dump()
+    archived = history["checkpoints"]["candidate/provider_research"]
+    assert archived["document"] == original
+    assert archived["candidate"]["seal"] == original["document_refs"][0]["seal"]
     permit = workflow.store.get(rid, history["pending"]["permit"])
     assert permit["phase"] == "completed" and permit["outcome"]["status"] == "gate_reset"
 
@@ -332,15 +338,15 @@ def test_historical_claim_is_not_a_current_source_dispute_target():
 @pytest.mark.parametrize("window", ["before", "after"])
 async def test_acceptance_and_episode_completion_are_atomic_on_resume(tmp_path, monkeypatch, window):
     workflow, agent, request = scenario(tmp_path, monkeypatch)
-    checkpoints = workflow.store.checkpoints
-    def interrupt(rid, updates, **kwargs):
+    publish = workflow.store.publish_candidate_stage
+    def interrupt(rid, owner, pending, candidate, sources, updates):
         if "provider_research" in updates and any(value.get("completed") for key, value in updates.items()
                                                   if key.startswith(PREFIX)):
             if window == "after":
-                checkpoints(rid, updates, **kwargs)
+                publish(rid, owner, pending, candidate, sources, updates)
             raise asyncio.CancelledError()
-        return checkpoints(rid, updates, **kwargs)
-    monkeypatch.setattr(workflow.store, "checkpoints", interrupt)
+        return publish(rid, owner, pending, candidate, sources, updates)
+    monkeypatch.setattr(workflow.store, "publish_candidate_stage", interrupt)
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(str(request))
     rid = workflow.store.current()["id"]
@@ -353,15 +359,14 @@ async def test_acceptance_and_episode_completion_are_atomic_on_resume(tmp_path, 
         await resumed.start()
     assert agent.authors == 2 and not ResearchAcquisitionRecovery(resumed).active(rid)
     assert bool(resumed.store.get(rid, "provider_research"))
-    if window == "after":
-        assert agent.reviews == before_reviews
+    assert agent.reviews == before_reviews
 
 
 async def test_changed_acquisition_ledger_cannot_reuse_a_stale_approval(tmp_path, monkeypatch):
     workflow, agent, request = scenario(tmp_path, monkeypatch)
     invoke = agent.invoke
-    async def changed(stage, context, schema, work, rid, operation, fresh=False):
-        response = await invoke(stage, context, schema, work, rid, operation, fresh)
+    async def changed(stage, context, schema, work, rid, operation, fresh=False, *, access=None):
+        response = await invoke(stage, context, schema, work, rid, operation, fresh, access=access)
         if context.get("review_kind") == "research":
             record = ResearchAcquisitionRecovery(workflow).active(rid)
             workflow.store.checkpoint(rid, PREFIX + record["id"], {**record,
@@ -404,8 +409,11 @@ async def test_later_timeout_does_not_erase_a_refusal_or_its_attempt(tmp_path, m
         await ResearchService(None).verify(publication().sources)
     recovery.observe(rid, publication(), observed.value)
     assert recovery.active(rid) and agent.authors == 1
-    identity = digest([rid, 0, recovery.binding(rid), publication().model_dump()])
-    attempts = workflow.store.get(rid, PREFIX + identity)["attempts"]
+    record = recovery.episode(rid)
+    original = workflow.artifacts.json(record["original_candidate"])
+    assert original["sources"] == publication().model_dump()["sources"]
+    assert workflow.artifacts.read(original["document_refs"][0]["object"]) == publication().document
+    attempts = record["attempts"]
     assert len(attempts) == 2 and len({row["id"] for row in attempts}) == 2
     assert [row["observations"][0]["failure"]["classification"] for row in attempts] == ["permission", "network"]
 
@@ -414,8 +422,8 @@ async def test_new_observed_final_authority_is_new_evidence_even_with_identical_
     workflow, agent, request = scenario(tmp_path, monkeypatch, "review_repeat")
     captures = []
     invoke = agent.invoke
-    async def independent_source(stage, context, schema, work, rid, operation, fresh=False):
-        document = await invoke(stage, context, schema, work, rid, operation, fresh)
+    async def independent_source(stage, context, schema, work, rid, operation, fresh=False, *, access=None):
+        document = await invoke(stage, context, schema, work, rid, operation, fresh, access=access)
         if stage == "provider_research" and agent.authors >= 3:
             document.sources[0].url = "https://official.example.test/reference"
         return document

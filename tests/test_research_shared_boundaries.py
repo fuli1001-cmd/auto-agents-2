@@ -379,6 +379,7 @@ async def test_global_exception_durably_keeps_separate_refusal_fact(tmp_path, mo
 async def test_engine_cancel_records_refusal_without_replan_or_retry(tmp_path, monkeypatch, recording_failure):
     import json
 
+    from research_fixture_sync import capture_started
     from test_decisions import ApprovingAgent
     from test_workflow import engine
 
@@ -386,11 +387,11 @@ async def test_engine_cancel_records_refusal_without_replan_or_retry(tmp_path, m
     from auto_agents_2.research_acquisition import PREFIX, ResearchAcquisitionRecovery
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "provider_research":
                 return DocumentResult(summary="Fixture", document="Preserve fact",
                                       sources=[SourceEvidence(url=URL, claim="Fixture")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh=fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh=fresh)
 
     project = tmp_path / "project"
     project.mkdir()
@@ -428,7 +429,7 @@ async def test_engine_cancel_records_refusal_without_replan_or_retry(tmp_path, m
     before = asyncio.all_tasks()
     task = asyncio.create_task(workflow.start(str(request)))
     try:
-        await asyncio.wait_for(seen.wait(), 5)
+        await capture_started(task, seen)
         task.cancel()
         with pytest.raises(asyncio.CancelledError) as control_error:
             await asyncio.wait_for(task, 5)

@@ -308,12 +308,13 @@ async def legacy_cache_engine(tmp_path, monkeypatch):
     from test_research_prerequisite_wait import paused_engine
 
     from auto_agents_2.research import ResearchService
-    workflow, agent, rid, state, questions = await paused_engine(tmp_path, monkeypatch, normal=True)
+    workflow, agent, rid, state, questions = await paused_engine(tmp_path, monkeypatch, normal=True, legacy_candidate=True)
     original_question = copy.deepcopy(questions[0])
     wait = workflow.store.get(rid, WAIT)
     pointer = workflow.store.get(rid, CURRENT)
     record = workflow.store.get(rid, pointer["key"])
     document = workflow.store.get(rid, "candidate/provider_research")["document"]
+    assert "output_protocol" not in document and isinstance(document["document"], str)
     # A private fixture with authentic v1-shaped events and a retained capture.
     record["version"] = 1
     record.pop("document_ledger_version", None)
@@ -384,15 +385,25 @@ async def test_typed_research_rejection_reuses_completed_review_after_recording_
     workflow.store.checkpoints(rid, {pointer["key"]: record, "candidate/provider_research": {"document": document}})
     original_invoke = agent.invoke
     reviews, authors = [], []
-    async def typed_rejection(stage, context, schema, work, run_id, operation, fresh=False):
+    async def typed_rejection(stage, context, schema, work, run_id, operation, fresh=False, *, access=None):
         if stage == "provider_research":
             authors.append(operation)
-            return schema.model_validate({**document, "document": document["document"] + "\nCorrected fixture source version."})
+            proposal = {**document, "document": document["document"] + "\nCorrected fixture source version."}
+            if access is not None and access.mode == "candidate_write":
+                path = work / "docs/aa2/provider_research.md"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(proposal["document"])
+                writer = agent.direct_engine.authoring.candidates.record(access.candidate)["writer"]
+                agent.direct_engine.store.checkpoint(run_id, "candidate-cleanup/" + writer["attempt"], {
+                    "version": 1, "status": "cleaned", "attempt": writer["attempt"],
+                    "supervisor": "controlled-legacy-research-fixture", "lease": access.lease})
+                return schema.model_validate({k: v for k, v in proposal.items() if k in schema.model_fields})
+            return schema.model_validate(proposal)
         if context.get("review_kind") == "research":
             reviews.append(operation)
             return schema.model_validate(authority_review(context, approved=bool(authors),
                 summary="Fixture source version must be corrected from retained evidence").model_dump())
-        return await original_invoke(stage, context, schema, work, run_id, operation, fresh=fresh)
+        return await original_invoke(stage, context, schema, work, run_id, operation, fresh=fresh, access=access)
     monkeypatch.setattr(agent, "invoke", typed_rejection)
     restarted = engine(workflow.project, agent)
     restarted.question_handler = forbidden
@@ -427,6 +438,8 @@ async def test_typed_research_rejection_reuses_completed_review_after_recording_
     accepted = await asyncio.wait_for(following.start(stop_after="provider_research"), 20)
     assert accepted["status"] == "PAUSED" and accepted["stage"] == "provider_research"
     assert len(authors) == 1 and len(reviews) == 2
-    assert workflow.store.get(rid, "provider_research")["document"].endswith("Corrected fixture source version.")
+    published = workflow.store.get(rid, "provider_research")
+    assert published["output_protocol"] == "workspace-files-v1" and "document" not in published
+    assert following.authority.document_text(published["document_refs"][0]).endswith("Corrected fixture source version.")
     assert workflow.store.get(rid, pointer["key"])["attempts"] == record["attempts"]
     assert workflow.store.question(question["id"]) == question and state["requests"] == requests

@@ -172,7 +172,8 @@ class WorkflowEngine:
         self.sandbox = sandbox or SandboxRunner(self.store.root, cfg.sandbox_binary)
         self.agent = agent or ProviderRouter(self.config, self.store, self.sandbox)
         self.artifacts = ArtifactStore(self.store.root)
-        self.approvals = PrototypeApprovals(self.store, self.artifacts)
+        self.approvals = PrototypeApprovals(self.store, self.artifacts,
+                                            document_reader=lambda value: self.authority.document_text(value))
         self.workspaces = WorkspaceManager(self.project)
         self.contexts = ContextBuilder(self.config.load().sensitive_paths)
         self.patch_repair = PatchRepairService(self)
@@ -1123,7 +1124,8 @@ class WorkflowEngine:
         actions = context.get("prototype", {}).get("browser_actions", [])
         visual = UIDesign(self.store, self.artifacts).context(rid, spec, controlled["prototype_requirement_source"])
         basis = review_basis(controlled["prototype_requirement_source"], spec,
-                             prototype_identity(work, actions), context.get("browser_evidence", []), visual.get("ui_design"))
+                             prototype_identity(work, actions), context.get("browser_evidence", []), visual.get("ui_design"),
+                             document_reader=self.authority.document_text)
         rendered = self._prototype_reentry_context(rid, work, {
             **context, **controlled, **visual, "specification": spec, "prototype_review_basis": basis}, review=True)
         from .prototype_reading import KEY, reading_contract
@@ -1178,12 +1180,14 @@ class WorkflowEngine:
         if stage == "provider_research":
             # Refresh only at a new logical call. ProposalRecovery keeps this input frozen.
             context = {**context, "submitted_answers": self.store.submitted_answers(rid),
-                       "controller_research_output": research_output_contract()}
+                       "controller_research_output": research_output_contract(
+                           "workspace-files-v1" if workspace_access is not None and workspace_access.candidate else None)}
             acquisition = ResearchAcquisitionRecovery(self).context(rid)
             if acquisition:
                 context[RESEARCH_ACQUISITION_CONTEXT] = acquisition
         elif stage == "review" and context.get("review_kind") == "research":
-            context = {**context, "controller_research_output": research_output_contract()}
+            context = {**context, "controller_research_output": research_output_contract(
+                context.get("research", {}).get("output_protocol"))}
         purpose = context.get("review_kind", "implementation") if stage == "review" else stage
         if purpose in UI_PURPOSES and not (stage == "review" and purpose == "prototype"):
             spec = self.store.get(rid, "clarify", {})
@@ -1906,6 +1910,8 @@ class WorkflowEngine:
                 if result is None:
                     result = await self._candidate_intake(rid, work, context)
                 if result.questions:
+                    if getattr(result, "output_protocol", None) == "workspace-files-v1":
+                        self._require_intake_binding(rid, self.store.get(rid, "candidate/clarify"))
                     question_key = reentry.question_prefix if turn == 0 and reentry.question_prefix else f"clarify/{turn}"
                     response = await self._questions(rid, question_key, result.questions, digest(result.model_dump()))
                     if getattr(result, "output_protocol", None) == "workspace-files-v1":
@@ -2058,6 +2064,12 @@ class WorkflowEngine:
                 else:
                     recovery.prepare(rid)
             if cached:
+                if stage == "provider_research" and cached.get("output_protocol") == "workspace-files-v1":
+                    context[stage] = await self._candidate_research(rid, work, context)
+                    if stage == stop_after:
+                        self.store.update(rid, status="PAUSED", stage=stage, pause_reason="requested_stage_boundary")
+                        return self.store.run(rid)
+                    continue
                 if cached.get("output_protocol") == "workspace-files-v1" and stage in {"design", "plan"}:
                     if stage == "design":
                         cached = await self._candidate_design(rid, work, context)
@@ -2133,6 +2145,14 @@ class WorkflowEngine:
                     context["prototype_approval"] = await self._ensure_prototype_approval(rid, work, reused)
                     self.store.checkpoint(rid, stage, reused)
                     context[stage] = reused
+                    continue
+            if stage == "provider_research":
+                pending_research = self.store.get(rid, "candidate/provider_research", {})
+                if pending_research.get("output_protocol") == "workspace-files-v1" or not pending_research.get("document"):
+                    context[stage] = await self._candidate_research(rid, work, context)
+                    if stage == stop_after:
+                        self.store.update(rid, status="PAUSED", stage=stage, pause_reason="requested_stage_boundary")
+                        return self.store.run(rid)
                     continue
             if stage == "design" and not self.store.get(rid, "candidate/design", {}).get("document"):
                 stage_data = await self._candidate_design(rid, work, context)
@@ -2960,6 +2980,147 @@ class WorkflowEngine:
                 raise StateConflict("Accepted specification checkout changed") from exc
             if actual != expected or not self.workspaces.is_ancestor(pending["commit"], git(integration, "rev-parse", "HEAD")):
                 raise StateConflict("Accepted specification checkout changed; preserve user edits")
+
+    async def _candidate_research(self, rid, integration, context):
+        from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
+        from .models import DocumentMetadata
+        from .research_acquisition import ResearchRecoveryMetadata
+        candidates, key = self.authoring.candidates, "candidate/provider_research"
+        recovery = ResearchAcquisitionRecovery(self)
+        pending = self.store.get(rid, key, {})
+        sources = self.authority.identity(rid)
+        upstream = {name: sources[name] for name in ("capture", "clarify", "clarify_context", "authority/submitted-answers")}
+        parent, followup = None, 0
+        if pending.get("phase") == "answered":
+            if pending.get("followup", 0) >= 1:
+                raise StateConflict("Research still has unresolved product questions; retain both author candidates")
+            if (pending["base"] != git(integration, "rev-parse", "HEAD")
+                    or pending["baseline_hash"] != tree_hash(integration)
+                    or any(pending["upstream_sources"][name] != upstream[name] for name in upstream if name != "authority/submitted-answers")):
+                raise StateConflict("Research inputs changed beyond the answered product question")
+            self.store.checkpoint(rid, "candidate/research-history/" + digest(pending), pending)
+            parent, followup, context = pending["candidate"], 1, pending["followup_context"]
+            pending = {}
+        if not pending:
+            recovery.prepare(rid)
+            base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/research", "aa2: accepted research inputs")
+            sequence = self.store.get(rid, "author-sequence/provider_research", 0) + 1
+            spec = CandidateSpec(run=rid, operation="provider_research", stage="provider_research",
+                purpose="research_recovery" if recovery.active(rid) else "research", generation=sequence,
+                allowed_paths=["docs/aa2/provider_research.md"], sensitive_paths=self.config.load().sensitive_paths,
+                contracts={"authority": digest(sources)})
+            pending = {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
+                "baseline_hash": tree_hash(integration), "integration": str(integration), "request": context,
+                "authority_sources": sources, "upstream_sources": upstream, "parent": parent, "followup": followup}
+            self.store.checkpoints(rid, {key: pending, "author-sequence/provider_research": sequence})
+        if (pending.get("output_protocol") != "workspace-files-v1" or pending.get("upstream_sources") != upstream
+                or not pending.get("integrated") and pending.get("authority_sources") != sources):
+            raise StateConflict("Research authority, specification or submitted answers changed; preserve its report")
+        schema = ResearchRecoveryMetadata if pending["spec"]["purpose"] == "research_recovery" else DocumentMetadata
+        if not pending.get("document"):
+            outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"], pending["request"],
+                parent=CandidateRef.model_validate(pending["parent"]) if pending.get("parent") else None)
+            ref = outcome.candidate_ref
+            report_path = "docs/aa2/provider_research.md"
+            has_report = report_path in candidates.verify_seal(ref, ref.seal).entries
+            document = outcome.metadata.model_copy(update={"output_protocol": "workspace-files-v1",
+                "document_refs": [candidates.document(ref, report_path).model_dump()] if has_report else []})
+            # Acquisition journals call this metadata slot 'document'. It holds
+            # source references and sources, never a second report body.
+            pending.update(candidate=ref.model_dump(), document=document.model_dump(), phase="sealed")
+            self.store.checkpoint(rid, key, pending)
+        ref = CandidateRef.model_validate(pending["candidate"])
+        document = schema.model_validate(pending["document"])
+        validate_research_output(document.model_dump())
+        data, work = candidates.record(ref), Path(ref.source)
+        candidates.verify_seal(ref, ref.seal)
+        if pending.get("integrated"):
+            if recovery.active(rid):
+                raise StateConflict("Accepted research cache cannot complete a different active acquisition episode")
+            accepted = self.store.get(rid, "provider_research")
+            if (not accepted or {k: v for k, v in accepted.items() if k != "verified_sources"} != document.model_dump()
+                    or not self.authority.accepted(rid, "provider_research", accepted)):
+                raise StateConflict("Research cache lost its exact independently accepted report")
+            from .safe_files import read_regular
+            expected = self.artifacts.bytes(document.document_refs[0]["object"])
+            try:
+                actual = read_regular(integration / "docs/aa2/provider_research.md", len(expected))
+            except (OSError, ValueError) as exc:
+                raise StateConflict("Accepted research report checkout changed") from exc
+            if actual != expected:
+                raise StateConflict("Accepted research report checkout changed")
+            if (self.authority.author_scope(rid, "provider_research")["correction"]
+                    or PlanReviewRecovery(self).requires_research_review(rid)):
+                with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+                    review = await self._review_research(rid, work, accepted, accepted.get("verified_sources", []), candidate=ref)
+                    updates = {"provider_research": accepted,
+                        **PlanReviewRecovery(self).accept_research(rid, accepted, review)}
+                    receipt = {"version": 1, "candidate": ref.model_dump(), "review": review.model_dump(),
+                               "authority_sources": sources, "artifact_hash": digest(accepted)}
+                    updates["candidate/research-reaudit/" + digest(receipt)] = receipt
+                    self.store.publish_candidate_stage(rid, "provider_research", pending, candidates.record(ref), sources, updates)
+            return accepted
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            if data["status"] == "AUTHOR_SEALED":
+                candidates.precheck(ref)
+            if candidates.record(ref)["status"] == "PRECHECKED":
+                await self.authoring.review_protection(ref, pending["request"])
+            if self.authority.identity(rid) != pending["authority_sources"]:
+                raise StateConflict("Research authority changed while its author was running")
+            recovery.validate(rid, document)
+            if document.questions:
+                answer = await self._questions(rid, "provider_research", document.questions, digest(document.model_dump()))
+                pending.update(phase="answered", followup_context={**pending["request"], "provider_research_answer": answer,
+                    "previous_research": document.model_dump(), "submitted_answers": self.store.submitted_answers(rid)})
+                self.store.checkpoint(rid, key, pending)
+                return await self._candidate_research(rid, integration, context)
+            recovery.prepare_wait(rid)
+            recovery.validate(rid, document)
+            if getattr(document, "acquisition_resolution", None) and document.acquisition_resolution.status == "blocked":
+                recovery.block(rid, "Research could not find a useful permitted continuation.", document.model_dump())
+            if "retrieved" not in pending:
+                if self.authority.identity(rid) != pending["authority_sources"]:
+                    raise StateConflict("Research authority changed before acquisition")
+                service = self._research_service(rid)
+                service.document_authorizations = tuple(self.config.load().research_document_authorizations)
+                dispatch = recovery.dispatch_binding(rid, document)
+                service.ledger = recovery.begin(rid, document, dispatch)
+                try:
+                    retrieved = await service.verify(document.sources)
+                except BaseException as exc:
+                    exc.acquisition_dispatch = dispatch
+                    recording_error = getattr(exc, "acquisition_document_recording_error", None)
+                    if recording_error is not None:
+                        recovery.recording_failed(rid, document, exc, recording_error)
+                    try:
+                        recovery.observe(rid, document, exc, control=not isinstance(exc, Exception))
+                    except (Replan, HumanIntervention) as observation_error:
+                        if isinstance(exc, Exception):
+                            raise
+                        recovery.recording_failed(rid, document, exc, observation_error)
+                    except Exception as observation_error:
+                        recovery.recording_failed(rid, document, exc, observation_error)
+                    raise
+                pending["retrieved"] = retrieved
+                self.store.checkpoint(rid, key, pending)
+            if self.authority.identity(rid) != pending["authority_sources"]:
+                raise StateConflict("Research authority changed during acquisition")
+            retrieved = pending["retrieved"]
+            review = await self._review_research(rid, work, document.model_dump(), retrieved, candidate=ref)
+            candidates.verify_seal(ref, ref.seal)
+            stage_data = {**document.model_dump(), "verified_sources": [{k: v for k, v in row.items() if k != "excerpt"}
+                                                                      for row in retrieved]}
+            updates = {"provider_research": stage_data, **PlanReviewRecovery(self).accept_research(rid, stage_data, review),
+                       **recovery.acceptance(rid, document.model_dump(), review, retrieved)}
+            if not candidates.record(ref).get("acceptance"):
+                candidates.retain_gate(ref, "research_review", [self.artifacts.put(review.model_dump(), "review"),
+                    self.artifacts.put(retrieved, "research_retrieval_set")], passed=True)
+                candidates.accept(ref, stage_data)
+            commit = self.workspaces.accept_candidate(candidates, ref, candidates.record(ref)["acceptance"], "aa2: accepted research")
+            self.workspaces.handoff_candidate(candidates, ref, integration)
+            updates[key] = {**pending, "commit": commit, "review": review.model_dump(), "integrated": True}
+            self.store.publish_candidate_stage(rid, "provider_research", pending, candidates.record(ref), sources, updates)
+            return stage_data
 
     async def _candidate_design(self, rid, integration, context):
         from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, source_identity_scope
@@ -4318,14 +4479,18 @@ class WorkflowEngine:
             options["excluded_hosts"] = excluded
         return ResearchService(self.artifacts, **options)
 
-    async def _review_research(self, rid, work, document, retrieved):
+    async def _review_research(self, rid, work, document, retrieved, *, candidate=None):
+        from .candidate_workspace import WorkspaceAccess
         recovery = ResearchAcquisitionRecovery(self)
         recovery.validate_retrieved(rid, document, retrieved)
         acquisition = recovery.context(rid)
         review = await self._invoke("review", {"review_kind": "research", "research": document,
             "retrieved_sources": retrieved,
             **({RESEARCH_ACQUISITION_CONTEXT: acquisition} if acquisition else {})}, ReviewResult,
-                                    work, rid, PlanReviewRecovery(self).research_operation(rid), fresh=True)
+                                    work, rid, PlanReviewRecovery(self).research_operation(rid), fresh=True,
+                                    **({"interactive_retry": False, "workspace_access": WorkspaceAccess(mode="read_only",
+                                        purpose="research_review", candidate=candidate, input_seal=candidate.seal)}
+                                       if candidate else {}))
         if not review.approved:
             recovery.reject_review(rid, document, retrieved, review)
             raise Replan("provider_research", review.summary)

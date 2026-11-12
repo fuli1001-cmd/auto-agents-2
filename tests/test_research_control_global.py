@@ -17,15 +17,16 @@ SIBLING_URL = "https://sibling.example/ref"
 @pytest.mark.parametrize("kind", [StateConflict, RuntimeError, AA2Error])
 @pytest.mark.parametrize("refusal", [False, True])
 async def test_observed_global_failure_survives_later_cancel_and_network_yes(tmp_path, monkeypatch, refusal, kind):
+    from research_fixture_sync import capture_started
     from test_decisions import ApprovingAgent
     from test_workflow import engine
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "provider_research":
                 return DocumentResult(summary="Fixture", document="Preserve fixture facts",
                     sources=[SourceEvidence(url=url, claim="Fixture") for url in (GLOBAL_URL, SIBLING_URL)])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh=fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh=fresh)
 
     observed, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     failure = kind("Fixture original controller inconsistency")
@@ -58,7 +59,7 @@ async def test_observed_global_failure_survives_later_cancel_and_network_yes(tmp
     try:
         # Real verify has observed the global failure and cancelled its sibling.
         # A later caller cancellation is delayed by joined until cleanup drains.
-        await asyncio.wait_for(cleaning.wait(), 5)
+        await capture_started(task, cleaning)
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done()

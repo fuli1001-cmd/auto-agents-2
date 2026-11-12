@@ -34,6 +34,36 @@ class WorkflowAuthority:
     def identity(self, rid):
         return source_identity(lambda name: self.store.authority_get(rid, name))
 
+    def document_text(self, value):
+        """Read exact sealed quotation bytes while retaining their original source role."""
+        from pathlib import Path
+
+        from .candidate_workspace import DocumentRef, SourceSeal, canonical
+        from .readview import sensitive
+        try:
+            ref = DocumentRef.model_validate(value)
+            canonical(ref.path)
+            if sensitive(Path(ref.path), self.engine.config.load().sensitive_paths):
+                raise ValueError("Document path is not admitted")
+            seal = SourceSeal.model_validate(self.engine.artifacts.json(ref.seal))
+            source = Path(seal.source)
+            run_id = source.parent.parent.name
+            owned = self.store.get(run_id, "workspace-candidate/" + seal.candidate, {})
+            entry = seal.entries.get(ref.path, {})
+            if (source.name != "source" or source.parent.name != seal.candidate
+                    or owned.get("protocol") != "workspace-files-v1" or owned.get("version") != 1
+                    or owned.get("ref", {}).get("id") != seal.candidate
+                    or owned.get("spec", {}).get("run") != run_id or ref.seal not in owned.get("seals", [])
+                    or entry.get("kind") != "file" or entry.get("object") != ref.object
+                    or entry.get("hash") != ref.object.get("hash")):
+                raise ValueError("Document object/seal ownership mismatch")
+            raw = self.engine.artifacts.bytes(ref.object)
+            if len(raw) != ref.object.get("bytes"):
+                raise ValueError("Document byte count changed")
+            return raw.decode("utf-8")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StateConflict("Review document reference is unavailable, unowned or changed; preserve its original evidence") from exc
+
     def author_scope(self, rid, stage):
         correction = self.store.get(rid, "authority/correction")
         return {"version": 1, "owner": stage,
@@ -97,7 +127,8 @@ class WorkflowAuthority:
             accepted_plan=self.store.get(rid, "plan"), design_adoptions=choices,
             source_hash=tree_hash(work), source_identity=self.identity(rid),
             submitted_answers=self.store.submitted_answers(rid),
-            correction=self.store.get(rid, "authority/correction"), revision=revision)
+            correction=self.store.get(rid, "authority/correction"), revision=revision,
+            document_reader=self.document_text)
         from .review_reading import reading_contract
         context = {**context, "controller_review_basis": basis}
         # A new disclosed reading contract changes only this review request. Old

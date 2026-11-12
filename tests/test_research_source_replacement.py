@@ -74,9 +74,11 @@ def source_case(project, *, workflow=None, shared_hold=False):
     if shared_hold:
         failure = {"code": "RESEARCH_RESOLVER_UNAVAILABLE", "classification": "unknown", "automatic": False,
                    "diagnostic": {"operation": "research_resolver", "connection_context_uncertain": True}}
-    episode = {"version": 1, "id": digest("fixture-episode"), "original_candidate": artifacts.put(original),
+    episode = {"version": 1, "id": digest("fixture-episode"),
+               "original_candidate": artifacts.put(original, "research-acquisition-candidate"),
                "binding": {name: digest(store.get(rid, name)) for name in ("capture", "clarify")},
                "claims": claim_rows(original), "attempts": [{"id": "EXAMPLE_LEGACY_ATTEMPT",
+                   "generation": 3, "candidate_hash": digest(original),
                    "sources": original["sources"], "observations": [{"url": OLD, "status": "failed", "failure": failure}]}]}
     fault = {"route": "human", "phase": "provider_research", "reason_code": failure["code"],
              "human_requirement": {"kind": "external_input", "reason": "Original refusal", "action": "Preserve it",
@@ -84,6 +86,8 @@ def source_case(project, *, workflow=None, shared_hold=False):
     store.checkpoints(rid, {PREFIX + episode["id"]: episode,
                            ACQUISITION: {"id": episode["id"], "key": PREFIX + episode["id"]},
                            "recovery/current-fault": fault})
+    store.event(rid, "research.acquisition_failed", {"episode_id": episode["id"], "attempt": 1,
+                "observations": episode["attempts"][0]["observations"]})
     question = store.request(rid, "prerequisite/fixture-source/4", "Original unanswered refusal", digest(fault))
     store.update(rid, status="WAITING_USER", stage="provider_research", replans=3)
     recovery = ResearchAcquisitionRecovery(workflow or SimpleNamespace(store=store, artifacts=artifacts))
@@ -390,8 +394,9 @@ async def test_synthetic_independent_review_requires_every_original_requirement_
 
     class EvidenceOnlyFixture(ApprovingAgent):
         # A deliberately fake no-tool reviewer, not evidence about a native CLI.
-        async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+        async def invoke(self, stage, context, schema, work, rid, operation, fresh=False, *, access=None):
             assert stage == "review" and context["review_kind"] == "research" and fresh
+            assert access is None or access.mode == "read_only"
             replacement = context["controller_research_acquisition"]["source_replacement"]
             assert len(replacement["requirement_assessment"]) == 2
             criteria = [row for row in context["controller_review_basis"]["criteria"]

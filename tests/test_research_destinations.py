@@ -550,7 +550,7 @@ async def blocked_grant_workflow(tmp_path, monkeypatch, *, still_blocked=False):
         def __init__(self):
             super().__init__()
             self.authors = self.reviews = 0
-        async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+        async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
             if stage == "provider_research":
                 self.authors += 1
                 source = SourceEvidence(url=target, claim="Original required fixture fact")
@@ -571,7 +571,7 @@ async def blocked_grant_workflow(tmp_path, monkeypatch, *, still_blocked=False):
                 return authority_review(context)
             if stage == "design":
                 raise asyncio.CancelledError()
-            return await super().invoke(stage, context, schema, work, rid, operation, fresh)
+            return await super()._respond(stage, context, schema, work, rid, operation, fresh)
     connections = []
     async def resolve(host, port, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.8", port))]

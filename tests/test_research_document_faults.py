@@ -228,7 +228,7 @@ async def test_document_http_failure_keeps_original_claims_and_agent_blocks_nece
     )
 
     class ResearchAgent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "provider_research":
                 self.calls.append((stage, fresh))
                 if CONTEXT in context:
@@ -242,7 +242,7 @@ async def test_document_http_failure_keeps_original_claims_and_agent_blocks_nece
                             "missing_information": ["Authoritative material for the original required fact"]})
                 return DocumentResult(summary="research", document="# Research\nRetain candidate.",
                     sources=[SourceEvidence(url=URL, claim="fixture")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     requests = []
     def respond(request):

@@ -22,7 +22,7 @@ from auto_agents_2.errors import (
     preserve_http_connection_failure,
 )
 from auto_agents_2.faults import HumanIntervention, StateConflict
-from auto_agents_2.models import DocumentResult, SourceEvidence
+from auto_agents_2.models import DocumentMetadata, DocumentResult, SourceEvidence
 from auto_agents_2.research import ResearchService
 from auto_agents_2.research_acquisition import (
     CONSUMED,
@@ -324,10 +324,10 @@ class FirstSuccessAgent(ApprovingAgent):
         super().__init__()
         self.authors = self.reviews = 0
 
-    async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+    async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
         if stage == "provider_research":
             self.authors += 1
-            assert schema is DocumentResult and CONTEXT not in context
+            assert schema is DocumentMetadata and CONTEXT not in context
             return publication()
         if context.get("review_kind") == "research":
             self.reviews += 1
@@ -335,10 +335,10 @@ class FirstSuccessAgent(ApprovingAgent):
             return authority_review(context)
         if stage == "design":
             raise asyncio.CancelledError()
-        return await super().invoke(stage, context, schema, work, rid, operation, fresh)
+        return await super()._respond(stage, context, schema, work, rid, operation, fresh)
 
 
-async def test_first_all_success_keeps_original_schema_author_count_and_review(tmp_path, monkeypatch):
+async def test_first_all_success_uses_normal_metadata_and_preserves_author_count_and_review(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     request = tmp_path / "request.md"
@@ -358,6 +358,9 @@ async def test_first_all_success_keeps_original_schema_author_count_and_review(t
     record = ResearchAcquisitionRecovery(workflow).episode(rid)
     assert record["completed"]["mode"] == "initial_collection"
     assert "acquisition_resolution" not in workflow.store.get(rid, "provider_research")
+    published = workflow.store.get(rid, "provider_research")
+    assert "document" not in published and "files" not in published
+    assert workflow.artifacts.read(published["document_refs"][0]["object"]) == publication().document
     assert workflow.authority.accepted(rid, "provider_research", workflow.store.get(rid, "provider_research"))
 
 
@@ -508,7 +511,7 @@ class OriginBoundaryAgent(ApprovingAgent):
         self.document = document
         self.authors = self.reviews = 0
 
-    async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+    async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
         if stage == "provider_research":
             self.authors += 1
             if self.authors == 1:
@@ -527,7 +530,7 @@ class OriginBoundaryAgent(ApprovingAgent):
             return authority_review(context)
         if stage == "design":
             raise asyncio.CancelledError()
-        return await super().invoke(stage, context, schema, work, rid, operation, fresh)
+        return await super()._respond(stage, context, schema, work, rid, operation, fresh)
 
 
 async def test_same_origin_blocked_sibling_reaches_agent_while_independent_files_finish(tmp_path, monkeypatch):

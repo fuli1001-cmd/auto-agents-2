@@ -399,6 +399,37 @@ class Store:
     def checkpoint(self, rid, key, data):
         self.checkpoints(rid, {key: data})
 
+    def _research_publication_guard(self, db, rid, values):
+        from .research_replacement import CURRENT as replacement_key
+        from .research_replacement import current as replacement_current
+        if "provider_research" in values and replacement_key not in values:
+            registered = replacement_current(self, rid, db=db)
+            if registered and registered["phase"] == "pending_review":
+                from .faults import StateConflict
+                raise StateConflict("Pending research replacement publication requires its atomic acceptance receipt")
+        if replacement_key in values:
+            registered = replacement_current(self, rid, db=db)
+            accepted = values[replacement_key]
+            if (not registered or accepted != {**registered, "phase": "accepted", "review_key": accepted.get("review_key"),
+                                                       "review_receipt_hash": accepted.get("review_receipt_hash"),
+                                                       "retrieved_sources_hash": accepted.get("retrieved_sources_hash"),
+                                                       "verified_sources": accepted.get("verified_sources")}
+                    or not accepted.get("review_key") or "provider_research" not in values):
+                from .faults import StateConflict
+                raise StateConflict("Research replacement acceptance lost its exact atomic transition")
+            proof = checkpoint_query_db(db, "SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key=?",
+                                        (rid, accepted["review_key"]), wire_index=0).fetchone()
+            proof = json.loads(proof[0]) if proof else {}
+            proposal = registered["request"]["proposal"]
+            published = values["provider_research"]
+            if (proof.get("owned_candidate") != proposal or not proof.get("review", {}).get("approved")
+                    or digest(proof) != accepted.get("review_receipt_hash")
+                    or proof.get("basis", {}).get("observations", {}).get("retrieved_sources") != accepted.get("retrieved_sources_hash")
+                    or published.get("verified_sources", []) != accepted.get("verified_sources")
+                    or {k: v for k, v in published.items() if k != "verified_sources"} != proposal):
+                from .faults import StateConflict
+                raise StateConflict("Research replacement needs its original owned independent review receipt")
+
     def checkpoints(self, rid, values, *, usage=None, event=None):
         """Publish related phases, round counters and evidence references atomically."""
         with self.connect() as db:
@@ -407,35 +438,7 @@ class Store:
                 provider, attempt, body = usage
                 db.execute("INSERT OR IGNORE INTO usage VALUES(?,?,?,?,?)",
                            (digest([provider, attempt, "invocation"]), rid, provider, attempt, json.dumps(body)))
-            from .research_replacement import CURRENT as replacement_key
-            from .research_replacement import current as replacement_current
-            if "provider_research" in values and replacement_key not in values:
-                registered = replacement_current(self, rid, db=db)
-                if registered and registered["phase"] == "pending_review":
-                    from .faults import StateConflict
-                    raise StateConflict("Pending research replacement publication requires its atomic acceptance receipt")
-            if replacement_key in values:
-                registered = replacement_current(self, rid, db=db)
-                accepted = values[replacement_key]
-                if (not registered or accepted != {**registered, "phase": "accepted", "review_key": accepted.get("review_key"),
-                                                           "review_receipt_hash": accepted.get("review_receipt_hash"),
-                                                           "retrieved_sources_hash": accepted.get("retrieved_sources_hash"),
-                                                           "verified_sources": accepted.get("verified_sources")}
-                        or not accepted.get("review_key") or "provider_research" not in values):
-                    from .faults import StateConflict
-                    raise StateConflict("Research replacement acceptance lost its exact atomic transition")
-                proof = checkpoint_query_db(db, "SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key=?",
-                                            (rid, accepted["review_key"]), wire_index=0).fetchone()
-                proof = json.loads(proof[0]) if proof else {}
-                proposal = registered["request"]["proposal"]
-                published = values["provider_research"]
-                if (proof.get("owned_candidate") != proposal or not proof.get("review", {}).get("approved")
-                        or digest(proof) != accepted.get("review_receipt_hash")
-                        or proof.get("basis", {}).get("observations", {}).get("retrieved_sources") != accepted.get("retrieved_sources_hash")
-                        or published.get("verified_sources", []) != accepted.get("verified_sources")
-                        or {k: v for k, v in published.items() if k != "verified_sources"} != proposal):
-                    from .faults import StateConflict
-                    raise StateConflict("Research replacement needs its original owned independent review receipt")
+            self._research_publication_guard(db, rid, values)
             for key, data in values.items():
                 if key.startswith("rounds/"):
                     existing = checkpoint_query_db(db, 'SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key=?', (rid, key), wire_index=0).fetchone()
@@ -1096,6 +1099,17 @@ class Store:
                     or review.get("review", {}).get("approved") is not True):
                 raise StateConflict("Stage publication lost its exact independent authority review")
             validate_review(review["review"], review["basis"])
+            self._research_publication_guard(db, rid, updates)
+            if owner == "provider_research":
+                from .research_acquisition import PREFIX
+                for key, value in updates.items():
+                    if key.startswith(PREFIX):
+                        previous = get(key)
+                        completed = value.get("completed", {})
+                        if (not previous or value != {**previous, "completed": completed}
+                                or completed.get("candidate_hash") != digest(pending["document"])
+                                or completed.get("review_key") != accepted.get("review_key")):
+                            raise StateConflict("Research acquisition changed before its candidate acceptance")
             if owner == "plan":
                 from .check_production import activation_updates
                 from .config import ConfigStore

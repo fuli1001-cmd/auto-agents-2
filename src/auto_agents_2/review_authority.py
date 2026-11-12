@@ -13,7 +13,7 @@ from pydantic import Field, ValidationError, create_model
 from .contract_reentry import RevisionDisposition
 from .errors import AA2Error, InvalidStructuredResponse
 from .models import Record, ReviewResult
-from .research_contract import RESEARCH_PUBLICATION_RULE
+from .research_contract import RESEARCH_PUBLICATION_RULE, research_publication_rule
 from .util import digest
 
 VERSION = 1
@@ -155,14 +155,19 @@ def candidate_data(kind, context):
     return {name: context[name] for name in names[kind] if name in context}
 
 
-def source_text(value):
+def source_text(value, *, document_reader=None):
     """Readable quotation view; never a structured value or target identity."""
     if isinstance(value, str):
         return value
     if isinstance(value, dict):
-        return "\n".join(source_text(v) for v in value.values())
+        text = "\n".join(source_text(v, document_reader=document_reader) for v in value.values())
+        if document_reader is not None and value.get("output_protocol") == "workspace-files-v1":
+            bodies = [document_reader(ref) for ref in value.get("document_refs", [])]
+            if bodies:
+                text += "\n" + "\n".join(bodies)
+        return text
     if isinstance(value, list):
-        return "\n".join(source_text(v) for v in value)
+        return "\n".join(source_text(v, document_reader=document_reader) for v in value)
     return str(value)
 
 
@@ -242,17 +247,21 @@ def response_contract(criteria, sources, observations, unsupported):
 
 def make_basis(kind, context, *, original, specification, accepted_design=None,
                accepted_plan=None, design_adoptions=None, source_hash="", source_identity=None,
-               correction=None, submitted_answers=(), revision=None):
+               correction=None, submitted_answers=(), revision=None, document_reader=None):
     """All arguments labelled accepted come from controller state, not proposals."""
     if kind not in KINDS:
         raise ValueError("Unregistered authority consumer: " + str(kind))
     owner, statement = KINDS[kind]
+    if kind == "research" and context.get("research", {}).get("output_protocol") == "workspace-files-v1":
+        statement = statement.replace(RESEARCH_PUBLICATION_RULE, research_publication_rule("workspace-files-v1"))
     if correction and correction.get("completed"):
         correction = None
+    def text(value):
+        return source_text(value, document_reader=document_reader)
     sources = {
         "input": {"kind": "submitted_input", "owner": "clarify", "text": original,
                   "authorship": "Not established by a captured file; never claim verbatim personal authorship."},
-        "specification": {"kind": "accepted_interpretation", "owner": "clarify", "text": source_text(specification)},
+        "specification": {"kind": "accepted_interpretation", "owner": "clarify", "text": text(specification)},
     }
     criteria = [{"id": "stage:" + kind, "kind": "controller_rule", "owner": owner,
                  "source": "controller", "statement": statement}]
@@ -269,10 +278,10 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
                          "source": key, "statement": answer["answer"]})
     for requirement in (specification or {}).get("requirements", []):
         criteria.append({"id": "requirement:" + requirement["id"], "kind": "accepted_interpretation",
-                         "owner": "clarify", "source": "specification", "statement": source_text(requirement)})
+                         "owner": "clarify", "source": "specification", "statement": text(requirement)})
     if accepted_design:
         sources["accepted_design"] = {"kind": "accepted_technical_contract", "owner": "design",
-                                      "text": source_text(accepted_design)}
+                                      "text": text(accepted_design)}
         # Legacy architecture remains available, explicitly not original input.
         # New adoptions are the only normative selection from a new design.
         for choice in design_adoptions or []:
@@ -280,19 +289,19 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
                              "owner": "design", "source": "accepted_design", "statement": choice["clause"],
                              "goal_ids": choice["goal_ids"]})
     if accepted_plan:
-        sources["accepted_plan"] = {"kind": "accepted_technical_contract", "owner": "plan", "text": source_text(accepted_plan)}
+        sources["accepted_plan"] = {"kind": "accepted_technical_contract", "owner": "plan", "text": text(accepted_plan)}
         for task in accepted_plan.get("tasks", []):
             criteria.append({"id": "task:" + task["id"], "kind": "accepted_technical_contract",
-                             "owner": "plan", "source": "accepted_plan", "statement": source_text(task)})
+                             "owner": "plan", "source": "accepted_plan", "statement": text(task)})
         for name in ("final_checks", "runtime_prepare", "runtime_probes", "preview"):
             if accepted_plan.get(name):
                 criteria.append({"id": "plan:" + name, "kind": "accepted_technical_contract",
-                                 "owner": "plan", "source": "accepted_plan", "statement": source_text(accepted_plan[name])})
+                                 "owner": "plan", "source": "accepted_plan", "statement": text(accepted_plan[name])})
     candidate = candidate_data(kind, context)
-    sources["candidate"] = {"kind": "proposal", "owner": owner, "text": source_text(candidate)}
+    sources["candidate"] = {"kind": "proposal", "owner": owner, "text": text(candidate)}
     if correction and correction.get("owner") == owner:
         sources["previous_contract"] = {"kind": correction.get("previous_kind", "proposal"), "owner": owner,
-                                        "text": source_text(correction["previous"])}
+                                        "text": text(correction["previous"])}
         for choice in correction.get("retained_choices", []):
             if choice["id"] not in {c["id"] for c in criteria}:
                 criteria.append({**choice, "source": "previous_contract"})

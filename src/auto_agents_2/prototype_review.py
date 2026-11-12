@@ -90,7 +90,7 @@ class InvalidPrototypeReview(InvalidStructuredResponse):
         super().__init__("Prototype review authority validation failed: " + code)
 
 
-def review_basis(source, specification, binding, visuals, ui_design=None):
+def review_basis(source, specification, binding, visuals, ui_design=None, *, document_reader=None):
     """Only controller-owned sources can mint criterion IDs; candidates cannot."""
     criteria = [{"id": "stage:prototype", "origin": "controller_stage", "statement": STAGE_CRITERION}]
     if source["status"] == "available":
@@ -100,8 +100,13 @@ def review_basis(source, specification, binding, visuals, ui_design=None):
         criteria.append({"id": "answer:" + answer["id"], "origin": "submitted_answer",
                          "statement": answer["answer"]})
     # Keep the complete confirmed specification even when old records have no IDs.
-    criteria.append({"id": "specification:document", "origin": "accepted_specification",
-                     "statement": specification.get("document", "")})
+    document = specification.get("document", "")
+    if "output_protocol" in specification:
+        refs = specification.get("document_refs", [])
+        if specification["output_protocol"] != "workspace-files-v1" or document_reader is None or len(refs) != 1:
+            raise InvalidPrototypeReview("missing_specification_document_evidence", {})
+        document = document_reader(refs[0])
+    criteria.append({"id": "specification:document", "origin": "accepted_specification", "statement": document})
     for index, requirement in enumerate(specification.get("requirements", [])):
         criteria.append({"id": f"requirement:{index}:{requirement['id']}", "origin": "accepted_requirement",
                          "statement": "\n".join([requirement["description"], *requirement["acceptance"]])})
@@ -143,8 +148,22 @@ def valid_basis(basis):
 def context_basis_current(value, context):
     if not valid_basis(value) or "prototype_requirement_source" not in context:
         return False
-    expected = review_basis(context["prototype_requirement_source"], context.get("specification", {}),
-                            {"identity": value["candidate_hash"]}, context.get("browser_evidence", []), context.get("ui_design"))
+    specification = context.get("specification", {})
+    reader = None
+    if "output_protocol" in specification:
+        refs = specification.get("document_refs", [])
+        rows = [row for row in value["criteria"] if row["id"] == "specification:document"]
+        if (specification["output_protocol"] != "workspace-files-v1" or len(refs) != 1 or len(rows) != 1
+                or not isinstance(rows[0].get("statement"), str)):
+            return False
+        raw = rows[0]["statement"].encode("utf-8")
+        if digest(raw) != refs[0].get("object", {}).get("hash") or len(raw) != refs[0].get("object", {}).get("bytes"):
+            return False
+        def reader(_):
+            return rows[0]["statement"]
+    expected = review_basis(context["prototype_requirement_source"], specification,
+                            {"identity": value["candidate_hash"]}, context.get("browser_evidence", []), context.get("ui_design"),
+                            document_reader=reader)
     return value == expected
 
 

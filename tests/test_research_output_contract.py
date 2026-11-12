@@ -15,7 +15,7 @@ from auto_agents_2.interaction import choice_spec
 from auto_agents_2.models import Change, DocumentResult, ReviewResult, SourceEvidence, UserQuestion
 from auto_agents_2.prompts import PromptCompiler
 from auto_agents_2.research import ResearchService
-from auto_agents_2.research_contract import RESEARCH_PUBLICATION_RULE
+from auto_agents_2.research_contract import RESEARCH_PUBLICATION_RULE, RESEARCH_WORKSPACE_RULE
 from auto_agents_2.util import digest
 
 URLS = [f"https://docs.example.test/provider/{index}/contract" for index in range(7)]
@@ -29,6 +29,14 @@ def complete():
                  for url in URLS])
 
 
+def assert_complete_reference(workflow, value):
+    expected = {k: v for k, v in complete().model_dump().items() if k not in {"document", "files"}}
+    assert {k: value[k] for k in expected} == expected
+    assert value["output_protocol"] == "workspace-files-v1" and "document" not in value and "files" not in value
+    assert len(value["document_refs"]) == 1
+    assert workflow.authority.document_text(value["document_refs"][0]) == complete().document
+
+
 def supplement():
     return DocumentResult(summary="Supplement only", document="Combine this with the previous research.",
         sources=[SourceEvidence(url="https://docs.example.test/retired-only", claim="Rejected historical claim")],
@@ -39,7 +47,7 @@ async def test_author_and_presentation_receive_latest_complete_answers_even_with
     observed = []
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+        async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
             if stage == "provider_research":
                 expected = workflow.store.submitted_answers(rid)
                 assert context["submitted_answers"] == expected
@@ -51,7 +59,7 @@ async def test_author_and_presentation_receive_latest_complete_answers_even_with
                 assert RESEARCH_PUBLICATION_RULE in rendered
                 observed.append(copy.deepcopy(expected))
                 return complete()
-            return await super().invoke(stage, context, schema, work, rid, operation, fresh)
+            return await super()._respond(stage, context, schema, work, rid, operation, fresh)
 
     workflow, rid = setup(tmp_path, Agent())
     first = workflow.store.request(rid, "provider_research/0", "Use supplied primary materials", "original-question")
@@ -71,10 +79,10 @@ async def test_author_and_presentation_receive_latest_complete_answers_even_with
 
 async def test_new_research_files_are_rejected_before_invocation_publication(tmp_path):
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, *args, **kwargs):
+        async def _respond(self, stage, *args, **kwargs):
             if stage == "provider_research":
                 return supplement()
-            return await super().invoke(stage, *args, **kwargs)
+            return await super()._respond(stage, *args, **kwargs)
 
     workflow, rid = setup(tmp_path, Agent())
     with pytest.raises(InvalidStructuredResponse, match="files"):
@@ -93,30 +101,30 @@ async def test_old_files_replan_normally_before_capture_and_preserve_history_and
     seen = []
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+        async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
             if stage == "provider_research":
                 seen.append(("author", operation))
                 return complete()
             if context.get("review_kind") == "research":
-                assert context["research"] == complete().model_dump()
+                assert_complete_reference(workflow, context["research"])
                 assert context["controller_research_output"]["mode"] == "complete_replacement"
                 basis = context["controller_review_basis"]
-                assert RESEARCH_PUBLICATION_RULE in basis["criteria"][0]["statement"]
+                assert RESEARCH_WORKSPACE_RULE in basis["criteria"][0]["statement"]
                 view = ContextPlanner(workflow.artifacts).prepare(stage, context, work, run_id=rid)
-                assert view.payload["research"] == complete().model_dump()
+                assert_complete_reference(workflow, view.payload["research"])
                 assert [row["url"] for row in view.payload["retrieved_sources"]] == URLS
                 seen.append(("review", operation))
                 return authority_review(context)
             if stage == "design":
                 research = context["provider_research"]
-                assert research["document"] == complete().document
+                assert_complete_reference(workflow, research)
                 assert [row["url"] for row in research["sources"]] == URLS
                 assert len(research["verified_sources"]) == len(URLS)
                 assert (work / "docs/aa2/provider_research.md").read_text() == complete().document
                 for downstream in ("design", "plan"):
                     view = ContextPlanner(workflow.artifacts).prepare(downstream, context, work, run_id=rid)
                     assert [row["url"] for row in view.payload["provider_research"]["sources"]] == URLS
-                    assert view.payload["provider_research"]["document"] == complete().document
+                    assert_complete_reference(workflow, view.payload["provider_research"])
                     rows = view.payload["provider_research"]["verified_sources"]
                     assert len(rows) == len(research["verified_sources"])
                     for index, (presented, original) in enumerate(zip(rows, research["verified_sources"])):
@@ -127,7 +135,7 @@ async def test_old_files_replan_normally_before_capture_and_preserve_history_and
                         assert controller_context_catalog(context).resolve(presented["source_ref"]) == f"provider_research.verified_sources[{index}]"
                         assert workflow.artifacts.bytes(original["retrieval"]["artifact"]) == b"Original complete primary-source body"
                 raise ReachedDesign()
-            return await super().invoke(stage, context, schema, work, rid, operation, fresh)
+            return await super()._respond(stage, context, schema, work, rid, operation, fresh)
 
     workflow, rid = pending_run(tmp_path, Agent())
     store = workflow.store
@@ -184,7 +192,8 @@ async def test_old_files_replan_normally_before_capture_and_preserve_history_and
     with pytest.raises(ReachedDesign):
         await workflow._execute(rid)
     accepted = store.get(rid, "provider_research")
-    assert accepted["files"] == [] and [row["url"] for row in accepted["sources"]] == URLS
+    assert_complete_reference(workflow, accepted)
+    assert [row["url"] for row in accepted["sources"]] == URLS
     assert workflow.authority.accepted(rid, "provider_research", accepted)
     assert all(store.get(rid, k) == v for k, v in protected.items())
     assert store.question(approval["id"]) == old_question
@@ -196,14 +205,14 @@ async def test_files_format_correction_uses_existing_budgeted_proposal_recovery(
             super().__init__()
             self.authors = 0
 
-        async def invoke(self, stage, context, schema, *args, **kwargs):
+        async def _respond(self, stage, context, schema, *args, **kwargs):
             if stage == "provider_research":
                 self.authors += 1
                 if self.authors == 1:
                     return supplement()
                 assert context["validation_feedback"]["code"] == "invalid_structured_response"
                 return complete()
-            return await super().invoke(stage, context, schema, *args, **kwargs)
+            return await super()._respond(stage, context, schema, *args, **kwargs)
 
     agent = Agent()
     workflow, rid = setup(tmp_path, agent)
@@ -223,12 +232,12 @@ async def test_files_format_correction_uses_existing_budgeted_proposal_recovery(
 @pytest.mark.parametrize("files", [None, []])
 async def test_legacy_source_free_research_without_files_stays_compatible(tmp_path, files):
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, *args, **kwargs):
+        async def _respond(self, stage, *args, **kwargs):
             if stage == "provider_research" or stage == "review":
                 pytest.fail("Valid source-free cache must retain its existing shortcut")
             if stage == "design":
                 raise ReachedDesign()
-            return await super().invoke(stage, *args, **kwargs)
+            return await super()._respond(stage, *args, **kwargs)
 
     workflow, rid = pending_run(tmp_path, Agent())
     data = DocumentResult(summary="No services needed", document="No external providers required.").model_dump()
@@ -248,9 +257,12 @@ async def test_same_stage_answer_and_final_publication_reach_independent_review(
     reviews = []
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+        async def invoke(self, stage, context, schema, work, rid, operation, fresh=False, *, access=None):
             if stage == "decision" and context["decision_request"]["kind"] == "technical_clarification":
                 return DecisionResult(action="ask_user", reason="The requested source choice is external input")
+            return await super().invoke(stage, context, schema, work, rid, operation, fresh, access=access)
+
+        async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
             if stage == "provider_research":
                 authors.append(copy.deepcopy(context))
                 if len(authors) == 1:
@@ -264,7 +276,7 @@ async def test_same_stage_answer_and_final_publication_reach_independent_review(
                 assert view.payload["submitted_answers"] == expected
                 return complete()
             if context.get("review_kind") == "research":
-                assert context["research"] == complete().model_dump()
+                assert_complete_reference(workflow, context["research"])
                 basis = context["controller_review_basis"]
                 bound = workflow.store.submitted_answers(rid)[0]
                 source = basis["sources"]["answer:" + bound["id"]]
@@ -276,16 +288,16 @@ async def test_same_stage_answer_and_final_publication_reach_independent_review(
                     assert source_view["source_ref"] == "controller_review_basis.sources"
                     source_view = workflow.artifacts.json(source_view["artifact"])
                 assert source_view["answer:" + bound["id"]] == source
-                assert view.payload["research"] == complete().model_dump()
+                assert_complete_reference(workflow, view.payload["research"])
                 rendered, _ = PromptCompiler().compile(stage, view.payload)
-                assert RESEARCH_PUBLICATION_RULE in rendered
+                assert RESEARCH_WORKSPACE_RULE in rendered
                 reviews.append(copy.deepcopy(context))
                 return authority_review(context, approved=approved, summary="Independent complete-report judgment")
             if stage == "design":
                 assert approved
-                assert context["provider_research"]["document"] == complete().document
+                assert_complete_reference(workflow, context["provider_research"])
                 raise ReachedDesign()
-            return await super().invoke(stage, context, schema, work, rid, operation, fresh)
+            return await super()._respond(stage, context, schema, work, rid, operation, fresh)
 
     workflow, rid = pending_run(tmp_path, Agent())
     async def respond(question):
@@ -301,7 +313,7 @@ async def test_same_stage_answer_and_final_publication_reach_independent_review(
     assert len(authors) == 2 and len(reviews) == 1
     path = workflow.store.root / "worktrees" / rid / "integration/docs/aa2/provider_research.md"
     if approved:
-        assert path.read_text() == reviews[0]["research"]["document"]
+        assert path.read_text() == workflow.authority.document_text(reviews[0]["research"]["document_refs"][0])
         assert workflow.store.get(rid, "provider_research")["sources"] == reviews[0]["research"]["sources"]
     else:
         assert stopped.value.stage == "provider_research"
@@ -311,7 +323,7 @@ async def test_same_stage_answer_and_final_publication_reach_independent_review(
 async def test_format_retry_keeps_answers_frozen_until_next_logical_call(tmp_path):
     observed = []
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, *args, **kwargs):
+        async def _respond(self, stage, context, schema, *args, **kwargs):
             if stage == "provider_research":
                 observed.append(copy.deepcopy(context["submitted_answers"]))
                 if len(observed) == 1:
@@ -319,7 +331,7 @@ async def test_format_retry_keeps_answers_frozen_until_next_logical_call(tmp_pat
                     workflow.store.answer(question["id"], "New detail arriving during the frozen format retry")
                     return supplement()
                 return complete()
-            return await super().invoke(stage, context, schema, *args, **kwargs)
+            return await super()._respond(stage, context, schema, *args, **kwargs)
 
     workflow, rid = setup(tmp_path, Agent())
     await workflow._invoke("provider_research", {}, DocumentResult, tmp_path, rid, "provider_research")
@@ -334,7 +346,7 @@ async def test_format_retry_keeps_answers_frozen_until_next_logical_call(tmp_pat
 @pytest.mark.parametrize("stage", ["prototype", "design", "readme"])
 async def test_file_proposals_of_other_document_stages_remain_valid(tmp_path, stage):
     class Agent(ApprovingAgent):
-        async def invoke(self, *args, **kwargs):
+        async def _respond(self, *args, **kwargs):
             return supplement()
     workflow, rid = setup(tmp_path, Agent())
     result = await workflow._invoke_once(stage, {}, DocumentResult, tmp_path, rid, "other-stage")

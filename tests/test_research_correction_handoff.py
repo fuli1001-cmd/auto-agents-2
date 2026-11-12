@@ -22,7 +22,7 @@ class ResearchCorrectionAgent(ApprovingAgent):
         self.reviews = 0
         self.drop_sources = drop_sources
 
-    async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+    async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
         if stage == "provider_research":
             self.authors += 1
             return DocumentResult(summary="research", document=(
@@ -54,7 +54,7 @@ class ResearchCorrectionAgent(ApprovingAgent):
             return result
         if stage == "design":
             raise asyncio.CancelledError()
-        return await super().invoke(stage, context, schema, work, rid, operation, fresh)
+        return await super()._respond(stage, context, schema, work, rid, operation, fresh)
 
 
 @pytest.mark.asyncio
@@ -82,8 +82,8 @@ async def test_research_correction_must_be_reviewed_and_closed(tmp_path, monkeyp
 
 
 class CorrectedEmptyAgent(ResearchCorrectionAgent):
-    async def invoke(self, stage, context, schema, *args, **kwargs):
-        result = await super().invoke(stage, context, schema, *args, **kwargs)
+    async def _respond(self, stage, context, schema, *args, **kwargs):
+        result = await super()._respond(stage, context, schema, *args, **kwargs)
         if stage == "provider_research" and self.authors > 1:
             result.sources = []
         return result
@@ -113,8 +113,10 @@ async def test_corrected_empty_research_closes_same_dispute_without_changing_bud
     rid = workflow.store.current()["id"]
     document = workflow.store.get(rid, "provider_research")
     correction = workflow.store.get(rid, "authority/correction")
-    assert document["sources"] == [] and document["document"] == GOOD_METHOD
-    assert correction["previous"]["document"] == BAD_METHOD
+    assert document["sources"] == [] and "document" not in document
+    assert workflow.authority.document_text(document["document_refs"][0]) == GOOD_METHOD
+    assert workflow.authority.document_text(correction["previous"]["document_refs"][0]) == BAD_METHOD
+    assert (workflow.store.root / "worktrees" / rid / "integration/docs/aa2/provider_research.md").read_text() == GOOD_METHOD
     assert correction["completed"]["artifact_hash"] == digest(document)
     assert agent.reviews == 2 and workflow.store.run(rid)["data"]["replans"] == 1
 
@@ -123,16 +125,16 @@ async def test_corrected_empty_research_closes_same_dispute_without_changing_bud
 async def test_research_acceptance_and_correction_close_atomically_on_resume(tmp_path, monkeypatch, local_research, when):
     agent = CorrectedEmptyAgent()
     workflow, request = scenario(tmp_path, agent)
-    checkpoints = workflow.store.checkpoints
+    publish = workflow.store.publish_candidate_stage
 
-    def interrupt(rid, updates):
+    def interrupt(rid, owner, pending, candidate, sources, updates):
         if "provider_research" in updates and updates.get("authority/correction", {}).get("completed"):
             if when == "after":
-                checkpoints(rid, updates)
+                publish(rid, owner, pending, candidate, sources, updates)
             raise asyncio.CancelledError()
-        return checkpoints(rid, updates)
+        return publish(rid, owner, pending, candidate, sources, updates)
 
-    monkeypatch.setattr(workflow.store, "checkpoints", interrupt)
+    monkeypatch.setattr(workflow.store, "publish_candidate_stage", interrupt)
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(str(request))
     rid = workflow.store.current()["id"]
@@ -152,26 +154,48 @@ async def test_research_acceptance_and_correction_close_atomically_on_resume(tmp
 
 @pytest.mark.parametrize("hard_hold", [False, True])
 async def test_cached_legacy_research_reaudits_active_dispute_and_retains_controller_metadata(tmp_path, monkeypatch, local_research, hard_hold):
+    from test_recovery_policy import ready
+
+    from auto_agents_2.engine import Replan
+    from auto_agents_2.models import Coverage, IntakeResult, Requirement, ReviewResult
     from auto_agents_2.util import digest
+    from auto_agents_2.workspace import git, tree_hash
+
     agent = CorrectedEmptyAgent()
-    workflow, request = scenario(tmp_path, agent)
-    checkpoints = workflow.store.checkpoints
-
-    def old_incomplete_acceptance(rid, updates):
-        if "provider_research" in updates and updates.get("authority/correction", {}).get("completed"):
-            # Reproduce the old durable boundary with a legitimate older accepted
-            # marker: neither that marker nor a cached document closes a dispute.
-            doc = {**updates["provider_research"], "verified_sources": [{"source": "retained-controller-metadata"}]}
-            accepted = {**updates["authority/accepted/provider_research"], "artifact_hash": digest(doc)}
-            checkpoints(rid, {"provider_research": doc, "authority/accepted/provider_research": accepted})
-            raise asyncio.CancelledError()
-        return checkpoints(rid, updates)
-
-    monkeypatch.setattr(workflow.store, "checkpoints", old_incomplete_acceptance)
-    with pytest.raises(asyncio.CancelledError):
-        await workflow.start(str(request))
-    rid = workflow.store.current()["id"]
+    project = tmp_path / "project"
+    project.mkdir()
+    workflow, rid, work, _, _ = ready(project, agent)
+    capture = workflow.store.get(rid, "capture")
+    specification = IntakeResult(summary="addition", document="Legacy accepted specification",
+        requirements=[Requirement(id="R1", description="addition", acceptance=["sum"])],
+        coverage=[Coverage(requirement_id="R1", status="changed", rationale="new requirement")])
+    base = git(work, "rev-parse", "HEAD")
+    workflow.store.checkpoints(rid, {"capture": {**capture, "hash": capture["artifact"]["hash"]},
+        "clarify": specification.model_dump(), "recovery/active": None,
+        "baseline": base, "target_base": base, "rounds/legacy-retained": {"round": 7}})
+    workflow.store.invalidate(rid, ["plan"])
+    workflow.store.update(rid, target_branch="main", project_source_hash=tree_hash(project))
+    # Arrange genuinely historical JSON responses and their exact owned review
+    # receipts. No workspace-files candidate or new publication journal is seeded.
+    bad = await workflow._invoke("provider_research", {}, DocumentResult, work, rid, "legacy-research-author/1")
+    with pytest.raises(Replan):
+        await workflow._invoke("review", {"review_kind": "research", "research": bad.model_dump(),
+            "retrieved_sources": []}, ReviewResult, work, rid, "legacy-research-review/1", fresh=True)
+    good = await workflow._invoke("provider_research", {}, DocumentResult, work, rid, "legacy-research-author/2")
+    report = work / "docs/aa2/provider_research.md"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(good.document)
+    review = await workflow._invoke("review", {"review_kind": "research", "research": good.model_dump(),
+        "retrieved_sources": []}, ReviewResult, work, rid, "legacy-research-review/2", fresh=True)
+    doc = {**good.model_dump(), "verified_sources": [{"source": "retained-controller-metadata"}]}
+    accepted = workflow.authority.acceptance(rid, "provider_research", doc, review)
+    # The old marker existed, but the correction completion write was missing.
+    workflow.store.checkpoints(rid, {"provider_research": doc,
+        "authority/accepted/provider_research": accepted["authority/accepted/provider_research"]})
     saved = workflow.store.get(rid, "provider_research")
+    assert "output_protocol" not in saved and saved["document"] == GOOD_METHOD
+    assert workflow.store.get(rid, "candidate/provider_research") is None
+    assert agent.authors == agent.reviews == 2
     assert workflow.authority.accepted(rid, "provider_research", saved)
     assert not workflow.store.get(rid, "authority/correction").get("completed")
     from auto_agents_2.research_acquisition import ResearchAcquisitionRecovery
@@ -194,23 +218,27 @@ async def test_cached_legacy_research_reaudits_active_dispute_and_retains_contro
         await resumed.start()
     assert agent.reviews == before + 1 and agent.authors == 2
     assert resumed.store.get(rid, "provider_research") == saved
+    assert resumed.store.get(rid, "rounds/legacy-retained") == {"round": 7}
     assert resumed.store.get(rid, "authority/correction")["completed"]["artifact_hash"] == digest(saved)
     assert resumed.authority.accepted(rid, "provider_research", saved)
 
 
-async def test_source_free_research_without_correction_retains_shortcut(tmp_path, monkeypatch):
+async def test_new_source_free_report_has_independent_review_without_a_correction(tmp_path, monkeypatch):
     class OrdinaryAgent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, *args, **kwargs):
+        async def _respond(self, stage, context, schema, *args, **kwargs):
             if stage == "provider_research":
                 return DocumentResult(summary="no external source", document="No external provider needed.")
             if context.get("review_kind") == "research":
-                pytest.fail("Ordinary source-free research does not need correction review")
+                assert context["research"]["output_protocol"] == "workspace-files-v1"
+                assert not context["controller_review_basis"]["correction"]
+                return authority_review(context)
             if stage == "design":
                 raise asyncio.CancelledError()
-            return await super().invoke(stage, context, schema, *args, **kwargs)
+            return await super()._respond(stage, context, schema, *args, **kwargs)
     workflow, request = scenario(tmp_path, OrdinaryAgent())
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(str(request))
     rid = workflow.store.current()["id"]
     assert workflow.store.get(rid, "provider_research")["sources"] == []
-    assert workflow.store.get(rid, "authority/accepted/provider_research") is None
+    assert workflow.authority.accepted(rid, "provider_research", workflow.store.get(rid, "provider_research"))
+    assert workflow.store.get(rid, "authority/correction") is None

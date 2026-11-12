@@ -11,14 +11,40 @@ RESEARCH_PUBLICATION_RULE = (
     "incremental note on the assumption that previous content or unapplied files will be published."
 )
 
+RESEARCH_WORKSPACE_RULE = (
+    "Read the complete sealed report identified by document_refs at docs/aa2/provider_research.md "
+    "together with the full current sources and controller-retrieved documents. This actual report is "
+    "the complete replacement; still-valid claims, versions and necessary facts must remain covered. "
+    "The author returns metadata only. Prior reports and rejected reviews remain correction evidence, "
+    "without implicit inheritance or approval. Successful retrieval alone does not validate a claim."
+)
 
-def research_output_contract():
+
+def research_publication_rule(protocol=None):
+    return RESEARCH_WORKSPACE_RULE if protocol == "workspace-files-v1" else RESEARCH_PUBLICATION_RULE
+
+
+def research_output_contract(protocol=None):
+    if protocol == "workspace-files-v1":
+        return {"version": 2, "protocol": protocol, "publication_path": "docs/aa2/provider_research.md",
+                "mode": "complete_replacement", "complete_fields": ["sources"],
+                "report": "Edit the complete actual report at publication_path; return metadata only.",
+                "previous": "historical_reference_only"}
     return {"version": 1, "publication_path": "docs/aa2/provider_research.md",
             "mode": "complete_replacement", "complete_fields": ["document", "sources"],
             "files": "must_be_empty", "previous": "historical_reference_only"}
 
 
 def validate_research_output(document):
+    if document.get("output_protocol") == "workspace-files-v1":
+        if {"document", "files", "changes", "old_text", "content"} & document.keys():
+            raise InvalidStructuredResponse("Direct research metadata cannot transport report or file bodies")
+        refs = document.get("document_refs", [])
+        if not refs and document.get("questions"):
+            return  # A genuine question is not report publication or acceptance.
+        if len(refs) != 1 or refs[0].get("path") != "docs/aa2/provider_research.md":
+            raise InvalidStructuredResponse("Direct research requires its single complete sealed report reference")
+        return
     if document.get("files"):
         raise InvalidStructuredResponse(
             "provider_research.files cannot be published by this stage. Preserve the proposal and return "

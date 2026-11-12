@@ -703,7 +703,8 @@ class ResearchAcquisitionRecovery:
             return
         raw = document.model_dump() if hasattr(document, "model_dump") else document
         try:
-            resolution = ResearchRecoveryDocument.model_validate(raw).acquisition_resolution
+            schema = ResearchRecoveryMetadata if raw.get("output_protocol") == "workspace-files-v1" else ResearchRecoveryDocument
+            resolution = schema.model_validate(raw).acquisition_resolution
         except ValueError as exc:
             raise InvalidStructuredResponse("Research recovery requires its original-claim disposition map") from exc
         rows = {row.claim_id: row for row in resolution.claims}

@@ -7,7 +7,7 @@ Creating a seal or Git object does not accept the candidate.
 
 ## Implementation boundary
 
-The migration is under development. New clarification, task implementation,
+The migration is under development. New clarification, research, task implementation,
 architecture and initial-plan authoring use the candidate API. Other stage and recovery handlers are still being
 migrated. This development revision is not a deployment or task-resume candidate
 for the completed architecture migration.
@@ -66,9 +66,21 @@ Implemented components:
 - Provider entry clears inherited formal-execution and generator capabilities.
   Reviewers and material probes retain their own read-only views; they cannot
   inherit candidate runtime or private execution-input mounts from their caller.
+- Research authors write the complete report in the candidate and return sources
+  and acquisition dispositions as metadata. Existing document ledgers, refusal
+  holds, cumulative attempts and questions remain authoritative. Independent
+  review binds the complete report and retrieval set, including an empty source
+  set; publication atomically completes the exact acquisition episode and stage.
+  A restart reuses recorded responses and observations without reacquisition.
+- Review quotation views resolve owned document references through their original
+  immutable source seals and file objects. Candidate reports, previous contracts
+  and prototype specification criteria retain exact UTF-8 bytes and source roles.
+  Historical JSON quotation interpretation is unchanged. A legacy recovery fixture
+  must contain authentic historical records, rather than metadata with its protocol
+  marker removed.
 
 Remaining integration work includes the other production author stage handlers,
-research-recovery and plan-amendment metadata consumers, private execution-file
+plan-amendment metadata consumers, private execution-file
 input mounts, environment/generator recovery, other stage acceptance and integration
 journals, plan activation, parallel baseline refresh,
 accepted-candidate rechecks, remaining legacy-operation admission, and candidate retirement. These are required migration work,

@@ -48,8 +48,9 @@ def exact_actions(actions: list[dict], visuals: list[dict], *, expected_routes: 
 
 
 class PrototypeApprovals:
-    def __init__(self, store, artifacts):
+    def __init__(self, store, artifacts, *, document_reader=None):
         self.store, self.artifacts = store, artifacts
+        self.document_reader = document_reader
 
     @staticmethod
     def routes(work, actions):
@@ -138,7 +139,8 @@ class PrototypeApprovals:
         source = source_context(self.store, self.artifacts, rid)["prototype_requirement_source"]
         specification = self.store.get(rid, "clarify", {})
         visual = UIDesign(self.store, self.artifacts).context(rid, specification, source)
-        basis = review_basis(source, specification, prototype_identity(work, actions), visuals, visual.get("ui_design"))
+        basis = review_basis(source, specification, prototype_identity(work, actions), visuals, visual.get("ui_design"),
+                             document_reader=self.document_reader)
         return basis, source
 
     def browser_report_current(self, report, binding, actions, browser_version, *, expected_routes):

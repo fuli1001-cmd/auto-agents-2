@@ -218,6 +218,7 @@ async def test_proxy_cleanup_internal_fault_is_not_replaced_by_refusal(monkeypat
 
 
 async def test_engine_repeated_cancel_after_refusal_still_records_owned_facts(tmp_path, monkeypatch):
+    from research_fixture_sync import capture_started
     from test_decisions import ApprovingAgent
     from test_workflow import engine
 
@@ -225,11 +226,11 @@ async def test_engine_repeated_cancel_after_refusal_still_records_owned_facts(tm
     from auto_agents_2.models import DocumentResult
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "provider_research":
                 return DocumentResult(summary="Fixture", document="Preserve fact",
                                       sources=[SourceEvidence(url=URL, claim="Fixture")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh=fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh=fresh)
 
     started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -254,7 +255,7 @@ async def test_engine_repeated_cancel_after_refusal_still_records_owned_facts(tm
     before = asyncio.all_tasks()
     task = asyncio.create_task(workflow.start(str(request)))
     try:
-        await asyncio.wait_for(started.wait(), 5)
+        await capture_started(task, started)
         task.cancel()
         await asyncio.wait_for(cleaning.wait(), 1)
         task.cancel()
@@ -284,17 +285,18 @@ async def test_engine_repeated_cancel_after_refusal_still_records_owned_facts(tm
 
 @pytest.mark.parametrize("recording", ["ledger", "audit"])
 async def test_cancelled_refusal_blocks_normal_engine_restart_before_verify(tmp_path, monkeypatch, recording):
+    from research_fixture_sync import capture_started
     from test_decisions import ApprovingAgent
     from test_workflow import engine
 
     from auto_agents_2.models import DocumentResult
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "provider_research":
                 return DocumentResult(summary="Fixture", document="Preserve fact",
                                       sources=[SourceEvidence(url=URL, claim="Fixture")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh=fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh=fresh)
 
     closing = asyncio.Event()
 
@@ -327,7 +329,7 @@ async def test_cancelled_refusal_blocks_normal_engine_restart_before_verify(tmp_
     workflow = engine(project, agent)
     first = asyncio.create_task(workflow.start(str(request)))
     try:
-        await asyncio.wait_for(closing.wait(), 5)
+        await capture_started(first, closing)
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(first, 5)

@@ -122,7 +122,8 @@ def test_pure_control_or_transient_or_other_source_block_is_not_source_wait(tmp_
     assert store.get(rid, WAIT) is None and store.get(rid, HARD) is None and recovery.prepare(rid) is None
 
 
-async def paused_engine(tmp_path, monkeypatch, *, normal=False, unknown=False):
+async def paused_engine(tmp_path, monkeypatch, *, normal=False, unknown=False, legacy_candidate=False):
+    from research_fixture_sync import capture_started
     from test_decisions import ApprovingAgent
     from test_workflow import engine
 
@@ -130,7 +131,7 @@ async def paused_engine(tmp_path, monkeypatch, *, normal=False, unknown=False):
         def __init__(self):
             super().__init__()
             self.research_reviews = 0
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "provider_research":
                 return DocumentResult(summary="Fixture", document="Preserve fixture fact",
                                       sources=[SourceEvidence(url=URL, claim="Fixture fact")])
@@ -138,7 +139,7 @@ async def paused_engine(tmp_path, monkeypatch, *, normal=False, unknown=False):
                 self.research_reviews += 1
             if stage == "design":
                 raise asyncio.CancelledError()
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh=fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh=fresh)
 
     state = {"mode": "bad", "block": not normal, "closing": asyncio.Event(), "requests": []}
 
@@ -165,6 +166,17 @@ async def paused_engine(tmp_path, monkeypatch, *, normal=False, unknown=False):
     request.write_text("Add two numbers and preserve assertions.")
     agent = Agent()
     workflow = engine(project, agent)
+    if legacy_candidate:
+        direct = workflow._candidate_research
+        async def retained_json(run_id, work, context):
+            # Arrange an exact persisted old author response after intake.
+            document = await workflow._invoke("provider_research", context, DocumentResult, work,
+                                               run_id, "provider_research")
+            assert "output_protocol" not in document.model_dump()
+            workflow.store.checkpoint(run_id, "candidate/provider_research", {"document": document.model_dump()})
+            workflow._candidate_research = direct
+            return await workflow._execute(run_id)
+        workflow._candidate_research = retained_json
     questions = []
 
     async def pause(question):
@@ -175,7 +187,7 @@ async def paused_engine(tmp_path, monkeypatch, *, normal=False, unknown=False):
     task = asyncio.create_task(workflow.start(str(request)))
     try:
         if not normal:
-            await asyncio.wait_for(state["closing"].wait(), 5)
+            await capture_started(task, state["closing"])
             task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 5)
@@ -420,11 +432,11 @@ async def test_double_recording_failure_stops_normal_engine_without_network_retr
     from auto_agents_2.faults import InternalWorkflowError
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "provider_research":
                 return DocumentResult(summary="Fixture", document="Preserve fixture fact",
                                       sources=[SourceEvidence(url=URL, claim="Fixture fact")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh=fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh=fresh)
 
     project = tmp_path / "project"
     project.mkdir()

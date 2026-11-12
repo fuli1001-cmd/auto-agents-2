@@ -7,7 +7,7 @@ from .execution_stages import stage_instructions
 from .prompt_rules import COMMON, REVIEW_RESPONSIBILITY, instructions, is_review
 from .prototype_contract import PROTOTYPE_OUTPUT_RULE
 from .research import request_documents
-from .research_contract import RESEARCH_PUBLICATION_RULE
+from .research_contract import RESEARCH_PUBLICATION_RULE, research_publication_rule
 from .visual_design import visual_instructions
 
 INVOCATION_CONTRACT_VERSION = "2026-10-16.2"
@@ -221,7 +221,7 @@ class PromptCompiler:
                     " This is a PRE-APPLICATION candidate gate. Evaluate the proposed test/config diff against requirements and existing expectations. New tests may be added; existing cases/assertions must not be deleted or weakened to fit an implementation. The candidate is not applied yet, so missing files or unexecuted new tests are expected."),
                 "prototype": " This gate checks only the static interactive prototype and its browser evidence. Production features, database integration and final application tests are not expected at this stage. For capture_mode=viewport_tiles, the main screenshot is the immediate final-state viewport and tiles are additional intact images at recorded scroll positions, with the same viewport dimensions. Inspect the relevant images together and the terminal assertions; never infer offscreen content from image paths or counts.",
                 "design": " This is a PRE-IMPLEMENTATION architecture gate. Assess boundaries, contracts, data invariants and verification strategy against the specification. Implementation files are not expected yet.",
-                "research": " This gate assesses external-service claims only. Use the controller's retrieved documents to check that URLs are first-party, versions and claims match the cited text, and documented capabilities are distinguished from actual live API tests. Implementation files are not expected yet. " + RESEARCH_PUBLICATION_RULE,
+                "research": " This gate assesses external-service claims only. Use the controller's retrieved documents to check that URLs are first-party, versions and claims match the cited text, and documented capabilities are distinguished from actual live API tests. Implementation files are not expected yet. " + research_publication_rule(context.get("research", {}).get("output_protocol")),
             }.get(kind, " This is a completed implementation gate. Require the actual code and independently executed task evidence.")
         if context.get("patch_repair"):
             task = ("Correct ONLY the failed replacement identified by patch_repair.failure. "
