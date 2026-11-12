@@ -79,6 +79,75 @@ class CodexTransport:
     def encode_prompt(self, prompt):
         return prompt.encode()
 
+    def policy_layer(self, native, policy, tool_environment):
+        """Compile a private invocation layer; this is not a capability receipt.
+
+        The caller must keep this credential-bearing configuration private,
+        preserve its original identity, and verify native resolution before use.
+        Unsupported inherited permission schemes fail rather than being erased.
+        """
+        import copy
+
+        from .errors import PolicyViolation
+        from .util import digest
+        if (policy.kind != 'codex' or policy.native_identity.get('cli_version') != '0.167.0'
+                or digest(native) != policy.constraints_hash
+                or digest(tool_environment) != policy.tool_environment_hash):
+            raise PolicyViolation('Codex policy compiler inputs do not match the frozen invocation')
+        known = {'model', 'model_provider', 'model_providers', 'model_reasoning_effort', 'service_tier',
+                 'approval_policy', 'sandbox_mode', 'features', 'mcp_servers', 'default_permissions',
+                 'permissions', 'sandbox_workspace_write', 'sandbox_read_only', 'profiles', 'hooks', 'executors'}
+        if set(native) - known:
+            raise PolicyViolation('Codex native configuration contains unclassified capability inputs')
+        if (native.get('default_permissions') or native.get('permissions')
+                or native.get('sandbox_workspace_write') or native.get('sandbox_read_only')
+                or native.get('profiles') or native.get('hooks') or native.get('executors')):
+            raise PolicyViolation('Codex inherited constraints require explicit intersection before author admission')
+        mode = native.get('sandbox_mode', 'read-only')
+        if mode not in {'read-only', 'workspace-write'} or policy.role == 'author' and mode != 'workspace-write':
+            raise PolicyViolation('Codex selected sandbox constraints do not admit this role')
+        if native.get('approval_policy', 'on-request') not in {'on-request', 'never'}:
+            raise PolicyViolation('Codex selected approval constraints require an explicit supported intersection')
+        # Native Linux root reconstruction needs its minimal loader aliases.
+        # This layer is valid only inside provider_command's empty-root view;
+        # :minimal can see only the explicitly projected runtime there.
+        filesystem = {':minimal': 'read'}
+        for row in policy.mounts:
+            filesystem[row.target] = ('deny' if row.purpose in {'native_private', 'native_settings', 'output'}
+                                      else row.permission)
+            if row.purpose == 'source':
+                for name in ('.git', '.codex', '.agents', '.aws'):
+                    filesystem[str(Path(row.target) / name)] = 'read'
+        for link, destination in policy.runtime_links.items():
+            filesystem[link] = 'read'
+        # The outer projection supplies the complete visible runtime; do not add
+        # :root or implicit host-read coverage to the native tool profile.
+        result = copy.deepcopy(native)
+        result.pop('sandbox_mode', None)
+        result['default_permissions'] = 'aa2-invocation'
+        # Freeze the native temporary scaffold as well as mounted inputs. This
+        # inherited read view is limited to provider_command's empty outer root;
+        # private CLI inputs remain explicit deny entries below that root.
+        result['permissions'] = {'aa2-invocation': {'extends': ':read-only',
+            'filesystem': filesystem, 'network': {'enabled': False}}}
+        result['approval_policy'] = 'never' if policy.role == 'author' else native.get('approval_policy', 'on-request')
+        result['shell_environment_policy'] = {'inherit': 'none', 'set': dict(tool_environment),
+            'experimental_use_profile': False, 'ignore_default_excludes': False}
+        result['web_search'] = 'disabled'
+        disabled = ('apps', 'browser_use', 'browser_use_external', 'browser_use_full_cdp_access',
+            'browser_annotation_api', 'computer_use', 'in_app_browser', 'in_app_local_automation',
+            'hooks', 'multi_agent', 'multi_agent_v2', 'plugins', 'remote_plugin', 'plugin_sharing',
+            'plugin_discovery_prefetch', 'skill_mcp_dependency_install', 'shell_snapshot',
+            'code_mode', 'code_mode_host', 'daemon_auto_start')
+        features = native.get('features', {})
+        if (not isinstance(features, dict) or set(features) - set(disabled)
+                or any(type(value) is not bool for value in features.values())):
+            raise PolicyViolation('Codex native feature configuration requires explicit capability classification')
+        result['features'] = {**native.get('features', {}), **dict.fromkeys(disabled, False)}
+        for entry in result.get('mcp_servers', {}).values():
+            entry['enabled'] = False
+        return result
+
     def argv(self, effective, workspace, schema, output, prompt, previous, images, context_files=(), *, access=None):
         writable = access is not None and access.mode == "candidate_write"
         if writable:
@@ -130,8 +199,100 @@ class AntigravityTransport:
     def native_home(self, environment):
         return Path("~/.gemini").expanduser()
 
+    def input_files(self, effective):
+        # Versioned print-transport input selection. Extra JSON files do not
+        # become credentials, settings or enabled tools merely by appearing.
+        # Settings and MCP constraints are retained for policy intersection;
+        # selecting them does not authorize loading their tools.
+        from .errors import PolicyViolation
+        from .safe_files import directory_fd, regular_exists
+        native = self.native_home(effective['environment'])
+        selected = []
+        for name in ('settings.json', 'antigravity-cli/settings.json',
+                     'antigravity-cli/antigravity-oauth-token', 'config/mcp_config.json'):
+            path = native / name
+            try:
+                with directory_fd(path.parent) as parent:
+                    if regular_exists(parent, path.name):
+                        if os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_nlink != 1:
+                            raise ValueError('Selected native input has another hard link')
+                        selected.append(path)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as error:
+                raise PolicyViolation('Selected native inputs must be unlinked regular files') from error
+        return tuple(selected)
+
     def encode_prompt(self, prompt):
         return (json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n").encode()
+
+    def policy_settings(self, native, policy):
+        """Prepare only a per-invocation settings layer, pending native proof."""
+        import copy
+
+        from .errors import PolicyViolation
+        from .util import digest
+        if (policy.kind != 'antigravity' or policy.native_identity.get('cli_version') != '1.5.4'
+                or digest(native) != policy.constraints_hash):
+            raise PolicyViolation('Antigravity settings do not match the frozen native input')
+        known = {'model', 'effort', 'toolPermission', 'agentMode', 'permissions', 'enableTerminalSandbox',
+                 'allowNonWorkspaceAccess', 'disableSlashCommands', 'useG1Credits', 'colorScheme',
+                 'altScreenMode', 'notifications', 'showTips', 'showFeedbackSurvey', 'editorMode'}
+        if set(native) - known:
+            raise PolicyViolation('Antigravity native settings contain unclassified capability inputs')
+        if native.get('toolPermission') == 'strict' or native.get('agentMode') not in {None, '', 'default'}:
+            raise PolicyViolation('Antigravity selected mode requires an explicit supported intersection')
+        old = native.get('permissions', {})
+        if (not isinstance(old, dict) or set(old) - {'allow', 'ask', 'deny'}
+                or any(not isinstance(rows, list) or any(not isinstance(row, str) for row in rows)
+                       for rows in old.values())):
+            raise PolicyViolation('Antigravity native permission constraints are not understood')
+        allow, deny = [], list(old.get('deny', []))
+        deny += ['mcp(*)', 'read_url(*)', 'execute_url(*)', 'unsandboxed(*)']
+        for row in policy.mounts:
+            path = row.target
+            if any(c in path for c in '()*\n\r\x00'):
+                raise PolicyViolation('Antigravity permission path cannot be represented exactly')
+            if row.purpose in {'native_private', 'native_settings', 'output'}:
+                deny.append('read_file(' + path + ')')
+            else:
+                allow.append('read_file(' + path + ')')
+                if row.permission == 'write':
+                    allow.append('write_file(' + path + ')')
+                else:
+                    deny.append('write_file(' + path + ')')
+        result = copy.deepcopy(native)
+        result.update(agentMode='', enableTerminalSandbox=True, allowNonWorkspaceAccess=False,
+            disableSlashCommands=True, toolPermission='proceed-in-sandbox' if policy.role == 'author' else 'request-review',
+            permissions={'allow': sorted(set(allow)), 'ask': list(old.get('ask', [])), 'deny': sorted(set(deny))})
+        return result
+
+    def policy_arguments(self, effective, native, policy):
+        """Preserve public billing selection in one canonical private settings argument."""
+        from .config import validate_extra_args
+        from .errors import PolicyViolation
+        validate_extra_args(effective['args'], kind='antigravity')
+        args, billing = [], None
+        index = 0
+        while index < len(effective['args']):
+            arg = effective['args'][index]
+            if arg.split('=', 1)[0] == '--settings':
+                if '=' in arg:
+                    raw = arg.split('=', 1)[1]
+                else:
+                    index += 1
+                    raw = effective['args'][index]
+                billing = json.loads(raw)['useG1Credits']
+            else:
+                args.append(arg)
+            index += 1
+        settings = self.policy_settings(native, policy)
+        if 'useG1Credits' in settings and type(settings['useG1Credits']) is not bool:
+            raise PolicyViolation('Antigravity native billing setting is not a strict boolean')
+        if billing is not None:
+            settings['useG1Credits'] = billing
+        return [*args, '--sandbox', '--disable-slash-commands', '--settings',
+                json.dumps(settings, sort_keys=True, separators=(',', ':'))]
 
     def argv(self, effective, workspace, schema, output, prompt, previous, images, context_files=(), *, access=None):
         args = [effective["binary"], "--input-format", "stream-json", "--output-format", "stream-json", "--json-schema", str(schema), "--print-timeout", "0"]

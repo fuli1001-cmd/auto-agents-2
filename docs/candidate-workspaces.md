@@ -201,6 +201,31 @@ transaction.
 
 ## Validation scope
 
+Provider permission migration has a separate, fail-closed admission interface.
+`provider_permissions` defines registered roles, exact writer bindings, mount and
+environment manifests, and individually evidenced native capabilities. The new
+provider-only sandbox starts from an empty immutable root and restores explicit
+inputs. It does not inherit formal execution mounts. Native private inputs belong
+to the CLI transport domain; their exclusion from every model tool requires
+separate native evidence. CLI proxy settings are retained only in its transport
+environment, while tool environments use a finite whitelist.
+
+Native policy compilation creates an invocation-private layer. It neither edits
+global settings nor opens the public extra-argument whitelist. Codex layers
+disable extra MCP, browser, plugin, hook and agent capabilities, retain a read-only
+native scaffold inside the restricted outer view, and explicitly deny private
+inputs. Unsupported inherited constraints block compilation. Antigravity layers
+retain deny/ask rules and billing selection, use sandbox-only execution, and never
+grant broad command or unsandboxed permission. Its native inputs are selected by
+exact names rather than JSON globs.
+
+These interfaces are not yet connected to normal provider dispatch. Their
+existence does not enable automatic author execution. Completion requires frozen
+input and dispatch integration, complete dynamic-tool/configuration closure,
+separate native proofs for each provider and production candidate acceptance.
+An unknown or failed capability must remain unavailable; no provider fallback
+can substitute for its qualification.
+
 The candidate tests exercise actual filesystem edits, ignored binary Git objects,
 mode and type rejection, cleanup holds, enumeration races, interrupted recording,
 private-ref reconciliation, protected execution and derived-source drift. Provider
@@ -238,3 +263,11 @@ Recording corrections compare exact structured obligations and resolve owned pla
 document bytes. Historical activation and document-preservation checks are kept
 separate from new-protocol evidence. These checks do not certify the remaining
 task baseline, full recovery or delivery migration.
+
+Installed Codex command probes are opt-in through `AA2_NATIVE_CODEX`. They use
+synthetic private files and the actual nested projection for both author and
+read-only roles. Observations cover source writes, public Git, private files,
+descendants, environment filtering, socket creation and writable scaffolding.
+These no-model probes do not qualify direct file tools, a user's selected native
+profile or live production acceptance. Antigravity settings compilation and an
+unauthenticated startup are likewise not evidence of native tool enforcement.

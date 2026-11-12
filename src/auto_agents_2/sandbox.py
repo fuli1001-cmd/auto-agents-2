@@ -189,6 +189,57 @@ class SandboxRunner:
             return []
         return SharedCache(config).browser_reads(workspace)
 
+    def provider_command(self, argv, cwd, policy, *, forbidden=()):
+        """Minimal provider projection, separate from formal execution mounts.
+
+        This only constructs the outer CLI view. Native tool isolation is a
+        separate prerequisite enforced by spawn_provider, not inferred here.
+        """
+        from .candidate_workspace import current_execution
+        from .provider_permissions import canonical_path, validate_mounts
+        if self.test_unconfined or not Path(self.binary).is_file():
+            raise PolicyViolation('Provider projection requires actual bubblewrap enforcement')
+        if current_execution() is not None:
+            raise PolicyViolation('Provider projection cannot inherit a formal execution binding')
+        cwd = canonical_path(str(cwd))
+        mounts = validate_mounts(policy.mounts, role=policy.role, source=cwd, forbidden=forbidden)
+        for row in mounts:
+            backing = Path(row.source)
+            if row.permission == 'write' and not backing.is_relative_to(self.root):
+                raise PolicyViolation('Provider writes require invocation-owned state subdirectories')
+            if row.purpose in {'runtime', 'system'} and (backing == self.root.parent
+                    or backing.is_relative_to(self.root.parent) or self.root.parent.is_relative_to(backing)):
+                raise PolicyViolation('Provider runtime would expose the original project or state')
+        executable = canonical_path(argv[0])
+        if not any(row.purpose in {'runtime', 'system'} and row.permission == 'read'
+                   and executable.is_relative_to(Path(row.target)) for row in mounts):
+            raise PolicyViolation('Provider executable is outside its selected runtime projection')
+        cmd = [self.binary, '--die-with-parent', '--new-session', '--unshare-pid', '--unshare-ipc',
+               '--tmpfs', '/', '--dev', '/dev', '--proc', '/proc']
+        for row in mounts:
+            cmd += ['--bind' if row.permission == 'write' else '--ro-bind', row.source, row.target]
+        for link, destination in policy.runtime_links.items():
+            if (link not in {'/lib', '/lib64', '/bin'}
+                    or not any(row.purpose in {'runtime', 'system'} and row.permission == 'read'
+                        and Path(destination).is_relative_to(Path(row.target)) for row in mounts)
+                    or any(Path(row.target).is_relative_to(link) for row in mounts)):
+                raise PolicyViolation('Provider runtime link is not a selected immutable system alias')
+            canonical_path(destination)
+            cmd += ['--symlink', destination, link]
+        # The scaffold is immutable; only the explicit child mounts may write.
+        cmd += ['--remount-ro', '/', '--chdir', str(cwd), '--', *argv]
+        return cmd
+
+    async def spawn_provider(self, argv, cwd, env, policy, capability, *, forbidden=()):
+        """Launch only with matching, fully observed native capability evidence."""
+        from .util import digest
+        capability.require(policy)
+        if digest(env) != policy.cli_environment_hash:
+            raise PolicyViolation('Provider transport environment changed after policy freeze')
+        command = await asyncio.to_thread(self.provider_command, argv, cwd, policy, forbidden=forbidden)
+        from .managed_process import spawn_managed
+        return await spawn_managed(command, cwd, env, self.root, [Path(row.source) for row in policy.mounts])
+
     def probe(self) -> tuple[bool, str]:
         if self.test_unconfined:
             return True, "test-only runner"
