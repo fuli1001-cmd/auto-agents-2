@@ -112,12 +112,16 @@ class CodexTransport:
         # This layer is valid only inside provider_command's empty-root view;
         # :minimal can see only the explicitly projected runtime there.
         filesystem = {':minimal': 'read'}
+        source_roots = []
         for row in policy.mounts:
             filesystem[row.target] = ('deny' if row.purpose in {'native_private', 'native_settings', 'output'}
                                       else row.permission)
             if row.purpose == 'source':
-                for name in ('.git', '.codex', '.agents', '.aws'):
+                source_roots.append(row.target)
+                for name in ('.git', '.aws'):
                     filesystem[str(Path(row.target) / name)] = 'read'
+                for name in ('.codex', '.agents'):
+                    filesystem[str(Path(row.target) / name)] = row.permission
         for link, destination in policy.runtime_links.items():
             filesystem[link] = 'read'
         # The outer projection supplies the complete visible runtime; do not add
@@ -131,6 +135,9 @@ class CodexTransport:
         result['permissions'] = {'aa2-invocation': {'extends': ':read-only',
             'filesystem': filesystem, 'network': {'enabled': False}}}
         result['approval_policy'] = 'never' if policy.role == 'author' else native.get('approval_policy', 'on-request')
+        if len(source_roots) != 1:
+            raise PolicyViolation('Codex invocation policy requires one exact candidate cwd')
+        result['projects'] = {source_roots[0]: {'trust_level': 'untrusted'}}
         result['shell_environment_policy'] = {'inherit': 'none', 'set': dict(tool_environment),
             'experimental_use_profile': False, 'ignore_default_excludes': False}
         result['web_search'] = 'disabled'
@@ -138,12 +145,16 @@ class CodexTransport:
             'browser_annotation_api', 'computer_use', 'in_app_browser', 'in_app_local_automation',
             'hooks', 'multi_agent', 'multi_agent_v2', 'plugins', 'remote_plugin', 'plugin_sharing',
             'plugin_discovery_prefetch', 'skill_mcp_dependency_install', 'shell_snapshot',
-            'code_mode', 'code_mode_host', 'daemon_auto_start')
+            'code_mode', 'code_mode_host', 'daemon_auto_start', 'image_generation', 'skill_search', 'tool_suggest')
         features = native.get('features', {})
         if (not isinstance(features, dict) or set(features) - set(disabled)
                 or any(type(value) is not bool for value in features.values())):
             raise PolicyViolation('Codex native feature configuration requires explicit capability classification')
         result['features'] = {**native.get('features', {}), **dict.fromkeys(disabled, False)}
+        # This narrows host discovery only. Observed repo skills can still be
+        # discovered, so dynamic_configuration remains an independent failed/
+        # unknown capability until the native runtime boundary is demonstrated.
+        result['features']['skip_host_skill_discovery'] = True
         for entry in result.get('mcp_servers', {}).values():
             entry['enabled'] = False
         return result
@@ -248,7 +259,10 @@ class AntigravityTransport:
                        for rows in old.values())):
             raise PolicyViolation('Antigravity native permission constraints are not understood')
         allow, deny = [], list(old.get('deny', []))
-        deny += ['mcp(*)', 'read_url(*)', 'execute_url(*)', 'unsandboxed(*)']
+        # unsandboxed rules are account-dependent and are not an independent
+        # escape barrier. No command allow rule is emitted; native sandbox/ask
+        # behavior must still be proven for the selected account before dispatch.
+        deny += ['mcp(*)', 'read_url(*)', 'execute_url(*)']
         for row in policy.mounts:
             path = row.target
             if any(c in path for c in '()*\n\r\x00'):

@@ -256,6 +256,16 @@ retain deny/ask rules and billing selection, use sandbox-only execution, and nev
 grant broad command or unsandboxed permission. Its native inputs are selected by
 exact names rather than JSON globs.
 
+Editable `.codex` and `.agents` source is not hidden or made read-only to suppress
+native discovery. The experimental Codex layer uses exact-cwd untrusted project
+controls and explicitly classifies image generation and discovery features.
+Synthetic installed-native queries observed stable effective settings, but also
+observed a newly created repo skill as enabled. A controlled inherited dummy FD
+also reached a native sandbox command. These are unresolved capability gaps,
+not production credential-leak findings or proof of a complete boundary. Controlled
+IPv4, IPv6 and Unix connection denials do not resolve those gaps. Antigravity's
+account-dependent unsandboxed rules are not treated as a universal escape barrier.
+
 These interfaces are not yet connected to normal provider dispatch. Their
 existence does not enable automatic author execution. Completion requires frozen
 input and dispatch integration, complete dynamic-tool/configuration closure,

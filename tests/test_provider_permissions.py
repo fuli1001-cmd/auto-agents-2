@@ -258,6 +258,11 @@ def test_codex_private_layer_disables_external_tools_without_changing_global_set
     assert result['permissions']['aa2-invocation']['extends'] == ':read-only'
     assert result['shell_environment_policy']['inherit'] == 'none'
     assert result['features']['hooks'] is result['features']['multi_agent'] is False
+    assert all(result['features'][name] is False for name in ('image_generation', 'skill_search', 'tool_suggest'))
+    root = next(row.target for row in p.mounts if row.purpose == 'source')
+    filesystem = result['permissions']['aa2-invocation']['filesystem']
+    assert filesystem[root + '/.codex'] == filesystem[root + '/.agents'] == 'write'
+    assert result['projects'] == {root: {'trust_level': 'untrusted'}}
     assert not any(key in result['permissions']['aa2-invocation']['filesystem'] for key in (':root', '/'))
 
 
@@ -294,6 +299,7 @@ def test_agy_single_settings_layer_retains_denials_and_billing(candidate, billin
     assert not any(row.startswith(('command(', 'unsandboxed(')) for row in settings['permissions']['allow'])
     assert not {'read_file(*)', 'write_file(*)'} & set(settings['permissions']['allow'])
     assert {'mcp(*)', 'read_url(*)', 'execute_url(*)'} <= set(settings['permissions']['deny'])
+    assert 'unsandboxed(*)' not in settings['permissions']['deny']
     assert ('useG1Credits' in settings) == (billing is not None)
     if billing is not None:
         assert settings['useG1Credits'] is billing
