@@ -4,28 +4,33 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
 import jsonschema
-from pydantic import ValidationError
-
-from auto_agents_2.errors import AA2Error, RecoveryPathExhausted
-from auto_agents_2.evidence_admission import evidence_instructions, preserve_obligations, validate_obligations
-from auto_agents_2.evidence_refs import controller_context_catalog
-from auto_agents_2.models import EvidenceContract, PlanResult, strict_schema
-from auto_agents_2.plan_proposals import (
-    PROTOCOL_KEY, AmendEvidence, EvidencePlanPatch, PreserveEvidence, materialize, protocol,
-)
-from auto_agents_2.plan_revision import PlanPatch, apply_patch
-from auto_agents_2.state_codec import checkpoint_query_db
-from auto_agents_2.util import digest
-from auto_agents_2.workspace import tree_hash
-
+import pytest
 from plan_proposal_fixtures import freeze_legacy_author, proposal_response
+from pydantic import ValidationError
 from test_contract_activation_contexts import prepare
 from test_evidence_admission import candidate, context
 from test_recovery_contracts import failure
 from test_recovery_policy import ready
 from test_stage_contract_corrections import setup_correction
+
+from auto_agents_2.errors import AA2Error, RecoveryPathExhausted
+from auto_agents_2.evidence_admission import evidence_instructions, preserve_obligations, validate_obligations
+from auto_agents_2.evidence_refs import controller_context_catalog
+from auto_agents_2.models import EvidenceContract, strict_schema
+from auto_agents_2.plan_proposals import (
+    PROTOCOL_KEY,
+    AmendEvidence,
+    EvidencePlanMetadata,
+    EvidencePlanPatch,
+    PreserveEvidence,
+    materialize,
+    protocol,
+)
+from auto_agents_2.plan_revision import PlanPatch, apply_patch
+from auto_agents_2.state_codec import checkpoint_query_db
+from auto_agents_2.util import digest
+from auto_agents_2.workspace import tree_hash
 
 
 def sample():
@@ -205,15 +210,18 @@ async def test_prepared_materialization_recomputed_before_activation(tmp_path, m
     from auto_agents_2.context_plan import ContextPlanner
     prepared = ContextPlanner(workflow.artifacts).prepare("review", review_context, workflow.project, run_id=rid)
     assert prepared.payload["plan_materialized_candidate"] == journal["materialized_candidate"]
-    assert workflow.store.get(rid, "invocation/recovery/patch/" + identity)["result"] == raw
+    invocation_key = 'invocation/' + receipt['author_operation']
+    wire = workflow.store.get(rid, invocation_key)['result']
+    assert EvidencePlanMetadata.model_validate(wire).model_copy(update={
+        'output_protocol': 'workspace-files-v1', 'document_refs': raw['document_refs']}).model_dump() == raw
     if bad == "record_missing":
         journal.pop("proposal_materialization")
     elif bad == "malformed":
         receipt.pop("previous")
     elif bad == "raw":
-        invocation = workflow.store.get(rid, "invocation/recovery/patch/" + identity)
+        invocation = workflow.store.get(rid, invocation_key)
         invocation["result"]["reason"] += " altered"
-        workflow.store.checkpoint(rid, "invocation/recovery/patch/" + identity, invocation)
+        workflow.store.checkpoint(rid, invocation_key, invocation)
     elif bad == "artifact":
         ref = receipt["proposal"]
         (workflow.artifacts.root / ref["hash"][:2] / ref["hash"]).write_text("{}")
@@ -250,12 +258,23 @@ async def test_prepared_materialization_recomputed_before_activation(tmp_path, m
 async def test_frozen_old_author_stays_old_and_is_not_reinterpreted(tmp_path):
     workflow, rid, _, _, record, _ = setup_correction(tmp_path)
     await freeze_legacy_author(workflow, rid, record)
+    from auto_agents_2.state_codec import checkpoint_wire_bytes_db
+    operation = f'invocation/recovery/patch/{record.id}/1'
+    with workflow.store.connect() as db:
+        original_bytes = checkpoint_wire_bytes_db(db, rid, operation)
+    invoke = workflow.agent.invoke
+    async def no_new_author(stage, *args, **kwargs):
+        assert stage != 'plan', 'An exact old response must not dispatch a new JSON author'
+        return await invoke(stage, *args, **kwargs)
+    workflow.agent.invoke = no_new_author
     await workflow.recovery.resume(rid)
     identity = f"{record.id}/1"
     journal = workflow.store.get(rid, "plan_revision/journal/" + identity)
     assert journal["phase"] == "activated" and "proposal_materialization" not in journal
     raw = workflow.store.get(rid, "invocation/recovery/patch/" + identity)["result"]
     assert "evidence_contract" in raw and "evidence_update" not in raw
+    with workflow.store.connect() as db:
+        assert checkpoint_wire_bytes_db(db, rid, operation) == original_bytes
 
 
 def test_capability_changes_only_patch_basis_and_does_not_reset_old_failures(tmp_path):
@@ -320,9 +339,11 @@ def test_explicit_empty_amend_migrates_legacy_contract_but_never_guesses_preserv
 @pytest.mark.parametrize("state", ["pending", "answered", "issued"])
 async def test_protocol_upgrade_preserves_old_human_question_and_permit(tmp_path, monkeypatch, state):
     import asyncio
-    import auto_agents_2.plan_proposals as proposals
+
     from test_decisions import configure
     from test_recovery_policy import authorize
+
+    import auto_agents_2.plan_proposals as proposals
     workflow, rid, work, plan, record = ready(tmp_path)
     configure(workflow, automation={"enabled": False})
     async def interrupt(question):
@@ -359,11 +380,11 @@ async def test_protocol_upgrade_preserves_old_human_question_and_permit(tmp_path
 @pytest.mark.parametrize("reject_new", [False, True])
 async def test_completed_diagnosis_migrates_through_policy_and_real_author_only_with_new_capability(
         tmp_path, monkeypatch, reject_new):
+    from test_workflow import engine
+
     import auto_agents_2.plan_proposals as proposals
     from auto_agents_2.decisions import DecisionResult
     from auto_agents_2.recovery import Diagnosis
-    from test_stage_contract_corrections import CorrectionAgent
-    from test_workflow import engine
     workflow, rid, work, plan, record, agent = setup_correction(tmp_path)
     workflow.store.update(rid, replans=26)
     invoke = agent.invoke
@@ -381,7 +402,7 @@ async def test_completed_diagnosis_migrates_through_policy_and_real_author_only_
                     evidence_refs=["failure"], expected_result="Independently reviewed complete plan")
             return DecisionResult(action="ask_user", reason="No applicable remaining correction")
         response = await invoke(stage, ctx, schema, *args, **kwargs)
-        if schema is EvidencePlanPatch and reject_new:
+        if schema in (EvidencePlanPatch, EvidencePlanMetadata) and reject_new:
             response.contract_corrections = []
         return response
     agent.invoke = choose

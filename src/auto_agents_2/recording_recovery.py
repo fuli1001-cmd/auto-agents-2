@@ -145,7 +145,10 @@ def _plan_document_matches(engine, plan, document):
         if len(refs) != 1 or refs[0].get('path') != 'docs/aa2/plan.md':
             raise StateConflict('Recording transition lost its exact plan document reference')
         expected = engine.authority.document_text(refs[0]).encode('utf-8')
-        return read_regular(document, len(expected) + 1) == expected
+        try:
+            return read_regular(document, len(expected) + 1) == expected
+        except (OSError, ValueError) as exc:
+            raise StateConflict('Recording plan document no longer matches its owned source') from exc
     return document.read_text() == plan.document
 
 
@@ -165,10 +168,16 @@ def _matches_current(engine, rid, observation, failure, active, work, plan):
         snapshot = journal.get('snapshots', {}).get(failure.task_id, {})
         retained = Path(snapshot.get('workspace', '')) == work and tree_hash(work) == observation['source_hash']
         document = work / 'docs/aa2/plan.md'
-        integrated = (work == engine.store.root / 'worktrees' / rid / 'integration' and
-            (tree_hash(work) == journal['source_hash'] or preimage and document.is_file()
-             and not document.is_symlink() and _plan_document_matches(engine, plan, document)
-             and prepared_before_hash(work, [preimage]) == journal['source_hash']))
+        integrated = False
+        if work == engine.store.root / 'worktrees' / rid / 'integration':
+            if journal.get('output_protocol') == 'workspace-files-v1':
+                from .plan_candidates import validate_integrated_source
+                validate_integrated_source(engine.store, rid, journal, work)
+                integrated = True
+            else:
+                integrated = (tree_hash(work) == journal['source_hash'] or preimage and document.is_file()
+                    and not document.is_symlink() and _plan_document_matches(engine, plan, document)
+                    and prepared_before_hash(work, [preimage]) == journal['source_hash'])
         if (snapshot.get('source_hash') == observation['source_hash']
                 and journal.get('previous_plan') == observation['plan']
                 and journal.get('plan') == plan.model_dump()

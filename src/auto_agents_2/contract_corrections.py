@@ -240,6 +240,11 @@ def validate_contract_journal(journal, get, *, legacy_contexts=None):
         author, context = legacy_contexts
     else:
         raise AA2Error('Contract correction lacks separate frozen author and review inputs')
+    distinct = {'plan', 'evidence_reference_contract'}
+    if journal.get('output_protocol') == 'workspace-files-v1':
+        from .plan_candidates import PlanCandidates
+        PlanCandidates.require_review_views(journal, get)
+        distinct.add('project')
     if (author.get('plan') != journal['previous_plan']
             or context.get('previous_plan') != journal['previous_plan']
             or context.get('plan') != journal['plan'] or context.get('patch') != journal['patch']
@@ -247,7 +252,7 @@ def validate_contract_journal(journal, get, *, legacy_contexts=None):
                    or view.get('original_capture') != get('capture')
                    or view.get('specification') != get('clarify') for view in (author, context))
             or any(author[name] != context[name] for name in author.keys() & context.keys()
-                   if name not in {'plan', 'evidence_reference_contract'})):
+                   if name not in distinct)):
         raise AA2Error('Contract correction review lost its frozen original source bindings')
     if any('controller_stage_contract' in view and not current_stage_contract(view['controller_stage_contract'])
            for view in (author, context)):

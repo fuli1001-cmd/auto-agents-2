@@ -45,7 +45,9 @@ class CodingAgent:
         self.interrupt_review = False
 
     async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
-        proposal = await self._respond(stage, context, schema, workspace, run_id, operation, fresh)
+        from auto_agents_2.plan_proposals import EvidencePlanMetadata, EvidencePlanPatch
+        scenario_schema = EvidencePlanPatch if schema is EvidencePlanMetadata else schema
+        proposal = await self._respond(stage, context, scenario_schema, workspace, run_id, operation, fresh)
         if access is None or access.mode != "candidate_write":
             return proposal
         # This is a synthetic native author: its fixture source bytes are edited

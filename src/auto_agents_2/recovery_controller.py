@@ -1193,7 +1193,8 @@ class RecoveryController:
             journal["correction_request"] = recovery_context["correction_request"]
             # Replay the exact role-specific inputs admitted above. In particular,
             # author.plan is accepted fact; reviewer.plan/patch are proposals.
-            journal["contract_author_context"] = patch_context
+            journal["contract_author_context"] = (plans.author_receipts(rid, candidate_pending)["authoring"]["context"]
+                                                   if metadata else patch_context)
             journal["contract_review_context"] = review_context
             journal["contract_review_binding"] = contract_review_binding(journal)
         if recording:

@@ -1,10 +1,10 @@
 """Bounded correction through real recovery/activation and ownership entrypoints."""
-from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 import asyncio
 import copy
 
 import pytest
 from evidence_test_fixtures import empty_contract, evidence_review
+from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 from test_decisions import ApprovingAgent
 from test_recovery_contracts import failure, plan
 from test_recovery_policy import ready
@@ -20,8 +20,8 @@ from auto_agents_2.contract_corrections import (
 from auto_agents_2.errors import AA2Error, PolicyViolation
 from auto_agents_2.evidence_refs import controller_context_catalog
 from auto_agents_2.faults import StateConflict
-from auto_agents_2.models import Change, Command, PlanResult
-from auto_agents_2.plan_revision import EvidencePatchReview, PlanPatch, apply_patch
+from auto_agents_2.models import Change, Command, PlanResult, parse_plan
+from auto_agents_2.plan_revision import EvidencePatchReview, PlanPatch, apply_patch, parse_plan_patch
 from auto_agents_2.recovery import Diagnosis
 from auto_agents_2.stage_responsibilities import (
     correction_contract,
@@ -30,7 +30,7 @@ from auto_agents_2.stage_responsibilities import (
     validate_stage_writes,
 )
 from auto_agents_2.util import digest
-from auto_agents_2.workspace import tree_hash
+from auto_agents_2.workspace import git, tree_hash
 
 
 def fixture_patch(original=None, *, target='checks'):
@@ -130,13 +130,13 @@ class CorrectionAgent(ApprovingAgent):
         self.approve, self.flag, self.interrupt, self.weaken = approve, flag, interrupt, weaken
         self.views = []
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         if schema is Diagnosis:
             return Diagnosis(action='plan_patch', task_ids=['T3'], reason='Correct the owning plan expression',
                              evidence_refs=['failure'])
         if schema in (PlanPatch, EvidencePlanPatch):
             self.views.append((stage, copy.deepcopy(context)))
-            old = PlanResult.model_validate(context['plan'])
+            old = parse_plan(context['plan'])
             _, patch = fixture_patch(old)
             patch.evidence_contract = empty_contract(context)
             patch.base_revision = context['base_revision']
@@ -155,9 +155,9 @@ class CorrectionAgent(ApprovingAgent):
             if self.interrupt:
                 self.interrupt = False
                 raise asyncio.CancelledError()
-            return evidence_review(context, review_for(PlanPatch.model_validate(context['patch']), approve=self.approve,
+            return evidence_review(context, review_for(parse_plan_patch(context['patch']), approve=self.approve,
                               flag='assertions_preserved' if self.weaken else self.flag))
-        return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
 
 def setup_correction(tmp_path, **kwargs):
@@ -190,6 +190,29 @@ async def test_real_recovery_route_review_activation_invalidates_only_affected_t
     workflow.store.activate_plan_patch(rid, f'{record.id}/1')
     assert workflow.store.get(rid, 'plan_revision/current')['revision'] == 2
     assert not (work / 'part3.py').exists()  # Approval did not implement or certify the task.
+
+
+@pytest.mark.parametrize('role', ['author', 'review'])
+async def test_direct_correction_view_mutation_cannot_be_hidden_by_rehashing_journal(tmp_path, monkeypatch, role):
+    workflow, rid, _, original, record, agent = setup_correction(tmp_path)
+    activate = workflow.store.activate_plan_patch
+    def interrupted(*args):
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(workflow.store, 'activate_plan_patch', interrupted)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.recovery.resume(rid)
+    identity = f'{record.id}/1'
+    key = 'plan_revision/journal/' + identity
+    journal = workflow.store.get(rid, key)
+    journal[f'contract_{role}_context']['project']['workspace'] = '/EXAMPLE_UNRELATED_SOURCE'
+    journal['contract_review_binding'] = contract_review_binding(journal)
+    workflow.store.checkpoint(rid, key, journal)
+    with pytest.raises(AA2Error, match='author and candidate review views'):
+        activate(rid, identity)
+    assert workflow.store.get(rid, 'plan') == original.model_dump()
+    assert workflow.store.get(rid, 'rounds/T3') == {'round': 17}
+    assert [stage for stage, _ in agent.views] == ['plan', 'review']
+    assert workflow.store.get(rid, key)['phase'] == 'prepared'
 
 
 @pytest.mark.parametrize('flag', ['model_derived_only', 'user_constraints_preserved', 'assertions_preserved',
@@ -370,13 +393,13 @@ async def test_activation_commit_interruption_does_not_reinvoke_or_double_increm
 
 async def test_changed_original_text_and_protocol_only_citations_cannot_activate(tmp_path):
     workflow, rid, _, _, record, _ = setup_correction(tmp_path)
-    original_invoke = workflow.agent.invoke
+    original_invoke = workflow.agent._respond
     async def invalid_reference(stage, context, schema, *args, **kwargs):
         result = await original_invoke(stage, context, schema, *args, **kwargs)
         if schema in (PlanPatch, EvidencePlanPatch):
             result.contract_corrections[0].evidence_refs = ['controller_correction_contract']
         return result
-    workflow.agent.invoke = invalid_reference
+    workflow.agent._respond = invalid_reference
     await workflow.recovery.resume(rid)
     assert not workflow.store.get(rid, 'plan_revision/current')
     assert 'evidence' in workflow.store.get(rid, f'recovery/patch-rejection/{record.id}/1')['validation_error']
@@ -414,7 +437,7 @@ async def test_verification_only_correction_requires_fresh_bound_coverage(tmp_pa
     replacement = command.model_copy(update={'argv': [sys.executable, '-c',
         'from calc import add; assert add(2, 3) == 5']})
     class VerificationAgent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, *args, **kwargs):
+        async def _respond(self, stage, context, schema, *args, **kwargs):
             if schema is Diagnosis:
                 return Diagnosis(action='plan_patch', task_ids=[], evidence_refs=['failure'], reason='Fix final expression')
             if schema in (PlanPatch, EvidencePlanPatch):
@@ -425,11 +448,26 @@ async def test_verification_only_correction_requires_fresh_bound_coverage(tmp_pa
                     document='reviewed expression', final_checks=[replacement] if kind == 'contract' else [command, replacement],
                     contract_corrections=[row] if kind == 'contract' else []), context, schema)
             if issubclass(schema, EvidencePatchReview):
-                return evidence_review(context, review_for(PlanPatch.model_validate(context['patch'])) if kind == 'contract' else None)
-            return await super().invoke(stage, context, schema, *args, **kwargs)
+                return evidence_review(context, review_for(parse_plan_patch(context['patch'])) if kind == 'contract' else None)
+            return await super()._respond(stage, context, schema, *args, **kwargs)
     record = failure(task_id='', origin_id='final', step='final')
     workflow, rid, work, _, _ = ready(tmp_path, VerificationAgent(), record=record)
     (work / 'calc.py').write_text('def add(a,b): return a+b\n')
+    # This scenario verifies existing accepted code. Publish that fixture input
+    # into its baseline instead of presenting an unowned dirty integration tree.
+    git(work, 'add', 'calc.py')
+    git(work, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+        'commit', '-qm', 'fixture accepted addition')
+    checked = []
+    run_checks = workflow._run_checks
+    async def same_candidate(run, checks, workspace, environment, *args, **kwargs):
+        from auto_agents_2.candidate_workspace import current_execution
+        binding = current_execution()
+        assert binding is not None and str(workspace) == binding.candidate.source
+        assert workspace != work and (workspace / 'calc.py').read_text() == 'def add(a,b): return a+b\n'
+        checked.append(binding.candidate.id)
+        return await run_checks(run, checks, workspace, environment, *args, **kwargs)
+    monkeypatch.setattr(workflow, '_run_checks', same_candidate)
     artifact = workflow.artifacts.put('Preserve addition behavior.', 'original')
     intake = IntakeResult(summary='addition', document='Preserve addition',
         requirements=[Requirement(id='R1', description='sum', acceptance=['2+3==5'])],
@@ -456,6 +494,8 @@ async def test_verification_only_correction_requires_fresh_bound_coverage(tmp_pa
             assert journal['evidence_admission']['coverage']['verified']
         assert workflow.store.get(rid, 'coverage_checks')[0]['process_exit_code'] == 0
         assert not workflow.store.get(rid, 'develop/done')
+    pending = workflow.store.get(rid, f'candidate/plan-amendment/{record.id}/1')
+    assert checked == [pending['candidate']['id']]
 
 
 async def test_first_rejected_plan_reenters_author_but_accepted_plan_cannot_reset(tmp_path):

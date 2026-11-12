@@ -1,9 +1,9 @@
 """Role-specific citations survive real PlanPatch preparation and transaction reentry."""
-from plan_proposal_fixtures import EvidencePlanPatch, proposal_response, freeze_legacy_author
 import asyncio
 import copy
 
 import pytest
+from plan_proposal_fixtures import EvidencePlanPatch, freeze_legacy_author
 from test_stage_contract_corrections import setup_correction
 
 from auto_agents_2.context_plan import ContextPlanner
@@ -17,7 +17,7 @@ from auto_agents_2.workspace import tree_hash
 
 
 def cite_roles(agent, *, author=(), reviewer=()):
-    invoke = agent.invoke
+    invoke = agent._respond
     async def cited(stage, context, schema, *args, **kwargs):
         result = await invoke(stage, context, schema, *args, **kwargs)
         if schema in (PlanPatch, EvidencePlanPatch):
@@ -27,7 +27,7 @@ def cite_roles(agent, *, author=(), reviewer=()):
             for row in result.contract_reviews:
                 row.evidence_refs += list(reviewer)
         return result
-    agent.invoke = cited
+    agent._respond = cited
 
 
 async def prepare(workflow, rid, record, monkeypatch):
@@ -141,6 +141,7 @@ async def test_supplied_role_citations_activate_and_resume_without_new_invocatio
 @pytest.mark.parametrize('bad', [None, 'scope', 'other_attempt', 'action', 'answer', 'missing_request'])
 async def test_old_authority_prepared_grant_is_supplemented_only_with_original_binding(tmp_path, monkeypatch, bad):
     workflow, rid, _, old, record, agent = setup_correction(tmp_path)
+    await freeze_legacy_author(workflow, rid, record)
     identity, key, journal = await prepare(workflow, rid, record, monkeypatch)
     journal['review'].pop('authority')
     # Reproduce the WHOLE pre-authority record format, including its original
@@ -192,6 +193,7 @@ async def test_old_authority_prepared_grant_is_supplemented_only_with_original_b
 @pytest.mark.parametrize('bad', [None, 'history', 'candidate'])
 async def test_legacy_activated_patch_reassesses_without_activating_twice(tmp_path, monkeypatch, bad):
     workflow, rid, _, _, record, agent = setup_correction(tmp_path)
+    await freeze_legacy_author(workflow, rid, record)
     activate = workflow.store.activate_plan_patch
     def stop_after_activation(*args):
         activate(*args)
@@ -245,6 +247,7 @@ async def test_completed_activation_outcome_survives_new_negative_reassessment(t
 
     from auto_agents_2.engine import Replan
     workflow, rid, _, _, record, agent = setup_correction(tmp_path)
+    await freeze_legacy_author(workflow, rid, record)
     complete = workflow.recovery_policy.complete
     def stop_after_completion(run, key, outcome):
         complete(run, key, outcome)
@@ -407,19 +410,11 @@ async def test_legacy_prepared_replay_requires_original_frozen_evidence(tmp_path
 
 async def test_legacy_frozen_patch_context_preserves_absent_capture_budget(tmp_path, monkeypatch):
     workflow, rid, _, _, record, agent = setup_correction(tmp_path)
-    invoke = workflow._invoke
-    async def interrupt(stage, *args, **kwargs):
-        if stage == 'plan':
-            raise asyncio.CancelledError()
-        return await invoke(stage, *args, **kwargs)
-    monkeypatch.setattr(workflow, '_invoke', interrupt)
-    with pytest.raises(asyncio.CancelledError):
-        await workflow.recovery.resume(rid)
+    def omit_capture(frozen):
+        assert frozen.pop('controller_attachment_capture')
+    await freeze_legacy_author(workflow, rid, record, frozen_transform=omit_capture)
     key = f'recovery/patch-context/{record.id}/1'
     frozen = workflow.store.get(rid, key)
-    assert frozen.pop('controller_attachment_capture')
-    workflow.store.checkpoint(rid, key, frozen)
-    monkeypatch.setattr(workflow, '_invoke', invoke)
     await workflow.recovery.resume(rid)
     journal = workflow.store.get(rid, f'plan_revision/journal/{record.id}/1')
     assert journal['phase'] == 'activated'

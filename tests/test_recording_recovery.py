@@ -1,5 +1,4 @@
 """Production collection/recovery contract regressions; no real project is changed."""
-from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 import asyncio
 import sys
 from pathlib import Path
@@ -7,6 +6,7 @@ from pathlib import Path
 import pytest
 from authority_review_fixtures import authority_review, seed_original
 from evidence_test_fixtures import empty_contract, evidence_review, seed_check_production
+from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 from test_stage_contract_corrections import review_for
 from test_workflow import CodingAgent, engine
 
@@ -22,8 +22,9 @@ from auto_agents_2.models import (
     ImplementationResult,
     PlanResult,
     TaskSpec,
+    parse_plan,
 )
-from auto_agents_2.plan_revision import PlanPatch, apply_patch
+from auto_agents_2.plan_revision import PlanPatch, apply_patch, parse_plan_patch
 from auto_agents_2.recovery import Diagnosis, FailureRecord, RecoveryNeeded, check_failure
 from auto_agents_2.util import digest, write_json
 from auto_agents_2.workspace import git, prepare_changes, tree_hash
@@ -34,11 +35,11 @@ class RecordingAgent(CodingAgent):
         super().__init__()
         self.contexts = []
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         self.contexts.append((stage, context))
         if stage == 'implement':
             return ImplementationResult(summary='observe contract only')
-        return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
 
 async def captured_case(tmp_path):
@@ -233,7 +234,7 @@ class RepairRecordingAgent(RecordingAgent):
     mutation = 'recording'
     preservation = True
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         if stage == 'implement':
             path = 'src.py' if self.mutation == 'product' else 'tests/new.py' if self.mutation == 'new' else 'tests/playwright'
             old = (workspace / path).read_text() if (workspace / path).exists() else ''
@@ -252,7 +253,7 @@ class RepairRecordingAgent(RecordingAgent):
                     assertions_preserved=self.preservation, test_execution_preserved=True,
                     viewports_preserved=True, required_files_and_contents_preserved=True,
                     adopted_methods_preserved=True, reason='Fixture removes redundant physical copy only'))
-        return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
 
 async def run_repair(workflow, rid, plan, work):
@@ -267,6 +268,7 @@ async def run_repair(workflow, rid, plan, work):
 async def test_real_engine_recording_repair_preserves_test_count_and_runs_fresh_evidence(tmp_path):
     workflow, rid, plan, work, old = await captured_case(tmp_path)
     workflow.agent = RepairRecordingAgent()
+    workflow.agent.direct_engine = workflow
     outcome = await run_repair(workflow, rid, plan, work)
     saved = workflow.store.get(rid, 'develop/task/T1')
     assert saved['phase'] == 'tested' and saved['commit'] == outcome
@@ -287,6 +289,7 @@ async def test_real_engine_rejects_recording_scope_or_semantic_weakening_before_
     agent = RepairRecordingAgent()
     agent.mutation, agent.preservation = mutation, preservation
     workflow.agent = agent
+    workflow.agent.direct_engine = workflow
     before = tree_hash(work)
     with pytest.raises(RecoveryNeeded):
         await run_repair(workflow, rid, plan, work)
@@ -334,25 +337,26 @@ def recording_patch(plan, failure_id):
 class RecordingPlanAgent(RepairRecordingAgent):
     adopted = True
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         if schema is Diagnosis:
             return Diagnosis(action='plan_patch', task_ids=['T1'], reason='Correct the formally adopted recording expression',
                              evidence_refs=['failure'])
         if schema in (PlanPatch, EvidencePlanPatch):
-            return proposal_response(recording_patch(PlanResult.model_validate(context['plan']), context['failure']['id']), context, schema)
+            return proposal_response(recording_patch(parse_plan(context['plan']), context['failure']['id']), context, schema)
         if issubclass(schema, recording.RecordingPatchReview):
-            inner = evidence_review(context, review_for(PlanPatch.model_validate(context['patch'])))
+            inner = evidence_review(context, review_for(parse_plan_patch(context['patch'])))
             return recording.RecordingPatchReview(review=inner, recording=recording.RecordingAssessment(
                 binding_hash=context['recording_review_binding'], recording_only=True,
                 assertions_preserved=True, test_execution_preserved=True, viewports_preserved=True,
                 required_files_and_contents_preserved=True, adopted_methods_preserved=self.adopted,
                 reason='Fixture allows duplicate recording correction; actual upstream methods must remain'))
-        return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
 
 async def formal_case(tmp_path):
     workflow, rid, plan, work, results = await captured_case(tmp_path)
     workflow.agent = RecordingPlanAgent()
+    workflow.agent.direct_engine = workflow
     workflow.workspaces.allocate(rid, 'integration', git(work, 'rev-parse', 'HEAD'))
     workflow.store.checkpoint(rid, 'clarify', {'document': 'Preserve all required PNG and state JSON evidence',
         'requirements': [{'id': 'R1', 'description': 'Retain business behavior and evidence',
@@ -396,6 +400,25 @@ async def test_recording_patch_activation_preserves_unaffected_acceptance_and_re
     assert journal['affected'] == ['T1'] and journal['reopen'] == ['T1']
     assert journal['plan']['evidence_contract']['obligations'][0]['origin'] == 'user'
     workflow.store.activate_plan_patch(rid, permit['recording']['journal'].removeprefix('plan_revision/journal/'))
+    assert workflow.store.get(rid, 'plan_revision/current')['revision'] == 2
+
+
+async def test_recording_followup_refuses_changed_published_candidate_checkout(tmp_path, monkeypatch):
+    workflow, rid, plan, work, failure = await formal_case(tmp_path)
+    authorize = workflow.recovery_policy.authorize
+    async def changed(run, record, active, integration, current_plan, decision, *args, **kwargs):
+        if kwargs.get('operation') == 'patch-followup':
+            (integration / 'docs/aa2/plan.md').write_text('Preserve concurrent operator edit\n')
+        return await authorize(run, record, active, integration, current_plan, decision, *args, **kwargs)
+    monkeypatch.setattr(workflow.recovery_policy, 'authorize', changed)
+    with pytest.raises(AA2Error):
+        await workflow.recovery.resume(rid)
+    active = workflow.store.get(rid, 'recovery/active')
+    assert workflow.store.get(rid, active['permit'])['action']['action'] == 'plan_patch'
+    assert workflow.store.get(rid, 'rounds/T1')['round'] == 1
+    integration = workflow.store.root / 'worktrees' / rid / 'integration'
+    assert (integration / 'docs/aa2/plan.md').read_text() == 'Preserve concurrent operator edit\n'
+    assert (work / 'src.py').read_text() == 'BUSINESS = 1\n'
     assert workflow.store.get(rid, 'plan_revision/current')['revision'] == 2
 
 
@@ -477,6 +500,7 @@ async def test_existing_human_answer_is_never_reinterpreted_as_recording_permiss
 async def test_rejected_semantic_recording_reason_reaches_next_real_diagnosis(tmp_path):
     workflow, rid, plan, work, _ = await captured_case(tmp_path)
     workflow.agent = RepairRecordingAgent()
+    workflow.agent.direct_engine = workflow
     workflow.agent.preservation = False
     with pytest.raises(RecoveryNeeded) as caught:
         await run_repair(workflow, rid, plan, work)
@@ -496,6 +520,7 @@ async def test_rejected_semantic_recording_reason_reaches_next_real_diagnosis(tm
 async def test_prepared_recording_candidate_reentry_checks_scope_and_review(tmp_path, monkeypatch, damage):
     workflow, rid, plan, work, _ = await captured_case(tmp_path)
     workflow.agent = RepairRecordingAgent()
+    workflow.agent.direct_engine = workflow
     import auto_agents_2.engine as engine_module
     original = engine_module.apply_prepared
     def interrupt(*args, **kwargs):

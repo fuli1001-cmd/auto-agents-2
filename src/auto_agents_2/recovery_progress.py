@@ -2,10 +2,12 @@
 from .errors import RecoveryPathExhausted
 from .execution_stages import STAGE_CONTRACT_VERSION, current_stage_contract, stage_contract
 from .faults import StateConflict
+from .plan_proposals import PROTOCOL_KEY as PLAN_PROPOSAL_KEY
+from .plan_proposals import current_protocol as current_plan_proposal
+from .plan_proposals import protocol as plan_proposal_protocol
 from .recovery import check_rows
 from .source_history import SourceHistory
 from .stage_responsibilities import correction_contract
-from .plan_proposals import PROTOCOL_KEY as PLAN_PROPOSAL_KEY, current_protocol as current_plan_proposal, protocol as plan_proposal_protocol
 from .util import digest
 from .workspace import tree_hash
 
@@ -21,14 +23,14 @@ class RecoveryProgress:
         source_history = (history.collect_plan(rid, work, plan,
             task_ids=[failure.task_id] if failure.task_id else None) if plan is not None
             else history.collect_protected(rid, work))
-        return {PLAN_PROPOSAL_KEY: plan_proposal_protocol(), 'controller_stage_contract': stage_contract(),
+        return {PLAN_PROPOSAL_KEY: plan_proposal_protocol('workspace-files-v1'), 'controller_stage_contract': stage_contract(),
                 'failure': failure.model_dump(), 'plan': plan.model_dump() if plan else None,
                 'specification': self.store.get(rid, 'clarify'), 'design': self.store.get(rid, 'design'),
                 'prototype_approval': self.store.get(rid, 'prototype_approval'),
                 'source_history': source_history}
 
     @staticmethod
-    def basis(context, source_hash, action):
+    def basis(context, source_hash, action, *, _retained_metadata_wire=False):
         failure = context['failure']
         evidence = failure.get('evidence', {})
         # Recommendations, citations, attempt counters and rewording do not change facts.
@@ -53,7 +55,10 @@ class RecoveryProgress:
         if action == 'plan_patch' and current_stage_contract(protocol):
             materials['controller_stage_contract'] = protocol
         if action == 'plan_patch' and current_plan_proposal(context.get(PLAN_PROPOSAL_KEY)):
-            materials[PLAN_PROPOSAL_KEY] = context[PLAN_PROPOSAL_KEY]
+            # Moving the same evidence delta from a JSON document to an actual
+            # candidate file is not new evidence or another amendment budget.
+            materials[PLAN_PROPOSAL_KEY] = (context[PLAN_PROPOSAL_KEY] if _retained_metadata_wire
+                                            else plan_proposal_protocol())
         if action == 'plan_patch':
             materials['controller_correction_contract'] = correction_contract()
             facts['observations'] = {name: evidence.get(name) for name in ('environment_error', 'candidate_error')}
@@ -180,7 +185,12 @@ class RecoveryProgress:
         facts = self._facts(rid, failure, work, plan, author_materials=author_materials)
         if 'author_materials' in stopped['facts'] and 'author_materials' not in facts:
             raise StateConflict('Approved action material is no longer current; preserve the stopped selection')
-        if stopped['facts'] == facts:
+        previous = dict(stopped['facts'])
+        context = self.inputs(rid, failure, work, plan)
+        retained = self.basis(context, tree_hash(work), 'plan_patch', _retained_metadata_wire=True)
+        if previous.get('plan_patch') == retained:
+            previous['plan_patch'] = facts['plan_patch']
+        if previous == facts:
             raise RecoveryPathExhausted(stopped['excluded_actions'], stopped['reason'])
         # This prior selection stopped WITHOUT asking/receiving human permission.
         # New actual materials can create a distinct request; retain every old result.
@@ -212,8 +222,22 @@ class RecoveryProgress:
             basis = self.basis(context, source, action)
             key = f'recovery/no-progress/{action}/{basis}'
             saved = self.store.get(rid, key)
+            references = [key] if saved else []
+            if action == 'plan_patch':
+                historical = self.basis(context, source, action, _retained_metadata_wire=True)
+                old_key = f'recovery/no-progress/{action}/{historical}'
+                old = self.store.get(rid, old_key) if old_key != key else None
+                if old:
+                    operations = dict(saved['operations']) if saved else {}
+                    for operation, result in old['operations'].items():
+                        if operation in operations and operations[operation] != result:
+                            raise StateConflict('Retained plan rejection ledgers disagree; preserve both histories')
+                        operations[operation] = result
+                    saved = {'action': action, 'basis': basis, 'operations': operations}
+                    references.append(old_key)
             if saved and len(saved['operations']) >= NO_PROGRESS_LIMIT:
-                excluded[action] = {**saved, 'evidence_ref': key,
+                excluded[action] = {**saved, 'evidence_ref': references[0],
+                    **({'evidence_refs': references} if len(references) > 1 else {}),
                     'reason': 'Two completed diagnoses without new execution evidence on identical facts' if action == 'diagnose' else
                               'Two rejected contract amendments on identical facts',
                     'resume_condition': 'New relevant source, plan, specification, design or supplied evidence; '

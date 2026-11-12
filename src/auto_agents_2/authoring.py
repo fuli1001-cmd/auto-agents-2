@@ -37,6 +37,13 @@ class AuthoringOutcome:
     candidate_ref: CandidateRef
 
 
+def author_context(spec, context):
+    """Exact controller workspace contract supplied with a writer request."""
+    return {**context, "workspace_authoring": {"protocol": spec.protocol, "stage": spec.stage,
+        "purpose": spec.purpose, "allowed_paths": spec.allowed_paths, "generated_paths": spec.generated_paths,
+        "contracts": spec.contracts}}
+
+
 class ProtectionRejected(PolicyViolation):
     """A completed independent verdict rejected this exact candidate delta."""
 
@@ -204,9 +211,7 @@ class AuthoringService:
         schema = AUTHOR_SCHEMAS.get((spec.stage, spec.purpose))
         if schema is None:
             raise StateConflict("Unknown author stage/purpose; no write capability was issued")
-        context = {**context, "workspace_authoring": {"protocol": spec.protocol, "stage": spec.stage,
-            "purpose": spec.purpose, "allowed_paths": spec.allowed_paths, "generated_paths": spec.generated_paths,
-            "contracts": spec.contracts}}
+        context = author_context(spec, context)
         key = "authoring/" + digest([spec.operation, spec.generation])
         request = digest([spec.model_dump(), commit, context, parent.model_dump() if parent else None])
         saved = self.store.get(spec.run, key)

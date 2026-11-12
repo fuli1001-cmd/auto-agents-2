@@ -114,6 +114,14 @@ class PlanCandidates:
     async def review(self, rid, pending, context, schema, operation):
         ref = CandidateRef.model_validate(pending["candidate"])
         self.require_inputs(rid, Path(pending["integration"]), pending)
+        from .models import strict_schema
+        binding = {"version": 1, "operation": operation, "context_hash": digest(context),
+                   "schema_hash": digest(strict_schema(schema)), "source_hash": self.source_hash(pending)}
+        if pending.get("review_binding") not in (None, binding):
+            raise StateConflict("Plan review no longer matches its reserved candidate view")
+        if not pending.get("review_binding"):
+            pending["review_binding"] = binding
+            self.store.checkpoint(rid, self.key(pending["spec"]["operation"].removeprefix("recovery/patch/")), pending)
         data = self.candidates.record(ref)
         with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
             result = await self.engine._invoke("review", context, schema, Path(ref.source), rid, operation,
@@ -121,6 +129,29 @@ class PlanCandidates:
                 workspace_access=WorkspaceAccess(mode="read_only", purpose="plan_review", candidate=ref, input_seal=ref.seal))
         self.require_inputs(rid, Path(pending["integration"]), pending)
         return result
+
+
+    @staticmethod
+    def require_review_views(journal, get):
+        """Admit the author preimage and reviewer postimage only by exact receipts."""
+        from .authoring import author_context
+        pending = get(journal.get("candidate_reservation", "")) or {}
+        binding = pending.get("review_binding", {})
+        operation = pending.get("spec", {}).get("operation", "")
+        context = dict(journal.get("contract_review_context", {}))
+        basis = context.pop("controller_review_basis", None)
+        receipt = get("authority/reviews/" + digest(journal.get("review"))) or {}
+        spec = CandidateSpec.model_validate(pending.get("spec", {}))
+        author = get("authoring/" + digest([spec.operation, spec.generation])) or {}
+        expected_author = author_context(spec, pending["context"])
+        if (expected_author != journal.get("contract_author_context") or author.get("context") != expected_author
+                or pending.get("candidate") != journal.get("candidate")
+                or binding.get("version") != 1
+                or binding.get("operation") != operation.replace("recovery/patch/", "recovery/patch-review/", 1)
+                or receipt.get("review") != journal.get("review") or basis != receipt.get("basis")
+                or binding.get("context_hash") != digest(context)
+                or binding.get("source_hash") != journal.get("candidate_source_hash")):
+            raise StateConflict("Plan correction lost its exact author and candidate review views")
 
     def accept(self, rid, pending, plan, review):
         self.require_inputs(rid, Path(pending["integration"]), pending)
@@ -146,18 +177,24 @@ def validate_candidate_journal(store, rid, journal, get):
     from .candidate_workspace import CandidateWorkspace
     if journal["output_protocol"] != "workspace-files-v1":
         raise StateConflict("Unknown plan activation output protocol")
-    ref = CandidateRef.model_validate(journal["candidate"])
     candidates = CandidateWorkspace(store, None)
-    data = candidates.record(ref)
-    candidates.verify_seal(ref, ref.seal)
+    try:
+        ref = CandidateRef.model_validate(journal["candidate"])
+        data = candidates.record(ref)
+        candidates.verify_seal(ref, ref.seal)
+        acceptance = candidates.artifacts.json(data.get("acceptance", {}))
+        if not isinstance(acceptance, dict):
+            raise ValueError("Invalid candidate acceptance")
+        metadata = candidates.artifacts.json(acceptance["metadata"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise StateConflict("Plan activation candidate evidence is missing or corrupt; preserve its journal and source") from exc
     pending = get(journal["candidate_reservation"]) or {}
-    acceptance = candidates.artifacts.json(data.get("acceptance", {}))
     if (pending.get("candidate") != ref.model_dump() or pending.get("base_commit") != journal["base_commit"]
             or pending.get("source_hash") != journal["source_hash"]
             or data.get("status") not in {"COMMITTED", "INTEGRATED"}
             or data.get("commit") != journal["candidate_commit"]
             or data.get("acceptance") != journal["candidate_acceptance"]
-            or acceptance.get("seal") != ref.seal or candidates.artifacts.json(acceptance["metadata"]) != journal["plan"]):
+            or acceptance.get("seal") != ref.seal or metadata != journal["plan"]):
         raise StateConflict("Plan activation lost its exact accepted source candidate and private commit")
     with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
         if tree_hash(Path(ref.source)) != journal["candidate_source_hash"]:
@@ -211,3 +248,18 @@ def finish_handoff(store, rid, work):
     candidates = CandidateWorkspace(store, None)
     WorkspaceManager(store.root.parent).handoff_candidate(candidates, ref, work)
     store.finish_plan_candidate_handoff(rid, pointer, journal, candidates.record(ref))
+
+
+def validate_integrated_source(store, rid, journal, work):
+    """Read-only proof of the exact published plan checkout, without replaying Git."""
+    from .candidate_workspace import CandidateWorkspace
+    from .workspace import WorkspaceManager
+    if (journal.get("output_protocol") != "workspace-files-v1" or not journal.get("handoff_completed")
+            or journal.get("integration") != str(work)):
+        raise StateConflict("Plan continuation lacks its completed candidate handoff")
+    validate_candidate_journal(store, rid, journal, lambda key: store.get(rid, key))
+    ref = CandidateRef.model_validate(journal["candidate"])
+    candidates = CandidateWorkspace(store, None)
+    data = candidates.record(ref)
+    seal = candidates.verify_seal(ref, ref.seal)
+    WorkspaceManager.verify_stage_checkout(work, data["handoff_receipt"], seal)

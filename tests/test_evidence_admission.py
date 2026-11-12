@@ -1,10 +1,10 @@
 """Finite admission counterexamples and actual engine/recovery lifecycle boundaries."""
-from plan_proposal_fixtures import EvidencePlanPatch, proposal_response, full_response, freeze_legacy_author
 import asyncio
 import copy
 
 import pytest
 from evidence_test_fixtures import empty_contract, evidence_review
+from plan_proposal_fixtures import EvidencePlanPatch, freeze_legacy_author, full_response, proposal_response
 from test_contract_activation_contexts import cite_roles, prepare
 from test_recovery_contracts import apply, plan
 
@@ -174,7 +174,7 @@ async def test_actual_engine_author_review_pause_resume_and_reuse(tmp_path):
     from auto_agents_2.prompts import PromptCompiler
     class Agent(CodingAgent):
         views = []
-        async def invoke(self, stage, ctx, schema, workspace, rid, operation, fresh=False):
+        async def _respond(self, stage, ctx, schema, workspace, rid, operation, fresh=False):
             if stage in {"design", "plan"} or ctx.get("review_kind") == "plan":
                 self.views.append(copy.deepcopy(ctx))
                 assert ctx['controller_evidence_capabilities'] == capability_catalog()
@@ -182,7 +182,7 @@ async def test_actual_engine_author_review_pause_resume_and_reuse(tmp_path):
                 assert projected.payload['controller_evidence_capabilities'] == ctx['controller_evidence_capabilities']
                 prompt, _ = PromptCompiler().compile(stage, projected.payload)
                 assert 'testInfo.outputPath' in prompt
-            return await super().invoke(stage, ctx, schema, workspace, rid, operation, fresh)
+            return await super()._respond(stage, ctx, schema, workspace, rid, operation, fresh)
     request = tmp_path / 'request.md'
     request.write_text('Add two numbers')
     project = tmp_path / 'project'
@@ -247,8 +247,8 @@ async def test_real_patch_prepared_resume_revalidates_admission_and_activates_on
 async def test_actual_engine_preserves_unsupported_user_request_and_blocks(tmp_path):
     from test_workflow import CodingAgent, engine
     class Agent(CodingAgent):
-        async def invoke(self, stage, ctx, schema, *args, **kwargs):
-            result = await super().invoke(stage, ctx, schema, *args, **kwargs)
+        async def _respond(self, stage, ctx, schema, *args, **kwargs):
+            result = await super()._respond(stage, ctx, schema, *args, **kwargs)
             if stage == 'clarify':
                 result.requirements[0].acceptance.append('Record effective solver configuration')
             if stage == 'plan':
@@ -290,8 +290,8 @@ async def test_actual_engine_returns_model_derived_bad_clause_to_plan_then_verif
     from test_workflow import engine
     class Agent(ApprovingAgent):
         plans = 0
-        async def invoke(self, stage, ctx, schema, *args, **kwargs):
-            result = await super().invoke(stage, ctx, schema, *args, **kwargs)
+        async def _respond(self, stage, ctx, schema, *args, **kwargs):
+            result = await super()._respond(stage, ctx, schema, *args, **kwargs)
             if stage == 'plan':
                 self.plans += 1
                 if self.plans == 1:
@@ -320,7 +320,7 @@ async def test_actual_engine_returns_model_derived_bad_clause_to_plan_then_verif
 async def test_actual_patch_new_obligation_invalidates_old_evidence_without_resetting_counts(tmp_path):
     from test_stage_contract_corrections import setup_correction
     workflow, rid, _, _, _, agent = setup_correction(tmp_path)
-    invoke = agent.invoke
+    invoke = agent._respond
     async def with_obligation(stage, ctx, schema, *args, **kwargs):
         result = await invoke(stage, ctx, schema, *args, **kwargs)
         if schema in (PlanPatch, EvidencePlanPatch):
@@ -331,7 +331,7 @@ async def test_actual_patch_new_obligation_invalidates_old_evidence_without_rese
                 producer='EnvironmentManager', production_stage='environment', required_stage='verification'))
             result = proposal_response(result, ctx, schema)
         return result
-    agent.invoke = with_obligation
+    agent._respond = with_obligation
     await workflow.recovery.resume(rid)
     assert workflow.store.get(rid, 'plan_revision/current')['revision'] == 2
     assert workflow.store.get(rid, 'develop/done') == []
@@ -344,9 +344,7 @@ async def test_actual_patch_new_obligation_invalidates_old_evidence_without_rese
 async def test_actual_patch_cannot_activate_missing_or_unsupported_contract(tmp_path, bad):
     from test_stage_contract_corrections import setup_correction
     workflow, rid, _, old, record, agent = setup_correction(tmp_path)
-    if bad == "missing_contract":
-        await freeze_legacy_author(workflow, rid, record)
-    invoke = agent.invoke
+    invoke = agent._respond
     async def malformed(stage, ctx, schema, *args, **kwargs):
         result = await invoke(stage, ctx, schema, *args, **kwargs)
         if schema in (PlanPatch, EvidencePlanPatch):
@@ -360,7 +358,9 @@ async def test_actual_patch_cannot_activate_missing_or_unsupported_contract(tmp_
                     producer='EnvironmentManager', production_stage='environment', required_stage='verification'))
             result = proposal_response(result, ctx, schema)
         return result
-    agent.invoke = malformed
+    agent._respond = malformed
+    if bad == "missing_contract":
+        await freeze_legacy_author(workflow, rid, record)
     await workflow.recovery.resume(rid)
     assert workflow.store.get(rid, 'plan') == old.model_dump()
     assert workflow.store.get(rid, 'rounds/T3') == {'round': 17}
@@ -383,20 +383,20 @@ async def test_plain_patch_cannot_strip_new_admission_to_claim_legacy(tmp_path, 
     from test_recovery_contracts import patch_for
     from test_stage_contract_corrections import setup_correction
     workflow, rid, _, old, record, agent = setup_correction(tmp_path)
-    invoke = agent.invoke
+    invoke = agent._respond
     async def ordinary(stage, ctx, schema, *args, **kwargs):
         if schema in (PlanPatch, EvidencePlanPatch):
             return proposal_response(patch_for(PlanResult.model_validate(ctx['plan']), evidence_contract=empty_contract(ctx)), ctx, schema)
         if ctx.get('review_kind') == 'plan_patch':
             return evidence_review(ctx)
         return await invoke(stage, ctx, schema, *args, **kwargs)
-    agent.invoke = ordinary
+    agent._respond = ordinary
     identity, key, journal = await prepare(workflow, rid, record, monkeypatch)
     assert journal['version'] == 1 and not journal['patch']['contract_corrections']
     journal.pop('evidence_admission')
     journal['plan'].pop('evidence_contract')
     journal['patch'].pop('evidence_contract')
     workflow.store.checkpoint(rid, key, journal)
-    with pytest.raises(AA2Error, match='differs from the reviewed complete patch'):
+    with pytest.raises(AA2Error, match='exact accepted source candidate'):
         workflow.store.activate_plan_patch(rid, identity)
     assert workflow.store.get(rid, 'plan') == old.model_dump()

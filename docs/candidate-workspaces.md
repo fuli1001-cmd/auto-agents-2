@@ -59,6 +59,18 @@ Implemented components:
   and cumulative budgets. Unaccepted task candidates retain their original seals
   and state instead of using public Git as a recovery snapshot. Downstream task
   baseline continuation and generated-source coverage resealing remain incomplete.
+- Contract-correction journals retain the complete writer workspace contract and
+  separately bind the reviewed candidate view. Pre-edit and post-edit project
+  views are allowed to differ only through those exact source receipts. Rehashing
+  a mutated journal cannot substitute another view or accepted metadata object.
+  Historical JSON continuations consume their persisted responses without another
+  author call. Changing only the output transport does not reset evidence-neutral
+  rejection limits or stopped selections; old ledger encodings remain unchanged.
+- Recording-plan followup checks the completed candidate Git handoff and complete
+  checkout before issuing a continuation permit. It does not reconstruct a legacy
+  untracked-file preimage after the new plan has become tracked. Concurrent edits
+  remain in place and block continuation. This does not complete the separate
+  migration of retained task sources into new recording-repair candidates.
 - Clarification writes its actual requirement document and records controller
   acceptance annotations as a separate exact static derivation. Existing-coverage
   checks run in that same source after protection and coverage-review gates.

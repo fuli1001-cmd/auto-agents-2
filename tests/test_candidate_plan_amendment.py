@@ -212,3 +212,36 @@ async def test_metadata_recording_amendment_preserves_exact_structured_limits(tm
         assert affected == reopened == {'T1'}
         assert result.tasks[0] == previous.tasks[0]
         assert 'document' not in result.model_dump()
+
+
+def test_file_transport_change_cannot_reset_retained_rejection_counts_or_stops(tmp_path):
+    from test_recovery_policy import ready
+
+    from auto_agents_2.errors import RecoveryPathExhausted
+    from auto_agents_2.plan_proposals import protocol
+    from auto_agents_2.state_codec import checkpoint_wire_bytes_db
+    from auto_agents_2.workspace import tree_hash
+    workflow, rid, work, plan, failure = ready(tmp_path)
+    guard = workflow.recovery_policy.progress
+    context = guard.inputs(rid, failure, work, plan)
+    source = tree_hash(work)
+    current = guard.basis(context, source, 'plan_patch')
+    legacy = guard.basis({**context, PROTOCOL_KEY: protocol()}, source, 'plan_patch')
+    retained = guard.basis(context, source, 'plan_patch', _retained_metadata_wire=True)
+    assert current == legacy and retained != current
+    guard.record(rid, failure.origin_id, 'plan_patch', retained, 'old-operation', {'status': 'rejected'})
+    guard.record(rid, failure.origin_id, 'plan_patch', current, 'new-operation', {'status': 'rejected'})
+    old_key = f'recovery/no-progress/plan_patch/{retained}'
+    stop_key = guard._stop_key('fixture-cycle', 'fixture-selection')
+    original_facts = {**guard._facts(rid, failure, work, plan), 'plan_patch': retained}
+    workflow.store.checkpoint(rid, stop_key, {'facts': original_facts, 'question_key': 'fixture-unasked',
+        'excluded_actions': {'plan_patch': {'operations': ['old-operation', 'new-operation']}},
+        'reason': 'Two completed refusals on identical evidence'})
+    with workflow.store.connect() as db:
+        before = {key: checkpoint_wire_bytes_db(db, rid, key) for key in (old_key, stop_key)}
+    exclusion = guard.exclusions(rid, failure, work, plan)['plan_patch']
+    assert set(exclusion['operations']) == {'old-operation', 'new-operation'}
+    with pytest.raises(RecoveryPathExhausted):
+        guard.resume_operation(rid, failure, work, plan, 'fixture-cycle', 'fixture-selection')
+    with workflow.store.connect() as db:
+        assert {key: checkpoint_wire_bytes_db(db, rid, key) for key in before} == before
