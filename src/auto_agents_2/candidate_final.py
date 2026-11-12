@@ -100,7 +100,8 @@ class CandidateFinal:
         if not pending.get("metadata"):
             outcome = await self.engine.authoring.generate(CandidateSpec.model_validate(pending["spec"]),
                 pending["base"], pending["request"],
-                **({"parent": CandidateRef.model_validate(pending["parent"]), "initialization": pending["merge"]}
+                **({"parent": CandidateRef.model_validate(pending["parent"]),
+                    **({"initialization": pending["merge"]} if pending.get("merge") else {})}
                    if pending["spec"]["purpose"] == "delivery_repair" else {}))
             self.candidates.document(outcome.candidate_ref, "README.md")
             pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=outcome.metadata.model_dump(), phase="sealed")

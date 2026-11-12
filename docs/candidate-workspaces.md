@@ -196,8 +196,21 @@ Implemented components:
   Permit completion and final consumer publication share a transaction. Writer,
   acceptance and publication interruptions reuse the retained outcome and round.
   Upstream contract/prototype conflicts remain with their original owners.
+- A known published runtime failure can select source repair through the existing
+  recovery decision. Version 3 records that selection through the normal scoped
+  permit API before reserving an implementation round. Its writer starts from the
+  exact accepted parent commit, preserves the parent seal and uses its own edited
+  source for all final gates. Runtime attempts and delivery implementation rounds
+  remain cumulative across the second publication and interruptions. Primary-source
+  drift, substituted permits and exhausted budgets block another writer. Unknown
+  runtime observations and read-only runtime recheck still require their remaining
+  recovery integration; they are not converted into permission to edit.
+  Non-build probes no longer manufacture absent Node output/dependency-cache roots:
+  this keeps their observed command inputs stable without weakening identity checks
+  or the declared build-output contract.
 
-Remaining integration work includes runtime/final-failure delivery repair, delivery recovery-request routing and its legacy bridge,
+Remaining integration work includes read-only runtime recheck, final-failure recovery,
+delivery recovery-request routing and the legacy new-author bridge,
 recording task repair, authority-transition and older task recovery, private execution-file
 input mounts, remaining environment/generator recovery, parallel baseline continuations,
 cross-source descendant rechecks, remaining legacy-operation admission, and candidate retirement. These are required migration work,

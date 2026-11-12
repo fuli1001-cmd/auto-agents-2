@@ -254,8 +254,14 @@ class VerificationService:
             staging = generated / output
             staging.mkdir(parents=True)
             overlays.append((staging, destination))
-        outputs = [scratch, cwd / ".pytest_cache", cwd / ".next", cwd / "dist", cwd / "test-results",
-                   *(cwd / "node_modules" / name for name in sorted(NODE_RUNTIME_CACHES))]
+        # A non-build probe must not manufacture Node output/dependency roots.
+        # Those empty scaffolds otherwise change the runtime command's inferred
+        # input contract after execution. Declared outputs use the overlays above;
+        # existing legacy runtime material retains its established write boundary.
+        outputs = [scratch, cwd / ".pytest_cache", cwd / "test-results",
+                   *(cwd / name for name in (".next", "dist") if (cwd / name).exists()),
+                   *(cwd / "node_modules" / name for name in sorted(NODE_RUNTIME_CACHES)
+                     if (cwd / "node_modules").is_dir())]
         outputs = [path for path in outputs if path not in {destination for _, destination in overlays}]
         if current_execution() is not None:
             caches = {workspace / row["path"] for row in current_execution().mounts if row["role"] == "cache"}

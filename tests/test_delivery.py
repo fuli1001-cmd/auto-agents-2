@@ -636,12 +636,27 @@ async def test_later_user_commit_after_publication_is_never_reset(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_runtime_source_fix_returns_to_isolated_verification(tmp_path):
+@pytest.mark.parametrize("boundary", [None, "after_author", "after_publication", "budget", "source", "permit"])
+async def test_runtime_source_fix_returns_to_isolated_verification(tmp_path, monkeypatch, boundary):
     from auto_agents_2.delivery import RuntimeVerificationError
-    from auto_agents_2.models import Change, ImplementationResult
+    from auto_agents_2.models import Change, ImplementationMetadata, ImplementationResult
     project, requirements = fixture(tmp_path)
+    authors, reviews = [], []
 
     class RuntimeRepairAgent(CodingAgent):
+        async def invoke(self, stage, context, schema, workspace, rid, operation, fresh=False, *, access=None):
+            if operation.startswith("delivery-repair/"):
+                assert schema is ImplementationMetadata and access.mode == "candidate_write"
+                assert access.purpose == "delivery_repair"
+                parent = workflow.authoring.candidates.record(access.candidate)["parent"]
+                assert parent and parent["source"] != str(workspace)
+                assert workflow.authoring.candidates.record(access.candidate)["baseline"]["commit"] == workflow.store.get(rid, "delivery/journal")["candidate"]
+                authors.append(str(workspace))
+            if stage == "verify" and operation.startswith("reintegration-review/"):
+                assert access.mode == "read_only" and str(workspace) == authors[-1]
+                reviews.append(str(workspace))
+            return await super().invoke(stage, context, schema, workspace, rid, operation, fresh, access=access)
+
         async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if operation.startswith("delivery-repair/"):
                 assert workspace != project
@@ -651,6 +666,64 @@ async def test_runtime_source_fix_returns_to_isolated_verification(tmp_path):
             return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     workflow = engine(project, RuntimeRepairAgent())
+    invalidate = workflow.delivery._invalidate_completion
+    def capture_invalidation(rid, journal, assessment):
+        from auto_agents_2.builds import runtime_commands
+        from auto_agents_2.environment import Environment
+        from auto_agents_2.models import parse_plan
+        raw = journal["environment"]
+        environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw.get("resolution", {}))
+        with workflow.store.connect() as db:
+            batches = workflow.store.checkpoint_rows_db(db, rid, prefix="verification/batches/")
+        (tmp_path / "runtime-identity-debug.json").write_text(json.dumps({
+            "assessment": assessment, "expected": [c.model_dump() for c in runtime_commands(parse_plan(journal["plan"]), project, environment)],
+            "observed": journal["completion_evidence"]["checks"],
+            "producer_commands": [value["commands"] for _, value in batches if any(
+                row.get("command_hash") == result.get("command_hash") for row in value.get("checks", [])
+                for result in journal["completion_evidence"]["checks"])]}, indent=2))
+        return invalidate(rid, journal, assessment)
+    monkeypatch.setattr(workflow.delivery, "_invalidate_completion", capture_invalidation)
+    from auto_agents_2.sandbox import SandboxRunner
+    workflow.sandbox = SandboxRunner(workflow.store.root)
+    workflow.verifier.sandbox = workflow.sandbox
+    workflow.authoring.agent.sandbox = workflow.sandbox
+    def no_json(*args, **kwargs):
+        raise AssertionError("Published runtime repair cannot dispatch or apply a fresh legacy JSON author")
+    monkeypatch.setattr("auto_agents_2.engine.apply_prepared", no_json)
+    async def retain_boundary(rid, failure):
+        raise failure
+    monkeypatch.setattr(workflow, "_wait_prerequisite", retain_boundary)
+    verify = workflow.delivery.verify
+    async def changed_source(rid, journal):
+        if boundary == "source":
+            (project / "calc.py").write_text("# Preserve concurrent published edit\n")
+        return await verify(rid, journal)
+    monkeypatch.setattr(workflow.delivery, "verify", changed_source)
+    decide = workflow.recovery.delivery_decision
+    async def changed_permit(rid, *args, **kwargs):
+        action = await decide(rid, *args, **kwargs)
+        if boundary == "permit":
+            key = workflow.store.get(rid, "recovery/delivery-action")
+            permit = workflow.store.get(rid, key)
+            workflow.store.checkpoint(rid, key, {**permit, "source_hash": "unrelated-source"})
+        return action
+    monkeypatch.setattr(workflow.recovery, "delivery_decision", changed_permit)
+    from auto_agents_2.review_evidence import ReviewEvidence
+    checkpoint = workflow.store.checkpoint
+    complete = ReviewEvidence.complete
+    def interrupted_checkpoint(rid, key, value):
+        if (boundary == "after_author" and key.startswith("candidate/delivery-runtime/")
+                and "/repair/" in key and value.get("phase") == "sealed"):
+            raise asyncio.CancelledError()
+        return checkpoint(rid, key, value)
+    def interrupted_publication(service, rid, key, results, **kwargs):
+        result = complete(service, rid, key, results, **kwargs)
+        if boundary == "after_publication" and any(name.startswith("candidate/delivery-runtime/") and "/repair/" in name
+                                                   for name in (kwargs.get("updates") or {})):
+            raise asyncio.CancelledError()
+        return result
+    monkeypatch.setattr(workflow.store, "checkpoint", interrupted_checkpoint)
+    monkeypatch.setattr(ReviewEvidence, "complete", interrupted_publication)
     checks = workflow.delivery.runtime
     failed = False
 
@@ -658,15 +731,55 @@ async def test_runtime_source_fix_returns_to_isolated_verification(tmp_path):
         nonlocal failed
         if not failed:
             failed = True
+            if boundary == "budget":
+                workflow.store.checkpoint(workflow.store.current()["id"], "rounds/delivery",
+                                          {"round": workflow.config.load().execution.max_rounds})
             raise RuntimeVerificationError([{"failure": "injected main-workdir contract failure"}])
         return await checks(*args)
 
     workflow.delivery.runtime = runtime
-    result = await workflow.start(str(requirements))
+    if boundary in {"budget", "source", "permit"}:
+        from auto_agents_2.faults import HumanIntervention
+        with pytest.raises(HumanIntervention):
+            await workflow.start(str(requirements))
+        rid = workflow.store.current()["id"]
+        count = workflow.store.get(rid, "rounds/delivery")
+        assert count == ({"round": workflow.config.load().execution.max_rounds} if boundary == "budget" else None)
+        assert not authors and not reviews
+        assert workflow.store.get(rid, "delivery/journal")["runtime_budget_used"] == 1
+        calls = list(workflow.agent.calls)
+        with pytest.raises(HumanIntervention):
+            await workflow.start()
+        assert workflow.agent.calls == calls and not authors
+        assert workflow.store.get(rid, "rounds/delivery") == count
+        if boundary == "source":
+            assert (project / "calc.py").read_text() == "# Preserve concurrent published edit\n"
+        else:
+            assert "# runtime ready" not in (project / "calc.py").read_text()
+        return
+    if boundary in {"after_author", "after_publication"}:
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(str(requirements))
+        rid = workflow.store.current()["id"]
+        assert workflow.store.get(rid, "rounds/delivery")["round"] == 1 and len(authors) == 1
+        assert workflow.store.get(rid, "delivery/journal")["runtime_budget_used"] == 1
+        monkeypatch.setattr(workflow.store, "checkpoint", checkpoint)
+        monkeypatch.setattr(ReviewEvidence, "complete", complete)
+        result = await workflow.start()
+    else:
+        result = await workflow.start(str(requirements))
     assert result["status"] == "SUCCEEDED"
     assert (project / "calc.py").read_text().startswith("# runtime ready")
     assert workflow.store.get(result["id"], "rounds/delivery")["round"] == 1
     assert [s for s, _ in workflow.agent.calls].count("verify") == 2
+    assert len(authors) == 1 and reviews == authors
+    rid = result["id"]
+    receipt = workflow.store.get(rid, "delivery/receipt")
+    assert receipt["runtime_budget_used"] == 2 and receipt["reintegrations"] == 0
+    permit = workflow.store.get(rid, workflow.store.get(rid, "recovery/delivery-action"))
+    assert permit["phase"] == "completed" and permit["outcome"]["commit"] == receipt["candidate"]
+    assert permit["authority_failure"]["phase"] == "runtime"
+    assert not list((workflow.store.root / "processes").glob("*.json"))
 
 
 def test_partial_recovery_keeps_unknown_index_lock_and_staged_edits(tmp_path):

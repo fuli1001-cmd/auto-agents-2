@@ -473,6 +473,20 @@ class CandidateWorkspace:
             raise PolicyViolation("Invalid candidate run")
         if initialization is not None:
             initial_tree = self.require_initialization(spec, commit, parent, initialization)
+        accepted_parent = False
+        if parent is not None and initialization is None:
+            parent_record = self.record(parent)
+            self.verify_seal(parent, parent.seal)
+            if parent_record["spec"]["sensitive_paths"] != spec.sensitive_paths:
+                raise StateConflict("Parent source admission policy changed before candidate initialization")
+            if parent_record["baseline"]["commit"] != commit:
+                self.execution_state(parent)
+                controller = CandidateGit(self.store.root.parent, Path(parent.source),
+                    self.store.root / "candidate-control" / parent.run / parent.id)
+                if (parent_record.get("commit") != commit or not parent_record.get("acceptance")
+                        or controller.tree(commit) != parent_record.get("commit_intent", {}).get("tree")):
+                    raise StateConflict("Parent candidate requires exact accepted-commit or explicit merge reconciliation")
+                accepted_parent = True
         cid = identifier("candidate")
         base = self.store.root / "candidates" / spec.run / cid
         control = self.store.root / "candidate-control" / spec.run / cid
@@ -526,7 +540,7 @@ class CandidateWorkspace:
                     raise StateConflict("Merged source conflicts with the candidate input boundary")
         else:
             initial_public = public
-        if parent is None or initialization is not None:
+        if parent is None or initialization is not None or accepted_parent:
             for path, entry in initial_public.items():
                 target = source / path
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -552,7 +566,7 @@ class CandidateWorkspace:
         baseline = {"version": 1, "commit": commit, "tree": git.tree(commit), "public": public,
                     "inherited": inherited, "contracts": spec.contracts,
                     "accepted_entries": (accepted_entries if accepted_entries is not None else
-                                         parent_record["baseline"]["accepted_entries"] if parent else initial_entries)}
+                                         parent_record["baseline"]["accepted_entries"] if parent and not accepted_parent else initial_entries)}
         baseline_ref = self.artifacts.put(baseline, "candidate_baseline")
         ref = CandidateRef(id=cid, run=spec.run, source=str(source), directory_identity=root_contract[:2],
                            directory_mode=root_contract[2],
