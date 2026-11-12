@@ -3482,8 +3482,12 @@ class WorkflowEngine:
         contracts = {"task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
                      "authority": digest(self.authority.identity(rid))}
         if saved.get("output_protocol") == "workspace-files-v1":
-            if saved["contracts"] != contracts or saved["base"] != base:
+            if saved["contracts"] != contracts:
                 raise StateConflict("Candidate task baseline or authority changed; retain its source and evidence for reconciliation")
+            if saved["base"] != base:
+                from .task_baselines import prepare_candidate_recheck, prepare_candidate_repair
+                saved = (prepare_candidate_recheck(self, rid, task, saved, base, state)
+                         if saved.get("phase") == "reverify" else prepare_candidate_repair(self, rid, task, saved, base))
             if saved.get("commit"):
                 ref = CandidateRef.model_validate(saved["candidate"])
                 candidates.verify_seal(ref, ref.seal)
@@ -3495,9 +3499,16 @@ class WorkflowEngine:
             self.store.checkpoint(rid, "candidate/task-history/" + task.id + "/" + digest(saved), saved)
             parent = saved.get("candidate")
             saved = {"parent_candidate": parent, "previous_evidence": saved,
+                     **({"baseline_initialization": saved["baseline_initialization"]} if saved.get("baseline_initialization") else {}),
                      "feedback": {**selected_feedback(saved), **{k: saved[k] for k in
                          ("checks", "review", "environment_error", "candidate_error") if k in saved}},
                      "recovery_permit": saved.get("recovery_permit"), "preview_permit": saved.get("preview_permit")}
+            if saved.get("baseline_initialization"):
+                merged = saved["baseline_initialization"]
+                saved["feedback"]["baseline_refresh"] = {"incoming_base": base,
+                    "receipt": merged["receipt"], "conflicts": merged["conflicts"],
+                    "reason": "Preserve the retained source and accepted dependency changes within the existing task scope. "
+                              "This merge is not implementation acceptance or permission to weaken validation."}
         if not saved.get("output_protocol"):
             if saved.get("phase") in {"implementing", "applied", "tested", "reverify"} and legacy_reassessment is None:
                 raise StateConflict("Unversioned unfinished task needs exact legacy reconciliation before new authoring")
@@ -3543,13 +3554,16 @@ class WorkflowEngine:
             for scope in task.allowed_paths:
                 if scope.endswith(("package-lock.json", "next-env.d.ts")):
                     generated.append(scope)
-            spec = CandidateSpec(run=rid, operation=key, stage="implement", purpose="task_repair" if saved.get("parent_candidate") else "implementation",
+            purpose = ("merge_repair" if saved.get("baseline_initialization", {}).get("conflicts") else
+                       "task_repair" if saved.get("parent_candidate") else "implementation")
+            spec = CandidateSpec(run=rid, operation=key, stage="implement", purpose=purpose,
                 generation=saved["generation"], task=task.id, origin=task.origin_id or task.id,
                 revision=str(state["revision"]), allowed_paths=task.allowed_paths, generated_paths=generated,
                 sensitive_paths=self.config.load().sensitive_paths, contracts=contracts,
                 permits=[saved["recovery_permit"]] if saved.get("recovery_permit") else [])
             parent = CandidateRef.model_validate(saved["parent_candidate"]) if saved.get("parent_candidate") else None
-            outcome = await self.authoring.generate(spec, base, saved["request"], parent=parent)
+            outcome = await self.authoring.generate(spec, base, saved["request"], parent=parent,
+                                                    initialization=saved.get("baseline_initialization"))
             saved.update(candidate=outcome.candidate_ref.model_dump(), workspace=outcome.candidate_ref.source,
                          implementation=outcome.metadata.model_dump(), phase="sealed")
             self.store.checkpoint(rid, key, saved)
@@ -3569,7 +3583,7 @@ class WorkflowEngine:
             self._task_approval_context(rid, work, context)
             self._task_design_context(rid, work)
             try:
-                if data["status"] == "AUTHOR_SEALED":
+                if data["status"] in {"AUTHOR_SEALED", "INITIALIZED"}:
                     candidates.precheck(ref)
                 if candidates.record(ref)["status"] == "PRECHECKED":
                     await self.authoring.review_protection(ref, saved["request"])

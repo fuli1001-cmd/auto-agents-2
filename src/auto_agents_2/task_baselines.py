@@ -7,6 +7,97 @@ from .util import digest
 from .workspace import git, path_allowed, tree_hash
 
 
+def prepare_candidate_repair(engine, rid, task, saved, base, *, recheck=False):
+    """Carry a sealed rejected source into an already authorized repair attempt."""
+    from pathlib import Path
+
+    from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
+    from .faults import StateConflict
+    if recheck:
+        permit = engine.recovery_policy.validate_consumption(rid, saved.get("recovery_permit"), expected={"recheck"})
+        if (saved.get("phase") != "reverify" or not permit or permit.get("phase") != "started"
+                or task.id not in permit.get("outcome", {}).get("expected_tasks", [])
+                or task.id in permit.get("outcome", {}).get("tasks", {})
+                or permit.get("task_scopes", {}).get(task.id) != task.allowed_paths):
+            raise StateConflict("Candidate baseline recheck lacks its exact unused inspection permit")
+    elif saved.get("phase") != "rejected" or not engine.recovery_policy.task_authorized(rid, saved, task):
+        raise StateConflict("Candidate baseline change requires the existing scoped repair authorization")
+    integration = engine.store.root / "worktrees" / rid / "integration"
+    if (not integration.is_dir() or git(integration, "rev-parse", "HEAD") != base
+            or git(integration, "status", "--porcelain", "--untracked-files=all")
+            or not engine.workspaces.is_ancestor(saved["base"], base)):
+        raise StateConflict("Candidate repair baseline is not the current accepted integration lineage")
+    ref = CandidateRef.model_validate(saved["candidate"])
+    candidates = engine.authoring.candidates
+    data = candidates.record(ref)
+    if (ref.run != rid or data["spec"]["task"] != task.id or data["spec"]["origin"] != (task.origin_id or task.id)
+            or data["spec"]["allowed_paths"] != task.allowed_paths or data["baseline"]["commit"] != saved["base"]
+            or data["spec"]["contracts"] != saved["contracts"] or saved.get("workspace") != ref.source
+            or data["spec"]["sensitive_paths"] != engine.config.load().sensitive_paths):
+        raise StateConflict("Retained task source no longer matches its original repair scope")
+    with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+        if tree_hash(Path(ref.source)) != saved["source_hash"]:
+            raise StateConflict("Retained candidate changed before baseline repair")
+    merged = saved.get("baseline_initialization")
+    if merged is None:
+        snapshot = engine.workspaces.snapshot_candidate(candidates, ref)
+        merged = engine.workspaces.merge_candidate_trees(candidates, ref, snapshot, base)
+        saved = {**saved, "baseline_initialization": merged}
+        engine.store.checkpoint(rid, "develop/task/" + task.id, saved)
+    if merged.get("candidate") != ref.model_dump() or merged.get("incoming") != base:
+        raise StateConflict("Retained baseline merge belongs to different inputs")
+    if any(not path_allowed(row["path"], task.allowed_paths) for row in merged.get("conflicts", [])):
+        raise StateConflict("Baseline conflict is outside the existing task repair scope")
+    if recheck and merged.get("conflicts"):
+        raise StateConflict("A baseline conflict needs scoped author repair, not an inspection permit")
+    scope = CandidateSpec.model_validate({**data["spec"], "purpose": "merge_repair" if merged.get("conflicts") else "task_repair"})
+    candidates.require_initialization(scope, base, ref, merged)
+    return saved
+
+
+def prepare_candidate_recheck(engine, rid, task, saved, base, state):
+    """Initialize an owned merged source for fresh checks, without another writer."""
+    from pathlib import Path
+
+    from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
+    from .faults import StateConflict
+    from .models import ImplementationMetadata
+    saved = prepare_candidate_repair(engine, rid, task, saved, base, recheck=True)
+    parent = CandidateRef.model_validate(saved["candidate"])
+    candidates = engine.authoring.candidates
+    previous = candidates.record(parent)
+    identity = digest([parent.model_dump(), base, saved["recovery_permit"], state["revision"]])
+    key = "candidate-baseline-recheck/" + identity
+    record = engine.store.get(rid, key)
+    if record is None:
+        spec = CandidateSpec.model_validate({**previous["spec"], "operation": key,
+            "purpose": "implementation", "revision": str(state["revision"]),
+            "permits": [saved["recovery_permit"]]})
+        engine.store.checkpoint(rid, key, {"version": 1, "phase": "creating", "parent": parent.model_dump(),
+            "incoming": base, "spec": spec.model_dump(), "previous": saved})
+        ref = candidates.create(spec, base, parent=parent, initialization=saved["baseline_initialization"])
+        record = {"version": 1, "phase": "created", "parent": parent.model_dump(), "incoming": base,
+                  "spec": spec.model_dump(), "previous": saved, "candidate": ref.model_dump()}
+        engine.store.checkpoint(rid, key, record)
+    if record.get("phase") not in {"created", "initialized"} or record.get("previous") != saved:
+        raise StateConflict("Baseline recheck initialization is unknown or changed; preserve its reservation")
+    ref = CandidateRef.model_validate(record["candidate"])
+    if candidates.record(ref)["status"] == "PREPARED":
+        candidates.initialize_recheck(ref)
+    candidates.require_initialization_observation(ref, candidates.record(ref))
+    with source_identity_scope(ref, previous["spec"]["sensitive_paths"], candidates.record(ref)["placeholders"]):
+        source = tree_hash(Path(ref.source))
+    updated = {"output_protocol": "workspace-files-v1", "phase": "sealed", "candidate": ref.model_dump(),
+        "workspace": ref.source, "source_hash": source, "base": base, "contracts": saved["contracts"],
+        "authority_sources": saved.get("authority_sources"), "generation": saved["generation"],
+        "request": saved["request"], "previous_evidence": saved, "author_input": saved.get("author_input"),
+        "recovery_permit": saved["recovery_permit"], "observation_id": saved.get("observation_id"),
+        "implementation": ImplementationMetadata(summary="Controller re-verification of retained merged source").model_dump(),
+        "baseline_recheck": key}
+    engine.store.checkpoints(rid, {key: {**record, "phase": "initialized"}, "develop/task/" + task.id: updated})
+    return updated
+
+
 def refresh_task_baseline(engine, rid, task, saved, work, base, revision):
     store, manager = engine.store, engine.workspaces
     task_key = "develop/task/" + task.id

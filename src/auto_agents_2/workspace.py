@@ -3,6 +3,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -13,7 +14,7 @@ from pathlib import Path
 from .errors import AA2Error, IntegrationConflict, PolicyViolation, ProtectedChange, ReplacementMismatch
 from .faults import StateConflict
 from .models import Change
-from .util import atomic_write, contained, digest
+from .util import atomic_write, contained, digest, identifier
 
 EXCLUDED = {".git", ".aa2", ".conda-env", ".venv", "node_modules", ".next", "__pycache__",
             ".pytest_cache", ".ruff_cache", ".cache", "test-results", "dist", "build", ".aws", ".ssh", ".codex", ".gemini"}
@@ -314,7 +315,7 @@ class CandidateGit:
         self.git_dir = Path(git(project, "rev-parse", "--path-format=absolute", "--git-common-dir"))
         self.index = control / "index"
 
-    def run(self, *args, raw=None, env=None, git_dir=None, index=None):
+    def run(self, *args, raw=None, env=None, git_dir=None, index=None, return_status=False):
         variables = git_environment(env)
         variables["GIT_INDEX_FILE"] = str(index or self.index)
         result = subprocess.run(["git", "--literal-pathspecs", "--git-dir=" + str(git_dir or self.git_dir),
@@ -322,6 +323,8 @@ class CandidateGit:
             "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.fsmonitor=false",
             "-c", "core.untrackedCache=false", *args], input=raw, capture_output=True,
             env=variables, timeout=120)
+        if return_status:
+            return result.returncode, result.stdout
         if result.returncode:
             # Native configuration, file contents and filter output are not logs.
             raise StateConflict("Controller candidate Git operation failed: " + args[0])
@@ -433,6 +436,154 @@ class WorkspaceManager:
     def __init__(self, project: Path):
         self.project = project.resolve()
         self.root = self.project / ".aa2"
+
+    def snapshot_candidate(self, candidates, ref):
+        """Preserve a stopped source for recovery without granting acceptance."""
+        from datetime import datetime, timezone
+        if candidates.store.root != self.root:
+            raise StateConflict("Recovery snapshot belongs to a different project")
+        data = candidates.record(ref)
+        if (data["status"] not in {"AUTHOR_SEALED", "PRECHECKED", "EXECUTION_AUTHORIZED", "VALIDATION_READY",
+                                   "VERIFIED", "ACCEPTED", "COMMITTED", "INTEGRATED"}
+                or data.get("pending_derivation") or data.get("pending_runtime")
+                or data.get("cleanup", {}).get("status") != "cleaned"
+                or data.get("cleanup", {}).get("lease") != data.get("writer", {}).get("lease")):
+            raise StateConflict("Recovery snapshot requires a stopped owned candidate; preserve unfinished work")
+        seal = candidates.verify_seal(ref, ref.seal)
+        control = self.root / "candidate-control" / ref.run / ref.id / "recovery"
+        if control.absolute() != control.resolve() or (control / "index").is_symlink():
+            raise StateConflict("Recovery private index ownership changed")
+        control.mkdir(exist_ok=True)
+        controller = CandidateGit(self.project, Path(ref.source), control)
+        key = "candidate-recovery-snapshot/" + ref.id + "/" + ref.seal["hash"]
+        saved = candidates.store.get(ref.run, key)
+        tree = controller.build_tree(data["baseline"], seal, candidates.artifacts)
+        if saved is None:
+            target = f"refs/aa2/{ref.run}/recovery-candidates/{ref.id}/{ref.seal['hash']}"
+            if controller.run("for-each-ref", "--format=%(objectname)", target).decode().strip():
+                raise StateConflict("Unowned recovery ref exists; preserve its unknown outcome")
+            intent = {"version": 1, "tree": tree, "parents": [data["baseline"]["commit"]],
+                "ref": target, "before": "", "date": datetime.now(timezone.utc).isoformat(),
+                "message": "aa2: unaccepted recovery source snapshot"}
+            saved = {"version": 1, "kind": "unaccepted_recovery", "phase": "prepared",
+                     "candidate": ref.model_dump(), "spec_hash": digest(data["spec"]), "intent": intent}
+            candidates.store.checkpoint(ref.run, key, saved)
+        if (saved.get("version") != 1 or saved.get("kind") != "unaccepted_recovery"
+                or saved.get("candidate") != ref.model_dump() or saved.get("spec_hash") != digest(data["spec"])
+                or saved["intent"]["tree"] != tree or saved["intent"]["parents"] != [data["baseline"]["commit"]]):
+            raise StateConflict("Recovery snapshot inputs changed; preserve the original journal")
+        commit = controller.commit(saved["intent"])
+        candidates.verify_seal(ref, ref.seal)
+        completed = {**saved, "phase": "completed", "commit": commit}
+        if saved != completed:
+            candidates.store.checkpoint(ref.run, key, completed)
+        return completed
+
+    def merge_candidate_trees(self, candidates, ref, snapshot, incoming):
+        """Compute a private public-source merge; no ref or acceptance is published."""
+        from .candidate_workspace import canonical
+        from .readview import sensitive
+        if candidates.store.root != self.root or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", incoming):
+            raise StateConflict("Baseline merge requires its owned project and exact incoming commit")
+        data = candidates.record(ref)
+        seal = candidates.verify_seal(ref, ref.seal)
+        key = "candidate-recovery-snapshot/" + ref.id + "/" + ref.seal["hash"]
+        if (snapshot != candidates.store.get(ref.run, key) or snapshot.get("phase") != "completed"
+                or snapshot.get("candidate") != ref.model_dump() or snapshot.get("kind") != "unaccepted_recovery"):
+            raise StateConflict("Baseline merge requires its exact owned recovery snapshot")
+        control = self.root / "candidate-control" / ref.run / ref.id / identifier("merge")
+        if control.absolute() != control.resolve():
+            raise StateConflict("Private merge directory ownership changed")
+        control.mkdir()
+        source = control / "source"
+        source.mkdir()
+        controller = CandidateGit(self.project, source, control)
+        if controller.tree(snapshot["commit"]) != snapshot["intent"]["tree"]:
+            raise StateConflict("Recovery snapshot tree changed before baseline merge")
+        # Do not run repository-configured programs before source protection.
+        status, _ = controller.run("config", "--get-regexp", r"^(merge\..*\.driver|filter\..*\.(clean|smudge|process))$",
+                                   return_status=True)
+        if status != 1:
+            raise StateConflict("Private merge cannot execute custom merge/filter drivers")
+        status, default = controller.run("config", "--get", "merge.default", return_status=True)
+        if status not in {0, 1} or status == 0 and default.strip() not in {b"text", b"binary", b"union"}:
+            raise StateConflict("Private merge has an unsupported default merge driver")
+        incoming_entries = controller.entries(incoming)
+        public, inherited = {}, {}
+        for path, entry in incoming_entries.items():
+            canonical(path)
+            if (sensitive(Path(path), data["spec"]["sensitive_paths"]) or set(Path(path).parts) & EXCLUDED
+                    or entry["mode"] not in {"100644", "100755"}):
+                inherited[path] = entry
+            else:
+                public[path] = entry
+        retained_entries = controller.entries(snapshot["commit"])
+        retained = {path: retained_entries[path] for path, entry in seal.entries.items() if entry["kind"] == "file"}
+        if any(path == hidden or path.startswith(hidden + "/") or hidden.startswith(path + "/")
+               for path in retained for hidden in inherited):
+            raise StateConflict("Retained source conflicts with the incoming nonpublic baseline")
+
+        def public_tree(entries):
+            controller.run("read-tree", "--empty")
+            rows = b"".join(entry["mode"].encode() + b" " + entry["oid"].encode() + b"\t" + path.encode() + b"\0"
+                            for path, entry in sorted(entries.items()))
+            controller.run("update-index", "-z", "--index-info", raw=rows)
+            paths = b"".join(path.encode() + b"\0" for path in sorted(entries))
+            attrs = controller.run("check-attr", "--cached", "-z", "--stdin", "filter", "ident",
+                                   "working-tree-encoding", "merge", raw=paths).split(b"\0")
+            for index in range(0, len(attrs) - 1, 3):
+                allowed = {b"unspecified", b"unset"}
+                if attrs[index + 1] == b"merge":
+                    allowed |= {b"set", b"text", b"binary", b"union"}
+                if attrs[index + 2] not in allowed:
+                    raise StateConflict("Private merge requires unsupported source conversion or merge attributes")
+            tree = controller.run("write-tree").decode().strip()
+            if controller.entries(tree) != entries:
+                raise StateConflict("Private merge projection differs from its input tree")
+            return tree
+
+        base_tree = public_tree(data["baseline"]["public"])
+        incoming_tree, retained_tree = public_tree(public), public_tree(retained)
+        controller.run("-c", "core.autocrlf=false", "read-tree", "--reset", "-u", incoming_tree)
+        status, _ = controller.run("-c", "core.autocrlf=false", "-c", "rerere.enabled=false",
+            "-c", "merge.renormalize=false", "merge-recursive", base_tree, "--", incoming_tree, retained_tree,
+            return_status=True)
+        if status not in {0, 1}:
+            raise StateConflict("Private Git merge failed; preserve its inputs and workspace")
+        conflicts = []
+        for row in controller.run("ls-files", "-u", "-z").split(b"\0"):
+            if row:
+                meta, path = row.split(b"\t", 1)
+                mode, oid, stage = meta.decode().split()
+                conflicts.append({"path": path.decode("utf-8"), "mode": mode, "oid": oid, "stage": int(stage),
+                    "object": candidates.artifacts.put(controller.blob(oid), "candidate_conflict_input")})
+        if bool(conflicts) != (status == 1):
+            raise StateConflict("Private merge status does not match its retained conflict index")
+        tree = controller.run("write-tree").decode().strip() if not conflicts else None
+        conflict_tree = None
+        if conflicts:
+            from types import SimpleNamespace
+
+            from .candidate_workspace import collect
+            # Preserve the actual unmerged index. A separate private index
+            # captures controller-produced conflict material for the next writer.
+            conflict_control = control / "conflict-tree"
+            conflict_control.mkdir()
+            conflict_git = CandidateGit(self.project, source, conflict_control)
+            entries = collect(source, candidates.artifacts, sensitive_paths=data["spec"]["sensitive_paths"])
+            conflict_tree = conflict_git.build_tree({"tree": incoming_tree, "inherited": {}, "public": public},
+                SimpleNamespace(entries=entries), candidates.artifacts)
+        candidates.verify_seal(ref, ref.seal)
+        result = {"version": 1, "kind": "unaccepted_baseline_merge", "candidate": ref.model_dump(),
+            "snapshot": snapshot["commit"], "incoming": incoming, "base_tree": base_tree,
+            "incoming_public_tree": incoming_tree, "retained_public_tree": retained_tree,
+            "tree": tree, "conflict_tree": conflict_tree, "conflicts": conflicts, "workspace": str(source), "index": str(controller.index),
+            "inherited": inherited}
+        receipt = candidates.artifacts.put(result, "candidate_baseline_merge")
+        candidates.store.checkpoint(ref.run, "candidate-baseline-merge/" + receipt["hash"], {
+            "version": 1, "receipt": receipt, "candidate": ref.model_dump(),
+            "incoming": incoming, "snapshot": snapshot["commit"]})
+        return {**result, "receipt": receipt}
 
     def accept_candidate(self, candidates, ref, acceptance, message):
         """Commit an already accepted same-source candidate through a private index."""

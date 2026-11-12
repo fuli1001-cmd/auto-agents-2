@@ -207,20 +207,24 @@ class AuthoringService:
         self.store, self.agent = store, agent
         self.candidates = CandidateWorkspace(store, resources)
 
-    async def generate(self, spec: CandidateSpec, commit: str, context: dict, *, parent=None):
+    async def generate(self, spec: CandidateSpec, commit: str, context: dict, *, parent=None, initialization=None):
         schema = AUTHOR_SCHEMAS.get((spec.stage, spec.purpose))
         if schema is None:
             raise StateConflict("Unknown author stage/purpose; no write capability was issued")
         context = author_context(spec, context)
         key = "authoring/" + digest([spec.operation, spec.generation])
-        request = digest([spec.model_dump(), commit, context, parent.model_dump() if parent else None])
+        inputs = [spec.model_dump(), commit, context, parent.model_dump() if parent else None]
+        if initialization is not None:
+            inputs.append(initialization["receipt"])
+        request = digest(inputs)
         saved = self.store.get(spec.run, key)
         if saved and saved.get("request") != request:
             raise StateConflict("Author input changed; retain its original request and candidate")
         if saved is None:
-            ref = self.candidates.create(spec, commit, parent=parent)
+            ref = self.candidates.create(spec, commit, parent=parent, initialization=initialization)
             saved = {"version": 1, "request": request, "candidate": ref.model_dump(), "context": context,
-                     "attempt": identifier("author"), "status": "prepared"}
+                     "attempt": identifier("author"), "status": "prepared",
+                     **({"initialization": initialization["receipt"]} if initialization is not None else {})}
             self.store.checkpoint(spec.run, key, saved)
         if saved.get("version") != 1:
             raise StateConflict("Unsupported authoring record")

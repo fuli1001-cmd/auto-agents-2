@@ -78,6 +78,16 @@ Implemented components:
   environment completion reuses the stopped author and completed installation;
   unknown preparation remains blocked. Environment-receipt drift after review
   also blocks activation.
+- Retained task candidates can be snapshotted through a private index without
+  acceptance. Private public-source merges preserve inherited nonpublic entries,
+  shared Git state and the original source. Conflict indexes and all three input
+  versions remain available as immutable materials. Custom merge/filter programs
+  are rejected before execution. A scoped repair edits its initialized merged
+  candidate; an explicit unused inspection permit can instead initialize a clean
+  merged source for protection, checks and independent acceptance without another
+  author or implementation round. Plan/authority transitions, older unversioned
+  task sources and same-baseline accepted-candidate rechecks remain separate
+  unfinished migration work.
 - Clarification writes its actual requirement document and records controller
   acceptance annotations as a separate exact static derivation. Existing-coverage
   checks run in that same source after protection and coverage-review gates.

@@ -410,11 +410,62 @@ class CandidateWorkspace:
     def _save(self, ref, data):
         self.store.checkpoint(ref.run, self._key(ref.id), data)
 
-    def create(self, spec: CandidateSpec, commit: str, *, parent: CandidateRef | None = None):
+    def require_initialization(self, spec, commit, parent, initialization):
+        """Validate the owned merge before reserving another writer or its budget."""
+        try:
+            receipt = initialization.get("receipt", {})
+            owned = self.store.get(spec.run, "candidate-baseline-merge/" + receipt.get("hash", ""), {})
+            conflict = bool(initialization.get("conflicts"))
+            tree = initialization.get("conflict_tree") if conflict else initialization.get("tree")
+            if (parent is None or parent.run != spec.run or initialization.get("kind") != "unaccepted_baseline_merge"
+                    or initialization.get("candidate") != parent.model_dump() or initialization.get("incoming") != commit
+                    or not tree or conflict and (spec.stage != "implement" or spec.purpose != "merge_repair")
+                    or owned.get("receipt") != receipt or owned.get("candidate") != parent.model_dump()
+                    or owned.get("incoming") != commit or owned.get("snapshot") != initialization.get("snapshot")
+                    or self.artifacts.json(receipt) != {k: v for k, v in initialization.items() if k != "receipt"}
+                    or self.record(parent)["spec"]["sensitive_paths"] != spec.sensitive_paths):
+                raise StateConflict("Candidate initialization lacks its exact owned merge and repair purpose")
+            self.verify_seal(parent, parent.seal)
+            return tree
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StateConflict("Candidate initialization evidence is unavailable or corrupt") from exc
+
+    def initialize_recheck(self, ref):
+        """Close a controller merge input without inventing an author or approval."""
+        data = self.record(ref)
+        if data["status"] != "PREPARED" or data.get("writer") or not data.get("initialization") or not data.get("parent"):
+            raise StateConflict("Read-only baseline continuation requires an unissued owned merge input")
+        merge = self.artifacts.json(data["initialization"])
+        self.require_initialization(CandidateSpec.model_validate(data["spec"]), data["baseline"]["commit"],
+            CandidateRef.model_validate(data["parent"]), {**merge, "receipt": data["initialization"]})
+        if merge.get("conflicts"):
+            raise StateConflict("A conflicted baseline cannot become a no-author recheck")
+        self.verify_seal(ref, ref.seal)
+        observation = self.artifacts.put({"version": 1, "kind": "controller_baseline_recheck",
+            "candidate": ref.model_dump(), "spec_hash": digest(data["spec"]),
+            "initialization": data["initialization"], "parent": data["parent"]}, "candidate_initialization_observation")
+        data.update(status="INITIALIZED", initialization_observation=observation)
+        self._save(ref, data)
+        return observation
+
+    def require_initialization_observation(self, ref, data):
+        observation = self.artifacts.json(data.get("initialization_observation", {}))
+        initial_ref = ref.model_copy(update={"seal": data["input_seal"]})
+        if (observation.get("version") != 1 or observation.get("kind") != "controller_baseline_recheck"
+                or observation.get("candidate") != initial_ref.model_dump()
+                or observation.get("spec_hash") != digest(data["spec"])
+                or observation.get("initialization") != data.get("initialization")
+                or observation.get("parent") != data.get("parent") or data.get("writer")):
+            raise StateConflict("Controller baseline observation changed; no author cleanup may be invented")
+        return observation
+
+    def create(self, spec: CandidateSpec, commit: str, *, parent: CandidateRef | None = None, initialization=None):
         """Materialize a baseline before dispatch. Never apply a response to a checkout."""
         from .workspace import CandidateGit
         if not spec.run or Path(spec.run).name != spec.run or spec.run in {".", ".."}:
             raise PolicyViolation("Invalid candidate run")
+        if initialization is not None:
+            initial_tree = self.require_initialization(spec, commit, parent, initialization)
         cid = identifier("candidate")
         base = self.store.root / "candidates" / spec.run / cid
         control = self.store.root / "candidate-control" / spec.run / cid
@@ -425,7 +476,8 @@ class CandidateWorkspace:
         key = self._key(cid)
         initial = {"version": 1, "protocol": PROTOCOL, "status": "RESERVED", "spec": spec.model_dump(),
                    "resources": [resource, control_resource], "holds": holds, "baseline_commit": commit,
-                   "parent": parent.model_dump() if parent else None}
+                   "parent": parent.model_dump() if parent else None,
+                   **({"initialization": initialization["receipt"]} if initialization is not None else {})}
         self.store.checkpoint(spec.run, key, initial)
         source = base / "source"
         source.mkdir(parents=True)
@@ -446,8 +498,29 @@ class CandidateWorkspace:
                 inherited[path] = entry
             else:
                 public[path] = entry
-        if parent is None:
+        accepted_entries = None
+        if initialization is not None:
+            if inherited != initialization["inherited"]:
+                raise StateConflict("Incoming nonpublic entries changed before candidate initialization")
+            accepted_entries = {}
             for path, entry in public.items():
+                raw = git.blob(entry["oid"])
+                obj = self.artifacts.put(raw, "candidate_file")
+                accepted_entries[path] = {"kind": "file", "mode": 0o755 if entry["mode"] == "100755" else 0o644,
+                    "git_mode": entry["mode"], "size": len(raw), "hash": obj["hash"], "object": obj}
+                for directory in Path(path).parents:
+                    if directory != Path('.'):
+                        accepted_entries.setdefault(directory.as_posix(), {"kind": "directory", "mode": 0o755})
+            initial_public = git.entries(initial_tree)
+            for path, entry in initial_public.items():
+                canonical(path)
+                if (entry["mode"] not in {"100644", "100755"} or sensitive(Path(path), spec.sensitive_paths)
+                        or any(path == p or path.startswith(p + "/") or p.startswith(path + "/") for p in inherited)):
+                    raise StateConflict("Merged source conflicts with the candidate input boundary")
+        else:
+            initial_public = public
+        if parent is None or initialization is not None:
+            for path, entry in initial_public.items():
                 target = source / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(git.blob(entry["oid"]))
@@ -471,7 +544,8 @@ class CandidateWorkspace:
                                   expected_root=root_contract)
         baseline = {"version": 1, "commit": commit, "tree": git.tree(commit), "public": public,
                     "inherited": inherited, "contracts": spec.contracts,
-                    "accepted_entries": (parent_record["baseline"]["accepted_entries"] if parent else initial_entries)}
+                    "accepted_entries": (accepted_entries if accepted_entries is not None else
+                                         parent_record["baseline"]["accepted_entries"] if parent else initial_entries)}
         baseline_ref = self.artifacts.put(baseline, "candidate_baseline")
         ref = CandidateRef(id=cid, run=spec.run, source=str(source), directory_identity=root_contract[:2],
                            directory_mode=root_contract[2],
@@ -558,13 +632,17 @@ class CandidateWorkspace:
             return set()
         if data.get("pending_derivation"):
             raise StateConflict("Incomplete derivation cannot authorize generated source")
-        expected = data.get("author_seal")
+        initialized = bool(data.get("initialization_observation"))
+        if initialized:
+            self.require_initialization_observation(ref, data)
+        expected = data["input_seal"] if initialized else data.get("author_seal")
         if expected not in data["seals"]:
             raise StateConflict("Generated source lost its owned author seal")
         try:
             author = SourceSeal.model_validate(self.artifacts.json(expected))
-            if (author.origin != "author" or author.candidate != ref.id or author.source != ref.source
-                    or author.predecessor != data["input_seal"]):
+            if (author.origin != ("baseline" if initialized else "author")
+                    or author.candidate != ref.id or author.source != ref.source
+                    or not initialized and author.predecessor != data["input_seal"]):
                 raise StateConflict("Generated source has no matching original author observation")
             previous = author
             proven = {}
@@ -612,8 +690,10 @@ class CandidateWorkspace:
         from .stage_responsibilities import validate_stage_writes
         from .workspace import path_allowed, protected_change_path
         data = self.record(ref)
-        if data["status"] not in {"AUTHOR_SEALED", "PRECHECKED"}:
+        if data["status"] not in {"AUTHOR_SEALED", "INITIALIZED", "PRECHECKED"}:
             raise StateConflict("Precheck requires an author seal")
+        if data.get("initialization_observation"):
+            self.require_initialization_observation(ref, data)
         seal = self.verify_seal(ref, ref.seal)
         spec = CandidateSpec.model_validate(data["spec"])
         inherited = data["baseline"]["inherited"]
