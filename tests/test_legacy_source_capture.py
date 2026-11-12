@@ -5,11 +5,13 @@ import pytest
 from test_recovery_contracts import failure
 from test_recovery_policy import ready
 
+from auto_agents_2.candidate_workspace import CandidateSpec
 from auto_agents_2.errors import AA2Error
-from auto_agents_2.legacy_source import capture_task
+from auto_agents_2.legacy_source import capture_task, task_initialization
 from auto_agents_2.models import Change, ImplementationResult
 from auto_agents_2.recovery import RecoveryDecision
 from auto_agents_2.state_codec import checkpoint_wire_bytes_db
+from auto_agents_2.util import digest
 from auto_agents_2.workspace import git, tree_hash
 
 
@@ -116,4 +118,263 @@ async def test_capture_cannot_bind_a_head_changed_during_enumeration(tmp_path, m
     with pytest.raises(AA2Error, match="changed during"):
         capture_task(engine, rid, task, plan, saved)
     assert git(Path(saved["workspace"]), "log", "-1", "--format=%s") == "Concurrent user commit"
+    assert engine.store.get(rid, "rounds/" + task.id) == {"round": 7, "stalled": 2}
+
+
+@pytest.mark.parametrize("empty", ["empty", "parent/nested/empty"])
+async def test_legacy_empty_directories_are_retained_and_refused_before_initialization(tmp_path, empty):
+    engine, rid, task, plan, saved = await retained(tmp_path)
+    work = Path(saved["workspace"])
+    (work / empty).mkdir(parents=True)
+    keys = ["develop/task/" + task.id, "invocation/develop/task/" + task.id, saved["recovery_permit"], "rounds/" + task.id]
+    with engine.store.connect() as db:
+        before = {key: checkpoint_wire_bytes_db(db, rid, key) for key in keys}
+    observation = engine.artifacts.json(capture_task(engine, rid, task, plan, saved))
+    assert observation["entries"][empty] == {"kind": "directory", "mode": 0o755}
+    with pytest.raises(AA2Error, match="empty directories"):
+        task_initialization(engine, rid, task, plan, saved, git(work, "rev-parse", "HEAD"))
+    assert (work / empty).is_dir() and not list((work / empty).iterdir())
+    with engine.store.connect() as db:
+        assert {key: checkpoint_wire_bytes_db(db, rid, key) for key in keys} == before
+        assert not engine.store.checkpoint_rows_db(db, rid, prefix="legacy-source-initialization/")
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+async def test_historical_initialization_input_seal_matches_every_captured_entry(tmp_path, monkeypatch, damaged):
+    engine, rid, task, plan, saved = await retained(tmp_path)
+    work = Path(saved["workspace"])
+    base = git(work, "rev-parse", "HEAD")
+    init = task_initialization(engine, rid, task, plan, saved, base)
+    captured = engine.artifacts.json(init["observation"])
+    spec = CandidateSpec(run=rid, operation="develop/task/" + task.id, stage="implement", purpose="task_repair",
+        task=task.id, origin=task.origin_id or task.id, generation=8, allowed_paths=task.allowed_paths,
+        permits=[saved["recovery_permit"]], sensitive_paths=engine.config.load().sensitive_paths,
+        contracts={"task": digest(task.model_dump()), "plan": digest(plan.model_dump())})
+    service = engine.authoring.candidates
+    keys = ["develop/task/" + task.id, "invocation/develop/task/" + task.id, saved["recovery_permit"], "rounds/" + task.id]
+    with engine.store.connect() as db:
+        before = {key: checkpoint_wire_bytes_db(db, rid, key) for key in keys}
+    if damaged:
+        from auto_agents_2 import candidate_workspace
+        original = candidate_workspace.collect
+        def incomplete_input(source, *args, **kwargs):
+            entries = original(source, *args, **kwargs)
+            if source != work:
+                entries.pop("retained.bin", None)
+            return entries
+        monkeypatch.setattr(candidate_workspace, "collect", incomplete_input)
+        with pytest.raises(AA2Error, match="complete captured source"):
+            service.create(spec, base, initialization=init)
+    else:
+        ref = service.create(spec, base, initialization=init)
+        seal = engine.artifacts.json(ref.seal)
+        assert seal["entries"] == captured["entries"]
+        assert service.record(ref)["legacy_origin"] == init["observation"]
+        assert service.record(ref)["baseline"]["commit"] == base
+        assert {row["path"] for row in seal["delta"]} >= {"part3.py", "retained.bin", "tool.sh", "note.txt"}
+        assert not service.record(ref).get("writer") and not service.record(ref).get("acceptance")
+    with engine.store.connect() as db:
+        assert {key: checkpoint_wire_bytes_db(db, rid, key) for key in keys} == before
+
+
+@pytest.mark.parametrize("drift", ["nested_empty", "file_mode", "root_mode", "root_identity", "git_marker"])
+async def test_initialization_rechecks_complete_old_scene_after_receipt(tmp_path, drift):
+    import shutil
+
+    engine, rid, task, plan, saved = await retained(tmp_path)
+    work = Path(saved["workspace"])
+    base = git(work, "rev-parse", "HEAD")
+    init = task_initialization(engine, rid, task, plan, saved, base)
+    keys = ["develop/task/" + task.id, "invocation/develop/task/" + task.id, saved["recovery_permit"], "rounds/" + task.id]
+    with engine.store.connect() as db:
+        before = {key: checkpoint_wire_bytes_db(db, rid, key) for key in keys}
+    if drift == "nested_empty":
+        (work / "new/nested/empty").mkdir(parents=True)
+    elif drift == "file_mode":
+        (work / "note.txt").chmod(0o640)
+    elif drift == "root_mode":
+        work.chmod(0o700)
+    elif drift == "root_identity":
+        previous = work.with_name(work.name + "-preserved")
+        work.rename(previous)
+        shutil.copytree(previous, work)
+    else:
+        (work / ".git").chmod(0o600)
+    # These cases can retain the old legacy content/executable-only hash.
+    assert tree_hash(work) == saved["source_hash"]
+    assert git(work, "rev-parse", "HEAD") == base
+    user_root = work.stat()
+    user_mode = (work / "note.txt").stat().st_mode
+    spec = CandidateSpec(run=rid, operation="develop/task/" + task.id, stage="implement", purpose="task_repair",
+        task=task.id, origin=task.origin_id or task.id, generation=8, allowed_paths=task.allowed_paths,
+        permits=[saved["recovery_permit"]], sensitive_paths=engine.config.load().sensitive_paths,
+        contracts={"task": digest(task.model_dump()), "plan": digest(plan.model_dump())})
+    with pytest.raises(AA2Error):
+        engine.authoring.candidates.create(spec, base, initialization=init)
+    assert (work.stat().st_dev, work.stat().st_ino, work.stat().st_mode) == (user_root.st_dev, user_root.st_ino, user_root.st_mode)
+    assert (work / "note.txt").stat().st_mode == user_mode
+    if drift == "nested_empty":
+        assert (work / "new/nested/empty").is_dir()
+    if drift == "root_identity":
+        assert previous.is_dir()
+    with engine.store.connect() as db:
+        assert {key: checkpoint_wire_bytes_db(db, rid, key) for key in keys} == before
+        assert not engine.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/")
+
+
+@pytest.mark.parametrize("fault", [None, "after_author", "late_empty", "forged_tree", "plan", "before_writer_drift", "before_writer_process"])
+async def test_historical_new_author_edits_preserved_source_without_legacy_apply(tmp_path, monkeypatch, fault):
+    import asyncio
+
+    from auto_agents_2.models import ImplementationMetadata
+    from auto_agents_2.sandbox import SandboxRunner
+    engine, rid, task, plan, saved = await retained(tmp_path)
+    old = Path(saved["workspace"])
+    base = git(old, "rev-parse", "HEAD")
+    original_files = {path.relative_to(old).as_posix(): path.read_bytes() for path in old.rglob("*") if path.is_file()}
+    with engine.store.connect() as db:
+        old_wire = checkpoint_wire_bytes_db(db, rid, "develop/task/" + task.id)
+        invocation_wire = checkpoint_wire_bytes_db(db, rid, "invocation/develop/task/" + task.id)
+    engine.sandbox = SandboxRunner(engine.store.root)
+    engine.verifier.sandbox = engine.sandbox
+    engine.authoring.agent.sandbox = engine.sandbox
+    invoke = engine.agent.invoke
+    authored = []
+    async def direct(stage, context, schema, workspace, run, operation, fresh=False, *, access=None):
+        if stage == "implement":
+            assert schema is ImplementationMetadata and access.mode == "candidate_write"
+            assert access.purpose == "task_repair" and workspace != old
+            assert (workspace / "part3.py").read_text() == "retained = True\n"
+            assert (workspace / "retained.bin").read_bytes() == b"\x00\xfflegacy"
+            assert (workspace / "tool.sh").stat().st_mode & 0o777 == 0o755
+            assert context["feedback"]["retained_legacy_source"]["observation"]
+            authored.append(str(workspace))
+            (workspace / "part3.py").write_text("retained = True\nvalue = 3\n")
+            (workspace / "tests").mkdir()
+            (workspace / "tests/test_3.py").write_text("from part3 import value, retained\ndef test_three(): assert retained and value == 3\n")
+            writer = engine.authoring.candidates.record(access.candidate)["writer"]
+            engine.store.checkpoint(run, "candidate-cleanup/" + writer["attempt"], {
+                "version": 1, "status": "cleaned", "attempt": writer["attempt"], "lease": access.lease,
+                "supervisor": "controlled-direct-legacy-handoff-fixture"})
+            return ImplementationMetadata(summary="Preserved old actual work and completed the scoped repair")
+        return await invoke(stage, context, schema, workspace, run, operation, fresh, access=access)
+    monkeypatch.setattr(engine.agent, "invoke", direct)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("A new author must not apply old or new JSON files")
+    monkeypatch.setattr("auto_agents_2.engine.apply_prepared", forbidden)
+    monkeypatch.setattr(engine, "_legacy_task", forbidden)
+    from auto_agents_2 import legacy_source
+    initialize = legacy_source.task_initialization
+    checkpoint = engine.store.checkpoint
+    def changed_input(*args, **kwargs):
+        value = initialize(*args, **kwargs)
+        if fault == "late_empty":
+            (old / "user/nested/empty").mkdir(parents=True)
+        elif fault == "forged_tree":
+            value["tree"] = "0" * 40
+        elif fault == "plan":
+            current = engine.store.get(rid, "plan")
+            current["summary"] = "Concurrent plan change"
+            engine.store.checkpoint(rid, "plan", current)
+        return value
+    def interrupted(run, key, value):
+        if fault == "after_author" and key == "develop/task/" + task.id and value.get("phase") == "sealed":
+            raise asyncio.CancelledError()
+        return checkpoint(run, key, value)
+    monkeypatch.setattr(legacy_source, "task_initialization", changed_input)
+    monkeypatch.setattr(engine.store, "checkpoint", interrupted)
+    if fault in {"before_writer_drift", "before_writer_process"}:
+        begin = engine.authoring.candidates.begin_write
+        def reserved(*args, **kwargs):
+            raise asyncio.CancelledError()
+        monkeypatch.setattr(engine.authoring.candidates, "begin_write", reserved)
+        with pytest.raises(asyncio.CancelledError):
+            await engine._task(rid, task, base, plan, {"specification": engine.store.get(rid, "clarify")})
+        assert not authored and engine.store.get(rid, "rounds/" + task.id)["round"] == 8
+        if fault == "before_writer_drift":
+            (old / "after-reservation/nested/empty").mkdir(parents=True)
+        else:
+            directory = engine.store.root / "processes"
+            directory.mkdir(exist_ok=True)
+            unknown = directory / "late-unknown.json"
+            raw = b'{"version":3,"status":"starting","pid":2147483647}\n'
+            unknown.write_bytes(raw)
+            def no_pid_inference(*args, **kwargs):
+                raise AssertionError("Missing PID cannot establish cleanup")
+            monkeypatch.setattr("auto_agents_2.sandbox.process_start", no_pid_inference)
+        monkeypatch.setattr(engine.authoring.candidates, "begin_write", begin)
+        for _ in range(2):
+            with pytest.raises(AA2Error, match="complete captured observation|process cleanup"):
+                await engine._task(rid, task, base, plan, {"specification": engine.store.get(rid, "clarify")})
+        assert not authored and engine.store.get(rid, "rounds/" + task.id)["round"] == 8
+        if fault == "before_writer_drift":
+            assert (old / "after-reservation/nested/empty").is_dir()
+        else:
+            assert unknown.read_bytes() == raw
+        with engine.store.connect() as db:
+            records = engine.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/")
+        assert len(records) == 1 and records[0][1]["status"] == "PREPARED" and not records[0][1].get("writer")
+        return
+    if fault in {"late_empty", "forged_tree", "plan"}:
+        with pytest.raises(AA2Error):
+            await engine._task(rid, task, base, plan, {"specification": engine.store.get(rid, "clarify")})
+        assert not authored and engine.store.get(rid, "rounds/" + task.id) == {"round": 7, "stalled": 2}
+        with engine.store.connect() as db:
+            assert checkpoint_wire_bytes_db(db, rid, "develop/task/" + task.id) == old_wire
+            assert checkpoint_wire_bytes_db(db, rid, "invocation/develop/task/" + task.id) == invocation_wire
+        if fault == "late_empty":
+            assert (old / "user/nested/empty").is_dir()
+        return
+    if fault == "after_author":
+        with pytest.raises(asyncio.CancelledError):
+            await engine._task(rid, task, base, plan, {"specification": engine.store.get(rid, "clarify")})
+        assert len(authored) == 1 and engine.store.get(rid, "rounds/" + task.id)["round"] == 8
+        monkeypatch.setattr(engine.store, "checkpoint", checkpoint)
+    commit = await engine._task(rid, task, base, plan, {"specification": engine.store.get(rid, "clarify")})
+    result = engine.store.get(rid, "develop/task/" + task.id)
+    assert result["output_protocol"] == "workspace-files-v1" and result["commit"] == commit
+    assert authored == [result["workspace"]] and result["checks"][0]["tests"] == 1
+    assert engine.store.get(rid, "rounds/" + task.id)["round"] == 8
+    init = result["baseline_initialization"]
+    captured = engine.artifacts.json(init["observation"])
+    assert engine.artifacts.bytes(captured["original_wires"]["develop/task/" + task.id]) == old_wire
+    with engine.store.connect() as db:
+        assert checkpoint_wire_bytes_db(db, rid, "invocation/develop/task/" + task.id) == invocation_wire
+    assert original_files == {path.relative_to(old).as_posix(): path.read_bytes() for path in old.rglob("*") if path.is_file()}
+    assert git(engine.project, "show", commit + ":note.txt") == "Untracked unfinished work"
+    assert git(engine.project, "show", commit + ":retained.bin").encode(errors="surrogateescape") == b"\x00\xfflegacy"
+    assert await engine._task(rid, task, base, plan, {"specification": engine.store.get(rid, "clarify")}) == commit
+    assert len(authored) == 1 and engine.store.get(rid, "rounds/" + task.id)["round"] == 8
+
+
+async def test_legacy_initialization_waits_for_real_owned_process_cleanup(tmp_path):
+    import sys
+
+    from auto_agents_2.managed_process import spawn_managed
+    engine, rid, task, plan, saved = await retained(tmp_path)
+    work = Path(saved["workspace"])
+    base = git(work, "rev-parse", "HEAD")
+    init = task_initialization(engine, rid, task, plan, saved, base)
+    spec = CandidateSpec(run=rid, operation="develop/task/" + task.id, stage="implement", purpose="task_repair",
+        task=task.id, origin=task.origin_id or task.id, generation=8, allowed_paths=task.allowed_paths,
+        permits=[saved["recovery_permit"]], sensitive_paths=engine.config.load().sensitive_paths,
+        contracts={"task": digest(task.model_dump()), "plan": digest(plan.model_dump())})
+    scratch = engine.store.root / "controlled-process"
+    scratch.mkdir()
+    process = await spawn_managed([sys.executable, "-I", "-c", "import time; time.sleep(60)"],
+                                  scratch, {"PATH": str(Path(sys.executable).parent)}, engine.store.root, [scratch])
+    record = process.record
+    raw = record.read_bytes()
+    try:
+        for _ in range(2):
+            with pytest.raises(AA2Error, match="process cleanup"):
+                engine.authoring.candidates.create(spec, base, initialization=init)
+        assert record.read_bytes() == raw
+        assert engine.store.get(rid, "rounds/" + task.id) == {"round": 7, "stalled": 2}
+    finally:
+        await engine.sandbox.stop(process)
+    assert process.cleanup_confirmed and not record.exists()
+    ref = engine.authoring.candidates.create(spec, base, initialization=init)
+    assert engine.authoring.candidates.record(ref)["status"] == "PREPARED"
+    assert not engine.authoring.candidates.record(ref).get("writer")
     assert engine.store.get(rid, "rounds/" + task.id) == {"round": 7, "stalled": 2}

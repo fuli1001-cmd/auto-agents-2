@@ -8,7 +8,7 @@ from .util import digest
 FEEDBACK_FIELDS = ("phase", "checks", "review", "recording_review", "environment_error",
                    "environment_failure", "candidate_error", "controller_recheck",
                    "controller_approval_recheck", "controller_recovery", "upstream_recovery",
-                   "failure", "baseline_refresh")
+                   "failure", "baseline_refresh", "retained_legacy_source")
 
 
 def selected_feedback(saved):

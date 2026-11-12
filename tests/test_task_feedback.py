@@ -11,7 +11,7 @@ from test_workflow import CodingAgent
 from auto_agents_2.context_plan import ContextPlanner
 from auto_agents_2.evidence_refs import controller_context_catalog
 from auto_agents_2.faults import StateConflict
-from auto_agents_2.models import ImplementationResult, RecoveryRequest
+from auto_agents_2.models import ImplementationMetadata, RecoveryRequest
 from auto_agents_2.recovery import Diagnosis, RecoveryNeeded
 from auto_agents_2.task_baselines import refresh_task_baseline
 from auto_agents_2.task_feedback import author_input, selected_feedback
@@ -48,7 +48,13 @@ class InputAgent(ApprovingAgent):
         if stage == "implement":
             self.author_calls += 1
             self.author = copy.deepcopy(context)
-            return ImplementationResult(summary="Need the original baseline input",
+            access = kwargs.get("access")
+            assert schema is ImplementationMetadata and access.mode == "candidate_write"
+            writer = self.direct_engine.authoring.candidates.record(access.candidate)["writer"]
+            self.direct_engine.store.checkpoint(access.candidate.run, "candidate-cleanup/" + writer["attempt"], {
+                "version": 1, "status": "cleaned", "attempt": writer["attempt"], "lease": access.lease,
+                "supervisor": "controlled-author-feedback-fixture"})
+            return ImplementationMetadata(summary="Need the original baseline input",
                 recovery_request=RecoveryRequest(suggested_action="diagnose", reason="Inspect the recorded baseline feedback"))
         if schema is Diagnosis:
             self.diagnostic = copy.deepcopy(context)
@@ -67,8 +73,9 @@ async def test_author_request_and_diagnosis_share_original_feedback_after_checkp
     workflow, rid, work, plan, _ = ready(tmp_path, agent)
     task = plan.tasks[2]
     saved, journal, journal_key = bound_feedback(workflow, rid, work, task)
+    saved["phase"] = "pending"  # The next actual call is a new metadata author, not a persisted old JSON call.
     workflow.store.checkpoints(rid, {"recovery/active": None, "develop/task/" + task.id: saved,
-                                    "rounds/" + task.id: {"round": 7, "stalled": 0, "failure": ""}})
+                                    "rounds/" + task.id: {"round": 6, "stalled": 0, "failure": ""}})
     with pytest.raises(RecoveryNeeded) as caught:
         await workflow._task(rid, task, git(work, "rev-parse", "HEAD"), plan, {"specification": {}})
     record = caught.value.failure
@@ -82,11 +89,10 @@ async def test_author_request_and_diagnosis_share_original_feedback_after_checkp
     assert original["baseline_journal"]["checkpoint"] == journal_key
     assert original["baseline_journal"]["record_hash"] == digest(journal)
     assert original["baseline_journal"]["previous_implementation_proposal_present"] is False
-    # Reproduce the old post-invocation/pre-task-save crash: completed response,
-    # no new input field in the task. Its exact request must replay unchanged.
+    # The v1 input reservation precedes dispatch. A completed author response can
+    # outlive its task metadata publication, but its input record is not deleted.
     old_saved = workflow.store.get(rid, "develop/task/" + task.id)
-    old_saved.pop("author_input")
-    old_saved.pop("implementation")  # Old crash predates task-candidate publication too.
+    old_saved.pop("implementation")
     workflow.store.checkpoint(rid, "develop/task/" + task.id, old_saved)
     with pytest.raises(RecoveryNeeded) as replay:
         await workflow._task(rid, task, git(work, "rev-parse", "HEAD"), plan, {"specification": {}})
@@ -211,21 +217,29 @@ def test_adjudicator_cannot_upgrade_feedback_via_bare_alias_or_claimed_hash(tmp_
 
 
 async def test_failed_real_checks_preserve_author_input(tmp_path):
-    from auto_agents_2.models import Change
     class Agent(InputAgent):
         async def invoke(self, stage, context, schema, *args, **kwargs):
             if stage == "implement":
+                workspace, rid = args[:2]
+                access = kwargs["access"]
+                assert schema is ImplementationMetadata and access.mode == "candidate_write"
                 self.author = copy.deepcopy(context)
-                return ImplementationResult(summary="candidate with a real failing check", changes=[
-                    Change(path="part3.py", content="value = 0\n"),
-                    Change(path="tests/test_3.py", content="from part3 import value\ndef test_value(): assert value == 1\n")])
+                (workspace / "part3.py").write_text("value = 0\n")
+                (workspace / "tests").mkdir()
+                (workspace / "tests/test_3.py").write_text("from part3 import value\ndef test_value(): assert value == 1\n")
+                writer = self.direct_engine.authoring.candidates.record(access.candidate)["writer"]
+                self.direct_engine.store.checkpoint(rid, "candidate-cleanup/" + writer["attempt"], {
+                    "version": 1, "status": "cleaned", "attempt": writer["attempt"], "lease": access.lease,
+                    "supervisor": "controlled-failing-check-author-fixture"})
+                return ImplementationMetadata(summary="candidate with a real failing check")
             return await super().invoke(stage, context, schema, *args, **kwargs)
     agent = Agent()
     workflow, rid, work, plan, _ = ready(tmp_path, agent)
     task = plan.tasks[2]
     saved, _, _ = bound_feedback(workflow, rid, work, task)
+    saved["phase"] = "pending"
     workflow.store.checkpoints(rid, {"recovery/active": None, "develop/task/" + task.id: saved,
-                                    "rounds/" + task.id: {"round": 7, "stalled": 0, "failure": ""}})
+                                    "rounds/" + task.id: {"round": 6, "stalled": 0, "failure": ""}})
     with pytest.raises(RecoveryNeeded) as caught:
         await workflow._task(rid, task, git(work, "rev-parse", "HEAD"), plan, {"specification": {}})
     record = caught.value.failure
@@ -267,14 +281,15 @@ def test_dependency_reverification_retains_original_author_input(tmp_path):
     assert updated["source_hash"] != original["binding"]["source_hash"]
 
 
-async def test_interrupted_author_with_user_source_edit_is_not_misbound_or_overwritten(tmp_path):
+async def test_unbound_old_author_and_user_edit_are_preserved_without_new_dispatch(tmp_path):
     workflow, rid, work, plan, _ = ready(tmp_path, InputAgent())
     task = plan.tasks[2]
     saved, _, _ = bound_feedback(workflow, rid, work, task)
     saved["authority_sources"] = workflow.authority.identity(rid)
     workflow.store.checkpoints(rid, {"recovery/active": None, "develop/task/" + task.id: saved})
     (work / "part3.py").write_text("# user's uncommitted edit\n")
-    with pytest.raises(StateConflict, match="Author input source changed"):
+    assert workflow.store.get(rid, "invocation/develop/task/" + task.id) is None
+    with pytest.raises(StateConflict, match="exact legacy reconciliation"):
         await workflow._task(rid, task, git(work, "rev-parse", "HEAD"), plan, {"specification": {}})
     assert workflow.agent.author is None
     assert (work / "part3.py").read_text() == "# user's uncommitted edit\n"

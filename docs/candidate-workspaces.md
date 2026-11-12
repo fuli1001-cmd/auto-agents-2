@@ -158,7 +158,20 @@ Implemented components:
   from source. Pending process records, unclassified runtime material, private
   input paths, partial prepared operations, unsupported types/modes and concurrent
   source/HEAD changes block capture. The receipt is explicitly an unaccepted input
-  observation; wiring it to a new author remains separate work.
+  observation, not acceptance or permission to replay an unknown operation.
+- For the bounded same-baseline historical task case, that observation can produce
+  an owned private input tree before a new metadata author starts. The accepted
+  baseline remains distinct, so the cumulative delta still includes unfinished
+  old work. Original wire bytes, source, permission and counters remain evidence;
+  one newly authorized writer consumes one additional round. The actual new input
+  seal must match every captured entry. Independent empty directories are refused
+  rather than silently lost through Git. Initialization and resumed writer dispatch
+  recheck the old root identity, Git marker, complete entries and outstanding process
+  records; legacy content/executable-only hashes are not complete seals. Only the
+  existing managed cleanup mechanism can reconcile a live process. Source, plan,
+  receipt or cleanup drift retains the reservation and prevents another writer.
+  Older missing bindings, advanced baselines and unclassified private/runtime
+  material remain explicit unsupported continuations pending their adapters.
 - README authoring edits its own final candidate. Managed agent/runtime instructions
   are exact static derivations on that directory, including safe creation of new
   documents and their required parents. An interrupted exact postimage is reused;

@@ -6,7 +6,7 @@ claims that unknown processes, private inputs or runtime materials are reconcile
 import stat
 from pathlib import Path
 
-from .candidate_workspace import collect, directory_identity
+from .candidate_workspace import _shape, collect, directory_identity
 from .faults import StateConflict
 from .models import ImplementationResult, parse_plan
 from .safe_files import read_regular
@@ -94,3 +94,97 @@ def capture_task(engine, rid, task, plan, saved):
             for key, value in wires.items()}, "entries": entries}, "legacy_source_observation")
     store.checkpoint(rid, "legacy-source-capture/" + receipt["hash"], {"version": 1, "receipt": receipt})
     return receipt
+
+
+def task_initialization(engine, rid, task, plan, saved, base):
+    """Construct a private input tree before the new author; never apply old JSON."""
+    from types import SimpleNamespace
+
+    from .readview import sensitive
+    from .workspace import EXCLUDED, CandidateGit
+    observation = capture_task(engine, rid, task, plan, saved)
+    captured = engine.artifacts.json(observation)
+    if captured["head"] != base:
+        raise StateConflict("Historical source requires explicit accepted-baseline reconciliation before a new writer")
+    for path, entry in captured["entries"].items():
+        if entry["kind"] == "directory" and not any(
+                child.startswith(path + "/") and value["kind"] == "file"
+                for child, value in captured["entries"].items()):
+            raise StateConflict("Historical independent empty directories cannot be silently dropped by Git initialization")
+    key = "legacy-source-initialization/" + observation["hash"]
+    retained = engine.store.get(rid, key)
+    if retained:
+        return {**engine.artifacts.json(retained["receipt"]), "receipt": retained["receipt"]}
+    control = engine.store.root / "candidate-control" / rid / ("legacy_" + observation["hash"])
+    engine.resources.register(control, "candidate_control", rid)
+    engine.resources.hold(control, "historical source input", rid)
+    control.mkdir(parents=True, exist_ok=True)
+    controller = CandidateGit(engine.project, Path(captured["workspace"]), control)
+    entries = controller.entries(base)
+    if any(sensitive(Path(path), engine.config.load().sensitive_paths) or set(Path(path).parts) & EXCLUDED
+           or entry["mode"] not in {"100644", "100755"} for path, entry in entries.items()):
+        raise StateConflict("Historical private/inherited baseline needs its exact input reconciliation")
+    tree = controller.build_tree({"tree": controller.tree(base), "public": entries, "inherited": {}},
+                                 SimpleNamespace(entries=captured["entries"]), engine.artifacts)
+    # Reobserve before publishing the immutable input; this does not consume the permit.
+    if capture_task(engine, rid, task, plan, saved) != observation:
+        raise StateConflict("Historical source changed while constructing its private tree")
+    value = {"version": 1, "kind": "legacy_source_initialization", "run": rid, "incoming": base,
+             "tree": tree, "inherited": {}, "observation": observation, "task": task.id,
+             "origin": task.origin_id or task.id, "scope": task.allowed_paths,
+             "permit": saved["recovery_permit"], "sensitive_paths": engine.config.load().sensitive_paths}
+    receipt = engine.artifacts.put(value, "legacy_source_initialization")
+    engine.store.checkpoint(rid, key, {"version": 1, "receipt": receipt})
+    return {**value, "receipt": receipt}
+
+
+def require_initialization(candidates, spec, commit, initialization):
+    """Validate a separate compatibility receipt, without inventing a v1 parent."""
+    if any((candidates.store.root / "processes").glob("*.json")):
+        raise StateConflict("Historical initialization awaits explicit process cleanup reconciliation")
+    try:
+        receipt = initialization["receipt"]
+        observation = initialization["observation"]
+        captured = candidates.artifacts.json(observation)
+        owned = candidates.store.get(spec.run, "legacy-source-initialization/" + observation["hash"], {})
+        if (initialization.get("version") != 1 or initialization.get("run") != spec.run
+                or initialization.get("incoming") != commit or initialization.get("task") != spec.task
+                or initialization.get("origin") != spec.origin or initialization.get("scope") != spec.allowed_paths
+                or spec.operation != "develop/task/" + spec.task
+                or spec.contracts.get("task") != captured["task_hash"] or spec.contracts.get("plan") != captured["plan_hash"]
+                or initialization.get("sensitive_paths") != spec.sensitive_paths
+                or spec.stage != "implement" or spec.purpose != "task_repair"
+                or spec.permits != [initialization["permit"]] or initialization.get("inherited") != {}
+                or owned.get("receipt") != receipt
+                or candidates.artifacts.json(receipt) != {k: v for k, v in initialization.items() if k != "receipt"}
+                or candidates.store.get(spec.run, "legacy-source-capture/" + observation["hash"], {}).get("receipt") != observation):
+            raise StateConflict("Historical initialization lost its owned source/scope receipt")
+        if digest(parse_plan(candidates.store.get(spec.run, "plan")).model_dump()) != captured["plan_hash"]:
+            raise StateConflict("Historical initialization plan changed after capture")
+        with candidates.store.connect() as db:
+            for key, expected in captured["wire_bindings"].items():
+                # The task consumer may advance its own record after reserving
+                # the new author; the original bytes remain in the observation.
+                if key.startswith("develop/task/"):
+                    wire = candidates.store.checkpoint_wire_bytes_db(db, spec.run, key)
+                    if wire is None:
+                        raise StateConflict("Historical task consumer disappeared")
+                    if digest(wire) != expected:
+                        consumer = candidates.store.checkpoint_get_db(db, spec.run, key)
+                        if (consumer.get("baseline_initialization") != initialization
+                                or consumer.get("recovery_permit") != initialization["permit"]):
+                            raise StateConflict("Historical task consumer no longer owns this initialization")
+                    continue
+                wire = candidates.store.checkpoint_wire_bytes_db(db, spec.run, key)
+                if wire is None or digest(wire) != expected:
+                    raise StateConflict("Historical operation or dispatched permit changed before initialization")
+        work = Path(captured["workspace"])
+        observed = collect(work, sensitive_paths=initialization["sensitive_paths"],
+            expected_root=captured["root_identity"], legacy_git_marker=captured["git_marker"])
+        if _shape(observed) != _shape(captured["entries"]):
+            raise StateConflict("Historical source no longer matches its complete captured observation")
+        if tree_hash(work) != captured["source_hash"] or git(work, "rev-parse", "HEAD") != captured["head"]:
+            raise StateConflict("Historical source changed after its capture")
+        return initialization["tree"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise StateConflict("Historical initialization evidence is missing or corrupt") from exc

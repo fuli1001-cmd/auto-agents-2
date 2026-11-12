@@ -421,6 +421,11 @@ class CandidateWorkspace:
 
     def require_initialization(self, spec, commit, parent, initialization):
         """Validate the owned merge before reserving another writer or its budget."""
+        if initialization.get("kind") == "legacy_source_initialization":
+            if parent is not None:
+                raise StateConflict("Historical input cannot substitute a new-protocol parent")
+            from .legacy_source import require_initialization
+            return require_initialization(self, spec, commit, initialization)
         try:
             receipt = initialization.get("receipt", {})
             owned = self.store.get(spec.run, "candidate-baseline-merge/" + receipt.get("hash", ""), {})
@@ -507,6 +512,8 @@ class CandidateWorkspace:
         initial = {"version": 1, "protocol": PROTOCOL, "status": "RESERVED", "spec": spec.model_dump(),
                    "resources": [resource, control_resource], "holds": holds, "baseline_commit": commit,
                    "parent": parent.model_dump() if parent else None,
+                   **({"legacy_origin": initialization["observation"]}
+                      if initialization is not None and initialization.get("kind") == "legacy_source_initialization" else {}),
                    **({"initialization": initialization["receipt"]} if initialization is not None else {})}
         self.store.checkpoint(spec.run, key, initial)
         source = base / "source"
@@ -572,6 +579,12 @@ class CandidateWorkspace:
                     raise PolicyViolation("Parent candidate contains unsupported entries; preserve it")
         initial_entries = collect(source, self.artifacts, sensitive_paths=spec.sensitive_paths, placeholders=[".git"],
                                   expected_root=root_contract)
+        if initialization is not None and initialization.get("kind") == "legacy_source_initialization":
+            captured = self.artifacts.json(initialization["observation"])
+            if (_shape(initial_entries) != _shape(captured["entries"])
+                    or root_contract[2] != captured["root_identity"][2]):
+                raise StateConflict("Historical candidate input differs from the complete captured source; no writer was issued")
+            self.require_initialization(spec, commit, parent, initialization)
         baseline = {"version": 1, "commit": commit, "tree": git.tree(commit), "public": public,
                     "inherited": inherited, "contracts": spec.contracts,
                     "accepted_entries": (accepted_entries if accepted_entries is not None else

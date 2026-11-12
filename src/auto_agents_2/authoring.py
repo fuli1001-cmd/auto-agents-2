@@ -246,6 +246,8 @@ class AuthoringService:
             return AuthoringOutcome(schema.model_validate(saved["metadata"]), ref)
         operation = spec.operation + "/workspace/" + str(spec.generation)
         if data["status"] == "PREPARED":
+            if initialization is not None:
+                self.candidates.require_initialization(spec, commit, parent, initialization)
             access = self.candidates.begin_write(ref, attempt=saved["attempt"])
             saved.update(access=access.model_dump(), status="dispatched")
             self.store.checkpoint(spec.run, key, saved)

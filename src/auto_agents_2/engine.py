@@ -2875,6 +2875,19 @@ class WorkflowEngine:
             return await self._candidate_task(rid, task, base, plan, context, legacy_reassessment=continuation)
         if retained_legacy_inspection(self, rid, task, plan, saved):
             return await self._legacy_task(rid, task, base, plan, context)
+        if (saved.get("phase") == "rejected" and "output_protocol" not in saved
+                and saved.get("workspace") and not saved.get("candidate")):
+            from .legacy_source import task_initialization
+            initialized = task_initialization(self, rid, task, plan, saved, base)
+            from .candidate_workspace import CandidateSpec
+            self.authoring.candidates.require_initialization(CandidateSpec(run=rid, operation=operation,
+                stage="implement", purpose="task_repair", task=task.id, origin=task.origin_id or task.id,
+                generation=self.store.get(rid, "rounds/" + (task.origin_id or task.id), {"round": 0})["round"] + 1,
+                allowed_paths=task.allowed_paths, permits=[saved["recovery_permit"]],
+                sensitive_paths=self.config.load().sensitive_paths,
+                contracts={"task": digest(task.model_dump()), "plan": digest(plan.model_dump())}), base, None, initialized)
+            self.store.checkpoint(rid, operation, {**saved, "baseline_initialization": initialized})
+            return await self._candidate_task(rid, task, base, plan, context)
         if persisted_legacy_task(self.store, rid, task, saved):
             return await self._legacy_task(rid, task, base, plan, context)
         return await self._candidate_task(rid, task, base, plan, context)
@@ -3559,6 +3572,12 @@ class WorkflowEngine:
         if saved.get("phase") == "rejected":
             if not self.recovery_policy.task_authorized(rid, saved, task):
                 raise RecoveryNeeded(self._task_failure(rid, task, saved))
+            if saved.get("baseline_initialization", {}).get("kind") == "legacy_source_initialization":
+                candidates.require_initialization(CandidateSpec(run=rid, operation=key, stage="implement", purpose="task_repair",
+                    task=task.id, origin=task.origin_id or task.id, allowed_paths=task.allowed_paths,
+                    generation=self.store.get(rid, counter_key, {"round": 0})["round"] + 1,
+                    permits=[saved["recovery_permit"]], sensitive_paths=self.config.load().sensitive_paths,
+                    contracts=contracts), base, None, saved["baseline_initialization"])
             self.store.checkpoint(rid, "candidate/task-history/" + task.id + "/" + digest(saved), saved)
             parent = saved.get("candidate")
             saved = {"parent_candidate": parent, "previous_evidence": saved,
@@ -3568,10 +3587,15 @@ class WorkflowEngine:
                      "recovery_permit": saved.get("recovery_permit"), "preview_permit": saved.get("preview_permit")}
             if saved.get("baseline_initialization"):
                 merged = saved["baseline_initialization"]
-                saved["feedback"]["baseline_refresh"] = {"incoming_base": base,
-                    "receipt": merged["receipt"], "conflicts": merged["conflicts"],
-                    "reason": "Preserve the retained source and accepted dependency changes within the existing task scope. "
-                              "This merge is not implementation acceptance or permission to weaken validation."}
+                if merged.get("kind") == "legacy_source_initialization":
+                    saved["feedback"]["retained_legacy_source"] = {"observation": merged["observation"],
+                        "initialization": merged["receipt"], "reason": "Continue from the controller-observed actual historical files. "
+                        "The old JSON is retained history, not a new file-application request or passing evidence."}
+                else:
+                    saved["feedback"]["baseline_refresh"] = {"incoming_base": base,
+                        "receipt": merged["receipt"], "conflicts": merged["conflicts"],
+                        "reason": "Preserve the retained source and accepted dependency changes within the existing task scope. "
+                                  "This merge is not implementation acceptance or permission to weaken validation."}
         if not saved.get("output_protocol"):
             if saved.get("phase") in {"implementing", "applied", "tested", "reverify"} and legacy_reassessment is None:
                 raise StateConflict("Unversioned unfinished task needs exact legacy reconciliation before new authoring")
@@ -3618,7 +3642,8 @@ class WorkflowEngine:
                 if scope.endswith(("package-lock.json", "next-env.d.ts")):
                     generated.append(scope)
             purpose = ("merge_repair" if saved.get("baseline_initialization", {}).get("conflicts") else
-                       "task_repair" if saved.get("parent_candidate") else "implementation")
+                       "task_repair" if saved.get("parent_candidate") or saved.get("baseline_initialization", {}).get("kind") == "legacy_source_initialization"
+                       else "implementation")
             spec = CandidateSpec(run=rid, operation=key, stage="implement", purpose=purpose,
                 generation=saved["generation"], task=task.id, origin=task.origin_id or task.id,
                 revision=str(state["revision"]), allowed_paths=task.allowed_paths, generated_paths=generated,
