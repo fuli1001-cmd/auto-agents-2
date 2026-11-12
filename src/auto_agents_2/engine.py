@@ -1174,7 +1174,7 @@ class WorkflowEngine:
             raise Replan(owner, reason)
 
     async def _invoke(self, stage, context, schema, workspace, rid, key, fresh=False, *, interactive_retry=True,
-                      _incident_acceptance=None, workspace_access=None):
+                      _incident_acceptance=None, workspace_access=None, _persisted_only=False):
         if stage == "provider_research":
             # Refresh only at a new logical call. ProposalRecovery keeps this input frozen.
             context = {**context, "submitted_answers": self.store.submitted_answers(rid),
@@ -1245,9 +1245,10 @@ class WorkflowEngine:
             with incident.workflow_call(self, stage, context, schema, workspace, key, _incident_acceptance):
                 result = await self._invoke_once(stage, context, schema, workspace, rid, key, fresh,
                                                 interactive_retry=False)
-        elif not interactive_retry or stage in {"decision", "recovery_diagnosis", "material_probe"} or context.get("patch_repair"):
+        elif _persisted_only or not interactive_retry or stage in {"decision", "recovery_diagnosis", "material_probe"} or context.get("patch_repair"):
             result = await self._invoke_once(stage, context, schema, workspace, rid, key, fresh,
-                                           interactive_retry=interactive_retry, workspace_access=workspace_access)
+                                           interactive_retry=interactive_retry, workspace_access=workspace_access,
+                                           _persisted_only=_persisted_only)
         else:
             result = await ProposalRecovery(self).invoke(stage, context, schema, workspace, rid, key, fresh)
         if self.authority.consumes(type(result)) and context.get("controller_review_basis"):
@@ -1255,7 +1256,7 @@ class WorkflowEngine:
         return result
 
     async def _invoke_once(self, stage, context, schema, workspace, rid, key, fresh=False, *, interactive_retry=True,
-                           logical_operation=None, logical_context=None, workspace_access=None):
+                           logical_operation=None, logical_context=None, workspace_access=None, _persisted_only=False):
         invocation_key = "invocation/" + key
         writing = workspace_access is not None and workspace_access.mode == "candidate_write"
         source_before = digest(workspace_access.input_seal) if writing else tree_hash(workspace)
@@ -1351,6 +1352,8 @@ class WorkflowEngine:
             result = self._validate_stage_response(schema.model_validate(saved["result"]), stage, context, rid)
             self.authority.record(rid, result, context, logical_operation or key)
             return result
+        if _persisted_only:
+            raise StateConflict("Persisted legacy invocation no longer matches its exact inputs; no new legacy author was dispatched")
         await self._storage_boundary(rid, "provider")
         self.store.update(rid, stage=stage)
         try:
@@ -1901,10 +1904,17 @@ class WorkflowEngine:
                 context["submitted_answers"] = self.store.submitted_answers(rid)
                 result = await reentry.refresh(rid, work, context) if turn == 0 else None
                 if result is None:
-                    result = await self._invoke("clarify", context, IntakeResult, work, rid, "clarify")
+                    result = await self._candidate_intake(rid, work, context)
                 if result.questions:
                     question_key = reentry.question_prefix if turn == 0 and reentry.question_prefix else f"clarify/{turn}"
                     response = await self._questions(rid, question_key, result.questions, digest(result.model_dump()))
+                    if getattr(result, "output_protocol", None) == "workspace-files-v1":
+                        pending = self.store.get(rid, "candidate/clarify")
+                        self.store.checkpoint(rid, "candidate/clarify", {**pending, "phase": "answered"})
+                    else:
+                        legacy = self.store.get(rid, "invocation/clarify", {})
+                        self.store.checkpoint(rid, "candidate/clarify-legacy-consumed/" + digest(legacy),
+                            {"invocation": legacy, "answers": self.store.submitted_answers(rid)})
                     context.setdefault("decisions", []).append(response)
                     self.store.checkpoint(rid, "clarify_context", context)
                     continue
@@ -1914,8 +1924,10 @@ class WorkflowEngine:
                     raise Replan("clarify", "Restore the original request's acceptance criteria before assessing coverage")
                 if ProjectProfile.detect(work, self.config.load().project_profile).has_frontend:
                     result.frontend = True
-                review = await self._invoke("coverage_review", {**context, "assessment": result.model_dump()},
-                                            ReviewResult, work, rid, f"coverage-review/{turn}", fresh=True)
+                review = (await self._candidate_intake_review(rid, result, context, turn)
+                          if getattr(result, "output_protocol", None) == "workspace-files-v1" else
+                          await self._invoke("coverage_review", {**context, "assessment": result.model_dump()},
+                                            ReviewResult, work, rid, f"coverage-review/{turn}", fresh=True))
                 if not review.approved:
                     context["review_feedback"] = review.model_dump()
                     self.store.checkpoint(rid, "clarify_context", context)
@@ -1925,7 +1937,9 @@ class WorkflowEngine:
                     rid, assessment, prototype_context(self, rid)["prototype_requirement_source"])
                 accepted_updates = {"clarify": assessment, **brief_updates,
                     **self.authority.acceptance(rid, "clarify", assessment, review)}
-                if rebuilding:
+                if getattr(result, "output_protocol", None) == "workspace-files-v1":
+                    self._publish_intake(rid, result, review, accepted_updates, rebuilding=rebuilding)
+                elif rebuilding:
                     self.authority.commit(rid, "clarify", assessment, review, accepted_updates, work)
                 else:
                     self.store.checkpoints(rid, accepted_updates)
@@ -1935,6 +1949,14 @@ class WorkflowEngine:
                 raise Replan("clarify", "Clarification batch ended without accepted coverage. "
                              "Assess the persisted answers and review findings before another attempt.")
         result = parse_intake(assessment)
+        if getattr(result, "output_protocol", None) == "workspace-files-v1":
+            pending = self.store.get(rid, "candidate/clarify", {})
+            current = self.authority.identity(rid)
+            if pending.get("metadata") != assessment or not self.authority.accepted(rid, "clarify", assessment):
+                raise StateConflict("Clarification metadata lacks its exact accepted candidate and review")
+            if any(pending.get("authority_sources", {}).get(key) != current[key]
+                   for key in ("capture", "clarify_context", "authority/submitted-answers")):
+                raise Replan("clarify", "Reconcile the changed original input or submitted answers through a new bound specification review")
         if not rebuilding and ProjectProfile.detect(work, self.config.load().project_profile).has_frontend:
             result.frontend = True
             assessment = result.model_dump()
@@ -1963,9 +1985,13 @@ class WorkflowEngine:
                 except AA2Error as exc:
                     self.store.checkpoint(rid, "recovery/coverage-contract/" + digest(assessment), assessment)
                     raise Replan("clarify", "Invalid existing-coverage verification contract: " + str(exc)) from exc
-                environment = await self._environment(work, rid)
-                evidence = await self._run_checks(rid, result.verification, work, environment)
-                self._replan_checks(rid, "coverage", result.verification, evidence, work, environment)
+                if getattr(result, "output_protocol", None) == "workspace-files-v1":
+                    evidence = self._intake_checks(rid, result.verification)
+                else:
+                    environment = await self._environment(work, rid)
+                    evidence = await self._run_checks(rid, result.verification, work, environment)
+                if getattr(result, "output_protocol", None) != "workspace-files-v1":
+                    self._replan_checks(rid, "coverage", result.verification, evidence, work, environment)
                 self.store.checkpoint(rid, "clarify_context", {**context, "coverage_verification": [r.model_dump() for r in evidence]})
                 raise Replan("clarify", "Resolve unknown coverage using the persisted verification evidence before planning changes")
             self._coverage_replan(rid, context, assessment, "unknown-coverage", digest(assessment),
@@ -1982,10 +2008,14 @@ class WorkflowEngine:
                     "Satisfied coverage lacks executable verification. Inspect existing source and test runners "
                     "and propose verification commands for the current project. Do not claim success or "
                     "reimplement satisfied behaviour; the controller must execute and validate the checks.")
-            environment = await self._environment(work, rid,
-                parse_plan(self.store.get(rid, "plan")) if retained_verification else None)
-            evidence = await self._run_checks(rid, checks, work, environment)
-            self._replan_checks(rid, "coverage", checks, evidence, work, environment)
+            if getattr(result, "output_protocol", None) == "workspace-files-v1":
+                evidence = self._intake_checks(rid, checks)
+            else:
+                environment = await self._environment(work, rid,
+                    parse_plan(self.store.get(rid, "plan")) if retained_verification else None)
+                evidence = await self._run_checks(rid, checks, work, environment)
+            if getattr(result, "output_protocol", None) != "workspace-files-v1":
+                self._replan_checks(rid, "coverage", checks, evidence, work, environment)
             self.store.checkpoint(rid, "coverage_checks", [r.model_dump() for r in evidence])
             if passed(evidence):
                 previous_contract = next((r["id"] for r in self.store.successful()
@@ -2002,9 +2032,12 @@ class WorkflowEngine:
             else:
                 self.store.checkpoint(rid, "clarify_context", {**context, "regression_evidence": [r.model_dump() for r in evidence]})
                 raise Replan("clarify", "Coverage verification failed. Distinguish actual regressions from missing test infrastructure; do not reimplement satisfied behaviour.")
-        spec_dir = work / "docs/requirements"
-        acceptance = "\n\n".join(f"### {r.id}: {r.description}\n" + "\n".join(f"- {a}" for a in r.acceptance) for r in result.requirements)
-        atomic_write(spec_dir / f"{rid}.md", result.document + "\n\n## 验收条目\n\n" + acceptance + f"\n\n原始输入指纹：`{raw['hash']}`\n", 0o644)
+        if getattr(result, "output_protocol", None) == "workspace-files-v1":
+            self._handoff_intake(rid, work, result)
+        else:
+            spec_dir = work / "docs/requirements"
+            acceptance = "\n\n".join(f"### {r.id}: {r.description}\n" + "\n".join(f"- {a}" for a in r.acceptance) for r in result.requirements)
+            atomic_write(spec_dir / f"{rid}.md", result.document + "\n\n## 验收条目\n\n" + acceptance + f"\n\n原始输入指纹：`{raw['hash']}`\n", 0o644)
         context.update(admission_context(lambda key: self.store.get(rid, key),
                                          shared_browsers=self.config.load().shared_cache.enabled))
         for stage in ("provider_research", "prototype", "design", "plan"):
@@ -2725,6 +2758,209 @@ class WorkflowEngine:
             return await self._legacy_task(rid, task, base, plan, context)
         return await self._candidate_task(rid, task, base, plan, context)
 
+    async def _candidate_intake(self, rid, integration, context, *, operation="clarify"):
+        from .candidate_workspace import CandidateRef, CandidateSpec
+        from .models import IntakeMetadata
+        candidates, key = self.authoring.candidates, "candidate/clarify"
+        pending = self.store.get(rid, key, {})
+        legacy = self.store.get(rid, "invocation/" + operation, {})
+        if (not pending and isinstance(legacy.get("result", {}).get("document"), str)
+                and not self.store.get(rid, "candidate/clarify-legacy-consumed/" + digest(legacy))):
+            return await self._invoke("clarify", context, IntakeResult, integration, rid, operation,
+                                      interactive_retry=False, _persisted_only=True)
+        identity = digest([context, self.authority.identity(rid)])
+        if pending and pending.get("input") != identity:
+            current_sources = self.authority.identity(rid)
+            answer_transition = (pending.get("phase") in {"sealed", "accepted"} and pending.get("metadata")
+                and pending.get("authority_sources", {}).get("capture") == current_sources["capture"]
+                and pending.get("authority_sources", {}).get("authority/submitted-answers") != current_sources["authority/submitted-answers"])
+            if (pending.get("phase") not in {"answered", "review_rejected"} and not answer_transition
+                    or pending.get("baseline_hash") != tree_hash(integration)
+                    or pending.get("base") != git(integration, "rev-parse", "HEAD")):
+                raise StateConflict("Clarification inputs changed outside a completed question/review transition")
+            self.store.checkpoint(rid, "candidate/clarify-history/" + digest(pending), pending)
+            parent = pending["candidate"]
+            pending = {}
+        else:
+            parent = None
+        if not pending:
+            sequence = self.store.get(rid, "author-sequence/clarify", 0) + 1
+            base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/clarify", "aa2: accepted clarification inputs")
+            path = f"docs/requirements/{rid}.md"
+            spec = CandidateSpec(run=rid, operation=operation, stage="clarify",
+                purpose="clarification_reentry" if operation != "clarify" else "specification",
+                generation=sequence, allowed_paths=[path], generated_paths=[path],
+                sensitive_paths=self.config.load().sensitive_paths,
+                contracts={"authority": digest(self.authority.identity(rid)), "input": digest(context.get("raw_requirements"))})
+            pending = {"output_protocol": "workspace-files-v1", "input": identity, "request": context,
+                "spec": spec.model_dump(), "base": base, "baseline_hash": tree_hash(integration),
+                "integration": str(integration), "authority_sources": self.authority.identity(rid),
+                "parent": parent, "phase": "authoring"}
+            self.store.checkpoints(rid, {key: pending, "author-sequence/clarify": sequence})
+        if pending.get("output_protocol") != "workspace-files-v1":
+            raise StateConflict("Unknown clarification candidate protocol")
+        if pending["phase"] in {"sealed", "answered", "review_rejected", "accepted"}:
+            ref = CandidateRef.model_validate(pending["candidate"])
+            candidates.verify_seal(ref, ref.seal)
+            return IntakeMetadata.model_validate(pending["metadata"])
+        if not pending.get("metadata"):
+            outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"],
+                pending["request"], parent=CandidateRef.model_validate(pending["parent"]) if pending.get("parent") else None)
+            pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=outcome.metadata.model_dump(), phase="authored")
+            self.store.checkpoint(rid, key, pending)
+        metadata = IntakeMetadata.model_validate(pending["metadata"])
+        if ProjectProfile.detect(integration, self.config.load().project_profile).has_frontend:
+            metadata.frontend = True
+        validate_brief(metadata.model_dump(), context.get("raw_requirements", ""), context.get("submitted_answers", []),
+                       required=not metadata.questions)
+        ref = CandidateRef.model_validate(pending["candidate"])
+        lifecycle = self.store.get(rid, candidates._key(ref.id))
+        current = CandidateRef.model_validate(lifecycle["ref"])
+        if lifecycle["status"] == "AUTHOR_SEALED":
+            candidates.precheck(current)
+        path = f"docs/requirements/{rid}.md"
+        if not metadata.questions and metadata.requirements:
+            entry = self.artifacts.json(ref.seal)["entries"].get(path)
+            if not entry or entry["kind"] != "file":
+                raise StateConflict("Clarification author did not create its actual requirement document")
+            body = self.artifacts.bytes(entry["object"]).decode("utf-8")
+            start, end = "<!-- aa2:acceptance:start -->", "<!-- aa2:acceptance:end -->"
+            if start in body or end in body:
+                if body.count(start) != 1 or body.count(end) != 1 or body.index(start) > body.index(end):
+                    raise StateConflict("Requirement document has an ambiguous controller annotation boundary")
+                body = body[:body.index(start)] + body[body.index(end) + len(end):]
+            acceptance = "\n\n".join(f"### {row.id}: {row.description}\n" + "\n".join(f"- {item}" for item in row.acceptance)
+                                      for row in metadata.requirements)
+            captured = self.store.get(rid, "capture")
+            annotated = (body.rstrip() + "\n\n" + start + "\n## 验收条目\n\n" + acceptance
+                         + f"\n\n原始输入指纹：`{captured.get('hash', captured['artifact']['hash'])}`\n" + end + "\n")
+            ref, _ = candidates.derive_text(ref, generator="requirement-annotations", version="1", path=path, text=annotated)
+            metadata.document_refs = [candidates.document(ref, path).model_dump()]
+        metadata.output_protocol = "workspace-files-v1"
+        pending.update(candidate=ref.model_dump(), metadata=metadata.model_dump(), phase="sealed")
+        self.store.checkpoint(rid, key, pending)
+        return metadata
+
+    async def _candidate_intake_review(self, rid, result, context, turn):
+        from .candidate_workspace import CandidateRef, WorkspaceAccess, execution_scope, source_identity_scope
+        candidates = self.authoring.candidates
+        pending = self.store.get(rid, "candidate/clarify", {})
+        if pending.get("metadata") != result.model_dump():
+            raise StateConflict("Clarification review lost its exact candidate metadata")
+        self._require_intake_binding(rid, pending)
+        ref = CandidateRef.model_validate(pending["candidate"])
+        data = candidates.record(ref)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            candidates.verify_seal(ref, ref.seal)
+            if data["status"] == "PRECHECKED":
+                await self.authoring.review_protection(ref, context)
+            review = await self._invoke("coverage_review", {**context, "assessment": result.model_dump(),
+                "candidate_seal": ref.seal, "project": self.contexts.build(Path(ref.source))},
+                ReviewResult, Path(ref.source), rid, f"coverage-review/{turn}", fresh=True, interactive_retry=False,
+                workspace_access=WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal))
+            self._require_intake_binding(rid, pending)
+            pending.update(review=review.model_dump(), phase="sealed" if review.approved else "review_rejected")
+            self.store.checkpoint(rid, "candidate/clarify", pending)
+            commands = (result.verification or self.config.load().verification
+                        if result.coverage and all(row.status == "satisfied" for row in result.coverage)
+                        else result.verification if any(row.status == "unknown" for row in result.coverage) else [])
+            if review.approved and commands and not candidates.record(ref).get("acceptance"):
+                prepared, environment = await self._candidate_environment(ref, rid, None, context, coverage_commands=commands)
+                if prepared != ref:
+                    raise StateConflict("Coverage source generation requires a new bound independent coverage review")
+                binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
+                with execution_scope(binding, candidates):
+                    checks = await self._run_checks(rid, commands, Path(ref.source), environment)
+                pending["coverage_execution"] = {"binding": binding.model_dump(), "checks": [row.model_dump() for row in checks],
+                    "environment": {"prefix": str(environment.prefix), "fingerprint": environment.fingerprint,
+                        "resolution": environment.resolution, "candidate_source": environment.candidate_source}}
+                self.store.checkpoint(rid, "candidate/clarify", pending)
+                self._require_intake_binding(rid, pending)
+            if review.approved and not candidates.record(ref).get("acceptance"):
+                self.authority.acceptance(rid, "clarify", result.model_dump(), review)
+                candidates.retain_gate(ref, "coverage_review", [self.artifacts.put(review.model_dump(), "review")], passed=True)
+                candidates.accept(ref, result.model_dump())
+            if review.approved:
+                commit = self.workspaces.accept_candidate(candidates, ref, candidates.record(ref)["acceptance"], "aa2: accepted requirements")
+                self.store.checkpoint(rid, "candidate/clarify", {**pending, "phase": "accepted", "commit": commit})
+            return review
+
+    def _require_intake_binding(self, rid, pending):
+        from .candidate_workspace import CandidateRef
+        if pending.get("authority_sources") != self.authority.identity(rid):
+            raise StateConflict("Clarification authority, specification or submitted answers changed; retain the stale candidate")
+        integration = Path(pending["integration"])
+        if (tree_hash(integration) != pending["baseline_hash"]
+                or git(integration, "rev-parse", "HEAD") != pending["base"]):
+            raise StateConflict("Clarification accepted source baseline changed; preserve both source versions")
+        ref = CandidateRef.model_validate(pending["candidate"])
+        self.authoring.candidates.verify_seal(ref, ref.seal)
+
+    def _publish_intake(self, rid, result, review, updates, *, rebuilding=False):
+        from .candidate_workspace import CandidateRef, source_identity_scope
+        pending = self.store.get(rid, "candidate/clarify", {})
+        self._require_intake_binding(rid, pending)
+        if pending.get("metadata") != result.model_dump() or pending.get("review") != review.model_dump():
+            raise StateConflict("Clarification publication does not match its reviewed metadata")
+        ref = CandidateRef.model_validate(pending["candidate"])
+        data = self.authoring.candidates.record(ref)
+        if rebuilding:
+            with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+                self.authority.commit(rid, "clarify", result.model_dump(), review, updates, Path(ref.source))
+        else:
+            self.store.publish_candidate_stage(rid, "clarify", pending, data, pending["authority_sources"], updates)
+
+    def _intake_checks(self, rid, commands):
+        from .candidate_workspace import ExecutionBinding, execution_scope
+        from .environment import Environment
+        from .evidence import assess_observation
+        pending = self.store.get(rid, "candidate/clarify", {})
+        saved = pending.get("coverage_execution")
+        if not saved:
+            raise StateConflict("Metadata coverage has no same-candidate formal observation")
+        binding = ExecutionBinding.model_validate(saved["binding"])
+        candidates = self.authoring.candidates
+        data = candidates.record(binding.candidate)
+        candidates.verify_seal(binding.candidate, binding.seal)
+        if (data.get("execution_gate") != binding.gate or binding.commands != [c.model_dump() for c in commands]
+                or candidates.runtime_inputs(binding.mounts) != binding.input_identities):
+            raise StateConflict("Existing-coverage execution inputs changed")
+        raw = saved["environment"]
+        environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"])
+        if not self.environments.valid(environment.prefix, environment.fingerprint):
+            raise StateConflict("Coverage environment changed after its formal observation")
+        checks = [CheckResult.model_validate(row) for row in saved["checks"]]
+        with execution_scope(binding, candidates):
+            if len(commands) != len(checks) or any(not assess_observation(command, check, Path(binding.candidate.source),
+                    environment, self.artifacts).valid for command, check in zip(commands, checks)):
+                raise StateConflict("Coverage observation is incomplete or no longer bound to its actual source")
+            self._replan_checks(rid, "coverage", commands, checks, Path(binding.candidate.source), environment)
+        return checks
+
+    def _handoff_intake(self, rid, integration, result):
+        from .candidate_workspace import CandidateRef, DocumentRef
+        from .safe_files import read_regular
+        pending = self.store.get(rid, "candidate/clarify", {})
+        if (pending.get("metadata") != result.model_dump() or pending.get("phase") != "accepted"
+                or self.store.get(rid, "clarify") != result.model_dump()
+                or not self.authority.accepted(rid, "clarify", result.model_dump())):
+            raise StateConflict("Accepted specification lacks its exact candidate receipt")
+        ref = CandidateRef.model_validate(pending["candidate"])
+        self.authoring.candidates.verify_seal(ref, ref.seal)
+        if not pending.get("integrated"):
+            self.workspaces.handoff_candidate(self.authoring.candidates, ref, integration)
+            pending["integrated"] = True
+            self.store.checkpoint(rid, "candidate/clarify", pending)
+        else:
+            document = DocumentRef.model_validate(result.document_refs[0])
+            expected = self.artifacts.bytes(document.object)
+            try:
+                actual = read_regular(integration / document.path, len(expected))
+            except (OSError, ValueError) as exc:
+                raise StateConflict("Accepted specification checkout changed") from exc
+            if actual != expected or not self.workspaces.is_ancestor(pending["commit"], git(integration, "rev-parse", "HEAD")):
+                raise StateConflict("Accepted specification checkout changed; preserve user edits")
+
     async def _candidate_design(self, rid, integration, context):
         from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, source_identity_scope
         from .design_documents import DESIGN_SCOPES
@@ -2945,16 +3181,18 @@ class WorkflowEngine:
                 self.store.publish_candidate_stage(rid, "plan", pending, candidates.record(ref), sources, updates)
         return document.model_dump()
 
-    async def _candidate_environment(self, ref, rid, plan, review_context):
+    async def _candidate_environment(self, ref, rid, plan, review_context, *, coverage_commands=()):
         """Prepare dependencies and finite source generators on the authored directory."""
         from .candidate_workspace import execution_scope
         from .environment import Environment
         candidates = self.authoring.candidates
         work = Path(ref.source)
+        contract_hash = (digest(plan.model_dump()) if plan is not None else
+                         digest({"purpose": "existing_coverage", "commands": [c.model_dump() for c in coverage_commands]}))
         key = "candidate-environment/" + ref.id
         saved = self.store.get(rid, key)
         if saved:
-            if saved.get("status") != "completed" or saved["plan_hash"] != digest(plan.model_dump()):
+            if saved.get("status") != "completed" or saved["plan_hash"] != contract_hash:
                 raise StateConflict("Candidate environment has an unfinished or changed operation; preserve it without reinstalling")
             ref = candidates.derived_ref(ref)
             if saved["final_seal"] != ref.seal:
@@ -2965,7 +3203,7 @@ class WorkflowEngine:
                 raise StateConflict("Prepared candidate environment changed; retain its installation evidence")
             return ref, environment
         self.store.checkpoint(rid, key, {"version": 1, "status": "started", "input_seal": ref.seal,
-                                        "plan_hash": digest(plan.model_dump())})
+                                        "plan_hash": contract_hash})
         profile = ProjectProfile.detect(work, self.config.load().project_profile)
         mounts = []
         for directory in profile.node_roots:
@@ -2973,7 +3211,9 @@ class WorkflowEngine:
             mounts.append({"path": (relative / "node_modules").as_posix(), "role": "dependency"})
             if (directory / "tsconfig.json").is_file():
                 mounts.append({"path": (relative / ".next").as_posix(), "role": "output"})
-        for command in [*plan.runtime_prepare, *plan.final_checks, *(c for t in plan.tasks for c in t.checks)]:
+        commands = ([*plan.runtime_prepare, *plan.final_checks, *(c for t in plan.tasks for c in t.checks)]
+                    if plan is not None else coverage_commands)
+        for command in commands:
             for output in command.outputs:
                 row = {"path": output, "role": "output"}
                 if row not in mounts:
@@ -2981,7 +3221,7 @@ class WorkflowEngine:
         candidates.prepare_runtime(ref, mounts)
         binding = candidates.execution_binding(ref, [])
         environment = await self.environments.ensure_candidate(binding, profile.name,
-            plan.environment_file, plan.requirements_file)
+            plan.environment_file if plan else "", plan.requirements_file if plan else "")
         for directory in profile.node_roots:
             name = directory.relative_to(work).as_posix()
             binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())
@@ -2998,7 +3238,7 @@ class WorkflowEngine:
         with execution_scope(binding, candidates):
             environment = await self.environments.with_resolution(work, environment)
         self.store.checkpoint(rid, key, {"version": 1, "status": "completed", "final_seal": ref.seal,
-            "plan_hash": digest(plan.model_dump()), "environment": {"prefix": str(environment.prefix),
+            "plan_hash": contract_hash, "environment": {"prefix": str(environment.prefix),
                 "fingerprint": environment.fingerprint, "resolution": environment.resolution,
                 "candidate_source": environment.candidate_source}})
         return ref, environment

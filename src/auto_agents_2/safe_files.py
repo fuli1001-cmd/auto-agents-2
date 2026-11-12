@@ -39,13 +39,16 @@ def regular_exists(parent, name):
     return True
 
 
-def write_regular(parent, name, value):
+def write_regular(parent, name, value, *, mode=None):
     """Atomically replace a leaf through an already validated parent descriptor."""
     from .util import identifier
     regular_exists(parent, name)
     temporary = identifier(".write")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600 if mode is None else mode, dir_fd=parent)
     try:
+        if mode is not None:
+            os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as stream:
             stream.write(value)
             stream.flush()

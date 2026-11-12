@@ -7,7 +7,7 @@ import re
 
 from .approvals import prototype_identity
 from .faults import StateConflict
-from .models import IntakeResult, parse_intake
+from .models import parse_intake
 from .stage_responsibilities import validate_correction_request
 from .state_codec import checkpoint_query_db
 from .util import digest
@@ -204,11 +204,23 @@ class ClarificationReentry:
         if current != original["questions"]:
             raise StateConflict("Clarification questions changed before retained-evidence refresh")
         operation = "clarify/reentry-refresh/" + digest([previous["identity"], context, self.source])
-        result = await self.engine._invoke("clarify", context, IntakeResult, work, rid, operation, fresh=True)
+        result = await self.engine._candidate_intake(rid, work, context, operation=operation)
         if tree_hash(work) != self.source:
             raise StateConflict("Clarification source changed during retained-evidence refresh")
-        refreshed = self.store.get(rid, "invocation/" + operation)
-        record = {"version": 1, "source_hash": self.source, "replans": self.replans,
+        direct = getattr(result, "output_protocol", None) == "workspace-files-v1"
+        if direct:
+            pending = self.store.get(rid, "candidate/clarify")
+            spec = pending["spec"]
+            author_key = "authoring/" + digest([spec["operation"], spec["generation"]])
+            author = self.store.get(rid, author_key)
+            refreshed = {"version": 1, "kind": "candidate_outcome", "output_protocol": "workspace-files-v1",
+                "identity": digest([operation, pending["candidate"], result.model_dump()]), "result": result.model_dump(),
+                "artifact": self.artifacts.put(result.model_dump(), "clarification_candidate_metadata"),
+                "candidate": pending["candidate"], "authoring_key": author_key, "authoring_hash": digest(author)}
+            self.store.checkpoint(rid, "candidate/clarify-reentry-outcome/" + digest(operation), refreshed)
+        else:
+            refreshed = self.store.get(rid, "invocation/" + operation)
+        record = {"version": 2 if direct else 1, "source_hash": self.source, "replans": self.replans,
                   "original": copy.deepcopy(original),
                   "operation": operation, "refreshed": refreshed,
                   "materials": context["controller_reentry"]}
@@ -217,5 +229,9 @@ class ClarificationReentry:
         # A real answer received during the call wins; consume it in the original question loop.
         if not accepted:
             self.question_prefix = original["question_prefix"]
+            if direct:
+                pending = self.store.get(rid, "candidate/clarify")
+                self.store.checkpoint(rid, "candidate/clarify", {**pending, "phase": "answered",
+                    "concurrent_answer": {"original": digest(previous), "questions": original["keys"]}})
             return parse_intake(previous["result"])
         return result

@@ -807,6 +807,68 @@ class CandidateWorkspace:
         self._save(ref, data)
         return intent
 
+    def derive_text(self, ref, *, generator, version, path, text):
+        """Journal an exact nonexecuting controller edit in the same source directory."""
+        from .safe_files import write_regular
+        canonical(path)
+        raw = text.encode("utf-8")
+        key = "candidate-static/" + digest([ref.id, ref.seal, generator, version, path])
+        expected = self.artifacts.put(raw, "controller_source_output")
+        saved = self.store.get(ref.run, key)
+        if saved and (saved.get("version") != 1 or saved.get("input") != ref.model_dump()
+                      or saved.get("output") != expected):
+            raise StateConflict("Static generator request changed after reservation")
+        current = self.store.get(ref.run, self._key(ref.id), {})
+        if current.get("ref", {}).get("seal") != ref.seal:
+            updated = self.derived_ref(ref)
+            matches = [item for item in current.get("derivations", [])
+                if self.artifacts.json(item).get("input_seal") == ref.seal
+                and self.artifacts.json(item).get("output_seal") == updated.seal
+                and self.artifacts.json(item).get("generator") == generator
+                and self.artifacts.json(item).get("generator_version") == version
+                and self.artifacts.json(item).get("outputs") == [path]]
+            seal = self.verify_seal(updated, updated.seal)
+            if not saved or len(matches) != 1 or seal.entries[path]["hash"] != expected["hash"]:
+                raise StateConflict("Static generator successor lacks its exact output receipt")
+            if current["status"] == "AUTHOR_SEALED":
+                self.precheck(updated)
+            self.store.checkpoint(ref.run, key, {**saved, "status": "completed", "candidate": updated.model_dump(), "receipt": matches[0]})
+            return updated, matches[0]
+        data = self.record(ref)
+        if saved is None:
+            self.verify_seal(ref, ref.seal)
+            saved = {"version": 1, "status": "reserved", "input": ref.model_dump(), "output": expected,
+                     "generator": generator, "generator_version": version, "path": path}
+            self.store.checkpoint(ref.run, key, saved)
+        old = SourceSeal.model_validate(self.artifacts.json(ref.seal))
+        before = old.entries.get(path)
+        if not before or before["kind"] != "file":
+            raise StateConflict("Static text derivation requires an existing sealed document")
+        intent = data.get("pending_derivation")
+        wanted = {"version": 1, "candidate": ref.id, "generator": generator, "generator_version": version,
+                  "input_seal": ref.seal, "outputs": [path], "execution": False}
+        if intent is None:
+            intent = self.begin_derivation(ref, generator=generator, version=version, outputs=[path])
+        if intent != wanted:
+            raise StateConflict("Static derivation conflicts with another pending generator")
+        actual = collect(Path(ref.source), sensitive_paths=data["spec"]["sensitive_paths"],
+                         placeholders=data["placeholders"], expected_root=[*ref.directory_identity, ref.directory_mode])
+        changes = delta(old.entries, actual)
+        if any(row["path"] != path for row in changes):
+            raise StateConflict("Static generator inputs contain an unrelated third postimage")
+        entry = actual.get(path, {})
+        if (entry.get("kind") != "file" or entry.get("mode") != before["mode"]
+                or entry.get("hash") not in {before["hash"], expected["hash"]}):
+            raise StateConflict("Static output has a third postimage; preserve the document")
+        if entry["hash"] != expected["hash"]:
+            target = Path(ref.source) / path
+            with directory_fd(target.parent) as parent:
+                write_regular(parent, target.name, raw, mode=before["mode"])
+        updated, receipt = self.finish_derivation(ref, intent,
+            cleanup={"status": "cleaned", "identity": "controller-static/" + digest([key, expected])})
+        self.store.checkpoint(ref.run, key, {**saved, "status": "completed", "candidate": updated.model_dump(), "receipt": receipt})
+        return updated, receipt
+
     def finish_derivation(self, ref, intent, *, cleanup, runtime_artifacts=()):
         data = self.record(ref)
         if data.get("pending_derivation") != intent or intent["input_seal"] != ref.seal:

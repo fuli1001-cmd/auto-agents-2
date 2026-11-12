@@ -1074,10 +1074,20 @@ class Store:
                 return json.loads(row[0]) if row else None
             pending_key = "candidate/" + owner
             candidate_key = "workspace-candidate/" + candidate["ref"]["id"]
+            private_intake = owner == "clarify" and candidate.get("status") == "COMMITTED"
             if (get(pending_key) != pending or get(candidate_key) != candidate
-                    or source_identity(get) != sources or candidate.get("status") != "INTEGRATED"
-                    or candidate.get("handoff_receipt", {}).get("status") != "completed"):
+                    or source_identity(get) != sources or not private_intake and (
+                        candidate.get("status") != "INTEGRATED"
+                        or candidate.get("handoff_receipt", {}).get("status") != "completed")):
                 raise StateConflict("Stage candidate, handoff, authority or submitted answers changed before publication")
+            from .candidate_workspace import CandidateRef, CandidateWorkspace
+            CandidateWorkspace(self, None).verify_seal(CandidateRef.model_validate(candidate["ref"]), candidate["ref"]["seal"])
+            if private_intake:
+                from .workspace import git, tree_hash
+                integration = Path(pending["integration"])
+                if (tree_hash(integration) != pending["baseline_hash"]
+                        or git(integration, "rev-parse", "HEAD") != pending["base"]):
+                    raise StateConflict("Clarification source changed at publication; preserve both versions")
             accepted = updates.get("authority/accepted/" + owner, {})
             review = get(accepted.get("review_key", "")) or {}
             if (accepted.get("artifact_hash") != digest(updates.get(owner))
@@ -1120,6 +1130,14 @@ class Store:
             rows["authority/submitted-answers"] = self._submitted_answers(db, rid)
             review_key = "authority/reviews/" + digest(review)
             active = rows.get(ACTIVE)
+            if document.get("output_protocol") == "workspace-files-v1":
+                from .candidate_workspace import CandidateRef, CandidateWorkspace
+                pending = rows.get("candidate/" + owner, {})
+                candidate = rows.get("workspace-candidate/" + pending.get("candidate", {}).get("id", ""), {})
+                if (pending.get("metadata") != document or candidate.get("ref") != pending.get("candidate")
+                        or candidate.get("status") not in {"COMMITTED", "INTEGRATED"}):
+                    raise StateConflict("Rebuilt contract lost its exact committed source candidate")
+                CandidateWorkspace(self, None).verify_seal(CandidateRef.model_validate(candidate["ref"]), candidate["ref"]["seal"])
             receipt_key = "authority/accepted/" + owner
             expected_receipt = {"version": 1, "artifact_hash": digest(document),
                 "review_hash": digest(review), "review_key": review_key}
@@ -1258,14 +1276,29 @@ class Store:
             if any(q["answer"] is not None and q["artifact_hash"] == fingerprint for q in questions):
                 return False
             current_run = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (rid,)).fetchone()[0])
+            candidate_outcome = record.get("version") == 2
+            refreshed_key = ("candidate/clarify-reentry-outcome/" + digest(operation)
+                             if candidate_outcome else "invocation/" + operation)
             if (current_run.get("replans", 0) != record["replans"]
                     or get("invocation/clarify") != previous
                     or get(original["presentation_key"]) != original["presentation"]
-                    or not refreshed or get("invocation/" + operation) != refreshed
+                    or not refreshed or get(refreshed_key) != refreshed
                     or questions != original["questions"]
                     or self._submitted_answers(db, rid) != answers
                     or any(get(key) != expected for key, expected in guards.items())):
                 raise StateConflict("Clarification refresh inputs changed; preserve the proposal and questions")
+            if candidate_outcome:
+                from .candidate_workspace import CandidateRef, CandidateWorkspace
+                pending = get("candidate/clarify") or {}
+                author = get(refreshed.get("authoring_key", ""))
+                if (refreshed.get("kind") != "candidate_outcome" or refreshed.get("output_protocol") != "workspace-files-v1"
+                        or pending.get("metadata") != refreshed.get("result") or pending.get("candidate") != refreshed.get("candidate")
+                        or not author or digest(author) != refreshed.get("authoring_hash") or author.get("status") != "sealed"
+                        or pending.get("spec", {}).get("operation") != operation
+                        or refreshed.get("identity") != digest([operation, pending["candidate"], pending["metadata"]])):
+                    raise StateConflict("Clarification refresh lost its exact author and sealed candidate outcome")
+                ref = CandidateRef.model_validate(refreshed["candidate"])
+                CandidateWorkspace(self, None).verify_seal(ref, ref.seal)
             for qid, expected in consent.items():
                 row = db.execute("SELECT * FROM questions WHERE id=?", (qid,)).fetchone()
                 if row is None or self._question(row) != expected:
@@ -1274,7 +1307,8 @@ class Store:
             if existing is not None and existing != record:
                 raise StateConflict("Clarification refresh receipt changed")
             self._put(db, rid, history_key, record)
-            self._put(db, rid, "invocation/clarify", {**refreshed, "recovered_from": operation})
+            if not candidate_outcome:
+                self._put(db, rid, "invocation/clarify", {**refreshed, "recovered_from": operation})
             for key in original["keys"]:
                 db.execute("UPDATE questions SET superseded=1 WHERE run_id=? AND key=? AND artifact_hash=? AND answer IS NULL",
                            (rid, key, fingerprint))

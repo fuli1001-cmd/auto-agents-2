@@ -7,6 +7,7 @@ from test_workflow import CodingAgent
 
 from auto_agents_2.context_plan import ContextPlanner
 from auto_agents_2.models import IntakeResult
+from auto_agents_2.util import digest
 
 
 class ReachedCoverage(Exception):
@@ -55,7 +56,7 @@ async def test_replanned_clarify_and_coverage_receive_complete_bound_answers(tmp
 
 async def test_each_clarification_turn_reloads_newly_submitted_answer(tmp_path):
     class Agent(CodingAgent):
-        async def invoke(self, stage, context, *args, **kwargs):
+        async def _respond(self, stage, context, *args, **kwargs):
             if stage == "clarify":
                 seen.append(copy.deepcopy(context["submitted_answers"]))
                 if len(seen) == 1:
@@ -65,7 +66,7 @@ async def test_each_clarification_turn_reloads_newly_submitted_answer(tmp_path):
             if stage == "coverage_review":
                 assert context["submitted_answers"] == seen[-1]
                 raise ReachedCoverage()
-            return await super().invoke(stage, context, *args, **kwargs)
+            return await super()._respond(stage, context, *args, **kwargs)
 
     workflow, rid = pending_run(tmp_path, Agent())
     async def submitted_response(run_id, key, questions, fingerprint):
@@ -106,14 +107,15 @@ async def test_new_answer_invalidates_cached_clarify_without_resetting_usage(tmp
     seen = []
     with pytest.raises(ReachedCoverage):
         await workflow._execute(rid)
-    previous = workflow.store.get(rid, "invocation/clarify")
+    previous = workflow.store.get(rid, "candidate/clarify")
     row = workflow.store.request(rid, "prototype-feedback", "Original feedback question", "prototype-binding")
     workflow.store.answer(row["id"], "Apply the revised creation flow")
     with pytest.raises(ReachedCoverage):
         await workflow._execute(rid)
-    current = workflow.store.get(rid, "invocation/clarify")
+    current = workflow.store.get(rid, "candidate/clarify")
     assert len(seen) == 2 and seen[0] == []
     assert seen[1][0]["id"] == row["id"]
-    assert current["identity"] != previous["identity"]
-    assert workflow.artifacts.read(previous["artifact"])
+    assert current["input"] != previous["input"] and current["candidate"]["id"] != previous["candidate"]["id"]
+    assert workflow.artifacts.read(previous["metadata"]["document_refs"][0]["object"])
+    assert workflow.store.get(rid, "candidate/clarify-history/" + digest(previous)) == previous
     assert workflow.store.get(rid, "proposal-recovery/count/proposal/retained") == 3

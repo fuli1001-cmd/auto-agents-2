@@ -1,6 +1,7 @@
 """Retained controller materials repair a clarification wait without inventing consent."""
 import json
 import sys
+from pathlib import Path
 
 import pytest
 from test_clarify_submitted_answers import ReachedCoverage
@@ -174,7 +175,7 @@ class RefreshAgent(CodingAgent):
         self.hook, self.product_question = hook, product_question
         self.operations = []
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         if stage == "clarify":
             self.operations.append(operation)
             assert context["controller_reentry"]["retained_prototype"]["human_binding_matches"]
@@ -186,7 +187,7 @@ class RefreshAgent(CodingAgent):
         if stage == "coverage_review":
             assert context["controller_reentry"]["retained_prototype"]["current_automatic_gates"] == "not_evaluated"
             raise ReachedCoverage()
-        return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
 
 async def test_resume_refreshes_internal_wait_and_preserves_audit_consent_and_counts(tmp_path, monkeypatch):
@@ -196,13 +197,21 @@ async def test_resume_refreshes_internal_wait_and_preserves_audit_consent_and_co
         "prototype_approval", "prototype_browser_report", "rounds/retained", "proposal-recovery/count/retained")}
     old = store.get(rid, "invocation/clarify")
     agent = workflow.agent = RefreshAgent()
+    agent.direct_engine = workflow
     with pytest.raises(ReachedCoverage):
         await workflow._execute(rid)
     assert len(agent.operations) == 1 and agent.operations[0].startswith("clarify/reentry-refresh/")
     assert store.question(rows[0]["id"])["superseded"] and store.question(rows[0]["id"])["answer"] is None
     assert store.question(consent["id"])["answer"] == "1"
-    current = store.get(rid, "invocation/clarify")
-    assert current["recovered_from"] == agent.operations[0] and current["identity"] != old["identity"]
+    assert store.get(rid, "invocation/clarify") == old
+    pending = store.get(rid, "candidate/clarify")
+    current = store.get(rid, "candidate/clarify-reentry-outcome/" + digest(pending["spec"]["operation"]))
+    assert current["identity"] != old["identity"] and current["kind"] == "candidate_outcome"
+    assert current["candidate"] == pending["candidate"] and current["result"] == pending["metadata"]
+    assert "document" not in current["result"] and "files" not in current["result"]
+    assert current["authoring_hash"] == digest(store.get(rid, current["authoring_key"]))
+    for ref in current["result"]["document_refs"]:
+        assert (Path(current["candidate"]["source"]) / ref["path"]).read_bytes() == workflow.artifacts.bytes(ref["object"])
     assert all(store.get(rid, key) == value for key, value in guarded.items())
     assert store.run(rid)["data"]["replans"] == 2
     assert any(e["kind"] == "clarify.questions_refreshed" for e in store.events(rid))
@@ -216,6 +225,7 @@ async def test_resume_refreshes_internal_wait_and_preserves_audit_consent_and_co
 async def test_genuine_product_question_survives_refreshed_proposal(tmp_path, monkeypatch):
     workflow, rid, _, rows, _ = retained_wait(tmp_path, monkeypatch)
     workflow.agent = RefreshAgent(product_question=True)
+    workflow.agent.direct_engine = workflow
     asked = []
 
     class Waiting(Exception):
@@ -244,6 +254,7 @@ async def test_real_answer_wins_using_original_nonzero_batch(tmp_path, monkeypat
     if when == "before":
         answer()
     workflow.agent = RefreshAgent(hook=answer if when == "during" else None)
+    workflow.agent.direct_engine = workflow
     used = []
 
     class ConsumedOriginal(Exception):
@@ -291,6 +302,7 @@ async def test_old_answered_same_result_does_not_hide_current_waiting_batch(tmp_
             return await super().invoke(stage, context, *args, **kwargs)
 
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
     with pytest.raises(ReachedCoverage):
         await workflow._execute(rid)
     assert workflow.agent.operations[0].startswith("clarify/reentry-refresh/")
@@ -308,6 +320,7 @@ async def test_multiple_waiting_batches_preserve_old_invocation_and_questions(tm
     previous = store.get(rid, "invocation/clarify")
     other = store.request(rid, "clarify/3/0", previous["result"]["questions"][0], digest(previous["result"]))
     workflow.agent = RefreshAgent()
+    workflow.agent.direct_engine = workflow
     with pytest.raises(StateConflict, match="multiple waiting batches"):
         await workflow._execute(rid)
     assert not workflow.agent.operations
@@ -337,6 +350,7 @@ async def test_refresh_cas_preserves_old_wait_on_concurrent_input_change(tmp_pat
             row = store.request(rid, "prototype-feedback", "Another requirement", "bound")
             store.answer(row["id"], "New substantive request")
     workflow.agent = RefreshAgent(hook=mutate)
+    workflow.agent.direct_engine = workflow
     with pytest.raises(StateConflict, match="changed"):
         await service.refresh(rid, work, context)
     assert store.get(rid, "invocation/clarify") == previous
@@ -350,6 +364,7 @@ async def test_interruption_after_new_call_resumes_without_repeating_or_overwrit
     old = store.get(rid, "invocation/clarify")
     service, context = input_context(workflow, rid, work)
     workflow.agent = RefreshAgent()
+    workflow.agent.direct_engine = workflow
     commit = store.refresh_clarify_questions
     def interrupted(*args, **kwargs):
         raise InterruptedError("Fixture interruption before CAS")

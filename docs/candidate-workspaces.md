@@ -7,8 +7,8 @@ Creating a seal or Git object does not accept the candidate.
 
 ## Implementation boundary
 
-The migration is under development. New task implementation, architecture and
-initial-plan authoring use the candidate API. Other stage and recovery handlers are still being
+The migration is under development. New clarification, task implementation,
+architecture and initial-plan authoring use the candidate API. Other stage and recovery handlers are still being
 migrated. This development revision is not a deployment or task-resume candidate
 for the completed architecture migration.
 
@@ -52,6 +52,17 @@ Implemented components:
   transactionally. Plan consumers explicitly parse versioned metadata or preserved
   historical records. A metadata plan's materialization verifies its completed Git
   handoff and exact document bytes instead of rendering a JSON body.
+- Clarification writes its actual requirement document and records controller
+  acceptance annotations as a separate exact static derivation. Existing-coverage
+  checks run in that same source after protection and coverage-review gates.
+  Current answers, original baseline, reviewed metadata and candidate source are
+  rechecked across execution, acceptance and transactional stage publication.
+  A private accepted specification need not be integrated for `NO_CHANGES`.
+- Clarification reentry retains original invocation bytes and unanswered-question
+  bindings. New refreshes publish a distinct candidate outcome; their CAS preserves
+  concurrent human answers, original prototype consent and accumulated counts.
+  Controller static writes reconcile exact preimages/postimages and retain third
+  contents without overwriting them.
 - Provider entry clears inherited formal-execution and generator capabilities.
   Reviewers and material probes retain their own read-only views; they cannot
   inherit candidate runtime or private execution-input mounts from their caller.
