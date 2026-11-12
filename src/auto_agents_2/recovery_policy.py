@@ -674,14 +674,20 @@ class RecoveryPolicy:
         return result
 
     def complete(self, rid, key, outcome):
+        updates = self.completion_updates(rid, key, outcome)
+        if updates:
+            self.store.checkpoints(rid, updates)
+
+    def completion_updates(self, rid, key, outcome):
+        """Build an unchanged permit result for an owning consumer transaction."""
         if not key:
-            return
+            return {}
         permit = self.store.get(rid, key)
         if permit and permit["phase"] == "completed":
             self.completed_outcome(rid, key)
             if permit.get("outcome") != outcome:
                 raise StateConflict("Completed action outcome cannot be overwritten")
-            return
+            return {}
         if permit and permit["phase"] != "completed":
             updates = {key: {**permit, "phase": "completed", "outcome": outcome, "outcome_hash": digest(outcome)}}
             if permit["action"]["action"] != "diagnose":
@@ -689,7 +695,8 @@ class RecoveryPolicy:
                 cycle = self.store.get(rid, cycle_key)
                 if cycle:
                     updates[cycle_key] = {**cycle, "phase": "completed", "outcomes": outcome}
-            self.store.checkpoints(rid, updates)
+            return updates
+        return {}
 
     def task_authorized(self, rid, saved, task):
         permit = self.store.get(rid, saved.get("recovery_permit", ""), {})

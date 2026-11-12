@@ -185,10 +185,19 @@ Implemented components:
   A counter change cannot create a replacement episode. Completed private merge,
   source creation, acceptance, Git handoff and consumer publication reconcile on
   restart without repeating completed work. Upstream contract or approval-source
-  changes block this path before installation. Conflict and runtime repair still
-  require their remaining direct-source integration.
+  changes block this path before installation.
+- Actual delivery conflicts retain the private conflict index and immutable side
+  inputs. The existing delivery recovery decision must issue an unused permit for
+  that exact source, merge receipt and conflict scope before an implementation
+  round is reserved. The author edits the initialized conflict candidate directly;
+  preserved accepted files do not enlarge its write scope. Actual out-of-scope
+  changes are rejected before execution, including test weakening. Final checks,
+  independent review, two-parent commit and permit completion bind the same source.
+  Permit completion and final consumer publication share a transaction. Writer,
+  acceptance and publication interruptions reuse the retained outcome and round.
+  Upstream contract/prototype conflicts remain with their original owners.
 
-Remaining integration work includes delivery conflict/runtime repair and its legacy bridge,
+Remaining integration work includes runtime/final-failure delivery repair, delivery recovery-request routing and its legacy bridge,
 recording task repair, authority-transition and older task recovery, private execution-file
 input mounts, remaining environment/generator recovery, parallel baseline continuations,
 cross-source descendant rechecks, remaining legacy-operation admission, and candidate retirement. These are required migration work,

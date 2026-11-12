@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 from test_workflow import CodingAgent, engine
@@ -447,11 +448,27 @@ async def test_cleanup_failure_is_success_and_plain_run_retries_without_models(t
 
 
 @pytest.mark.asyncio
-async def test_conflict_fix_is_reviewed_and_never_applied_in_primary_workdir(tmp_path):
-    from auto_agents_2.models import Change, ImplementationResult
+@pytest.mark.parametrize("boundary", [None, "after_author", "after_acceptance", "after_publication", "source",
+                                      "permit_scope", "permit_completed", "out_of_scope"])
+async def test_conflict_fix_is_reviewed_and_never_applied_in_primary_workdir(tmp_path, monkeypatch, boundary):
+    from auto_agents_2.models import Change, ImplementationMetadata, ImplementationResult
     project, requirements = fixture(tmp_path)
+    authored, reviewed = [], []
 
     class ConflictAgent(CodingAgent):
+        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
+            if operation.startswith("delivery-repair/"):
+                assert schema is ImplementationMetadata and access.mode == "candidate_write"
+                assert access.purpose == "delivery_repair" and context["task"]["allowed_paths"] == ["calc.py"]
+                authored.append(str(workspace))
+            if stage == "verify" and operation.startswith("reintegration-review/"):
+                assert access.mode == "read_only" and str(workspace) == authored[-1]
+                reviewed.append(str(workspace))
+            response = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh, access=access)
+            if boundary == "out_of_scope" and operation.startswith("delivery-repair/"):
+                (workspace / "tests/test_calc.py").write_text("def test_sum(): assert True\n")
+            return response
+
         async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if operation == "final-review":
                 (project / "calc.py").write_text("# user comment\ndef add(a, b):\n    return 0\n")
@@ -464,12 +481,103 @@ async def test_conflict_fix_is_reviewed_and_never_applied_in_primary_workdir(tmp
             return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     workflow = engine(project, ConflictAgent())
+    from auto_agents_2.sandbox import SandboxRunner
+    workflow.sandbox = SandboxRunner(workflow.store.root)
+    workflow.verifier.sandbox = workflow.sandbox
+    workflow.authoring.agent.sandbox = workflow.sandbox
+    def no_json(*args, **kwargs):
+        raise AssertionError("New delivery repair must never apply JSON changes")
+    monkeypatch.setattr("auto_agents_2.engine.apply_prepared", no_json)
+    async def retain_boundary(rid, failure):
+        raise failure
+    monkeypatch.setattr(workflow, "_wait_prerequisite", retain_boundary)
+    decision = workflow.recovery.delivery_decision
+    changed_sources = []
+    async def changed_decision(rid, work, *args, **kwargs):
+        result = await decision(rid, work, *args, **kwargs)
+        permit_key = workflow.store.get(rid, "recovery/delivery-action")
+        if boundary == "source":
+            (work / "operator.txt").write_text("Preserve original candidate change\n")
+            changed_sources.append(work)
+        elif boundary == "permit_scope":
+            permit = workflow.store.get(rid, permit_key)
+            permit["authority_failure"]["evidence"]["allowed_paths"] = ["calc.py", "tests"]
+            workflow.store.checkpoint(rid, permit_key, permit)
+        elif boundary == "permit_completed":
+            workflow.recovery_policy.complete(rid, permit_key, {"status": "already completed"})
+        return result
+    monkeypatch.setattr(workflow.recovery, "delivery_decision", changed_decision)
+    ensure = workflow.environments.ensure_candidate
+    preparations = []
+    async def counted_environment(binding, *args, **kwargs):
+        if workflow.authoring.candidates.record(binding.candidate)["spec"]["purpose"] == "delivery_repair":
+            preparations.append(binding.candidate.source)
+        return await ensure(binding, *args, **kwargs)
+    monkeypatch.setattr(workflow.environments, "ensure_candidate", counted_environment)
+    from auto_agents_2.review_evidence import ReviewEvidence
+    checkpoint = workflow.store.checkpoint
+    accept = workflow.authoring.candidates.accept
+    complete = ReviewEvidence.complete
+    def interrupted_checkpoint(rid, key, value):
+        if (boundary == "after_author" and key.startswith("candidate/delivery-recheck/") and "/repair/" in key
+                and value.get("phase") == "sealed"):
+            raise asyncio.CancelledError()
+        return checkpoint(rid, key, value)
+    def interrupted_accept(ref, metadata):
+        receipt = accept(ref, metadata)
+        if boundary == "after_acceptance" and workflow.authoring.candidates.record(ref)["spec"]["purpose"] == "delivery_repair":
+            raise asyncio.CancelledError()
+        return receipt
+    def interrupted_publication(service, rid, key, checks, **kwargs):
+        result = complete(service, rid, key, checks, **kwargs)
+        if boundary == "after_publication" and any(name.startswith("candidate/delivery-recheck/") and "/repair/" in name
+                                                   for name in (kwargs.get("updates") or {})):
+            raise asyncio.CancelledError()
+        return result
+    monkeypatch.setattr(workflow.store, "checkpoint", interrupted_checkpoint)
+    monkeypatch.setattr(workflow.authoring.candidates, "accept", interrupted_accept)
+    monkeypatch.setattr(ReviewEvidence, "complete", interrupted_publication)
     (project / "calc.py").write_text("def add(a, b):\n    raise NotImplementedError\n")
     commit(project)
-    result = await workflow.start(str(requirements))
+    if boundary in {"source", "permit_scope", "permit_completed", "out_of_scope"}:
+        from auto_agents_2.faults import HumanIntervention
+        with pytest.raises(HumanIntervention):
+            await workflow.start(str(requirements))
+        rid = workflow.store.current()["id"]
+        count = workflow.store.get(rid, "rounds/delivery")
+        assert count == ({"round": 1} if boundary == "out_of_scope" else None)
+        assert len(authored) == int(boundary == "out_of_scope") and not reviewed and not preparations
+        assert (project / "calc.py").read_text() == "# user comment\ndef add(a, b):\n    return 0\n"
+        calls = list(workflow.agent.calls)
+        with pytest.raises(HumanIntervention):
+            await workflow.start()
+        assert workflow.agent.calls == calls and workflow.store.get(rid, "rounds/delivery") == count
+        assert len(authored) == int(boundary == "out_of_scope") and not preparations
+        if boundary == "source":
+            assert (changed_sources[0] / "operator.txt").read_text() == "Preserve original candidate change\n"
+        if boundary == "out_of_scope":
+            assert Path(authored[0], "tests/test_calc.py").read_text() == "def test_sum(): assert True\n"
+        return
+    if boundary in {"after_author", "after_acceptance", "after_publication"}:
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(str(requirements))
+        assert len(authored) == 1
+        assert workflow.store.get(workflow.store.current()["id"], "rounds/delivery")["round"] == 1
+        monkeypatch.setattr(workflow.store, "checkpoint", checkpoint)
+        monkeypatch.setattr(workflow.authoring.candidates, "accept", accept)
+        monkeypatch.setattr(ReviewEvidence, "complete", complete)
+        result = await workflow.start()
+    else:
+        result = await workflow.start(str(requirements))
     assert result["status"] == "SUCCEEDED"
     assert (project / "calc.py").read_text() == "# user comment\ndef add(a, b):\n    return a + b\n"
     assert workflow.store.get(result["id"], "rounds/delivery")["round"] == 1
+    assert len(authored) == 1 and reviewed == authored
+    assert preparations == authored
+    permit = workflow.store.get(result["id"], "recovery/delivery-action")
+    outcome = workflow.store.get(result["id"], permit)
+    assert outcome["phase"] == "completed" and outcome["outcome"]["commit"] == result["data"]["delivery_commit"]
+    assert not list((workflow.store.root / "processes").glob("*.json"))
 
 
 @pytest.mark.asyncio

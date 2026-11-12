@@ -4,10 +4,10 @@ from pathlib import Path
 
 from . import candidate_exports
 from .candidate_final import CandidateFinal
-from .candidate_workspace import CandidateRef, CandidateSpec
+from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
 from .faults import StateConflict
 from .models import DocumentMetadata, parse_intake, parse_plan
-from .stage_responsibilities import _owned_path
+from .stage_responsibilities import _owned_path, validate_stage_writes
 from .util import digest
 from .workspace import CandidateGit, git, tree_hash
 
@@ -66,6 +66,22 @@ class CandidateDelivery:
                 if before.get(path) != after.get(path):
                     raise StateConflict("Advanced target changed an upstream contract or approved prototype; return to its owner")
 
+    def require_contract_tree(self, parent, tree):
+        before = self.candidates.verify_seal(parent, parent.seal).entries
+        controller = CandidateGit(self.engine.project, Path(parent.source),
+            self.store.root / "candidate-control" / parent.run / parent.id)
+        entries = controller.entries(tree)
+        for path in before.keys() | entries.keys():
+            if (_owned_path(path) not in {"clarify", "design", "prototype"}
+                    and path not in {"docs/aa2/plan.md", "docs/aa2/provider_research.md"}):
+                continue
+            old, new = before.get(path), entries.get(path)
+            if old and old["kind"] == "directory":
+                continue
+            if (not old or not new or new["mode"] != old.get("git_mode")
+                    or digest(controller.blob(new["oid"])) != old["hash"]):
+                raise StateConflict("Delivery merge changed an upstream contract or approved prototype before author dispatch")
+
     async def reintegrate(self, rid, journal):
         journal = deepcopy(journal)
         if journal.get("phase") != "reintegrating" or journal.get("runtime_failure"):
@@ -99,7 +115,8 @@ class CandidateDelivery:
             pending.update(merge=merged, phase="merged")
             self.store.checkpoint(rid, key, pending)
         if pending["merge"]["conflicts"]:
-            raise StateConflict("Delivery conflict retained in its private index; scoped direct author repair remains required")
+            self.require_contract_tree(parent, pending["merge"]["conflict_tree"])
+            return await self.repair_conflict(rid, journal, key, pending, parent, plan)
         new_source = "spec" not in pending
         if new_source:
             target = self.engine.workspaces.allocate(rid, "delivery-" + identity[:16], journal["incoming"])
@@ -144,3 +161,96 @@ class CandidateDelivery:
         return await CandidateFinal(self.engine, key=key).execute(rid, Path(pending["integration"]), plan,
             dict(pending["request"]), parse_intake(self.store.get(rid, "clarify")), self.store.get(rid, "clarify"),
             plan.mode == "verification_only", deliver=False, publication_guards={"delivery/journal": journal})
+
+    async def repair_conflict(self, rid, journal, key, pending, parent, plan):
+        from .recovery import ExecutionContract
+        from .source_history import SourceHistory
+        scopes = sorted({row["path"] for row in pending["merge"]["conflicts"]})
+        # Upstream contracts and prototype consent remain with their own owners.
+        validate_stage_writes("implement", [{"path": path} for path in scopes], scopes)
+        parent_data = self.candidates.record(parent)
+        with source_identity_scope(parent, parent_data["spec"]["sensitive_paths"], parent_data["placeholders"]):
+            source_hash = tree_hash(Path(parent.source))
+            if not pending.get("repair"):
+                feedback = {"conflicts": scopes, "incoming": journal["incoming"],
+                    "merge_receipt": pending["merge"]["receipt"], "conflict_inputs": pending["merge"]["conflicts"]}
+                action = await self.engine.recovery.delivery_decision(rid, Path(parent.source), feedback, scopes,
+                    observation=digest([key, pending["merge"]["receipt"]]))
+                if action != "repair":
+                    raise StateConflict("A retained merge conflict requires scoped repair; inspection cannot resolve it")
+                permit_key = self.store.get(rid, "recovery/delivery-action")
+                permit = self.engine.recovery_policy.validate_consumption(rid, permit_key, expected={"repair"})
+                self.require_repair_permit(permit, source_hash, scopes, pending["merge"]["receipt"])
+                self.require_inputs(rid, journal, pending)
+                budget = self.store.get(rid, "rounds/delivery", {"round": 0})
+                reserved = {**budget, "round": budget["round"] + 1}
+                repair_key = key + "/repair/" + str(reserved["round"])
+                target = self.engine.workspaces.allocate(rid, "delivery-repair-" + digest(repair_key)[:16], journal["incoming"])
+                self.engine.resources.register(target, "worktree", rid)
+                if (git(target, "rev-parse", "HEAD") != journal["incoming"]
+                        or git(target, "status", "--porcelain", "--untracked-files=all")):
+                    raise StateConflict("Delivery repair checkout has an unknown preimage")
+                controller = CandidateGit(self.engine.project, Path(parent.source),
+                    self.store.root / "candidate-control" / rid / parent.id)
+                entries = controller.entries(pending["merge"]["conflict_tree"])
+                generated = ["AGENTS.md", "README.md", *[(Path(path).parent / name).as_posix()
+                    for path in entries if Path(path).name == "package.json" for name in ("package-lock.json", "next-env.d.ts")]]
+                spec = CandidateSpec(run=rid, operation="delivery-repair/" + str(reserved["round"]),
+                    stage="implement", purpose="delivery_repair", task="delivery", origin="delivery",
+                    generation=reserved["round"], allowed_paths=scopes, generated_paths=generated, permits=[permit_key],
+                    sensitive_paths=self.engine.config.load().sensitive_paths,
+                    contracts={"plan": digest(plan.model_dump()), "authority": digest(pending["authority_sources"]),
+                        "delivery_input": digest(journal), "permit": digest(permit),
+                        candidate_exports.GENERATOR: candidate_exports.CONTRACT})
+                original = self.store.get(rid, "candidate/readme", {})
+                if not original.get("request"):
+                    raise StateConflict("Delivery repair lost its original final review context")
+                request = {**original["request"], "task": {"id": "delivery", "allowed_paths": scopes,
+                    "description": "Resolve the recorded merge conflicts while retaining accepted behaviour and target changes"},
+                    "feedback": feedback, "project": self.engine.contexts.build(Path(parent.source), scopes=scopes),
+                    "source_history": SourceHistory(self.engine).collect(rid, Path(parent.source), scopes),
+                    "execution_contract": ExecutionContract(task_id="delivery", origin_id="delivery", allowed_paths=scopes,
+                        plan_revision=self.store.get(rid, "plan_revision/current", {}).get("revision", 1)).model_dump()}
+                repair = {"version": 1, "output_protocol": "workspace-files-v1", "phase": "reserved",
+                    "spec": spec.model_dump(), "base": journal["incoming"], "baseline_hash": tree_hash(target),
+                    "integration": str(target), "parent": parent.model_dump(), "merge": pending["merge"],
+                    "request": request, "authority_sources": pending["authority_sources"],
+                    "final_context": original["request"],
+                    "origin_state": pending["origin_state"], "research": pending["research"],
+                    "previous_verification_binding": journal["candidate_binding"], "permit": permit_key,
+                    "permit_record": permit, "reserved_budget": reserved, "documentation_base": self.store.get(rid, "readme"),
+                    "review_operation": f"reintegration-review/{journal['reintegrations']}/repair/{reserved['round']}"}
+                pending = {**pending, "repair": repair_key}
+                self.store.checkpoints(rid, {key: pending, repair_key: repair, "rounds/delivery": reserved})
+        repair_key = pending["repair"]
+        repair = self.store.get(rid, repair_key, {})
+        if (repair.get("parent") != parent.model_dump() or repair.get("merge") != pending["merge"]
+                or repair.get("spec", {}).get("allowed_paths") != scopes
+                or self.store.get(rid, "rounds/delivery") != repair.get("reserved_budget")):
+            raise StateConflict("Delivery repair source, scope or cumulative budget changed")
+        permit_key = repair["permit"]
+        permit = self.engine.recovery_policy.validate_consumption(rid, permit_key, expected={"repair"})
+        if repair.get("phase") == "published":
+            expected = {"status": "verified", "commit": repair["commit"],
+                "source_hash": repair["publication_binding"]["source_hash"], "evidence": repair_key}
+            if self.engine.recovery_policy.completed_outcome(rid, permit_key) != expected:
+                raise StateConflict("Published delivery repair lost its exact action completion")
+        else:
+            self.require_repair_permit(permit, source_hash, scopes, pending["merge"]["receipt"])
+            if permit != repair["permit_record"]:
+                raise StateConflict("Delivery repair permit changed after author reservation")
+        cycle_key = "recovery/cycles/" + permit["cycle_id"]
+        guards = {"delivery/journal": journal, key: pending, "rounds/delivery": repair["reserved_budget"],
+                  "recovery/delivery-action": permit_key, permit_key: permit, cycle_key: self.store.get(rid, cycle_key)}
+        return await CandidateFinal(self.engine, key=repair_key).execute(rid, Path(repair["integration"]), plan,
+            {**repair["final_context"], "delivery_repair": {"scope": scopes, "merge": pending["merge"]["receipt"]}},
+            parse_intake(self.store.get(rid, "clarify")), self.store.get(rid, "clarify"),
+            plan.mode == "verification_only", deliver=False, publication_guards=guards, action_permit=permit_key)
+
+    @staticmethod
+    def require_repair_permit(permit, source_hash, scopes, receipt):
+        evidence = (permit or {}).get("authority_failure", {}).get("evidence", {})
+        if (not permit or permit.get("phase") != "started" or permit.get("owner") != "delivery"
+                or permit.get("source_hash") != source_hash or permit.get("plan_hash") != digest(None)
+                or evidence.get("allowed_paths") != scopes or evidence.get("merge_receipt") != receipt):
+            raise StateConflict("Delivery conflict repair lacks its exact unused source/scope authorization")

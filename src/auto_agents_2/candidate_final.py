@@ -6,7 +6,7 @@ from . import candidate_exports
 from .candidate_workspace import CandidateRef, CandidateSpec, execution_scope, source_identity_scope
 from .environment import Environment
 from .faults import StateConflict
-from .models import DocumentMetadata
+from .models import DocumentMetadata, ImplementationMetadata
 from .profiles import ProjectProfile
 from .review_evidence import ReviewEvidence, consumer_key
 from .util import digest
@@ -99,12 +99,16 @@ class CandidateFinal:
         self.require_inputs(rid, integration, pending)
         if not pending.get("metadata"):
             outcome = await self.engine.authoring.generate(CandidateSpec.model_validate(pending["spec"]),
-                                                          pending["base"], pending["request"])
+                pending["base"], pending["request"],
+                **({"parent": CandidateRef.model_validate(pending["parent"]), "initialization": pending["merge"]}
+                   if pending["spec"]["purpose"] == "delivery_repair" else {}))
             self.candidates.document(outcome.candidate_ref, "README.md")
             pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=outcome.metadata.model_dump(), phase="sealed")
             self.store.checkpoint(rid, self.key, pending)
-        document = DocumentMetadata.model_validate(pending["metadata"])
-        if document.questions:
+        document = (ImplementationMetadata if pending["spec"]["purpose"] == "delivery_repair" else DocumentMetadata).model_validate(pending["metadata"])
+        if getattr(document, "recovery_request", None):
+            raise StateConflict("Delivery author requested recovery; preserve its edited source and proposal for the existing recovery owner")
+        if getattr(document, "questions", None):
             await self.engine._questions(rid, "readme", document.questions, digest(document.model_dump()))
             raise Replan("readme", "Revise the retained documentation using the submitted answers")
         ref = self.candidates.derived_ref(CandidateRef.model_validate(pending["candidate"]))
@@ -203,7 +207,7 @@ class CandidateFinal:
         return results
 
     async def execute(self, rid, integration, plan, context, result, assessment, verification_only, *,
-                      deliver=True, publication_guards=None):
+                      deliver=True, publication_guards=None, action_permit=None):
         self.guards = publication_guards or {}
         pending, ref, environment = await self.prepare(rid, integration, plan, context)
         work = Path(ref.source)
@@ -245,12 +249,21 @@ class CandidateFinal:
         policy = self.engine.workspaces.checkout_policy(integration, sorted(self.engine.workspaces.entries(commit)))
         delivery_binding = {"version": 1, "candidate": ref.model_dump(), "acceptance": current["acceptance"],
             "commit": commit, "source_hash": final["checks"][0]["source_hash"], "handoff": current["handoff_receipt"]}
+        action_outcome = {"status": "verified", "commit": commit, "source_hash": delivery_binding["source_hash"], "evidence": self.key}
+        action_updates = self.engine.recovery_policy.completion_updates(rid, action_permit, action_outcome)
+        documentation = pending["metadata"]
+        if pending["spec"]["purpose"] == "delivery_repair":
+            # Retain the implementation proposal separately; document consumers
+            # receive the original document metadata with its verified new view.
+            documentation = DocumentMetadata.model_validate(pending["documentation_base"]).model_copy(
+                update={"document_refs": pending["metadata"]["document_refs"]}).model_dump()
         ReviewEvidence(self.store).complete(rid, consumer_key(), final["checks"], guards=guards,
             authority_sources=pending["authority_sources"], source_candidate=ref.model_dump(), updates={
                 self.key: {**pending, "phase": "published", "commit": commit, "publication_binding": delivery_binding},
-                "readme": pending["metadata"],
+                "readme": documentation,
                 "verify/review": final["review"], "verify/review_identity": final["review_identity"],
-                "verify/checkout_policy": policy, "verify/candidate": delivery_binding}, origin_state=pending["origin_state"])
+                "verify/checkout_policy": policy, "verify/candidate": delivery_binding,
+                **action_updates}, origin_state=pending["origin_state"])
         self.engine._final_progress(rid, plan, final["observation_round"], frontend=result.frontend,
                                    visuals=final["visuals"], approved=True)
         self.engine._task_approval_context(rid, integration, context)

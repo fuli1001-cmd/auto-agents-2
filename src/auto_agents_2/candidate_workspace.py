@@ -419,7 +419,7 @@ class CandidateWorkspace:
             tree = initialization.get("conflict_tree") if conflict else initialization.get("tree")
             if (parent is None or parent.run != spec.run or initialization.get("kind") != "unaccepted_baseline_merge"
                     or initialization.get("candidate") != parent.model_dump() or initialization.get("incoming") != commit
-                    or not tree or conflict and (spec.stage != "implement" or spec.purpose != "merge_repair")
+                    or not tree or conflict and (spec.stage != "implement" or spec.purpose not in {"merge_repair", "delivery_repair"})
                     or owned.get("receipt") != receipt or owned.get("candidate") != parent.model_dump()
                     or owned.get("incoming") != commit or owned.get("snapshot") != initialization.get("snapshot")
                     or self.artifacts.json(receipt) != {k: v for k, v in initialization.items() if k != "receipt"}
@@ -705,14 +705,22 @@ class CandidateWorkspace:
             raise StateConflict("Generated source evidence is missing or corrupt") from exc
 
     def _delivery_recheck_paths(self, ref, data, spec):
-        if spec.purpose != "delivery_recheck":
+        if spec.purpose not in {"delivery_recheck", "delivery_repair"}:
             return set()
-        if spec.stage != "readme" or data.get("writer"):
-            raise StateConflict("Delivery recheck is a controller-only final source")
-        self.require_initialization_observation(ref, data)
+        if spec.purpose == "delivery_recheck":
+            if spec.stage != "readme" or data.get("writer"):
+                raise StateConflict("Delivery recheck is a controller-only final source")
+            self.require_initialization_observation(ref, data)
+        else:
+            if not data.get("initialization"):
+                return set()
+            author = SourceSeal.model_validate(self.artifacts.json(data.get("author_seal", {})))
+            if (spec.stage != "implement" or author.origin != "author" or author.predecessor != data["input_seal"]
+                    or author.candidate != ref.id or author.source != ref.source):
+                raise StateConflict("Delivery repair lost its actual author's source observation")
         initial = self.artifacts.json(data["initialization"])
-        if initial.get("conflicts") or not initial.get("ancestry"):
-            raise StateConflict("Delivery inspection requires a clean accepted-history merge")
+        if not initial.get("ancestry") or initial.get("conflicts") and spec.purpose == "delivery_recheck":
+            raise StateConflict("Delivery source requires its accepted-history merge and correct repair purpose")
         self.require_initialization(spec, data["baseline"]["commit"], CandidateRef.model_validate(data["parent"]),
                                     {**initial, "receipt": data["initialization"]})
         seal = SourceSeal.model_validate(self.artifacts.json(data["input_seal"]))
@@ -773,7 +781,8 @@ class CandidateWorkspace:
                            or Path(c["path"]).name in {".gitignore", ".gitattributes"}]
         receipt = self.artifacts.put({"version": 1, "candidate": ref.id, "seal": ref.seal,
             "spec": digest(spec.model_dump()), "protected_paths": protected_paths,
-            "delta": seal.delta, **({"accepted_merge": data["initialization"]} if spec.purpose == "delivery_recheck" else {}),
+            "delta": seal.delta, **({"accepted_merge": data["initialization"]}
+                if spec.purpose in {"delivery_recheck", "delivery_repair"} and data.get("initialization") else {}),
             **({"generated_scope": {"derivations": data["derivations"],
                 "intents": [self.artifacts.json(item)["intent"] for item in data["derivations"]
                             if self.artifacts.json(item).get("intent") is not None]}} if generated else {})},
@@ -859,6 +868,8 @@ class CandidateWorkspace:
         }.get(data["spec"]["stage"])
         if required is None:
             raise PolicyViolation("Unknown candidate acceptance stage")
+        if data["spec"]["stage"] == "implement" and data["spec"]["purpose"] == "delivery_repair":
+            required = {"formal_checks", "final_review"}
         if not data.get("precheck"):
             raise StateConflict("Candidate acceptance requires a complete precheck")
         precheck = self.artifacts.json(data["precheck"])
