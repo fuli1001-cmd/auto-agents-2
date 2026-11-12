@@ -443,12 +443,26 @@ class WorkspaceManager:
         if candidates.store.root != self.root:
             raise StateConflict("Recovery snapshot belongs to a different project")
         data = candidates.record(ref)
-        if (data["status"] not in {"AUTHOR_SEALED", "PRECHECKED", "EXECUTION_AUTHORIZED", "VALIDATION_READY",
+        if (data["status"] not in {"AUTHOR_SEALED", "INITIALIZED", "PRECHECKED", "EXECUTION_AUTHORIZED", "VALIDATION_READY",
                                    "VERIFIED", "ACCEPTED", "COMMITTED", "INTEGRATED"}
-                or data.get("pending_derivation") or data.get("pending_runtime")
-                or data.get("cleanup", {}).get("status") != "cleaned"
-                or data.get("cleanup", {}).get("lease") != data.get("writer", {}).get("lease")):
+                or data.get("pending_derivation") or data.get("pending_runtime")):
             raise StateConflict("Recovery snapshot requires a stopped owned candidate; preserve unfinished work")
+        if data.get("writer"):
+            if (data.get("cleanup", {}).get("status") != "cleaned"
+                    or data.get("cleanup", {}).get("lease") != data["writer"].get("lease")):
+                raise StateConflict("Recovery snapshot requires its completed writer cleanup")
+        else:
+            # An inspection input has no writer to clean. Its owned observation
+            # closes initialization; fabricated cleanup must never replace it.
+            from .candidate_workspace import CandidateRef, CandidateSpec
+            try:
+                candidates.require_initialization_observation(ref, data)
+                initialization = candidates.artifacts.json(data["initialization"])
+                candidates.require_initialization(CandidateSpec.model_validate(data["spec"]),
+                    data["baseline"]["commit"], CandidateRef.model_validate(data["parent"]),
+                    {**initialization, "receipt": data["initialization"]})
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise StateConflict("Recovery snapshot lost its controller initialization evidence") from exc
         seal = candidates.verify_seal(ref, ref.seal)
         control = self.root / "candidate-control" / ref.run / ref.id / "recovery"
         if control.absolute() != control.resolve() or (control / "index").is_symlink():

@@ -87,6 +87,11 @@ Implemented components:
   merged source for protection, checks and independent acceptance without another
   author or implementation round. Plan/authority transitions and older unversioned
   task sources remain separate unfinished migration work.
+  A controller-initialized inspection candidate can itself be preserved for a
+  later baseline move only through its exact initialization observation and owned
+  merge receipt. No writer cleanup is invented for that source. Missing or changed
+  observations block snapshots; Git-before-record interruption reconciles the
+  fixed private commit while preserving the source and shared index.
 - A same-baseline task inspection uses the original accepted source directory,
   environment and immutable acceptance. An exact unused inspection permit reserves
   fresh formal checks and an independent review; it never reopens the writer or
@@ -280,6 +285,16 @@ the complete launch chain and native CLI-owned private descriptor lifecycle stil
 need qualification. These observations are not proof of a complete boundary. Controlled
 IPv4, IPv6 and Unix connection denials do not resolve those gaps. Antigravity's
 account-dependent unsandboxed rules are not treated as a universal escape barrier.
+
+Launcher contract tests deliberately open an inheritable fake private descriptor
+before `spawn_managed`, then use the existing supervisor and provider projection.
+The controlled workload and its descendant receive neither that descriptor nor
+the lifecycle control socket, and cleanup is confirmed. This qualifies that
+launcher contract only; it does not qualify native authentication refresh or
+descriptors opened by the CLI after launch. Same-version native source review also
+finds the host skill provider registered for `exec`; discovery/display switches
+and exact existing-skill exclusions do not establish a closed set of future repo
+skills. Automatic dispatch therefore remains unavailable.
 
 These interfaces are not yet connected to normal provider dispatch. Their
 existence does not enable automatic author execution. Completion requires frozen
