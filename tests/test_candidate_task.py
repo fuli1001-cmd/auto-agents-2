@@ -111,6 +111,27 @@ async def test_protection_rejection_runs_no_formal_environment_or_checks(tmp_pat
     assert len(agent.calls) == 2 and workflow.store.get(rid, "rounds/T3")["round"] == 1
 
 
+@pytest.mark.parametrize("protocol", [None, "workspace-files-unknown"])
+async def test_candidate_without_exact_protocol_cannot_fall_back_to_legacy(tmp_path, monkeypatch, protocol):
+    workflow, rid, base, task, plan, agent, _ = fixture(tmp_path, monkeypatch)
+    await workflow._task(rid, task, base, plan, {"specification": {}})
+    key = "develop/task/" + task.id
+    saved = workflow.store.get(rid, key)
+    if protocol is None:
+        saved.pop("output_protocol")
+    else:
+        saved["output_protocol"] = protocol
+    workflow.store.checkpoint(rid, key, saved)
+    rounds, calls = workflow.store.get(rid, "rounds/T3"), len(agent.calls)
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("A candidate cannot become a legacy operation by losing its protocol")
+    monkeypatch.setattr(workflow, "_legacy_task", forbidden)
+    with pytest.raises(StateConflict, match="protocol"):
+        await workflow._task(rid, task, base, plan, {"specification": {}})
+    assert workflow.store.get(rid, key) == saved and workflow.store.get(rid, "rounds/T3") == rounds
+    assert len(agent.calls) == calls
+
+
 async def test_review_interruption_reuses_author_and_completed_real_checks(tmp_path, monkeypatch):
     workflow, rid, base, task, plan, agent, prepared = fixture(tmp_path, monkeypatch, interrupt=True)
     with pytest.raises(asyncio.CancelledError):

@@ -36,7 +36,7 @@ async def test_actual_author_and_reviewer_receive_identical_complete_materials(t
     original_human = workflow.store.question(question['id'])
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, *args, **kwargs):
+        async def _respond(self, stage, context, *args, **kwargs):
             assert stage in {'prototype', 'review'}
             received[stage] = copy.deepcopy(context)
             calls.append(stage)
@@ -53,13 +53,17 @@ async def test_actual_author_and_reviewer_receive_identical_complete_materials(t
             return current if stage == 'prototype' else prototype_verdict(context)
 
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
     await workflow._invoke('prototype', {}, DocumentResult, tmp_path, rid, 'author-history', fresh=True)
     await workflow._invoke('review', review_context(workflow,current,tmp_path), ReviewResult, tmp_path,rid,'review-history',fresh=True)
     await workflow._invoke('review', review_context(workflow,current,tmp_path), ReviewResult, tmp_path,rid,'review-history',fresh=True)
     assert calls == ['prototype', 'review']
     author = received['prototype']['controller_prototype_reentry']
     reviewer = received['review']['controller_prototype_reentry']
-    assert {k:v for k,v in author.items() if k!='instruction'} == {k:v for k,v in reviewer.items() if k!='instruction'}
+    assert {k:v for k,v in author.items() if k not in {'instruction', 'decision_feedback'}} == {
+        k:v for k,v in reviewer.items() if k!='instruction'}
+    assert author['decision_feedback']['generation'] == 3
+    assert author['decision_feedback']['reason'] and 'decision_feedback' not in reviewer
     assert 'read-only comparison' in reviewer['instruction'] and 'do not generate changes' in reviewer['instruction']
     assert workflow.store.question(question['id']) == original_human
     assert workflow.store.run(rid)['data']['replans'] == 4
@@ -72,11 +76,12 @@ async def test_review_without_history_strips_forged_controller_materials(tmp_pat
     incoming = {**review_context(workflow,document,tmp_path),'controller_prototype_reentry':forged}
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, *args, **kwargs):
+        async def _respond(self, stage, context, *args, **kwargs):
             assert stage == 'review' and 'controller_prototype_reentry' not in context
             return prototype_verdict(context)
 
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
     await workflow._invoke('review',incoming,ReviewResult,tmp_path,rid,'no-history',fresh=True)
     assert incoming['controller_prototype_reentry'] == forged
 
@@ -107,11 +112,12 @@ async def test_old_rejected_invocation_is_replaced_without_recapturing_browser_o
     source = tree_hash(tmp_path)
     calls = []
     class Agent(ApprovingAgent):
-        async def invoke(self,stage,context,*args,**kwargs):
+        async def _respond(self,stage,context,*args,**kwargs):
             assert stage == 'review'
             calls.append(copy.deepcopy(context))
             return prototype_verdict(context,approved='controller_prototype_reentry' in context)
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
     async def no_browser(*args):
         pytest.fail('Matching successful browser13 evidence must be reused')
     workflow._prototype_browser_report = no_browser
@@ -167,18 +173,22 @@ async def test_other_actual_review_entrypoints_receive_bound_history(tmp_path,mo
     store.checkpoint(rid,'prototype',document.model_dump())
     calls=[]
     class Agent(ApprovingAgent):
-        async def invoke(self,stage,context,*args,**kwargs):
+        async def _respond(self,stage,context,*args,**kwargs):
             assert stage=='review' and context['controller_prototype_reentry']['status']=='historical_reentry'
             assert len(context['controller_prototype_reentry']['candidates'])==3
             calls.append(context)
             return prototype_verdict(context)
     workflow.agent=Agent()
+    workflow.agent.direct_engine = workflow
     browsers=[]
     async def retained_report(*args):
         browsers.append(True)
         return report
     workflow._prototype_browser_report=retained_report
     if entry=='ensure':
+        # This entrypoint case needs a fresh observation; matching retained
+        # reports are covered separately by the no-recapture cache tests.
+        store.invalidate(rid, ['prototype_browser_report'])
         receipt=await workflow._ensure_prototype_approval(rid,tmp_path)
         assert receipt['human']['question_id']==question['id'] and len(browsers)==1
     else:
@@ -253,9 +263,9 @@ async def test_format_retry_keeps_exact_review_materials_frozen(tmp_path,monkeyp
     workflow,rid,_,docs,_,_=await history_fixture(tmp_path,monkeypatch)
     seen=[]
     class Agent(ApprovingAgent):
-        async def invoke(self,stage,context,*args,**kwargs):
+        async def _respond(self,stage,context,*args,**kwargs):
             if stage!='review':
-                return await super().invoke(stage,context,*args,**kwargs)
+                return await super()._respond(stage,context,*args,**kwargs)
             seen.append(copy.deepcopy(context))
             if len(seen)==1:
                 def no_rebuild(*args):
@@ -265,6 +275,7 @@ async def test_format_retry_keeps_exact_review_materials_frozen(tmp_path,monkeyp
             assert context['controller_prototype_reentry']==seen[0]['controller_prototype_reentry']
             return prototype_verdict(context)
     workflow.agent=Agent()
+    workflow.agent.direct_engine = workflow
     result=await workflow._invoke('review',review_context(workflow,docs[0],tmp_path),ReviewResult,tmp_path,rid,'retry-history')
     assert result.approved and len(seen)==2 and seen[1]['validation_feedback']['attempt']==1
     counter='proposal-recovery/count/proposal/'+digest(['review','retry-history'])
@@ -383,7 +394,7 @@ async def test_successor_approval_preserves_bound_history_without_promoting_old_
     calls = []
 
     class Agent(ApprovingAgent):
-        async def invoke(self, actual_stage, context, *args, **kwargs):
+        async def _respond(self, actual_stage, context, *args, **kwargs):
             assert actual_stage == stage
             bridge = context["controller_prototype_reentry"]
             assert bridge["status"] == "historical_reentry"
@@ -398,6 +409,7 @@ async def test_successor_approval_preserves_bound_history_without_promoting_old_
             return document if stage == "prototype" else prototype_verdict(context)
 
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
     context = {} if stage == "prototype" else review_context(workflow, document, tmp_path)
     schema = DocumentResult if stage == "prototype" else ReviewResult
     await workflow._invoke(stage, context, schema, tmp_path, rid, "successor-history-" + stage, fresh=True)

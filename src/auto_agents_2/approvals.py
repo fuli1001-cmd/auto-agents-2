@@ -209,7 +209,7 @@ class PrototypeApprovals:
         human = self.human(rid, work, actions)
         return {**prototype_identity(work, actions), "human": human} if human else None
 
-    def publish(self, rid, work, actions, human, review, visuals, browser_version):
+    def publication(self, rid, work, actions, human, review, visuals, browser_version):
         binding = prototype_identity(work, actions)
         if human is None or human != self.human(rid, work, actions):
             raise ValueError("Prototype consent does not match the current candidate")
@@ -222,8 +222,12 @@ class PrototypeApprovals:
         updates = {"prototype_approval": record}
         if previous and previous != record:
             updates["candidate/prototype-approval-history/" + digest(previous)] = previous
+        return updates
+
+    def publish(self, rid, work, actions, human, review, visuals, browser_version):
+        updates = self.publication(rid, work, actions, human, review, visuals, browser_version)
         self.store.checkpoints(rid, updates)
-        return record
+        return updates["prototype_approval"]
 
     def context(self, record, *, actions):
         # A consent digest is not the action body needed by production authors

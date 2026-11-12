@@ -1104,7 +1104,9 @@ class WorkflowEngine:
 
     def _prototype_reentry_context(self, rid, work, context, *, review=False):
         context = {**context}
-        retained = PrototypeReentry(self).context(rid, work, include_decision=not review)
+        pending = self.store.get(rid, "prototype/pending", {})
+        transition_work = (Path(pending["integration"]) if pending.get("output_protocol") == "workspace-files-v1" else None)
+        retained = PrototypeReentry(self).context(rid, work, include_decision=not review, transition_work=transition_work)
         if retained:
             if review:
                 retained = {**retained, "instruction": (
@@ -1196,7 +1198,8 @@ class WorkflowEngine:
                 rid, spec, controlled["prototype_requirement_source"])}
         if stage == "prototype":
             context = {**context, **prototype_context(self, rid),
-                       "controller_prototype_output": prototype_output_contract()}
+                       "controller_prototype_output": prototype_output_contract(
+                           "workspace-files-v1" if workspace_access is not None and workspace_access.candidate else None)}
             context = self._prototype_reentry_context(rid, workspace, context)
         elif stage == "review" and context.get("review_kind") == "prototype":
             context = self._prototype_review_context(rid, workspace, context)
@@ -1423,9 +1426,9 @@ class WorkflowEngine:
             **({"attempt_operation": key} if logical_operation and logical_operation != key else {}), "artifact": artifact})
         return result
 
-    async def _questions(self, rid, key, questions, fingerprint):
+    async def _questions(self, rid, key, questions, fingerprint, *, work=None):
         answers = []
-        work = self.store.root / "worktrees" / rid / "integration"
+        work = work or self.store.root / "worktrees" / rid / "integration"
         automatic = await self.decisions.clarify(rid, key, questions, fingerprint, work) if work.is_dir() else {}
         for index, question in enumerate(questions):
             prompt = question if isinstance(question, str) else question.prompt
@@ -1494,6 +1497,11 @@ class WorkflowEngine:
         report = {"version": self.browser_check_version(), "source_hash": fingerprint,
                   "actions_hash": digest([a.model_dump() for a in document.browser_actions]),
                   "results": results, "error": error}
+        from .candidate_workspace import current_execution
+        execution = current_execution()
+        if execution is not None and Path(execution.candidate.source) == work:
+            self.authoring.candidates.verify_seal(execution.candidate, execution.seal)
+            report.update(candidate=execution.candidate.model_dump(), execution_binding=digest(execution.model_dump()))
         artifact = self.artifacts.put(report, "prototype-browser")
         self.store.event(rid, "artifact.created", {"stage": "prototype", "operation": "prototype-browser", "artifact": artifact})
         # Keep the report across prototype replans, so the next proposal gets actual failures.
@@ -1525,7 +1533,21 @@ class WorkflowEngine:
         data = prototype if prototype is not None else self.store.get(rid, "prototype")
         if not data:
             raise Replan("prototype", "Frontend development requires a verified prototype and explicit human approval")
-        document = DocumentResult.model_validate({k: v for k, v in data.items() if k in DocumentResult.model_fields})
+        from .models import parse_document
+        document = parse_document(data)
+        candidate_access = None
+        if data.get("output_protocol") == "workspace-files-v1":
+            from .candidate_prototype import CandidatePrototype
+            from .candidate_workspace import WorkspaceAccess, current_execution, execution_scope
+            ref = CandidatePrototype(self).accepted_source(rid, work, data)
+            active = current_execution()
+            if active is None or active.candidate != ref:
+                binding = self.authoring.candidates.execution_binding(ref, [])
+                with execution_scope(binding, self.authoring.candidates):
+                    result = await self._ensure_prototype_approval(rid, Path(ref.source), data)
+                self.authoring.candidates.verify_seal(ref, ref.seal)
+                return result
+            candidate_access = WorkspaceAccess(mode="read_only", purpose="prototype_review", candidate=ref, input_seal=ref.seal)
         actions = [action.model_dump() for action in document.browser_actions]
         if self.environments.shared.enabled:
             await self._ensure_browser(rid, work)
@@ -1557,7 +1579,8 @@ class WorkflowEngine:
                 "specification": self.store.get(rid, "clarify", {}), "browser_evidence": visuals,
                 "controller_browser_report": report,
                 "project": self.contexts.build(work)}, ReviewResult, work, rid,
-                "prototype-approval-review/" + binding["identity"], fresh=True)).model_dump()
+                "prototype-approval-review/" + binding["identity"], fresh=True,
+                interactive_retry=candidate_access is None, workspace_access=candidate_access)).model_dump()
             if not review["approved"]:
                 self._prototype_rejection(review)
             self.store.checkpoint(rid, verification_key, {**binding, "review": review, "visuals": visuals,
@@ -1586,6 +1609,20 @@ class WorkflowEngine:
 
     async def _prepare_prototype(self, rid, work, specification, assessment, context, original, *,
                                  defer_human=False, frozen_design_candidates=None):
+        pending = self.store.get(rid, "prototype/pending", {})
+        retained = self.store.get(rid, "invocation/prototype", {}).get("result")
+        successor = self.store.get(rid, "prototype/legacy-successor")
+        if successor and not pending:
+            if successor["inputs"] != digest([str(work), tree_hash(work), assessment, original, self.authority.identity(rid)]):
+                raise StateConflict("Legacy prototype successor inputs changed; preserve its original transition")
+            from .candidate_prototype import CandidatePrototype
+            return await CandidatePrototype(self).prepare(rid, work, specification, assessment, successor["context"], original,
+                defer_human=defer_human, frozen_design_candidates=frozen_design_candidates)
+        if (pending.get("output_protocol") == "workspace-files-v1"
+                or not pending and not retained and self._legacy_prototype(rid) is None):
+            from .candidate_prototype import CandidatePrototype
+            return await CandidatePrototype(self).prepare(rid, work, specification, assessment, context, original,
+                defer_human=defer_human, frozen_design_candidates=frozen_design_candidates)
         key = "prototype/pending"
         identity = digest([assessment, self.store.get(rid, "baseline"), self.store.get(rid, "replan_feedback")])
         pending = self.store.get(rid, key, {})
@@ -1624,7 +1661,8 @@ class WorkflowEngine:
                 # A new candidate has complete current inputs; do not accumulate
                 # prior rounds in the native session. Saved invocation/pending
                 # receipts still resume without redispatching their response.
-                document = await self._invoke("prototype", context, DocumentResult, work, rid, "prototype", fresh=True)
+                document = await self._invoke("prototype", context, DocumentResult, work, rid, "prototype", fresh=True,
+                                              _persisted_only=True)
             pending = {"identity": identity, "document": document.model_dump(),
                        "design_candidates": context.get("design_candidates", []),
                        "ui_design_version": 1 if new_protocol else 0,
@@ -1647,12 +1685,9 @@ class WorkflowEngine:
                 "The controller browser executor has been repaired. Its actual report is attached. "
                 "Resolve internal evidence requests from that report; do not ask the user to supply controller logs. "
                 "Preserve genuine product questions and all existing acceptance obligations.")
-            refreshed = await self._invoke("prototype", context, DocumentResult, work, rid, "prototype", fresh=True)
-            self.artifacts.put(pending, "prototype-recovery")
-            pending.update(document=refreshed.model_dump(), question_refresh_version=PROTOTYPE_BROWSER_VERSION,
-                           refreshed_question_hash=digest(document.model_dump()))
-            self.store.checkpoint(rid, key, pending)
-            document = refreshed
+            return await self._prototype_legacy_successor(rid, work, specification, assessment, context, original, pending,
+                refresh_hash=digest(document.model_dump()),
+                defer_human=defer_human, frozen_design_candidates=frozen_design_candidates)
         if pending.get("refreshed_question_hash"):
             for question in self.store.pending(rid):
                 if (question["key"].startswith("prototype-clarification/")
@@ -1671,9 +1706,8 @@ class WorkflowEngine:
             else:
                 context["controller_feedback"] = "Generate prototype files now. Human approval is requested by the controller after files, checks and preview exist. Do not ask for it in questions."
             context["previous_prototype"] = document.model_dump()
-            document = await self._invoke("prototype", context, DocumentResult, work, rid, "prototype")
-            pending["document"] = document.model_dump()
-            self.store.checkpoint(rid, key, pending)
+            return await self._prototype_legacy_successor(rid, work, specification, assessment, context, original, pending,
+                defer_human=defer_human, frozen_design_candidates=frozen_design_candidates)
         else:
             raise AA2Error("原型尚有未解决的问题，未进入人工审核")
         document = document.model_copy(update={"questions": []})
@@ -1812,6 +1846,17 @@ class WorkflowEngine:
             context["prototype_approval"] = await self._record_prototype_approval(
                 rid, work, document, pending["review"], pending["visuals"])
         return document, pending["retrieved"]
+
+    async def _prototype_legacy_successor(self, rid, work, specification, assessment, context, original, pending, *,
+                                          refresh_hash=None, **options):
+        """Retain old wire evidence; a new logical author uses only the candidate API."""
+        from .candidate_prototype import CandidatePrototype
+        self.store.checkpoints(rid, {"candidate/prototype-legacy/" + digest(pending): pending,
+            "prototype/legacy-successor": {"version": 1, "previous": digest(pending), "context": context,
+                "refresh_hash": refresh_hash,
+                "inputs": digest([str(work), tree_hash(work), assessment, original, self.authority.identity(rid)])}})
+        self.store.invalidate(rid, ["prototype/pending"])
+        return await CandidatePrototype(self).prepare(rid, work, specification, assessment, context, original, **options)
 
     async def _execute(self, rid, *, stop_after=None):
         if self.store.run(rid)["status"] == "SUCCEEDED":
@@ -2183,6 +2228,12 @@ class WorkflowEngine:
                     continue
             if stage == "prototype":
                 document, retrieved = await self._prepare_prototype(rid, work, result, assessment, context, original)
+                if getattr(document, "output_protocol", None) == "workspace-files-v1":
+                    context[stage] = self.store.get(rid, stage)
+                    if stage == stop_after:
+                        self.store.update(rid, status="PAUSED", stage=stage, pause_reason="requested_stage_boundary")
+                        return self.store.run(rid)
+                    continue
             else:
                 pending_key = "candidate/" + stage
                 pending = self.store.get(rid, pending_key, {})
@@ -2758,7 +2809,7 @@ class WorkflowEngine:
             self.store.checkpoint(rid, "recovery/final-action", None)
 
     async def _task(self, rid, task, base, plan, context):
-        from .authoring import persisted_legacy_task
+        from .authoring import approval_reassessment, persisted_legacy_task, retained_legacy_inspection
         from .output_limit_recovery import Incident
         operation = "develop/task/" + task.id
         saved = self.store.get(rid, operation, {})
@@ -2773,6 +2824,11 @@ class WorkflowEngine:
                     or saved.get("output_protocol") is not None
                     or saved.get("workspace") != request["workspace"]):
                 raise incident.stop("task_entry_outside_persisted_incident")
+            return await self._legacy_task(rid, task, base, plan, context)
+        continuation = approval_reassessment(self, rid, task, base, plan, saved)
+        if continuation is not None:
+            return await self._candidate_task(rid, task, base, plan, context, legacy_reassessment=continuation)
+        if retained_legacy_inspection(self, rid, task, plan, saved):
             return await self._legacy_task(rid, task, base, plan, context)
         if persisted_legacy_task(self.store, rid, task, saved):
             return await self._legacy_task(rid, task, base, plan, context)
@@ -3404,7 +3460,7 @@ class WorkflowEngine:
                 "candidate_source": environment.candidate_source}})
         return ref, environment
 
-    async def _candidate_task(self, rid, task, base, plan, context):
+    async def _candidate_task(self, rid, task, base, plan, context, *, legacy_reassessment=None):
         from .candidate_workspace import (
             CandidateRef,
             CandidateSpec,
@@ -3441,14 +3497,21 @@ class WorkflowEngine:
                          ("checks", "review", "environment_error", "candidate_error") if k in saved}},
                      "recovery_permit": saved.get("recovery_permit"), "preview_permit": saved.get("preview_permit")}
         if not saved.get("output_protocol"):
-            if saved.get("phase") in {"implementing", "applied", "tested", "reverify"}:
+            if saved.get("phase") in {"implementing", "applied", "tested", "reverify"} and legacy_reassessment is None:
                 raise StateConflict("Unversioned unfinished task needs exact legacy reconciliation before new authoring")
             counters = self.store.get(rid, counter_key, {"round": 0, "stalled": 0, "failure": ""})
-            counters = {**counters, "round": counters["round"] + 1}
+            if legacy_reassessment is None:
+                counters = {**counters, "round": counters["round"] + 1}
+            elif counters["round"] < 1:
+                raise StateConflict("Historical approval reassessment lost its already reserved task round")
             # This checkout supplies the accepted input context only. Author output
             # is never applied here, and formal checks never execute here.
             baseline_work = self.workspaces.allocate(rid, "task-input-" + task.id + "-" + base[:12], base)
             self.resources.register(baseline_work, "worktree", rid)
+            if legacy_reassessment is not None:
+                if tree_hash(baseline_work) != legacy_reassessment["source_hash"]:
+                    raise StateConflict("Historical approval reassessment has uncommitted source; preserve its original worktree")
+                saved = {**saved, "legacy_reassessment": legacy_reassessment}
             approval = self._task_approval_context(rid, baseline_work, context)
             design = self._task_design_context(rid, baseline_work)
             commands = self._task_commands(rid, task, baseline_work, plan)

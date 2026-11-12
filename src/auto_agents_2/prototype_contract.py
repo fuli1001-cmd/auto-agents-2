@@ -37,7 +37,13 @@ PROTOTYPE_OUTPUT_RULE = (
 ) + PROTOTYPE_DESIGN_SELECTION_RULE
 
 
-def prototype_output_contract():
+def prototype_output_contract(protocol=None):
+    if protocol == "workspace-files-v1":
+        return {"version": 3, "output_protocol": protocol,
+                "complete_fields": ["browser_actions", "sources", "design_selection"],
+                "report_path": "docs/aa2/prototype.md",
+                "source": "Edit actual scoped files; the controller seals complete bytes and creates document references.",
+                "history": "reference_only", "design_selection_coverage": PROTOTYPE_DESIGN_SELECTION_RULE}
     return {"version": 2, "complete_fields": ["document", "browser_actions", "sources", "design_selection"],
             "files": "current_changes_only", "history": "reference_only",
             "design_selection_coverage": PROTOTYPE_DESIGN_SELECTION_RULE}

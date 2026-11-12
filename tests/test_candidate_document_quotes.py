@@ -77,6 +77,15 @@ def test_historical_json_quotation_view_is_unchanged():
     assert source_text(raw, document_reader=forbidden) == source_text(raw) == "legacy\nOriginal\r\nJSON report\noriginal fact"
 
 
+def test_legacy_prototype_consumer_keeps_controller_fields_in_original_record():
+    from auto_agents_2.models import DocumentResult, parse_document
+    raw = {**DocumentResult(summary="legacy", document="Original\r\nJSON report").model_dump(),
+           "verified_sources": [{"controller": "retained"}], "historical_marker": {"keep": True}}
+    original = copy.deepcopy(raw)
+    assert parse_document(raw).document == "Original\r\nJSON report"
+    assert raw == original
+
+
 def test_prototype_specification_quotes_bind_exact_document_bytes(candidate):
     from auto_agents_2.prototype_review import context_basis_current, review_basis
     workflow, _, _, metadata = document(candidate)

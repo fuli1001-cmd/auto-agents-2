@@ -1,0 +1,317 @@
+"""Same-source prototype authoring, observation, consent and stage publication."""
+from pathlib import Path
+
+from .approvals import prototype_identity
+from .candidate_workspace import (
+    CandidateRef,
+    CandidateSpec,
+    WorkspaceAccess,
+    execution_scope,
+    source_identity_scope,
+)
+from .design import DesignCatalog
+from .faults import StateConflict
+from .models import DocumentMetadata, ReviewResult
+from .prototype_contract import design_selection_feedback
+from .prototype_review import review_valid
+from .util import digest
+from .visual_design import UIDesign
+from .workspace import git, tree_hash
+
+KEY = "prototype/pending"
+REPORT = "docs/aa2/prototype.md"
+
+
+class CandidatePrototype:
+    def __init__(self, engine):
+        self.engine, self.store = engine, engine.store
+        self.candidates = engine.authoring.candidates
+
+    def accepted_source(self, rid, work, prototype):
+        """Resolve original accepted bytes for cached observation and consent."""
+        import os
+        import stat
+
+        from .candidate_workspace import SourceSeal
+        from .safe_files import directory_fd, regular_file
+        refs = prototype.get("document_refs", [])
+        if len(refs) != 1 or refs[0].get("path") != REPORT:
+            raise StateConflict("Accepted prototype lacks its exact explanation document")
+        self.engine.authority.document_text(refs[0])
+        seal = SourceSeal.model_validate(self.engine.artifacts.json(refs[0]["seal"]))
+        owner = Path(seal.source).parent.parent.name
+        data = self.store.get(owner, "workspace-candidate/" + seal.candidate, {})
+        ref = CandidateRef.model_validate(data.get("ref", {}))
+        self.candidates.verify_seal(ref, ref.seal)
+        if (ref.seal != refs[0]["seal"] or data.get("status") not in {"COMMITTED", "INTEGRATED"}
+                or data.get("spec", {}).get("stage") != "prototype"
+                or self.store.get(owner, "prototype") != prototype
+                or owner != rid and self.store.run(owner)["status"] != "SUCCEEDED"):
+            raise StateConflict("Prototype reuse lacks its original accepted stage publication")
+        receipt = self.engine.artifacts.json(data["acceptance"])
+        if self.engine.artifacts.json(receipt["metadata"]) != prototype:
+            raise StateConflict("Prototype metadata differs from its private source acceptance")
+        for name, entry in seal.entries.items():
+            if entry["kind"] != "file" or not (name in {REPORT, "DESIGN.md"} or name.startswith("design/prototypes/")):
+                continue
+            path = work / name
+            with directory_fd(path.parent) as parent, regular_file(parent, path.name) as stream:
+                if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != entry["mode"] or digest(stream.read()) != entry["hash"]:
+                    raise StateConflict("Current prototype bytes or mode differ from their sealed acceptance")
+        if prototype_identity(work, prototype.get("browser_actions", [])) != prototype_identity(Path(ref.source), prototype.get("browser_actions", [])):
+            raise StateConflict("Current prototype membership differs from its sealed acceptance")
+        return ref
+
+    def require_inputs(self, rid, integration, pending):
+        expected = pending["authority_sources"]
+        if pending.get("phase") == "awaiting_answers":
+            previous = {row["id"]: row for row in pending["question_answers_before"]}
+            current = self.store.submitted_answers(rid)
+            now = {row["id"]: row for row in current}
+            if (any(now.get(key) != row for key, row in previous.items())
+                    or any(row["artifact_hash"] != digest(pending["document"])
+                           or row["prompt"] != pending["question_prompts"].get(row["key"])
+                           for key, row in now.items() if key not in previous)):
+                raise StateConflict("Unrelated submitted answers changed while the prototype awaited its exact questions")
+            expected = {**expected, "authority/submitted-answers": digest(current)}
+        if (self.engine.authority.identity(rid) != expected
+                or digest(self.store.get(rid, "provider_research")) != pending["research"]
+                or digest(self.store.get(rid, "ui_design/brief")) != pending["brief"]):
+            raise StateConflict("Prototype specification, answers, research or authority changed; preserve the candidate")
+        ref = CandidateRef.model_validate(pending["candidate"]) if pending.get("candidate") else None
+        if ref:
+            self.candidates.verify_seal(ref, ref.seal)
+            handoff = self.candidates.record(ref).get("handoff_receipt")
+            if handoff and handoff.get("status") == "completed":
+                self.engine.workspaces.handoff_candidate(self.candidates, ref, integration)
+                return
+        if (git(integration, "rev-parse", "HEAD") != pending["base"]
+                or tree_hash(integration) != pending["baseline_hash"]):
+            raise StateConflict("Prototype integration baseline changed; retain both source versions")
+
+    async def sources(self, rid, document, pending):
+        from .engine import Replan
+        visual = UIDesign(self.store, self.engine.artifacts)
+        prior = {row["url"]: row for row in (visual.sources(rid) or {}).get("sources", [])}
+        choices = {row["url"] for row in pending["design_candidates"]}
+        selected = [row for row in document.sources if row.url in choices | set(prior)]
+        if choices and not selected:
+            raise Replan("prototype", "Cite the chosen pinned DESIGN.md candidate URL before producing a new design")
+        selections = [row.model_dump() for row in document.design_selection]
+        if selected and (len({row["url"] for row in selections}) != len(selections)
+                         or {row["url"] for row in selections} != {row.url for row in selected}):
+            raise Replan("prototype", design_selection_feedback({row.url for row in selected}, selections, choices))
+        fresh = [row for row in selected if row.url not in prior]
+        acquired = await self.engine._research_service(rid).verify(fresh) if fresh else []
+        available = {**prior, **{row["url"]: row for row in acquired}}
+        retrieved = ([{**available[row.url], **row.model_dump()} for row in selected]
+                     if selected else list(prior.values()))
+        if retrieved:
+            retrieved = visual.retain(rid, retrieved, selections=selections,
+                origin={"prototype_candidate": digest(document.model_dump()),
+                        "brief": self.store.get(rid, "ui_design/brief")})["sources"]
+        return retrieved
+
+    async def prepare(self, rid, integration, specification, assessment, context, original, *,
+                      defer_human=False, frozen_design_candidates=None):
+        from .engine import Replan, is_prototype_approval
+        engine, candidates = self.engine, self.candidates
+        pending = self.store.get(rid, KEY, {})
+        if pending and pending.get("output_protocol") != "workspace-files-v1":
+            raise StateConflict("New prototype entry cannot consume a historical JSON operation")
+        if not pending:
+            paths = specification.prototype_paths
+            prior = git(integration, "ls-tree", "-r", "--name-only", self.store.get(rid, "baseline"),
+                        "--", "design/prototypes")
+            if not paths and prior:
+                raise Replan("clarify", "Existing prototypes require explicit prototype_paths")
+            if any(not (p == "DESIGN.md" or p.startswith("design/prototypes/")) for p in paths):
+                raise Replan("clarify", "prototype_paths must refer only to prototype pages or DESIGN.md")
+            paths = paths or ["design/prototypes", "DESIGN.md"]
+            if specification.visual_brief and specification.visual_brief.design_update == "required" and "DESIGN.md" not in paths:
+                raise Replan("clarify", "Required DESIGN.md synchronization needs formal prototype_paths revision")
+            request = dict(context)
+            if (integration / "DESIGN.md").is_file():
+                request["design_baseline"] = (integration / "DESIGN.md").read_text()
+            else:
+                engine.resources.register(self.store.root / "cache/design", "cache", rid)
+                request["design_candidates"] = (frozen_design_candidates if frozen_design_candidates is not None else
+                    await DesignCatalog(self.store.root / "cache/design", engine.sandbox).candidates(original))
+            base = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/prototype",
+                                                "aa2: accepted prototype inputs")
+            parent, parent_sync = None, None
+            generation = self.store.run(rid)["data"].get("replans", 0) - 1
+            history_key = f"recovery/gate-history/{generation}"
+            history = self.store.get(rid, history_key, {})
+            previous = history.get("checkpoints", {}).get(KEY, {})
+            if previous.get("output_protocol") == "workspace-files-v1":
+                from .prototype_reentry import PrototypeReentry
+                reentry = PrototypeReentry(engine)
+                if not reentry._transition(rid, integration, history, generation, self.store.get(rid, "replan_feedback", {})):
+                    raise StateConflict("Prototype inheritance requires its exact completed gate-reset authorization")
+                inherited = reentry._candidate(history_key, history, [])
+                previous_ref = CandidateRef.model_validate(inherited["candidate"])
+                if candidates.record(previous_ref)["baseline"]["commit"] == base:
+                    parent, parent_sync = previous_ref.model_dump(), previous.get("design_application")
+                elif not previous.get("integrated"):
+                    raise StateConflict("Retained prototype needs explicit baseline reconciliation before inheritance")
+            sequence = self.store.get(rid, "author-sequence/prototype", 0) + 1
+            spec = CandidateSpec(run=rid, operation="prototype", stage="prototype", purpose="prototype",
+                generation=sequence, allowed_paths=[*paths, REPORT], sensitive_paths=engine.config.load().sensitive_paths,
+                contracts={"specification": digest(assessment), "authority": digest(engine.authority.identity(rid))})
+            pending = {"output_protocol": "workspace-files-v1", "identity": digest([
+                assessment, self.store.get(rid, "baseline"), self.store.get(rid, "replan_feedback")]),
+                "spec": spec.model_dump(), "base": base, "baseline_hash": tree_hash(integration),
+                "integration": str(integration), "request": request, "authority_sources": engine.authority.identity(rid),
+                "research": digest(self.store.get(rid, "provider_research")),
+                "brief": digest(self.store.get(rid, "ui_design/brief")),
+                "design_candidates": request.get("design_candidates", []), "followup": 0,
+                "parent": parent, "parent_design_application": parent_sync,
+                "refreshed_question_hash": self.store.get(rid, "prototype/legacy-successor", {}).get("refresh_hash")}
+            self.store.checkpoints(rid, {KEY: pending, "author-sequence/prototype": sequence})
+        self.require_inputs(rid, integration, pending)
+        if pending.get("phase") == "answered":
+            if pending["followup"] >= 2:
+                raise StateConflict("Prototype still has unresolved questions; retain its candidates and answers")
+            old = dict(pending)
+            sequence = self.store.get(rid, "author-sequence/prototype", 0) + 1
+            pending = {**pending, "spec": {**pending["spec"], "generation": sequence,
+                "contracts": {**pending["spec"]["contracts"], "authority": digest(pending["authority_sources"])}},
+                "parent": pending["candidate"], "request": pending["followup_context"],
+                "followup": pending["followup"] + 1, "phase": "prepared"}
+            for name in ("candidate", "document", "followup_context"):
+                pending.pop(name, None)
+            self.store.checkpoints(rid, {"candidate/prototype-history/" + digest(old): old,
+                KEY: pending, "author-sequence/prototype": sequence})
+        if not pending.get("document"):
+            outcome = await engine.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"],
+                pending["request"], parent=CandidateRef.model_validate(pending["parent"]) if pending.get("parent") else None)
+            ref = outcome.candidate_ref
+            seal = candidates.verify_seal(ref, ref.seal)
+            document = outcome.metadata.model_copy(update={"output_protocol": "workspace-files-v1",
+                "document_refs": [candidates.document(ref, REPORT).model_dump()] if REPORT in seal.entries else []})
+            pending.update(candidate=ref.model_dump(), document=document.model_dump(), phase="sealed")
+            self.store.checkpoint(rid, KEY, pending)
+        self.require_inputs(rid, integration, pending)
+        ref = CandidateRef.model_validate(pending["candidate"])
+        document = DocumentMetadata.model_validate(pending["document"])
+        if pending.get("refreshed_question_hash") and not pending.get("questions_refreshed"):
+            for question in self.store.pending(rid):
+                if (question["key"].startswith("prototype-clarification/")
+                        and question["artifact_hash"] == pending["refreshed_question_hash"]):
+                    self.store.supersede_questions(rid, question["key"])
+            pending["questions_refreshed"] = True
+            self.store.checkpoint(rid, KEY, pending)
+        work, data = Path(ref.source), candidates.record(ref)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            if data["status"] == "AUTHOR_SEALED":
+                candidates.precheck(ref)
+            if candidates.record(ref)["status"] == "PRECHECKED":
+                await engine.authoring.review_protection(ref, pending["request"])
+            genuine = [q for q in document.questions if not is_prototype_approval(q)]
+            if genuine or document.questions and not document.document_refs:
+                if pending.get("phase") != "awaiting_answers":
+                    from .interaction import question_text
+                    pending.update(phase="awaiting_answers", question_answers_before=self.store.submitted_answers(rid),
+                        question_prompts={f"prototype-clarification/{i}": question_text(q if isinstance(q, str) else q.prompt)
+                                          for i, q in enumerate(genuine)})
+                    self.store.checkpoint(rid, KEY, pending)
+                answers = await engine._questions(rid, "prototype-clarification", genuine, digest(document.model_dump()), work=work)
+                self.require_inputs(rid, integration, pending)
+                # Genuine answers are the only permitted input change at this boundary.
+                current = engine.authority.identity(rid)
+                if any(v != current[k] for k, v in pending["authority_sources"].items() if k != "authority/submitted-answers"):
+                    raise StateConflict("Prototype authority changed while answering its questions")
+                pending.update(phase="answered", authority_sources=current,
+                    followup_context={**pending["request"], "prototype_answer": answers,
+                        "previous_prototype": document.model_dump(),
+                        "controller_feedback": "Write the complete prototype files. Only the controller requests human approval."})
+                self.store.checkpoint(rid, KEY, pending)
+                return await self.prepare(rid, integration, specification, assessment, context, original,
+                    defer_human=defer_human, frozen_design_candidates=frozen_design_candidates)
+            if not document.document_refs:
+                raise Replan("prototype", "Write the complete prototype explanation document in its candidate")
+            if "retrieved" not in pending:
+                pending["retrieved"] = await self.sources(rid, document, pending)
+                self.store.checkpoint(rid, KEY, pending)
+            self.require_inputs(rid, integration, pending)
+            from .prototype_design import PrototypeDesign
+            PrototypeDesign(engine).record_candidate(rid, work, assessment, pending)
+            if specification.visual_brief and specification.visual_brief.design_update == "required":
+                if not pending.get("design_application"):
+                    raise Replan("prototype", "Synchronize DESIGN.md with the accepted visual brief in this candidate")
+            pending["fingerprint"] = engine._prototype_hash(work)
+            self.store.checkpoint(rid, KEY, pending)
+            engine._replan_contract(rid, "prototype_scope", True)
+            if "report" not in pending:
+                if pending.get("browser_started"):
+                    retained = self.store.get(rid, "prototype_browser_report")
+                    report = engine.artifacts.json(retained) if retained else {}
+                    if (report.get("candidate") != ref.model_dump()
+                            or report.get("execution_binding") != digest(pending["browser_started"])
+                            or report.get("source_hash") != pending["fingerprint"]
+                            or report.get("actions_hash") != digest(document.model_dump()["browser_actions"])
+                            or report.get("version") != engine.browser_check_version()):
+                        raise StateConflict("Prototype browser observation was interrupted without its exact receipt; reconcile before retry")
+                else:
+                    binding = candidates.execution_binding(ref, [])
+                    pending["browser_started"] = binding.model_dump()
+                    self.store.checkpoint(rid, KEY, pending)
+                    with execution_scope(binding, candidates):
+                        report = await engine._prototype_browser_report(rid, work, document)
+                self.require_inputs(rid, integration, pending)
+                pending.update(report=engine.artifacts.put(report, "prototype-browser"),
+                    visuals=report["results"], browser_version=report["version"])
+                self.store.checkpoint(rid, KEY, pending)
+            report = engine.artifacts.json(pending["report"])
+            if report["error"]:
+                raise Replan("prototype", report["error"])
+            actions = document.model_dump()["browser_actions"]
+            binding = prototype_identity(work, actions)
+            if not engine.approvals.browser_report_current(report, binding, actions, engine.browser_check_version(),
+                    expected_routes=engine.approvals.routes(work, actions)):
+                raise StateConflict("Prototype browser evidence is stale or incomplete")
+            basis, source = engine.approvals.review_inputs(rid, work, actions, pending["visuals"])
+            if "review" not in pending:
+                review = await engine._invoke("review", {"specification": assessment, "prototype": document.model_dump(),
+                    "review_kind": "prototype", "design_evidence": pending["retrieved"],
+                    "browser_evidence": pending["visuals"], "controller_browser_report": report,
+                    "project": engine.contexts.build(work)}, ReviewResult, work, rid, "prototype-review", fresh=True,
+                    interactive_retry=False,
+                    workspace_access=WorkspaceAccess(mode="read_only", purpose="prototype_review", candidate=ref, input_seal=ref.seal))
+                pending["review"] = review.model_dump()
+                self.store.checkpoint(rid, KEY, pending)
+            self.require_inputs(rid, integration, pending)
+            if not review_valid(pending["review"], basis, source):
+                raise StateConflict("Prototype independent review lost its exact source and observation binding")
+            if not pending["review"]["approved"]:
+                from .prototype_review import PrototypeReview
+                engine._prototype_rejection(PrototypeReview.model_validate(pending["review"]))
+            if defer_human:
+                await engine._record_prototype_approval(rid, work, document, pending["review"], pending["visuals"], defer_human=True)
+                return document, pending["retrieved"]
+            human = engine.approvals.human(rid, work, actions)
+            if human is None:
+                with execution_scope(candidates.execution_binding(ref, []), candidates):
+                    feedback = await engine._approve_prototype(rid, work, binding["identity"])
+                if feedback is not None:
+                    raise Replan("prototype", feedback)
+                human = engine.approvals.human(rid, work, actions)
+            self.require_inputs(rid, integration, pending)
+            updates = engine.approvals.publication(rid, work, actions, human, pending["review"], pending["visuals"],
+                                                  engine.browser_check_version())
+            stage_data = {**document.model_dump(), "verified_sources": [
+                {k: v for k, v in row.items() if k != "excerpt"} for row in pending["retrieved"]]}
+            if not candidates.record(ref).get("acceptance"):
+                for name, value in (("prototype_review", pending["review"]), ("browser_checks", report),
+                                    ("human_approval", human)):
+                    candidates.retain_gate(ref, name, [engine.artifacts.put(value, name)], passed=True)
+                candidates.accept(ref, stage_data)
+            engine.workspaces.accept_candidate(candidates, ref, candidates.record(ref)["acceptance"], "aa2: accepted prototype")
+            self.require_inputs(rid, integration, pending)
+            engine.workspaces.handoff_candidate(candidates, ref, integration)
+            updates.update({"prototype": stage_data, KEY: {**pending, "integrated": True}})
+            self.store.publish_candidate_stage(rid, "prototype", pending, candidates.record(ref),
+                                               pending["authority_sources"], updates)
+            context["prototype_approval"] = engine.approvals.context(updates["prototype_approval"], actions=actions)
+            return document, pending["retrieved"]

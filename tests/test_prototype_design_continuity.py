@@ -17,6 +17,22 @@ class BrowserReached(Exception):
     pass
 
 
+def persist_legacy_candidate(workflow, rid, spec, proposal):
+    """These cases exercise authentic v1 application receipts, not new writers."""
+    from auto_agents_2.design import PROTOTYPE_BROWSER_VERSION
+    raw = proposal.model_dump()
+    artifact = workflow.artifacts.put(raw, "prototype")
+    invocation = {"identity": digest([raw, workflow.store.get(rid, "baseline"),
+                                     workflow.store.run(rid)["data"].get("replans", 0)]),
+                  "artifact": artifact, "result": raw}
+    workflow.store.checkpoints(rid, {"invocation/prototype": invocation, "prototype/pending": {
+        "identity": digest([spec.model_dump(), workflow.store.get(rid, "baseline"),
+                            workflow.store.get(rid, "replan_feedback")]),
+        "document": raw, "design_candidates": [], "ui_design_version": 1,
+        "question_refresh_version": PROTOTYPE_BROWSER_VERSION}})
+    workflow.store.event(rid, "artifact.created", {"stage": "prototype", "operation": "prototype", "artifact": artifact})
+
+
 async def applied_fixture(tmp_path, *, default_scope=False):
     workflow, rid, spec, service, source = setup(tmp_path)
     spec.visual_brief = visual_brief(update="required")
@@ -32,11 +48,13 @@ async def applied_fixture(tmp_path, *, default_scope=False):
         Change(path=PAGE, content="<h1>Original UI</h1>")])
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, *args, **kwargs):
+        async def _respond(self, stage, *args, **kwargs):
             if stage == "prototype":
                 return proposal
-            return await super().invoke(stage, *args, **kwargs)
+            return await super()._respond(stage, *args, **kwargs)
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
+    persist_legacy_candidate(workflow, rid, spec, proposal)
 
     async def browser(*args):
         return {"error": "Download observation failed", "results": []}
@@ -50,6 +68,7 @@ async def applied_fixture(tmp_path, *, default_scope=False):
     await workflow._resume_replan(rid)
     proposal = proposal.model_copy(update={"files": [
         Change(path=PAGE, operation="replace", old_text="Original UI", content="Repaired UI")]})
+    persist_legacy_candidate(workflow, rid, spec, proposal)
     async def reached(*args):
         raise BrowserReached()
     workflow._prototype_browser_report = reached
@@ -141,11 +160,12 @@ async def test_initial_omission_rejects_existing_design(tmp_path):
     workflow.store.checkpoints(rid, {"clarify": spec.model_dump(), "baseline": git(tmp_path, "rev-parse", "HEAD")})
     service.bind_brief(rid, spec.model_dump(), source)
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, *args, **kwargs):
+        async def _respond(self, stage, *args, **kwargs):
             if stage == "prototype":
                 return DocumentResult(summary="UI", document="Claims design is synchronized")
-            return await super().invoke(stage, *args, **kwargs)
+            return await super()._respond(stage, *args, **kwargs)
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
     with pytest.raises(Replan, match="Synchronize DESIGN.md"):
         await workflow._prepare_prototype(rid, tmp_path, spec, spec.model_dump(), {}, "UI")
 
@@ -156,11 +176,13 @@ async def test_later_html_only_reentry_keeps_original_application(tmp_path):
         # Re-entry after a no-write proposal/browser failure keeps application
         # provenance in its original generation, not a copied approval.
         class Agent(ApprovingAgent):
-            async def invoke(self, stage, *args, **kwargs):
+            async def _respond(self, stage, *args, **kwargs):
                 if stage == "prototype":
                     return DocumentResult(summary="UI", document="Complete obligations")
-                return await super().invoke(stage, *args, **kwargs)
+                return await super()._respond(stage, *args, **kwargs)
         workflow.agent = Agent()
+        workflow.agent.direct_engine = workflow
+        persist_legacy_candidate(workflow, rid, spec, DocumentResult(summary="UI", document="Complete obligations"))
         async def browser(*args):
             return {"error": "Still needs observation", "results": []}
         workflow._prototype_browser_report = browser

@@ -151,6 +151,12 @@ async def test_authority_correction_uses_read_only_response_recovery_and_preserv
     class Agent(ApprovingAgent):
         reviews = 0
         async def invoke(self, stage, current, *args, **kwargs):
+            if stage == "decision" and pause:
+                from auto_agents_2.decisions import DecisionResult
+                return DecisionResult(action="ask_user", reason="Decide this exact reviewer-response retry")
+            return await super().invoke(stage, current, *args, **kwargs)
+
+        async def _respond(self, stage, current, *args, **kwargs):
             if stage == "review":
                 self.reviews += 1
                 if self.reviews == 1:
@@ -159,12 +165,10 @@ async def test_authority_correction_uses_read_only_response_recovery_and_preserv
                 assert feedback["code"] == "required_authority_fields"
                 assert workflow.artifacts.json(feedback["response_ref"])["response"]["summary"] == "Unbound reviewer requirement"
                 return prototype_verdict(current)
-            if pause:
-                from auto_agents_2.decisions import DecisionResult
-                return DecisionResult(action="ask_user", reason="Decide this exact reviewer-response retry")
-            return await super().invoke(stage, current, *args, **kwargs)
+            return await super()._respond(stage, current, *args, **kwargs)
     agent = Agent()
     workflow.agent = agent
+    workflow.agent.direct_engine = workflow
     workflow.store.checkpoint(rid, "rounds/T1", {"round": 7})
     source = tree_hash(tmp_path)
     if pause:

@@ -342,6 +342,15 @@ def parse_intake(value):
     return stage_result(value, IntakeResult)
 
 
+def parse_document(value):
+    """Consume explicit metadata or an unchanged persisted historical document."""
+    if isinstance(value, dict):
+        if "output_protocol" not in value and "document_refs" not in value:
+            return DocumentResult.model_validate({k: v for k, v in value.items() if k in DocumentResult.model_fields})
+        value = {k: v for k, v in value.items() if k != "verified_sources"}
+    return stage_result(value, DocumentResult)
+
+
 class Finding(Record):
     severity: Literal["blocking", "major", "minor"]
     location: str

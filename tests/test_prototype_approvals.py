@@ -29,7 +29,7 @@ def approval_fixture(tmp_path, monkeypatch, *, legacy=True, answer="1", original
     contexts, browser_calls = [], []
 
     class Agent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             contexts.append((stage, copy.deepcopy(context)))
             if stage == "review" and context.get("review_kind") == "prototype":
                 return prototype_verdict(context, summary="Browser evidence independently reviewed")
@@ -37,7 +37,7 @@ def approval_fixture(tmp_path, monkeypatch, *, legacy=True, answer="1", original
                 receipt = context["prototype_approval"]
                 assert receipt["status"] == "approved" and receipt["human"]["decision"] == "approve"
                 assert "待人工批准" in (workspace / "DESIGN.md").read_text()
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     workflow = engine(tmp_path, Agent())
     rid = workflow.store.admit("ui", {})["id"]
@@ -202,13 +202,67 @@ async def test_recover_old_task_preserves_completed_work_counters_and_full_reque
     assert recovery["pending"] == pending and recovery["recovered"]
     assert len(browser_calls) == 1 and len(contexts) == 1
     assert not workflow.store.pending(rid)
+    original_invocation = workflow.store.get(rid, "invocation/develop/task/T1")
+    async def no_legacy(*args, **kwargs):
+        pytest.fail("A new reassessment author must use direct editing")
+    def no_apply(*args, **kwargs):
+        pytest.fail("New approval reassessment cannot apply JSON file changes")
+    monkeypatch.setattr(workflow, "_legacy_task", no_legacy)
+    monkeypatch.setattr("auto_agents_2.engine.apply_prepared", no_apply)
     await workflow._task(rid, proposal.tasks[0], base, proposal, {"specification": {"frontend": True}})
     task_contexts = [c for s, c in contexts if s == "implement" or c.get("review_kind") != "prototype"]
     assert len(task_contexts) >= 2
     assert all(c["prototype_approval"]["human"]["decision"] == "approve" for c in task_contexts)
     assert task_contexts[0]["feedback"]["controller_approval_recheck"]["previous_request"]["replan_reason"] == pending["reason"]
     assert workflow.store.get(rid, "develop/task/T1")["commit"]
+    assert workflow.store.get(rid, "develop/task/T1")["output_protocol"] == "workspace-files-v1"
+    assert workflow.store.get(rid, "invocation/develop/task/T1") == original_invocation
     assert workflow.store.get(rid, "rounds/T1") == rounds
+
+
+@pytest.mark.parametrize("damage", ["receipt", "invocation", "workspace", "source", "consent", "task", "round"])
+async def test_approval_reassessment_rejects_drift_before_new_author(tmp_path, monkeypatch, damage):
+    from auto_agents_2.faults import StateConflict
+    workflow, rid, proposal, base, _, work, _, contexts, _ = blocked_approval_workflow(tmp_path, monkeypatch)
+    assert await workflow._refresh_legacy_approval_context(rid)
+    task = proposal.tasks[0]
+    recovery_key = "candidate/approval-recovery/T1/p0"
+    record = workflow.store.get(rid, recovery_key)
+    if damage == "receipt":
+        record["recovered"] = False
+    elif damage == "invocation":
+        record["invocation"] = {**record["invocation"], "identity": "EXAMPLE_UNRELATED_CALL"}
+    elif damage == "workspace":
+        record["workspace"] = str(work.parent / "unrelated-p0")
+    elif damage == "source":
+        (work / "preserved-user-edit.txt").write_text("Preserve this change")
+    elif damage == "consent":
+        workflow.store.supersede_questions(rid, "prototype-approval", include_answered=True)
+    elif damage == "task":
+        task = task.model_copy(update={"allowed_paths": ["unrelated.py"]})
+    else:
+        import json
+
+        from auto_agents_2.state_codec import put_wire_db
+        # Ordinary checkpoints correctly prevent counter rollback. Inject a
+        # genuinely corrupted historical record below that monotonic boundary.
+        with workflow.store.connect() as db:
+            put_wire_db(db, rid, "rounds/T1", json.dumps({"round": 0, "stalled": 0, "failure": ""}))
+        assert workflow.store.get(rid, "rounds/T1")["round"] == 0
+    workflow.store.checkpoint(rid, recovery_key, record)
+    calls = len(contexts)
+    old_invocation = workflow.store.get(rid, "invocation/develop/task/T1")
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Drifted approval recovery must not dispatch any new or legacy author")
+    monkeypatch.setattr(workflow.authoring, "generate", forbidden)
+    monkeypatch.setattr(workflow, "_legacy_task", forbidden)
+    with pytest.raises(StateConflict):
+        await workflow._task(rid, task, base, proposal, {"specification": {"frontend": True}})
+    assert len(contexts) == calls and workflow.store.get(rid, "invocation/develop/task/T1") == old_invocation
+    assert workflow.store.get(rid, "develop/done") == ["accepted-task"]
+    assert workflow.store.get(rid, "candidate/approval-recovery/T1/p0") == record
+    if damage == "source":
+        assert (work / "preserved-user-edit.txt").read_text() == "Preserve this change"
 
 
 @pytest.mark.parametrize("condition", ["missing_consent", "changed_prototype", "unrelated", "new_context", "applied"])
@@ -265,10 +319,11 @@ async def test_new_model_replan_after_receipt_is_not_suppressed(tmp_path, monkey
     async def still_blocked(*args, **kwargs):
         return ImplementationResult(summary="Real design issue", changes=[], replan_stage="prototype", replan_reason="Still needs redesign")
 
-    workflow.agent.invoke = still_blocked
+    workflow.agent._respond = still_blocked
     with pytest.raises(RecoveryNeeded) as raised:
         await workflow._task(rid, proposal.tasks[0], base, proposal, {"specification": {"frontend": True}})
-    assert raised.value.failure.proposal["replan_reason"] == "Still needs redesign"
+    assert raised.value.failure.proposal["recovery_request"]["reason"] == "Still needs redesign"
+    assert raised.value.failure.proposal["recovery_request"]["suggested_action"] == "prototype"
     pending = workflow.store.prepare_replan(rid, "prototype", "Still needs redesign")
     assert not await workflow._refresh_legacy_approval_context(rid)
     assert workflow.store.get(rid, "replanning/pending") == pending

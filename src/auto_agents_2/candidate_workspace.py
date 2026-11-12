@@ -55,7 +55,7 @@ def scoped_source_manifest(root):
 
 @contextmanager
 def execution_scope(binding, candidates):
-    data = candidates.record(binding.candidate)
+    data = candidates.execution_state(binding.candidate)
     token = _execution_scope.set(binding)
     try:
         with source_identity_scope(binding.candidate, data["spec"]["sensitive_paths"], data["placeholders"]):
@@ -112,9 +112,8 @@ def require_execution_access(workspace, state_root=None):
         raise PolicyViolation("Formal candidate execution requires its explicit execution binding")
     from .store import Store
     candidates = CandidateWorkspace(Store(state_root.parent), None)
-    data = candidates.record(binding.candidate)
-    if (data.get("execution_gate") != binding.gate or candidates.artifacts.json(binding.gate).get("seal") != binding.seal
-            or data["status"] not in {"EXECUTION_AUTHORIZED", "VALIDATION_READY", "VERIFIED"}):
+    data = candidates.execution_state(binding.candidate)
+    if data.get("execution_gate") != binding.gate or candidates.artifacts.json(binding.gate).get("seal") != binding.seal:
         raise StateConflict("Candidate execution gate is unavailable or stale")
     if data.get("pending_derivation"):
         if not generation_outputs():
@@ -751,10 +750,20 @@ class CandidateWorkspace:
         self.verify_seal(ref, ref.seal)
         return data["runtime_mounts"]
 
-    def execution_binding(self, ref, commands, *, mounts=None, environment=None):
+    def execution_state(self, ref):
+        """Inspection may revisit accepted bytes; it cannot reopen source mutation."""
         data = self.record(ref)
-        if data["status"] not in {"EXECUTION_AUTHORIZED", "VALIDATION_READY", "VERIFIED"}:
+        if data["status"] in {"ACCEPTED", "COMMITTED", "INTEGRATED"}:
+            receipt = AcceptanceReceipt.model_validate(self.artifacts.json(data.get("acceptance", {})))
+            if (receipt.candidate != ref.id or receipt.seal != ref.seal
+                    or receipt.spec_hash != digest(data["spec"]) or receipt.gates != data.get("gates")):
+                raise StateConflict("Accepted candidate execution lost its exact immutable acceptance")
+        elif data["status"] not in {"EXECUTION_AUTHORIZED", "VALIDATION_READY", "VERIFIED"}:
             raise StateConflict("Candidate is not authorized for formal execution")
+        return data
+
+    def execution_binding(self, ref, commands, *, mounts=None, environment=None):
+        data = self.execution_state(ref)
         seal = self.verify_seal(ref, ref.seal)
         gate = data.get("execution_gate")
         if not gate or self.artifacts.json(gate).get("seal") != ref.seal:
@@ -788,6 +797,8 @@ class CandidateWorkspace:
 
     def begin_derivation(self, ref, *, generator, version, outputs, execution=False):
         data = self.record(ref)
+        if data.get("acceptance"):
+            raise StateConflict("Accepted source is immutable; source generation requires a new candidate")
         self.verify_seal(ref, ref.seal)
         if data.get("pending_derivation"):
             raise StateConflict("An unfinished derivation must be reconciled before another generator")

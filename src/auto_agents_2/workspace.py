@@ -519,11 +519,26 @@ class WorkspaceManager:
                             raise StateConflict("Stage source preimage changed before handoff")
             git(target, "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
                 "merge", "--ff-only", "--no-edit", commit)
-        if git(target, "rev-parse", "HEAD") != commit or git(target, "rev-parse", "HEAD^{tree}") != intent["tree"]:
+        self.verify_stage_checkout(target, intent, seal)
+        data.update(status="INTEGRATED", handoff_receipt={**intent, "status": "completed"})
+        candidates._save(ref, data)
+        return commit
+
+    @staticmethod
+    def verify_stage_checkout(target, intent, seal):
+        """Read-only handoff check, including the consumer publication boundary."""
+        from .safe_files import directory_fd, regular_file
+        if (str(target) != intent["target"] or git(target, "rev-parse", "HEAD") != intent["commit"]
+                or git(target, "rev-parse", "HEAD^{tree}") != intent["tree"]):
             raise StateConflict("Stage handoff Git result differs from its fixed intent")
         # Check real checkout bytes and mode, not merely tree identity. This does
         # not read inherited secret bodies or copy source into the checkout.
         for name, entry in seal.entries.items():
+            if entry["kind"] == "directory":
+                with directory_fd(target / name) as directory:
+                    if stat.S_IMODE(os.fstat(directory).st_mode) != entry["mode"]:
+                        raise StateConflict("Stage checkout directory mode differs from the accepted source")
+                continue
             if entry["kind"] != "file":
                 continue
             path = target / name
@@ -533,9 +548,6 @@ class WorkspaceManager:
                     raise StateConflict("Stage checkout bytes or mode differ from the accepted source")
         if git(target, "status", "--porcelain", "--untracked-files=all"):
             raise StateConflict("Stage checkout changed during handoff verification")
-        data.update(status="INTEGRATED", handoff_receipt={**intent, "status": "completed"})
-        candidates._save(ref, data)
-        return commit
 
     def initialize(self):
         try:

@@ -6,6 +6,7 @@ from test_workflow import engine
 
 from auto_agents_2.models import Change, DocumentResult, IntakeResult
 from auto_agents_2.providers import ProviderRouter
+from auto_agents_2.sandbox import SandboxRunner
 from auto_agents_2.util import digest, write_json
 from auto_agents_2.workspace import git
 
@@ -16,6 +17,8 @@ def fixture(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     workflow = engine(project, None)
+    workflow.sandbox = SandboxRunner(workflow.store.root)
+    workflow.authoring.agent.sandbox = workflow.sandbox
     page = project / PAGE
     page.parent.mkdir(parents=True)
     page.write_text("CURRENT_PAGE_MARKER")
@@ -36,6 +39,9 @@ if args == ["--version"]:
     print("fixture-cli 1")
     sys.exit(0)
 wire = sys.stdin.read()
+if '<request_file>' in wire:
+    entry = json.loads(wire.split('<request_file>\n')[1].split('\n</request_file>')[0])
+    wire = pathlib.Path(entry['path']).read_text()
 schema = json.loads(pathlib.Path(args[args.index("--output-schema") + 1]).read_text())
 context = json.loads(wire.split("<context>\n", 1)[1].split("\n</context>", 1)[0])
 if "text_token" in schema["properties"]:
@@ -51,6 +57,14 @@ else:
         workspace = pathlib.Path(args[args.index("-C") + 1])
         assert (workspace / "design/prototypes/task/index.html").read_text() == "CURRENT_PAGE_MARKER"
     result = RESPONSE
+    if context.get("workspace_authoring"):
+        assert args[args.index("-s") + 1] == "workspace-write"
+        workspace = pathlib.Path(args[args.index("-C") + 1])
+        (workspace / "design/prototypes/task/index.html").write_text("REVISED_PAGE_MARKER")
+        report = workspace / "docs/aa2/prototype.md"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(RESPONSE["document"])
+        result = {key: value for key, value in RESPONSE.items() if key in schema["properties"]}
     print(json.dumps({"type": "thread.started", "thread_id": "fixture-prototype-thread"}), flush=True)
 pathlib.Path(args[args.index("-o") + 1]).write_text(json.dumps(result))
 print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}), flush=True)
@@ -80,8 +94,10 @@ def author_starts(store, rid):
 async def test_new_prototype_avoids_old_session_and_preserves_feedback_cache_and_gates(tmp_path, monkeypatch, interrupt_after_response):
     workflow, project, rid, spec = fixture(tmp_path)
     store = workflow.store
+    # Seed a previous logical operation's native session, not a resumable
+    # current legacy invocation. Current old wire results require exact inputs.
     await workflow.agent.invoke("prototype", {"feedback": {"round": "seed"}},
-                                DocumentResult, project, rid, "prototype")
+                                DocumentResult, project, rid, "prototype/previous-session")
     feedback = store.request(rid, "prototype-feedback", "Requested revision", digest("previous prototype"))
     store.answer(feedback["id"], "LATEST_FEEDBACK: simplify the current prototype")
     store.update(rid, replans=12)
@@ -90,19 +106,23 @@ async def test_new_prototype_avoids_old_session_and_preserves_feedback_cache_and
     context = {"specification": spec.model_dump(), "project": workflow.contexts.build(project),
                "feedback": {"reason": "LATEST_FEEDBACK: simplify the current prototype"}}
 
-    class BrowserReached(Exception):
-        pass
+    from auto_agents_2.candidate_workspace import current_execution
+    from auto_agents_2.engine import Replan
 
-    async def browser(*args):
-        assert (project / PAGE).read_text() == "REVISED_PAGE_MARKER"
-        raise BrowserReached()
+    async def browser(run, work, document):
+        assert current_execution().candidate.source == str(work)
+        assert work != project and (work / PAGE).read_text() == "REVISED_PAGE_MARKER"
+        assert (project / PAGE).read_text() == "CURRENT_PAGE_MARKER"
+        return {"error": "Fixture browser boundary", "results": [], "version": workflow.browser_check_version(),
+                "source_hash": workflow._prototype_hash(work),
+                "actions_hash": digest(document.model_dump()["browser_actions"])}
 
     workflow._prototype_browser_report = browser
     if interrupt_after_response:
         checkpoint = store.checkpoint
 
         def stop_before_pending(run_id, key, data):
-            if key == "prototype/pending":
+            if key == "prototype/pending" and data.get("document"):
                 raise asyncio.CancelledError()
             return checkpoint(run_id, key, data)
 
@@ -110,11 +130,11 @@ async def test_new_prototype_avoids_old_session_and_preserves_feedback_cache_and
             patch.setattr(store, "checkpoint", stop_before_pending)
             with pytest.raises(asyncio.CancelledError):
                 await workflow._prepare_prototype(rid, project, spec, spec.model_dump(), context, "UI")
-        assert store.get(rid, "prototype/pending") is None
-        assert store.get(rid, "invocation/prototype")["result"]["files"]
+        assert not store.get(rid, "prototype/pending").get("document")
+        assert "files" not in store.get(rid, "invocation/prototype/workspace/1")["result"]
         assert (project / PAGE).read_text() == "CURRENT_PAGE_MARKER"
 
-    with pytest.raises(BrowserReached):
+    with pytest.raises(Replan, match="Fixture browser boundary"):
         await workflow._prepare_prototype(rid, project, spec, spec.model_dump(), context, "UI")
     starts = author_starts(store, rid)
     assert len(starts) == 2  # prior round plus one new proposal, including interrupted receipt recovery
@@ -123,7 +143,7 @@ async def test_new_prototype_avoids_old_session_and_preserves_feedback_cache_and
 
     # Restart after application reuses the saved candidate and still needs browser/review/human approval.
     workflow.agent = ProviderRouter(workflow.config, store, workflow.sandbox)
-    with pytest.raises(BrowserReached):
+    with pytest.raises(Replan, match="Fixture browser boundary"):
         await workflow._prepare_prototype(rid, project, spec, spec.model_dump(), context, "UI")
     assert author_starts(store, rid) == starts
     assert store.get(rid, "infra/prototype/codex") == budget

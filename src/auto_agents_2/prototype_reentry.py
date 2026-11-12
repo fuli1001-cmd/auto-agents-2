@@ -185,6 +185,9 @@ class PrototypeReentry:
 
     def _candidate(self, key, history, reviews):
         records = history.get("checkpoints", {})
+        pending = records.get("prototype/pending", {})
+        if pending.get("output_protocol") == "workspace-files-v1":
+            return self._workspace_candidate(key, history, reviews)
         invocation = records.get("invocation/prototype", {})
         raw = invocation.get("result")
         document = self._document(history)
@@ -212,6 +215,40 @@ class PrototypeReentry:
                              "scope": "Historical model proposal only. Read the full fields; never replay its files."},
                 "review": self._review(history, reviews), "human_binding_matches": False}
 
+    def _workspace_candidate(self, key, history, reviews):
+        from .candidate_workspace import CandidateRef
+        from .models import DocumentMetadata
+        pending = history["checkpoints"]["prototype/pending"]
+        spec, document = pending["spec"], pending["document"]
+        ref = CandidateRef.model_validate(pending["candidate"])
+        saved = self.store.get(ref.run, "authoring/" + digest([spec["operation"], spec["generation"]]), {})
+        operation = spec["operation"] + "/workspace/" + str(spec["generation"])
+        invocation = history["checkpoints"].get("invocation/" + operation, {})
+        raw = invocation.get("result")
+        if (saved.get("status") != "sealed" or saved.get("candidate") != ref.model_dump()
+                or saved.get("metadata") != raw or invocation.get("workspace_access") != digest(saved.get("access"))
+                or not invocation.get("identity") or not invocation.get("artifact")
+                or self.artifacts.json(invocation["artifact"]) != raw):
+            raise StateConflict("Retained prototype candidate lost its exact metadata author receipt")
+        self.engine.authoring.candidates.verify_seal(ref, ref.seal)
+        normalized = DocumentMetadata.model_validate(document).model_dump()
+        original = DocumentMetadata.model_validate(raw).model_dump()
+        if any(normalized.get(k) != original.get(k) for k in normalized.keys() | original.keys()
+               if k not in {"output_protocol", "document_refs"}):
+            raise StateConflict("Retained prototype metadata differs from its original author")
+        for reference in normalized.get("document_refs", []):
+            if reference["seal"] != ref.seal:
+                raise StateConflict("Retained prototype document belongs to another source generation")
+            self.engine.authority.document_text(reference)
+        return {"checkpoint": key, "history_hash": digest(history),
+                "invocation": {"identity": invocation["identity"], "proposal": invocation["artifact"]},
+                "candidate": ref.model_dump(), "source": history["pending"].get("correction_source", {}),
+                "reason": history["pending"].get("reason", ""), "proposal_hash": digest(document),
+                "proposal": {"artifact": self.artifacts.put(document, "prototype-reentry-proposal"),
+                             "required_read": True,
+                             "scope": "Historical metadata and exact sealed document references; never replay source files."},
+                "review": self._review(history, reviews), "human_binding_matches": False}
+
     def _consent(self, rid, work, approval, document):
         actions = document.get("browser_actions", [])
         human = approval.get("human", {})
@@ -233,7 +270,7 @@ class PrototypeReentry:
         return {"human_binding_matches": matches, "consent": {"question": question, "proof": human,
                 "approval_hash": digest(approval)}, "current_binding": binding}
 
-    def context(self, rid, work, *, include_decision=False):
+    def context(self, rid, work, *, include_decision=False, transition_work=None):
         generation = self.store.run(rid)["data"].get("replans", 0) - 1
         feedback = self.store.get(rid, "replan_feedback", {})
         key = f"recovery/gate-history/{generation}"
@@ -242,7 +279,7 @@ class PrototypeReentry:
             return {}
         base = {"version": 1, "current_source_hash": tree_hash(work),
                 "current_automatic_gates": "not_evaluated", "candidates": []}
-        if not self._transition(rid, work, latest, generation, feedback):
+        if not self._transition(rid, transition_work or work, latest, generation, feedback):
             return {**base, "status": "unverified_transition"}
         with self.store.connect() as db:
             histories = [(r["key"], json.loads(r["data"])) for r in checkpoint_query_db(db, "SELECT key,slot_order AS data FROM checkpoint_records WHERE run_id=? AND key LIKE 'recovery/gate-history/%'", (rid,), wire_index=1)]

@@ -3,7 +3,6 @@ import copy
 import json
 
 import pytest
-
 from test_decisions import ApprovingAgent
 from test_prototype_approvals import approval_fixture
 from test_prototype_reentry_context import AuthorInspected, proposal
@@ -31,6 +30,7 @@ async def completed(tmp_path, monkeypatch):
             return await super().invoke(stage, context, *args, **kwargs)
 
     workflow.agent = DecisionAgent()
+    workflow.agent.direct_engine = workflow
     authorize = workflow.recovery_policy.authorize
 
     async def forced(*args, **kwargs):
@@ -72,7 +72,7 @@ async def test_bound_reason_reaches_actual_author_and_ordinary_compiler(tmp_path
     assert workflow.store.get(rid, "replan_feedback") == before
 
     class Author(ApprovingAgent):
-        async def invoke(self, stage, context, *args, **kwargs):
+        async def _respond(self, stage, context, *args, **kwargs):
             assert stage == "prototype"
             assert context["feedback"] == before
             assert context["controller_prototype_reentry"]["decision_feedback"] == explanation
@@ -99,6 +99,7 @@ async def test_bound_reason_reaches_actual_author_and_ordinary_compiler(tmp_path
             raise AuthorInspected()
 
     workflow.agent = Author()
+    workflow.agent.direct_engine = workflow
     with pytest.raises(AuthorInspected):
         await workflow._invoke("prototype", {"feedback": before}, DocumentResult, tmp_path, rid, "prototype")
     assert workflow.store.get(rid, "replan_feedback") == before

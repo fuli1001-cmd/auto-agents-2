@@ -11,7 +11,7 @@ from prototype_review_fixtures import prototype_verdict
 from test_decisions import ApprovingAgent
 from test_prototype_recovery import prototype_fixture
 from test_workflow import engine, fixture_host_volume
-from visual_design_fixtures import acquired_source, visual_brief
+from visual_design_fixtures import visual_brief
 
 from auto_agents_2.config import ConfigStore
 from auto_agents_2.engine import Replan
@@ -148,12 +148,55 @@ async def test_deferred_human_gate_retains_full_automation_check(tmp_path, monke
     assert workflow.store.get(rid, "prototype_approval") is None
 
 
+async def test_persisted_legacy_comparison_keeps_workspace_receipt_and_no_approval(tmp_path, monkeypatch):
+    from auto_agents_2.design import PROTOTYPE_BROWSER_VERSION
+    workflow, rid, document, _, calls = prototype_fixture(tmp_path, monkeypatch)
+    cfg, agy = provider_configs(tmp_path)
+    spec = IntakeResult(summary="Historical UI", document="Retained requirements", frontend=True)
+    captured = {"artifact": workflow.artifacts.put("Retained requirements", "requirements")}
+    inputs = {"capture": captured, "clarify": spec.model_dump(),
+              "provider_research": DocumentResult(summary="Historical research", document="Retained report").model_dump()}
+    source = {"version": 1, "checkpoints": inputs, "design_candidates": [],
+              "configuration_hash": digest(cfg.model_dump(mode="json")), "agy_configuration_hash": digest(agy)}
+    source["input_hash"] = digest(source)
+    invocation = {"identity": "EXAMPLE_HISTORICAL_INVOCATION", "result": document.model_dump(),
+                  "artifact": workflow.artifacts.put(document.model_dump(), "prototype")}
+    pending = {"identity": digest([spec.model_dump(), workflow.store.get(rid, "baseline"), None]),
+               "document": document.model_dump(), "design_candidates": [],
+               "question_refresh_version": PROTOTYPE_BROWSER_VERSION, "ui_design_version": 0}
+    workflow.store.checkpoints(rid, {**inputs, "comparison/input": source,
+        "prototype/pending": pending, "invocation/prototype": invocation})
+    current = ComparisonEngine(tmp_path, "codex", agy, agent=workflow.agent, sandbox=workflow.sandbox)
+    current.storage = workflow.storage
+    current._ensure_browser = workflow._ensure_browser
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("Historical comparison cannot ask for consent or enter delivery")
+    current.question_handler = forbidden
+    monkeypatch.setattr(current.delivery, "finish", forbidden)
+    monkeypatch.setattr(current, "_candidate_design", forbidden)
+    monkeypatch.setattr(current, "_candidate_plan", forbidden)
+    async def no_new_author(*args, **kwargs):
+        raise AssertionError("Exact historical comparison must not invoke a new author")
+    monkeypatch.setattr(current.authoring, "generate", no_new_author)
+    before = copy.deepcopy(invocation)
+    result = await current._execute(rid)
+    ready = current.store.get(rid, "comparison/result")
+    work = current.store.root / "worktrees" / rid / "integration"
+    assert result["status"] == "PAUSED" and result["stage"] == "prototype"
+    assert ready["workspace"] == str(work) and ready["generation_receipt"] == before
+    assert current.store.get(rid, "invocation/prototype") == before
+    assert calls == ["browser", "review"]
+    assert (work / "design/prototypes/task/index.html").is_file()
+    assert all(current.store.get(rid, key) is None for key in ("prototype", "prototype_approval", "design", "plan", "delivery/journal"))
+    assert not any(q["key"] == "prototype-approval" for q in current.store.pending(rid))
+
+
 class ComparisonAgent(ApprovingAgent):
     def __init__(self, label="source"):
         super().__init__()
         self.label, self.observed = label, []
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         self.observed.append((stage, context))
         if stage == "clarify":
             return IntakeResult(summary="Task UI", document="Create a simple task interface.", frontend=True,
@@ -174,10 +217,18 @@ class ComparisonAgent(ApprovingAgent):
             return prototype_verdict(context)
         if context.get("review_kind") == "research":
             return authority_review(context)
-        return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh=fresh)
+        return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh=fresh)
 
 
 async def shared_source(tmp_path, monkeypatch):
+    from test_research_document_ledger import capture
+
+    from auto_agents_2.models import ReviewResult
+    from auto_agents_2.prototype_contract import prototype_context
+    from auto_agents_2.research_acquisition import ResearchAcquisitionRecovery
+    from auto_agents_2.review_authority import VERSION as authority_version
+    from auto_agents_2.util import file_lock
+    from auto_agents_2.visual_design import UIDesign
     project = tmp_path / "shared"
     project.mkdir()
     workflow = engine(project, ComparisonAgent())
@@ -185,15 +236,42 @@ async def shared_source(tmp_path, monkeypatch):
     (project / "requirements.md").write_text("Create a simple task-focused Chinese interface.\n")
     git(project, "add", "requirements.md")
     git(project, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "requirements")
-    async def retrieve(service, sources):
-        return [{**acquired_source(service.artifacts, url=source.url), **source.model_dump()} for source in sources]
-    monkeypatch.setattr(ResearchService, "verify", retrieve)
-    result = await workflow.start(str(project / "requirements.md"), stop_after="provider_research")
-    assert result["status"] == "PAUSED"
-    source = frozen_input(project, result["id"])
+    # This temporary importer is for already persisted historical contracts.
+    # Seed genuine old JSON and owned evidence, not metadata with its marker removed.
+    rid = workflow.store.admit(str(project / "requirements.md"), cfg.model_dump(mode="json"))["id"]
+    raw = workflow.artifacts.put((project / "requirements.md").read_text(), "original-input")
+    spec = IntakeResult(summary="Task UI", document="Create a simple task interface.", frontend=True,
+        prototype_paths=["design/prototypes/**", "DESIGN.md"], visual_brief=visual_brief(update="required"),
+        requirements=[Requirement(id="R1", description="Task UI", acceptance=["Show the task"])],
+        coverage=[Coverage(requirement_id="R1", status="changed", rationale="New blank project")])
+    document = DocumentResult(summary="research", document="Retained fixture fact",
+        sources=[SourceEvidence(url="https://fixture.invalid/reference", claim="Retained fixture fact")])
+    ref = workflow.artifacts.put(document.model_dump(), "provider_research")
+    workflow.store.checkpoints(rid, {"capture": {"artifact": raw, "hash": raw["hash"]},
+        "clarify": spec.model_dump(), "baseline": git(project, "rev-parse", "HEAD"), "authority/protocol": authority_version,
+        "candidate/provider_research": {"document": document.model_dump()},
+        "invocation/provider_research": {"identity": digest(document.model_dump()), "result": document.model_dump(), "artifact": ref}})
+    workflow.store.checkpoints(rid, UIDesign(workflow.store, workflow.artifacts).brief_updates(
+        rid, spec.model_dump(), prototype_context(workflow, rid)["prototype_requirement_source"]))
+    async def retrieve(service, url):
+        return capture(service.artifacts, url, "Retained fixture fact")
+    monkeypatch.setattr(ResearchService, "capture", retrieve)
+    acquisition = ResearchAcquisitionRecovery(workflow)
+    service = workflow._research_service(rid)
+    service.ledger = acquisition.begin(rid, document, acquisition.dispatch_binding(rid, document))
+    retrieved = await service.verify(document.sources)
+    review = await workflow._invoke("review", {"review_kind": "research", "research": document.model_dump(),
+        "retrieved_sources": retrieved}, ReviewResult, project, rid, "historical-research-review", fresh=True)
+    stage = {**document.model_dump(), "verified_sources": [{k: v for k, v in row.items() if k != "excerpt"} for row in retrieved]}
+    workflow.store.checkpoints(rid, {"provider_research": stage,
+        **workflow.authority.acceptance(rid, "provider_research", stage, review),
+        **acquisition.acceptance(rid, document.model_dump(), review, retrieved)})
+    with file_lock(workflow.store.root / "controller.lock", blocking=False):
+        workflow.store.update(rid, status="PAUSED", stage="provider_research")
+    source = frozen_input(project, rid)
     source.update(design_candidates=[], configuration_hash=digest(cfg.model_dump(mode="json")), agy_configuration_hash=digest(agy))
     source["input_hash"] = digest(source)
-    return workflow, result["id"], source, cfg, agy
+    return workflow, rid, source, cfg, agy
 
 
 async def test_both_arms_import_one_input_run_normally_and_never_approve(tmp_path, monkeypatch):
@@ -206,6 +284,7 @@ async def test_both_arms_import_one_input_run_normally_and_never_approve(tmp_pat
         agent = ComparisonAgent(arm)
         current = ComparisonEngine(project, arm, agy, agent=agent,
             sandbox=SandboxRunner(project / ".aa2", _test_unconfined=True))
+        agent.direct_engine = current
         current.storage = StorageMonitor(current.store.root, backing_volume_reader=fixture_host_volume)
         async def preflight():
             return {"ok": True, "fixture": True}
@@ -256,6 +335,17 @@ async def test_import_rejects_corrupt_source_and_changed_manifest(tmp_path, monk
     with pytest.raises(StateConflict, match="bytes changed"):
         initialize_arm(tmp_path / "damaged", "codex", source, cfg)
     assert parent.store.run(rid)["status"] == "PAUSED"
+
+
+async def test_importer_does_not_strip_new_contract_protocol(tmp_path, monkeypatch):
+    from auto_agents_2.models import IntakeMetadata
+    parent, rid, _, _, _ = await shared_source(tmp_path, monkeypatch)
+    metadata = IntakeMetadata(summary="New protocol needs its owned source", output_protocol="workspace-files-v1").model_dump()
+    parent.store.checkpoint(rid, "clarify", metadata)
+    before = parent.store.events()
+    with pytest.raises(StateConflict, match="owned source import"):
+        frozen_input(parent.project, rid)
+    assert parent.store.get(rid, "clarify") == metadata and parent.store.events() == before
 
 
 async def test_configuration_drift_and_downstream_reentry_are_preserved(tmp_path, monkeypatch):

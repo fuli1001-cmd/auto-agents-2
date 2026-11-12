@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from .faults import StateConflict
 from .issues import IssueLedger
-from .models import DocumentResult, ReviewResult
+from .models import ReviewResult, parse_document
 from .prototype_review import PrototypeReview, review_valid
 from .recovery import FailureRecord
 from .util import digest
@@ -11,6 +11,20 @@ from .workspace import tree_hash
 
 
 async def recheck_prototype(engine, rid, work, permit_key, failure):
+    prototype = engine.store.get(rid, "prototype", {})
+    if prototype.get("output_protocol") == "workspace-files-v1":
+        from pathlib import Path
+
+        from .candidate_prototype import CandidatePrototype
+        from .candidate_workspace import execution_scope
+        ref = CandidatePrototype(engine).accepted_source(rid, work, prototype)
+        with execution_scope(engine.authoring.candidates.execution_binding(ref, []), engine.authoring.candidates):
+            return await _recheck_prototype(engine, rid, work, permit_key, failure,
+                                            observation_work=Path(ref.source), candidate=ref)
+    return await _recheck_prototype(engine, rid, work, permit_key, failure, observation_work=work)
+
+
+async def _recheck_prototype(engine, rid, work, permit_key, failure, *, observation_work, candidate=None):
     store, approvals = engine.store, engine.approvals
     permit = store.get(rid, permit_key, {})
     binding = permit.get("prototype_binding")
@@ -22,10 +36,14 @@ async def recheck_prototype(engine, rid, work, permit_key, failure):
                 or digest(store.get(rid, "plan")) != permit["plan_hash"]
                 or (store.get(rid, "delivery/journal") or {}).get("publication_started")):
             raise StateConflict("Prototype recheck inputs or human consent changed; preserve the candidate and evidence")
+        if candidate is not None:
+            from .candidate_prototype import CandidatePrototype
+            if CandidatePrototype(engine).accepted_source(rid, work, store.get(rid, "prototype")) != candidate:
+                raise StateConflict("Prototype recheck changed its original accepted source")
 
     require_binding()
     prototype = store.get(rid, "prototype")
-    document = DocumentResult.model_validate({k: v for k, v in prototype.items() if k in DocumentResult.model_fields})
+    document = parse_document(prototype)
     actions = [a.model_dump() for a in document.browser_actions]
     saved = store.get(rid, key)
     if saved is None:
@@ -36,7 +54,7 @@ async def recheck_prototype(engine, rid, work, permit_key, failure):
     if saved["binding"] != binding or saved["source_hash"] != permit["source_hash"]:
         raise StateConflict("Prototype recheck journal no longer matches its permit")
     if "report" not in saved:
-        report = await engine._prototype_browser_report(rid, work, document)
+        report = await engine._prototype_browser_report(rid, observation_work, document)
         require_binding()
         saved["report"] = engine.artifacts.put(report, "prototype-browser")
         store.checkpoint(rid, key, saved)
@@ -62,9 +80,13 @@ async def recheck_prototype(engine, rid, work, permit_key, failure):
             "instruction": "Inspect the fresh images and executed actions against all original prototype findings "
                            "and the task's prototype prerequisite. Human consent is unchanged; production evidence "
                            "cannot resolve prototype findings. Retain every unresolved concern."},
-        "project": engine.contexts.build(work)}
+        "project": engine.contexts.build(observation_work)}
     if not report["error"] and "review" not in saved:
-        review = await engine._invoke("review", context, ReviewResult, work, rid, key + "/review", fresh=True)
+        from .candidate_workspace import WorkspaceAccess
+        access = (WorkspaceAccess(mode="read_only", purpose="prototype_review", candidate=candidate, input_seal=candidate.seal)
+                  if candidate is not None else None)
+        review = await engine._invoke("review", context, ReviewResult, observation_work, rid, key + "/review", fresh=True,
+                                     interactive_retry=access is None, workspace_access=access)
         require_binding()
         saved["review"] = review.model_dump()
         store.checkpoint(rid, key, saved)

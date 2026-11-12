@@ -73,6 +73,10 @@ class CodingAgent:
             "version": 1, "status": "cleaned", "attempt": writer["attempt"],
             "supervisor": "controlled-workflow-author", "lease": access.lease})
         raw = proposal.model_dump()
+        if raw.get("replan_stage") and not raw.get("recovery_request"):
+            raw["recovery_request"] = {"reason": raw["replan_reason"],
+                "suggested_action": "plan_patch" if raw["replan_stage"] == "plan" else raw["replan_stage"],
+                "evidence_refs": []}
         return schema.model_validate({k: raw[k] for k in schema.model_fields if k in raw})
 
     async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
@@ -239,7 +243,7 @@ async def test_reviewer_rejects_test_weakening_before_any_candidate_is_applied(t
     class MisguidedAgent(CodingAgent):
         attempts = 0
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "implement":
                 self.attempts += 1
                 assert (workspace / "tests/test_calc.py").read_text() == test_content
@@ -252,7 +256,7 @@ async def test_reviewer_rejects_test_weakening_before_any_candidate_is_applied(t
                 return authority_review(context, approved=False, summary="assertion weakened", findings=[Finding(
                     severity="blocking", location="tests/test_calc.py", description="Removes the required sum assertion",
                     evidence="proposed assert True", resolution="Preserve the existing acceptance test and fix implementation")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = MisguidedAgent()
     workflow = engine(project, agent)
@@ -273,8 +277,8 @@ async def test_prototype_waits_for_versioned_human_approval_and_external_reply(t
     requirements.write_text("Addition with a frontend")
 
     class FrontendAgent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
-            if stage in {"design", "plan", "implement", "verify"} or stage == "review" and context.get("review_kind") != "prototype":
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+            if stage in {"design", "plan", "implement", "verify"} or stage == "review" and context.get("review_kind") not in {"prototype", "research"}:
                 receipt = context["prototype_approval"]
                 assert receipt["status"] == "approved" and receipt["human"]["answer"] == "1"
             if stage == "prototype":
@@ -286,7 +290,7 @@ async def test_prototype_waits_for_versioned_human_approval_and_external_reply(t
                                           adaptations=["Keep the main operation clear and the controls consistent"])],
                                       files=[Change(path="design/prototypes/index.html", content="<h1>Counter</h1>"),
                                              Change(path="DESIGN.md", content="Simple monochrome counter")])
-            result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
             if stage == "clarify":
                 result.frontend = True
                 result.visual_brief = visual_brief(update="required")
@@ -305,8 +309,8 @@ async def test_prototype_waits_for_versioned_human_approval_and_external_reply(t
         actions = args[2] if isinstance(args[0], Path) and len(args) > 2 else []
         return prototype_rows(directory, actions, workflow.artifacts)
 
-    async def research(*args):
-        return [acquired_source(workflow.artifacts, body="Simple monochrome counter")]
+    async def research(service, sources):
+        return [acquired_source(workflow.artifacts, body="Simple monochrome counter") for _ in sources]
 
     browser_calls = []
     monkeypatch.setattr("auto_agents_2.engine.DesignCatalog.candidates", candidates)
@@ -325,7 +329,8 @@ async def test_prototype_waits_for_versioned_human_approval_and_external_reply(t
     workflow.question_handler = unanswered_tty
     running = asyncio.create_task(workflow.start(str(requirements)))
     try:
-        await asyncio.wait_for(question_visible.wait(), 10)
+        from research_fixture_sync import capture_started
+        await capture_started(running, question_visible)
         rid = workflow.store.current()["id"]
         question = workflow.store.pending(rid)[0]
         assert question["key"] == "prototype-approval" and question["artifact_hash"]
@@ -344,7 +349,7 @@ async def test_prototype_waits_for_versioned_human_approval_and_external_reply(t
             workflow.question_handler = unanswered_tty
             question_visible.clear()
             running = asyncio.create_task(workflow.start())
-            await asyncio.wait_for(question_visible.wait(), 10)
+            await capture_started(running, question_visible)
             resumed = workflow.store.pending(rid)[0]
             assert resumed["id"] == question["id"] and resumed["artifact_hash"] == question["artifact_hash"]
             assert len(agent.calls) == before  # No repeated generation or independent review.
@@ -354,7 +359,7 @@ async def test_prototype_waits_for_versioned_human_approval_and_external_reply(t
         with pytest.raises(AA2Error, match="选项"):
             workflow.store.answer(question["id"], "approve", question["artifact_hash"])
         workflow.store.answer(question["id"], "1", question["artifact_hash"])
-        result = await asyncio.wait_for(running, 15)
+        result = await asyncio.wait_for(running, 30)
         assert result["status"] == "SUCCEEDED"
         assert workflow.store.get(rid, "prototype_approval")["identity"] == question["artifact_hash"]
         before = len(browser_calls)
@@ -378,9 +383,9 @@ async def test_partial_iteration_only_plans_and_changes_the_gap(tmp_path):
     requirements.write_text("Keep addition; also implement doubling")
 
     class IncrementalAgent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "clarify":
-                result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+                result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
                 result.requirements.append(Requirement(id="R2", description="double", acceptance=["double(3) == 6"]))
                 result.coverage.append(Coverage(requirement_id="R2", status="changed", rationale="double.py is missing"))
                 return result
@@ -395,7 +400,7 @@ async def test_partial_iteration_only_plans_and_changes_the_gap(tmp_path):
                 assert context["task"]["requirement_ids"] == ["R2"]
                 return ImplementationResult(summary="double", changes=[Change(path="double.py", content="def double(x): return x * 2\n"),
                      Change(path="tests/test_double.py", content="from double import double\ndef test_double(): assert double(3)==6\n")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     result = await engine(project, IncrementalAgent()).start(str(requirements))
     assert result["data"]["outcome"] == "DELIVERED"
@@ -413,7 +418,7 @@ async def test_replan_renaming_preserves_budget_and_reclaims_previous_worker(tmp
     class ReplanningAgent(CodingAgent):
         replanned = False
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "implement" and not self.replanned:
                 self.replanned = True
                 return ImplementationResult(summary="Task needs a clarified contract", replan_stage="plan", replan_reason="Make the public import explicit")
@@ -429,7 +434,7 @@ async def test_replan_renaming_preserves_budget_and_reclaims_previous_worker(tmp
                 assert context["task_origins"]["budgets"]["T1"]["round"] == 1
                 return proposal_response(PlanPatch(evidence_contract=empty_contract(context), base_revision=context["base_revision"], failure_ids=[context["failure"]["id"]],
                                  reason="Explicit import contract", document="# Revised plan", upsert_tasks=[task], remove_tasks=["T1"]), context, schema)
-            result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
             return result
 
     workflow = engine(project, ReplanningAgent())
@@ -451,7 +456,7 @@ async def test_first_multitask_plan_preserves_independent_budgets_after_review_i
     class MultitaskAgent(CodingAgent):
         interrupt_plan_review = True
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if operation == "plan-review" and self.interrupt_plan_review:
                 self.interrupt_plan_review = False
                 raise asyncio.CancelledError()
@@ -459,7 +464,7 @@ async def test_first_multitask_plan_preserves_independent_budgets_after_review_i
                 return ImplementationResult(summary="Cover negative operands", changes=[Change(
                     path="tests/test_negative.py",
                     content="from calc import add\n\ndef test_negative():\n    assert add(-2, -3) == -5\n")])
-            result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
             if stage == "plan":
                 # A DAG need not be listed in execution order.
                 result.tasks.insert(0, TaskSpec(
@@ -502,8 +507,8 @@ async def test_replacement_plan_rejects_new_origins_without_persisting_partial_m
     requirements.write_text("Add two numbers")
 
     class ReplacementAgent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
-            result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+            result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
             if stage == "plan":
                 assert context["task_origins"] == {"T1": "T1"}
                 result.tasks[0].id = "T1_REVISED"

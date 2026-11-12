@@ -1,4 +1,4 @@
-"""Temporary Muyi-only prototype comparison; remove after the comparison.
+"""Temporary isolated prototype comparison; remove after the comparison.
 
 Shared research is imported with its original receipt, never represented as a
 new review. This entry point cannot publish human approval or continue delivery.
@@ -77,6 +77,9 @@ def frozen_input(project, rid):
         if not run or tuple(run) != ("PAUSED", "provider_research"):
             raise StateConflict("Comparison requires the source run's paused research boundary")
         data = {key: source.get(rid, key) for key in INPUT_KEYS}
+        if any("output_protocol" in (data.get(key) or {}) for key in ("clarify", "provider_research")):
+            raise StateConflict("Temporary comparison imports only its historical frozen contracts; "
+                                "workspace document references require an owned source import, not copied metadata")
         accepted = data["authority/accepted/provider_research"] or {}
         authority = WorkflowAuthority(SimpleNamespace(store=source))
         if not authority.accepted(rid, "provider_research", data["provider_research"]):
@@ -272,6 +275,13 @@ class ComparisonEngine(WorkflowEngine):
             self.store.update(rid, status="PAUSED", pause_reason="comparison_shared_input_repair_required")
             return self.store.run(rid)
         pending = self.store.get(rid, "prototype/pending")
+        if pending.get("output_protocol") == "workspace-files-v1":
+            work = Path(pending["candidate"]["source"])
+            generation_receipt = self.store.get(rid, "invocation/prototype/workspace/" + str(pending["spec"]["generation"]))
+        elif "output_protocol" not in pending:
+            generation_receipt = self.store.get(rid, "invocation/prototype")
+        else:
+            raise StateConflict("Unknown persisted prototype output protocol")
         with self.store.connect() as db:
             calls = [json.loads(row[0]) for row in db.execute(
                 "SELECT data FROM events WHERE run_id=? AND kind=? ORDER BY seq", (rid, "agent.started"))]
@@ -281,7 +291,7 @@ class ComparisonEngine(WorkflowEngine):
             "status": "ready_for_user_comparison", "workspace": str(work), "source_hash": tree_hash(work),
             "document": document.model_dump(), "retrieved": retrieved, "review": pending["review"],
             "visuals": pending["visuals"], "browser_version": pending["browser_version"],
-            "generation_receipt": self.store.get(rid, "invocation/prototype")}
+            "generation_receipt": generation_receipt}
         self.store.checkpoint(rid, "comparison/result", result)
         self.store.update(rid, status="PAUSED", stage="prototype", pause_reason="awaiting_user_comparison")
         return self.store.run(rid)

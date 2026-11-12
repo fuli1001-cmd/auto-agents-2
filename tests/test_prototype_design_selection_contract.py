@@ -116,7 +116,7 @@ async def test_each_author_call_refreshes_reference_guidance_despite_saved_gener
     class AuthorInspected(Exception):
         pass
     class Agent:
-        async def invoke(self, stage, context, schema, work, rid, key, fresh=False):
+        async def invoke(self, stage, context, schema, work, rid, key, fresh=False, *, access=None):
             assert stage == "prototype"
             contract = context["controller_prototype_output"]
             assert contract["version"] == 2

@@ -7,7 +7,7 @@ Creating a seal or Git object does not accept the candidate.
 
 ## Implementation boundary
 
-The migration is under development. New clarification, research, task implementation,
+The migration is under development. New clarification, research, prototype, task implementation,
 architecture and initial-plan authoring use the candidate API. Other stage and recovery handlers are still being
 migrated. This development revision is not a deployment or task-resume candidate
 for the completed architecture migration.
@@ -78,12 +78,33 @@ Implemented components:
   Historical JSON quotation interpretation is unchanged. A legacy recovery fixture
   must contain authentic historical records, rather than metadata with its protocol
   marker removed.
+- Prototype generation uses one sealed source for browser observations, independent
+  review and the original content/action-bound human approval. The stage and
+  approval publish together after private Git acceptance and journaled handoff.
+  Publication rechecks submitted answers, specifications, source bytes and checkout
+  modes. A comparison can retain verified observations without human consent,
+  candidate acceptance or downstream publication.
+  The existing temporary comparison importer remains limited to its historical
+  frozen input format; it is not a general cross-project source-candidate importer.
+- Prototype restarts preserve completed writer responses and browser observations.
+  An unknown browser completion blocks replay. Product-question continuations
+  admit only answers to that candidate's exact questions; other answer changes
+  invalidate the request. Authorized reentry can inherit a prior seal and its
+  exact DESIGN synchronization receipt without treating it as semantic approval.
+- Accepted prototype re-observation uses its original candidate source and
+  protection gate. Source generation cannot reopen an accepted candidate. Existing
+  human consent remains reusable only for matching content and ordered actions.
+- Historical no-edit task requests can move to direct authoring after an exact
+  completed approval-recovery receipt is verified against the task, plan, source,
+  original invocation and current consent. This consumes the already reserved
+  task round. Historical applied-source inspection instead requires its existing
+  scoped recovery permit and completed evidence journal; it dispatches no author.
 
 Remaining integration work includes the other production author stage handlers,
 plan-amendment metadata consumers, private execution-file
 input mounts, environment/generator recovery, other stage acceptance and integration
 journals, plan activation, parallel baseline refresh,
-accepted-candidate rechecks, remaining legacy-operation admission, and candidate retirement. These are required migration work,
+accepted-task rechecks, remaining legacy-operation admission, and candidate retirement. These are required migration work,
 not optional follow-up features. The legacy APIs must not serve as a fallback for
 a failed new author operation.
 
@@ -193,3 +214,12 @@ both transport formats through the production task entry; their synthetic
 reviewers are explicitly fixtures, not live-provider approval. Restricted-incident
 selection separately requires the exact persisted task, operation, origin, schema,
 contract and workspace, and rejects a new-protocol task before legacy dispatch.
+
+Prototype checks cover the actual author/browser/reviewer source, human-consent
+pause and restart, acceptance/Git/publication interruptions, exact completed-report
+reconciliation, and concurrent answer, specification, source and checkout-mode
+changes. Historical approval-recovery and retained-inspection cases preserve their
+original requests, counters and consent; refusal cases prohibit author dispatch
+and publication. Existing preview and ordinary recheck paths are tested separately.
+Real Chromium preview evidence uses an already installed matching browser cache;
+it is distinct from controlled rendering fixtures and live-provider smoke.

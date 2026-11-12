@@ -13,6 +13,7 @@ from auto_agents_2.errors import AA2Error
 from auto_agents_2.models import (
     BrowserAction,
     Change,
+    DesignSelection,
     DocumentResult,
     IntakeResult,
     SourceEvidence,
@@ -30,12 +31,14 @@ def prototype_fixture(tmp_path, monkeypatch, *, empty=False):
     calls = []
 
     class Agent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             calls.append(stage)
             if stage == "prototype":
                 assert "controller_feedback" in context
                 return document.model_copy(update={"questions": [], "files": [
-                    Change(path="design/prototypes/index.html", content="<h1>Generated</h1>")]})
+                    Change(path="design/prototypes/index.html", content="<h1>Generated</h1>")],
+                    "design_selection": [DesignSelection(url=URL, rationale="Preserve the fixture's cited style",
+                        adaptations=["Use the retained local typography and hierarchy"])]})
             assert stage == "review" and fresh
             assert (workspace / "design/prototypes").is_dir()
             return prototype_verdict(context, summary="verified")
@@ -85,10 +88,12 @@ async def test_legacy_premature_question_restores_files_checks_and_live_preview(
 
     workflow.question_handler = approve
     spec = IntakeResult(summary="ui", document="UI", frontend=True)
-    returned, _ = await workflow._prepare_prototype(rid, tmp_path, spec, spec.model_dump(), {}, "UI")
+    workflow.store.checkpoint(rid, "clarify", spec.model_dump())
+    work = (workflow.workspaces.allocate(rid, "integration", workflow.store.get(rid, "baseline")) if empty else tmp_path)
+    returned, _ = await workflow._prepare_prototype(rid, work, spec, spec.model_dump(), {}, "UI")
     assert not returned.questions
     assert calls.count("prototype") == int(empty)
-    assert workflow.store.get(rid, "prototype_approval")["hash"] == workflow._prototype_hash(tmp_path)
+    assert workflow.store.get(rid, "prototype_approval")["hash"] == workflow._prototype_hash(work)
     with workflow.store.connect() as db:
         saved = db.execute("SELECT prompt,answer,superseded FROM questions WHERE id=?", (legacy["id"],)).fetchone()
         assert saved[:] == (document.questions[0], None, 1)
@@ -151,13 +156,16 @@ async def test_interrupted_application_recovers_prepared_candidate_without_overw
 async def test_resume_refreshes_legacy_internal_question_with_actual_browser_report(
         tmp_path, monkeypatch, genuine_question, interrupted):
     workflow, rid, original, _, calls = prototype_fixture(tmp_path, monkeypatch)
-    spec = IntakeResult(summary="ui", document="UI", frontend=True)
-    page = tmp_path / "design/prototypes/task/index.html"
+    spec = IntakeResult(summary="ui", document="UI", frontend=True, prototype_paths=["design/prototypes/task/index.html"])
+    work = workflow.workspaces.allocate(rid, "integration", workflow.store.get(rid, "baseline"))
+    page = work / "design/prototypes/task/index.html"
     page.parent.mkdir(parents=True)
     page.write_text("<h1>Preview</h1>")
+    baseline = workflow.workspaces.checkpoint(work, f"refs/aa2/{rid}/fixture", "Historical prototype baseline")
+    workflow.store.checkpoints(rid, {"baseline": baseline, "clarify": spec.model_dump()})
     document = original.model_copy(update={"files": [], "questions": ["界面语言？", "请提供控制器侧浏览器交互检查的实际报告"],
-        "browser_actions": [BrowserAction(route="/index.html", action="expect_visible", selector="h1")]})
-    browser_rows = [{"status": 200, "route": "/index.html", "viewport": width,
+        "browser_actions": [BrowserAction(route="/task/index.html", action="expect_visible", selector="h1")]})
+    browser_rows = [{"status": 200, "errors": [], "route": "/task/index.html", "viewport": width,
                      "actions": [action.model_dump() for action in document.browser_actions]} for width in (1440, 390)]
     for row in browser_rows:
         row["image_artifact"] = workflow.artifacts.put(PNG, "screenshot")
@@ -174,20 +182,25 @@ async def test_resume_refreshes_legacy_internal_question_with_actual_browser_rep
     workflow.store.answer(answered["id"], "中文")
     old = workflow.store.request(rid, "prototype-clarification/1", document.questions[1], digest(document.model_dump()))
 
-    class Agent:
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    class Agent(CodingAgent):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "prototype":
-                if fresh:
+                assert fresh
+                first = context["prototype_answer"][0]["question"] == "界面语言？"
+                if first:
                     assert context["prototype_answer"] == [{"question": "界面语言？", "answer": "中文"}]
                 else:
                     assert context["prototype_answer"] == [{"question": "是否需要导出？", "answer": "需要"}]
                 report = context["controller_browser_report"]
                 assert report["results"] == browser_rows
-                assert report["source_hash"] == workflow._prototype_hash(tmp_path)
-                return document.model_copy(update={"questions": ["是否需要导出？"] if genuine_question and fresh else []})
+                assert report["source_hash"] == workflow._prototype_hash(work)
+                return document.model_copy(update={"questions": ["是否需要导出？"] if genuine_question and first else [],
+                    "design_selection": [DesignSelection(url=URL, rationale="Keep the retained style reference",
+                        adaptations=["Preserve the existing hierarchy"])]})
             return prototype_verdict(context, summary="verified")
 
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
 
     async def approve(question):
         if question["key"].startswith("prototype-clarification/"):
@@ -205,9 +218,9 @@ async def test_resume_refreshes_legacy_internal_question_with_actual_browser_rep
 
         monkeypatch.setattr(workflow.store, "supersede_questions", stop_before_superseding)
         with pytest.raises(asyncio.CancelledError):
-            await workflow._prepare_prototype(rid, tmp_path, spec, spec.model_dump(), {}, "UI")
+            await workflow._prepare_prototype(rid, work, spec, spec.model_dump(), {}, "UI")
         monkeypatch.setattr(workflow.store, "supersede_questions", supersede)
-    await workflow._prepare_prototype(rid, tmp_path, spec, spec.model_dump(), {}, "UI")
+    await workflow._prepare_prototype(rid, work, spec, spec.model_dump(), {}, "UI")
     assert page.read_text() == "<h1>Preview</h1>"
     assert calls.count("browser") == 2
     with workflow.store.connect() as db:

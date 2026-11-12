@@ -48,6 +48,9 @@ def persisted_legacy_task(store, rid, task, saved):
         return False
     if "output_protocol" in saved:
         raise StateConflict("Unknown task author protocol")
+    if (saved.get("candidate") is not None or saved.get("phase") in {"authoring", "sealed", "execution_ready"}
+            or saved.get("previous_evidence", {}).get("output_protocol") == "workspace-files-v1"):
+        raise StateConflict("Retained workspace candidate lost its explicit task protocol; preserve its source and history")
     if saved.get("commit"):
         return True  # Accepted historical evidence remains subject to authority checks.
     operation = "develop/task/" + task.id
@@ -63,6 +66,109 @@ def persisted_legacy_task(store, rid, task, saved):
     if saved.get("patch") is not None:
         raise StateConflict("Prepared legacy task lacks its original proposal; retain it for reconciliation")
     return False
+
+
+def approval_reassessment(engine, rid, task, base, plan, saved):
+    """Admit only the existing no-edit approval-recovery handoff to a new writer."""
+    if saved.get("output_protocol") or "controller_approval_recheck" not in saved.get("feedback", {}):
+        return None
+    from .approvals import APPROVAL_CONTEXT_VERSION
+    from .models import ImplementationResult, parse_plan
+    from .workspace import git, tree_hash
+    store = engine.store
+    generation = store.run(rid)["data"].get("replans", 0)
+    key = f"candidate/approval-recovery/{task.id}/p{generation}"
+    record = store.get(rid, key, {})
+    if not record.get("recovered"):
+        raise StateConflict("Approval reassessment lacks its completed exact recovery receipt")
+    invocation = store.get(rid, "invocation/develop/task/" + task.id, {})
+    proposal = invocation.get("result", {})
+    previous = record.get("task", {})
+    approval = record.get("approval", {})
+    expected = {**previous, "approval_context_version": APPROVAL_CONTEXT_VERSION,
+        "feedback": {**previous.get("feedback", {}), "controller_approval_recheck": {
+            "previous_request": proposal, "prototype_approval": approval}}}
+    work = store.root / "worktrees" / rid / f"{task.id}-p{generation}"
+    current_plan = parse_plan(store.get(rid, "plan"))
+    owned_task = next((row for row in current_plan.tasks if row.id == task.id), None)
+    if (saved != expected or record.get("context_version") != APPROVAL_CONTEXT_VERSION
+            or record.get("invocation") != invocation or not invocation.get("identity")
+            or previous.get("phase") != "implementing" or any(previous.get(k) for k in ("patch", "implementation", "commit"))
+            or "approval_context_version" in previous or "output_protocol" in previous
+            or proposal.get("replan_stage") != "prototype" or proposal.get("changes")
+            or "output_protocol" in proposal or "changes" not in proposal
+            or record.get("pending", {}).get("stage") != "prototype"
+            or record["pending"].get("generation") != generation
+            or proposal.get("replan_reason") != record["pending"].get("reason")
+            or record.get("workspace") != str(work) or work.is_symlink() or not work.is_dir()
+            or record.get("source_hash") != tree_hash(work) or git(work, "rev-parse", "HEAD") != base
+            or current_plan != plan or owned_task != task):
+        raise StateConflict("Approval reassessment source, original request or task binding changed")
+    ImplementationResult.model_validate(proposal)
+    prototype = store.get(rid, "prototype", {})
+    current = engine.approvals.current(rid, work, prototype.get("browser_actions", []), engine.browser_check_version())
+    if (not current or current["human"] != approval.get("human")
+            or current["identity"] != approval.get("identity") or current["review"] != approval.get("independent_review")):
+        raise StateConflict("Approval reassessment lost its exact current human consent and independent review")
+    return {"version": 1, "recovery": key, "receipt_hash": digest(record),
+            "workspace": str(work), "source_hash": record["source_hash"],
+            "original_invocation": digest(invocation), "task": digest(task.model_dump()), "plan": digest(plan.model_dump())}
+
+
+def retained_legacy_inspection(engine, rid, task, plan, saved):
+    """A persisted inspection permit may continue old applied source without an author."""
+    if saved.get("output_protocol") is not None or saved.get("phase") not in {"tested", "reverify"}:
+        return False
+    key = saved.get("recovery_permit")
+    if not key:
+        return False
+    permit = engine.store.get(rid, key, {})
+    action = permit.get("action", {}).get("action")
+    if action not in {"prototype_recheck", "preview_recheck", "recheck"}:
+        return False
+    from .models import ImplementationResult, parse_plan
+    from .workspace import tree_hash
+    raw = saved.get("implementation")
+    if raw is not None:
+        response = ImplementationResult.model_validate(raw)
+        if ("output_protocol" in raw or response.changes or response.replan_stage or response.recovery_request):
+            raise StateConflict("Retained inspection cannot admit another source-changing proposal")
+    elif action != "recheck" or saved["phase"] != "reverify":
+        return False
+    work = Path(saved.get("workspace", ""))
+    outcome = permit.get("outcome", {})
+    current_plan = parse_plan(engine.store.get(rid, "plan"))
+    if (not work.is_absolute() or work != work.resolve()
+            or not work.is_relative_to(engine.store.root / "worktrees" / rid)
+            or not saved.get("source_hash") or tree_hash(work) != saved["source_hash"]
+            or permit.get("source_hash") != saved["source_hash"] or permit.get("plan_hash") != digest(plan.model_dump())
+            or permit.get("phase") != "started" or task.id not in outcome.get("expected_tasks", [])
+            or task.id in outcome.get("tasks", {}) or permit.get("task_scopes", {}).get(task.id) != task.allowed_paths
+            or current_plan != plan or next((row for row in current_plan.tasks if row.id == task.id), None) != task
+            or saved.get("feedback", {}).get("controller_recovery", {}).get("action") != action):
+        raise StateConflict("Retained legacy inspection lost its exact source, plan or dispatched task permit")
+    engine.recovery_policy.validate_consumption(rid, key, expected={action})
+    if action in {"prototype_recheck", "preview_recheck"}:
+        kind = "prototype" if action == "prototype_recheck" else "preview"
+        journal = engine.store.get(rid, f"recovery/{kind}-rechecks/" + digest(key), {})
+        feedback = saved["feedback"]["controller_recovery"]
+        report_key = "prototype_browser_report" if kind == "prototype" else "preview_report"
+        if (journal.get("phase") != ("verified" if kind == "prototype" else "completed")
+                or journal.get("report") != feedback.get(report_key)
+                or kind == "prototype" and (journal.get("binding") != permit.get("prototype_binding")
+                    or journal.get("source_hash") != permit["source_hash"]
+                    or journal.get("review") != feedback.get("independent_review"))
+                or kind == "preview" and (journal.get("binding") != permit.get("preview_binding")
+                    or journal.get("execution", {}).get("source_hash") != saved["source_hash"]
+                    or journal.get("comparison") != feedback.get("contract_comparison"))):
+            raise StateConflict("Retained legacy inspection lacks its exact completed evidence refresh")
+        if kind == "prototype":
+            prototype = engine.store.get(rid, "prototype", {})
+            current = engine.approvals.current(rid, work, prototype.get("browser_actions", []), engine.browser_check_version())
+            if (not current or engine.approvals.recheck_binding(rid, work) != journal["binding"]
+                    or current["review"] != journal["review"]):
+                raise StateConflict("Retained legacy inspection lost its current prototype consent or verdict")
+    return True
 
 
 class EngineAuthorAgent:

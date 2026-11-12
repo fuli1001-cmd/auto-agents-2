@@ -47,7 +47,8 @@ async def test_engine_author_and_initial_review_receive_same_actual_contract(tmp
 
     workflow.agent.invoke = record
     workflow.question_handler = approve
-    await workflow._prepare_prototype(rid, tmp_path, spec, spec.model_dump(), {}, ORIGINAL)
+    work = workflow.workspaces.allocate(rid, "integration", workflow.store.get(rid, "baseline"))
+    await workflow._prepare_prototype(rid, work, spec, spec.model_dump(), {}, ORIGINAL)
     assert [stage for stage, _ in received] == ["prototype", "review"]
     for _, context in received:
         assert_context(context, raw, spec.model_dump())

@@ -1075,7 +1075,7 @@ class Store:
                 row = checkpoint_query_db(db, 'SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key=?',
                                           (rid, key), wire_index=0).fetchone()
                 return json.loads(row[0]) if row else None
-            pending_key = "candidate/" + owner
+            pending_key = "prototype/pending" if owner == "prototype" else "candidate/" + owner
             candidate_key = "workspace-candidate/" + candidate["ref"]["id"]
             private_intake = owner == "clarify" and candidate.get("status") == "COMMITTED"
             if (get(pending_key) != pending or get(candidate_key) != candidate
@@ -1084,7 +1084,11 @@ class Store:
                         or candidate.get("handoff_receipt", {}).get("status") != "completed")):
                 raise StateConflict("Stage candidate, handoff, authority or submitted answers changed before publication")
             from .candidate_workspace import CandidateRef, CandidateWorkspace
-            CandidateWorkspace(self, None).verify_seal(CandidateRef.model_validate(candidate["ref"]), candidate["ref"]["seal"])
+            seal = CandidateWorkspace(self, None).verify_seal(CandidateRef.model_validate(candidate["ref"]), candidate["ref"]["seal"])
+            if not private_intake:
+                from .workspace import WorkspaceManager
+                intent = candidate["handoff_receipt"]
+                WorkspaceManager.verify_stage_checkout(Path(intent["target"]), intent, seal)
             if private_intake:
                 from .workspace import git, tree_hash
                 integration = Path(pending["integration"])
@@ -1093,12 +1097,37 @@ class Store:
                     raise StateConflict("Clarification source changed at publication; preserve both versions")
             accepted = updates.get("authority/accepted/" + owner, {})
             review = get(accepted.get("review_key", "")) or {}
-            if (accepted.get("artifact_hash") != digest(updates.get(owner))
+            if owner == "prototype":
+                from .approvals import PrototypeApprovals, prototype_identity
+                from .prototype_review import validate_review as validate_prototype
+                approval = updates.get("prototype_approval", {})
+                review = get("authority/prototype-reviews/" + digest(pending.get("review"))) or {}
+                human = approval.get("human", {})
+                question = db.execute("SELECT * FROM questions WHERE id=?", (human.get("question_id"),)).fetchone()
+                binding = prototype_identity(Path(candidate["ref"]["source"]), updates[owner].get("browser_actions", []))
+                if (digest(get("provider_research")) != pending["research"]
+                        or digest(get("ui_design/brief")) != pending["brief"]
+                        or review.get("source_identity") != sources or review.get("review") != pending.get("review")
+                        or not question or not PrototypeApprovals._approved(question) or question["key"] != "prototype-approval"
+                        or question["run_id"] != human.get("run_id") or question["answer"] != human.get("answer")
+                        or question["artifact_hash"] != human.get("artifact_hash")
+                        or human.get("decision") != "approve" or approval.get("review") != pending.get("review")
+                        or any(approval.get(k) != binding[k] for k in ("hash", "identity", "actions_hash"))
+                        or human.get("content_hash") != binding["hash"] or human.get("actions_hash") != binding["actions_hash"]
+                        or approval.get("visuals") != pending.get("visuals")
+                        or approval.get("actions_hash") != digest(updates[owner].get("browser_actions", []))
+                        or {k: v for k, v in updates[owner].items() if k != "verified_sources"} != pending["document"]):
+                    raise StateConflict("Prototype publication lost its exact review, consent or upstream source")
+                validate_prototype(review["review"], review["basis"], review["source"])
+                if review["review"].get("approved") is not True:
+                    raise StateConflict("A rejected prototype review cannot publish")
+            elif (accepted.get("artifact_hash") != digest(updates.get(owner))
                     or accepted.get("review_hash") != review.get("review_hash")
                     or review.get("basis", {}).get("source_identity") != sources
                     or review.get("review", {}).get("approved") is not True):
                 raise StateConflict("Stage publication lost its exact independent authority review")
-            validate_review(review["review"], review["basis"])
+            if owner != "prototype":
+                validate_review(review["review"], review["basis"])
             self._research_publication_guard(db, rid, updates)
             if owner == "provider_research":
                 from .research_acquisition import PREFIX

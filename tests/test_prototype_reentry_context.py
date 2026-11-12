@@ -52,6 +52,7 @@ def proposal(label, count, *, selection=False, files=()):
 async def history_fixture(tmp_path, monkeypatch, *, repeat_original=False):
     workflow, rid, _, _, _, _ = approval_fixture(tmp_path, monkeypatch, legacy=False)
     workflow.agent = ApprovingAgent()
+    workflow.agent.direct_engine = workflow
     store = workflow.store
     spec = IntakeResult(summary="Unchanged UI", document="Preserve every original interaction",
                         frontend=True, ui_changes=False, prototype_paths=[PAGE])
@@ -109,9 +110,9 @@ async def test_fresh_author_receives_bounded_complete_candidates_and_exact_revie
     starts = []
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, schema, work, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, work, run_id, operation, fresh=False):
             if stage != "prototype":
-                return await super().invoke(stage, context, schema, work, run_id, operation, fresh)
+                return await super()._respond(stage, context, schema, work, run_id, operation, fresh)
             starts.append(operation)
             bridge = context["controller_prototype_reentry"]
             assert bridge["current_source_hash"] == tree_hash(work)
@@ -142,9 +143,10 @@ async def test_fresh_author_receives_bounded_complete_candidates_and_exact_revie
             raise AuthorInspected()
 
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
     with pytest.raises(AuthorInspected):
         await workflow._prepare_prototype(rid, tmp_path, spec, spec.model_dump(), {}, "Original UI obligations")
-    assert starts == ["prototype"]
+    assert starts == ["prototype/workspace/1"]
     assert workflow.store.get(rid, "prototype_approval") == saved_approval
     assert workflow.store.question(question["id"])["answer"] == "1"
     assert workflow.store.run(rid)["data"]["replans"] == 4
@@ -156,16 +158,17 @@ async def test_author_output_contract_keeps_execution_protocol_and_field_complet
     original = copy.deepcopy(prototype_contract())
 
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, *args, **kwargs):
+        async def _respond(self, stage, context, *args, **kwargs):
             if stage == "prototype":
                 contract = context["controller_prototype_output"]
                 assert contract["complete_fields"] == ["document", "browser_actions", "sources", "design_selection"]
                 assert contract["files"] == "current_changes_only"
                 assert context["controller_prototype_contract"] == original
                 raise AuthorInspected()
-            return await super().invoke(stage, context, *args, **kwargs)
+            return await super()._respond(stage, context, *args, **kwargs)
 
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
     with pytest.raises(AuthorInspected):
         await workflow._invoke("prototype", {}, DocumentResult, tmp_path, rid, "prototype")
 
@@ -272,18 +275,19 @@ def test_no_history_is_compatible_and_bridge_is_only_selected_for_prototype(tmp_
     assert "review_feedback" not in selected
 
 
-@pytest.mark.parametrize("interrupt", ["before_pending", "after_application"])
+@pytest.mark.parametrize("interrupt", ["before_pending", "after_browser_start"])
 async def test_resume_reuses_response_and_never_replays_historical_file_changes(tmp_path, monkeypatch, interrupt):
     workflow, rid, spec, docs, _, question = await history_fixture(tmp_path, monkeypatch)
     store = workflow.store
     author_calls = []
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, *args, **kwargs):
+        async def _respond(self, stage, context, *args, **kwargs):
             if stage == "prototype":
                 author_calls.append(context)
                 return docs[0].model_copy(update={"files": []})
-            return await super().invoke(stage, context, *args, **kwargs)
+            return await super()._respond(stage, context, *args, **kwargs)
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
     approval = store.get(rid, "prototype_approval")
     before = tree_hash(tmp_path)
     checkpoint = store.checkpoint
@@ -299,10 +303,12 @@ async def test_resume_reuses_response_and_never_replays_historical_file_changes(
     with pytest.raises(asyncio.CancelledError if interrupt == "before_pending" else AuthorInspected):
         await workflow._prepare_prototype(rid, tmp_path, spec, spec.model_dump(), {}, "UI")
     monkeypatch.setattr(store, "checkpoint", checkpoint)
-    with pytest.raises(AuthorInspected):
+    with pytest.raises(AuthorInspected if interrupt == "before_pending" else StateConflict):
         await workflow._prepare_prototype(rid, tmp_path, spec, spec.model_dump(), {}, "UI")
     assert len(author_calls) == 1
-    assert store.get(rid, "prototype/pending")["prepared"] == []
+    pending = store.get(rid, "prototype/pending")
+    assert pending["output_protocol"] == "workspace-files-v1" and "prepared" not in pending
+    assert pending["browser_started"] and "report" not in pending
     assert tree_hash(tmp_path) == before and (tmp_path / PAGE).read_text() == "<h1>Tasks</h1>"
     assert store.get(rid, "prototype_approval") == approval
     assert store.question(question["id"])["answer"] == "1"
@@ -408,6 +414,9 @@ async def test_real_question_pause_answer_resume_retains_current_and_historical_
         async def invoke(self, stage, context, *args, **kwargs):
             if stage == "decision" and context["decision_request"]["kind"] == "technical_clarification":
                 return DecisionResult(action="ask_user", reason="The wording choice requires a real product answer")
+            return await super().invoke(stage, context, *args, **kwargs)
+
+        async def _respond(self, stage, context, *args, **kwargs):
             if stage == "prototype":
                 calls.append(copy.deepcopy(context))
                 if len(calls) == 1:
@@ -415,14 +424,17 @@ async def test_real_question_pause_answer_resume_retains_current_and_historical_
                 rows = context["controller_prototype_reentry"]["candidates"]
                 assert {role for row in rows for role in row["roles"]} == {
                     "previous", "recent_actions", "human_baseline"}
-                assert context["previous_prototype"] == current.model_dump(mode="json")
+                previous = context["previous_prototype"]
+                assert previous["output_protocol"] == "workspace-files-v1" and "document" not in previous
+                assert workflow.authority.document_text(previous["document_refs"][0]) == current.document
                 assert context["prototype_answer"] == [{"question": question_text, "answer": answer}]
                 presented = ContextPlanner(workflow.artifacts).prepare("prototype", context, tmp_path, run_id=rid)
-                assert presented.payload["previous_prototype"]["document"] == "CURRENT_PENDING_COMPLETE_BODY"
+                assert presented.payload["previous_prototype"]["document_refs"] == previous["document_refs"]
                 assert presented.payload["previous_prototype"]["browser_actions"] == current.model_dump()["browser_actions"]
                 return current.model_copy(update={"questions": [], "files": []})
-            return await super().invoke(stage, context, *args, **kwargs)
+            return await super()._respond(stage, context, *args, **kwargs)
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
     async def pause(question):
         assert question["key"] == "prototype-clarification/0"
         raise asyncio.CancelledError()
@@ -432,9 +444,10 @@ async def test_real_question_pause_answer_resume_retains_current_and_historical_
     with pytest.raises(asyncio.CancelledError):
         await workflow._prepare_prototype(rid, tmp_path, spec, spec.model_dump(), {}, "UI")
     pending = store.get(rid, "prototype/pending")
-    assert pending["document"] == current.model_dump(mode="json") and "prepared" not in pending
+    assert pending["document"]["summary"] == current.summary and "prepared" not in pending
+    assert workflow.authority.document_text(pending["document"]["document_refs"][0]) == current.document
     question = store.pending(rid)[0]
-    assert question["artifact_hash"] == digest(current.model_dump())
+    assert question["artifact_hash"] == digest(pending["document"])
     store.answer(question["id"], answer, question["artifact_hash"])
     workflow.question_handler = None
     async def browser(*args):
@@ -452,6 +465,6 @@ async def test_real_question_pause_answer_resume_retains_current_and_historical_
     def no_material_refresh(*args):
         pytest.fail("Pure pending reuse must not rebuild historical context or dispatch an author")
     monkeypatch.setattr(PrototypeReentry, "context", no_material_refresh)
-    with pytest.raises(AuthorInspected):
+    with pytest.raises(StateConflict, match="interrupted"):
         await workflow._prepare_prototype(rid, tmp_path, spec, spec.model_dump(), {}, "UI")
     assert len(calls) == 2

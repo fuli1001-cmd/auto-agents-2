@@ -42,7 +42,7 @@ def current_correction_contract(value):
 
 
 def _owned_path(path):
-    if path == 'DESIGN.md' or path == 'design/prototypes' or path.startswith('design/prototypes/'):
+    if path in {'DESIGN.md', 'design/prototypes', 'docs/aa2/prototype.md'} or path.startswith('design/prototypes/'):
         return 'prototype'
     if (path == 'docs/aa2/design.md' or path.startswith('docs/aa2/design-')
             or path.startswith('docs/aa2/design/')):

@@ -57,7 +57,7 @@ async def ready(tmp_path, monkeypatch, *, legacy_review=True):
         choice = "prototype_recheck"
         approved = True
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
             calls.append((stage, copy.deepcopy(context)))
             if stage == "decision":
                 if self.choice == "ask_user":
@@ -76,6 +76,7 @@ async def ready(tmp_path, monkeypatch, *, legacy_review=True):
             return authority_review(context, approved=True, summary="Retained implementation and fresh prerequisite verified")
 
     workflow.agent = Agent()
+    workflow.agent.direct_engine = workflow
     return workflow, rid, work, contract, base, failure, calls, browser_calls, old
 
 
@@ -97,11 +98,64 @@ async def test_refreshes_prototype_before_reviewing_same_candidate_without_imple
     issues = IssueLedger(workflow.store, workflow.artifacts).unresolved(rid)
     assert issues and all(i["scope"] == "task/T1/implementation" for i in issues)
     assert not workflow.store.pending(rid)
+    async def no_new_author(*args, **kwargs):
+        pytest.fail("An exact retained-source inspection must not dispatch an author")
+    monkeypatch.setattr(workflow.authoring, "generate", no_new_author)
     await workflow._task(rid, contract.tasks[0], base, contract, {"specification": {"frontend": True}})
     assert [s for s, _ in calls] == ["decision", "review", "review"]
     assert not IssueLedger(workflow.store, workflow.artifacts).unresolved(rid)
     action = workflow.store.recovery_history(rid, "T1")["recent"][-1]
     assert action["phase"] == "completed" and action["outcome"]["tasks"]["T1"]["status"] == "verified"
+
+
+@pytest.mark.parametrize("damage", ["journal", "permit", "completed_permit", "other_permit",
+                                   "source", "scope", "plan", "consent", "evidence"])
+async def test_legacy_inspection_requires_exact_current_recovery_evidence(tmp_path, monkeypatch, damage):
+    from auto_agents_2.faults import StateConflict
+    workflow, rid, work, contract, base, _, calls, _, _ = await ready(tmp_path, monkeypatch)
+    await workflow.recovery.resume(rid)
+    saved = workflow.store.get(rid, "develop/task/T1")
+    permit_key = saved["recovery_permit"]
+    journal_key = "recovery/prototype-rechecks/" + digest(permit_key)
+    if damage in {"journal", "evidence"}:
+        record = workflow.store.get(rid, journal_key)
+        if damage == "journal":
+            record["phase"] = "started"
+        else:
+            record["review"]["approved"] = False
+        workflow.store.checkpoint(rid, journal_key, record)
+    elif damage in {"permit", "scope", "completed_permit", "other_permit"}:
+        record = workflow.store.get(rid, permit_key)
+        if damage == "permit":
+            record["outcome"]["expected_tasks"] = ["EXAMPLE_OTHER_TASK"]
+        elif damage == "scope":
+            record["task_scopes"]["T1"] = ["unrelated.py"]
+        elif damage == "completed_permit":
+            record["phase"] = "completed"
+        else:
+            permit_key = "recovery/permits/EXAMPLE_DIFFERENT_INSPECTION"
+            saved["recovery_permit"] = permit_key
+            workflow.store.checkpoint(rid, "develop/task/T1", saved)
+        workflow.store.checkpoint(rid, permit_key, record)
+    elif damage == "source":
+        (work / "calc.py").write_text("user edit must remain")
+    elif damage == "consent":
+        workflow.store.supersede_questions(rid, "prototype-approval", include_answered=True)
+    else:
+        workflow.store.checkpoint(rid, "plan", {**contract.model_dump(), "summary": "Concurrent plan revision"})
+    count = len(calls)
+    budgets = workflow.store.recovery_budgets(rid)
+    publication = {key: workflow.store.get(rid, key) for key in ("prototype", "prototype_approval", "develop/done", "delivery/journal")}
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Drifted recovery evidence must not select legacy execution or a new author")
+    monkeypatch.setattr(workflow, "_legacy_task", forbidden)
+    monkeypatch.setattr(workflow.authoring, "generate", forbidden)
+    with pytest.raises(StateConflict):
+        await workflow._task(rid, contract.tasks[0], base, contract, {"specification": {"frontend": True}})
+    assert len(calls) == count and workflow.store.get(rid, "develop/task/T1") == saved
+    assert workflow.store.get(rid, "rounds/T1") == {"round": 8, "stalled": 3}
+    assert workflow.store.recovery_budgets(rid) == budgets
+    assert {key: workflow.store.get(rid, key) for key in publication} == publication
 
 
 @pytest.mark.parametrize("boundary", ["report", "review", "published", "dispatch"])

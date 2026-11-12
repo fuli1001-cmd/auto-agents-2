@@ -9,6 +9,36 @@ class PrototypeDesign:
     def __init__(self, engine):
         self.engine, self.store, self.artifacts = engine, engine.store, engine.artifacts
 
+    def record_candidate(self, rid, work, specification, pending):
+        """Record exact sealed synchronization, never semantic acceptance."""
+        from .candidate_workspace import CandidateRef
+        from .faults import StateConflict
+        ref = CandidateRef.model_validate(pending["candidate"])
+        candidates = self.engine.authoring.candidates
+        seal = candidates.verify_seal(ref, ref.seal)
+        entry = seal.entries.get("DESIGN.md")
+        brief = self.store.get(rid, "ui_design/brief")
+        if (str(work) != ref.source or self.store.get(rid, "clarify") != specification):
+            raise StateConflict("Prototype design synchronization lost its specification or source")
+        if (not brief or not entry or entry["kind"] != "file"
+                or not any(row["path"] == "DESIGN.md" and row["after"] for row in seal.delta)):
+            return
+        if not any(row["path"] == "DESIGN.md" and row["after"] for row in seal.author_delta):
+            inherited = pending.get("parent_design_application")
+            previous = self.artifacts.json(inherited) if inherited else {}
+            if (previous.get("version") != 2 or previous.get("candidate") != pending.get("parent")
+                    or previous.get("specification") != digest(specification) or previous.get("brief") != digest(brief)
+                    or previous.get("design") != entry["object"]):
+                return
+        record = {"version": 2, "run_id": rid, "candidate": ref.model_dump(),
+            "specification": digest(specification), "brief": digest(brief),
+            "document": digest(pending["document"]), "design": entry["object"],
+            "meaning": "Exact sealed candidate bytes only; not semantic approval or human consent."}
+        receipt = self.artifacts.put(record, "prototype-design-application")
+        if pending.get("design_application") not in (None, receipt):
+            raise StateConflict("Prototype synchronization receipt changed")
+        pending["design_application"] = receipt
+
     def _record(self, rid, work, specification, pending):
         brief = self.store.get(rid, "ui_design/brief")
         rows = [row for row in pending.get("prepared", []) if row.get("path") == "DESIGN.md"]
