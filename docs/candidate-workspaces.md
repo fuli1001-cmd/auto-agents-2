@@ -52,6 +52,13 @@ Implemented components:
   transactionally. Plan consumers explicitly parse versioned metadata or preserved
   historical records. A metadata plan's materialization verifies its completed Git
   handoff and exact document bytes instead of rendering a JSON body.
+- Plan amendments reserve an owned writer, retain structured evidence deltas and
+  review the actual amended file. Private acceptance precedes the activation
+  transaction; a durable handoff pointer reconciles Git and final publication.
+  Activation and publication bind current authority, answers, upstream receipts
+  and cumulative budgets. Unaccepted task candidates retain their original seals
+  and state instead of using public Git as a recovery snapshot. Downstream task
+  baseline continuation and generated-source coverage resealing remain incomplete.
 - Clarification writes its actual requirement document and records controller
   acceptance annotations as a separate exact static derivation. Existing-coverage
   checks run in that same source after protection and coverage-review gates.
@@ -223,3 +230,11 @@ original requests, counters and consent; refusal cases prohibit author dispatch
 and publication. Existing preview and ordinary recheck paths are tested separately.
 Real Chromium preview evidence uses an already installed matching browser cache;
 it is distinct from controlled rendering fixtures and live-provider smoke.
+
+Plan amendment checks cover metadata provenance, author reservation interruption,
+acceptance before journal persistence, activation and Git handoff interruption,
+and concurrent answers, specification, source, upstream receipt and budget drift.
+Recording corrections compare exact structured obligations and resolve owned plan
+document bytes. Historical activation and document-preservation checks are kept
+separate from new-protocol evidence. These checks do not certify the remaining
+task baseline, full recovery or delivery migration.

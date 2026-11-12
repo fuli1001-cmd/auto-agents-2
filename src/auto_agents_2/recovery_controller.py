@@ -29,6 +29,7 @@ from .plan_revision import (
     apply_patch,
     descendants,
     materialize_plan,
+    parse_plan_patch,
     timing_review_binding,
     validate_timing_references,
     validate_timing_review,
@@ -810,13 +811,26 @@ class RecoveryController:
             "replanning/pending": None}, pending, replan=replan, successor=successor)
 
     async def _patch(self, rid, active, failure, plan, work):
-        from .plan_proposals import PROTOCOL_KEY, EvidencePlanPatch, materialize, record_materialization
+        from .plan_candidates import (
+            PlanCandidates,
+            finish_handoff,
+            validate_candidate_journal,
+            validate_snapshot,
+        )
+        from .plan_proposals import (
+            PROTOCOL_KEY,
+            EvidencePlanMetadata,
+            EvidencePlanPatch,
+            materialize,
+            record_materialization,
+        )
         from .plan_proposals import current_protocol as current_proposal_protocol
         from .plan_proposals import protocol as proposal_protocol
         engine = self.engine
         identity = f"{failure.id}/{active['attempt']}"
         journal_key = "plan_revision/journal/" + identity
         journal = self.store.get(rid, journal_key)
+        plans = PlanCandidates(engine)
         from . import recording_recovery
         recording = recording_recovery.current(engine, rid, failure.task_id) if failure.task_id else None
         recording_proof = self.store.get(rid, active.get('permit', ''), {}).get('recording') if recording else None
@@ -833,18 +847,17 @@ class RecoveryController:
                                TimingPlanReview if "timing_reviews" in original else ReviewResult)
                 if not review_type.model_validate(original).approved:
                     raise ValueError("A prepared or activated patch must retain its original approval")
-                PlanPatch.model_validate(journal["patch"])
+                parse_plan_patch(journal["patch"])
             except (KeyError, TypeError, ValueError) as exc:
                 raise StateConflict("Retained plan patch has missing or invalid original review or proposal; "
                                     "preserve the journal for reconciliation") from exc
+            validate_candidate_journal(self.store, rid, journal, lambda key: self.store.get(rid, key))
             if journal["phase"] != "activated" and (tree_hash(work) != journal["source_hash"]
                     or git(work, "rev-parse", "HEAD") != journal["base_commit"]):
                 raise StateConflict("Integration changed before patch activation; preserved journal requires reconciliation")
             if journal["phase"] != "activated":
                 for snapshot in journal.get("snapshots", {}).values():
-                    path = Path(snapshot["workspace"])
-                    if not path.is_dir() or tree_hash(path) != snapshot["source_hash"]:
-                        raise StateConflict("Retained candidate changed before activation; reconcile the saved snapshot first")
+                    validate_snapshot(self.store, rid, snapshot)
             elif (journal["plan"] != self.store.get(rid, "plan")
                     or self.store.get(rid, "plan_revision/current", {}).get("revision") != journal["base_revision"] + 1
                     or self.store.get(rid, f"plan_revision/history/{journal['base_revision']}", {}).get("plan") != journal["previous_plan"]):
@@ -880,6 +893,8 @@ class RecoveryController:
             elif self.store.get(rid, "authority/protocol"):
                 engine.authority.patch_transition(rid, active, failure)
             self.store.activate_plan_patch(rid, identity)
+            if journal.get("output_protocol") == "workspace-files-v1":
+                finish_handoff(self.store, rid, work)
             return True
         # Charge only an actual amendment, retaining the historical progress barrier.
         pending = self.store.prepare_replan(rid, "plan", active["decision"]["reason"])
@@ -900,6 +915,9 @@ class RecoveryController:
         snapshot_key = "recovery/patch-snapshots/" + identity
         saved_snapshots = self.store.get(rid, snapshot_key, {})
         for snapshot in saved_snapshots.values():
+            if snapshot.get("output_protocol") == "workspace-files-v1":
+                validate_snapshot(self.store, rid, snapshot)
+                continue
             path = Path(snapshot["workspace"])
             if not snapshot.get("commit"):
                 snapshot["commit"] = engine.workspaces.finish_checkpoint(path, snapshot["intent"])
@@ -925,7 +943,9 @@ class RecoveryController:
             capture = self.store.get(rid, "capture")
             from .collection import capture_contract
             from .evidence_admission import admission_context
-            recovery_context = {PROTOCOL_KEY: proposal_protocol(), "controller_attachment_capture": capture_contract(self.store.root),
+            legacy_call = self.store.get(rid, "invocation/recovery/patch/" + identity, {}).get("result")
+            recovery_context = {PROTOCOL_KEY: proposal_protocol(None if legacy_call else "workspace-files-v1"),
+                                "controller_attachment_capture": capture_contract(self.store.root),
                                 **admission_context(lambda key: self.store.get(rid, key),
                                                   shared_browsers=engine.config.load().shared_cache.enabled),
                                 "controller_correction_contract": correction_contract(),
@@ -974,17 +994,27 @@ class RecoveryController:
             progress_context = {**patch_context, "prototype_approval": self.store.get(rid, "prototype_approval")}
             self.store.checkpoint(rid, progress_key, engine.recovery_policy.progress.basis(
                 progress_context, tree_hash(work), "plan_patch"))
-        schema = EvidencePlanPatch if PROTOCOL_KEY in recovery_context else PlanPatch
-        proposal = await engine._invoke("plan", patch_context, schema, work, rid, "recovery/patch/" + identity, fresh=True)
+        metadata = recovery_context.get(PROTOCOL_KEY, {}).get("output_protocol") == "workspace-files-v1"
+        schema = EvidencePlanMetadata if metadata else EvidencePlanPatch if PROTOCOL_KEY in recovery_context else PlanPatch
+        candidate_pending = None
+        if metadata:
+            proposal, candidate_ref, candidate_pending = await plans.author(
+                rid, identity, work, patch_context, permit=active.get("permit"))
+            author_work = Path(candidate_ref.source)
+        else:
+            proposal = await engine._invoke("plan", patch_context, schema, work, rid,
+                "recovery/patch/" + identity, fresh=True, _persisted_only=True)
+            author_work = work
         proposal = schema.model_validate(proposal.model_dump())
         unchanged({"proposal": proposal.model_dump()})
         materialization = None
         patch = proposal
         try:
-            if schema is EvidencePlanPatch:
+            if schema in {EvidencePlanPatch, EvidencePlanMetadata}:
                 patch = materialize(proposal, plan, patch_context)
                 materialization = record_materialization(engine.artifacts, "recovery/patch/" + identity,
-                    baseline["source_hash"], plan, proposal, patch, patch_context)
+                    baseline["source_hash"], plan, proposal, patch, patch_context,
+                    **(plans.author_receipts(rid, candidate_pending) if metadata else {}))
                 materialization_key = "recovery/patch-materialization/" + identity
                 saved = self.store.get(rid, materialization_key)
                 if saved is not None and saved != materialization:
@@ -1000,10 +1030,20 @@ class RecoveryController:
                 from .verification import passed
                 assessment = parse_intake(self.store.get(rid, "clarify"))
                 checks = assessment.verification or engine.config.load().verification
-                environment = await engine._environment(work, rid, plan)
-                evidence = await engine._run_checks(rid, checks, work, environment) if checks else []
-                engine._replan_checks(rid, "coverage", checks, evidence, work, environment)
-                satisfied, _ = validate_coverage(assessment, work)
+                if metadata:
+                    from .candidate_workspace import execution_scope
+                    final_ref, environment = await engine._candidate_environment(candidate_ref, rid, plan, patch_context)
+                    if final_ref != candidate_ref:
+                        raise StateConflict("Plan coverage generated new source; retain it for explicit metadata resealing")
+                    binding = engine.authoring.candidates.execution_binding(candidate_ref, checks, environment=environment.execution_binding())
+                    with execution_scope(binding, engine.authoring.candidates):
+                        evidence = await engine._run_checks(rid, checks, author_work, environment) if checks else []
+                        engine._replan_checks(rid, "coverage", checks, evidence, author_work, environment)
+                else:
+                    environment = await engine._environment(work, rid, plan)
+                    evidence = await engine._run_checks(rid, checks, work, environment) if checks else []
+                    engine._replan_checks(rid, "coverage", checks, evidence, work, environment)
+                satisfied, _ = validate_coverage(assessment, author_work)
                 coverage_verified = satisfied and bool(evidence) and passed(evidence)
                 self.store.checkpoint(rid, "coverage_checks", [r.model_dump() for r in evidence])
             from .review_authority import plan_source_correction
@@ -1015,8 +1055,8 @@ class RecoveryController:
                 recording_recovery.validate_patch(recording, plan, patch, candidate, affected, reopen)
             unsupported = validate_obligations(candidate, patch_context)
             for task in candidate.tasks:
-                verification_commands(task.checks, work, candidate.runtime_prepare)
-            verification_commands([*candidate.final_checks, *candidate.runtime_probes], work, candidate.runtime_prepare, prepare_all=True)
+                verification_commands(task.checks, author_work, candidate.runtime_prepare)
+            verification_commands([*candidate.final_checks, *candidate.runtime_probes], author_work, candidate.runtime_prepare, prepare_all=True)
         except AA2Error as exc:
             self._reject_patch(rid, active, failure, identity, {"patch": patch.model_dump(), "validation_error": str(exc)})
             return False
@@ -1024,6 +1064,14 @@ class RecoveryController:
         def retain_candidates(task_ids):
             for task_id in task_ids:
                 saved = self.store.get(rid, "develop/task/" + task_id, {})
+                if saved.get("output_protocol") == "workspace-files-v1":
+                    snapshot, project = plans.snapshot_task(rid, task_id, saved)
+                    if task_id in saved_snapshots and saved_snapshots[task_id] != snapshot:
+                        raise StateConflict("Retained task snapshot changed during plan review")
+                    snapshots[task_id] = saved_snapshots[task_id] = snapshot
+                    self.store.checkpoint(rid, snapshot_key, saved_snapshots)
+                    candidates[task_id] = {"state": saved, "project": project}
+                    continue
                 path = Path(saved["workspace"]) if saved.get("workspace") else None
                 if path and path.is_dir():
                     if saved.get("source_hash") and tree_hash(path) != saved["source_hash"]:
@@ -1048,7 +1096,7 @@ class RecoveryController:
             "patch": patch.model_dump(), "plan": candidate.model_dump(), "failure": failure.model_dump(),
             "retained_candidates": candidates,
             "affected": sorted(affected), "reopen": sorted(reopen), "specification": self.store.get(rid, "clarify"),
-            "project": engine.contexts.build(work)}
+            "project": plans.project(candidate_pending) if metadata else engine.contexts.build(work)}
         if materialization:
             candidate_artifact = engine.artifacts.put(candidate.model_dump(), "materialized_plan_candidate")
             review_context.update(plan_patch_proposal=proposal.model_dump(),
@@ -1064,9 +1112,12 @@ class RecoveryController:
                 'Independently prove this is only an attachment representation/method expression correction. '
                 'Preserve business evidence, user origin and adopted upstream methods; a plan cannot repeal design. '
                 'All commands/test execution/assertions/viewports/required actual files must remain.')
-        result = await engine._invoke("review", review_context,
-            recording_recovery.RecordingPatchReview if recording else EvidencePatchReview,
-            work, rid, "recovery/patch-review/" + identity, fresh=True)
+        review_schema = recording_recovery.RecordingPatchReview if recording else EvidencePatchReview
+        if metadata:
+            result = await plans.review(rid, candidate_pending, review_context, review_schema, "recovery/patch-review/" + identity)
+        else:
+            result = await engine._invoke("review", review_context, review_schema,
+                work, rid, "recovery/patch-review/" + identity, fresh=True)
         review = result.review if recording else result
         if recording:
             try:
@@ -1113,8 +1164,7 @@ class RecoveryController:
                     'patch_review': review.model_dump(), 'validation_error': str(exc)})
                 return False
         for task_id, snapshot in snapshots.items():
-            if tree_hash(Path(snapshot["workspace"])) != snapshot["source_hash"]:
-                raise StateConflict("Task source changed during plan review; preserve user changes before activation")
+            validate_snapshot(self.store, rid, snapshot)
         document = work / "docs/aa2/plan.md"
         journal = {"version": 1, "phase": "prepared", "base_revision": revision, "previous_plan": plan.model_dump(),
             "plan": candidate.model_dump(), "patch": patch.model_dump(), "review": review.model_dump(),
@@ -1149,6 +1199,8 @@ class RecoveryController:
         if recording:
             journal['recording'] = recording_proof
             journal['recording_review'] = result.model_dump()
+        if metadata:
+            journal.update(plans.accept(rid, candidate_pending, candidate, review))
         self.store.checkpoint(rid, journal_key, journal)
         self.store.activate_plan_patch(rid, identity)
         # A derived document is written only after activation. Startup materializes

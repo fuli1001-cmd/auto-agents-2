@@ -139,6 +139,16 @@ def _observation(engine, rid, key, record):
     return value
 
 
+def _plan_document_matches(engine, plan, document):
+    if getattr(plan, 'output_protocol', None) == 'workspace-files-v1':
+        refs = plan.document_refs
+        if len(refs) != 1 or refs[0].get('path') != 'docs/aa2/plan.md':
+            raise StateConflict('Recording transition lost its exact plan document reference')
+        expected = engine.authority.document_text(refs[0]).encode('utf-8')
+        return read_regular(document, len(expected) + 1) == expected
+    return document.read_text() == plan.document
+
+
 def _matches_current(engine, rid, observation, failure, active, work, plan):
     if observation['failure_evidence_hash'] != digest(failure.evidence):
         raise StateConflict('Recording failure identity changed')
@@ -157,7 +167,7 @@ def _matches_current(engine, rid, observation, failure, active, work, plan):
         document = work / 'docs/aa2/plan.md'
         integrated = (work == engine.store.root / 'worktrees' / rid / 'integration' and
             (tree_hash(work) == journal['source_hash'] or preimage and document.is_file()
-             and not document.is_symlink() and document.read_text() == plan.document
+             and not document.is_symlink() and _plan_document_matches(engine, plan, document)
              and prepared_before_hash(work, [preimage]) == journal['source_hash']))
         if (snapshot.get('source_hash') == observation['source_hash']
                 and journal.get('previous_plan') == observation['plan']
@@ -466,8 +476,15 @@ def validate_patch(record, previous, patch, candidate, affected, reopen):
             if (obligation.task_id, obligation.target, obligation.index) == (tid, 'acceptance', row.index):
                 obligation.value = row.replacement
     target.title, target.description = submitted.title, submitted.description
-    expected.document = candidate.document
-    if expected.model_dump() != after or old_task.allowed_paths != submitted.allowed_paths:
+    if getattr(candidate, 'output_protocol', None) == 'workspace-files-v1':
+        # Only the document representation changes when an old plan receives
+        # its first direct amendment. All structured scope remains exact.
+        expected_value = expected.model_dump(exclude={'document', 'output_protocol', 'document_refs'})
+        expected_value.update(output_protocol=candidate.output_protocol, document_refs=candidate.document_refs)
+    else:
+        expected.document = candidate.document
+        expected_value = expected.model_dump()
+    if expected_value != after or old_task.allowed_paths != submitted.allowed_paths:
         raise AA2Error('Recording PlanPatch changes checks, scope, evidence identity, other tasks or runtime contracts')
 
 
@@ -503,9 +520,9 @@ def validate_journal(journal, get, root):
             or record['policy']['policy_hash'] != policy_identity(root)
             or not permit or permit.get('recording') != proof):
         raise StateConflict('Recording PlanPatch admission or policy changed before activation')
-    from .plan_revision import PlanPatch
+    from .plan_revision import parse_plan_patch
     previous, candidate = (parse_plan(journal[k]) for k in ('previous_plan', 'plan'))
-    validate_patch(record, previous, PlanPatch.model_validate(journal['patch']), candidate,
+    validate_patch(record, previous, parse_plan_patch(journal['patch']), candidate,
                    journal['affected'], journal['reopen'])
     expected = review_binding(record, journal['source_hash'], previous,
                               {'patch': journal['patch'], 'plan': journal['plan']}, phase='plan_patch')

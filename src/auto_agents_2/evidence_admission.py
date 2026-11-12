@@ -239,8 +239,8 @@ def validate_admission_journal(journal, get, *, shared_browsers=False):
         raise AA2Error("Prepared evidence contract is missing its admission record or patch contract")
     from .plan_revision import (
         EvidencePatchReview,
-        PlanPatch,
         apply_patch,
+        parse_plan_patch,
         valid_coverage_receipt,
     )
     context = admission_context(get, shared_browsers=shared_browsers)
@@ -258,7 +258,7 @@ def validate_admission_journal(journal, get, *, shared_browsers=False):
         validate_journal_authority(journal, get)
         context["controller_review_basis"] = record["authority"]
     previous = parse_plan(journal["previous_plan"])
-    patch = PlanPatch.model_validate(patch_data)
+    patch = parse_plan_patch(patch_data)
     coverage = record.get("coverage") if previous.mode == "verification_only" else None
     coverage_verified = False
     if previous.mode == "verification_only":

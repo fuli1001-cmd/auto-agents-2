@@ -225,9 +225,9 @@ def validate_contract_journal(journal, get, *, legacy_contexts=None):
         if journal.get('version') in {2, 3} or 'contract_review_binding' in journal or 'contract_review_context' in journal:
             raise AA2Error('Contract correction journal lost its explicit mapping')
         return
-    from .plan_revision import PlanPatch, apply_patch
+    from .plan_revision import apply_patch, parse_plan_patch
     from .stage_responsibilities import validate_correction_request
-    patch = PlanPatch.model_validate(journal['patch'])
+    patch = parse_plan_patch(journal['patch'])
     previous = parse_plan(journal['previous_plan'])
     request = journal.get('correction_request', {})
     validate_correction_request(request, get, action='plan_patch')

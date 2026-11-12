@@ -340,7 +340,7 @@ class AuthoringService:
         return self.candidates.authorize_execution(ref)
 
 
-def author_instructions(stage):
+def author_instructions(stage, purpose=None):
     roles = {
         "clarify": "Write the complete requirement document at the exact controller path. Preserve stable requirement IDs, "
                    "acceptance criteria and submitted answers; report coverage and genuine product questions in metadata.",
@@ -361,6 +361,12 @@ def author_instructions(stage):
     }
     if stage not in roles:
         raise StateConflict("Unknown direct author stage")
+    if stage == "plan" and purpose == "plan_amendment":
+        roles[stage] = (
+            "Edit the complete resulting docs/aa2/plan.md. Return the scoped plan amendment metadata, "
+            "including complete changed TaskSpecs and the closed evidence_update contract. Preserve existing "
+            "task origins, cumulative budgets, substantive assertions and all unaffected obligations. "
+            "The controller materializes the complete DAG for independent review and transactional activation.")
     return ("You are a worker in aa2. Edit the supplied isolated candidate source directly, within the controller's "
             "allowed_paths and stage ownership. Return ONLY metadata matching the supplied schema; never transport "
             "file bodies through document/files/changes/content/old_text fields. The controller completely enumerates "

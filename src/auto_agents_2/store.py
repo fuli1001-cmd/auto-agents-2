@@ -214,6 +214,8 @@ class Store:
             key = "plan_revision/journal/" + journal_id
             get(key)
             journal = rows[key]
+            from .plan_candidates import validate_candidate_journal
+            validate_candidate_journal(self, rid, journal, get)
             from .plan_proposals import validate_materialization
             validate_materialization(journal, get, self.root, journal_id)
             if journal["phase"] == "activated":
@@ -313,7 +315,11 @@ class Store:
                          "evidence": "stale"}
                 self._put(db, rid, "task_state/" + task_id, state)
                 retained = {}
-                if task_id not in rows.get("develop/done", []) and journal.get("snapshots", {}).get(task_id):
+                if previous.get("output_protocol") == "workspace-files-v1":
+                    retained = {k: previous[k] for k in (
+                        "output_protocol", "candidate", "workspace", "source_hash", "base", "contracts",
+                        "generation", "request", "implementation", "author_input") if k in previous}
+                elif task_id not in rows.get("develop/done", []) and journal.get("snapshots", {}).get(task_id):
                     retained["workspace"] = journal["snapshots"][task_id]["workspace"]
                 elif task_id not in {t["id"] for t in journal["previous_plan"]["tasks"]}:
                     origin = origins[task_id]
@@ -322,7 +328,13 @@ class Store:
                     if len(inherited) > 1:
                         raise AA2Error("Multiple unfinished candidates need explicit reconciliation before splitting their origin")
                     if inherited:
-                        retained["resume_base"] = inherited[0]["commit"]
+                        if inherited[0].get("output_protocol") == "workspace-files-v1":
+                            owner = rows.get("develop/task/" + inherited[0]["task_id"], {})
+                            retained = {k: owner[k] for k in (
+                                "output_protocol", "candidate", "workspace", "source_hash", "base", "contracts",
+                                "generation", "request", "implementation", "author_input") if k in owner}
+                        else:
+                            retained["resume_base"] = inherited[0]["commit"]
                 self._put(db, rid, "develop/task/" + task_id, {
                     **retained,
                     "phase": ("rejected" if task_id in journal["reopen"] else "reverify"
@@ -332,7 +344,50 @@ class Store:
             for prefix in ("readme", "candidate/readme", "verify"):
                 delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, prefix, len(prefix) + 1, prefix + '/'))
             self._put(db, rid, key, {**journal, "phase": "activated"})
+            if journal.get("output_protocol") == "workspace-files-v1":
+                self._put(db, rid, "plan_revision/pending-handoff", {"journal": key,
+                    "candidate": journal["candidate"], "commit": journal["candidate_commit"]})
             self._event(db, rid, "plan.patch_activated", {"revision": revision + 1, "affected": journal["affected"], "journal": key})
+
+    def finish_plan_candidate_handoff(self, rid, pointer, journal, candidate):
+        from .faults import StateConflict
+        from .review_authority import source_identity
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            def get(key):
+                return checkpoint_get_db(db, rid, key)
+            if (get("plan_revision/pending-handoff") != pointer or get(pointer["journal"]) != journal
+                    or get("plan") != journal["plan"]
+                    or get("workspace-candidate/" + candidate["ref"]["id"]) != candidate
+                    or candidate.get("handoff_receipt", {}).get("status") != "completed"):
+                raise StateConflict("Plan handoff consumer changed; preserve the activated journal")
+            from .candidate_workspace import CandidateRef, CandidateWorkspace
+            from .workspace import WorkspaceManager
+            seal = CandidateWorkspace(self, None).verify_seal(CandidateRef.model_validate(candidate["ref"]), candidate["ref"]["seal"])
+            WorkspaceManager.verify_stage_checkout(Path(journal["integration"]), candidate["handoff_receipt"], seal)
+            pending = get(journal["candidate_reservation"])
+            from .plan_candidates import UPSTREAM
+            for key in UPSTREAM:
+                expected = (digest({"version": 1, "artifact_hash": digest(journal["plan"]),
+                    "review_hash": digest(journal["review"]),
+                    "review_key": "authority/reviews/" + digest(journal["review"])})
+                    if key == "authority/accepted/plan" else pending["upstream_receipts"][key])
+                if digest(get(key)) != expected:
+                    raise StateConflict("Plan upstream acceptance changed before handoff publication")
+            sources = dict(pending["authority_sources"])
+            sources["plan"] = digest(journal["plan"])
+            sources["plan_revision/current"] = digest(get("plan_revision/current"))
+            actual = source_identity(lambda key: self._submitted_answers(db, rid) if key == "authority/submitted-answers" else get(key))
+            if actual != sources:
+                raise StateConflict("Plan authority or answers changed before final handoff publication")
+            upstream = {k: v for k, v in sources.items() if k not in {"plan", "plan_revision/current"}}
+            upstream["provider_research"] = digest(get("provider_research"))
+            self._put(db, rid, "candidate/plan", {"output_protocol": "workspace-files-v1",
+                "metadata": journal["plan"], "candidate": journal["candidate"], "commit": journal["candidate_commit"],
+                "integrated": True, "authority_sources": sources, "upstream_sources": upstream})
+            self._put(db, rid, pointer["journal"], {**journal, "handoff_completed": True})
+            self._put(db, rid, "plan_revision/pending-handoff", None)
+            self._event(db, rid, "plan.candidate_handoff_completed", {"journal": pointer["journal"], "commit": journal["candidate_commit"]})
 
     def _run(self, row):
         if row is None:

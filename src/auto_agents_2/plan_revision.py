@@ -17,6 +17,7 @@ from .models import (
     Command,
     EvidenceContract,
     EvidencePlanReview,
+    PlanMetadata,
     PlanResult,
     PreviewSpec,
     Record,
@@ -32,6 +33,8 @@ from .util import atomic_write, digest
 def materialize_plan(store, rid, work, plan):
     path = work / "docs/aa2/plan.md"
     if getattr(plan, "output_protocol", None) == "workspace-files-v1":
+        from .plan_candidates import finish_handoff
+        finish_handoff(store, rid, work)
         from .artifacts import ArtifactStore
         from .candidate_workspace import DocumentRef
         from .faults import StateConflict
@@ -164,7 +167,8 @@ def valid_coverage_receipt(journal, get, receipt):
     rows = get("coverage_checks") or []
     return (receipt.get("verified") is True and receipt.get("checks_hash") == digest(rows)
             and passed([CheckResult.model_validate(row) for row in rows])
-            and all(row.get("source_hash") == journal["source_hash"] for row in rows))
+            and all(row.get("source_hash") == (journal["candidate_source_hash"]
+                    if journal.get("output_protocol") == "workspace-files-v1" else journal["source_hash"]) for row in rows))
 
 
 def validate_timing_journal(journal):
@@ -172,7 +176,7 @@ def validate_timing_journal(journal):
     patch_data = journal.get('patch', {})
     if not patch_data.get('timing_corrections'):
         return
-    patch = PlanPatch.model_validate(patch_data)
+    patch = parse_plan_patch(patch_data)
     previous = parse_plan(journal['previous_plan'])
     candidate, affected, reopen = apply_patch(previous, patch, journal['base_revision'],
         set(patch.failure_ids), {t.id: t.origin_id for t in previous.tasks})
@@ -235,6 +239,21 @@ class PlanAmendmentMetadata(WorkspaceMetadata):
     preview: PreviewSpec | None = None
     environment_file: str | None = None
     requirements_file: str | None = None
+
+
+class PlanPatchMetadata(PlanAmendmentMetadata):
+    evidence_contract: EvidenceContract
+
+
+def parse_plan_patch(value):
+    """Versioned structural plan changes; never infer a source-body adapter."""
+    if isinstance(value, dict) and "output_protocol" in value:
+        if value["output_protocol"] != "workspace-files-v1":
+            raise AA2Error("Unknown plan amendment output protocol")
+        return PlanPatchMetadata.model_validate(value)
+    if isinstance(value, dict) and "document_refs" in value:
+        raise AA2Error("Plan amendment document references lack their explicit protocol")
+    return PlanPatch.model_validate(value)
 
 
 def descendants(plan, seeds):
@@ -326,7 +345,18 @@ def apply_patch(plan: PlanResult, patch: PlanPatch, revision: int, failures: set
             _retain_checks(task.checks, [c for t in replacements for c in t.checks])
     changes = {k: getattr(patch, k) for k in ("final_checks", "runtime_prepare", "runtime_probes", "preview", "environment_file", "requirements_file")
                if getattr(patch, k) is not None}
-    candidate = plan.model_copy(update={"tasks": list(tasks.values()), "document": patch.document, **changes}).model_copy(deep=True)
+    if isinstance(patch, PlanPatchMetadata):
+        if (patch.output_protocol != "workspace-files-v1" or len(patch.document_refs) != 1
+                or patch.document_refs[0].get("path") != "docs/aa2/plan.md"):
+            raise AA2Error("Metadata plan amendment requires its exact controller plan document reference")
+        values = plan.model_dump(exclude={"document", "output_protocol", "document_refs", "evidence_contract"})
+        candidate = PlanMetadata.model_validate({**values, "tasks": [t.model_dump() for t in tasks.values()], **changes,
+            "output_protocol": "workspace-files-v1", "document_refs": patch.document_refs,
+            "evidence_contract": patch.evidence_contract.model_dump()}).model_copy(deep=True)
+    else:
+        if getattr(plan, "output_protocol", None) == "workspace-files-v1":
+            raise AA2Error("A legacy body proposal cannot replace a metadata plan")
+        candidate = plan.model_copy(update={"tasks": list(tasks.values()), "document": patch.document, **changes}).model_copy(deep=True)
     if patch.evidence_contract is not None:
         candidate.evidence_contract = patch.evidence_contract.model_copy(deep=True)
     from .evidence_admission import preserve_obligations

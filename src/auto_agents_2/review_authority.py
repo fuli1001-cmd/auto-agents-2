@@ -563,7 +563,8 @@ def validate_journal_authority(journal, get):
             or receipt.get("basis") != basis or receipt.get("review_hash") != digest(raw)
             or basis["source_identity"] != source_identity(get)
             or basis["candidate_hash"] != digest(candidate)
-            or basis["source_hash"] != journal["source_hash"]):
+            or basis["source_hash"] != (journal["candidate_source_hash"]
+                if journal.get("output_protocol") == "workspace-files-v1" else journal["source_hash"])):
         raise AA2Error("Prepared review authority lost its exact source, version, candidate or independent receipt")
     return assessment
 

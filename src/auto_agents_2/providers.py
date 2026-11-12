@@ -616,7 +616,7 @@ class ProviderRouter:
                 family = "workspace-metadata-correction-v1"
             elif access:
                 from .authoring import author_instructions
-                prompt = author_instructions(stage) + "\n<context>\n" + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>"
+                prompt = author_instructions(stage, access.purpose) + "\n<context>\n" + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>"
                 family = "workspace-files-v1"
             else:
                 prompt, family = self.compiler.compile(stage, prompt_context, eff["model"], eff["prompt_profile"])

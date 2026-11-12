@@ -1904,6 +1904,8 @@ class WorkflowEngine:
         base = self.store.get(rid, "baseline")
         work = self.workspaces.allocate(rid, "integration", base)
         self.resources.register(work, "worktree", rid)
+        if self.store.get(rid, "plan_revision/pending-handoff") and not stop_after:
+            materialize_plan(self.store, rid, work, parse_plan(self.store.get(rid, "plan")))
         source_hash = tree_hash(work)
         original = self.artifacts.read(raw["artifact"])
         raw_hash = raw["artifact"]["hash"]
