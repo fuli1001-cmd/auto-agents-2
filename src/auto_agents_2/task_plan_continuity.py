@@ -11,7 +11,7 @@ from pathlib import PurePosixPath
 
 from .errors import AA2Error
 from .faults import StateConflict
-from .models import PlanResult
+from .models import parse_plan
 from .plan_revision import PlanPatch, apply_patch
 from .planning import task_dependencies
 from .review_authority import source_identity, validate_review
@@ -109,7 +109,7 @@ def _chain(rows, identity, task, saved, basis, *, journal_items=None):
         def journal_items():
             return ((key, value) for key, value in rows.items() if key.startswith("plan_revision/journal/"))
     current = rows["plan"]
-    tasks = {t.id: t for t in PlanResult.model_validate(current).tasks}
+    tasks = {t.id: t for t in parse_plan(current).tasks}
     if task.model_dump() != tasks[task.id].model_dump():
         return None
     closure = task_dependencies(task, tasks) | {task.id}
@@ -154,7 +154,7 @@ def _chain(rows, identity, task, saved, basis, *, journal_items=None):
                     return {"version": 1, "revision": revision - 1}
                 return rows.get(key, default)
             validate_contract_journal(journal, historical_get)
-        old = PlanResult.model_validate(previous)
+        old = parse_plan(previous)
         patch = PlanPatch.model_validate(journal["patch"])
         candidate, affected, reopen = apply_patch(old, patch, revision - 1, set(patch.failure_ids),
                                                   {t.id: t.origin_id for t in old.tasks})

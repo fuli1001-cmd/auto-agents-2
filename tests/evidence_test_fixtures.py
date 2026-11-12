@@ -22,9 +22,9 @@ def evidence_review(context, review=None, **changes):
             CheckProducer,
             CheckProductionAssessment,
             CheckProductionBinding,
-            PlanResult,
+            parse_plan,
         )
-        plan = PlanResult.model_validate(context["plan"])
+        plan = parse_plan(context["plan"])
         # Scenario fixture declaration, not a controller fallback. General legacy
         # scenarios use semantic acceptance; dedicated closure tests supply the
         # command-backed classifications and invalid cases explicitly.

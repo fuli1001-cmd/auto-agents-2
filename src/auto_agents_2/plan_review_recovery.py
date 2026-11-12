@@ -8,7 +8,7 @@ from .check_production import validate_review as validate_production_review
 from .context_plan import CONTEXT_VERSION
 from .evidence_admission import admission_context, validate_obligations
 from .faults import StateConflict
-from .models import EvidencePlanReview, PlanResult
+from .models import EvidencePlanReview, parse_plan
 from .stage_responsibilities import GATES, validate_correction_request
 from .state_codec import checkpoint_query_db
 from .util import digest
@@ -57,7 +57,7 @@ class PlanReviewRecovery:
                 or basis["source_identity"] != identity or basis["source_hash"] != source
                 or self.store.get(rid, "invocation/plan-review", {}).get("result") != raw):
             raise StateConflict("Upstream plan review no longer binds the current candidate and source")
-        plan = PlanResult.model_validate(candidate)
+        plan = parse_plan(candidate)
         review = EvidencePlanReview.model_validate(raw)
         context = admission_context(lambda key: self.store.get(rid, key),
                                     shared_browsers=self.engine.config.load().shared_cache.enabled)

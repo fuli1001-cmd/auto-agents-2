@@ -75,6 +75,8 @@ from .models import (
     IntakeResult,
     PlanResult,
     ReviewResult,
+    parse_intake,
+    parse_plan,
 )
 from .patch_repair import PatchRepairService
 from .plan_review_recovery import PlanReviewRecovery
@@ -584,7 +586,7 @@ class WorkflowEngine:
         elif scope == "final-checks" and updates[f"replanning/evidence/{scope}"]["comparable"]:
             plan_data = self.store.get(rid, "plan")
             if plan_data:
-                plan = PlanResult.model_validate(plan_data)
+                plan = parse_plan(plan_data)
                 done = set(self.store.get(rid, "develop/done", []))
                 for task in plan.tasks:
                     if task.id not in done:
@@ -688,7 +690,7 @@ class WorkflowEngine:
 
     def _legacy_recovery(self, rid):
         pending = self.store.get(rid, "replanning/pending")
-        plan = PlanResult.model_validate(self.store.get(rid, "plan"))
+        plan = parse_plan(self.store.get(rid, "plan"))
         for task in plan.tasks:
             key = "develop/task/" + task.id
             proposal = self.store.get(rid, "invocation/" + key, {}).get("result", {})
@@ -721,7 +723,7 @@ class WorkflowEngine:
         plan_data = self.store.get(rid, "plan")
         if pending.get("stage") != "plan" or not plan_data:
             return False
-        plan = PlanResult.model_validate(plan_data)
+        plan = parse_plan(plan_data)
         for task in plan.tasks:
             key = f"develop/task/{task.id}"
             saved = self.store.get(rid, key, {})
@@ -777,7 +779,7 @@ class WorkflowEngine:
         plan_data = self.store.get(rid, "plan")
         if pending.get("stage") != "plan" or not plan_data:
             return False
-        plan = PlanResult.model_validate(plan_data)
+        plan = parse_plan(plan_data)
         for task in plan.tasks:
             key = f"develop/task/{task.id}"
             saved = self.store.get(rid, key, {})
@@ -921,7 +923,7 @@ class WorkflowEngine:
         if (not integration.is_dir() or integration.is_symlink()
                 or not self.approvals.human(rid, integration, actions)):
             return False
-        for task in PlanResult.model_validate(plan_data).tasks:
+        for task in parse_plan(plan_data).tasks:
             key = f"develop/task/{task.id}"
             saved = self.store.get(rid, key, {})
             invocation = self.store.get(rid, "invocation/" + key, {})
@@ -1932,7 +1934,7 @@ class WorkflowEngine:
             else:
                 raise Replan("clarify", "Clarification batch ended without accepted coverage. "
                              "Assess the persisted answers and review findings before another attempt.")
-        result = IntakeResult.model_validate(assessment)
+        result = parse_intake(assessment)
         if not rebuilding and ProjectProfile.detect(work, self.config.load().project_profile).has_frontend:
             result.frontend = True
             assessment = result.model_dump()
@@ -1981,7 +1983,7 @@ class WorkflowEngine:
                     "and propose verification commands for the current project. Do not claim success or "
                     "reimplement satisfied behaviour; the controller must execute and validate the checks.")
             environment = await self._environment(work, rid,
-                PlanResult.model_validate(self.store.get(rid, "plan")) if retained_verification else None)
+                parse_plan(self.store.get(rid, "plan")) if retained_verification else None)
             evidence = await self._run_checks(rid, checks, work, environment)
             self._replan_checks(rid, "coverage", checks, evidence, work, environment)
             self.store.checkpoint(rid, "coverage_checks", [r.model_dump() for r in evidence])
@@ -2002,7 +2004,7 @@ class WorkflowEngine:
                 raise Replan("clarify", "Coverage verification failed. Distinguish actual regressions from missing test infrastructure; do not reimplement satisfied behaviour.")
         spec_dir = work / "docs/requirements"
         acceptance = "\n\n".join(f"### {r.id}: {r.description}\n" + "\n".join(f"- {a}" for a in r.acceptance) for r in result.requirements)
-        atomic_write(spec_dir / f"{rid}.md", result.document + "\n\n## 验收条目\n\n" + acceptance + f"\n\n原始输入指纹：`{raw['hash']}`\n")
+        atomic_write(spec_dir / f"{rid}.md", result.document + "\n\n## 验收条目\n\n" + acceptance + f"\n\n原始输入指纹：`{raw['hash']}`\n", 0o644)
         context.update(admission_context(lambda key: self.store.get(rid, key),
                                          shared_browsers=self.config.load().shared_cache.enabled))
         for stage in ("provider_research", "prototype", "design", "plan"):
@@ -2023,6 +2025,17 @@ class WorkflowEngine:
                 else:
                     recovery.prepare(rid)
             if cached:
+                if cached.get("output_protocol") == "workspace-files-v1" and stage in {"design", "plan"}:
+                    if stage == "design":
+                        cached = await self._candidate_design(rid, work, context)
+                        context["design_review"] = DesignDocuments(self).context(rid, work)
+                    else:
+                        cached = await self._candidate_plan(rid, work, context, result, verification_only, rebuilding)
+                    context[stage] = cached
+                    if stage == stop_after:
+                        self.store.update(rid, status="PAUSED", stage=stage, pause_reason="requested_stage_boundary")
+                        return self.store.run(rid)
+                    continue
                 if stage == "provider_research":
                     try:
                         validate_research_output(cached)
@@ -2108,6 +2121,13 @@ class WorkflowEngine:
                 context["task_budgets"] = origin_state["budgets"]
                 context["unresolved_issues"] = [issue for issue in IssueLedger(self.store, self.artifacts).unresolved(rid)
                                                 if issue["scope"] == "plan-review"]
+                if not self.store.get(rid, "candidate/plan", {}).get("document"):
+                    stage_data = await self._candidate_plan(rid, work, context, result, verification_only, rebuilding)
+                    context[stage] = stage_data
+                    if stage == stop_after:
+                        self.store.update(rid, status="PAUSED", stage=stage, pause_reason="requested_stage_boundary")
+                        return self.store.run(rid)
+                    continue
             if stage == "prototype":
                 document, retrieved = await self._prepare_prototype(rid, work, result, assessment, context, original)
             else:
@@ -2249,7 +2269,7 @@ class WorkflowEngine:
                 self.store.checkpoint(rid, "evidence_admission/initial",
                                       admission_record(document, review, review_context))
             if stage != "design" and not (stage == "plan" and rebuilding):
-                atomic_write(work / "docs/aa2" / f"{stage}.md", document.document)
+                atomic_write(work / "docs/aa2" / f"{stage}.md", document.document, 0o644)
             stage_data = document.model_dump()
             if retrieved:
                 stage_data["verified_sources"] = [{k: v for k, v in source.items() if k != "excerpt"} for source in retrieved]
@@ -2267,7 +2287,7 @@ class WorkflowEngine:
                 updates.update(ResearchAcquisitionRecovery(self).acceptance(rid, document.model_dump(), review, retrieved))
             if stage == "plan" and rebuilding:
                 self.authority.commit(rid, stage, stage_data, review, updates, work)
-                atomic_write(work / "docs/aa2" / f"{stage}.md", document.document)
+                atomic_write(work / "docs/aa2" / f"{stage}.md", document.document, 0o644)
             else:
                 self.store.checkpoints(rid, updates)
             context[stage] = stage_data
@@ -2276,7 +2296,7 @@ class WorkflowEngine:
                 return self.store.run(rid)
         if self.store.get(rid, CONTRACT_REENTRY):
             raise StateConflict("Contract rebuild must finish independent preservation review before execution")
-        plan = PlanResult.model_validate(self.store.get(rid, "plan"))
+        plan = parse_plan(self.store.get(rid, "plan"))
         if not self.store.get(rid, "plan_revision/current"):
             self.store.checkpoint(rid, "plan_revision/current", {"version": 1, "revision": 1})
         materialize_plan(self.store, rid, work, plan)
@@ -2807,6 +2827,123 @@ class WorkflowEngine:
                 "source_hash", "review_documents", "review_specification", "review", "review_artifact")},
             **authority_updates})
         return stage_data
+
+    async def _candidate_plan(self, rid, integration, context, assessment, verification_only=False, rebuilding=False):
+        from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, source_identity_scope
+        from .check_production import activation_updates
+        from .models import PlanMetadata
+        candidates, key = self.authoring.candidates, "candidate/plan"
+        pending = self.store.get(rid, key, {})
+        sources = self.authority.identity(rid)
+        upstream = {k: v for k, v in sources.items() if k not in {"plan", "plan_revision/current"}}
+        upstream["provider_research"] = digest(self.store.get(rid, "provider_research"))
+        if not pending:
+            if context["specification"] != self.store.get(rid, "clarify"):
+                raise StateConflict("Planner context differs from the accepted specification")
+            base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/plan", "aa2: accepted planning inputs")
+            spec = CandidateSpec(run=rid, operation="plan", stage="plan", purpose="initial_plan",
+                generation=self.store.run(rid)["data"].get("replans", 0) + 1, allowed_paths=["docs/aa2/plan.md"],
+                sensitive_paths=self.config.load().sensitive_paths, contracts={"authority": digest(sources)})
+            pending = {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
+                "request": context, "authority_sources": sources, "upstream_sources": upstream,
+                "origin_state": self.store.task_origin_state(rid)}
+            self.store.checkpoint(rid, key, pending)
+        if (pending.get("output_protocol") != "workspace-files-v1" or pending.get("upstream_sources") != upstream
+                or not pending.get("integrated") and pending.get("authority_sources") != sources):
+            raise StateConflict("Planner upstream authority or answers changed; preserve the original candidate")
+        if not pending.get("metadata"):
+            outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"], pending["request"])
+            ref = outcome.candidate_ref
+            document = outcome.metadata.model_copy(update={"output_protocol": "workspace-files-v1",
+                "document_refs": [candidates.document(ref, "docs/aa2/plan.md").model_dump()]})
+            pending.update(candidate=ref.model_dump(), metadata=document.model_dump(), author_metadata=document.model_dump())
+            self.store.checkpoint(rid, key, pending)
+        ref = CandidateRef.model_validate(pending["candidate"])
+        document = PlanMetadata.model_validate(pending["metadata"])
+        data, work = candidates.record(ref), Path(ref.source)
+        candidates.verify_seal(ref, ref.seal)
+        if pending.get("integrated"):
+            if self.store.get(rid, "plan") != document.model_dump() or not self.authority.accepted(rid, "plan", document.model_dump()):
+                raise StateConflict("Accepted plan no longer matches its retained stage receipt")
+            materialize_plan(self.store, rid, integration, document)
+            return document.model_dump()
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            if data["status"] == "AUTHOR_SEALED":
+                candidates.precheck(ref)
+            if candidates.record(ref)["status"] == "PRECHECKED":
+                await self.authoring.review_protection(ref, pending["request"])
+            unmet = {c.requirement_id for c in assessment.coverage if c.status != "satisfied"}
+            if not verification_only and not unmet:
+                unmet = {r.id for r in assessment.requirements}
+            if verification_only and document.mode != "verification_only":
+                raise Replan("plan", "Satisfied coverage requires a verification-only contract without implementation tasks")
+            validate_plan(document, unmet, coverage_verified=verification_only)
+            review_context = dict(pending["request"])
+            review_context["unsupported_evidence_obligations"] = validate_obligations(document, review_context)
+            for task in document.tasks:
+                verification_commands(task.checks, work, document.runtime_prepare)
+            review_context["verification_contract"] = self._verification_contract(verification_commands(
+                [*document.final_checks, *document.runtime_probes], work, document.runtime_prepare, prepare_all=True))
+            if not document.runtime_probes:
+                raise Replan("plan", "Declare lightweight runtime probes without user or production data writes")
+            if assessment.frontend and document.preview is None:
+                raise Replan("plan", "Frontend plan requires a runnable preview and route mapping")
+            origin_state = self.store.task_origin_state(rid)
+            prior = pending["origin_state"]["origins"]
+            if (origin_state["budgets"] != pending["origin_state"]["budgets"]
+                    or origin_state["origins"] != pending.get("registered_origins", prior)):
+                raise StateConflict("Planning task origins or cumulative counters changed")
+            origins = dict(prior)
+            for task in document.tasks:
+                if task.id in prior:
+                    task.origin_id = prior[task.id]
+                elif prior and task.origin_id not in set(prior.values()):
+                    raise Replan("plan", f"Replacement task {task.id} must retain an existing origin_id")
+                else:
+                    task.origin_id = task.origin_id or task.id
+                origins[task.id] = task.origin_id
+            pending.update(metadata=document.model_dump(), registered_origins=origins)
+            self.store.checkpoints(rid, {key: pending, "task_origins": origins})
+            review_context.update(task_origins=origins, task_origin_validation={
+                "status": "passed", "registration": "existing" if prior else "initial", "prior_origins": prior,
+                "budget_counters_unchanged": True, "scope": "Origin registration only; independent plan review remains required"},
+                plan=document.model_dump(), review_kind="plan", evidence_candidate_hash=digest(document.model_dump()),
+                candidate_seal=ref.seal, project=self.contexts.build(work))
+            review = await self._invoke("review", review_context, EvidencePlanReview, work, rid,
+                "plan-review", fresh=True, interactive_retry=False,
+                workspace_access=WorkspaceAccess(mode="read_only", purpose="plan_review", candidate=ref, input_seal=ref.seal))
+            review_context = self.authority.context(rid, review, review_context)
+            current_admission = admission_context(lambda name: self.store.get(rid, name),
+                shared_browsers=self.config.load().shared_cache.enabled)
+            if any(review_context.get(name) != value for name, value in current_admission.items()):
+                raise StateConflict("Plan admission inputs changed during review")
+            try:
+                validate_admission_review(document, review, review_context)
+            except HumanIntervention:
+                self.store.checkpoint(rid, "evidence_admission/blocked", {
+                    "plan": document.model_dump(), "review": review.model_dump(), "context": review_context})
+                raise
+            except AA2Error as exc:
+                PlanReviewRecovery(self).route(rid, work, document.model_dump(), review, upstream_context=review_context)
+                raise Replan("plan", str(exc) + "\n" + review.summary) from exc
+            authority_updates = self.authority.acceptance(rid, "plan", document.model_dump(), review)
+            admission = admission_record(document, review, review_context)
+            review_ref = self.artifacts.put(review.model_dump(), "review")
+            pending.update(review=review.model_dump(), review_artifact=review_ref, admission=admission)
+            self.store.checkpoints(rid, {key: pending, "evidence_admission/initial": admission})
+            if not candidates.record(ref).get("acceptance"):
+                candidates.retain_gate(ref, "plan_review", [review_ref, self.artifacts.put(admission, "plan_admission")], passed=True)
+                candidates.accept(ref, document.model_dump())
+            commit = self.workspaces.accept_candidate(candidates, ref, candidates.record(ref)["acceptance"], "aa2: accepted plan")
+            self.workspaces.handoff_candidate(candidates, ref, integration)
+            candidates.verify_seal(ref, ref.seal)
+            updates = {"plan": document.model_dump(), key: {**pending, "commit": commit, "integrated": True},
+                       **activation_updates(admission), **authority_updates}
+            if rebuilding:
+                self.authority.commit(rid, "plan", document.model_dump(), review, updates, work)
+            else:
+                self.store.publish_candidate_stage(rid, "plan", pending, candidates.record(ref), sources, updates)
+        return document.model_dump()
 
     async def _candidate_environment(self, ref, rid, plan, review_context):
         """Prepare dependencies and finite source generators on the authored directory."""
@@ -3486,7 +3623,7 @@ class WorkflowEngine:
                     inherited_tasks["task_state/" + task["id"]] = {"version": 1, "revision": 1, "implementation": "accepted", "evidence": "stale"}
                 self.store.checkpoints(rid, {**inherited_tasks, "develop/done": [t["id"] for t in plan_data["tasks"]],
                     "task_origins": self.store.get(source_run, "task_origins", {})})
-        plan = PlanResult.model_validate(plan_data) if plan_data else None
+        plan = parse_plan(plan_data) if plan_data else None
         approval_context = {}
         if self.store.get(rid, "clarify", {}).get("frontend"):
             if not self.store.get(rid, "prototype") or not plan or not plan.preview:
@@ -3502,7 +3639,7 @@ class WorkflowEngine:
         self.store.checkpoint(rid, "verify/checkout_policy", policy)
         candidate_hash = tree_hash(work)
         checks = self._candidate_checks(plan, work) if plan else (
-            IntakeResult.model_validate(self.store.get(rid, "clarify")).verification or self.config.load().verification)
+            parse_intake(self.store.get(rid, "clarify")).verification or self.config.load().verification)
         evidence = await self._checks(rid, checks, work, environment, phase="reuse")
         if not passed(evidence):
             self.store.checkpoint(rid, "verify/checks", [c.model_dump() for c in evidence])
@@ -3559,7 +3696,7 @@ class WorkflowEngine:
         return await self.delivery.finish(rid, candidate=candidate, work=work, environment=environment, plan=plan, outcome="NO_CHANGES")
 
     async def _runtime_checks(self, rid, journal, environment):
-        plan = PlanResult.model_validate(journal["plan"]) if journal["plan"] else None
+        plan = parse_plan(journal["plan"]) if journal["plan"] else None
         commands = runtime_commands(plan, self.project, environment)
         attempt = journal.get("runtime_attempt_id") or identifier("runtime-probe")
         checks = []
@@ -3650,7 +3787,7 @@ class WorkflowEngine:
             if unmerged:
                 await self._delivery_repair(rid, work, {"conflicts": unmerged, "incoming": incoming}, unmerged,
                                             observation="merge/" + digest([incoming, journal["candidate"]]))
-        plan = PlanResult.model_validate(journal["plan"]) if journal["plan"] else None
+        plan = parse_plan(journal["plan"]) if journal["plan"] else None
         while True:
             environment = await self._environment(work, rid, plan)
             self._export_environment(work, environment)
@@ -3659,7 +3796,7 @@ class WorkflowEngine:
             self.store.checkpoint(rid, "verify/checkout_policy", checkout_policy)
             before = tree_hash(work)
             checks = (self._candidate_checks(plan, work) if plan else
-                      IntakeResult.model_validate(self.store.get(rid, "clarify")).verification)
+                      parse_intake(self.store.get(rid, "clarify")).verification)
             checks = checks or self.config.load().verification
             verification_operation_id = self.store.get(rid, "recovery/delivery-recheck-active") or [journal["candidate"], incoming, journal["reintegrations"]]
             batch_key = "verification/batches/" + self._verification_operation(rid, checks, work, environment,
@@ -3881,8 +4018,8 @@ class WorkflowEngine:
                     ("plan", "verify/identity", "verify/checks", "verify/visuals")}
         try:
             plan_data = snapshot["plan"]
-            plan = PlanResult.model_validate(plan_data) if plan_data else None
-            journal_plan = PlanResult.model_validate(journal["plan"]) if journal["plan"] else None
+            plan = parse_plan(plan_data) if plan_data else None
+            journal_plan = parse_plan(journal["plan"]) if journal["plan"] else None
             checks = [CheckResult.model_validate(row) for row in snapshot["verify/checks"] or []]
             if (not checks or not snapshot["verify/identity"]
                     or snapshot["verify/identity"] != journal["validation"]
@@ -3920,7 +4057,7 @@ class WorkflowEngine:
                     saved = journal["environment"]
                     environment = Environment(Path(saved["prefix"]), saved["fingerprint"], saved.get("resolution", {}))
                     commands = self._candidate_checks(plan, work) if plan else (
-                        IntakeResult.model_validate(self.store.get(rid, "clarify")).verification
+                        parse_intake(self.store.get(rid, "clarify")).verification
                         or self.config.load().verification)
                     assessment = reusable(commands, checks, work, environment, self.artifacts)
                     if not assessment.allowed:

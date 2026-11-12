@@ -7,6 +7,7 @@ from .config import ConfigStore
 from .environment import Environment
 from .errors import AA2Error
 from .faults import ResourceBoundary, StateConflict
+from .models import parse_plan
 from .util import digest, identifier, write_json
 from .workspace import git, legacy_tree_hash, tree_hash
 
@@ -261,12 +262,11 @@ class DeliveryCoordinator:
     def runtime_identity(self, journal):
         from .builds import generated_entry, runtime_commands, verification_commands
         from .evidence import input_identity, runtime_configuration
-        from .models import PlanResult
         from .util import contained
         project = self.workspaces.project
         env = Environment(Path(journal["environment"]["prefix"]), journal["environment"]["fingerprint"],
                           journal["environment"].get("resolution", {}))
-        plan = PlanResult.model_validate(journal["plan"]) if journal.get("plan") else None
+        plan = parse_plan(journal["plan"]) if journal.get("plan") else None
         commands = runtime_commands(plan, project, env)
         if plan and plan.preview:
             commands = verification_commands([*commands, plan.preview.command], project)
@@ -284,7 +284,7 @@ class DeliveryCoordinator:
         from .artifacts import ArtifactStore
         from .builds import runtime_commands
         from .evidence import reusable
-        from .models import CheckResult, PlanResult
+        from .models import CheckResult
         self.workspaces.clean_target(journal["target"])
         prefix = Path(journal["environment"]["prefix"])
         if (self.workspaces.head(journal["target"]) != journal["candidate"]
@@ -299,7 +299,7 @@ class DeliveryCoordinator:
         artifacts = ArtifactStore(self.store.root)
         rows = [CheckResult.model_validate(row) for row in evidence.get("checks", [])]
         env = Environment(prefix, journal["environment"]["fingerprint"], journal["environment"].get("resolution", {}))
-        plan = PlanResult.model_validate(journal["plan"]) if journal["plan"] else None
+        plan = parse_plan(journal["plan"]) if journal["plan"] else None
         if plan and plan.preview and evidence.get("browser_version") != self.application_browser_version():
             self._invalidate_completion(rid, journal, {"code": "application_browser_version_changed", "category": "evidence"})
             return None

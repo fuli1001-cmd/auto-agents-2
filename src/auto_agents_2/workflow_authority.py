@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from .errors import AA2Error, RecoveryPathExhausted
 from .faults import HumanIntervention, HumanRequirement, StateConflict
-from .models import ReviewResult
+from .models import ReviewResult, parse_plan
 from .review_authority import (
     KINDS,
     InvalidAuthorityReview,
@@ -210,8 +210,8 @@ class WorkflowAuthority:
             validate_admission_review,
             validate_obligations,
         )
-        from .models import EvidencePlanReview, PlanResult
-        plan = PlanResult.model_validate(data)
+        from .models import EvidencePlanReview
+        plan = parse_plan(data)
         if plan.evidence_contract is None:
             raise Replan("plan", "Retain the legacy plan; formally map its evidence obligations before new acceptance.")
         context = {**context, **admission_context(lambda key: self.store.get(rid, key),
@@ -244,9 +244,8 @@ class WorkflowAuthority:
         if not blocked:
             return []
         from .evidence_admission import validate_admission_review
-        from .models import PlanResult
         try:
-            validate_admission_review(PlanResult.model_validate(blocked["plan"]),
+            validate_admission_review(parse_plan(blocked["plan"]),
                                       blocked["review"], blocked["context"])
         except HumanIntervention as exc:
             identity = digest([exc.reason_code, exc.phase, exc.requirement.model_dump()])
@@ -299,10 +298,10 @@ class WorkflowAuthority:
         if (not self.store.get(rid, "authority/protocol") or saved.get("phase") != "implementing"
                 or saved.get("authority_sources")):
             return saved
-        from .models import ImplementationResult, PlanResult
+        from .models import ImplementationResult
         from .source_history import SourceHistory
         from .workspace import prepare_changes, tree_hash
-        plan = PlanResult.model_validate(self.store.get(rid, "plan"))
+        plan = parse_plan(self.store.get(rid, "plan"))
         rounds = self.store.get(rid, "rounds/" + (task.origin_id or task.id), {})
         state = self.store.get(rid, "task_state/" + task.id, {})
         if (saved.get("recovery_permit") or rounds.get("round") != 1 or state.get("revision", 1) != 1
@@ -393,7 +392,6 @@ class WorkflowAuthority:
         from pathlib import Path
 
         from .faults import ApprovalBoundary
-        from .models import PlanResult
         from .source_history import SourceHistory
         from .workspace import git, legacy_tree_hash, tree_hash
         work = Path(journal["work"])
@@ -413,7 +411,7 @@ class WorkflowAuthority:
             proof = self.receipt(rid, raw)
             if raw["approved"] and proof["basis"]["source_hash"] == before:
                 return
-        plan = PlanResult.model_validate(journal["plan"]) if journal.get("plan") else None
+        plan = parse_plan(journal["plan"]) if journal.get("plan") else None
         history = SourceHistory(self.engine)
         context = {"project": self.engine.contexts.build(work), "plan": journal.get("plan"),
             "specification": self.store.get(rid, "clarify"), "previous_verdict": raw,

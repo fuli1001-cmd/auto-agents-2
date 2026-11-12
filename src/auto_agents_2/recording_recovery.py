@@ -13,7 +13,7 @@ from pydantic import Field
 from .collection import capture_contract, policy_identity, run_collection
 from .errors import AA2Error, CollectionError, PolicyViolation
 from .faults import StateConflict
-from .models import PlanResult, Record, ReviewResult
+from .models import Record, ReviewResult, parse_plan
 from .plan_revision import EvidencePatchReview
 from .safe_files import read_regular
 from .test_reports import read_junit
@@ -504,7 +504,7 @@ def validate_journal(journal, get, root):
             or not permit or permit.get('recording') != proof):
         raise StateConflict('Recording PlanPatch admission or policy changed before activation')
     from .plan_revision import PlanPatch
-    previous, candidate = (PlanResult.model_validate(journal[k]) for k in ('previous_plan', 'plan'))
+    previous, candidate = (parse_plan(journal[k]) for k in ('previous_plan', 'plan'))
     validate_patch(record, previous, PlanPatch.model_validate(journal['patch']), candidate,
                    journal['affected'], journal['reopen'])
     expected = review_binding(record, journal['source_hash'], previous,

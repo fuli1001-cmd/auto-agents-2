@@ -8,7 +8,7 @@ from .decisions import DecisionRequest, DecisionResult, decision_request_identit
 from .execution_stages import stage_contract
 from .faults import HumanIntervention, HumanRequirement, StateConflict, route_failure
 from .interaction import choice_spec
-from .models import PlanResult, Record
+from .models import Record, parse_plan
 from .preview_evidence import PreviewEvidence
 from .recovery import (
     Diagnosis,
@@ -429,7 +429,7 @@ class RecoveryPolicy:
             state_identity=digest([guards, source, cfg.model_dump(), operation]))
         effects_plan = plan
         if transition and effects_plan is None and guards.get("plan"):
-            effects_plan = PlanResult.model_validate(guards["plan"])
+            effects_plan = parse_plan(guards["plan"])
         effects = {key: transition_effects(key, effects_plan) for key in choices if key in STAGE_REENTRY_ACTIONS}
         if effects:
             request.scope["stage_transitions"] = effects

@@ -7,8 +7,8 @@ Creating a seal or Git object does not accept the candidate.
 
 ## Implementation boundary
 
-The migration is under development. New task implementation and architecture
-authoring use the candidate API. Other stage and recovery handlers are still being
+The migration is under development. New task implementation, architecture and
+initial-plan authoring use the candidate API. Other stage and recovery handlers are still being
 migrated. This development revision is not a deployment or task-resume candidate
 for the completed architecture migration.
 
@@ -46,6 +46,12 @@ Implemented components:
   metadata correction using the original provider configuration. Unknown cleanup,
   failed correction and unknown dispatch retain their occupancy; no writer retry
   or provider fallback is introduced.
+- Initial plans pair their actual Markdown file with the complete structured DAG,
+  evidence contract, task origins and runtime obligations. Independent plan
+  admission binds both; its publication rechecks authority and activation evidence
+  transactionally. Plan consumers explicitly parse versioned metadata or preserved
+  historical records. A metadata plan's materialization verifies its completed Git
+  handoff and exact document bytes instead of rendering a JSON body.
 - Provider entry clears inherited formal-execution and generator capabilities.
   Reviewers and material probes retain their own read-only views; they cannot
   inherit candidate runtime or private execution-input mounts from their caller.

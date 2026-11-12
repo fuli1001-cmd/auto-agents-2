@@ -9,7 +9,7 @@ from .environment import EnvironmentManager
 from .errors import AA2Error
 from .faults import StateConflict
 from .installation_failure import MAX_LOG_BYTES, MAX_LOG_FILES, MAX_TOTAL_BYTES
-from .models import PlanResult
+from .models import parse_plan
 from .profiles import ProjectProfile
 from .util import digest
 from .workspace import git, path_allowed, tree_hash
@@ -79,7 +79,7 @@ def eligible(engine, rid, pending):
                 or evidence.get('outcome') != 'nonzero_exit' or type(evidence.get('exit_code')) is not int
                 or evidence['exit_code'] == 0 or PREREQUISITE.search(requirement['reason'])):
             return None
-        plan = PlanResult.model_validate(engine.store.get(rid, 'plan'))
+        plan = parse_plan(engine.store.get(rid, 'plan'))
         binding = evidence['controller_task']
         task = next(t for t in plan.tasks if t.id == binding['task_id'])
         saved = engine.store.get(rid, 'develop/task/' + task.id, {})

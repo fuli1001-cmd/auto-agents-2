@@ -6,7 +6,7 @@ import json
 from .builds import verification_layout
 from .errors import AA2Error
 from .faults import StateConflict
-from .models import CheckProductionAssessment, PlanResult
+from .models import CheckProductionAssessment, parse_plan
 from .util import digest
 
 PROTOCOL_KEY = "controller_check_production"
@@ -100,7 +100,7 @@ def active_receipt(get, plan=None):
     if not record and not get(REQUIRED_KEY):
         return None  # Historic accepted plan; never manufacture a new-protocol approval.
     try:
-        plan = plan or PlanResult.model_validate(get("plan"))
+        plan = plan or parse_plan(get("plan"))
         validate_receipt(record, plan)
     except (AA2Error, ValueError) as exc:
         raise StateConflict("Accepted check production receipt is missing, damaged or bound to a different plan/protocol",
@@ -179,7 +179,7 @@ def validate_review(plan, verdict, context):
         return
     validate_mapping(plan, assessment)
     if context.get("previous_plan"):
-        previous = PlanResult.model_validate(context["previous_plan"])
+        previous = parse_plan(context["previous_plan"])
         preserve_mapping(previous, plan, context.get("accepted_check_production"), assessment, context.get("patch", {}))
 
 
@@ -223,7 +223,7 @@ def observe(get, commands, results, work, environment, artifacts, *, task=None, 
         record = active_receipt(get)
         if record is None:
             return None
-        plan = PlanResult.model_validate(get("plan"))
+        plan = parse_plan(get("plan"))
         assessment = validate_receipt(record, plan)
         offsets = {}
         if task:

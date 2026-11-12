@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import Field
 
 from .errors import AA2Error
-from .models import EvidenceContract, EvidenceObligation, PlanResult, Record
+from .models import EvidenceContract, EvidenceObligation, Record, parse_plan
 from .plan_revision import PlanAmendment, PlanAmendmentMetadata, PlanPatch
 from .util import digest
 
@@ -185,7 +185,7 @@ def validate_materialization(journal, get, root, identity):
     if record["context"] != {k: frozen.get(k) for k in record["context"]}:
         raise AA2Error("Materialization source context changed")
     context = {**record["context"], PROTOCOL_KEY: record["protocol"], "base_revision": record["base_revision"]}
-    rebuilt = materialize(EvidencePlanPatch.model_validate(raw), PlanResult.model_validate(previous_data), context)
+    rebuilt = materialize(EvidencePlanPatch.model_validate(raw), parse_plan(previous_data), context)
     if rebuilt.model_dump() != patch_data or patch_data != journal.get("patch"):
         raise AA2Error("Materialization differs from the reviewed complete patch")
     candidate_ref = journal.get("materialized_candidate")

@@ -23,6 +23,7 @@ from .models import (
     ReviewResult,
     TaskSpec,
     WorkspaceMetadata,
+    parse_plan,
 )
 from .planning import validate_plan
 from .util import atomic_write, digest
@@ -30,6 +31,28 @@ from .util import atomic_write, digest
 
 def materialize_plan(store, rid, work, plan):
     path = work / "docs/aa2/plan.md"
+    if getattr(plan, "output_protocol", None) == "workspace-files-v1":
+        from .artifacts import ArtifactStore
+        from .candidate_workspace import DocumentRef
+        from .faults import StateConflict
+        from .safe_files import read_regular
+        from .workspace import WorkspaceManager, git
+        pending = store.get(rid, "candidate/plan", {})
+        if (pending.get("output_protocol") != "workspace-files-v1" or not pending.get("integrated")
+                or pending.get("metadata") != plan.model_dump()):
+            raise StateConflict("Metadata plan lacks its exact completed Git handoff")
+        refs = [DocumentRef.model_validate(row) for row in plan.document_refs]
+        if len(refs) != 1 or refs[0].path != "docs/aa2/plan.md":
+            raise StateConflict("Metadata plan has an ambiguous document set")
+        expected = ArtifactStore(store.root).bytes(refs[0].object)
+        try:
+            actual = read_regular(path, len(expected))
+        except (OSError, ValueError) as exc:
+            raise StateConflict("Plan checkout differs from its accepted document; preserve the current file") from exc
+        if (actual != expected
+                or not WorkspaceManager(store.root.parent).is_ancestor(pending["commit"], git(work, "rev-parse", "HEAD"))):
+            raise StateConflict("Plan checkout differs from its accepted document or Git lineage")
+        return  # Git delivered the author's actual document; never render JSON text.
     revision = store.get(rid, "plan_revision/current", {}).get("revision", 1)
     prior = store.get(rid, f"plan_revision/history/{revision - 1}", {}).get("plan", {}).get("document")
     if path.exists() and path.read_text() not in {plan.document, prior}:
@@ -150,7 +173,7 @@ def validate_timing_journal(journal):
     if not patch_data.get('timing_corrections'):
         return
     patch = PlanPatch.model_validate(patch_data)
-    previous = PlanResult.model_validate(journal['previous_plan'])
+    previous = parse_plan(journal['previous_plan'])
     candidate, affected, reopen = apply_patch(previous, patch, journal['base_revision'],
         set(patch.failure_ids), {t.id: t.origin_id for t in previous.tasks})
     from .check_production import journal_affected

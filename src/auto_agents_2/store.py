@@ -9,6 +9,7 @@ from pathlib import Path
 from .diagnostics import adopt_logs
 from .errors import AA2Error, IncompleteIteration
 from .interaction import validate_answer
+from .models import parse_plan
 from .recovery import implemented_candidate
 from .replanning import assess
 from .state_codec import (
@@ -1085,6 +1086,25 @@ class Store:
                     or review.get("review", {}).get("approved") is not True):
                 raise StateConflict("Stage publication lost its exact independent authority review")
             validate_review(review["review"], review["basis"])
+            if owner == "plan":
+                from .check_production import activation_updates
+                from .config import ConfigStore
+                from .evidence_admission import admission_context, validate_admission_review
+                from .models import EvidencePlanReview
+                admission = pending.get("admission", {})
+                context = admission.get("context")
+                if (not context or get("evidence_admission/initial") != admission
+                        or admission.get("candidate_hash") != digest(updates[owner])
+                        or admission.get("review_hash") != digest(review["review"])
+                        or admission.get("authority") != review["basis"]
+                        or admission.get("binding") != digest({k: v for k, v in admission.items() if k != "binding"})
+                        or any(updates.get(k) != v for k, v in activation_updates(admission).items())):
+                    raise StateConflict("Candidate plan admission lost its exact activation receipt")
+                current = admission_context(get, shared_browsers=ConfigStore(self.root.parent).load().shared_cache.enabled)
+                if any(context.get(k) != v for k, v in current.items()):
+                    raise StateConflict("Candidate plan admission sources changed before publication")
+                validate_admission_review(parse_plan(updates[owner]), EvidencePlanReview.model_validate(review["review"]),
+                                          {**context, "controller_review_basis": review["basis"]})
             for key, value in updates.items():
                 self._put(db, rid, key, value)
             self._event(db, rid, "candidate.stage_published", {"owner": owner,
@@ -1119,7 +1139,7 @@ class Store:
             if owner == "plan" and active:
                 from .config import ConfigStore
                 from .evidence_admission import admission_context, validate_admission_review
-                from .models import EvidencePlanReview, PlanResult
+                from .models import EvidencePlanReview
                 proof = rows[review_key]
                 record = rows.get("evidence_admission/initial", {})
                 context = record.get("context")
@@ -1135,7 +1155,7 @@ class Store:
                 if any(context.get(key) != value for key, value in current.items()):
                     raise StateConflict("Rebuilt plan admission inputs changed before acceptance")
                 context = {**context, "controller_review_basis": proof["basis"]}
-                validate_admission_review(PlanResult.model_validate(document),
+                validate_admission_review(parse_plan(document),
                     EvidencePlanReview.model_validate(review), context)
             for key, value in {**updates, **new}.items():
                 self._put(db, rid, key, value)

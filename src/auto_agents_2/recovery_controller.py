@@ -23,7 +23,7 @@ from .faults import (
     route_failure,
 )
 from .interaction import choice_spec
-from .models import CheckResult, ImplementationResult, PlanResult
+from .models import CheckResult, ImplementationResult, parse_intake, parse_plan
 from .plan_revision import (
     PlanPatch,
     apply_patch,
@@ -336,7 +336,7 @@ class RecoveryController:
             return
         failure = FailureRecord.model_validate(active["failure"])
         plan_data = self.store.get(rid, "plan")
-        plan = PlanResult.model_validate(plan_data) if plan_data else None
+        plan = parse_plan(plan_data) if plan_data else None
         integration = self.store.root / "worktrees" / rid / "integration"
         task_state = self.store.get(rid, "develop/task/" + failure.task_id, {})
         work = Path(task_state.get("workspace", integration))
@@ -607,7 +607,7 @@ class RecoveryController:
                 # Renamed unfinished tasks and retained descendants also need a
                 # permit after their baseline is refreshed, even without a new goal.
                 targets = list(journal.get("affected", []))
-                revised = PlanResult.model_validate(self.store.get(rid, "plan"))
+                revised = parse_plan(self.store.get(rid, "plan"))
                 if targets:
                     continuation = RecoveryDecision(failure_id=failure.id, action="repair", task_ids=targets,
                         budget_owner=failure.origin_id, budget_owners=sorted({t.origin_id or t.id for t in revised.tasks if t.id in targets}),
@@ -852,7 +852,7 @@ class RecoveryController:
             if not journal["review"].get("authority") and not journal.get("authority_reassessment"):
                 from .evidence_admission import admission_context, validate_obligations
                 from .models import ReviewResult
-                candidate = PlanResult.model_validate(journal["plan"])
+                candidate = parse_plan(journal["plan"])
                 review_context = {**admission_context(lambda key: self.store.get(rid, key),
                     shared_browsers=engine.config.load().shared_cache.enabled),
                     "review_kind": "plan_patch", "plan": journal["plan"],
@@ -996,10 +996,9 @@ class RecoveryController:
             validate_contract_references(patch, patch_context)
             coverage_verified = False
             if plan.mode == "verification_only":
-                from .models import IntakeResult
                 from .requirements import validate_coverage
                 from .verification import passed
-                assessment = IntakeResult.model_validate(self.store.get(rid, "clarify"))
+                assessment = parse_intake(self.store.get(rid, "clarify"))
                 checks = assessment.verification or engine.config.load().verification
                 environment = await engine._environment(work, rid, plan)
                 evidence = await engine._run_checks(rid, checks, work, environment) if checks else []

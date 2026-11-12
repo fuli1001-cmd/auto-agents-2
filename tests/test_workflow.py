@@ -1,4 +1,3 @@
-from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 import asyncio
 import sys
 from pathlib import Path
@@ -7,6 +6,7 @@ import pytest
 from authority_review_fixtures import authority_review
 from browser_fixtures import prototype_rows
 from evidence_test_fixtures import empty_contract, evidence_review
+from plan_proposal_fixtures import proposal_response
 from prototype_review_fixtures import prototype_verdict
 from visual_design_fixtures import URL, acquired_source, visual_brief
 
@@ -44,7 +44,38 @@ class CodingAgent:
         self.calls = []
         self.interrupt_review = False
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
+        proposal = await self._respond(stage, context, schema, workspace, run_id, operation, fresh)
+        if access is None or access.mode != "candidate_write":
+            return proposal
+        # This is a synthetic native author: its fixture source bytes are edited
+        # here, before it returns metadata. No production patch adapter is used.
+        for change in getattr(proposal, "changes", getattr(proposal, "files", [])):
+            target = workspace / change.path
+            if change.operation == "delete":
+                target.unlink()
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                body = change.content
+                if change.operation == "replace":
+                    original = target.read_text()
+                    assert original.count(change.old_text) == 1
+                    body = original.replace(change.old_text, change.content, 1)
+                target.write_text(body)
+        destination = {"clarify": f"docs/requirements/{run_id}.md", "provider_research": "docs/aa2/provider_research.md",
+                       "design": "docs/aa2/design.md", "plan": "docs/aa2/plan.md", "prototype": "docs/aa2/prototype.md"}.get(stage)
+        if destination:
+            target = workspace / destination
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(proposal.document)
+        writer = self.direct_engine.authoring.candidates.record(access.candidate)["writer"]
+        self.direct_engine.store.checkpoint(run_id, "candidate-cleanup/" + writer["attempt"], {
+            "version": 1, "status": "cleaned", "attempt": writer["attempt"],
+            "supervisor": "controlled-workflow-author", "lease": access.lease})
+        raw = proposal.model_dump()
+        return schema.model_validate({k: raw[k] for k in schema.model_fields if k in raw})
+
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         self.calls.append((stage, fresh))
         if stage == "decision":
             from auto_agents_2.decisions import DecisionResult
@@ -77,7 +108,8 @@ class CodingAgent:
             ])
         if stage == "readme":
             return DocumentResult(summary="documented", document="# Done", files=[Change(path="README.md", content="# Calculator\nRun pytest tests.\n")])
-        if self.interrupt_review and context.get("review_kind", "implementation") == "implementation" and operation.endswith("/review"):
+        if (self.interrupt_review and context.get("review_kind", "implementation") == "implementation"
+                and (operation.endswith("/review") or "/candidate-review/" in operation)):
             self.interrupt_review = False
             raise asyncio.CancelledError()
         assert fresh
@@ -104,6 +136,8 @@ def engine(project, agent, *, storage=None):
     WorkspaceManager(project).initialize()
     sandbox = SandboxRunner(project / ".aa2", _test_unconfined=True)
     result = WorkflowEngine(project, agent=agent, sandbox=sandbox)
+    if isinstance(agent, CodingAgent):
+        agent.direct_engine = result
     # Only the external host query is isolated. Guest disk, monitor locking,
     # cancellation and the existing unknown/low boundary stay in use.
     from auto_agents_2.storage_space import StorageMonitor
@@ -119,6 +153,19 @@ def engine(project, agent, *, storage=None):
         return Environment(Path(sys.prefix), "test-environment")
 
     result._environment = environment
+    async def candidate_environment(binding, *args, **kwargs):
+        assert result.authoring.candidates.record(binding.candidate)["execution_gate"] == binding.gate
+        return await environment()
+    async def resolution(work, selected):
+        return selected
+    async def explicit_node_fixture(*args, **kwargs):
+        raise AssertionError("This workflow fixture has no Node installer; supply an explicit candidate-environment fixture")
+    result.environments.ensure_candidate = candidate_environment
+    result.environments.with_resolution = resolution
+    result.environments.valid = lambda prefix, identity: prefix == Path(sys.prefix) and identity == "test-environment"
+    result.environments.install_candidate_node = explicit_node_fixture
+    result.environments.generate_candidate_lock = explicit_node_fixture
+    result.environments.generate_candidate_types = explicit_node_fixture
     async def unexpected_question(question):
         raise AssertionError(question["prompt"])
     result.question_handler = unexpected_question

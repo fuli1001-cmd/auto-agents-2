@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from .errors import AA2Error
 from .faults import HumanIntervention, HumanRequirement
-from .models import EvidenceContract, EvidencePlanReview, PlanResult
+from .models import EvidenceContract, EvidencePlanReview, parse_plan
 from .util import digest
 
 
@@ -257,7 +257,7 @@ def validate_admission_journal(journal, get, *, shared_browsers=False):
         from .review_authority import validate_journal_authority
         validate_journal_authority(journal, get)
         context["controller_review_basis"] = record["authority"]
-    previous = PlanResult.model_validate(journal["previous_plan"])
+    previous = parse_plan(journal["previous_plan"])
     patch = PlanPatch.model_validate(patch_data)
     coverage = record.get("coverage") if previous.mode == "verification_only" else None
     coverage_verified = False

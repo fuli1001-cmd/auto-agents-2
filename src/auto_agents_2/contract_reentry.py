@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import Field
 
 from .faults import StateConflict
-from .models import Record
+from .models import Record, parse_plan
 from .util import digest
 
 ROOT = "recovery/contract-reentry/"
@@ -518,8 +518,7 @@ def admission_previous(get):
     if (get(ACTIVE_KEY) != current["base"].get("check_production")
             or get(REQUIRED_KEY) != current["base"].get("check_production_required")):
         raise StateConflict("Rebuild prior check-production receipt changed from its frozen accepted source")
-    from .models import PlanResult
-    return PlanResult.model_validate(current["plan"]) if current["plan"] else None
+    return parse_plan(current["plan"]) if current["plan"] else None
 
 
 def preserve_production(plan, verdict, context, assessment):
@@ -528,7 +527,6 @@ def preserve_production(plan, verdict, context, assessment):
     if not revision or revision["owner"] != "plan" or not revision["previous"]:
         return
     from .check_production import preserve_mapping
-    from .models import PlanResult
     targets = set()
     for disposition in assessment.revision_dispositions:
         for ident in disposition.old_ids:
@@ -536,7 +534,7 @@ def preserve_production(plan, verdict, context, assessment):
             if row.get("contract_target") and row["field"] != "evidence_obligation":
                 target = row["contract_target"]
                 targets.add((target["target"], target["task_id"], target["index"]))
-    preserve_mapping(PlanResult.model_validate(revision["previous"]), plan,
+    preserve_mapping(parse_plan(revision["previous"]), plan,
         context.get("accepted_check_production"), verdict.evidence_assessment.check_production,
         {}, mapped_targets=targets)
 

@@ -24,7 +24,7 @@ from .config import Config, ConfigStore
 from .diagnostics import references
 from .engine import Replan, WorkflowEngine
 from .faults import StateConflict
-from .models import IntakeResult
+from .models import parse_intake
 from .providers import ProviderRouter
 from .research_acquisition import CURRENT
 from .review_authority import source_identity
@@ -250,7 +250,7 @@ class ComparisonEngine(WorkflowEngine):
         work = self.workspaces.allocate(rid, "integration", self.store.get(rid, "baseline"))
         self.resources.register(work, "worktree", rid)
         assessment = self.store.get(rid, "clarify")
-        specification = IntakeResult.model_validate(assessment)
+        specification = parse_intake(assessment)
         raw = self.store.get(rid, "capture")
         original = self.artifacts.read(raw["artifact"])
         from .prototype_contract import prototype_context

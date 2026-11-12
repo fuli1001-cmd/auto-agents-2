@@ -7,7 +7,7 @@ import re
 
 from .approvals import prototype_identity
 from .faults import StateConflict
-from .models import IntakeResult
+from .models import IntakeResult, parse_intake
 from .stage_responsibilities import validate_correction_request
 from .state_codec import checkpoint_query_db
 from .util import digest
@@ -200,7 +200,7 @@ class ClarificationReentry:
         current = self._bound_questions(rid, original["keys"], digest(previous["result"]))
         if any(q["answer"] is not None and q["artifact_hash"] == digest(previous["result"]) for q in current):
             self.question_prefix = original["question_prefix"]
-            return IntakeResult.model_validate(previous["result"])
+            return parse_intake(previous["result"])
         if current != original["questions"]:
             raise StateConflict("Clarification questions changed before retained-evidence refresh")
         operation = "clarify/reentry-refresh/" + digest([previous["identity"], context, self.source])
@@ -217,5 +217,5 @@ class ClarificationReentry:
         # A real answer received during the call wins; consume it in the original question loop.
         if not accepted:
             self.question_prefix = original["question_prefix"]
-            return IntakeResult.model_validate(previous["result"])
+            return parse_intake(previous["result"])
         return result

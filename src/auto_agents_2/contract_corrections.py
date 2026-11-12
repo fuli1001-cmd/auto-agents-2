@@ -9,7 +9,7 @@ from pydantic import Field
 from .errors import AA2Error
 from .evidence_refs import controller_context_catalog
 from .execution_stages import current_stage_contract
-from .models import Command, Record, ReviewResult
+from .models import Command, Record, ReviewResult, parse_plan
 from .stage_responsibilities import current_correction_contract
 from .util import digest
 
@@ -225,11 +225,10 @@ def validate_contract_journal(journal, get, *, legacy_contexts=None):
         if journal.get('version') in {2, 3} or 'contract_review_binding' in journal or 'contract_review_context' in journal:
             raise AA2Error('Contract correction journal lost its explicit mapping')
         return
-    from .models import PlanResult
     from .plan_revision import PlanPatch, apply_patch
     from .stage_responsibilities import validate_correction_request
     patch = PlanPatch.model_validate(journal['patch'])
-    previous = PlanResult.model_validate(journal['previous_plan'])
+    previous = parse_plan(journal['previous_plan'])
     request = journal.get('correction_request', {})
     validate_correction_request(request, get, action='plan_patch')
     if journal.get('contract_review_binding') != contract_review_binding(journal):

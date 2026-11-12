@@ -332,6 +332,16 @@ def stage_result(value, legacy):
     return legacy.model_validate(value)
 
 
+def parse_plan(value):
+    """Read an explicit metadata plan or preserve a historical Result's wire shape."""
+    return stage_result(value, PlanResult)
+
+
+def parse_intake(value):
+    """Read accepted intake metadata without reconstructing a document body."""
+    return stage_result(value, IntakeResult)
+
+
 class Finding(Record):
     severity: Literal["blocking", "major", "minor"]
     location: str
