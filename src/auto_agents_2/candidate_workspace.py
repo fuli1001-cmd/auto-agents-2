@@ -69,6 +69,18 @@ def current_execution():
 
 
 @contextmanager
+def provider_scope():
+    """A provider never inherits formal execution's dependency/secret mounts."""
+    token = _execution_scope.set(None)
+    outputs = _derivation_outputs.set(())
+    try:
+        yield
+    finally:
+        _derivation_outputs.reset(outputs)
+        _execution_scope.reset(token)
+
+
+@contextmanager
 def derivation_scope(binding, candidates, intent):
     if candidates.record(binding.candidate).get("pending_derivation") != intent:
         raise StateConflict("Generator has no matching durable derivation intent")
@@ -377,6 +389,23 @@ class CandidateWorkspace:
                 or stat.S_IMODE(expected.stat().st_mode) != ref.directory_mode):
             raise StateConflict("Candidate identity changed; preserve its directory")
         return data
+
+    def derived_ref(self, ref):
+        """Reconcile only this candidate's durable, contiguous controller derivations."""
+        data = self.store.get(ref.run, self._key(ref.id), {})
+        current = CandidateRef.model_validate(data.get("ref", {}))
+        if current.model_copy(update={"seal": ref.seal}) != ref:
+            raise StateConflict("Candidate derivation changed source ownership")
+        expected = ref.seal
+        if current.seal != expected:
+            for item in data.get("derivations", []):
+                receipt = DerivationReceipt.model_validate(self.artifacts.json(item))
+                if receipt.candidate == ref.id and receipt.input_seal == expected:
+                    expected = receipt.output_seal
+            if expected != current.seal:
+                raise StateConflict("Candidate successor lacks its complete controller derivation chain")
+        self.verify_seal(current, current.seal)
+        return current
 
     def _save(self, ref, data):
         self.store.checkpoint(ref.run, self._key(ref.id), data)

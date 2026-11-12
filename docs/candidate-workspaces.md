@@ -7,10 +7,10 @@ Creating a seal or Git object does not accept the candidate.
 
 ## Implementation boundary
 
-The candidate API is under development. The normal workflow has **not yet switched
-to it**. Existing stage and recovery handlers still use their original persisted
-proposal contracts. This development revision is not a deployment or task-resume
-candidate for the completed architecture migration.
+The migration is under development. New task implementation and architecture
+authoring use the candidate API. Other stage and recovery handlers are still being
+migrated. This development revision is not a deployment or task-resume candidate
+for the completed architecture migration.
 
 Implemented components:
 
@@ -33,12 +33,21 @@ Implemented components:
 - Source-bound acceptance and private commit primitives, including fixed commit
   intent reconciliation after a recording failure. Stage producers still need
   their normal business and authority checks before recording gate receipts.
+- Task implementation through metadata authoring, protection review, the same
+  candidate's environment and formal checks, independent authority review and
+  private Git acceptance. Completed checks and environment preparation are reused
+  across consumer interruption; unknown preparation is retained without replay.
+- Architecture authoring and exact document references, independent document-set
+  review, private commit and Git handoff to the shared stage checkout.
+- Provider entry clears inherited formal-execution and generator capabilities.
+  Reviewers and material probes retain their own read-only views; they cannot
+  inherit candidate runtime or private execution-input mounts from their caller.
 
-Remaining integration work includes all production author stage handlers,
+Remaining integration work includes the other production author stage handlers,
 research-recovery and plan-amendment metadata consumers, budget-authorized read-only
 metadata correction, private execution-file input mounts, environment/generator
-orchestration, stage acceptance and integration journals, plan activation, parallel baseline refresh, explicit legacy
-operation admission, and candidate retirement. These are required migration work,
+recovery, stage acceptance and integration journals, plan activation, parallel baseline refresh,
+accepted-candidate rechecks, remaining legacy-operation admission, and candidate retirement. These are required migration work,
 not optional follow-up features. The legacy APIs must not serve as a fallback for
 a failed new author operation.
 
@@ -139,3 +148,12 @@ Full completion requires every author stage, all original independent/human
 gates, old recovery evidence, runtime/environment bindings, publication journals
 and both real provider smoke paths to pass their source-bound checks. A partial
 development test result must never be reported as that completion.
+
+The task-entry regression tests make legacy patch preparation/application fail
+if reached by a new author. They exercise real pytest execution under bubblewrap,
+ignored binary delivery, rejected protection, retained environment uncertainty,
+review interruption and commit-recording interruption. Script-provider cases run
+both transport formats through the production task entry; their synthetic
+reviewers are explicitly fixtures, not live-provider approval. Restricted-incident
+selection separately requires the exact persisted task, operation, origin, schema,
+contract and workspace, and rejects a new-protocol task before legacy dispatch.

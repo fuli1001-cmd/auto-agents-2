@@ -106,7 +106,7 @@ class RecoveryNeeded(AA2Error):
 def request_from(proposal):
     if proposal.recovery_request:
         return proposal.recovery_request
-    if proposal.replan_stage:
+    if getattr(proposal, "replan_stage", ""):
         return RecoveryRequest(reason=proposal.replan_reason, suggested_action=(
             "plan_patch" if proposal.replan_stage == "plan" else proposal.replan_stage))
     return None

@@ -651,8 +651,12 @@ class RecoveryController:
             state.update(implementation="needs_repair" if repair else ("accepted" if accepted else "pending"), evidence="stale")
             if accepted:
                 state["revision"] += 1
-                retained = {k: saved[k] for k in ("workspace", "source_hash", "recovery_ref", "baseline")
-                            if k in saved} if task_id not in done else {}
+                if saved.get("output_protocol") == "workspace-files-v1":
+                    retained = {k: saved[k] for k in ("output_protocol", "candidate", "workspace", "source_hash",
+                        "base", "contracts", "generation", "request", "implementation", "author_input") if k in saved}
+                else:
+                    retained = {k: saved[k] for k in ("workspace", "source_hash", "recovery_ref", "baseline")
+                                if k in saved} if task_id not in done else {}
                 saved = {**retained, "previous_evidence": saved}
             feedback = dict(saved.get("feedback", {}))
             if retained_repair:
@@ -670,7 +674,8 @@ class RecoveryController:
             if detection.get("task_id") == task_id and detection.get("evidence", {}).get("checks"):
                 updates[key]["checks"] = detection["evidence"]["checks"]
             # Never replay a proposal that requested recovery, including its unapplied changes.
-            updates[key].pop("implementation", None)
+            if saved.get("output_protocol") != "workspace-files-v1":
+                updates[key].pop("implementation", None)
             updates[key].pop("patch", None)
             updates[state_key] = state
         updates["develop/done"] = sorted(done - affected)
@@ -805,8 +810,9 @@ class RecoveryController:
             "replanning/pending": None}, pending, replan=replan, successor=successor)
 
     async def _patch(self, rid, active, failure, plan, work):
-        from .plan_proposals import (PROTOCOL_KEY, EvidencePlanPatch, current_protocol as current_proposal_protocol,
-            protocol as proposal_protocol, materialize, record_materialization)
+        from .plan_proposals import PROTOCOL_KEY, EvidencePlanPatch, materialize, record_materialization
+        from .plan_proposals import current_protocol as current_proposal_protocol
+        from .plan_proposals import protocol as proposal_protocol
         engine = self.engine
         identity = f"{failure.id}/{active['attempt']}"
         journal_key = "plan_revision/journal/" + identity

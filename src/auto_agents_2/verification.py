@@ -86,13 +86,18 @@ class VerificationService:
                 inputs = PipInputs(local_roots=provenance["local_roots"], local_paths=provenance["local_inputs"],
                                    protected=tuple(candidates.record(ref)["spec"]["sensitive_paths"]))
                 inputs.verify_local(Path(ref.source))
-        key = "candidate-verification/" + digest(binding.model_dump())
+        # A separately authorized recheck has its own existing workflow operation.
+        # Restarting the same consumer retains the exact reservation and results.
+        key = "candidate-verification/" + digest([binding.model_dump(), verification_operation.get()])
         store = self.resources.store
         saved = store.get(ref.run, key)
         if saved:
             if saved.get("status") != "completed":
                 raise StateConflict("Candidate verification has no durable completion; do not replay commands")
             candidates.verify_seal(ref, binding.seal)
+            consumer = review_consumer.get()
+            if consumer and not ReviewEvidence(store).retain(ref.run, consumer, saved["checks"]):
+                raise VerificationRefreshNeeded(saved["checks"], "retired_diagnostics")
             return [CheckResult.model_validate(row) for row in saved["checks"]]
         store.checkpoint(ref.run, key, {"version": 1, "status": "started", "binding": binding.model_dump()})
         token = verification_operation.set(key)

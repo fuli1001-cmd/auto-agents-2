@@ -193,6 +193,8 @@ class WorkflowEngine:
         self.decisions = DecisionService(self)
         self.recovery_policy = RecoveryPolicy(self)
         self.authority = WorkflowAuthority(self)
+        from .authoring import AuthoringService, EngineAuthorAgent
+        self.authoring = AuthoringService(self.store, self.resources, EngineAuthorAgent(self))
         browser_environment(self.store.root / "cache/browsers")
 
     async def start(self, source: str | None = None, provider: str | None = None, run_id: str | None = None, *,
@@ -863,6 +865,12 @@ class WorkflowEngine:
         self._active_check_batches += 1
         try:
             await self._storage_boundary(rid, "verification", force=True)
+            from .candidate_workspace import current_execution
+            binding = current_execution()
+            if binding is not None:
+                if Path(binding.candidate.source) != work or binding.commands != [c.model_dump() for c in commands]:
+                    raise StateConflict("Check consumer differs from the candidate execution binding")
+                return await self.verifier.run_candidate(binding, environment)
             return await self.verifier.run(commands, work, environment)
         finally:
             self._active_check_batches -= 1
@@ -1164,7 +1172,7 @@ class WorkflowEngine:
             raise Replan(owner, reason)
 
     async def _invoke(self, stage, context, schema, workspace, rid, key, fresh=False, *, interactive_retry=True,
-                      _incident_acceptance=None):
+                      _incident_acceptance=None, workspace_access=None):
         if stage == "provider_research":
             # Refresh only at a new logical call. ProposalRecovery keeps this input frozen.
             context = {**context, "submitted_answers": self.store.submitted_answers(rid),
@@ -1237,7 +1245,7 @@ class WorkflowEngine:
                                                 interactive_retry=False)
         elif not interactive_retry or stage in {"decision", "recovery_diagnosis", "material_probe"} or context.get("patch_repair"):
             result = await self._invoke_once(stage, context, schema, workspace, rid, key, fresh,
-                                           interactive_retry=interactive_retry)
+                                           interactive_retry=interactive_retry, workspace_access=workspace_access)
         else:
             result = await ProposalRecovery(self).invoke(stage, context, schema, workspace, rid, key, fresh)
         if self.authority.consumes(type(result)) and context.get("controller_review_basis"):
@@ -1245,9 +1253,10 @@ class WorkflowEngine:
         return result
 
     async def _invoke_once(self, stage, context, schema, workspace, rid, key, fresh=False, *, interactive_retry=True,
-                           logical_operation=None, logical_context=None):
+                           logical_operation=None, logical_context=None, workspace_access=None):
         invocation_key = "invocation/" + key
-        source_before = tree_hash(workspace)
+        writing = workspace_access is not None and workspace_access.mode == "candidate_write"
+        source_before = digest(workspace_access.input_seal) if writing else tree_hash(workspace)
         saved = self.store.get(rid, invocation_key, {})
         from .output_limit_recovery import Incident
         historical = Incident(self.store, rid).replay_call(stage, context, schema, workspace, key, self.sandbox)
@@ -1343,7 +1352,8 @@ class WorkflowEngine:
         await self._storage_boundary(rid, "provider")
         self.store.update(rid, stage=stage)
         try:
-            result = await self.agent.invoke(stage, context, schema, workspace, rid, key, fresh)
+            result = await self.agent.invoke(stage, context, schema, workspace, rid, key, fresh,
+                **({"access": workspace_access} if workspace_access is not None else {}))
         except ProviderError as exc:
             if not interactive_retry or isinstance(exc, InvalidStructuredResponse):
                 raise
@@ -1352,13 +1362,18 @@ class WorkflowEngine:
                 self.agent.grant_retry(rid, key)
             await self._storage_boundary(rid, "provider", force=True)
             result = await self.agent.invoke(stage, context, schema, workspace, rid, key, fresh)
-        if tree_hash(workspace) != source_before:
+        if not writing and tree_hash(workspace) != source_before:
             self.store.checkpoint(rid, "invocation-drift/" + key, {"source_hash": source_before,
                 "proposal": self.artifacts.put(result.model_dump(mode="json"), "unaccepted_proposal")})
             from .prompt_rules import is_review
             raise PolicyViolation("Review source is stale because source changed; preserving the old response and user changes"
                                   if is_review(stage) else
                                   "Workspace changed while generating a candidate; preserving user changes")
+        if writing:
+            try:
+                result = schema.model_validate(result.model_dump())
+            except ValueError as exc:
+                raise InvalidStructuredResponse("Direct authors must return metadata matching the requested schema") from exc
         result = self._validate_stage_response(result, stage, context, rid)
         artifact = self.artifacts.put(result.model_dump(mode="json"), stage)
         self.authority.record(rid, result, context, logical_operation or key)
@@ -1367,6 +1382,10 @@ class WorkflowEngine:
             IssueLedger(self.store, self.artifacts).record(rid, issue_scope, result, context)
         record = {"identity": identity, "result": result.model_dump(mode="json"), "artifact": artifact,
                   **({"logical_input": logical_key} if logical else {})}
+        if workspace_access is not None:
+            record["workspace_access"] = digest(workspace_access.model_dump())
+            if workspace_access.candidate is not None and not writing:
+                record["candidate_seal"] = workspace_access.candidate.seal
         if isinstance(self.agent, ProviderRouter):
             completion = self.store.get(rid, invocation_key)
             provider_result = self.store.get(rid, "provider-result/" + key)
@@ -2069,6 +2088,14 @@ class WorkflowEngine:
                     self.store.checkpoint(rid, stage, reused)
                     context[stage] = reused
                     continue
+            if stage == "design" and not self.store.get(rid, "candidate/design", {}).get("document"):
+                stage_data = await self._candidate_design(rid, work, context)
+                context[stage] = stage_data
+                context["design_review"] = DesignDocuments(self).context(rid, work)
+                if stage == stop_after:
+                    self.store.update(rid, status="PAUSED", stage=stage, pause_reason="requested_stage_boundary")
+                    return self.store.run(rid)
+                continue
             schema = (PlanResult if stage == "plan" else ResearchRecoveryDocument
                       if stage == "provider_research" and ResearchAcquisitionRecovery(self).active(rid)
                       else DocumentResult)
@@ -2658,6 +2685,365 @@ class WorkflowEngine:
             self.store.checkpoint(rid, "recovery/final-action", None)
 
     async def _task(self, rid, task, base, plan, context):
+        from .authoring import persisted_legacy_task
+        from .output_limit_recovery import Incident
+        operation = "develop/task/" + task.id
+        saved = self.store.get(rid, operation, {})
+        incident = Incident(self.store, rid)
+        if incident.active():
+            from .models import strict_schema
+            request = incident.require_active()["request"]
+            if (request["task_id"] != task.id or request["operation"] != operation
+                    or request["origin_id"] != (task.origin_id or task.id)
+                    or request["task_spec_hash"] != digest(task.model_dump())
+                    or request["schema_hash"] != digest(strict_schema(ImplementationResult))
+                    or saved.get("output_protocol") is not None
+                    or saved.get("workspace") != request["workspace"]):
+                raise incident.stop("task_entry_outside_persisted_incident")
+            return await self._legacy_task(rid, task, base, plan, context)
+        if persisted_legacy_task(self.store, rid, task, saved):
+            return await self._legacy_task(rid, task, base, plan, context)
+        return await self._candidate_task(rid, task, base, plan, context)
+
+    async def _candidate_design(self, rid, integration, context):
+        from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, source_identity_scope
+        from .design_documents import DESIGN_SCOPES
+        from .models import DocumentMetadata
+        candidates = self.authoring.candidates
+        key = "candidate/design"
+        pending = self.store.get(rid, key, {})
+        if not pending:
+            base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/design", "aa2: accepted design inputs")
+            spec = CandidateSpec(run=rid, operation="design", stage="design", purpose="architecture",
+                generation=self.store.run(rid)["data"].get("replans", 0) + 1, allowed_paths=DESIGN_SCOPES,
+                sensitive_paths=self.config.load().sensitive_paths,
+                contracts={"authority": digest(self.authority.identity(rid)), "specification": digest(context["specification"])})
+            pending = {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
+                       "request": context}
+            self.store.checkpoint(rid, key, pending)
+        if pending.get("output_protocol") != "workspace-files-v1":
+            raise StateConflict("Unknown design candidate protocol; preserve the original operation")
+        if not pending.get("metadata"):
+            outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"], pending["request"])
+            ref = outcome.candidate_ref
+            seal = candidates.verify_seal(ref, ref.seal)
+            paths = [path for path in seal.entries if path.endswith(".md") and path_allowed(path, DESIGN_SCOPES)]
+            if "docs/aa2/design.md" not in paths:
+                raise PolicyViolation("Architecture candidate lacks its entry document")
+            metadata = outcome.metadata.model_copy(update={"output_protocol": "workspace-files-v1",
+                "document_refs": [candidates.document(ref, path).model_dump() for path in sorted(paths)]})
+            pending.update(candidate=ref.model_dump(), metadata=metadata.model_dump())
+            self.store.checkpoint(rid, key, pending)
+        ref = CandidateRef.model_validate(pending["candidate"])
+        document = DocumentMetadata.model_validate(pending["metadata"])
+        data = candidates.record(ref)
+        work = Path(ref.source)
+        if pending.get("integrated"):
+            candidates.verify_seal(ref, ref.seal)
+            if (self.store.get(rid, "design") != document.model_dump()
+                    or not self.authority.accepted(rid, "design", document.model_dump())
+                    or DesignDocuments(self).manifest(integration) != pending["review_documents"]):
+                raise StateConflict("Accepted architecture handoff no longer matches its retained receipt")
+            return document.model_dump()
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            candidates.verify_seal(ref, ref.seal)
+            if document.questions:
+                from .design_documents import DesignQuestions
+                resolution = await self._invoke("design", {**pending["request"],
+                    "design_review_evidence": DesignDocuments(self).evidence(rid, work),
+                    "source_history": SourceHistory(self).collect_protected(rid, work),
+                    "controller_feedback": {"previous_proposal": document.model_dump(),
+                        "instruction": "Reconcile questions only using retained design decisions. Do not edit documents. "
+                            "A future controller review is not a prerequisite or a user question."}},
+                    DesignQuestions, work, rid, "design/question-evidence/" + ref.seal["hash"], fresh=True,
+                    interactive_retry=False, workspace_access=WorkspaceAccess(mode="read_only", purpose="design_questions",
+                        candidate=ref, input_seal=ref.seal))
+                document = document.model_copy(update={"questions": resolution.questions})
+                pending["metadata"] = document.model_dump()
+                self.store.checkpoint(rid, key, pending)
+                if document.questions:
+                    await self._questions(rid, "design", document.questions, digest(document.model_dump()))
+                    raise Replan("design", "Revise the preserved architecture candidate using the submitted product answers")
+            if data["status"] == "AUTHOR_SEALED":
+                candidates.precheck(ref)
+            if candidates.record(ref)["status"] == "PRECHECKED":
+                await self.authoring.review_protection(ref, pending["request"])
+            if not pending.get("review"):
+                pending.update(source_hash=tree_hash(work), review_documents=DesignDocuments(self).manifest(work),
+                    review_specification=digest(self.store.get(rid, "clarify")))
+                self.store.checkpoint(rid, key, pending)
+                review = await self._invoke("review", {**pending["request"], "review_kind": "design",
+                    "design": document.model_dump(), "design_documents": pending["review_documents"],
+                    "candidate_seal": ref.seal, "project": self.contexts.build(work)}, ReviewResult, work, rid,
+                    "design/review/" + ref.seal["hash"], fresh=True, interactive_retry=False,
+                    workspace_access=WorkspaceAccess(mode="read_only", purpose="design_review", candidate=ref, input_seal=ref.seal))
+                pending.update(review=review.model_dump(), review_artifact=self.artifacts.put(review.model_dump(), "review"))
+                self.store.checkpoint(rid, key, pending)
+            review = ReviewResult.model_validate(pending["review"])
+            candidates.verify_seal(ref, ref.seal)
+            if not review.approved:
+                raise Replan("design", review.summary + "\n" + str(review.model_dump()))
+            if not candidates.record(ref).get("acceptance"):
+                candidates.retain_gate(ref, "design_review", [pending["review_artifact"]], passed=True)
+                candidates.accept(ref, document.model_dump())
+            commit = self.workspaces.accept_candidate(candidates, ref, candidates.record(ref)["acceptance"], "aa2: accepted architecture")
+        self.workspaces.integrate(integration, commit)
+        if DesignDocuments(self).manifest(integration) != pending["review_documents"]:
+            raise StateConflict("Integrated architecture differs from the reviewed document set")
+        stage_data = document.model_dump()
+        self.store.checkpoints(rid, {"design": stage_data, key: {**pending, "commit": commit, "integrated": True},
+            "design/review-receipt": {k: pending[k] for k in (
+                "source_hash", "review_documents", "review_specification", "review", "review_artifact")},
+            **self.authority.acceptance(rid, "design", stage_data, review)})
+        return stage_data
+
+    async def _candidate_environment(self, ref, rid, plan, review_context):
+        """Prepare dependencies and finite source generators on the authored directory."""
+        from .candidate_workspace import execution_scope
+        from .environment import Environment
+        candidates = self.authoring.candidates
+        work = Path(ref.source)
+        key = "candidate-environment/" + ref.id
+        saved = self.store.get(rid, key)
+        if saved:
+            if saved.get("status") != "completed" or saved["plan_hash"] != digest(plan.model_dump()):
+                raise StateConflict("Candidate environment has an unfinished or changed operation; preserve it without reinstalling")
+            ref = candidates.derived_ref(ref)
+            if saved["final_seal"] != ref.seal:
+                raise StateConflict("Environment completion belongs to another candidate source generation")
+            raw = saved["environment"]
+            environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"])
+            if not self.environments.valid(environment.prefix, environment.fingerprint):
+                raise StateConflict("Prepared candidate environment changed; retain its installation evidence")
+            return ref, environment
+        self.store.checkpoint(rid, key, {"version": 1, "status": "started", "input_seal": ref.seal,
+                                        "plan_hash": digest(plan.model_dump())})
+        profile = ProjectProfile.detect(work, self.config.load().project_profile)
+        mounts = []
+        for directory in profile.node_roots:
+            relative = directory.relative_to(work)
+            mounts.append({"path": (relative / "node_modules").as_posix(), "role": "dependency"})
+            if (directory / "tsconfig.json").is_file():
+                mounts.append({"path": (relative / ".next").as_posix(), "role": "output"})
+        for command in [*plan.runtime_prepare, *plan.final_checks, *(c for t in plan.tasks for c in t.checks)]:
+            for output in command.outputs:
+                row = {"path": output, "role": "output"}
+                if row not in mounts:
+                    mounts.append(row)
+        candidates.prepare_runtime(ref, mounts)
+        binding = candidates.execution_binding(ref, [])
+        environment = await self.environments.ensure_candidate(binding, profile.name,
+            plan.environment_file, plan.requirements_file)
+        for directory in profile.node_roots:
+            name = directory.relative_to(work).as_posix()
+            binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())
+            if not (directory / "package-lock.json").is_file():
+                ref, _ = await self.environments.generate_candidate_lock(binding, environment, name)
+                await self.authoring.review_protection(ref, review_context)
+                binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())
+            await self.environments.install_candidate_node(binding, environment, name)
+            binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())
+            ref, receipt = await self.environments.generate_candidate_types(binding, environment, name)
+            if receipt:
+                await self.authoring.review_protection(ref, review_context)
+        binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())
+        with execution_scope(binding, candidates):
+            environment = await self.environments.with_resolution(work, environment)
+        self.store.checkpoint(rid, key, {"version": 1, "status": "completed", "final_seal": ref.seal,
+            "plan_hash": digest(plan.model_dump()), "environment": {"prefix": str(environment.prefix),
+                "fingerprint": environment.fingerprint, "resolution": environment.resolution,
+                "candidate_source": environment.candidate_source}})
+        return ref, environment
+
+    async def _candidate_task(self, rid, task, base, plan, context):
+        from .candidate_workspace import (
+            CandidateRef,
+            CandidateSpec,
+            WorkspaceAccess,
+            execution_scope,
+            source_identity_scope,
+        )
+        from .models import ImplementationMetadata
+        from .task_feedback import author_input, selected_feedback
+        candidates = self.authoring.candidates
+        key = "develop/task/" + task.id
+        saved = self.store.get(rid, key, {})
+        state_key = "task_state/" + task.id
+        state = self.store.get(rid, state_key, {"version": 1, "revision": 1,
+            "implementation": "pending", "evidence": "absent"})
+        counter_key = "rounds/" + (task.origin_id or task.id)
+        contracts = {"task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
+                     "authority": digest(self.authority.identity(rid))}
+        if saved.get("output_protocol") == "workspace-files-v1":
+            if saved["contracts"] != contracts or saved["base"] != base:
+                raise StateConflict("Candidate task baseline or authority changed; retain its source and evidence for reconciliation")
+            if saved.get("commit"):
+                ref = CandidateRef.model_validate(saved["candidate"])
+                candidates.verify_seal(ref, ref.seal)
+                self.recovery_policy.require_task_outcome(rid, saved, task.id)
+                return saved["commit"]
+        if saved.get("phase") == "rejected":
+            if not self.recovery_policy.task_authorized(rid, saved, task):
+                raise RecoveryNeeded(self._task_failure(rid, task, saved))
+            self.store.checkpoint(rid, "candidate/task-history/" + task.id + "/" + digest(saved), saved)
+            parent = saved.get("candidate")
+            saved = {"parent_candidate": parent, "previous_evidence": saved,
+                     "feedback": {**selected_feedback(saved), **{k: saved[k] for k in
+                         ("checks", "review", "environment_error", "candidate_error") if k in saved}},
+                     "recovery_permit": saved.get("recovery_permit"), "preview_permit": saved.get("preview_permit")}
+        if not saved.get("output_protocol"):
+            if saved.get("phase") in {"implementing", "applied", "tested", "reverify"}:
+                raise StateConflict("Unversioned unfinished task needs exact legacy reconciliation before new authoring")
+            counters = self.store.get(rid, counter_key, {"round": 0, "stalled": 0, "failure": ""})
+            counters = {**counters, "round": counters["round"] + 1}
+            # This checkout supplies the accepted input context only. Author output
+            # is never applied here, and formal checks never execute here.
+            baseline_work = self.workspaces.allocate(rid, "task-input-" + task.id + "-" + base[:12], base)
+            self.resources.register(baseline_work, "worktree", rid)
+            approval = self._task_approval_context(rid, baseline_work, context)
+            design = self._task_design_context(rid, baseline_work)
+            commands = self._task_commands(rid, task, baseline_work, plan)
+            feedback = selected_feedback(saved)
+            request = {**approval, **design, "task": task.model_dump(), "specification": context["specification"],
+                "design": context.get("design"), "feedback": feedback,
+                "verification_contract": self._verification_contract(commands),
+                "unresolved_issues": IssueLedger(self.store, self.artifacts).unresolved(rid),
+                "project": self.contexts.build(baseline_work, scopes=task.allowed_paths),
+                "source_history": SourceHistory(self).collect_task(rid, baseline_work, task),
+                "execution_contract": ExecutionContract(
+                    plan_revision=self.store.get(rid, "plan_revision/current", {}).get("revision", 1),
+                    task_revision=state["revision"], task_id=task.id, origin_id=task.origin_id or task.id,
+                    allowed_paths=task.allowed_paths, approval=approval, commands=commands).model_dump()}
+            if plan.preview:
+                request["preview_contracts"] = PreviewEvidence(self).contracts(rid, plan)
+            saved = {**saved, "output_protocol": "workspace-files-v1", "phase": "authoring", "base": base,
+                "contracts": contracts, "authority_sources": self.authority.identity(rid),
+                "generation": counters["round"], "request": request,
+                "source_hash": tree_hash(baseline_work), "observation_id": ["implementation", task.origin_id or task.id, counters["round"]]}
+            saved["author_input"] = author_input(self, rid, task, saved, feedback, capture="author_invocation")
+            self.store.checkpoints(rid, {key: saved, counter_key: counters,
+                state_key: {**state, "implementation": "in_progress"}})
+        if not saved.get("implementation"):
+            generated = []
+            # Only already scoped finite generator targets may become source.
+            for scope in task.allowed_paths:
+                if scope.endswith(("package-lock.json", "next-env.d.ts")):
+                    generated.append(scope)
+            spec = CandidateSpec(run=rid, operation=key, stage="implement", purpose="task_repair" if saved.get("parent_candidate") else "implementation",
+                generation=saved["generation"], task=task.id, origin=task.origin_id or task.id,
+                revision=str(state["revision"]), allowed_paths=task.allowed_paths, generated_paths=generated,
+                sensitive_paths=self.config.load().sensitive_paths, contracts=contracts,
+                permits=[saved["recovery_permit"]] if saved.get("recovery_permit") else [])
+            parent = CandidateRef.model_validate(saved["parent_candidate"]) if saved.get("parent_candidate") else None
+            outcome = await self.authoring.generate(spec, base, saved["request"], parent=parent)
+            saved.update(candidate=outcome.candidate_ref.model_dump(), workspace=outcome.candidate_ref.source,
+                         implementation=outcome.metadata.model_dump(), phase="sealed")
+            self.store.checkpoint(rid, key, saved)
+        ref = candidates.derived_ref(CandidateRef.model_validate(saved["candidate"]))
+        if saved["candidate"] != ref.model_dump():
+            saved["candidate"] = ref.model_dump()
+            self.store.checkpoint(rid, key, saved)
+        change = ImplementationMetadata.model_validate(saved["implementation"])
+        work = Path(ref.source)
+        data = candidates.record(ref)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            saved["source_hash"] = tree_hash(work)
+            if request_from(change):
+                self.store.checkpoint(rid, key, saved)
+                self._task_progress(rid, task, saved)
+                raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="proposal", step="task", proposal=change.model_dump()))
+            self._task_approval_context(rid, work, context)
+            self._task_design_context(rid, work)
+            try:
+                if data["status"] == "AUTHOR_SEALED":
+                    candidates.precheck(ref)
+                if candidates.record(ref)["status"] == "PRECHECKED":
+                    await self.authoring.review_protection(ref, saved["request"])
+            except PolicyViolation as exc:
+                saved.update(phase="rejected", candidate_error=str(exc))
+                self.store.checkpoint(rid, key, saved)
+                self._task_progress(rid, task, saved)
+                raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="proposal", step="candidate")) from exc
+        # Accepted/committed candidates reconcile Git without reinstalling,
+        # rerunning checks or obtaining another review.
+        data = candidates.record(ref)
+        if data.get("acceptance"):
+            if saved.get("phase") == "reverify":
+                raise StateConflict("A new verification request cannot reuse the prior acceptance; preserve its candidate and permit")
+            commit = self.workspaces.accept_candidate(candidates, ref, data["acceptance"], f"aa2: {task.title}")
+        else:
+            try:
+                ref, environment = await self._candidate_environment(ref, rid, plan, saved["request"])
+            except DependencyResolutionError as exc:
+                saved.update(phase="rejected", environment_error=str(exc))
+                if exc.evidence:
+                    saved["environment_failure"] = {**exc.evidence, "source_hash": saved["source_hash"]}
+                self.store.checkpoint(rid, key, saved)
+                self._task_progress(rid, task, saved)
+                raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="environment", step="environment")) from exc
+            saved.update(candidate=ref.model_dump(), phase="execution_ready")
+            self.store.checkpoint(rid, key, saved)
+            commands = self._task_commands(rid, task, work, plan)
+            binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
+            with execution_scope(binding, candidates):
+                saved["source_hash"] = tree_hash(work)
+                checks = await self._checks(rid, commands, work, environment, task)
+                saved.update(phase="tested", checks=[c.model_dump() for c in checks])
+                self.store.checkpoint(rid, key, saved)
+                self._replan_checks(rid, f"task/{task.origin_id or task.id}", commands, checks, work, environment)
+                if not passed(checks):
+                    saved["phase"] = "rejected"
+                    self._task_progress(rid, task, saved, checked=True)
+                    self.store.checkpoints(rid, {key: saved, state_key: {**state, "evidence": "failed"}})
+                    from .task_feedback import failure_input
+                    failure = check_failure(commands, checks, task=task, evidence_ref=key)
+                    failure = failure.model_copy(update={"evidence": {
+                        **failure.evidence, **failure_input(self, rid, task, saved)}})
+                    self.recovery_policy.task_outcome(rid, saved, task.id, {"status": "failed",
+                        "kind": failure.kind, "evidence": key, "observation": digest(failure.evidence)})
+                    raise RecoveryNeeded(failure)
+                observation = self._require_task_evidence(rid, task, saved, commands, checks, work, environment)
+                review_context = {**saved["request"], **self._task_approval_context(rid, work, context),
+                    **self._task_design_context(rid, work), "review_kind": "implementation",
+                    "implementation": change.model_dump(), "candidate_seal": ref.seal,
+                    "actual_source": candidates.verify_seal(ref, ref.seal).model_dump(),
+                    "project": self.contexts.build(work, scopes=task.allowed_paths),
+                    "source_history": SourceHistory(self).collect_task(rid, work, task),
+                    "verification_observation": observation, "checks": saved["checks"], "source_hash": saved["source_hash"]}
+                preview = PreviewEvidence(self).context(rid, work, plan, environment, task_id=task.id)
+                if saved.get("preview_permit") and not preview:
+                    raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="evidence", step="preview_stale"))
+                review_context.update(preview)
+                review_key = key + "/candidate-review/" + digest([ref.seal, saved.get("observation_id"), saved.get("recovery_permit")])
+                review = await self._invoke("review", review_context, ReviewResult, work, rid, review_key,
+                    fresh=True, interactive_retry=False,
+                    workspace_access=WorkspaceAccess(mode="read_only", purpose="implementation_review", candidate=ref, input_seal=ref.seal))
+                saved["review"] = review.model_dump()
+                self.store.checkpoint(rid, key, saved)
+                self._require_task_evidence(rid, task, saved, commands, checks, work, environment)
+                self._task_approval_context(rid, work, context)
+                self._task_design_context(rid, work)
+                if not review.approved:
+                    saved["phase"] = "rejected"
+                    self._task_progress(rid, task, saved, checked=True)
+                    ReviewEvidence(self.store).complete(rid, consumer_key(task), saved["checks"], updates={key: saved})
+                    raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="review", step="review"))
+                checks_ref = self.artifacts.put({"binding": binding.model_dump(), "checks": saved["checks"],
+                    "observation": observation}, "candidate_formal_checks")
+                review_ref = self.artifacts.put(self.store.get(rid, "invocation/" + review_key), "candidate_implementation_review")
+                candidates.retain_gate(ref, "formal_checks", [checks_ref], passed=True)
+                candidates.retain_gate(ref, "implementation_review", [review_ref], passed=True)
+                acceptance = candidates.accept(ref, {**change.model_dump(), "output_protocol": "workspace-files-v1"})
+                commit = self.workspaces.accept_candidate(candidates, ref, acceptance, f"aa2: {task.title}")
+        saved.update(commit=commit, phase="accepted", candidate=ref.model_dump(), workspace=ref.source)
+        updates = {key: saved, state_key: {**state, "implementation": "accepted", "evidence": "valid"}}
+        updates.update(self.recovery_policy.task_outcome_updates(rid, saved, task.id,
+            {"status": "verified", "commit": commit, "source_hash": saved["source_hash"], "evidence": key}))
+        ReviewEvidence(self.store).complete(rid, consumer_key(task), saved.get("checks", []), updates=updates)
+        self._task_progress(rid, task, saved, checked=True, approved=True)
+        return commit
+
+    async def _legacy_task(self, rid, task, base, plan, context):
         key = f"develop/task/{task.id}"
         saved = self.store.get(rid, key, {})
         saved = self.authority.retain_task(rid, task, saved)
@@ -2759,8 +3145,17 @@ class WorkflowEngine:
                 if approval_context:
                     saved["approval_context_version"] = APPROVAL_CONTEXT_VERSION
                 self.store.checkpoint(rid, key, saved)
-            change = (ImplementationResult.model_validate(saved["implementation"]) if saved.get("implementation") else
-                      await self._invoke("implement", task_context, ImplementationResult, work, rid, key))
+            if saved.get("implementation"):
+                change = ImplementationResult.model_validate(saved["implementation"])
+            else:
+                from .output_limit_recovery import Incident
+                retained = self.store.get(rid, "invocation/" + key, {}).get("result")
+                if retained and "changes" in retained and "output_protocol" not in retained:
+                    change = ImplementationResult.model_validate(retained)
+                elif Incident(self.store, rid).active():
+                    change = await self._invoke("implement", task_context, ImplementationResult, work, rid, key)
+                else:
+                    raise StateConflict("Legacy task has no precisely persisted author result; new calls require workspace-files-v1")
             if request_from(change):
                 if saved.get("source_hash") and saved["source_hash"] != tree_hash(work):
                     raise StateConflict("Author request source changed; preserve the task and user edits before continuing")

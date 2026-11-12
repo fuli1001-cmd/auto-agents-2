@@ -241,6 +241,11 @@ class ProviderRouter:
         return digest(["selected-provider-v1", candidate, identity])
 
     async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
+        from .candidate_workspace import provider_scope
+        with provider_scope():
+            return await self._invoke_access(stage, context, schema, workspace, run_id, operation, fresh, access=access)
+
+    async def _invoke_access(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
         if access is not None and access.mode == "candidate_write":
             token = _workspace_access.set((operation, access))
             try:

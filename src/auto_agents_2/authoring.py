@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .candidate_workspace import CandidateRef, CandidateSpec, CandidateWorkspace, WorkspaceAccess
-from .errors import InvalidStructuredResponse
+from .errors import InvalidStructuredResponse, PolicyViolation
 from .faults import StateConflict
 from .models import DocumentMetadata, ImplementationMetadata, IntakeMetadata, PlanMetadata
 from .plan_proposals import EvidencePlanMetadata
@@ -35,6 +35,51 @@ AUTHOR_SCHEMAS = {
 class AuthoringOutcome:
     metadata: object
     candidate_ref: CandidateRef
+
+
+class ProtectionRejected(PolicyViolation):
+    """A completed independent verdict rejected this exact candidate delta."""
+
+
+def persisted_legacy_task(store, rid, task, saved):
+    """Admit only retained old operations, never a failed new author's response."""
+    from .models import ImplementationResult
+    if saved.get("output_protocol") == "workspace-files-v1":
+        return False
+    if "output_protocol" in saved:
+        raise StateConflict("Unknown task author protocol")
+    if saved.get("commit"):
+        return True  # Accepted historical evidence remains subject to authority checks.
+    operation = "develop/task/" + task.id
+    invocation = store.get(rid, "invocation/" + operation, {})
+    raw = saved.get("implementation") or invocation.get("result")
+    if raw and "changes" in raw and "output_protocol" not in raw:
+        ImplementationResult.model_validate(raw)
+        if (saved.get("workspace") and saved.get("source_hash")
+                and saved.get("phase") in {"implementing", "applied", "tested", "reverify"}
+                and (saved.get("patch") is not None or invocation.get("result") == raw)):
+            return True
+        raise StateConflict("Legacy task proposal lacks its exact persisted operation binding")
+    if saved.get("patch") is not None:
+        raise StateConflict("Prepared legacy task lacks its original proposal; retain it for reconciliation")
+    return False
+
+
+class EngineAuthorAgent:
+    """Use the engine's existing context, review authority and durable invocation gates."""
+    def __init__(self, engine):
+        self.engine = engine
+        self.sandbox = engine.sandbox
+
+    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access):
+        from .candidate_workspace import source_identity_scope
+        if access.candidate is None:
+            raise StateConflict("Candidate invocation lacks its controller source reference")
+        candidates = self.engine.authoring.candidates
+        data = candidates.record(access.candidate)
+        with source_identity_scope(access.candidate, data["spec"]["sensitive_paths"], data["placeholders"]):
+            return await self.engine._invoke(stage, context, schema, workspace, run_id, operation, fresh,
+                                             interactive_retry=False, workspace_access=access)
 
 
 class AuthoringService:
@@ -126,6 +171,7 @@ class AuthoringService:
         operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
         request = {**context, "review_kind": "test_changes", "candidate_protocol": "workspace-files-v1",
                    "candidate_seal": ref.seal, "actual_source": seal.model_dump(),
+                   "candidate_changes": {"protocol": "workspace-files-v1", "seal": ref.seal, "delta": seal.delta},
                    "precheck": data["precheck"], "controller_execution_boundary":
                        "The candidate is already edited and sealed. This review authorizes formal execution only. "
                        "Compare all actual test/config changes with original requirements and historical assertions. "
@@ -145,7 +191,8 @@ class AuthoringService:
         else:
             with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
                 review = await self.agent.invoke("review", request, ReviewResult, Path(ref.source), ref.run,
-                    operation, fresh=True, access=WorkspaceAccess(mode="read_only", purpose="protection_review"))
+                    operation, fresh=True, access=WorkspaceAccess(mode="read_only", purpose="protection_review",
+                                                                  candidate=ref, input_seal=ref.seal))
         self.candidates.verify_seal(ref, ref.seal)
         saved = self.store.get(ref.run, "invocation/" + operation)
         if not saved or saved.get("result") != review.model_dump():
@@ -159,7 +206,7 @@ class AuthoringService:
             data["gates"] = {**data.get("gates", {}), "protection": receipt}
         self.candidates._save(ref, data)
         if not review.approved:
-            raise StateConflict("Independent protection review rejected execution; retain the candidate")
+            raise ProtectionRejected("Independent protection review rejected execution; retain the candidate")
         return self.candidates.authorize_execution(ref)
 
 

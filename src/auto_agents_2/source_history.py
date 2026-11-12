@@ -222,6 +222,7 @@ class SourceHistory:
     def collect(self, rid, work, scopes):
         """Collect an explicit controller scope; omitting it must not lose bodies."""
         source = tree_hash(work)
+        repository = self.store.root.parent
         extra = self.engine.config.load().sensitive_paths
 
         def public_path(name):
@@ -243,7 +244,7 @@ class SourceHistory:
         anchors, missing = {}, []
         for label, ref in self._anchors(rid, records).items():
             try:
-                anchors[label] = git(work, "rev-parse", "--verify", ref + "^{commit}")
+                anchors[label] = git(repository, "rev-parse", "--verify", ref + "^{commit}")
             except AA2Error:
                 missing.append({"anchor": label, "status": "missing"})
         observations = self._observations(rid, source, admitted)
@@ -268,8 +269,8 @@ class SourceHistory:
         for label, commit in anchors.items():
             files, public_tree = {}, {}
             private_paths_omitted = False
-            root_tree = git(work, "rev-parse", "--verify", commit + "^{tree}")
-            for row in git(work, "ls-tree", "--full-tree", "-r", "-z", commit).split("\0"):
+            root_tree = git(repository, "rev-parse", "--verify", commit + "^{tree}")
+            for row in git(repository, "ls-tree", "--full-tree", "-r", "-z", commit).split("\0"):
                 if not row:
                     continue
                 info, name = row.split("\t", 1)
@@ -287,7 +288,7 @@ class SourceHistory:
                 if not admitted(name):
                     continue
                 if oid not in blobs:
-                    result = subprocess.run(["git", "--literal-pathspecs", "-C", str(work), "cat-file", "blob", oid],
+                    result = subprocess.run(["git", "--literal-pathspecs", "-C", str(repository), "cat-file", "blob", oid],
                         capture_output=True, env=git_environment(), timeout=120)
                     if result.returncode:
                         raise StateConflict("Recorded source history object is unavailable; preserve the candidate")
