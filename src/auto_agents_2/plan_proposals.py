@@ -8,7 +8,7 @@ from pydantic import Field
 
 from .errors import AA2Error
 from .models import EvidenceContract, EvidenceObligation, PlanResult, Record
-from .plan_revision import PlanAmendment, PlanPatch
+from .plan_revision import PlanAmendment, PlanAmendmentMetadata, PlanPatch
 from .util import digest
 
 PROTOCOL_KEY = "controller_plan_proposal"
@@ -67,6 +67,12 @@ class AmendEvidence(Record):
 
 
 class EvidencePlanPatch(PlanAmendment):
+    proposal_version: Literal[1]
+    base_plan_hash: str = Field(min_length=1)
+    evidence_update: PreserveEvidence | AmendEvidence
+
+
+class EvidencePlanMetadata(PlanAmendmentMetadata):
     proposal_version: Literal[1]
     base_plan_hash: str = Field(min_length=1)
     evidence_update: PreserveEvidence | AmendEvidence

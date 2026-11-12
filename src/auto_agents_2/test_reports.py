@@ -59,10 +59,11 @@ def _node_runner_target(argv: list[str], cwd: Path) -> tuple[str, int]:
         index += 1
     if index >= len(argv) or argv[index].startswith("-"):
         return "", 0
-    target = (cwd / argv[index]).resolve()
+    from .candidate_workspace import execution_path
+    target = execution_path(cwd / argv[index]).resolve()
     entries = {"vitest/vitest.mjs": "vitest", "@playwright/test/cli.js": "playwright", "playwright/cli.js": "playwright"}
     for entry, runner in entries.items():
-        if target == (cwd / "node_modules" / entry).resolve():
+        if target == execution_path(cwd / "node_modules" / entry).resolve():
             if runner == "playwright" and argv[index + 1:index + 2] != ["test"]:
                 return "", 0
             return runner, index + 1

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 
+from .candidate_workspace import current_execution, execution_path
 from .errors import AA2Error
 from .util import contained, digest, file_lock, identifier, write_json
 from .workspace import input_entry
@@ -60,6 +61,8 @@ class BuildPublication:
         resource = None
         document = {"version": 2, "phase": "preparing", "workspace": str(workspace),
                     "resource": None, "holds": holds, "outputs": []}
+        if current_execution() is not None:
+            document.update(version=3, execution_binding=current_execution().model_dump())
         with file_lock(self.resources.store.root / "gc.lock"):
             try:
                 root.mkdir(parents=True)
@@ -71,7 +74,7 @@ class BuildPublication:
                     if path.is_relative_to(self.resources.store.root):
                         holds.append(self.resources.hold(path, "build publication " + root.name, rid))
                 for index, output in enumerate(command.outputs):
-                    before, after = contained(workspace, output), generated / output
+                    before, after = execution_path(contained(workspace, output)), generated / output
                     sync_tree(before)
                     sync_tree(after)
                     sync_ancestry(before.parent, self.resources.store.root if before.is_relative_to(self.resources.store.root) else workspace)
@@ -90,13 +93,13 @@ class BuildPublication:
                 raise
         try:
             for row in document["outputs"]:
-                destination = contained(workspace, row["path"])
+                destination = self.destination(document, row)
                 if identity(destination) != row["before"] or identity(generated / row["path"]) != row["after"]:
                     raise AA2Error("Build outputs changed before publication; preserving all copies")
                 move(destination, root / row["backup"])
                 move(generated / row["path"], destination)
             for row in document["outputs"]:
-                sync_tree(contained(workspace, row["path"]))
+                sync_tree(self.destination(document, row))
             document["phase"] = "published"
             write_json(root / "journal.json", document)
         except BaseException as original:
@@ -107,6 +110,25 @@ class BuildPublication:
                                   + " (" + type(cleanup).__name__ + ")")
             raise
         self.release(root, document)
+
+    def destination(self, document, row):
+        if document["version"] == 2:
+            return contained(Path(document["workspace"]), row["path"])
+        if document["version"] != 3:
+            raise AA2Error("Unsupported build publication contract")
+        from .candidate_workspace import CandidateWorkspace, ExecutionBinding
+        binding = ExecutionBinding.model_validate(document["execution_binding"])
+        candidates = CandidateWorkspace(self.resources.store, self.resources)
+        data = candidates.record(binding.candidate)
+        if binding.candidate.source != document["workspace"]:
+            raise AA2Error("Build publication source binding changed")
+        matches = [mount for mount in binding.mounts if mount["path"] == row["path"] and mount["role"] == "output"]
+        if len(matches) != 1 or matches[0] not in data["runtime_mounts"]:
+            raise AA2Error("Build publication has no registered candidate output")
+        target = Path(matches[0]["backing"])
+        if target.absolute() != target.resolve() or not target.is_relative_to(Path(binding.candidate.source).parent / "runtime"):
+            raise AA2Error("Build output backing is unsafe")
+        return target
 
     def release(self, root, document):
         # Holds and resource retirement form one database transaction. No journal
@@ -119,10 +141,9 @@ class BuildPublication:
 
     def rollback(self, root, document):
         errors = []
-        workspace = Path(document["workspace"])
         for row in reversed(document["outputs"]):
             try:
-                destination = contained(workspace, row["path"])
+                destination = self.destination(document, row)
                 previous = root / row["backup"]
                 if previous.exists():
                     if identity(previous) != row["before"]:
@@ -139,7 +160,7 @@ class BuildPublication:
         if errors:
             raise AA2Error("Build rollback incomplete: " + ", ".join(errors))
         for row in document["outputs"]:
-            sync_tree(contained(workspace, row["path"]))
+            sync_tree(self.destination(document, row))
         document["phase"] = "restored"
         write_json(root / "journal.json", document)
         self.release(root, document)
@@ -167,9 +188,9 @@ class BuildPublication:
             elif document["phase"] in {"published", "restored"}:
                 expected = "after" if document["phase"] == "published" else "before"
                 for row in document["outputs"]:
-                    if identity(contained(workspace, row["path"])) != row[expected]:
+                    if identity(self.destination(document, row)) != row[expected]:
                         raise AA2Error("Pending build publication changed; retaining recovery copies and holds")
-                    sync_tree(contained(workspace, row["path"]))
+                    sync_tree(self.destination(document, row))
                 self.release(journal.parent, document)
             else:
                 self.rollback(journal.parent, document)

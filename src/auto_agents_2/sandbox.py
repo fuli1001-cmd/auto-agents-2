@@ -21,7 +21,36 @@ class SandboxRunner:
         self.test_unconfined = _test_unconfined
 
     def command(self, argv: list[str], cwd: Path, writable: list[Path],
-                readable: list[Path] | None = None, overlays: list[tuple[Path, Path]] | None = None, hidden: list[Path] | None = None, cache_writes=None, readonly_overlays=None) -> list[str]:
+                readable: list[Path] | None = None, overlays: list[tuple[Path, Path]] | None = None, hidden: list[Path] | None = None, cache_writes=None, readonly_overlays=None, *, discover_git=True) -> list[str]:
+        from .candidate_workspace import current_execution, execution_path, generation_outputs
+        binding = current_execution()
+        runtime_mounts = []
+        if binding is not None:
+            source = Path(binding.candidate.source)
+            for path in writable:
+                if (path.is_relative_to(source) and execution_path(path) == path
+                        and path not in generation_outputs()):
+                    raise PolicyViolation("Formal candidate execution cannot write undeclared source")
+            for row in binding.mounts:
+                backing, target = Path(row["backing"]), source / row["path"]
+                runtime_mounts.append((backing, target, any(path in {backing, target} for path in writable)))
+                for path in writable:
+                    if path not in {backing, target} and (path.is_relative_to(target) or path.is_relative_to(backing)):
+                        relative = path.relative_to(target if path.is_relative_to(target) else backing)
+                        if row["role"] == "dependency":
+                            from .evidence import NODE_RUNTIME_CACHES
+                            if relative.parts[0] not in NODE_RUNTIME_CACHES:
+                                raise PolicyViolation("Only declared dependency cache roots may be writable during checks")
+                        runtime_mounts.append((backing / relative, target / relative, True))
+            writable = [execution_path(path) for path in writable]
+            readable = [execution_path(path) for path in readable or []]
+            readonly_overlays = [*(readonly_overlays or []), (source.parent / "public-git", source / ".git")]
+            local = binding.environment.get("candidate_source", {})
+            if local.get("editable"):
+                alias = Path(binding.environment["prefix"]) / "aa2-source"
+                if local.get("source") != str(source) or not alias.is_dir():
+                    raise PolicyViolation("Editable execution alias does not match this candidate")
+                readonly_overlays.append((source, alias))
         if self.test_unconfined:
             return argv
         if not Path(self.binary).is_file():
@@ -57,7 +86,10 @@ class SandboxRunner:
             if cache is None:
                 raise PolicyViolation("Shared cache writes require project configuration")
             cache.validate_writes(cache_writes)
-        mounts = [Path(sys.prefix).resolve(), cwd.resolve(), *(p.resolve() for p in readable or [])]
+        mounts = [Path(sys.prefix).resolve(), cwd.resolve(), *(p.resolve() for p in readable or []),
+                  *(backing for backing, _, _ in runtime_mounts)]
+        if binding is not None:
+            mounts.append(Path(binding.candidate.source))
         implicit = [Path(sys.prefix).resolve()]
         direct = []
         executable = Path(argv[0])
@@ -69,6 +101,14 @@ class SandboxRunner:
                                ((p / "bin/python").exists() or (p / "bin/node").exists())), None)
                 mounts.insert(0, prefix or real)
                 implicit.append((prefix or real).resolve())
+                # A selected environment can contain a Node/npm symlink to a
+                # separately installed runtime. Mounting only the link's prefix
+                # leaves its target hidden behind the private home view.
+                real_prefix = next((p for p in real.parents if p.is_relative_to(user_home)
+                                    and ((p / "bin/python").exists() or (p / "bin/node").exists())), None)
+                if real_prefix is not None and real_prefix != prefix:
+                    mounts.insert(0, real_prefix)
+                    implicit.append(real_prefix.resolve())
                 if executable != real and not (prefix and executable.is_relative_to(prefix)):
                     direct.append((real, executable))
         for path in [*implicit, *(p for pair in direct for p in pair)]:
@@ -78,9 +118,11 @@ class SandboxRunner:
         for source, destination in direct:
             cmd += ["--ro-bind", str(source), str(destination)]
         from .workspace import git_environment
-        metadata = subprocess.run(["git", "--literal-pathspecs", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        public_git = any(destination == cwd / ".git" for _, destination in readonly_overlays or [])
+        metadata = (subprocess.run(["git", "--literal-pathspecs", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                   capture_output=True, text=True, timeout=10, env=git_environment())
-        if metadata.returncode == 0:
+                    if binding is None and discover_git and not public_git else None)
+        if metadata is not None and metadata.returncode == 0:
             mounts.append(Path(metadata.stdout.strip()))
         for path in mounts:
             if hidden and any(h.resolve() == path or h.resolve().is_relative_to(path) for h in hidden):
@@ -95,6 +137,13 @@ class SandboxRunner:
             if (path.is_relative_to(self.root) and path.exists()
                     and not any(path.is_relative_to(destination) for _, destination in readonly_overlays or [])):
                 cmd += ["--ro-bind", str(path), str(path)]
+        for backing, target, can_write in runtime_mounts:
+            if can_write and not backing.exists():
+                backing.mkdir(parents=True)
+            if (backing.absolute() != backing.resolve() or not backing.is_relative_to(self.root)
+                    or not backing.is_dir()):
+                raise PolicyViolation("Candidate runtime mount is missing or unsafe")
+            cmd += ["--bind" if can_write else "--ro-bind", str(backing), str(target)]
         for path in writable:
             if path.absolute() != path.resolve() or not any(path.resolve().is_relative_to(root) for root in (self.root, cwd.resolve())):
                 raise PolicyViolation(f"Writable mount must be an owned path without symlinks: {path}")
@@ -161,13 +210,14 @@ class SandboxRunner:
             shutil.rmtree(scratch)
 
     async def spawn(self, argv, cwd, env, writable, readable=None, overlays=None, hidden=None, cache_writes=None,
-                    readonly_overlays=None, _incident_launch=None):
+                    readonly_overlays=None, _incident_launch=None, discover_git=True):
         executable = shutil.which(argv[0], path=env.get("PATH", os.defpath))
         if not executable:
             raise PolicyViolation(f"Executable unavailable in selected environment: {argv[0]}")
         argv = [executable, *argv[1:]]
         env = {**env, "GIT_OPTIONAL_LOCKS": "0"}
-        command = await asyncio.to_thread(self.command, argv, cwd, writable, readable, overlays, hidden, cache_writes, readonly_overlays)
+        command = await asyncio.to_thread(self.command, argv, cwd, writable, readable, overlays, hidden, cache_writes,
+                                          readonly_overlays, discover_git=discover_git)
         from .managed_process import spawn_managed
         paths = [cwd, *writable, *(readable or []), *(cache_writes or []), *(p for pair in overlays or [] for p in pair),
                  *(source for source, _ in readonly_overlays or [])]

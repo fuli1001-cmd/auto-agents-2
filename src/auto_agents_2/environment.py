@@ -46,6 +46,11 @@ class Environment:
     prefix: Path
     fingerprint: str
     resolution: dict = field(default_factory=dict)
+    candidate_source: dict = field(default_factory=dict)
+
+    def execution_binding(self):
+        return {"fingerprint": self.fingerprint, **({"prefix": str(self.prefix),
+            "candidate_source": self.candidate_source} if self.candidate_source else {})}
 
     def variables(self, scratch: Path) -> dict[str, str]:
         # Target checks are headless. Inheriting WSLg/desktop endpoints can freeze
@@ -102,8 +107,101 @@ def conda_toolchain_dependencies(dependencies, python_version):
 
 
 class EnvironmentManager:
+    async def generate_candidate_lock(self, binding, environment, directory="."):
+        """Resolve a declared lock on the same candidate; do not authorize npm ci."""
+        from .candidate_workspace import CandidateWorkspace, derivation_scope
+        candidates = CandidateWorkspace(self.store, self.resources)
+        ref = binding.candidate
+        source = Path(ref.source)
+        work = source if directory == "." else contained(source, directory)
+        lock = work / "package-lock.json"
+        if lock.exists():
+            raise PolicyViolation("Lock generation requires an absent declared output")
+        expected = candidates.execution_binding(ref, binding.commands, mounts=binding.mounts,
+                                                 environment=binding.environment)
+        if binding != expected:
+            raise PolicyViolation("Lock generation input binding changed")
+        intent = candidates.begin_derivation(ref, generator="npm-package-lock-only", version="1",
+            outputs=[lock.relative_to(source).as_posix()], execution=True)
+        completion = {}
+        # A file mount grants exactly this output, not its parent source directory.
+        # An empty placeholder is not a lock or resolver evidence.
+        atomic_write(lock, b"", 0o644)
+        with derivation_scope(binding, candidates, intent), self.resources.temporary("candidate-lock") as scratch:
+            await self._command([str(environment.prefix / "bin/npm"), "install", "--package-lock-only", "--ignore-scripts"],
+                work, environment.variables(scratch), [lock, scratch], [environment.prefix],
+                npm_resolution=True, completion=completion)
+        from .node_inputs import lock_inputs
+        lock_inputs(work, lock)
+        return candidates.finish_derivation(ref, intent, cleanup=completion)
+
+    async def install_candidate_node(self, binding, environment, directory="."):
+        """Install resolved inputs after the current seal's supplemental review."""
+        from .candidate_workspace import CandidateWorkspace, execution_scope
+        candidates = CandidateWorkspace(self.store, self.resources)
+        ref = binding.candidate
+        expected = candidates.execution_binding(ref, binding.commands, mounts=binding.mounts,
+                                                 environment=binding.environment)
+        if binding != expected:
+            raise PolicyViolation("Node installation input binding changed")
+        source = Path(ref.source)
+        work = source if directory == "." else contained(source, directory)
+        if not (work / "package-lock.json").is_file():
+            raise PolicyViolation("Candidate npm ci requires a sealed and reviewed lock")
+        with execution_scope(binding, candidates):
+            await self.install_node(work, environment, frozen=True)
+        candidates.verify_seal(ref, ref.seal)
+
+    async def generate_candidate_types(self, binding, environment, directory="."):
+        """Next declarations are a finite generator operation with their own seal."""
+        from .candidate_workspace import CandidateWorkspace, derivation_scope, execution_path, execution_scope
+        candidates = CandidateWorkspace(self.store, self.resources)
+        ref = binding.candidate
+        source = Path(ref.source)
+        work = source if directory == "." else contained(source, directory)
+        expected = candidates.execution_binding(ref, binding.commands, mounts=binding.mounts,
+                                                 environment=binding.environment)
+        if binding != expected:
+            raise PolicyViolation("Type generation input binding changed")
+        with execution_scope(binding, candidates):
+            package = execution_path(work / "node_modules/next/package.json")
+            if not package.is_file() or not (work / "tsconfig.json").exists():
+                return ref, None
+            version = json.loads(package.read_text())["version"]
+        if tuple(int(n) for n in re.findall(r"\d+", version)[:2]) < (15, 5):
+            return ref, None
+        declaration = work / "next-env.d.ts"
+        if declaration.exists() and declaration.read_text().strip() and "This file should not be edited" not in declaration.read_text():
+            raise PolicyViolation("Generated type target contains custom declarations")
+        intent = candidates.begin_derivation(ref, generator="next-typegen", version=version,
+            outputs=[declaration.relative_to(source).as_posix()], execution=True)
+        if not declaration.exists():
+            atomic_write(declaration, b"", 0o644)
+        completion = {}
+        with derivation_scope(binding, candidates, intent), self.resources.temporary("candidate-types") as scratch:
+            await self._command([str(environment.prefix / "bin/node"), str(work / "node_modules/next/dist/bin/next"), "typegen"],
+                work, environment.variables(scratch), [scratch, work / ".next", declaration], [environment.prefix],
+                timeout=120, completion=completion)
+        return candidates.finish_derivation(ref, intent, cleanup=completion)
+
+    async def ensure_candidate(self, binding, profile, environment_file="", requirements_file=""):
+        """Install only after this candidate's protection gate, retaining source identity."""
+        from .candidate_workspace import CandidateWorkspace, execution_scope
+        from .faults import StateConflict
+        candidates = CandidateWorkspace(self.store, self.resources)
+        expected = candidates.execution_binding(binding.candidate, binding.commands, mounts=binding.mounts,
+                                                 environment=binding.environment)
+        if binding != expected:
+            raise StateConflict("Environment preparation binding changed")
+        with execution_scope(binding, candidates):
+            environment = await self.ensure(Path(binding.candidate.source), profile, environment_file, requirements_file)
+        candidates.verify_seal(binding.candidate, binding.seal)
+        return environment
+
     async def install_browser(self, workspace, cache, scratch):
         """One project-local install. The recovery controller decides subsequent attempts."""
+        from .candidate_workspace import require_execution_access
+        require_execution_access(workspace, self.root)
         env = {**os.environ, "PLAYWRIGHT_BROWSERS_PATH": str(cache), "TMPDIR": str(scratch)}
         argv = [sys.executable, "-m", "playwright", "install", "chromium"]
         with DiagnosticOperation(self.store, self.resources, "prototype-browser/" + str(cache)) as operation:
@@ -128,6 +226,9 @@ class EnvironmentManager:
         self.shared = SharedCache(config)
 
     async def ensure(self, workspace: Path, profile: str, environment_file="", requirements_file="") -> Environment:
+        from .candidate_workspace import current_execution, require_execution_access
+        require_execution_access(workspace, self.root)
+        candidate = current_execution()
         cfg = self.config.load().environment
         conda_name, pip_name = environment_file or cfg.environment_file, requirements_file or cfg.requirements_file
         manifest_reference(conda_name, "environment_file")
@@ -162,6 +263,11 @@ class EnvironmentManager:
                 raise AA2Error("Invalid Conda environment document") from exc
         inputs = pip_inputs(workspace, pip_name, extra_pip, protected=self.config.load().sensitive_paths)
         local = inputs.local
+        source_binding = ({"version": 1, "source": str(workspace), "seal": candidate.seal,
+            "local": local, "editable": any(line.startswith("-e ") and "{AA2_SOURCE}" in line
+                                             for line in inputs.requirements),
+            "local_roots": inputs.local_roots, "local_inputs": inputs.local_paths,
+            "source_paths": inputs.source_paths} if candidate else {})
         fingerprint = digest({"format": 4, "platform": platform.platform(), "python": cfg.python_version,
                               "node": cfg.node_version, "profile": profile, "manifests": inputs.manifests,
                               "resolver_configuration": digest({k: v for k, v in os.environ.items()
@@ -172,6 +278,7 @@ class EnvironmentManager:
                               "requirements": inputs.requirements, "constraints": inputs.constraints,
                               "local_paths": inputs.local_paths, "source_paths": inputs.source_paths,
                               "private_source": [str(workspace), tree_hash(workspace)] if local else None,
+                              **({"candidate_source": source_binding} if local and candidate else {}),
                               **({"source_copy_version": 2} if local else {})})
         location = self.root / "environment-records" / fingerprint / "instance.json"
         run = self.store.current(unfinished=True)
@@ -186,7 +293,7 @@ class EnvironmentManager:
                     pass
             if self.valid(prefix, fingerprint) and has_installation_record(prefix):
                 self.resources.register(prefix, "environment", run["id"] if run else None)
-                return Environment(prefix, self.installed_identity(prefix))
+                return Environment(prefix, self.installed_identity(prefix), candidate_source=source_binding)
             # A corrupt or interrupted instance can still be referenced by recovery records.
             if prefix.exists():
                 prefix = prefix.with_name(fingerprint + "-" + identifier("instance"))
@@ -209,12 +316,12 @@ class EnvironmentManager:
                 except DependencyResolutionError as exc:
                     raise DependencyResolutionError(f"Conda manifest {conda_file.relative_to(workspace)}: {exc}", evidence=exc.evidence) from exc
             write_json(location, {"prefix": str(prefix)})
-        return Environment(prefix, self.installed_identity(prefix))
+        return Environment(prefix, self.installed_identity(prefix), candidate_source=source_binding)
 
     async def with_resolution(self, workspace: Path, environment: Environment) -> Environment:
         from .environment_evidence import capture_resolution
         evidence = await capture_resolution(self, workspace, environment)
-        return Environment(environment.prefix, environment.fingerprint, evidence)
+        return Environment(environment.prefix, environment.fingerprint, evidence, environment.candidate_source)
 
     @staticmethod
     def integrity(prefix: Path) -> str:
@@ -239,7 +346,9 @@ class EnvironmentManager:
         except (OSError, ValueError, KeyError, RecursionError):
             return False
 
-    async def _command(self, argv, workspace, env, writes, reads=(), timeout=1800, *, conda_manifest=False, npm_resolution=False, machine=False, cache_writes=()):
+    async def _command(self, argv, workspace, env, writes, reads=(), timeout=1800, *, conda_manifest=False, npm_resolution=False, machine=False, cache_writes=(), completion=None):
+        from .candidate_workspace import require_execution_access
+        require_execution_access(workspace, self.root)
         options = {"cache_writes": list(cache_writes)} if cache_writes else {}
         logs = []
         secrets = [v for k, v in env.items() if SECRET.search(k)] + sensitive_values(workspace, self.config.load().sensitive_paths)
@@ -307,6 +416,8 @@ class EnvironmentManager:
                 capture_status="incomplete", logs=logs, secrets=secrets)) from exc
         finally:
             await self.sandbox.stop(process)
+            if completion is not None and process.cleanup_confirmed:
+                completion.update(status="cleaned", identity=str(process.record), returncode=process.returncode)
 
     async def _prepare(self, prefix, ready, fingerprint, profile, conda_file, pip_file, workspace, dependencies, local, inputs=None):
         async with self.shared.downloads(("conda", "pip")) as caches:
@@ -423,6 +534,8 @@ class EnvironmentManager:
                 raise
 
     async def install_node(self, workspace: Path, environment: Environment, *, frozen: bool = False):
+        from .candidate_workspace import require_execution_access
+        require_execution_access(workspace, self.root)
         if not (workspace / "package.json").is_file():
             return
         async with self.shared.downloads(("npm",)) as caches:
@@ -463,7 +576,8 @@ class EnvironmentManager:
                     atomic_write(lock, (staging / "package-lock.json").read_bytes(), 0o644)
                 dependency_inputs += lock_inputs(workspace, lock)
                 locked_inputs = digest([dependency_inputs, lock.read_bytes().hex()])
-                modules = workspace / "node_modules"
+                from .candidate_workspace import execution_path
+                modules = execution_path(workspace / "node_modules")
                 marker = self.root / "node-records" / (digest(str(workspace)) + ".json")
                 identity = digest(["node-install-v4/shared=" + str(self.shared.root) if self.shared.enabled else "node-install-v3", environment.fingerprint, dependency_inputs,
                                    self.config.load().environment.playwright_browsers,
@@ -503,7 +617,8 @@ class EnvironmentManager:
         if self.shared.enabled:
             from .browser_cache import BrowserCache
             return await BrowserCache(self).node(workspace, environment)
-        cli = workspace / "node_modules/playwright/cli.js"
+        from .candidate_workspace import execution_path
+        cli = execution_path(workspace / "node_modules/playwright/cli.js")
         if not cli.is_file():
             return
         with self.resources.temporary("node-browsers") as scratch:
@@ -535,7 +650,8 @@ class EnvironmentManager:
                      + "export PYTHONNOUSERSITE=1\nunset PYTHONHOME\n", 0o600)
 
     async def prepare_generated_types(self, workspace: Path, environment: Environment):
-        package = workspace / "node_modules/next/package.json"
+        from .candidate_workspace import execution_path
+        package = execution_path(workspace / "node_modules/next/package.json")
         if not package.exists() or not (workspace / "tsconfig.json").exists():
             return
         version = json.loads(package.read_text())["version"]

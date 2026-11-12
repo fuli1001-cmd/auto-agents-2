@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
 
+from .candidate_workspace import execution_path, scoped_source_manifest
 from .errors import AA2Error, PolicyViolation, VerificationPreparationError
 from .models import Command
 from .profiles import package_manifest
@@ -41,7 +42,10 @@ def normalized(command: Command, workspace: Path) -> Command:
             if path.is_relative_to(source) or source.is_relative_to(path):
                 raise VerificationPreparationError(f"Build input overlaps its output: {declared} / {output}")
         try:
-            tracked = git(workspace, "ls-files", "-z", "--", output) if repository_workspace(workspace) else ""
+            candidate = scoped_source_manifest(workspace)
+            tracked = (any(name == output or name.startswith(output + "/") for name in candidate)
+                       if candidate is not None else
+                       git(workspace, "ls-files", "-z", "--", output) if repository_workspace(workspace) else "")
         except AA2Error as exc:
             raise VerificationPreparationError("Cannot verify build output ownership") from exc
         if tracked:
@@ -71,7 +75,7 @@ def output_hashes(command: Command, workspace: Path) -> dict[str, str]:
 def _output_hashes(command: Command, workspace: Path) -> dict[str, str]:
     result = {}
     for output in command.outputs:
-        path = contained(workspace, output)
+        path = execution_path(contained(workspace, output))
         if not path.is_dir() or path.is_symlink() or any(
                 p.is_symlink() or not (p.is_dir() or p.is_file()) for p in path.rglob("*")):
             raise VerificationPreparationError(f"Build output missing or contains symlinks: {output}")

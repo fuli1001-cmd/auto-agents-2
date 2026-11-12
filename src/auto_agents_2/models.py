@@ -245,7 +245,24 @@ class ImplementationResult(Record):
 
 # Author wire contracts. Legacy *Result classes above remain byte-compatible
 # readers for persisted json-changes-v1 operations, never file-transfer adapters.
-class IntakeMetadata(Record):
+class WorkspaceMetadata(Record):
+    output_protocol: SkipJsonSchema[Literal["workspace-files-v1"] | None] = None
+    document_refs: SkipJsonSchema[list[dict]] = []
+    verified_sources: SkipJsonSchema[list[dict] | None] = None
+
+    @model_serializer(mode="wrap")
+    def controller_references(self, handler):
+        data = handler(self)
+        if self.output_protocol is None:
+            data.pop("output_protocol")
+        if not self.document_refs:
+            data.pop("document_refs")
+        if self.verified_sources is None:
+            data.pop("verified_sources")
+        return data
+
+
+class IntakeMetadata(WorkspaceMetadata):
     summary: str
     questions: list[str | UserQuestion] = []
     requirements: list[Requirement] = []
@@ -257,7 +274,7 @@ class IntakeMetadata(Record):
     visual_brief: VisualBrief | None = None
 
 
-class DocumentMetadata(Record):
+class DocumentMetadata(WorkspaceMetadata):
     summary: str
     questions: list[str | UserQuestion] = []
     sources: list[SourceEvidence] = []
@@ -270,7 +287,7 @@ class DocumentMetadata(Record):
         return self
 
 
-class PlanMetadata(Record):
+class PlanMetadata(WorkspaceMetadata):
     summary: str
     mode: Literal["implementation", "verification_only"] = "implementation"
     tasks: list[TaskSpec]
@@ -289,9 +306,30 @@ class PlanMetadata(Record):
         return self
 
 
-class ImplementationMetadata(Record):
+class ImplementationMetadata(WorkspaceMetadata):
     summary: str
     recovery_request: RecoveryRequest | None = None
+
+
+def stage_result(value, legacy):
+    """Explicit new persisted records or unchanged legacy records; no file adapter.
+
+    This is a consumer parser, not permission to create a legacy author call.
+    Document bodies are never reconstructed into a second authoritative record.
+    """
+    if isinstance(value, BaseModel):
+        value = value.model_dump()
+    if isinstance(value, dict) and "output_protocol" in value:
+        if value["output_protocol"] != "workspace-files-v1":
+            raise ValueError("Unknown persisted author output protocol")
+        schema = {IntakeResult: IntakeMetadata, DocumentResult: DocumentMetadata,
+                  PlanResult: PlanMetadata, ImplementationResult: ImplementationMetadata}.get(legacy)
+        if schema is None:
+            raise ValueError("Unsupported persisted author record")
+        return schema.model_validate(value)
+    if isinstance(value, dict) and "document_refs" in value:
+        raise ValueError("Document references lack their explicit author protocol")
+    return legacy.model_validate(value)
 
 
 class Finding(Record):

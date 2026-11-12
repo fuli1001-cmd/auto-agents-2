@@ -26,12 +26,14 @@ from .util import digest, identifier
 
 PROTOCOL = "workspace-files-v1"
 _source_scope = ContextVar("candidate_source_identity", default=None)
+_execution_scope = ContextVar("candidate_execution", default=None)
+_derivation_outputs = ContextVar("candidate_derivation_outputs", default=())
 
 
 @contextmanager
-def source_identity_scope(ref, sensitive_paths=()):
+def source_identity_scope(ref, sensitive_paths=(), placeholders=(".git",)):
     """Explicit identity adapter for existing checkers; never discover public Git."""
-    token = _source_scope.set((ref, tuple(sensitive_paths)))
+    token = _source_scope.set((ref, tuple(sensitive_paths), placeholders))
     try:
         yield
     finally:
@@ -42,10 +44,84 @@ def scoped_source_manifest(root):
     value = _source_scope.get()
     if value is None or Path(value[0].source) != root:
         return None
-    ref, sensitive_paths = value
-    if directory_identity(root) != ref.directory_identity:
+    ref, sensitive_paths, placeholders = value
+    if (directory_identity(root) != ref.directory_identity
+            or stat.S_IMODE(root.stat().st_mode) != ref.directory_mode):
         raise StateConflict("Execution candidate directory was replaced")
-    return _shape(collect(root, sensitive_paths=sensitive_paths, placeholders=[".git"]))
+    return {"": {"kind": "root", "mode": ref.directory_mode},
+            **_shape(collect(root, sensitive_paths=sensitive_paths, placeholders=placeholders,
+                             expected_root=[*ref.directory_identity, ref.directory_mode]))}
+
+
+@contextmanager
+def execution_scope(binding, candidates):
+    data = candidates.record(binding.candidate)
+    token = _execution_scope.set(binding)
+    try:
+        with source_identity_scope(binding.candidate, data["spec"]["sensitive_paths"], data["placeholders"]):
+            yield
+    finally:
+        _execution_scope.reset(token)
+
+
+def current_execution():
+    return _execution_scope.get()
+
+
+@contextmanager
+def derivation_scope(binding, candidates, intent):
+    if candidates.record(binding.candidate).get("pending_derivation") != intent:
+        raise StateConflict("Generator has no matching durable derivation intent")
+    token = _derivation_outputs.set(tuple(Path(binding.candidate.source) / path for path in intent["outputs"]))
+    try:
+        with execution_scope(binding, candidates):
+            yield
+    finally:
+        _derivation_outputs.reset(token)
+
+
+def generation_outputs():
+    return _derivation_outputs.get()
+
+
+def require_execution_access(workspace, state_root=None):
+    """Reject bare-Path formal execution of a registered candidate namespace.
+
+    Path recognition only rejects an unbound call; it never grants acceptance or
+    execution. An actual capability must still match owned Store records.
+    """
+    if state_root is None:
+        state_root = next((parent for parent in workspace.parents
+                           if parent.name == ".aa2" and workspace.is_relative_to(parent / "candidates")), None)
+    if state_root is None or not workspace.is_relative_to(state_root / "candidates"):
+        return
+    binding = current_execution()
+    if binding is None or not workspace.is_relative_to(Path(binding.candidate.source)):
+        raise PolicyViolation("Formal candidate execution requires its explicit execution binding")
+    from .store import Store
+    candidates = CandidateWorkspace(Store(state_root.parent), None)
+    data = candidates.record(binding.candidate)
+    if (data.get("execution_gate") != binding.gate or candidates.artifacts.json(binding.gate).get("seal") != binding.seal
+            or data["status"] not in {"EXECUTION_AUTHORIZED", "VALIDATION_READY", "VERIFIED"}):
+        raise StateConflict("Candidate execution gate is unavailable or stale")
+    if data.get("pending_derivation"):
+        if not generation_outputs():
+            raise StateConflict("An unfinished source generator blocks ordinary execution")
+    else:
+        candidates.verify_seal(binding.candidate, binding.seal)
+
+
+def execution_path(path):
+    """Resolve a declared execution path to its exact host backing, not a copy."""
+    binding = current_execution()
+    if binding is None:
+        return path
+    source = Path(binding.candidate.source)
+    for mount in sorted(binding.mounts, key=lambda row: len(Path(row["path"]).parts), reverse=True):
+        target = source / mount["path"]
+        if path == target or path.is_relative_to(target):
+            return Path(mount["backing"]) / path.relative_to(target)
+    return path
 
 
 def canonical(path: str) -> str:
@@ -84,6 +160,7 @@ class CandidateRef(Record):
     run: str
     source: str
     directory_identity: list[int]
+    directory_mode: int
     baseline: dict
     seal: dict | None = None
 
@@ -108,6 +185,7 @@ class SourceSeal(Record):
     candidate: str
     source: str
     directory_identity: list[int]
+    root_mode: int
     origin: Literal["baseline", "author", "controller"]
     predecessor: dict | None = None
     entries: dict[str, dict]
@@ -146,6 +224,17 @@ class ExecutionBinding(Record):
     mounts: list[dict] = []
     environment: dict = {}
     derivations: list[dict] = []
+    input_identities: dict[str, str] = {}
+
+
+class AcceptanceReceipt(Record):
+    version: Literal[1] = 1
+    candidate: str
+    seal: dict
+    spec_hash: str
+    metadata: dict
+    gates: dict[str, dict]
+    contracts: dict[str, str]
 
 
 def directory_identity(path):
@@ -171,7 +260,7 @@ def delta(before, after):
             for path in sorted(left.keys() | right.keys()) if left.get(path) != right.get(path)]
 
 
-def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_paths=(), placeholders=()):
+def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_paths=(), placeholders=(), expected_root=None):
     """Enumerate every entry without following links or consulting Git/ignore rules.
 
     Unsafe types are observations, never read targets. Sensitive path conflicts
@@ -179,7 +268,8 @@ def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_p
     the member set and stat identities; each file's hash and archive use one fd.
     This does NOT establish writer quiescence; the caller must prove cleanup.
     """
-    placeholders = frozenset(canonical(p) for p in placeholders)
+    placeholders = ({canonical(p): value for p, value in placeholders.items()} if isinstance(placeholders, dict)
+                    else {canonical(p): {"kind": "directory"} for p in placeholders})
     entries, observations = {}, {}
 
     def scan(parent, prefix, *, archive):
@@ -191,6 +281,13 @@ def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_p
             result[path] = _stat_identity(info)
             mode = stat.S_IMODE(info.st_mode)
             if path in placeholders:
+                placeholder = placeholders[path]
+                if placeholder.get("identity") not in (None, [info.st_dev, info.st_ino]):
+                    raise StateConflict("Candidate mount placeholder was replaced")
+                if placeholder.get("kind") == "file":
+                    if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_nlink != 1:
+                        raise StateConflict("Candidate file placeholder contains unclassified writes")
+                    continue
                 if not stat.S_ISDIR(info.st_mode):
                     raise StateConflict("Candidate mount placeholder changed type")
                 child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
@@ -247,7 +344,10 @@ def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_p
 
     try:
         with directory_fd(source) as root:
-            identity = _stat_identity(os.fstat(root))
+            info = os.fstat(root)
+            if expected_root is not None and [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)] != list(expected_root):
+                raise StateConflict("Candidate traversal root does not match its frozen device, inode and mode")
+            identity = _stat_identity(info)
             observations = scan(root, PurePosixPath(), archive=True)
             if scan(root, PurePosixPath(), archive=False) != observations or _stat_identity(os.fstat(root)) != identity:
                 raise StateConflict("Candidate changed during complete collection")
@@ -273,7 +373,8 @@ class CandidateWorkspace:
         current = CandidateRef.model_validate(data["ref"])
         expected = self.store.root / "candidates" / ref.run / ref.id / "source"
         if (current != ref or Path(ref.source) != expected or expected.absolute() != expected.resolve()
-                or directory_identity(expected) != ref.directory_identity):
+                or directory_identity(expected) != ref.directory_identity
+                or stat.S_IMODE(expected.stat().st_mode) != ref.directory_mode):
             raise StateConflict("Candidate identity changed; preserve its directory")
         return data
 
@@ -294,11 +395,14 @@ class CandidateWorkspace:
         holds = [self.resources.hold(path, "candidate lifecycle", spec.run) for path in (base, control)]
         key = self._key(cid)
         initial = {"version": 1, "protocol": PROTOCOL, "status": "RESERVED", "spec": spec.model_dump(),
-                   "resources": [resource, control_resource], "holds": holds, "commit": commit,
+                   "resources": [resource, control_resource], "holds": holds, "baseline_commit": commit,
                    "parent": parent.model_dump() if parent else None}
         self.store.checkpoint(spec.run, key, initial)
         source = base / "source"
         source.mkdir(parents=True)
+        with directory_fd(source) as root:
+            initial_root = os.fstat(root)
+            root_contract = [initial_root.st_dev, initial_root.st_ino, stat.S_IMODE(initial_root.st_mode)]
         (source / ".git").mkdir()
         (base / "runtime").mkdir()
         control.mkdir(parents=True)
@@ -334,20 +438,25 @@ class CandidateWorkspace:
                     target.chmod(entry["mode"])
                 else:
                     raise PolicyViolation("Parent candidate contains unsupported entries; preserve it")
-        initial_entries = collect(source, self.artifacts, sensitive_paths=spec.sensitive_paths, placeholders=[".git"])
+        initial_entries = collect(source, self.artifacts, sensitive_paths=spec.sensitive_paths, placeholders=[".git"],
+                                  expected_root=root_contract)
         baseline = {"version": 1, "commit": commit, "tree": git.tree(commit), "public": public,
                     "inherited": inherited, "contracts": spec.contracts,
                     "accepted_entries": (parent_record["baseline"]["accepted_entries"] if parent else initial_entries)}
         baseline_ref = self.artifacts.put(baseline, "candidate_baseline")
-        ref = CandidateRef(id=cid, run=spec.run, source=str(source), directory_identity=directory_identity(source),
+        ref = CandidateRef(id=cid, run=spec.run, source=str(source), directory_identity=root_contract[:2],
+                           directory_mode=root_contract[2],
                            baseline=baseline_ref)
         seal = SourceSeal(candidate=cid, source=str(source), directory_identity=ref.directory_identity,
+            root_mode=ref.directory_mode,
             origin="baseline", entries=initial_entries, delta=delta(baseline["accepted_entries"], initial_entries),
             author_delta=[], predecessor=parent.seal if parent else None)
         ref.seal = self.artifacts.put(seal.model_dump(), "source_seal")
         git.public_snapshot(base / "public-git", initial_entries, self.artifacts)
         data = {**initial, "status": "PREPARED", "ref": ref.model_dump(), "baseline": baseline,
-                "input_seal": ref.seal, "seals": [ref.seal], "derivations": []}
+                "input_seal": ref.seal, "seals": [ref.seal], "derivations": [],
+                "placeholders": {".git": {"kind": "directory", "identity": directory_identity(source / ".git")}},
+                "runtime_mounts": []}
         self._save(ref, data)
         return ref
 
@@ -357,9 +466,10 @@ class CandidateWorkspace:
             raise StateConflict("Candidate seal is not owned by this lifecycle")
         saved = SourceSeal.model_validate(self.artifacts.json(seal))
         if (saved.candidate != ref.id or saved.source != ref.source
-                or saved.directory_identity != ref.directory_identity):
+                or saved.directory_identity != ref.directory_identity or saved.root_mode != ref.directory_mode):
             raise StateConflict("Candidate seal identity mismatch")
-        current = collect(Path(ref.source), sensitive_paths=data["spec"]["sensitive_paths"], placeholders=[".git"])
+        current = collect(Path(ref.source), sensitive_paths=data["spec"]["sensitive_paths"], placeholders=data["placeholders"],
+                          expected_root=[*ref.directory_identity, ref.directory_mode])
         if _shape(current) != _shape(saved.entries):
             raise StateConflict("Candidate bytes, membership or modes drifted from the sealed source")
         for entry in saved.entries.values():
@@ -400,9 +510,10 @@ class CandidateWorkspace:
         if data["status"] != "QUIESCENT":
             raise StateConflict("Author seal requires confirmed writer cleanup")
         entries = collect(Path(ref.source), self.artifacts, sensitive_paths=data["spec"]["sensitive_paths"],
-                          placeholders=[".git"])
+                          placeholders=data["placeholders"], expected_root=[*ref.directory_identity, ref.directory_mode])
         start = self.artifacts.json(data["input_seal"])
         seal = SourceSeal(candidate=ref.id, source=ref.source, directory_identity=ref.directory_identity,
+            root_mode=ref.directory_mode,
             origin="author", predecessor=data["input_seal"], entries=entries, cleanup=data["cleanup"],
             delta=delta(data["baseline"]["accepted_entries"], entries), author_delta=delta(start["entries"], entries))
         new_seal = self.artifacts.put(seal.model_dump(), "source_seal")
@@ -468,6 +579,87 @@ class CandidateWorkspace:
             raise StateConflict("Required candidate document is missing")
         return DocumentRef(path=path, object=entry["object"], seal=ref.seal)
 
+    def retain_gate(self, ref, name, evidence, *, passed):
+        """Retain a controller-validated stage observation, not a model assertion.
+
+        Stage producers still own their semantic/authority checks. Every original
+        evidence object is checked and pinned by this source-bound receipt.
+        """
+        data = self.record(ref)
+        self.verify_seal(ref, ref.seal)
+        if data["status"] in {"ACCEPTED", "COMMITTED", "INTEGRATED"}:
+            raise StateConflict("An accepted candidate cannot acquire a replacement gate")
+        allowed = {"coverage_review", "research_review", "prototype_review", "human_approval", "browser_checks",
+                   "design_review", "plan_review", "formal_checks", "implementation_review", "final_review"}
+        if name not in allowed or not evidence or type(passed) is not bool:
+            raise PolicyViolation("Unknown or incomplete candidate gate observation")
+        for item in evidence:
+            self.artifacts.bytes(item)
+        receipt = self.artifacts.put({"version": 1, "candidate": ref.id, "seal": ref.seal, "kind": name,
+            "passed": passed, "evidence": evidence, "spec_hash": digest(data["spec"])}, "candidate_gate")
+        data.setdefault("gate_history", []).append(receipt)
+        if passed:
+            data["gates"] = {**data.get("gates", {}), name: receipt}
+        else:
+            data.setdefault("gates", {}).pop(name, None)
+        self._save(ref, data)
+        return receipt
+
+    def accept(self, ref, metadata):
+        data = self.record(ref)
+        seal = self.verify_seal(ref, ref.seal)
+        if (metadata.get("output_protocol") != PROTOCOL
+                or {"document", "files", "changes", "content", "old_text"} & metadata.keys()):
+            raise PolicyViolation("Candidate acceptance requires metadata and source references, not file bodies")
+        for document in metadata.get("document_refs", []):
+            parsed = DocumentRef.model_validate(document)
+            entry = seal.entries.get(parsed.path)
+            if not entry or parsed.seal != ref.seal or parsed.object != entry.get("object"):
+                raise StateConflict("Accepted document reference does not match the final source seal")
+        if data.get("pending_derivation") or data.get("pending_runtime"):
+            raise StateConflict("Unfinished controller operations block candidate acceptance")
+        required = {
+            "clarify": {"coverage_review"}, "provider_research": {"research_review"},
+            "prototype": {"prototype_review", "human_approval", "browser_checks"},
+            "design": {"design_review"}, "plan": {"plan_review"},
+            "implement": {"formal_checks", "implementation_review"},
+            "readme": {"formal_checks", "final_review"},
+        }.get(data["spec"]["stage"])
+        if required is None:
+            raise PolicyViolation("Unknown candidate acceptance stage")
+        if not data.get("precheck"):
+            raise StateConflict("Candidate acceptance requires a complete precheck")
+        precheck = self.artifacts.json(data["precheck"])
+        if precheck["seal"] != ref.seal:
+            raise StateConflict("Acceptance precheck is stale")
+        gates = data.get("gates", {})
+        for name in required:
+            receipt = self.artifacts.json(gates[name]) if name in gates else {}
+            if (receipt.get("candidate") != ref.id or receipt.get("seal") != ref.seal
+                    or receipt.get("passed") is not True or receipt.get("spec_hash") != digest(data["spec"])):
+                raise StateConflict("Candidate lacks a current gate: " + name)
+            for evidence in receipt["evidence"]:
+                self.artifacts.bytes(evidence)
+        if required & {"formal_checks", "browser_checks"}:
+            gate = data.get("execution_gate")
+            if not gate or self.artifacts.json(gate).get("seal") != ref.seal:
+                raise StateConflict("Acceptance lost its protection execution gate")
+        if precheck["protected_paths"]:
+            protection = gates.get("protection")
+            if not protection or self.artifacts.json(protection).get("seal") != ref.seal:
+                raise StateConflict("Acceptance lacks current independent protection evidence")
+        metadata_ref = self.artifacts.put(metadata, "accepted_candidate_metadata")
+        receipt = AcceptanceReceipt(candidate=ref.id, seal=ref.seal, spec_hash=digest(data["spec"]),
+                                    metadata=metadata_ref, gates=gates, contracts=data["spec"]["contracts"])
+        accepted = self.artifacts.put(receipt.model_dump(), "candidate_acceptance")
+        if data.get("acceptance"):
+            if data["acceptance"] != accepted:
+                raise StateConflict("Candidate already has a different acceptance receipt")
+            return accepted
+        data.update(status="ACCEPTED", acceptance=accepted)
+        self._save(ref, data)
+        return accepted
+
     def authorize_execution(self, ref):
         """A protection receipt authorizes execution only, never acceptance."""
         data = self.record(ref)
@@ -488,7 +680,49 @@ class CandidateWorkspace:
         self._save(ref, data)
         return receipt
 
-    def execution_binding(self, ref, commands, *, mounts=(), environment=None):
+    def prepare_runtime(self, ref, mounts):
+        """Register exact empty mountpoints before use, without masking source."""
+        data = self.record(ref)
+        self.verify_seal(ref, ref.seal)
+        if data["status"] not in {"EXECUTION_AUTHORIZED", "PRECHECKED"}:
+            raise StateConflict("Runtime preparation requires a prechecked candidate")
+        if data.get("pending_runtime"):
+            raise StateConflict("Interrupted runtime registration requires exact reconciliation")
+        source, runtime = Path(ref.source), Path(ref.source).parent / "runtime"
+        entries = self.artifacts.json(ref.seal)["entries"]
+        known = {row["path"]: row for row in data["runtime_mounts"]}
+        prepared = []
+        for row in mounts:
+            path = canonical(row["path"])
+            if path in known:
+                if any(known[path].get(key) != value for key, value in row.items()):
+                    raise StateConflict("Runtime mount changed its registered contract")
+                continue
+            if (path == ".git" or path in data["placeholders"] or sensitive(Path(path), data["spec"]["sensitive_paths"])
+                    or any(name == path or name.startswith(path + "/") for name in entries)
+                    or not (source / path).parent.is_dir() or (source / path).exists()
+                    or row.get("kind", "directory") != "directory" or row.get("role") not in {"dependency", "output", "cache"}):
+                raise PolicyViolation("Runtime mount masks source or has an unsupported contract")
+            backing = runtime / path
+            if backing.exists() or backing.is_symlink():
+                raise StateConflict("Unregistered runtime backing already exists; preserve it")
+            prepared.append({**row, "path": path, "backing": str(backing), "kind": "directory"})
+        if not prepared:
+            return data["runtime_mounts"]
+        data["pending_runtime"] = prepared
+        self._save(ref, data)
+        for row in prepared:
+            target, backing = source / row["path"], Path(row["backing"])
+            backing.mkdir(parents=True)
+            target.mkdir()
+            data["placeholders"][row["path"]] = {"kind": "directory", "identity": directory_identity(target)}
+        data["runtime_mounts"] += prepared
+        data.pop("pending_runtime")
+        self._save(ref, data)
+        self.verify_seal(ref, ref.seal)
+        return data["runtime_mounts"]
+
+    def execution_binding(self, ref, commands, *, mounts=None, environment=None):
         data = self.record(ref)
         if data["status"] not in {"EXECUTION_AUTHORIZED", "VALIDATION_READY", "VERIFIED"}:
             raise StateConflict("Candidate is not authorized for formal execution")
@@ -498,6 +732,7 @@ class CandidateWorkspace:
             raise StateConflict("Execution gate is stale")
         destinations = []
         runtime = Path(ref.source).parent / "runtime"
+        mounts = data["runtime_mounts"] if mounts is None else mounts
         for mount in mounts:
             target = canonical(mount["path"])
             backing = Path(mount["backing"])
@@ -507,10 +742,20 @@ class CandidateWorkspace:
                     or any(target == old or target.startswith(old + "/") or old.startswith(target + "/")
                            for old in destinations)):
                 raise PolicyViolation("Execution mount masks source or lacks an owned runtime backing")
+            if mount not in data["runtime_mounts"]:
+                raise PolicyViolation("Execution mount has no durable candidate registration")
             destinations.append(target)
         return ExecutionBinding(candidate=ref, seal=ref.seal, gate=gate,
             commands=[command.model_dump() if hasattr(command, "model_dump") else command for command in commands],
-            mounts=list(mounts), environment=environment or {}, derivations=data["derivations"])
+            mounts=list(mounts), environment=environment or {}, derivations=data["derivations"],
+            input_identities=self.runtime_inputs(mounts))
+
+    @staticmethod
+    def runtime_inputs(mounts):
+        from .evidence import RUNTIME_CACHES
+        from .workspace import input_entry
+        return {row["path"]: digest(input_entry(Path(row["backing"]), Path(row["backing"]), excluded=RUNTIME_CACHES))
+                for row in mounts if row["role"] == "dependency"}
 
     def begin_derivation(self, ref, *, generator, version, outputs, execution=False):
         data = self.record(ref)
@@ -540,7 +785,7 @@ class CandidateWorkspace:
         if cleanup.get("status") != "cleaned" or not cleanup.get("identity"):
             raise StateConflict("Generator cleanup is unknown; preserve the derivation")
         entries = collect(Path(ref.source), self.artifacts, sensitive_paths=data["spec"]["sensitive_paths"],
-                          placeholders=[".git"])
+                          placeholders=data["placeholders"], expected_root=[*ref.directory_identity, ref.directory_mode])
         old = SourceSeal.model_validate(self.artifacts.json(ref.seal))
         changed = delta(old.entries, entries)
         for change in changed:
@@ -552,6 +797,7 @@ class CandidateWorkspace:
             if path not in intent["outputs"] and not parent:
                 raise StateConflict("Generator changed undeclared source; preserve the third postimage")
         seal = SourceSeal(candidate=ref.id, source=ref.source, directory_identity=ref.directory_identity,
+            root_mode=ref.directory_mode,
             origin="controller", predecessor=ref.seal, entries=entries,
             delta=delta(data["baseline"]["accepted_entries"], entries), author_delta=old.author_delta,
             cleanup=cleanup)

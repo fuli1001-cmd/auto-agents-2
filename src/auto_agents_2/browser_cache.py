@@ -159,8 +159,9 @@ class BrowserCache:
             "logical_bytes": record["logical_bytes"], "families": record["spec"]["families"]})
 
     async def node(self, workspace, environment):
-        cli = workspace / "node_modules/playwright/cli.js"
-        package = workspace / "node_modules/playwright-core"
+        from .candidate_workspace import execution_path
+        cli = execution_path(workspace / "node_modules/playwright/cli.js")
+        package = execution_path(workspace / "node_modules/playwright-core")
         if not cli.is_file():
             return
         alias = package / ".local-browsers"

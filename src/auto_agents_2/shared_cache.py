@@ -376,6 +376,7 @@ class SharedCache:
         write_json(path, self.binding(workspace, record))
 
     def browser_reads(self, workspace):
+        from .candidate_workspace import execution_path
         if not self.enabled:
             return []
         selected = []
@@ -390,7 +391,7 @@ class SharedCache:
             # A nested check cwd may consume a binding above it; unrelated workspaces do not.
             if not (work == workspace or work.is_relative_to(workspace) or workspace.is_relative_to(work)):
                 continue
-            alias = work / "node_modules/playwright-core/.local-browsers"
+            alias = execution_path(work / "node_modules/playwright-core/.local-browsers")
             if not alias.exists() and not alias.is_symlink():
                 # Removed packages grant no mount. A still-required browser will
                 # fail readiness/checks and must be prepared normally again.

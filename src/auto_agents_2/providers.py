@@ -715,6 +715,7 @@ class ProviderRouter:
                 process = await self.sandbox.spawn(argv, workspace, env, [out, *([workspace] if access else [])], reads, overlays,
                                                    hidden=[self.config.project] if access else [self.config.project, original_workspace],
                                                    readonly_overlays=readonly_overlays,
+                                                   discover_git=scope is not None,
                                                    **({"_incident_launch": managed_launch} if scope is not None else {}))
                 self.store.event(run_id, "agent.spawned", {"attempt": aid, "pid": process.pid})
                 failure_phase = "transport"
@@ -853,7 +854,10 @@ class ProviderRouter:
                     if access is None:
                         return
                     from .candidate_workspace import CandidateWorkspace
-                    data = CandidateWorkspace(self.store, resource_manager).record(access.candidate)
+                    candidates = CandidateWorkspace(self.store, resource_manager)
+                    data = self.store.get(run_id, candidates._key(access.candidate.id), {})
+                    if data.get("writer", {}).get("lease") != access.lease or data.get("ref") != access.candidate.model_dump():
+                        raise ProviderError("Candidate cleanup lost its exact writer reservation")
                     if process is None or not process.cleanup_confirmed:
                         return  # Unknown remains occupied; no fabricated not-started proof.
                     self.store.checkpoint(run_id, "candidate-cleanup/" + data["writer"]["attempt"], {
@@ -935,7 +939,7 @@ class ProviderRouter:
         directory = resources.temporary("incident-version") if CALL.get() is not None else nullcontext(workspace)
         with directory as version_work:
             process = await self.sandbox.spawn([eff["binary"], "--version"], version_work, eff["environment"], [],
-                                               hidden=[self.config.project])
+                                               hidden=[self.config.project], discover_git=CALL.get() is not None)
             try:
                 async with asyncio.timeout(30):
                     version, _ = await capture_output(process, machine_limit=65536)

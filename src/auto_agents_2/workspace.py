@@ -89,6 +89,9 @@ def file_digest(path: Path) -> str:
 
 def input_entry(path: Path, root: Path, seen=frozenset(), excluded=None, *, omitted=frozenset(), overlay=None):
     """Execution identity, deliberately independent of the model's read policy."""
+    from .candidate_workspace import execution_path
+    path, root = execution_path(path), execution_path(root)
+    omitted = {execution_path(item) for item in omitted}
     excluded = EXCLUDED if excluded is None else excluded
     overlay = overlay or {}
     if path in overlay:
@@ -350,7 +353,7 @@ class CandidateGit:
                                 env=git_environment(), capture_output=True, timeout=120)
         if result.returncode:
             raise StateConflict("Could not initialize public snapshot Git")
-        opts = {"git_dir": destination, "index": self.control / "public-index"}
+        opts = {"git_dir": destination, "index": destination / "index"}
         self.run("config", "core.bare", "false", **opts)
         self.run("read-tree", "--empty", **opts)
         rows = []
@@ -430,6 +433,41 @@ class WorkspaceManager:
     def __init__(self, project: Path):
         self.project = project.resolve()
         self.root = self.project / ".aa2"
+
+    def accept_candidate(self, candidates, ref, acceptance, message):
+        """Commit an already accepted same-source candidate through a private index."""
+        from datetime import datetime, timezone
+
+        from .candidate_workspace import AcceptanceReceipt
+        data = candidates.record(ref)
+        receipt = AcceptanceReceipt.model_validate(candidates.artifacts.json(acceptance))
+        if (data.get("acceptance") != acceptance or receipt.candidate != ref.id or receipt.seal != ref.seal
+                or receipt.spec_hash != digest(data["spec"]) or data["status"] not in {"ACCEPTED", "COMMITTED"}):
+            raise StateConflict("Candidate commit requires its owned, current acceptance receipt")
+        seal = candidates.verify_seal(ref, ref.seal)
+        control = self.root / "candidate-control" / ref.run / ref.id
+        controller = CandidateGit(self.project, Path(ref.source), control)
+        tree = controller.build_tree(data["baseline"], seal, candidates.artifacts)
+        intent = data.get("commit_intent")
+        if intent is None:
+            target = f"refs/aa2/{ref.run}/candidates/{ref.id}"
+            before = controller.run("for-each-ref", "--format=%(objectname)", target).decode().strip()
+            if before:
+                raise StateConflict("An unowned candidate ref already exists")
+            intent = {"version": 1, "seal": ref.seal, "acceptance": acceptance, "tree": tree,
+                "parents": [data["baseline"]["commit"]], "message": message.rstrip("\n") + "\n",
+                "date": datetime.now(timezone.utc).isoformat(), "ref": target, "before": ""}
+            data["commit_intent"] = intent
+            candidates._save(ref, data)
+        if (intent["tree"] != tree or intent["seal"] != ref.seal or intent["acceptance"] != acceptance
+                or intent["parents"] != [data["baseline"]["commit"]]):
+            raise StateConflict("Candidate commit intent changed")
+        commit = controller.commit(intent)
+        if data.get("commit") and data["commit"] != commit:
+            raise StateConflict("Recorded candidate commit differs from its fixed intent")
+        data.update(status="COMMITTED", commit=commit)
+        candidates._save(ref, data)
+        return commit
 
     def initialize(self):
         try:

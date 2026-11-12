@@ -22,6 +22,7 @@ from .models import (
     Record,
     ReviewResult,
     TaskSpec,
+    WorkspaceMetadata,
 )
 from .planning import validate_plan
 from .util import atomic_write, digest
@@ -195,6 +196,22 @@ class PlanPatch(PlanAmendment):
         if self.evidence_contract is None:
             data.pop("evidence_contract", None)
         return data
+
+
+class PlanAmendmentMetadata(WorkspaceMetadata):
+    base_revision: int = Field(ge=1)
+    failure_ids: list[str] = Field(min_length=1)
+    reason: str
+    upsert_tasks: list[TaskSpec] = []
+    timing_corrections: list[TimingCorrection] = []
+    contract_corrections: list[ContractCorrection] = []
+    remove_tasks: list[str] = []
+    final_checks: list[Command] | None = None
+    runtime_prepare: list[Command] | None = None
+    runtime_probes: list[Command] | None = None
+    preview: PreviewSpec | None = None
+    environment_file: str | None = None
+    requirements_file: str | None = None
 
 
 def descendants(plan, seeds):

@@ -8,6 +8,8 @@ from .candidate_workspace import CandidateRef, CandidateSpec, CandidateWorkspace
 from .errors import InvalidStructuredResponse
 from .faults import StateConflict
 from .models import DocumentMetadata, ImplementationMetadata, IntakeMetadata, PlanMetadata
+from .plan_proposals import EvidencePlanMetadata
+from .research_acquisition import ResearchRecoveryMetadata
 from .util import digest, identifier
 
 # An explicit stage AND purpose are required. Design question reconciliation and
@@ -16,9 +18,11 @@ AUTHOR_SCHEMAS = {
     ("clarify", "specification"): IntakeMetadata,
     ("clarify", "clarification_reentry"): IntakeMetadata,
     ("provider_research", "research"): DocumentMetadata,
+    ("provider_research", "research_recovery"): ResearchRecoveryMetadata,
     ("prototype", "prototype"): DocumentMetadata,
     ("design", "architecture"): DocumentMetadata,
     ("plan", "initial_plan"): PlanMetadata,
+    ("plan", "plan_amendment"): EvidencePlanMetadata,
     ("implement", "implementation"): ImplementationMetadata,
     ("implement", "task_repair"): ImplementationMetadata,
     ("implement", "merge_repair"): ImplementationMetadata,
@@ -139,7 +143,7 @@ class AuthoringService:
                 self.agent.sandbox.confirm_record(saved["cleanup_record"])
             review = ReviewResult.model_validate(saved["result"])
         else:
-            with source_identity_scope(ref, data["spec"]["sensitive_paths"]):
+            with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
                 review = await self.agent.invoke("review", request, ReviewResult, Path(ref.source), ref.run,
                     operation, fresh=True, access=WorkspaceAccess(mode="read_only", purpose="protection_review"))
         self.candidates.verify_seal(ref, ref.seal)

@@ -84,6 +84,8 @@ class DesignCatalog:
 
 class PreviewServer:
     def __init__(self, directory: Path):
+        from .candidate_workspace import require_execution_access
+        require_execution_access(directory)
         directory = directory.absolute()
         class Handler(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *args):
@@ -414,6 +416,8 @@ async def preview_context(browser, origin, errors, width, height):
 
 
 async def inspect_prototype(directory: Path, output: Path, actions=()) -> list[dict]:
+    from .candidate_workspace import require_execution_access
+    require_execution_access(directory)
     """Render static pages in a real browser; save screenshots before human approval."""
     try:
         from playwright.async_api import async_playwright
@@ -508,6 +512,8 @@ async def inspect_prototype(directory: Path, output: Path, actions=()) -> list[d
 
 
 async def inspect_application(spec, workspace, output, environment, sandbox, root):
+    from .candidate_workspace import require_execution_access
+    require_execution_access(workspace, root)
     from .config import ConfigStore
     from .resources import ResourceManager
     from .store import Store
@@ -536,9 +542,18 @@ async def _inspect_application(spec, workspace, output, environment, sandbox, ro
     if not any("{port}" in a for a in spec.command.argv):
         raise AA2Error("Preview command must contain a {port} placeholder")
     cwd = workspace if spec.command.cwd == "." else contained(workspace, spec.command.cwd)
+    from .candidate_workspace import current_execution
+    writes = [scratch, cwd / ".next", cwd / "dist",
+              *(cwd / "node_modules" / name for name in sorted(NODE_RUNTIME_CACHES))]
+    if current_execution() is not None:
+        mounts = {workspace / row["path"]: row for row in current_execution().mounts}
+        writes = [scratch]
+        if cwd / ".next" in mounts:
+            writes.append(cwd / ".next/cache")
+        if cwd / "node_modules" in mounts:
+            writes.extend(cwd / "node_modules" / name for name in sorted(NODE_RUNTIME_CACHES))
     process = await sandbox.spawn(argv, cwd, environment.variables(scratch),
-                                  [scratch, cwd / ".next", cwd / "dist",
-                                   *(cwd / "node_modules" / name for name in sorted(NODE_RUNTIME_CACHES))], [workspace, environment.prefix, *sandbox.execution_reads(workspace)])
+                                  writes, [workspace, environment.prefix, *sandbox.execution_reads(workspace)])
     # Drain pipes to avoid deadlocking a long-running server; retain a bounded diagnostic tail.
     tail = []
 

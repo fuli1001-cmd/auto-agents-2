@@ -25,7 +25,7 @@ def router_fixture(service, project, kind, *, fail=""):
     native = project.parent / "native-fixture"
     native.mkdir()
     binary.write_text(f"#!{sys.executable}\nKIND={kind!r}\nFAIL={fail!r}\n" + '''
-import json, os, pathlib, sys
+import json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
 if args == ["--version"]:
     print("controlled-fixture 1")
@@ -47,14 +47,26 @@ for target in context["blocked"]:
         pass
     else:
         raise AssertionError("a protected path became writable")
-try:
-    (root / ".git/config").write_text("forbidden")
-except OSError:
-    pass
-else:
-    raise AssertionError("public Git became writable")
+for target in context.get("unreadable", []):
+    try:
+        pathlib.Path(target).read_bytes()
+    except OSError:
+        pass
+    else:
+        raise AssertionError("real controller Git became readable")
+for name in ["config", "index"]:
+    try:
+        (root / ".git" / name).write_text("forbidden")
+    except OSError:
+        pass
+    else:
+        raise AssertionError("public Git became writable")
 assert (root / ".git/HEAD").read_text().strip() == "ref: refs/heads/main"
+if context.get("check_public_git"):
+    assert subprocess.check_output(["git", "status", "--porcelain"]) == b""
 (root / "app.py").write_text("value = 2\\n")
+if context.get("check_public_git"):
+    assert b"+value = 2" in subprocess.check_output(["git", "diff", "--", "app.py"])
 (root / "result.bin").write_bytes(bytes(range(256)))
 if FAIL == "after_write":
     sys.exit(17)
@@ -93,14 +105,16 @@ async def test_native_script_edits_same_candidate_under_real_bwrap(candidate, ki
     blocked = [str(project / "app.py"), str(Path(original.source) / "app.py"),
                str(service.store.root / "state.sqlite"), str(project / ".git/config"),
                str(Path(sys.executable).parent / "forbidden-fixture-write")]
-    result = await author.generate(spec, old["baseline"]["commit"], {"blocked": blocked})
+    context = {"blocked": blocked, "unreadable": [str(project / ".git/config"), str(project / ".git/HEAD")],
+               "check_public_git": True}
+    result = await author.generate(spec, old["baseline"]["commit"], context)
     ref = result.candidate_ref
     assert result.metadata.summary == ref.source
     assert (Path(ref.source) / "app.py").read_text() == "value = 2\n"
     assert (Path(ref.source) / "result.bin").read_bytes() == bytes(range(256))
     assert (project / "app.py").read_text() == "value = 1\n"
     service.verify_seal(ref, ref.seal)
-    replay = await author.generate(spec, old["baseline"]["commit"], {"blocked": blocked})
+    replay = await author.generate(spec, old["baseline"]["commit"], context)
     assert replay == result
     assert service.store.usage_summary(ref.run)["total_tokens"] == 5
     started = [e for e in service.store.events(ref.run) if e["kind"] == "agent.started"]

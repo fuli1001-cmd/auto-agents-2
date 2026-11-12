@@ -24,14 +24,20 @@ Implemented components:
 - `CandidateGit`: private indexes, complete raw binary trees, checkout byte
   checks, deterministic private commits and ref compare-and-swap reconciliation.
 - `VerificationService.run_candidate`: complete source identity before and after
-  commands, durable observations and the same source directory. Runtime overlays
-  and build outputs are currently rejected by this entry point; they must not
-  fall back to copied execution source.
+  commands, durable observations and the same source directory. Registered runtime
+  mappings bind host input inspection, sandbox mounts and build publication to
+  the same dependency/output backing paths.
+- Candidate environment entry points: protection-bound preparation, finite npm
+  lock and Next declaration generators, supplemental-review boundaries, and
+  read-only editable aliases pointing back to the candidate source.
+- Source-bound acceptance and private commit primitives, including fixed commit
+  intent reconciliation after a recording failure. Stage producers still need
+  their normal business and authority checks before recording gate receipts.
 
 Remaining integration work includes all production author stage handlers,
-research-recovery and plan-amendment metadata, budget-authorized read-only metadata
-correction, execution runtime mappings and environment generation, acceptance and
-integration journals, plan activation, parallel baseline refresh, explicit legacy
+research-recovery and plan-amendment metadata consumers, budget-authorized read-only
+metadata correction, private execution-file input mounts, environment/generator
+orchestration, stage acceptance and integration journals, plan activation, parallel baseline refresh, explicit legacy
 operation admission, and candidate retirement. These are required migration work,
 not optional follow-up features. The legacy APIs must not serve as a fallback for
 a failed new author operation.
@@ -76,6 +82,9 @@ controller-registered mount placeholders are omitted. Sensitive path conflicts
 stop before reading or archiving their bodies. Unsafe links, hardlinks and special
 files are observed without following them and rejected at precheck. Independent
 empty directories and modes Git cannot faithfully deliver are rejected.
+The expected root device, inode and POSIX mode are checked against the actual
+descriptor used for traversal, before reading members. A separate earlier path
+check cannot substitute for that descriptor binding.
 
 Each file is read and archived through the same descriptor, with identity checks
 before and after capture. A second complete traversal checks membership and file

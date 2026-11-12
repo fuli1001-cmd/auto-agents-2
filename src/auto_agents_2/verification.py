@@ -36,7 +36,6 @@ from .util import SECRET, contained, digest, scrub_text
 from .workspace import tree_hash
 
 verification_operation = ContextVar("verification_operation", default=None)
-candidate_execution = ContextVar("candidate_execution_binding", default=None)
 
 
 class VerificationRefreshNeeded(VerificationPreparationError):
@@ -64,12 +63,8 @@ class VerificationService:
         self.artifacts = ArtifactStore(root)
 
     async def run_candidate(self, binding, environment=None):
-        """Run against the actual author directory, binding complete source identity.
-
-        Runtime overlay consumers are not yet migrated. Reject them at this
-        boundary instead of validating an empty placeholder or a copied tree.
-        """
-        from .candidate_workspace import CandidateWorkspace, source_identity_scope
+        """Run against the actual author directory and its registered runtime inputs."""
+        from .candidate_workspace import CandidateWorkspace, execution_scope
         from .faults import StateConflict
         candidates = CandidateWorkspace(self.resources.store, self.resources)
         ref = binding.candidate
@@ -77,12 +72,20 @@ class VerificationService:
                                                  environment=binding.environment)
         if binding != expected:
             raise StateConflict("Formal verification binding changed")
-        if binding.mounts:
-            raise PolicyViolation("Candidate runtime mount consumers require migration before execution")
-        if any(command.get("outputs") for command in binding.commands):
-            raise PolicyViolation("Candidate build outputs require registered runtime mappings")
-        if binding.environment != {"fingerprint": environment.fingerprint if environment else "host"}:
+        declared_outputs = {row["path"] for row in binding.mounts if row["role"] == "output"}
+        if any(output not in declared_outputs for command in binding.commands for output in command.get("outputs", [])):
+            raise PolicyViolation("Candidate build output has no registered runtime mapping")
+        if binding.environment != (environment.execution_binding() if environment else {"fingerprint": "host"}):
             raise StateConflict("Formal verification environment does not match its binding")
+        if environment and environment.candidate_source:
+            provenance = environment.candidate_source
+            if provenance["source"] != ref.source:
+                raise StateConflict("Installed local inputs belong to another candidate")
+            if provenance["local"]:
+                from .dependencies import PipInputs
+                inputs = PipInputs(local_roots=provenance["local_roots"], local_paths=provenance["local_inputs"],
+                                   protected=tuple(candidates.record(ref)["spec"]["sensitive_paths"]))
+                inputs.verify_local(Path(ref.source))
         key = "candidate-verification/" + digest(binding.model_dump())
         store = self.resources.store
         saved = store.get(ref.run, key)
@@ -93,22 +96,24 @@ class VerificationService:
             return [CheckResult.model_validate(row) for row in saved["checks"]]
         store.checkpoint(ref.run, key, {"version": 1, "status": "started", "binding": binding.model_dump()})
         token = verification_operation.set(key)
-        capability = candidate_execution.set(binding)
         try:
-            with source_identity_scope(ref, candidates.record(ref)["spec"]["sensitive_paths"]):
+            with execution_scope(binding, candidates):
                 results = await self.run([Command.model_validate(row) for row in binding.commands],
                                          Path(ref.source), environment)
         finally:
-            candidate_execution.reset(capability)
             verification_operation.reset(token)
         # A success-shaped legacy CheckResult cannot hide an ignored file/mode
         # drift: complete collector identity is checked again before publication.
         candidates.verify_seal(ref, binding.seal)
+        if candidates.runtime_inputs(binding.mounts) != binding.input_identities:
+            raise StateConflict("Dependency inputs changed during formal verification")
         store.checkpoint(ref.run, key, {"version": 1, "status": "completed", "binding": binding.model_dump(),
                                        "checks": [result.model_dump() for result in results]})
         return results
 
     async def run(self, commands: list[Command], workspace: Path, environment: Environment | None = None) -> list[CheckResult]:
+        from .candidate_workspace import require_execution_access
+        require_execution_access(workspace, self.root)
         from .build_publication import BuildPublication
         BuildPublication(self.resources).recover(workspace)
         commands = verification_commands(commands, workspace)
@@ -191,6 +196,7 @@ class VerificationService:
             store.checkpoint(rid, key, batch)
 
     async def _check(self, command, workspace, environment, baseline, scratch, activity=None, log_root=None):
+        from .candidate_workspace import current_execution, execution_path
         from .collection import capture_policy, run_collection
         policy = capture_policy(self.root)
         policy_hash = digest(["attachment-capture-v1", policy])
@@ -217,10 +223,12 @@ class VerificationService:
                     requested = str(cwd / requested)
                 elif executable in {"vitest", "playwright"} and requested == executable:
                     local = cwd / "node_modules/.bin" / executable
-                    if local.is_file():
+                    if execution_path(local).is_file():
                         requested = str(local)
-                resolved = shutil.which(requested, path=env["PATH"])
+                resolved = shutil.which(str(execution_path(Path(requested))), path=env["PATH"])
                 allowed = (environment.prefix.resolve(), workspace.resolve())
+                if current_execution():
+                    allowed += (Path(current_execution().candidate.source).parent / "runtime",)
                 if not resolved or not any(Path(resolved).resolve().is_relative_to(p) for p in allowed):
                     raise PolicyViolation("Verification executable is not owned by the selected environment or workspace")
                 argv[0] = resolved
@@ -237,15 +245,16 @@ class VerificationService:
         overlays = []
         for output in command.outputs:
             destination = contained(workspace, output)
-            destination.mkdir(parents=True, exist_ok=True)
+            execution_path(destination).mkdir(parents=True, exist_ok=True)
             staging = generated / output
             staging.mkdir(parents=True)
             overlays.append((staging, destination))
         outputs = [scratch, cwd / ".pytest_cache", cwd / ".next", cwd / "dist", cwd / "test-results",
                    *(cwd / "node_modules" / name for name in sorted(NODE_RUNTIME_CACHES))]
         outputs = [path for path in outputs if path not in {destination for _, destination in overlays}]
-        if candidate_execution.get() is not None:
-            outputs = [scratch]
+        if current_execution() is not None:
+            caches = {workspace / row["path"] for row in current_execution().mounts if row["role"] == "cache"}
+            outputs = [scratch, *(path for path in outputs if path in caches)]
         start = time.monotonic()
         from .config import ConfigStore
         configuration = ConfigStore(self.root.parent)

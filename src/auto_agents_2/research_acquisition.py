@@ -17,7 +17,7 @@ from .errors import (
     http_failure_classification,
 )
 from .faults import HumanIntervention, HumanRequirement, StateConflict
-from .models import DocumentResult, Record
+from .models import DocumentMetadata, DocumentResult, Record
 from .util import digest
 
 CURRENT = "recovery/research-acquisition/current"
@@ -50,6 +50,10 @@ class AcquisitionResolution(Record):
 
 
 class ResearchRecoveryDocument(DocumentResult):
+    acquisition_resolution: AcquisitionResolution
+
+
+class ResearchRecoveryMetadata(DocumentMetadata):
     acquisition_resolution: AcquisitionResolution
 
 

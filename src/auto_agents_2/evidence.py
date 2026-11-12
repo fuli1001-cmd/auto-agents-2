@@ -18,6 +18,7 @@ RUNTIME_CACHES = {"__pycache__", ".pytest_cache", *NODE_RUNTIME_CACHES}
 
 
 def input_identity(workspace, command):
+    from .candidate_workspace import execution_path
     dependencies = []
     seen = set()
     def visit(directory):
@@ -26,7 +27,8 @@ def input_identity(workspace, command):
             return
         seen.add(resolved)
         modules = directory / "node_modules"
-        if modules.exists() and any(p.name not in RUNTIME_CACHES for p in modules.iterdir()):
+        actual = execution_path(modules)
+        if actual.exists() and any(p.name not in RUNTIME_CACHES for p in actual.iterdir()):
             dependencies.append((directory.relative_to(workspace).as_posix(), modules))
         for child in sorted(directory.iterdir()):
             if child.name not in {"node_modules", ".git", ".aa2", ".venv", ".conda-env", *RUNTIME_CACHES} and child.is_dir():
