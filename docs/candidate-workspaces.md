@@ -172,6 +172,16 @@ Implemented components:
   receipt or cleanup drift retains the reservation and prevents another writer.
   Older missing bindings, advanced baselines and unclassified private/runtime
   material remain explicit unsupported continuations pending their adapters.
+- Recording correction can use its existing verified capture admission and completed
+  diagnosis as historical input provenance without inventing a JSON author. The
+  admission owner, observation, diagnosis and restricted permit remain bound.
+  Existing recording files are checked against the actual author delta; additions,
+  deletions, mode changes, product edits and no-op proposals are rejected. One
+  independent response supplies both the normal protection verdict and the original
+  recording-preservation assessment. Review substitution or owner loss cannot
+  downgrade the restriction. A historical absolute script path may resolve only
+  through its owned source observation to the same candidate's executable; declared
+  argv and plan bytes stay unchanged, and observations retain the effective argv.
 - README authoring edits its own final candidate. Managed agent/runtime instructions
   are exact static derivations on that directory, including safe creation of new
   documents and their required parents. An interrupted exact postimage is reused;
@@ -233,7 +243,7 @@ Implemented components:
 
 Remaining integration work includes read-only runtime recheck, final-failure recovery,
 delivery recovery-request routing and the legacy new-author bridge,
-recording task repair, authority-transition and older task recovery, private execution-file
+remaining recording/plan transitions, authority-transition and older task recovery, private execution-file
 input mounts, remaining environment/generator recovery, parallel baseline continuations,
 cross-source descendant rechecks, remaining legacy-operation admission, and candidate retirement. These are required migration work,
 not optional follow-up features. The legacy APIs must not serve as a fallback for

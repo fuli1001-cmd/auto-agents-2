@@ -24,10 +24,12 @@ def capture_task(engine, rid, task, plan, saved):
         raise StateConflict("Legacy capture requires an explicit stopped historical task")
     invocation = store.get(rid, "invocation/" + operation, {})
     raw = invocation.get("result")
-    if (not isinstance(raw, dict) or "changes" not in raw or "output_protocol" in raw
-            or invocation.get("workspace_access") or saved.get("implementation", raw) != raw):
+    legacy_json = (isinstance(raw, dict) and "changes" in raw and "output_protocol" not in raw
+                   and not invocation.get("workspace_access") and saved.get("implementation", raw) == raw)
+    if legacy_json:
+        ImplementationResult.model_validate(raw)
+    elif raw is not None or invocation.get("workspace_access") or saved.get("implementation") is not None:
         raise StateConflict("Legacy capture lacks its exact terminal JSON operation")
-    ImplementationResult.model_validate(raw)
     work = Path(saved.get("workspace", ""))
     if (not work.is_absolute() or work != work.resolve() or not work.is_dir()
             or not work.is_relative_to(store.root / "worktrees" / rid)
@@ -44,6 +46,14 @@ def capture_task(engine, rid, task, plan, saved):
             or not saved.get("source_hash") or permit.get("source_hash") != saved["source_hash"]
             or tree_hash(work) != saved["source_hash"]):
         raise StateConflict("Legacy capture lost its exact unused source/plan/scope permit")
+    recording_keys = []
+    if not legacy_json:
+        from .recording_recovery import OWNER, task_record
+        recording = task_record(engine, rid, saved, task)
+        proof = permit.get("recording", {})
+        if not recording or not proof.get("observation") or not proof.get("diagnosis_permit"):
+            raise StateConflict("Historical source has neither a terminal JSON operation nor an exact completed recording admission")
+        recording_keys = [OWNER + task.id, proof["receipt"], proof["observation"], proof["diagnosis_permit"]]
     # No inference from absent PIDs, and no process-record deletion as a side effect.
     if any((store.root / "processes").glob("*.json")):
         raise StateConflict("Legacy capture awaits explicit process cleanup reconciliation")
@@ -70,7 +80,8 @@ def capture_task(engine, rid, task, plan, saved):
     head = git(work, "rev-parse", "HEAD")
     root = [*directory_identity(work), stat.S_IMODE(work.stat().st_mode)]
     with store.connect() as db:
-        wires = {key: store.checkpoint_wire_bytes_db(db, rid, key) for key in (operation, "invocation/" + operation, permit_key)}
+        keys = [operation, permit_key, *(["invocation/" + operation] if legacy_json else recording_keys)]
+        wires = {key: store.checkpoint_wire_bytes_db(db, rid, key) for key in keys}
     if any(value is None for value in wires.values()):
         raise StateConflict("Legacy source lost its original checkpoint bytes")
     bindings = {key: digest(value) for key, value in wires.items()}
@@ -87,6 +98,7 @@ def capture_task(engine, rid, task, plan, saved):
                for key, value in bindings.items()):
             raise StateConflict("Legacy operation or permit changed during capture")
     receipt = engine.artifacts.put({"version": 1, "kind": "unaccepted_legacy_task_source", "run": rid,
+        "origin_protocol": "legacy_json_operation" if legacy_json else "legacy_recording_admission",
         "task": task.id, "origin": task.origin_id or task.id, "workspace": str(work), "source_hash": saved["source_hash"],
         "head": head, "root_identity": root, "git_marker": marker_binding,
         "task_hash": digest(task.model_dump()), "plan_hash": digest(plan.model_dump()), "permit": permit_key,
@@ -188,3 +200,28 @@ def require_initialization(candidates, spec, commit, initialization):
         return initialization["tree"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise StateConflict("Historical initialization evidence is missing or corrupt") from exc
+
+
+def resolve_executable(store, ref, executable):
+    """Resolve a historical logical script path to this candidate's actual bytes."""
+    from .candidate_workspace import CandidateWorkspace, canonical
+    candidates = CandidateWorkspace(store, None)
+    data = candidates.record(ref)
+    origin = data.get("legacy_origin")
+    if not origin:
+        return executable
+    captured = candidates.artifacts.json(origin)
+    original = Path(captured["workspace"])
+    path = Path(executable)
+    if not path.is_absolute() or not path.is_relative_to(original):
+        return executable
+    relative = path.relative_to(original).as_posix()
+    canonical(relative)
+    if (store.get(ref.run, "legacy-source-capture/" + origin["hash"], {}).get("receipt") != origin
+            or captured["entries"].get(relative, {}).get("kind") != "file"):
+        raise StateConflict("Historical executable has no owned source-path binding")
+    current = candidates.verify_seal(ref, ref.seal).entries.get(relative, {})
+    target = Path(ref.source) / relative
+    if current.get("kind") != "file" or target.resolve() != target:
+        raise StateConflict("Historical executable cannot resolve to the current candidate source")
+    return str(target)

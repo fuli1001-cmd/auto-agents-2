@@ -419,6 +419,9 @@ def validate_permit(policy, rid, permit):
 def task_record(engine, rid, saved, task):
     record = current(engine, rid, task.id)
     if not record:
+        permit = engine.store.get(rid, saved.get('recovery_permit', ''), {})
+        if permit and permit.get('recording'):
+            raise StateConflict('Recording permission lost its current admission owner; it cannot become an unrestricted repair')
         return None
     permit = engine.recovery_policy.validate_consumption(rid, saved.get('recovery_permit'), expected={'repair'})
     if not permit or permit.get('recording', {}).get('receipt_hash') != record['hash']:
@@ -433,6 +436,26 @@ def check_changes(record, prepared):
         if (row['path'] not in record['files'] or row.get('before') is None
                 or row.get('operation') == 'delete' or row.get('content') is None):
             raise PolicyViolation('Recording correction permits only existing recording files; no additions/deletions or product edits')
+
+
+def candidate_binding(engine, rid, saved, task, plan, ref):
+    """Preservation is based on observed author delta, never proposed JSON edits."""
+    record = task_record(engine, rid, saved, task)
+    if not record:
+        return None
+    candidates = engine.authoring.candidates
+    data = candidates.record(ref)
+    seal = candidates.verify_seal(ref, ref.seal)
+    changes = seal.author_delta
+    if not changes or not any(row['before'] != row['after'] for row in changes):
+        raise PolicyViolation('Recording correction must change its actual recording inputs')
+    for row in changes:
+        before, after = row['before'], row['after']
+        if (row['path'] not in record['files'] or not before or not after
+                or before['kind'] != 'file' or after['kind'] != 'file' or before['mode'] != after['mode']):
+            raise PolicyViolation('Recording correction permits only existing recording files; no additions/deletions, mode or product edits')
+    material = {'input_seal': data['input_seal'], 'candidate_seal': ref.seal, 'actual_author_delta': changes}
+    return review_binding(record, digest(data['input_seal']), plan, material, phase='candidate_implementation')
 
 
 def review_binding(record, source, plan, candidate, *, phase):

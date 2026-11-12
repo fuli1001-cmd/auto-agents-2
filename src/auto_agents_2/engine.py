@@ -3628,6 +3628,10 @@ class WorkflowEngine:
                     allowed_paths=task.allowed_paths, approval=approval, commands=commands).model_dump()}
             if plan.preview:
                 request["preview_contracts"] = PreviewEvidence(self).contracts(rid, plan)
+            from . import recording_recovery
+            recording = recording_recovery.task_record(self, rid, saved, task)
+            if recording:
+                request["controller_recording_recovery"] = recording_recovery.context(recording)
             saved = {**saved, "output_protocol": "workspace-files-v1", "phase": "authoring", "base": base,
                 "contracts": contracts, "authority_sources": self.authority.identity(rid),
                 "generation": counters["round"], "request": request,
@@ -3671,11 +3675,24 @@ class WorkflowEngine:
             self._task_approval_context(rid, work, context)
             self._task_design_context(rid, work)
             try:
+                from . import recording_recovery
+                recording_binding = recording_recovery.candidate_binding(self, rid, saved, task, plan, ref)
                 if data["status"] in {"AUTHOR_SEALED", "INITIALIZED"}:
                     candidates.precheck(ref)
                 if candidates.record(ref)["status"] == "PRECHECKED":
-                    await self.authoring.review_protection(ref, saved["request"])
+                    await self.authoring.review_protection(ref, saved["request"], recording_binding=recording_binding)
+                if recording_binding is not None:
+                    retained_review = candidates.record(ref).get("recording_review")
+                    if saved.get("recording_review") is not None and saved["recording_review"] != retained_review:
+                        raise StateConflict("Recording task review differs from its source-bound protection receipt")
+                    saved["recording_review"] = retained_review
+                    if not saved["recording_review"]:
+                        raise StateConflict("Recording candidate lost its independent preservation review")
+                    recording_recovery.require_review(saved["recording_review"], recording_binding)
+                    self.store.checkpoint(rid, key, saved)
             except PolicyViolation as exc:
+                if candidates.record(ref).get("recording_review"):
+                    saved["recording_review"] = candidates.record(ref)["recording_review"]
                 saved.update(phase="rejected", candidate_error=str(exc))
                 self.store.checkpoint(rid, key, saved)
                 self._task_progress(rid, task, saved)

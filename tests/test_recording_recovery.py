@@ -59,6 +59,7 @@ p=pathlib.Path(os.environ['PLAYWRIGHT_JUNIT_OUTPUT_FILE'])
 p.write_text('<testsuite><testcase name="ok"/></testsuite>')
 d=p.parent/'playwright-results'; d.mkdir()
 for i in range(3): (d/f'{i}.json').write_text('{"state":"actual"}')
+print('EXECUTED_SOURCE', __file__)
 ''')
     runner.chmod(0o755)
     (work / 'src.py').write_text('BUSINESS = 1\n')
@@ -265,13 +266,27 @@ async def run_repair(workflow, rid, plan, work):
     return await workflow._task(rid, plan.tasks[0], git(work, 'rev-parse', 'HEAD'), plan, {'specification': {'requirements': [{'id': 'R1', 'description': 'preserve behavior'}]}, 'design': {}})
 
 
-async def test_real_engine_recording_repair_preserves_test_count_and_runs_fresh_evidence(tmp_path):
+async def test_real_engine_recording_repair_preserves_test_count_and_runs_fresh_evidence(tmp_path, monkeypatch):
+    from auto_agents_2.candidate_workspace import CandidateRef
+    from auto_agents_2.sandbox import SandboxRunner
+    from auto_agents_2.state_codec import checkpoint_wire_bytes_db
     workflow, rid, plan, work, old = await captured_case(tmp_path)
+    with workflow.store.connect() as db:
+        plan_wire = checkpoint_wire_bytes_db(db, rid, 'plan')
     workflow.agent = RepairRecordingAgent()
     workflow.agent.direct_engine = workflow
+    workflow.sandbox = SandboxRunner(workflow.store.root)
+    workflow.verifier.sandbox = workflow.sandbox
+    workflow.authoring.agent.sandbox = workflow.sandbox
+    def no_json(*args, **kwargs):
+        raise AssertionError('New recording author must edit its actual candidate, never apply JSON changes')
+    monkeypatch.setattr('auto_agents_2.engine.apply_prepared', no_json)
     outcome = await run_repair(workflow, rid, plan, work)
     saved = workflow.store.get(rid, 'develop/task/T1')
-    assert saved['phase'] == 'tested' and saved['commit'] == outcome
+    assert saved['phase'] == 'accepted' and saved['commit'] == outcome
+    assert saved['output_protocol'] == 'workspace-files-v1'
+    candidate = workflow.authoring.candidates.record(CandidateRef.model_validate(saved['candidate']))
+    assert candidate['acceptance'] and saved['workspace'] != str(work)
     assert workflow.store.get(rid, 'task_state/T1')['implementation'] == 'accepted'
     assert saved['checks'][0]['tests'] == 1 == old[0].tests
     assert saved['checks'][0]['exit_code'] == 0
@@ -280,6 +295,14 @@ async def test_real_engine_recording_repair_preserves_test_count_and_runs_fresh_
     assert (work / 'src.py').read_text() == 'BUSINESS = 1\n'
     assert workflow.store.get(rid, 'rounds/T1')['round'] == 2
     assert saved['recording_review']['recording']['assertions_preserved']
+    assert saved['checks'][0]['argv'] == plan.tasks[0].checks[0].argv
+    assert 'EXECUTED_SOURCE ' + str(Path(saved['workspace']) / 'tests/playwright') in saved['checks'][0]['output']
+    assert saved['checks'][0]['effective_argv'][0] == str(Path(saved['workspace']) / 'tests/playwright')
+    assert 'range(3)' in (work / 'tests/playwright').read_text()
+    assert 'range(2)' in (Path(saved['workspace']) / 'tests/playwright').read_text()
+    assert workflow.store.get(rid, 'invocation/develop/task/T1') is None
+    with workflow.store.connect() as db:
+        assert checkpoint_wire_bytes_db(db, rid, 'plan') == plan_wire
     assert outcome
 
 
@@ -295,6 +318,29 @@ async def test_real_engine_rejects_recording_scope_or_semantic_weakening_before_
         await run_repair(workflow, rid, plan, work)
     assert tree_hash(work) == before
     assert workflow.store.get(rid, 'develop/task/T1')['phase'] == 'rejected'
+
+
+async def test_recording_owner_loss_after_source_receipt_cannot_dispatch_unrestricted_author(tmp_path, monkeypatch):
+    from auto_agents_2 import legacy_source
+    workflow, rid, plan, work, _ = await captured_case(tmp_path)
+    await workflow.recovery.resume(rid)
+    saved = workflow.store.get(rid, 'develop/task/T1')
+    count = workflow.store.get(rid, 'rounds/T1')
+    initialize = legacy_source.task_initialization
+    def lost_owner(*args, **kwargs):
+        receipt = initialize(*args, **kwargs)
+        workflow.store.checkpoint(rid, recording.OWNER + 'T1', None)
+        return receipt
+    monkeypatch.setattr(legacy_source, 'task_initialization', lost_owner)
+    async def no_author(*args, **kwargs):
+        raise AssertionError('Lost recording owner cannot authorize another model call')
+    monkeypatch.setattr(workflow.agent, 'invoke', no_author)
+    with pytest.raises(StateConflict):
+        await workflow._task(rid, plan.tasks[0], git(work, 'rev-parse', 'HEAD'), plan, {'specification': {}})
+    assert workflow.store.get(rid, 'rounds/T1') == count
+    assert workflow.store.get(rid, 'develop/task/T1') == saved
+    with pytest.raises(StateConflict, match='admission owner'):
+        recording.task_record(workflow, rid, saved, plan.tasks[0])
 
 
 async def test_final_capture_does_not_acquire_task_recording_permission(tmp_path):
@@ -516,39 +562,53 @@ async def test_rejected_semantic_recording_reason_reaches_next_real_diagnosis(tm
         await workflow.recovery.resume(rid)
 
 
-@pytest.mark.parametrize('damage', [None, 'review', 'patch', 'permit'])
+@pytest.mark.parametrize('damage', [None, 'review', 'source', 'permit'])
 async def test_prepared_recording_candidate_reentry_checks_scope_and_review(tmp_path, monkeypatch, damage):
     workflow, rid, plan, work, _ = await captured_case(tmp_path)
     workflow.agent = RepairRecordingAgent()
     workflow.agent.direct_engine = workflow
-    import auto_agents_2.engine as engine_module
-    original = engine_module.apply_prepared
-    def interrupt(*args, **kwargs):
+    invoke = workflow.agent.invoke
+    writer_calls = []
+    async def tracked(stage, *args, **kwargs):
+        if stage == 'implement':
+            writer_calls.append(stage)
+        return await invoke(stage, *args, **kwargs)
+    monkeypatch.setattr(workflow.agent, 'invoke', tracked)
+    original = workflow._candidate_environment
+    async def interrupt(*args, **kwargs):
         raise asyncio.CancelledError()
-    monkeypatch.setattr(engine_module, 'apply_prepared', interrupt)
+    monkeypatch.setattr(workflow, '_candidate_environment', interrupt)
     with pytest.raises(asyncio.CancelledError):
         await run_repair(workflow, rid, plan, work)
     saved = workflow.store.get(rid, 'develop/task/T1')
-    assert saved['patch'] and saved['recording_review']
+    assert saved['output_protocol'] == 'workspace-files-v1' and 'patch' not in saved and saved['recording_review']
+    with workflow.store.connect() as db:
+        protection_calls = workflow.store.checkpoint_rows_db(db, rid, prefix='invocation/candidate-protection/')
+    assert writer_calls == ['implement']
     if damage == 'review':
         saved['recording_review']['recording']['binding_hash'] = '0' * 64
-    elif damage == 'patch':
-        saved['patch'][0]['path'] = 'src.py'
+    elif damage == 'source':
+        (Path(saved['workspace']) / 'src.py').write_text('Preserve concurrent source postimage\n')
     elif damage == 'permit':
         permit = workflow.store.get(rid, saved['recovery_permit'])
         permit['recording'] = {}
         workflow.store.checkpoint(rid, saved['recovery_permit'], permit)
     workflow.store.checkpoint(rid, 'develop/task/T1', saved)
-    monkeypatch.setattr(engine_module, 'apply_prepared', original)
+    monkeypatch.setattr(workflow, '_candidate_environment', original)
     before = tree_hash(work)
     if damage:
         with pytest.raises(AA2Error):
             await workflow._task(rid, plan.tasks[0], git(work, 'rev-parse', 'HEAD'), plan, {'specification': {}})
         assert tree_hash(work) == before
+        if damage == 'source':
+            assert (Path(saved['workspace']) / 'src.py').read_text() == 'Preserve concurrent source postimage\n'
     else:
         await workflow._task(rid, plan.tasks[0], git(work, 'rev-parse', 'HEAD'), plan, {'specification': {}})
         assert workflow.store.get(rid, 'task_state/T1')['implementation'] == 'accepted'
         assert workflow.store.get(rid, 'rounds/T1')['round'] == 2
+    assert writer_calls == ['implement']
+    with workflow.store.connect() as db:
+        assert workflow.store.checkpoint_rows_db(db, rid, prefix='invocation/candidate-protection/') == protection_calls
 
 
 @pytest.mark.parametrize('change', ['command', 'minimum', 'scope', 'obligation-id', 'capability', 'other-task', 'stale', 'drop-obligation'])

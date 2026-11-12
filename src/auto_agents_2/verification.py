@@ -224,6 +224,9 @@ class VerificationService:
                 argv[0] = str(environment.prefix / "bin/python")
             else:
                 requested = argv[0]
+                if current_execution() is not None:
+                    from .legacy_source import resolve_executable
+                    requested = resolve_executable(self.resources.store, current_execution().candidate, requested)
                 if "/" in requested and not Path(requested).is_absolute():
                     requested = str(cwd / requested)
                 elif executable in {"vitest", "playwright"} and requested == executable:
