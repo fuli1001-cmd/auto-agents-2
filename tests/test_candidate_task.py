@@ -193,9 +193,12 @@ async def test_recheck_cannot_use_prior_acceptance_as_new_verification(tmp_path,
 
 
 @pytest.mark.parametrize("kind", ["codex", "antigravity"])
-async def test_production_task_with_native_script_transport_and_real_bwrap(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("invalid_metadata", [False, True, "correction"])
+async def test_production_task_with_native_script_transport_and_real_bwrap(tmp_path, monkeypatch, kind, invalid_metadata):
     import json
 
+    from auto_agents_2.decisions import DecisionResult
+    from auto_agents_2.errors import InvalidStructuredResponse
     from auto_agents_2.models import ReviewResult
     from auto_agents_2.providers import ProviderRouter
     from auto_agents_2.transports import AntigravityTransport
@@ -205,7 +208,10 @@ async def test_production_task_with_native_script_transport_and_real_bwrap(tmp_p
     native = tmp_path / "native-fixture"
     native.mkdir()
     binary = tmp_path / "native-script"
-    binary.write_text(f"#!{sys.executable}\nKIND={kind!r}\nREVIEW={ReviewResult(approved=True, summary='fixture').model_dump()!r}\n" + r'''
+    decision = DecisionResult(action="approve", selected_action="recheck", reason="Controlled fixture decision",
+        expected_result="One read-only metadata correction").model_dump()
+    binary.write_text(f"#!{sys.executable}\nKIND={kind!r}\nINVALID={invalid_metadata!r}\nDECISION={decision!r}\n"
+        f"REVIEW={ReviewResult(approved=True, summary='fixture').model_dump()!r}\n" + r'''
 import json, pathlib, sys
 args = sys.argv[1:]
 if args == ['--version']:
@@ -218,7 +224,17 @@ if '<request_file>' in wire:
     entry = json.loads(wire.split('<request_file>\n')[1].split('\n</request_file>')[0])
     wire = pathlib.Path(entry['path']).read_text()
 context = json.loads(wire.split('<context>\n')[1].split('\n</context>')[0])
-if context.get('workspace_authoring'):
+if context.get('decision_request'):
+    response = dict(DECISION)
+    response['evidence_refs'] = list(context['decision_request']['evidence'])
+elif context.get('workspace_metadata_correction'):
+    if KIND == 'codex':
+        assert args[args.index('-s') + 1] == 'read-only'
+    assert pathlib.Path('part.py').read_text() == 'value = 7\n'
+    response = {'summary': 'corrected metadata for the retained files', 'recovery_request': None}
+    if INVALID == 'correction':
+        response = {'summary': 17}
+elif context.get('workspace_authoring'):
     if KIND == 'codex':
         assert args[args.index('-s') + 1] == 'workspace-write'
     pathlib.Path('part.py').write_text('value = 7\n')
@@ -226,6 +242,8 @@ if context.get('workspace_authoring'):
     pathlib.Path('tests/test_part.py').write_text('from part import value\ndef test_value(): assert value == 7\n')
     pathlib.Path('payload.bin').write_bytes(b'\x00\xff')
     response = {'summary': 'actual native script edit', 'recovery_request': None}
+    if INVALID:
+        response = {'summary': 17}
 elif 'context_files' in context and not context.get('review_kind'):
     response = {'text_token': pathlib.Path(context['context_files'][0]).read_text(), 'image_token': ''}
 else:
@@ -265,6 +283,20 @@ else:
         transport.native_home = lambda _: native
         transports[kind] = transport
     workflow.agent = ProviderRouter(workflow.config, workflow.store, workflow.sandbox, transports=transports)
+    if invalid_metadata == "correction":
+        from auto_agents_2.util import digest
+        with pytest.raises(InvalidStructuredResponse):
+            await workflow._task(rid, task, base, plan, {"specification": {}})
+        with pytest.raises(RecoveryNeeded):
+            await workflow._task(rid, task, base, plan, {"specification": {}})
+        operation = "develop/task/T3/workspace/1/metadata-correction"
+        failed = workflow.store.get(rid, "candidate-invalid-correction/" + digest(operation))
+        assert failed["response"]["kind"] == "unaccepted_candidate_metadata_correction"
+        assert workflow.artifacts.read(failed["response"])
+        calls = [row["data"].get("operation") for row in workflow.store.events(rid) if row["kind"] == "agent.started"]
+        assert calls.count(operation) == 1 and calls.count("develop/task/T3/workspace/1") == 1
+        assert not prepared and not workflow.store.get(rid, "develop/task/T3").get("commit")
+        return
     commit = await workflow._task(rid, task, base, plan, {"specification": {}})
     saved = workflow.store.get(rid, "develop/task/T3")
     assert saved["workspace"] in prepared
@@ -272,3 +304,6 @@ else:
     assert "value = 7" in git(workflow.project, "show", commit + ":part.py")
     assert not list((workflow.store.root / "processes").glob("*.json"))
     assert json.loads(workflow.config.path.read_text())["providers"][kind]["profile_map"]["deep"]["effort"] == "high"
+    operations = [row["data"].get("operation", "") for row in workflow.store.events(rid) if row["kind"] == "agent.started"]
+    assert sum(op == "develop/task/T3/workspace/1" for op in operations) == 1
+    assert sum(op.endswith("/metadata-correction") for op in operations) == int(invalid_metadata)

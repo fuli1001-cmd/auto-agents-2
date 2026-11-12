@@ -12,6 +12,75 @@ class ProposalRecovery:
     def __init__(self, engine):
         self.engine = engine
 
+    async def correct_candidate(self, spec, context, schema, ref, invalid):
+        """One budget-authorized metadata correction after the writer is sealed."""
+        from pathlib import Path
+
+        from .candidate_workspace import WorkspaceAccess
+        from .recovery import RecoveryNeeded
+        engine, store = self.engine, self.engine.store
+        candidates = engine.authoring.candidates
+        candidates.verify_seal(ref, ref.seal)
+        operation = spec.operation + "/workspace/" + str(spec.generation)
+        owner = "proposal/" + digest([spec.stage, operation])
+        key = "proposal-recovery/candidate/" + digest([spec.operation, spec.generation])
+        identity = digest([spec.model_dump(), context, ref.model_dump(), invalid])
+        state = store.get(spec.run, key)
+        if state is None:
+            counter = "proposal-recovery/count/" + owner
+            count = store.get(spec.run, counter, 0) + 1
+            failure = FailureRecord.create(kind="proposal", component="provider_response", origin_id=owner,
+                step="structured_response", phase=spec.stage, obligations=[digest(schema.model_json_schema())],
+                evidence_refs=[key], evidence={"response_contract": {"stage": spec.stage, "operation": operation,
+                    "schema": schema.__name__, "source_hash": tree_hash(Path(ref.source)), "failed_responses": count,
+                    "candidate": ref.model_dump(), "unaccepted_response": invalid,
+                    "action_effect": "Correct metadata once with read-only access to the same sealed candidate; no file writes or checks."}})
+            state = {"version": 1, "identity": identity, "phase": "rejected",
+                     "active": {"attempt": count, "failure": failure.model_dump()}}
+            store.checkpoints(spec.run, {key: state, counter: count})
+        if state.get("version") != 1 or state["identity"] != identity:
+            raise StateConflict("Candidate metadata correction inputs changed; retain the original operation")
+        if state["phase"] == "completed":
+            return schema.model_validate(engine.artifacts.json(state["result"]))
+        failure = FailureRecord.model_validate(state["active"]["failure"])
+        if state["phase"] == "exhausted":
+            raise RecoveryNeeded(failure)
+        if not state.get("permit"):
+            suggested = RecoveryDecision(failure_id=failure.id, action="recheck", budget_owner=owner,
+                evidence_refs=["failure.evidence.response_contract"], reason="Correct metadata once without reopening the author writer")
+            _, permit = await engine.recovery_policy.authorize(spec.run, failure, state["active"], Path(ref.source),
+                None, suggested, operation="candidate-metadata", candidates={"recheck": suggested}, force_decision=True)
+            state.update(permit=permit, phase="authorized")
+            store.checkpoint(spec.run, key, state)
+        engine.recovery_policy.validate_consumption(spec.run, state["permit"], expected={"recheck"})
+        engine.recovery_policy.start(spec.run, state["permit"])
+        candidates.verify_seal(ref, ref.seal)
+        request = {**context, "workspace_metadata_correction": {"candidate_seal": ref.seal,
+            "original_invalid_response": invalid, "instruction": "Return only corrected metadata for these existing files. "
+                "Preserve the original full task, source and contracts. No new editing or execution is authorized."}}
+        try:
+            result = await engine._invoke(spec.stage, request, schema, Path(ref.source), spec.run,
+                operation + "/metadata-correction", fresh=True, interactive_retry=False,
+                workspace_access=WorkspaceAccess(mode="read_only", purpose="metadata_correction", candidate=ref, input_seal=ref.seal))
+        except InvalidStructuredResponse:
+            candidates.verify_seal(ref, ref.seal)
+            counter = "proposal-recovery/count/" + owner
+            state.update(phase="exhausted", failed_correction=store.get(spec.run,
+                "candidate-invalid-correction/" + digest(operation + "/metadata-correction")))
+            store.checkpoints(spec.run, {key: state, counter: store.get(spec.run, counter, 0) + 1})
+            engine.recovery_policy.complete(spec.run, state["permit"], {"status": "invalid_structured_response"})
+            engine.recovery_policy.finish_cycle(spec.run, state["active"], {"status": "invalid_structured_response"})
+            raise
+        candidates.verify_seal(ref, ref.seal)
+        outcome = {"status": "response_validated", "response_hash": digest(result.model_dump())}
+        # Response is durable before permit consumption; a recording interruption
+        # reconciles this same read-only operation, never redispatches its writer.
+        engine.recovery_policy.complete(spec.run, state["permit"], outcome)
+        engine.recovery_policy.finish_cycle(spec.run, state["active"], outcome)
+        state.update(phase="completed", result=engine.artifacts.put(result.model_dump(), "recovered_candidate_metadata"))
+        store.checkpoint(spec.run, key, state)
+        return result
+
     async def invoke(self, stage, context, schema, work, rid, operation, fresh):
         engine, store = self.engine, self.engine.store
         source = tree_hash(work)

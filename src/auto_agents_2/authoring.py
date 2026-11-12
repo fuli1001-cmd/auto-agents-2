@@ -81,6 +81,13 @@ class EngineAuthorAgent:
             return await self.engine._invoke(stage, context, schema, workspace, run_id, operation, fresh,
                                              interactive_retry=False, workspace_access=access)
 
+    async def correct_metadata(self, spec, context, schema, ref, invalid):
+        from .candidate_workspace import source_identity_scope
+        from .proposal_recovery import ProposalRecovery
+        data = self.engine.authoring.candidates.record(ref)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            return await ProposalRecovery(self.engine).correct_candidate(spec, context, schema, ref, invalid)
+
 
 class AuthoringService:
     def __init__(self, store, resources, agent):
@@ -136,6 +143,10 @@ class AuthoringService:
             metadata = schema.model_validate(retained["result"])
         elif saved.get("metadata"):
             metadata = schema.model_validate(saved["metadata"])
+        elif saved["status"] == "invalid_metadata":
+            if not hasattr(self.agent, "correct_metadata"):
+                raise StateConflict("Candidate attempt already reserved or failed; authorized metadata recovery is required")
+            metadata = None
         else:
             # The transport owns durable launch/result reconciliation. A pending
             # attempt cannot become a new call merely by restarting this service.
@@ -145,14 +156,27 @@ class AuthoringService:
             except InvalidStructuredResponse:
                 saved.update(status="invalid_metadata")
                 self.store.checkpoint(spec.run, key, saved)
-                raise  # A read-only, budget-authorized correction is a separate operation.
-            saved.update(metadata=metadata.model_dump())
-            self.store.checkpoint(spec.run, key, saved)
+                if not hasattr(self.agent, "correct_metadata"):
+                    raise
+                metadata = None
+            if metadata is not None:
+                saved.update(metadata=metadata.model_dump())
+                self.store.checkpoint(spec.run, key, saved)
         cleanup = self.store.get(spec.run, "candidate-cleanup/" + saved["attempt"])
         if self.candidates.record(ref)["status"] == "WRITING":
             self.candidates.quiesce(access, cleanup or {})
         if self.candidates.record(ref)["status"] == "QUIESCENT":
             ref = self.candidates.seal_author(ref)
+        if metadata is None:
+            saved["candidate"] = ref.model_dump()
+            self.store.checkpoint(spec.run, key, saved)
+            if not hasattr(self.agent, "correct_metadata"):
+                raise InvalidStructuredResponse("Retained author metadata needs authorized read-only correction")
+            invalid = self.store.get(spec.run, "candidate-invalid-metadata/" + access.lease)
+            if not invalid or invalid.get("workspace_access") != digest(access.model_dump()):
+                raise StateConflict("Invalid author response lacks its exact retained transport observation")
+            metadata = await self.agent.correct_metadata(spec, context, schema, ref, invalid)
+            self.candidates.verify_seal(ref, ref.seal)
         saved.update(candidate=ref.model_dump(), metadata=metadata.model_dump(), status="sealed")
         self.store.checkpoint(spec.run, key, saved)
         return AuthoringOutcome(metadata, ref)

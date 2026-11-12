@@ -1,10 +1,12 @@
 """Architecture document entry uses files, sealed review and Git handoff."""
 from pathlib import Path
 
+import pytest
 from authority_review_fixtures import authority_review
 from test_recovery_policy import ready
 
 from auto_agents_2.design_documents import DesignDocuments
+from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import DocumentMetadata
 from auto_agents_2.workspace import git
 
@@ -51,3 +53,127 @@ async def test_architecture_review_and_git_handoff_without_body_transport(tmp_pa
     assert DesignDocuments(engine).context(rid, work)["status"] == "approved"
     assert await engine._candidate_design(rid, work, {"specification": engine.store.get(rid, "clarify")}) == data
     assert len(agent.calls) == 2
+
+
+@pytest.mark.parametrize("boundary", ["acceptance", "commit_intent", "handoff", "publication_before", "publication_after"])
+async def test_design_restart_reconciles_exact_acceptance_git_and_publication(tmp_path, monkeypatch, boundary):
+    agent = Architect()
+    engine, rid, work, _, _ = ready(tmp_path, agent)
+    agent.engine = engine
+    context = {"specification": engine.store.get(rid, "clarify")}
+    candidates = engine.authoring.candidates
+    if boundary in {"acceptance", "commit_intent"}:
+        original = candidates._save
+        def interrupt(ref, data):
+            original(ref, data)
+            if (boundary == "acceptance" and data["status"] == "ACCEPTED"
+                    or boundary == "commit_intent" and data.get("commit_intent")):
+                raise OSError("injected design persistence interruption")
+        target, name = candidates, "_save"
+    elif boundary == "handoff":
+        original = engine.workspaces.handoff_candidate
+        def interrupt(*args, **kwargs):
+            original(*args, **kwargs)
+            raise OSError("injected design persistence interruption")
+        target, name = engine.workspaces, "handoff_candidate"
+    else:
+        original = engine.store.publish_candidate_stage
+        def interrupt(*args, **kwargs):
+            if boundary == "publication_after":
+                original(*args, **kwargs)
+            raise OSError("injected design persistence interruption")
+        target, name = engine.store, "publish_candidate_stage"
+    monkeypatch.setattr(target, name, interrupt)
+    with pytest.raises(OSError, match="design persistence"):
+        await engine._candidate_design(rid, work, context)
+    before = engine.store.get(rid, "candidate/design")
+    monkeypatch.setattr(target, name, original)
+    result = await engine._candidate_design(rid, work, context)
+    after = engine.store.get(rid, "candidate/design")
+    assert after["candidate"] == before["candidate"] and after["review"] == before["review"]
+    assert engine.store.get(rid, "design") == result
+    assert git(work, "rev-parse", "HEAD") == after["commit"]
+    assert len(agent.calls) == 2
+
+
+@pytest.mark.parametrize("change", ["specification", "answers", "research"])
+async def test_design_stale_upstream_cannot_reuse_candidate_or_review(tmp_path, monkeypatch, change):
+    agent = Architect()
+    engine, rid, work, _, _ = ready(tmp_path, agent)
+    agent.engine = engine
+    original = engine.workspaces.accept_candidate
+    def interrupt(*args, **kwargs):
+        raise OSError("stop after acceptance")
+    monkeypatch.setattr(engine.workspaces, "accept_candidate", interrupt)
+    with pytest.raises(OSError):
+        await engine._candidate_design(rid, work, {"specification": engine.store.get(rid, "clarify")})
+    pending = engine.store.get(rid, "candidate/design")
+    if change == "answers":
+        question = engine.store.request(rid, "design/0", "Fixture product choice", "fixture-question")
+        engine.store.answer(question["id"], "New user requirement")
+    else:
+        key = "clarify" if change == "specification" else "provider_research"
+        engine.store.checkpoint(rid, key, {**(engine.store.get(rid, key) or {}), "summary": "changed upstream"})
+    monkeypatch.setattr(engine.workspaces, "accept_candidate", original)
+    with pytest.raises(StateConflict, match="upstream"):
+        await engine._candidate_design(rid, work, {"specification": engine.store.get(rid, "clarify")})
+    assert engine.store.get(rid, "candidate/design") == pending
+    assert not engine.store.get(rid, "design") and len(agent.calls) == 2
+
+
+async def test_design_git_third_postimage_is_preserved(tmp_path, monkeypatch):
+    agent = Architect()
+    engine, rid, work, _, _ = ready(tmp_path, agent)
+    agent.engine = engine
+    original = engine.store.publish_candidate_stage
+    def interrupt(*args, **kwargs):
+        raise OSError("stop after handoff")
+    monkeypatch.setattr(engine.store, "publish_candidate_stage", interrupt)
+    context = {"specification": engine.store.get(rid, "clarify")}
+    with pytest.raises(OSError):
+        await engine._candidate_design(rid, work, context)
+    (work / "user.txt").write_text("preserve third postimage\n")
+    git(work, "add", "user.txt")
+    git(work, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "user change")
+    head = git(work, "rev-parse", "HEAD")
+    monkeypatch.setattr(engine.store, "publish_candidate_stage", original)
+    with pytest.raises(StateConflict, match="third user postimage"):
+        await engine._candidate_design(rid, work, context)
+    assert git(work, "rev-parse", "HEAD") == head
+    assert (work / "user.txt").read_text() == "preserve third postimage\n"
+    assert not engine.store.get(rid, "design")
+
+
+async def test_design_publication_cas_checks_answer_arriving_after_git(tmp_path, monkeypatch):
+    agent = Architect()
+    engine, rid, work, _, _ = ready(tmp_path, agent)
+    agent.engine = engine
+    original = engine.store.publish_candidate_stage
+    def concurrent_answer(*args, **kwargs):
+        question = engine.store.request(rid, "design/0", "Fixture product choice", "fixture-question")
+        engine.store.answer(question["id"], "New requirement at publication boundary")
+        return original(*args, **kwargs)
+    monkeypatch.setattr(engine.store, "publish_candidate_stage", concurrent_answer)
+    with pytest.raises(StateConflict, match="submitted answers"):
+        await engine._candidate_design(rid, work, {"specification": engine.store.get(rid, "clarify")})
+    assert not engine.store.get(rid, "design")
+    assert engine.store.get(rid, "candidate/design")["review"]["approved"]
+
+
+async def test_stage_handoff_preserves_ignored_user_file(tmp_path, monkeypatch):
+    agent = Architect()
+    engine, rid, work, _, _ = ready(tmp_path, agent)
+    agent.engine = engine
+    (work / ".gitignore").write_text("docs/aa2/design.md\n")
+    engine.workspaces.checkpoint(work, f"refs/aa2/{rid}/ignored-fixture", "fixture ignore rule")
+    original = engine.workspaces.handoff_candidate
+    def user_file(candidates, ref, target):
+        path = target / "docs/aa2/design.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("ignored user content\n")
+        return original(candidates, ref, target)
+    monkeypatch.setattr(engine.workspaces, "handoff_candidate", user_file)
+    with pytest.raises(StateConflict, match="unowned path"):
+        await engine._candidate_design(rid, work, {"specification": engine.store.get(rid, "clarify")})
+    assert (work / "docs/aa2/design.md").read_text() == "ignored user content\n"
+    assert not engine.store.get(rid, "design")

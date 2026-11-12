@@ -1059,6 +1059,37 @@ class Store:
             if updates:
                 self._event(db, rid, "contract.baseline_migrated", {"binding": updates[ACTIVE]})
 
+    def publish_candidate_stage(self, rid, owner, pending, candidate, sources, updates):
+        """Publish a journaled stage under its exact pending/source/answer CAS."""
+        from .faults import StateConflict
+        from .review_authority import source_identity, validate_review
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            def get(key):
+                if key == "authority/submitted-answers":
+                    return self._submitted_answers(db, rid)
+                row = checkpoint_query_db(db, 'SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key=?',
+                                          (rid, key), wire_index=0).fetchone()
+                return json.loads(row[0]) if row else None
+            pending_key = "candidate/" + owner
+            candidate_key = "workspace-candidate/" + candidate["ref"]["id"]
+            if (get(pending_key) != pending or get(candidate_key) != candidate
+                    or source_identity(get) != sources or candidate.get("status") != "INTEGRATED"
+                    or candidate.get("handoff_receipt", {}).get("status") != "completed"):
+                raise StateConflict("Stage candidate, handoff, authority or submitted answers changed before publication")
+            accepted = updates.get("authority/accepted/" + owner, {})
+            review = get(accepted.get("review_key", "")) or {}
+            if (accepted.get("artifact_hash") != digest(updates.get(owner))
+                    or accepted.get("review_hash") != review.get("review_hash")
+                    or review.get("basis", {}).get("source_identity") != sources
+                    or review.get("review", {}).get("approved") is not True):
+                raise StateConflict("Stage publication lost its exact independent authority review")
+            validate_review(review["review"], review["basis"])
+            for key, value in updates.items():
+                self._put(db, rid, key, value)
+            self._event(db, rid, "candidate.stage_published", {"owner": owner,
+                "candidate": candidate["ref"]["id"], "commit": candidate["commit"], "seal": candidate["ref"]["seal"]})
+
     def accept_contract(self, rid, owner, document, review, updates):
         """Keep acceptance, effective source head and plan admission atomic."""
         from .contract_reentry import ACTIVE, acceptance_updates

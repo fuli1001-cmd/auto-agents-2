@@ -442,7 +442,7 @@ class WorkspaceManager:
         data = candidates.record(ref)
         receipt = AcceptanceReceipt.model_validate(candidates.artifacts.json(acceptance))
         if (data.get("acceptance") != acceptance or receipt.candidate != ref.id or receipt.seal != ref.seal
-                or receipt.spec_hash != digest(data["spec"]) or data["status"] not in {"ACCEPTED", "COMMITTED"}):
+                or receipt.spec_hash != digest(data["spec"]) or data["status"] not in {"ACCEPTED", "COMMITTED", "INTEGRATED"}):
             raise StateConflict("Candidate commit requires its owned, current acceptance receipt")
         seal = candidates.verify_seal(ref, ref.seal)
         control = self.root / "candidate-control" / ref.run / ref.id
@@ -465,7 +465,75 @@ class WorkspaceManager:
         commit = controller.commit(intent)
         if data.get("commit") and data["commit"] != commit:
             raise StateConflict("Recorded candidate commit differs from its fixed intent")
-        data.update(status="COMMITTED", commit=commit)
+        data.update(status="INTEGRATED" if data["status"] == "INTEGRATED" else "COMMITTED", commit=commit)
+        candidates._save(ref, data)
+        return commit
+
+    def handoff_candidate(self, candidates, ref, target):
+        """Journal an exact stage fast-forward; never adopt a third Git postimage."""
+        from .safe_files import directory_fd, regular_file
+        data = candidates.record(ref)
+        seal = candidates.verify_seal(ref, ref.seal)
+        if data["status"] not in {"COMMITTED", "INTEGRATED"} or not data.get("acceptance"):
+            raise StateConflict("Stage handoff requires a privately committed accepted candidate")
+        commit = data["commit"]
+        intent = data.get("handoff_intent")
+        target = target.absolute()
+        if target != target.resolve() or not target.is_relative_to(self.root / "worktrees" / ref.run):
+            raise StateConflict("Stage handoff target is not its owned integration checkout")
+        if intent is None:
+            before = git(target, "rev-parse", "HEAD")
+            if before != data["baseline"]["commit"] or git(target, "status", "--porcelain", "--untracked-files=all"):
+                raise StateConflict("Stage integration baseline changed before handoff")
+            intent = {"version": 1, "target": str(target), "before": before, "commit": commit,
+                      "tree": data["commit_intent"]["tree"], "seal": ref.seal, "acceptance": data["acceptance"]}
+            data["handoff_intent"] = intent
+            candidates._save(ref, data)
+        if (intent["target"] != str(target) or intent["commit"] != commit or intent["seal"] != ref.seal
+                or intent["acceptance"] != data["acceptance"] or intent["before"] != data["baseline"]["commit"]):
+            raise StateConflict("Stage handoff intent changed")
+        head = git(target, "rev-parse", "HEAD")
+        if head not in {intent["before"], commit} or git(target, "status", "--porcelain", "--untracked-files=all"):
+            raise StateConflict("Stage handoff has a third user postimage; preserve the journal")
+        if head == intent["before"]:
+            # Git may overwrite ignored untracked files during checkout. Validate
+            # the complete source delta's preimages before granting Git that step.
+            for change in seal.delta:
+                path = target / change["path"]
+                before = change["before"]
+                if before is None:
+                    if os.path.lexists(path):
+                        raise StateConflict("Stage handoff would overwrite an unowned path, including ignored user files")
+                elif before["kind"] == "directory":
+                    with directory_fd(path) as directory:
+                        if stat.S_IMODE(os.fstat(directory).st_mode) != before["mode"]:
+                            raise StateConflict("Stage directory preimage mode changed")
+                    if change["after"] and change["after"]["kind"] != "directory":
+                        known = data["baseline"]["accepted_entries"]
+                        if any(p.relative_to(target).as_posix() not in known for p in path.rglob("*")):
+                            raise StateConflict("Stage directory replacement contains unowned user data")
+                else:
+                    with directory_fd(path.parent) as parent, regular_file(parent, path.name) as stream:
+                        if (stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != before["mode"]
+                                or digest(stream.read()) != before["hash"]):
+                            raise StateConflict("Stage source preimage changed before handoff")
+            git(target, "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                "merge", "--ff-only", "--no-edit", commit)
+        if git(target, "rev-parse", "HEAD") != commit or git(target, "rev-parse", "HEAD^{tree}") != intent["tree"]:
+            raise StateConflict("Stage handoff Git result differs from its fixed intent")
+        # Check real checkout bytes and mode, not merely tree identity. This does
+        # not read inherited secret bodies or copy source into the checkout.
+        for name, entry in seal.entries.items():
+            if entry["kind"] != "file":
+                continue
+            path = target / name
+            with directory_fd(path.parent) as parent, regular_file(parent, path.name) as stream:
+                info = os.fstat(stream.fileno())
+                if stat.S_IMODE(info.st_mode) != entry["mode"] or digest(stream.read()) != entry["hash"]:
+                    raise StateConflict("Stage checkout bytes or mode differ from the accepted source")
+        if git(target, "status", "--porcelain", "--untracked-files=all"):
+            raise StateConflict("Stage checkout changed during handoff verification")
+        data.update(status="INTEGRATED", handoff_receipt={**intent, "status": "completed"})
         candidates._save(ref, data)
         return commit
 

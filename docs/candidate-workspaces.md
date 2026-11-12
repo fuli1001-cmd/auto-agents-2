@@ -38,15 +38,22 @@ Implemented components:
   private Git acceptance. Completed checks and environment preparation are reused
   across consumer interruption; unknown preparation is retained without replay.
 - Architecture authoring and exact document references, independent document-set
-  review, private commit and Git handoff to the shared stage checkout.
+  review, private commit and journaled Git handoff to the shared stage checkout.
+  Publication compares the exact pending candidate, handoff, authority and user
+  answers in one Store transaction. A third Git postimage is retained and blocked.
+- Invalid author metadata retains the stopped writer and actual files. After
+  cleanup and sealing, the existing recovery policy can authorize one read-only
+  metadata correction using the original provider configuration. Unknown cleanup,
+  failed correction and unknown dispatch retain their occupancy; no writer retry
+  or provider fallback is introduced.
 - Provider entry clears inherited formal-execution and generator capabilities.
   Reviewers and material probes retain their own read-only views; they cannot
   inherit candidate runtime or private execution-input mounts from their caller.
 
 Remaining integration work includes the other production author stage handlers,
-research-recovery and plan-amendment metadata consumers, budget-authorized read-only
-metadata correction, private execution-file input mounts, environment/generator
-recovery, stage acceptance and integration journals, plan activation, parallel baseline refresh,
+research-recovery and plan-amendment metadata consumers, private execution-file
+input mounts, environment/generator recovery, other stage acceptance and integration
+journals, plan activation, parallel baseline refresh,
 accepted-candidate rechecks, remaining legacy-operation admission, and candidate retirement. These are required migration work,
 not optional follow-up features. The legacy APIs must not serve as a fallback for
 a failed new author operation.

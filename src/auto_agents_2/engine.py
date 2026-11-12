@@ -2712,17 +2712,25 @@ class WorkflowEngine:
         candidates = self.authoring.candidates
         key = "candidate/design"
         pending = self.store.get(rid, key, {})
+        sources = self.authority.identity(rid)
+        upstream = {k: value for k, value in sources.items() if k not in {"design", "plan", "plan_revision/current"}}
+        upstream["provider_research"] = digest(self.store.get(rid, "provider_research"))
         if not pending:
+            if context["specification"] != self.store.get(rid, "clarify"):
+                raise StateConflict("Design author context does not match the accepted specification")
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/design", "aa2: accepted design inputs")
             spec = CandidateSpec(run=rid, operation="design", stage="design", purpose="architecture",
                 generation=self.store.run(rid)["data"].get("replans", 0) + 1, allowed_paths=DESIGN_SCOPES,
                 sensitive_paths=self.config.load().sensitive_paths,
                 contracts={"authority": digest(self.authority.identity(rid)), "specification": digest(context["specification"])})
             pending = {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
-                       "request": context}
+                       "request": context, "authority_sources": sources, "upstream_sources": upstream}
             self.store.checkpoint(rid, key, pending)
         if pending.get("output_protocol") != "workspace-files-v1":
             raise StateConflict("Unknown design candidate protocol; preserve the original operation")
+        if (pending.get("upstream_sources") != upstream
+                or not pending.get("integrated") and pending.get("authority_sources") != sources):
+            raise StateConflict("Design upstream authority, specification or submitted answers changed; preserve the stale candidate")
         if not pending.get("metadata"):
             outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"], pending["request"])
             ref = outcome.candidate_ref
@@ -2783,18 +2791,21 @@ class WorkflowEngine:
             candidates.verify_seal(ref, ref.seal)
             if not review.approved:
                 raise Replan("design", review.summary + "\n" + str(review.model_dump()))
+            authority_updates = self.authority.acceptance(rid, "design", document.model_dump(), review)
             if not candidates.record(ref).get("acceptance"):
                 candidates.retain_gate(ref, "design_review", [pending["review_artifact"]], passed=True)
                 candidates.accept(ref, document.model_dump())
             commit = self.workspaces.accept_candidate(candidates, ref, candidates.record(ref)["acceptance"], "aa2: accepted architecture")
-        self.workspaces.integrate(integration, commit)
+        self.workspaces.handoff_candidate(candidates, ref, integration)
         if DesignDocuments(self).manifest(integration) != pending["review_documents"]:
             raise StateConflict("Integrated architecture differs from the reviewed document set")
         stage_data = document.model_dump()
-        self.store.checkpoints(rid, {"design": stage_data, key: {**pending, "commit": commit, "integrated": True},
+        candidates.verify_seal(ref, ref.seal)
+        self.store.publish_candidate_stage(rid, "design", pending, candidates.record(ref), sources,
+            {"design": stage_data, key: {**pending, "commit": commit, "integrated": True},
             "design/review-receipt": {k: pending[k] for k in (
                 "source_hash", "review_documents", "review_specification", "review", "review_artifact")},
-            **self.authority.acceptance(rid, "design", stage_data, review)})
+            **authority_updates})
         return stage_data
 
     async def _candidate_environment(self, ref, rid, plan, review_context):

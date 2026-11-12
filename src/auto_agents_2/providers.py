@@ -242,10 +242,17 @@ class ProviderRouter:
 
     async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
         from .candidate_workspace import provider_scope
-        with provider_scope():
-            return await self._invoke_access(stage, context, schema, workspace, run_id, operation, fresh, access=access)
+        token = _workspace_access.set((operation, access)) if access is not None else None
+        try:
+            with provider_scope():
+                return await self._invoke_access(stage, context, schema, workspace, run_id, operation, fresh, access=access)
+        finally:
+            if token is not None:
+                _workspace_access.reset(token)
 
     async def _invoke_access(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
+        if access is not None and access.mode == "read_only" and access.purpose == "metadata_correction":
+            return await self._correct_metadata(stage, context, schema, workspace, run_id, operation, access)
         if access is not None and access.mode == "candidate_write":
             token = _workspace_access.set((operation, access))
             try:
@@ -300,6 +307,42 @@ class ProviderRouter:
             "config_hash": effective["fingerprint"], "attempt": data["writer"]["attempt"]})
         # A failed writer never enters the ordinary retry/failover loop. Even
         # no final message may accompany filesystem side effects.
+        return await self._call(effective, stage, context, schema, workspace, run_id, operation, True)
+
+    async def _correct_metadata(self, stage, context, schema, workspace, run_id, operation, access):
+        """One explicitly authorized read-only correction; never writer retry/failover."""
+        from .authoring import AUTHOR_SCHEMAS
+        from .candidate_workspace import CandidateWorkspace
+        from .faults import StateConflict
+        from .research_replacement import guard_provider
+        guard_provider(self.store, run_id)
+        if Incident(self.store, run_id).active():
+            raise StateConflict("Restricted historical operations cannot acquire new metadata correction")
+        cfg = self.config.load()
+        candidates = CandidateWorkspace(self.store, ResourceManager(self.store, cfg.cleanup))
+        data = candidates.record(access.candidate)
+        if (workspace != Path(access.candidate.source) or run_id != access.candidate.run
+                or data["status"] != "AUTHOR_SEALED" or access.input_seal != access.candidate.seal
+                or AUTHOR_SCHEMAS.get((stage, data["spec"]["purpose"])) is not schema):
+            raise StateConflict("Metadata correction lacks its frozen author source/schema binding")
+        candidates.verify_seal(access.candidate, access.input_seal)
+        original = self.store.get(run_id, "candidate-dispatch/" + data["writer"]["lease"], {})
+        effective = self.effective(stage, cfg.active_provider)
+        if (original.get("provider") != effective["provider"] or original.get("config_hash") != effective["fingerprint"]):
+            raise StateConflict("Metadata correction must retain the original selected provider/model/effort")
+        key = "candidate-metadata-dispatch/" + digest(operation)
+        identity = digest([stage, context, strict_schema(schema), access.model_dump()])
+        saved = self.store.get(run_id, key)
+        if saved:
+            retained = self.store.get(run_id, "invocation/" + operation, {})
+            if saved.get("input") != identity:
+                raise StateConflict("Metadata correction input changed")
+            if retained.get("result") and retained.get("cleanup_record"):
+                self.sandbox.confirm_record(retained["cleanup_record"])
+                return schema.model_validate(retained["result"])
+            raise StateConflict("Metadata correction is already reserved without completion; no redispatch")
+        self.store.checkpoint(run_id, key, {"version": 1, "input": identity, "status": "reserved",
+            "candidate": access.candidate.id, "seal": access.input_seal, "config_hash": effective["fingerprint"]})
         return await self._call(effective, stage, context, schema, workspace, run_id, operation, True)
 
     async def _invoke_candidates(self, stage, context, schema, workspace, run_id, operation, fresh=False):
@@ -502,14 +545,16 @@ class ProviderRouter:
             task_title = context["task"].get("title", "") if isinstance(context.get("task"), dict) else ""
             prepared = self._prepare_context(stage, context, workspace, run_id, operation, input_identity)
             context = prepared.payload
+            role = _workspace_access.get()
+            metadata_correction = bool(role and role[0] == operation and role[1].purpose == "metadata_correction")
             if access:
                 # Only the current public Git snapshot is immutable. The source
                 # itself is the writer's real candidate and is never duplicated.
                 review_materials = ReviewMaterials(workspace.parent / "public-git")
             else:
                 workspace = create_view(workspace, root / "workspace", self.config.load().sensitive_paths,
-                                        **({"maintenance": False} if scope is not None or is_review(stage) else {}))
-                review_materials = ReviewMaterials(workspace) if is_review(stage) else None
+                                        **({"maintenance": False} if scope is not None or is_review(stage) or metadata_correction else {}))
+                review_materials = ReviewMaterials(workspace) if is_review(stage) or metadata_correction else None
             if scope is not None:
                 from .output_limit_runtime import prepared_tree
                 workspace_view_manifest = prepared_tree(workspace)
@@ -561,7 +606,15 @@ class ProviderRouter:
             if prompt_context.get("evidence_materials") is not context.get("evidence_materials"):
                 attach(prompt_context["evidence_materials"])
             context["context_files"] = sorted(referenced)
-            if access:
+            if metadata_correction:
+                prompt = ("Correct only the metadata for this frozen author request and existing sealed files. "
+                    "Return ONLY the supplied metadata schema, never file bodies. Do not edit files, run project commands, "
+                    "install dependencies, approve gates, or change model, permissions or network rules. "
+                    "Read the full original requirements and current files; report actual gaps without inventing evidence. "
+                    "The original author attempt and all failures remain recorded.\n<context>\n"
+                    + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>")
+                family = "workspace-metadata-correction-v1"
+            elif access:
                 from .authoring import author_instructions
                 prompt = author_instructions(stage) + "\n<context>\n" + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>"
                 family = "workspace-files-v1"
@@ -796,6 +849,11 @@ class ProviderRouter:
                         self.store.checkpoint(run_id, "candidate-invalid-metadata/" + access.lease,
                             {"version": 1, "attempt": aid, "response": unaccepted,
                              "workspace_access": digest(access.model_dump())})
+                    elif metadata_correction:
+                        unaccepted = ArtifactStore(self.store.root).put(response, "unaccepted_candidate_metadata_correction")
+                        self.store.checkpoint(run_id, "candidate-invalid-correction/" + digest(operation),
+                            {"version": 1, "attempt": aid, "response": unaccepted,
+                             "workspace_access": digest(role[1].model_dump())})
                     raise InvalidStructuredResponse("Invalid structured response: schema validation failed") from exc
                 if review_materials is not None:
                     try:
