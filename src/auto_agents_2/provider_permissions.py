@@ -25,6 +25,7 @@ READ_PURPOSES = {
     'material_probe': {'material_probe'},
     'recovery_diagnosis': {'diagnosis'},
     'decision': {'decision'},
+    'verify': {'final_review'},
 }
 PROOFS = frozenset({'outer_projection', 'native_settings', 'source_access', 'direct_file_tools',
     'command_sandbox', 'descendants', 'private_inputs', 'tool_environment', 'tool_network',

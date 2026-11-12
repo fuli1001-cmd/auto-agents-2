@@ -84,3 +84,55 @@ def test_static_generator_preserves_third_postimage(candidate, monkeypatch):
         derive(service, ref)
     assert path.read_text() == "third user content\n"
     assert service.record(ref)["pending_derivation"]
+
+
+@pytest.mark.parametrize("fault", [None, "after_file", "after_parent", "third_file", "parent_mode", "undeclared"])
+def test_new_static_document_requires_exact_output_and_preserves_interruption(candidate, monkeypatch, fault):
+    service, ref, _ = candidate
+    target = "docs/runtime/guide.md"
+    data = service.record(ref)
+    data["spec"]["generated_paths"] = [] if fault == "undeclared" else [target]
+    data["spec"]["allowed_paths"] = ["app.py"]
+    service._save(ref, data)
+    ref = sealed(service, ref, lambda p: (p / "app.py").write_text("value = 2\n"))
+    service.precheck(ref)
+    def produce():
+        return service.derive_text(ref, generator="fixture-new-runtime-document", version="1",
+                                   path=target, text="# Exact controller guide\n")
+    from auto_agents_2 import safe_files
+    original = safe_files.write_regular
+    if fault in {"after_file", "after_parent", "third_file", "parent_mode"}:
+        def interrupted(*args, **kwargs):
+            if fault in {"after_file", "third_file"}:
+                original(*args, **kwargs)
+            raise OSError("controlled new-document interruption")
+        monkeypatch.setattr(safe_files, "write_regular", interrupted)
+        with pytest.raises(OSError, match="new-document interruption"):
+            produce()
+        monkeypatch.setattr(safe_files, "write_regular", original)
+    path = Path(ref.source) / target
+    if fault in {"third_file", "parent_mode", "undeclared"}:
+        from auto_agents_2.errors import PolicyViolation
+        if fault == "third_file":
+            path.write_text("Concurrent user content\n")
+        elif fault == "parent_mode":
+            path.parent.chmod(0o700)
+        with pytest.raises((StateConflict, PolicyViolation)):
+            produce()
+        if fault == "third_file":
+            assert path.read_text() == "Concurrent user content\n"
+        if fault == "undeclared":
+            assert not path.parent.exists()
+        assert not service.record(ref).get("derivations")
+        return
+    if fault == "after_file":
+        def no_write(*args, **kwargs):
+            raise AssertionError("Exact completed static bytes cannot be written again")
+        monkeypatch.setattr(safe_files, "write_regular", no_write)
+    updated, receipt = produce()
+    assert updated.source == ref.source and path.read_text() == "# Exact controller guide\n"
+    assert path.stat().st_mode & 0o777 == 0o644 and path.parent.stat().st_mode & 0o777 == 0o755
+    assert service.record(updated)["author_seal"] == ref.seal
+    assert service.artifacts.json(receipt)["outputs"] == [target]
+    assert {row["path"] for row in service.artifacts.json(receipt)["delta"]} == {"docs", "docs/runtime", target}
+    assert produce() == (updated, receipt)

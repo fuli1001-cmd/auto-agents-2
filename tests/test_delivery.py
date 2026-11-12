@@ -304,7 +304,7 @@ async def test_cleanup_failure_is_success_and_plain_run_retries_without_models(t
     assert len(agent.calls) == count
     receipt = workflow.store.get(first["id"], "delivery/receipt")
     assert receipt["tokens"] == workflow.store.usage_summary(first["id"])
-    assert json.loads((project / ".aa2/runtime.json").read_text())["fingerprint"] == "test-environment"
+    assert json.loads((project / ".aa2/runtime.json").read_text())["fingerprint"] == digest("test-environment")
 
 
 @pytest.mark.asyncio

@@ -2414,11 +2414,28 @@ class WorkflowEngine:
             safe_event(self.store, rid, "tasks.planned", {"total": 0, "done": 0})
         else:
             await self._develop(rid, work, plan, context)
+        pending_readme = self.store.get(rid, "candidate/readme") or {}
+        if not isinstance(pending_readme, dict):
+            raise StateConflict("Final documentation journal is not a recognized operation")
+        persisted_readme = (self.store.get(rid, "readme") or pending_readme.get("document")
+                            or self.store.get(rid, "invocation/readme", {}).get("result"))
+        legacy_readme = (isinstance(persisted_readme, dict) and "output_protocol" not in persisted_readme
+                        and isinstance(persisted_readme.get("document"), str)
+                        and isinstance(persisted_readme.get("files"), list))
+        if ("output_protocol" in pending_readme and pending_readme["output_protocol"] != "workspace-files-v1"
+                or pending_readme.get("output_protocol") != "workspace-files-v1"
+                and any(name in pending_readme for name in ("candidate", "spec", "metadata"))
+                or persisted_readme and not legacy_readme and (not isinstance(persisted_readme, dict)
+                    or persisted_readme.get("output_protocol") != "workspace-files-v1")):
+            raise StateConflict("Final documentation lost its explicit protocol; preserve its original source and operation")
+        if pending_readme.get("output_protocol") == "workspace-files-v1" or not legacy_readme:
+            from .candidate_final import CandidateFinal
+            return await CandidateFinal(self).execute(rid, work, plan, context, result, assessment, verification_only)
         if not self.store.get(rid, "readme"):
             pending = self.store.get(rid, "candidate/readme", {})
             docs = (DocumentResult.model_validate(pending["document"]) if pending.get("document") else
                     await self._invoke("readme", {**context, "project": self.contexts.build(work)}, DocumentResult,
-                                       work, rid, "readme"))
+                                       work, rid, "readme", _persisted_only=True))
             self.store.checkpoint(rid, "candidate/readme", {**pending, "document": docs.model_dump()})
             patch = pending.get("patch")
             if patch is None:
@@ -2444,8 +2461,14 @@ class WorkflowEngine:
         candidate_hash = tree_hash(work)
         if result.frontend:
             context["prototype_approval"] = await self._ensure_prototype_approval(rid, work)
+        return await self._verify_final(rid, work, plan, context, result, assessment, verification_only,
+                                        candidate, candidate_hash, environment)
+
+    async def _verify_final(self, rid, work, plan, context, result, assessment, verification_only,
+                            candidate, candidate_hash, environment, *, candidate_ref=None):
         verify_key = digest([candidate_hash, environment.fingerprint, plan.model_dump(), assessment,
-                             self.store.get(rid, "prototype_approval", {}), context.get("provider_research", {})])
+                             self.store.get(rid, "prototype_approval", {}), context.get("provider_research", {}),
+                             *([candidate_ref.model_dump()] if candidate_ref is not None else [])])
         previous_checks = self.store.get(rid, "verify/checks", []) if self.store.get(rid, "verify/identity") == verify_key else []
         evidence = [CheckResult.model_validate(c) for c in previous_checks]
         commands = self._candidate_checks(plan, work)
@@ -2472,8 +2495,12 @@ class WorkflowEngine:
             await self._ensure_browser(rid, work)
             try:
                 with observe_activity(self.store, rid, "实现界面浏览器验收"):
-                    visuals = await inspect_application(plan.preview, work, self.store.root / "visuals" / rid / "implemented",
-                                                        environment, self.sandbox, self.store.root)
+                    if candidate_ref is not None:
+                        from .candidate_final import CandidateFinal
+                        visuals = await CandidateFinal(self).browser(rid, candidate_ref, plan.preview, environment)
+                    else:
+                        visuals = await inspect_application(plan.preview, work, self.store.root / "visuals" / rid / "implemented",
+                                                            environment, self.sandbox, self.store.root)
             except PrototypeBrowserError as exc:
                 visuals = self._archive_visuals(exc.results)
                 self.store.checkpoint(rid, "verify/visuals", visuals)
@@ -2501,7 +2528,9 @@ class WorkflowEngine:
                                                "implemented_visuals": visuals,
                                                "approved_prototype_visuals": self.store.get(rid, "prototype_approval", {}).get("visuals", []),
                                                "prototype_approval": context.get("prototype_approval", {})},
-                                    ReviewResult, work, rid, "final-review", fresh=True)
+                                    ReviewResult, work, rid, "final-review", fresh=True,
+                                    **({"interactive_retry": False, "workspace_access": self._final_review_access(candidate_ref)}
+                                       if candidate_ref is not None else {}))
         if not review.approved:
             ReviewEvidence(self.store).complete(rid, consumer_key(), [r.model_dump() for r in evidence],
                 updates={"verify/review": review.model_dump()})
@@ -2510,11 +2539,20 @@ class WorkflowEngine:
                 step="final_review", obligations=[r.id for r in result.requirements], evidence_refs=["verify/review", "verify/checks"],
                 evidence={"review": review.model_dump(), "checks": [r.model_dump() for r in evidence]}))
         self._task_design_context(rid, work)
-        if (git(work, "rev-parse", "HEAD") != candidate or tree_hash(work) != candidate_hash
+        if candidate_ref is not None:
+            self.authoring.candidates.verify_seal(candidate_ref, candidate_ref.seal)
+            if tree_hash(work) != candidate_hash:
+                raise StateConflict("Final candidate changed during verification")
+        elif (git(work, "rev-parse", "HEAD") != candidate or tree_hash(work) != candidate_hash
                 or git(work, "diff", "--name-only", "HEAD")):
             raise StateConflict("Candidate changed during verification")
         self._require_candidate_evidence(rid, commands, evidence, work, environment,
                                          phase="final", expected_source=candidate_hash)
+        if candidate_ref is not None:
+            return {"review": review.model_dump(), "checks": [r.model_dump() for r in evidence],
+                    "review_identity": review_key, "verification_identity": verify_key,
+                    "observation_round": observation_round, "visuals": visuals,
+                    "visual_checkpoint": self.store.get(rid, "verify/visuals")}
         ReviewEvidence(self.store).complete(rid, consumer_key(), [r.model_dump() for r in evidence],
             updates={"verify/review": review.model_dump(), "verify/review_identity": review_key})
         self._final_progress(rid, plan, observation_round, frontend=result.frontend, visuals=visuals, approved=True)
@@ -2522,6 +2560,11 @@ class WorkflowEngine:
         self.store.update(rid, external_dependencies=bool(context.get("provider_research", {}).get("sources")))
         return await self.delivery.finish(rid, candidate=candidate, work=work, environment=environment, plan=plan,
                                           outcome="NO_CHANGES" if verification_only else "DELIVERED")
+
+    @staticmethod
+    def _final_review_access(ref):
+        from .candidate_workspace import WorkspaceAccess
+        return WorkspaceAccess(mode="read_only", purpose="final_review", candidate=ref, input_seal=ref.seal)
 
     async def _environment(self, work, rid, plan=None):
         key = "infrastructure/environment/" + digest([str(work), tree_hash(work)])
@@ -4042,6 +4085,9 @@ class WorkflowEngine:
                 await self.environments.install_browser(workspace, cache, scratch)
 
     def _agent_instructions(self, work, plan):
+        atomic_write(work / "AGENTS.md", self._agent_instruction_text(work, plan))
+
+    def _agent_instruction_text(self, work, plan):
         path = work / "AGENTS.md"
         previous = path.read_bytes().decode("utf-8") if path.exists() else "# Project instructions\n"
         start, end = "<!-- aa2:begin -->", "<!-- aa2:end -->"
@@ -4052,7 +4098,7 @@ class WorkflowEngine:
         sequence = verification_commands([*plan.final_checks, *plan.runtime_probes], work, plan.runtime_prepare, prepare_all=True)
         commands = "\n".join(f"- `{shlex.join(command.argv)}` (cwd: {command.cwd})" for command in sequence)
         block = f"\n{start}\nUse the versioned requirements in docs/requirements and architecture in docs/aa2.\nPreserve accepted behaviour and the DESIGN.md baseline. Run checks relevant to the change;\ncomplete the delivery checks below before shipping. Test expectation changes need independent review.\nUse project-local dependencies. Do not install into system Python, Conda base or global npm.\nStore real secrets only in designated secret files (such as .env or configured sensitive_paths). Source, tests, documentation, examples and generated material must reference environment or configuration variables, never real secret literals. Use unmistakable placeholders in examples. Never copy or link secrets into ordinary files, prompts, logs or diagnostics. Model material admission protects secret paths; it does not inspect ordinary file contents, hashes or inodes for secrets.\n\nDelivery checks:\n{commands}\n{end}\n"
-        atomic_write(path, previous.rstrip() + "\n" + block)
+        return previous.rstrip() + "\n" + block
 
     def _export_environment(self, work, environment):
         for source, name in (("aa2-pip.lock", "requirements.lock"), ("aa2-conda.lock", "conda-explicit.lock")):
@@ -4253,6 +4299,9 @@ class WorkflowEngine:
         return rows
 
     def _runtime_instructions(self, work):
+        atomic_write(work / "README.md", self._runtime_instruction_text(work), 0o644)
+
+    def _runtime_instruction_text(self, work):
         path = work / "README.md"
         text = path.read_bytes().decode("utf-8") if path.exists() else "# Project\n"
         start, end = "<!-- aa2:runtime:begin -->", "<!-- aa2:runtime:end -->"
@@ -4263,9 +4312,11 @@ class WorkflowEngine:
                  "```bash\nsource .aa2/runtime.sh\n```\n\n随后执行本文的启动命令。依赖位于本项目内；"
                  "新克隆目录没有 `.aa2` 时，请按本文独立安装说明创建项目内环境。\n"
                  f"{end}\n")
-        atomic_write(path, text.rstrip() + "\n" + block, 0o644)
+        return text.rstrip() + "\n" + block
 
     async def _reintegrate_delivery(self, rid, journal):
+        if journal.get("candidate_binding") or journal.get("identity_version") == 3:
+            raise StateConflict("Candidate delivery reintegration requires its direct-source continuation; preserve the journal")
         work = Path(journal["work"])
         incoming = journal["incoming"]
         unfinished = self.store.get(rid, "candidate/delivery-repair", {})
@@ -4520,16 +4571,18 @@ class WorkflowEngine:
             raise StateConflict("Delivery cannot bypass an unfinished accepted contract rebuild")
         """Assess the current final observation without changing recovery state or authority."""
         snapshot = {key: self.store.get(rid, key) for key in
-                    ("plan", "verify/identity", "verify/checks", "verify/visuals")}
+                    ("plan", "verify/identity", "verify/checks", "verify/visuals", "verify/candidate")}
         try:
             plan_data = snapshot["plan"]
             plan = parse_plan(plan_data) if plan_data else None
             journal_plan = parse_plan(journal["plan"]) if journal["plan"] else None
             checks = [CheckResult.model_validate(row) for row in snapshot["verify/checks"] or []]
+            candidate_binding = journal.get("candidate_binding")
+            expected_source = candidate_binding["source_hash"] if candidate_binding else journal["source_hash"]
             if (not checks or not snapshot["verify/identity"]
                     or snapshot["verify/identity"] != journal["validation"]
                     or plan != journal_plan
-                    or any(row.source_hash != journal["source_hash"]
+                    or any(row.source_hash != expected_source
                            or row.environment_hash != journal["environment"]["fingerprint"] for row in checks)):
                 raise ValueError("Final observation is not bound to this candidate and plan")
             for row in checks:
@@ -4557,7 +4610,15 @@ class WorkflowEngine:
                     self.artifacts.bytes(visual["image_artifact"])
                 visuals.extend(visual.get("tiles", []))
             with self.artifacts.reading(snapshot, rid):
-                if fresh:
+                if candidate_binding:
+                    from .candidate_final import verification_source
+                    with verification_source(self, rid, journal) as (work, environment):
+                        if fresh:
+                            commands = self._candidate_checks(plan, work)
+                            assessment = reusable(commands, checks, work, environment, self.artifacts)
+                            if not assessment.allowed:
+                                raise ValueError(assessment.reason)
+                elif fresh:
                     work = Path(journal["work"])
                     saved = journal["environment"]
                     environment = Environment(Path(saved["prefix"]), saved["fingerprint"], saved.get("resolution", {}))

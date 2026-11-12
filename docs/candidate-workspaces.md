@@ -8,7 +8,7 @@ Creating a seal or Git object does not accept the candidate.
 ## Implementation boundary
 
 The migration is under development. New clarification, research, prototype, task implementation,
-architecture and initial-plan authoring use the candidate API. Other stage and recovery handlers are still being
+architecture, plan amendments and final documentation use the candidate API. Other recovery and delivery repair handlers are still being
 migrated. This development revision is not a deployment or task-resume candidate
 for the completed architecture migration.
 
@@ -150,12 +150,36 @@ Implemented components:
   original invocation and current consent. This consumes the already reserved
   task round. Historical applied-source inspection instead requires its existing
   scoped recovery permit and completed evidence journal; it dispatches no author.
+- README authoring edits its own final candidate. Managed agent/runtime instructions
+  are exact static derivations on that directory, including safe creation of new
+  documents and their required parents. An interrupted exact postimage is reused;
+  unrelated bytes, modes or output paths remain blocked. Environment lock exports
+  use a predeclared finite exporter contract: only a completed candidate environment
+  can resolve the two fingerprint-dependent destinations and freeze their bytes.
+  The author does not gain those paths. Supplemental protection review preserves
+  earlier review receipts and binds the resulting complete source generation.
+- Final checks and the independent final review use that same candidate. Their
+  identity includes the candidate reference, so equal contents in another authored
+  directory cannot borrow its observations. Acceptance, private Git handoff and
+  transactional consumer publication retain authority, submitted answers, task and
+  final budgets, complete source, check observations and environment bindings.
+  Restart after environment completion, static export, acceptance or Git handoff
+  reuses completed work without another writer or installation. Unknown environment
+  and browser outcomes are retained without replay. Final browser reports have a
+  separate durable started/completed journal; this does not change human approval.
+- Delivery identity version 3 retains the original candidate check identity and
+  the checkout identity separately. A source/acceptance/handoff binding connects
+  them; evidence reassessment reads the original candidate rather than verifying
+  a substitute checkout. The completion receipt retains this binding and README
+  metadata. Historical README JSON can continue only from its persisted operation;
+  unknown or missing new-protocol markers cannot select that path. Version 3 never
+  enters legacy publication upgrade. Its reintegration and repair remain blocked
+  until their direct-source continuation is implemented.
 
-Remaining integration work includes the other production author stage handlers,
-plan-amendment metadata consumers, private execution-file
-input mounts, environment/generator recovery, other stage acceptance and integration
-journals, plan activation, parallel baseline refresh,
-accepted-task rechecks, remaining legacy-operation admission, and candidate retirement. These are required migration work,
+Remaining integration work includes delivery repair and reintegration,
+recording task repair, authority-transition and older task recovery, private execution-file
+input mounts, remaining environment/generator recovery, parallel baseline continuations,
+cross-source descendant rechecks, remaining legacy-operation admission, and candidate retirement. These are required migration work,
 not optional follow-up features. The legacy APIs must not serve as a fallback for
 a failed new author operation.
 

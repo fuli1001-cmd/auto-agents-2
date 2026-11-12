@@ -431,7 +431,7 @@ class WorkflowAuthority:
         # and full revalidation. Do not mistake its old hash algorithm for drift
         # before it can run, and do not rewrite the journal as a side effect.
         known_source = before == journal["source_hash"] or (
-            journal.get("identity_version") != 2 and legacy_tree_hash(work) == journal["source_hash"])
+            journal.get("identity_version") in {None, 1} and legacy_tree_hash(work) == journal["source_hash"])
         if not known_source or git(work, "rev-parse", "HEAD") != journal["candidate"]:
             raise StateConflict("Pending delivery authority source changed; preserve published work")
         raw = self.store.get(rid, "verify/review")

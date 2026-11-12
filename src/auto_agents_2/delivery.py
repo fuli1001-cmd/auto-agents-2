@@ -79,7 +79,8 @@ class DeliveryCoordinator:
                 "retained_inputs": len(new_binding["retained_paths"]), "proof": new_binding["proof"]})
         return current
 
-    async def finish(self, rid, *, candidate=None, work=None, environment=None, plan=None, outcome="DELIVERED"):
+    async def finish(self, rid, *, candidate=None, work=None, environment=None, plan=None, outcome="DELIVERED",
+                     candidate_binding=None):
         if self.store.run(rid)["status"] == "SUCCEEDED":
             self.resources.finish_delivery(rid)
             return self.store.run(rid)
@@ -94,6 +95,8 @@ class DeliveryCoordinator:
                        "outcome": outcome, "reintegrations": 0, "runtime_budget_used": 0,
                        "source_hash": tree_hash(work), "validation": self.store.get(rid, "verify/identity"),
                        "candidate_tree": git(work, "rev-parse", f"{candidate}^{{tree}}")}
+            if candidate_binding is not None:
+                journal.update(identity_version=3, candidate_binding=candidate_binding)
             self.save(rid, journal)
         while True:
             result = await self._advance(rid, journal)
@@ -105,6 +108,12 @@ class DeliveryCoordinator:
         project = self.workspaces.project
         saved_environment = journal["environment"]
         prefix = Path(saved_environment["prefix"])
+        version = journal.get("identity_version")
+        if version not in {None, 1, 2, 3} or version == 3 and not journal.get("candidate_binding"):
+            raise StateConflict("Unknown or unbound delivery source identity; preserve its journal")
+        if (version == 3 and prefix.is_relative_to(self.store.root / "environments")
+                and not self.environments.valid(prefix, saved_environment["fingerprint"])):
+            raise StateConflict("Accepted candidate environment changed; reconcile it without a legacy reinstall")
         if journal["phase"] == "completion_pending":
             return self.complete_pending(rid, journal)
         if journal["phase"] == "runtime_blocked":
@@ -130,7 +139,7 @@ class DeliveryCoordinator:
                 journal["old"] = old_candidate
                 journal["phase"] = "published" if journal["candidate"] == old_candidate else "ready"
             self.save(rid, journal)
-        if journal.get("identity_version") != 2 and journal["phase"] != "publishing":
+        if journal.get("identity_version") in {None, 1} and journal["phase"] != "publishing":
             await self.upgrade_legacy(rid, journal)
         if journal["phase"] == "repairing_runtime" and "runtime_budget_used" not in journal:
             journal["runtime_budget_used"] = ConfigStore(project).load().delivery.max_runtime_retries + 1
@@ -198,7 +207,7 @@ class DeliveryCoordinator:
             self.workspaces.recover_publication(journal)
             self.save(rid, journal, "published")
         if journal["phase"] in {"published", "runtime"}:
-            if journal.get("identity_version") != 2:
+            if journal.get("identity_version") in {None, 1}:
                 await self.upgrade_legacy(rid, journal)
                 if journal["phase"] == "ready":
                     return None
@@ -358,6 +367,8 @@ class DeliveryCoordinator:
 
     async def upgrade_legacy(self, rid, journal):
         """Interpret legacy side effects first; append v2 proof without rewriting history."""
+        if journal.get("identity_version") not in {None, 1} or journal.get("candidate_binding"):
+            raise StateConflict("Candidate delivery cannot be reinterpreted as a historical publication")
         published = journal["phase"] in {"published", "runtime"}
         source = self.workspaces.project if published else Path(journal["work"])
         if (journal["source_hash"] not in {legacy_tree_hash(source), tree_hash(source)}

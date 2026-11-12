@@ -45,7 +45,8 @@ class ReviewEvidence:
                 "phase": "pending", "observation": digest(checks), "checks": checks}})
         return True
 
-    def complete(self, rid, key, checks, *, updates=None, guards=None, authority_sources=None, source_candidate=None):
+    def complete(self, rid, key, checks, *, updates=None, guards=None, authority_sources=None, source_candidate=None,
+                 origin_state=None):
         """Consume only this observation after its review/issue handoff is durable.
 
         Result updates and release share a transaction. A stale completion cannot
@@ -66,12 +67,29 @@ class ReviewEvidence:
                 from .review_authority import source_identity
                 if source_identity(get) != authority_sources:
                     raise StateConflict("Review authority or submitted answers changed before publication")
+            if origin_state is not None:
+                rows = {row["key"]: json.loads(row["data"]) for row in checkpoint_query_db(db,
+                    "SELECT key,slot_order AS data FROM checkpoint_records WHERE run_id=? AND (key='task_origins' OR key LIKE 'rounds/%')",
+                    (rid,), wire_index=1)}
+                current_origins = {"origins": rows.get("task_origins", {}), "budgets": {
+                    name.removeprefix("rounds/"): value for name, value in rows.items()
+                    if name.startswith("rounds/") and name != "rounds/delivery"}}
+                if current_origins != origin_state:
+                    raise StateConflict("Task origins or cumulative budgets changed before final publication")
             if source_candidate is not None:
                 from .candidate_workspace import CandidateRef, CandidateWorkspace
                 ref = CandidateRef.model_validate(source_candidate)
                 if ref.run != rid:
                     raise StateConflict("Review publication candidate belongs to another run")
-                CandidateWorkspace(self.store, None).verify_seal(ref, ref.seal)
+                candidates = CandidateWorkspace(self.store, None)
+                seal = candidates.verify_seal(ref, ref.seal)
+                data = candidates.record(ref)
+                if data.get("status") == "INTEGRATED":
+                    from pathlib import Path
+
+                    from .workspace import WorkspaceManager
+                    handoff = data["handoff_receipt"]
+                    WorkspaceManager.verify_stage_checkout(Path(handoff["target"]), handoff, seal)
             row = checkpoint_query_db(db, 'SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key=?', (rid, key), wire_index=0).fetchone()
             current = json.loads(row[0]) if row else {}
             if current and current.get("observation") != digest(checks):

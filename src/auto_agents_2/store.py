@@ -1599,7 +1599,8 @@ class Store:
                 if key.startswith("develop/task/"):
                     result[key] = {k: value[k] for k in ("commit", "checks", "review", "source_hash") if k in value}
                 elif key in {"capture", "clarify", "provider_research", "prototype", "prototype_approval", "design", "design/review-receipt", "plan", "issues",
-                             "coverage_checks", "verify/identity", "verify/checks", "verify/review", "verify/visuals"} or key.startswith(
+                             "readme", "coverage_checks", "verify/identity", "verify/checks", "verify/review", "verify/visuals",
+                             "verify/candidate"} or key.startswith(
                                  ("rounds/", "budget_grants/", "plan_revision/", "task_state/", "recovery/", "migration/", "automation/", "decisions/")):
                     result[key] = value
             result["approvals"] = [dict(r) for r in db.execute("SELECT key,artifact_hash,answer FROM questions WHERE run_id=? AND answer IS NOT NULL", (rid,))]

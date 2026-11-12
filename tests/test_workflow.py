@@ -30,7 +30,7 @@ from auto_agents_2.models import (
 )
 from auto_agents_2.sandbox import SandboxRunner
 from auto_agents_2.store import Store
-from auto_agents_2.util import write_json
+from auto_agents_2.util import digest, write_json
 from auto_agents_2.workspace import (
     WorkspaceManager,
     apply_prepared,
@@ -156,7 +156,7 @@ def engine(project, agent, *, storage=None):
     result.toolchain.check = fixture_preflight
 
     async def environment(*args, **kwargs):
-        return Environment(Path(sys.prefix), "test-environment")
+        return Environment(Path(sys.prefix), digest("test-environment"))
 
     result._environment = environment
     async def candidate_environment(binding, *args, **kwargs):
@@ -168,7 +168,7 @@ def engine(project, agent, *, storage=None):
         raise AssertionError("This workflow fixture has no Node installer; supply an explicit candidate-environment fixture")
     result.environments.ensure_candidate = candidate_environment
     result.environments.with_resolution = resolution
-    result.environments.valid = lambda prefix, identity: prefix == Path(sys.prefix) and identity == "test-environment"
+    result.environments.valid = lambda prefix, identity: prefix == Path(sys.prefix) and identity == digest("test-environment")
     result.environments.install_candidate_node = explicit_node_fixture
     result.environments.generate_candidate_lock = explicit_node_fixture
     result.environments.generate_candidate_types = explicit_node_fixture

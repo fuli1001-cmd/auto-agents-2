@@ -650,6 +650,9 @@ class CandidateWorkspace:
                 receipt = DerivationReceipt.model_validate(self.artifacts.json(item))
                 current = SourceSeal.model_validate(self.artifacts.json(receipt.output_seal))
                 changes = delta(previous.entries, current.entries)
+                from .candidate_exports import output_proof
+                output_proofs = {path: output_proof(self, ref, data, receipt.generator, receipt.generator_version, path)
+                                 for path in receipt.outputs}
                 if (receipt.candidate != ref.id or receipt.input_seal != expected
                         or receipt.output_seal not in data["seals"] or current.predecessor != expected
                         or current.candidate != ref.id or current.source != ref.source
@@ -658,7 +661,7 @@ class CandidateWorkspace:
                         or receipt.cleanup.get("status") != "cleaned" or not receipt.cleanup.get("identity")
                         or current.cleanup != receipt.cleanup or receipt.delta != changes
                         or not receipt.outputs or len(set(receipt.outputs)) != len(receipt.outputs)
-                        or not set(receipt.outputs) <= set(spec.generated_paths)):
+                        or any(path not in spec.generated_paths and not output_proofs[path] for path in receipt.outputs)):
                     raise StateConflict("Generated source does not match its exact completed derivation chain")
                 owned = False
                 if receipt.intent is not None:
@@ -671,6 +674,12 @@ class CandidateWorkspace:
                         and intent.get("generator_version") == receipt.generator_version)
                     if not owned:
                         raise StateConflict("Generated source differs from its reserved generator")
+                    for path, proof in output_proofs.items():
+                        if proof and (intent.get("output_reservation") != proof[0]
+                                or current.entries.get(path, {}).get("hash") != proof[1]["hash"]):
+                            raise StateConflict("Environment export differs from its exact reserved bytes")
+                elif any(output_proofs.values()):
+                    raise StateConflict("Environment export lacks its owned generator intent")
                 for change in changes:
                     path, before, after = change["path"], change["before"], change["after"]
                     parent = (before is None and after and after["kind"] == "directory"
@@ -975,12 +984,21 @@ class CandidateWorkspace:
             raise StateConflict("Static derivation requires prechecked source")
         if not outputs or len(set(outputs)) != len(outputs):
             raise PolicyViolation("A derivation requires exact, unique output paths")
+        from .candidate_exports import output_proof
+        reservations = []
         for output in outputs:
             canonical(output)
-            if output not in data["spec"]["generated_paths"]:
+            proof = output_proof(self, ref, data, generator, version, output)
+            if proof and proof[0] not in reservations:
+                reservations.append(proof[0])
+            if output not in data["spec"]["generated_paths"] and proof is None:
                 raise PolicyViolation("Generator output was not declared before authoring")
         intent = {"version": 1, "candidate": ref.id, "generator": generator, "generator_version": version,
                   "input_seal": ref.seal, "outputs": sorted(outputs), "execution": execution}
+        if reservations:
+            if len(reservations) != 1:
+                raise StateConflict("Static outputs belong to different controller reservations")
+            intent["output_reservation"] = reservations[0]
         data["pending_derivation"] = intent
         intent_ref = self.artifacts.put(intent, "candidate_derivation_intent")
         data["derivation_intents"] = [*data.get("derivation_intents", []), intent_ref]
@@ -994,6 +1012,10 @@ class CandidateWorkspace:
         raw = text.encode("utf-8")
         key = "candidate-static/" + digest([ref.id, ref.seal, generator, version, path])
         expected = self.artifacts.put(raw, "controller_source_output")
+        from .candidate_exports import output_proof
+        proof = output_proof(self, ref, self.store.get(ref.run, self._key(ref.id), {}), generator, version, path)
+        if proof and proof[1]["hash"] != expected["hash"]:
+            raise StateConflict("Static export text differs from the completed environment output")
         saved = self.store.get(ref.run, key)
         if saved and (saved.get("version") != 1 or saved.get("input") != ref.model_dump()
                       or saved.get("output") != expected):
@@ -1022,11 +1044,14 @@ class CandidateWorkspace:
             self.store.checkpoint(ref.run, key, saved)
         old = SourceSeal.model_validate(self.artifacts.json(ref.seal))
         before = old.entries.get(path)
-        if not before or before["kind"] != "file":
-            raise StateConflict("Static text derivation requires an existing sealed document")
+        if before and before["kind"] != "file":
+            raise StateConflict("Static text derivation requires an absent or sealed regular document")
+        mode = before["mode"] if before else 0o644
         intent = data.get("pending_derivation")
         wanted = {"version": 1, "candidate": ref.id, "generator": generator, "generator_version": version,
                   "input_seal": ref.seal, "outputs": [path], "execution": False}
+        if proof:
+            wanted["output_reservation"] = proof[0]
         if intent is None:
             intent = self.begin_derivation(ref, generator=generator, version=version, outputs=[path])
         if intent != wanted:
@@ -1034,16 +1059,38 @@ class CandidateWorkspace:
         actual = collect(Path(ref.source), sensitive_paths=data["spec"]["sensitive_paths"],
                          placeholders=data["placeholders"], expected_root=[*ref.directory_identity, ref.directory_mode])
         changes = delta(old.entries, actual)
-        if any(row["path"] != path for row in changes):
+        def created_parent(row):
+            return (row["before"] is None and row["after"] == {"kind": "directory", "mode": 0o755}
+                    and path.startswith(row["path"] + "/"))
+        if any(row["path"] != path and not created_parent(row) for row in changes):
             raise StateConflict("Static generator inputs contain an unrelated third postimage")
         entry = actual.get(path, {})
-        if (entry.get("kind") != "file" or entry.get("mode") != before["mode"]
-                or entry.get("hash") not in {before["hash"], expected["hash"]}):
+        allowed_hashes = {expected["hash"], *([before["hash"]] if before else [])}
+        if ((entry or before) and (entry.get("kind") != "file" or entry.get("mode") != mode
+                or entry.get("hash") not in allowed_hashes)):
             raise StateConflict("Static output has a third postimage; preserve the document")
-        if entry["hash"] != expected["hash"]:
+        if entry.get("hash") != expected["hash"]:
             target = Path(ref.source) / path
+            # Only missing ancestors of this exact declared output may be added.
+            # Walk through descriptors: neither a leaf nor a parent link is followed.
+            current = Path(ref.source)
+            for part in PurePosixPath(path).parts[:-1]:
+                with directory_fd(current) as parent:
+                    try:
+                        os.mkdir(part, mode=0o755, dir_fd=parent)
+                    except FileExistsError:
+                        pass
+                    else:
+                        child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                        try:
+                            os.fchmod(child, 0o755)
+                            os.fsync(child)
+                        finally:
+                            os.close(child)
+                        os.fsync(parent)
+                current /= part
             with directory_fd(target.parent) as parent:
-                write_regular(parent, target.name, raw, mode=before["mode"])
+                write_regular(parent, target.name, raw, mode=mode)
         updated, receipt = self.finish_derivation(ref, intent,
             cleanup={"status": "cleaned", "identity": "controller-static/" + digest([key, expected])})
         self.store.checkpoint(ref.run, key, {**saved, "status": "completed", "candidate": updated.model_dump(), "receipt": receipt})
@@ -1085,6 +1132,9 @@ class CandidateWorkspace:
         data.pop("pending_derivation")
         data.pop("execution_gate", None)
         data.pop("gates", None)
+        if data.get("protection_request") is not None:
+            data.setdefault("protection_history", []).append({
+                "request": data.pop("protection_request"), "observation": data.pop("protection_observation", None)})
         self._save(updated, data)
         self.precheck(updated)  # Same scope/type/mode checks; new protection review if needed.
         return updated, receipt_ref
