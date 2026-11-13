@@ -304,13 +304,13 @@ async def test_completed_task_is_reverified_without_another_implementation_round
     request = tmp_path / "request.md"
     request.write_text("Add two numbers")
     workflow = engine(project, SourceAgent(invalid_review=True))
-    invoke = workflow.agent.invoke
-    async def pause(stage, *args, **kwargs):
-        if stage == "readme":
+    generate = workflow.authoring.generate
+    async def pause(spec, *args, **kwargs):
+        if spec.stage == "readme":
             raise asyncio.CancelledError()
-        return await invoke(stage, *args, **kwargs)
+        return await generate(spec, *args, **kwargs)
     with monkeypatch.context() as patch:
-        patch.setattr(workflow.agent, "invoke", pause)
+        patch.setattr(workflow.authoring, "generate", pause)
         with pytest.raises(asyncio.CancelledError):
             await workflow.start(str(request))
     rid = workflow.store.current()["id"]

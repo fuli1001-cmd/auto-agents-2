@@ -310,6 +310,9 @@ class WorkflowAuthority:
             return continued
         if not saved.get("commit"):
             return saved
+        if saved.get("output_protocol") == "workspace-files-v1":
+            from .task_reaudits import reserve
+            return reserve(self.engine, rid, task, saved, work)
         key = "develop/task/" + task.id
         state = self.store.get(rid, "task_state/" + task.id, {"version": 1, "revision": 1})
         retained = {"phase": "reverify", "resume_base": saved["commit"], "previous_evidence": saved,

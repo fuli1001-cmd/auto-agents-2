@@ -46,7 +46,7 @@ class ReviewEvidence:
         return True
 
     def complete(self, rid, key, checks, *, updates=None, guards=None, authority_sources=None, source_candidate=None,
-                 origin_state=None):
+                 origin_state=None, integration_source=None):
         """Consume only this observation after its review/issue handoff is durable.
 
         Result updates and release share a transaction. A stale completion cannot
@@ -63,6 +63,16 @@ class ReviewEvidence:
                 return json.loads(row[0]) if row else None
             if any(get(name) != value for name, value in (guards or {}).items()):
                 raise StateConflict("Review publication inputs changed; preserve the retained observation")
+            if integration_source is not None:
+                from pathlib import Path
+
+                from .workspace import git, tree_hash
+                work = Path(integration_source["path"])
+                if (work != work.resolve() or not work.is_relative_to(self.store.root / "worktrees" / rid)
+                        or git(work, "rev-parse", "HEAD") != integration_source["head"]
+                        or tree_hash(work) != integration_source["source_hash"]
+                        or git(work, "status", "--porcelain", "--untracked-files=all")):
+                    raise StateConflict("Review integration source changed before publication")
             if authority_sources is not None:
                 from .review_authority import source_identity
                 if source_identity(get) != authority_sources:

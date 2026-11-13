@@ -2892,6 +2892,15 @@ class WorkflowEngine:
                     or saved.get("workspace") != request["workspace"]):
                 raise incident.stop("task_entry_outside_persisted_incident")
             return await self._legacy_task(rid, task, base, plan, context)
+        if (saved.get("output_protocol") == "workspace-files-v1" and saved.get("candidate_reaudit")
+                and saved.get("phase") == "reaudit"):
+            from .task_reaudits import complete
+            return await complete(self, rid, task, saved, base, plan, context)
+        if (saved.get("output_protocol") == "workspace-files-v1" and saved.get("candidate_reaudit_receipt")
+                and saved.get("phase") == "accepted" and not saved.get("candidate_recheck")):
+            from .task_reaudits import require_completed
+            require_completed(self, rid, task, saved, base=base)
+            return saved["commit"]
         continuation = approval_reassessment(self, rid, task, base, plan, saved)
         if continuation is not None:
             return await self._candidate_task(rid, task, base, plan, context, legacy_reassessment=continuation)
@@ -3599,6 +3608,9 @@ class WorkflowEngine:
                 candidates.verify_seal(ref, ref.seal)
                 if saved.get("candidate_recheck"):
                     from .task_rechecks import require_completed
+                    require_completed(self, rid, task, saved)
+                elif saved.get("candidate_reaudit_receipt"):
+                    from .task_reaudits import require_completed
                     require_completed(self, rid, task, saved)
                 self.recovery_policy.require_task_outcome(rid, saved, task.id)
                 return saved["commit"]

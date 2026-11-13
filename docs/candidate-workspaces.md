@@ -200,6 +200,16 @@ Implemented components:
   correction can consume an already persisted response only. The version-2
   delivery adapter for a newly required direct author is still incomplete and
   remains an explicit block, rather than falling through to the old protocol.
+- Reassessing an accepted task verdict preserves its candidate identity instead
+  of constructing a historical `reverify` envelope. The bounded same-contract
+  path requires unchanged task, plan and authority, immutable accepted checks,
+  completed environment preparation and the original integration ancestry. It
+  obtains a fresh independent verdict on the same source without authoring,
+  reinstalling or repeating still-valid checks. Reservation and publication use
+  checkpoint/authority/source guards; the completed receipt is independently
+  checked on reentry. Rejection enters normal recovery with the source retained.
+  Changed upstream contracts and broader plan/task identity transitions still
+  require their separate adapters and cannot reuse this receipt.
 - Recording correction can use its existing verified capture admission and completed
   diagnosis as historical input provenance without inventing a JSON author. The
   admission owner, observation, diagnosis and restricted permit remain bound.
