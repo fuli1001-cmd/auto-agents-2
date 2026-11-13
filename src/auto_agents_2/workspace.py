@@ -126,7 +126,7 @@ def legacy_tree_hash(root: Path) -> str:
     return digest([(str(p.relative_to(root)), file_digest(p)) for p in sorted(files(root))])
 
 
-def _tree_paths(root: Path):
+def _tree_paths(root: Path, *, git_observer=None):
     paths = set()
     for directory, folders, names in os.walk(root, followlinks=False):
         for name in folders + names:
@@ -137,7 +137,7 @@ def _tree_paths(root: Path):
     # Tracked inputs remain relevant even when hidden from model material or normally generated.
     tracked = set()
     if repository_workspace(root):
-        tracked.update(p for p in git(root, "ls-files", "-z").split("\0") if p)
+        tracked.update(p for p in (git_observer or git)(root, "ls-files", "-z").split("\0") if p)
         paths.update(tracked)
     return paths, tracked
 
@@ -146,12 +146,12 @@ def tree_hash(root: Path) -> str:
     return source_manifest_hash(source_manifest(root))
 
 
-def source_manifest(root: Path) -> dict:
+def source_manifest(root: Path, *, git_observer=None) -> dict:
     from .candidate_workspace import scoped_source_manifest
     candidate = scoped_source_manifest(root)
     if candidate is not None:
         return candidate
-    paths, _ = _tree_paths(root)
+    paths, _ = _tree_paths(root, git_observer=git_observer)
     return {p: input_entry(root / p, root) for p in sorted(paths)}
 
 
@@ -942,7 +942,9 @@ class WorkspaceManager:
         return conventional if len(conventional) == 1 else branches
 
     def clean_target(self, branch: str, *, switch: bool = False, skill_admission=None):
-        git(self.project, "check-ref-format", "--branch", branch)
+        from .skill_origin import observe_git
+        selected_git = observe_git if skill_admission is not None else git
+        selected_git(self.project, "check-ref-format", "--branch", branch)
         if branch.startswith("-"):
             raise StateConflict("Invalid target branch")
         admitted = {}
@@ -951,15 +953,15 @@ class WorkspaceManager:
             from .store import Store
             run, receipt = skill_admission
             admitted = require_clean_admission(Store(self.project, readonly=True), run, self.project, branch, receipt)
-        status = git(self.project, "status", "--porcelain", "--untracked-files=all", "-z")
+        status = selected_git(self.project, "status", "--porcelain", "--untracked-files=all", "-z")
         if any(row and (not row.startswith("?? ") or row[3:] not in admitted) for row in status.split("\0")):
             raise StateConflict("项目主目录有未提交或未跟踪的修改。请自行提交或保存到其它目录，再回复 retry；aa2 不会自动暂存或覆盖。")
-        for record in git(self.project, "worktree", "list", "--porcelain").split("\n\n"):
+        for record in selected_git(self.project, "worktree", "list", "--porcelain").split("\n\n"):
             lines = record.splitlines()
             if f"branch refs/heads/{branch}" in lines and f"worktree {self.project}" not in lines:
                 raise StateConflict(f"目标分支 {branch} 被另一个 worktree 占用，请先释放该分支")
         try:
-            current = git(self.project, "symbolic-ref", "-q", "HEAD")
+            current = selected_git(self.project, "symbolic-ref", "-q", "HEAD")
         except AA2Error:
             current = ""
         if current != f"refs/heads/{branch}":
@@ -967,7 +969,7 @@ class WorkspaceManager:
                 raise StateConflict(f"主目录分支已变化，请切回 {branch} 后继续")
             if not self.head(branch):
                 raise StateConflict(f"目标分支不存在：{branch}")
-            git(self.project, "switch", "--no-overwrite-ignore", branch)
+            selected_git(self.project, "switch", "--no-overwrite-ignore", branch)
         if skill_admission is not None:
             require_clean_admission(Store(self.project, readonly=True), run, self.project, branch, receipt)
 
@@ -975,7 +977,12 @@ class WorkspaceManager:
         if skill_admission is not None and skill_admission[0] != rid:
             raise StateConflict("Skill input admission belongs to another run")
         self.clean_target(target, switch=True, skill_admission=skill_admission)
-        base = self.head(target)
+        if skill_admission is not None:
+            from .artifacts import ArtifactStore
+            entry = ArtifactStore(self.root, readonly=True).json(skill_admission[1])["entry"]
+            base = entry.get("baseline", entry["selected_head"])
+        else:
+            base = self.head(target)
         if not base:
             # Detached empty baseline; the unborn target is not advanced until delivery.
             tree = git(self.project, "hash-object", "-w", "-t", "tree", "--stdin", input="")
@@ -983,10 +990,11 @@ class WorkspaceManager:
                        "commit-tree", tree, input=f"aa2 empty baseline {rid}\n")
         baseline_ref = f"refs/aa2/{rid}/baseline"
         if skill_admission is not None:
-            previous = git(self.project, "for-each-ref", "--format=%(objectname)", baseline_ref)
+            from .skill_origin import observe_git
+            previous = observe_git(self.project, "for-each-ref", "--format=%(objectname)", baseline_ref)
             if previous not in {"", base}:
                 raise StateConflict("Skill baseline ref has a third postimage")
-            git(self.project, "update-ref", baseline_ref, base, previous or "0" * len(base))
+            observe_git(self.project, "update-ref", baseline_ref, base, previous or "0" * len(base))
         else:
             git(self.project, "update-ref", baseline_ref, base)
         if skill_admission is not None:

@@ -3,20 +3,135 @@
 Read-only input consistency is separate from authorization for later Git writes.
 """
 import hashlib
+import json
 import os
 import stat
+import subprocess
 from pathlib import Path
 
 from .candidate_workspace import _shape, collect, directory_identity
 from .faults import StateConflict
+from .readview import sensitive
 from .safe_files import directory_fd, regular_file
 from .skill_policy import SkillPolicyService
 from .util import digest
-from .workspace import git
+from .workspace import git, git_environment
+
+ORIGIN_GIT_SETTINGS = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                       "-c", "diff.external=", "-c", "submodule.recurse=false"]
+
+
+def observe_git(project, *args, **kwargs):
+    """New origin observations must not execute repository-configured helpers."""
+    if args and args[0] == "status":
+        configured = subprocess.run(["git", "--literal-pathspecs", "-C", str(project), *ORIGIN_GIT_SETTINGS,
+            "config", "--local", "--includes", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
+            env=git_environment(), capture_output=True, timeout=30)
+        if configured.returncode != 1:
+            raise StateConflict("skill_origin_git_filter_observation_unsupported")
+    return git(project, *ORIGIN_GIT_SETTINGS, *args, **kwargs)
+
+
+def ref_oid(project, ref):
+    result = subprocess.run(["git", "--literal-pathspecs", "-C", str(project), *ORIGIN_GIT_SETTINGS,
+        "rev-parse", "--verify", "--quiet", ref], env=git_environment(), capture_output=True, timeout=30)
+    if result.returncode == 1 and not result.stdout:
+        return None
+    if result.returncode or not result.stdout.strip():
+        raise StateConflict("skill_origin_git_ref_unavailable")
+    return result.stdout.decode("ascii").strip()
+
+
+def managed_observation(store, run, *, db=None):
+    """Facts about aa2-issued writers only; never an external-host exclusion."""
+    from .process_records import read_record
+    if db is None:
+        with store.connect() as connection:
+            return managed_observation(store, run, db=connection)
+    writers, accounted = {}, set()
+    for key, data in store.checkpoint_rows_db(db, run, prefix="workspace-candidate/"):
+        writer = data.get("writer")
+        if not writer:
+            if data.get("status") == "WRITING":
+                raise StateConflict("skill_origin_managed_writer_identity_missing")
+            continue
+        cleanup = data.get("cleanup", {})
+        retained = store.checkpoint_get_db(db, run, "candidate-cleanup/" + writer["attempt"])
+        if (data.get("status") == "WRITING" or writer.get("status") != "cleaned"
+                or cleanup.get("status") != "cleaned" or cleanup != retained
+                or cleanup.get("attempt") != writer["attempt"] or cleanup.get("lease") != writer.get("lease")
+                or not cleanup.get("supervisor")):
+            raise StateConflict("skill_origin_managed_cleanup_unproven")
+        writers[key] = {"writer": writer, "cleanup": cleanup}
+        if cleanup.get("transport_attempt"):
+            accounted.add(cleanup["transport_attempt"])
+    starts = {json.loads(row[0])["attempt"] for row in db.execute(
+        "SELECT data FROM events WHERE run_id=? AND kind='agent.started'", (run,))}
+    if starts - accounted:
+        raise StateConflict("skill_origin_managed_launch_cleanup_unproven")
+    processes = {}
+    for path in sorted((store.root / "processes").glob("*.json")):
+        value = read_record(path)
+        if value.get("version") != 3 or value.get("status") != "cleaned":
+            raise StateConflict("skill_origin_managed_process_unresolved")
+        processes[path.name] = digest(value)
+    return {"version": 1, "scope": "aa2_managed_only", "writers": writers, "processes": processes,
+            "agent_attempts": sorted(starts), "state": "cleaned" if writers or processes else "no_author_issued"}
+
+
+def discovery_observation(project, sensitive_paths):
+    """Observe the entire local discovery domain, including absent ancestors."""
+    def identity(info):
+        return [info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode),
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    ancestors = {}
+    for relative in (".", ".agents", ".agents/skills"):
+        path = project / relative
+        try:
+            with directory_fd(path) as fd:
+                info = os.fstat(fd)
+                ancestors[relative] = identity(info)[:4]
+        except FileNotFoundError:
+            return {"version": 1, "root": ".agents/skills", "present": False, "missing": relative,
+                    "ancestors": ancestors, "entries": {}, "package_paths": []}
+    entries, packages = {}, []
+    def visit(fd, relative):
+        before = os.fstat(fd)
+        names = sorted(os.listdir(fd))
+        for name in names:
+            path = relative / name
+            if sensitive(path, sensitive_paths) or name in {".git", ".aa2"}:
+                raise StateConflict("skill_discovery_private_path")
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if info.st_mode & 0o7000 or not info.st_mode & 0o400:
+                raise StateConflict("skill_discovery_unsupported_mode")
+            entries[path.as_posix()] = identity(info)
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    if identity(os.fstat(child)) != identity(info):
+                        raise StateConflict("skill_discovery_directory_changed")
+                    visit(child, path)
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                if name == "SKILL.md":
+                    if relative.as_posix() == ".agents/skills":
+                        raise StateConflict("skill_discovery_root_package_unsupported")
+                    packages.append(relative.as_posix())
+            else:
+                raise StateConflict("skill_discovery_unsupported_type")
+        if identity(os.fstat(fd)) != identity(before) or sorted(os.listdir(fd)) != names:
+            raise StateConflict("skill_discovery_members_changed")
+    with directory_fd(project / ".agents/skills") as root:
+        root_identity = identity(os.fstat(root))
+        visit(root, Path(".agents/skills"))
+    return {"version": 1, "root": ".agents/skills", "present": True, "ancestors": ancestors,
+            "root_identity": root_identity, "entries": entries, "package_paths": sorted(packages)}
 
 
 def index_identity(project):
-    path = Path(git(project, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    path = Path(observe_git(project, "rev-parse", "--path-format=absolute", "--git-path", "index"))
     with directory_fd(path.parent) as parent:
         try:
             before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
@@ -35,22 +150,29 @@ def index_identity(project):
         return {"path": str(path), "present": True, "identity": identity(before), "hash": sha}
 
 
-def original_entry(store, run, project, *, selected_head, sensitive_paths):
+def original_entry(store, run, project, *, selected_head, sensitive_paths, target=None, observed=False, baseline=None):
     """Persist the explicit original P and preimages, without asserting quiescence."""
     project = Path(project)
     if project != project.resolve() or project != store.root.parent:
         raise StateConflict("skill_origin_unbound")
     value = {"version": 1, "run": run, "project": str(project), "selected_head": selected_head,
         "root_identity": [*directory_identity(project), stat.S_IMODE(project.stat().st_mode)],
-        "index": index_identity(project), "head": git(project, "rev-parse", "HEAD"),
-        "branch": git(project, "symbolic-ref", "-q", "HEAD"), "discovery_root": ".agents/skills",
+        "index": index_identity(project), "head": ref_oid(project, "HEAD"),
+        "branch": observe_git(project, "symbolic-ref", "-q", "HEAD"), "discovery_root": ".agents/skills",
         "sensitive_paths": list(sensitive_paths), "phase": "bound"}
+    if observed:
+        value.update(version=2, target=target, baseline=baseline or selected_head, managed=managed_observation(store, run),
+            discovery=discovery_observation(project, sensitive_paths),
+            status=observe_git(project, "status", "--porcelain", "--untracked-files=all", "-z"),
+            consistency="complete_read_observation_not_atomic_host_snapshot")
     key = "skills/original-entry"
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         old = store.checkpoint_get_db(db, run, key)
         if old not in (None, value):
             raise StateConflict("skill_original_entry_changed: retain original admission")
+        if observed and managed_observation(store, run, db=db) != value["managed"]:
+            raise StateConflict("skill_origin_managed_boundary_changed")
         store._put(db, run, key, value)
     return value
 
@@ -61,20 +183,32 @@ def require_entry(store, run, project, target):
         raise StateConflict("skill_origin_unbound")
     if (project != project.resolve() or project != store.root.parent
             or [*directory_identity(project), stat.S_IMODE(project.stat().st_mode)] != entry["root_identity"]
-            or git(project, "rev-parse", "HEAD") != entry["head"] or index_identity(project) != entry["index"]
-            or git(project, "symbolic-ref", "-q", "HEAD") != entry["branch"]
-            or git(project, "rev-parse", "refs/heads/" + target) != entry["selected_head"]):
+            or ref_oid(project, "HEAD") != entry["head"] or index_identity(project) != entry["index"]
+            or observe_git(project, "symbolic-ref", "-q", "HEAD") != entry["branch"]
+            or ref_oid(project, "refs/heads/" + target) != entry["selected_head"]):
         raise StateConflict("skill_original_worktree_preimage_changed")
     if entry["head"] != entry["selected_head"] or entry["branch"] != "refs/heads/" + target:
         raise StateConflict("skill_origin_branch_transition_unproven")
     return entry
 
 
+def require_observed_origin(store, run, value, baseline, sensitive_paths):
+    project = Path(value["project"])
+    entry = require_entry(store, run, project, value["target"])
+    if (entry != value["entry"] or entry.get("version") != 2 or entry["baseline"] != baseline
+            or entry["sensitive_paths"] != list(sensitive_paths)
+            or discovery_observation(project, sensitive_paths) != entry["discovery"]
+            or observe_git(project, "status", "--porcelain", "--untracked-files=all", "-z") != entry["status"]
+            or managed_observation(store, run) != entry["managed"]):
+        raise StateConflict("skill_origin_observation_changed")
+    return value
+
+
 def _clean_admission_value(store, run, project, target, policy_ref):
     entry = require_entry(store, run, project, target)
     service = SkillPolicyService(store)
     policy = service.require_policy(run, policy_ref)
-    origin = service._origin(run, policy.origin_worktree_ref, entry["selected_head"], entry["sensitive_paths"])
+    origin = service._origin(run, policy.origin_worktree_ref, entry.get("baseline", entry["selected_head"]), entry["sensitive_paths"])
     if origin["project"] != entry["project"] or origin["root_identity"] != entry["root_identity"]:
         raise StateConflict("skill_clean_admission_origin_changed")
     files = {}
@@ -103,7 +237,8 @@ def prepare_clean_admission(store, run, project, target, policy_ref):
         db.execute("BEGIN IMMEDIATE")
         if (store.checkpoint_get_db(db, run, "skills/original-entry") != entry
                 or store.checkpoint_get_db(db, run, "skills/policy") != policy_ref
-                or store.checkpoint_get_db(db, run, origin["boundary_key"]) != origin["boundary"]):
+                or origin["version"] == 1 and store.checkpoint_get_db(db, run, origin["boundary_key"]) != origin["boundary"]
+                or origin["version"] == 2 and managed_observation(store, run, db=db) != entry["managed"]):
             raise StateConflict("skill_clean_admission_publication_changed")
         previous = store.checkpoint_get_db(db, run, key)
         if previous not in (None, ref):

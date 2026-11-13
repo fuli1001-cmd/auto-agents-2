@@ -14,10 +14,10 @@ from .util import atomic_write, digest, identifier
 class ArtifactStore:
     """Immutable content-addressed objects; the controller alone publishes references."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, readonly=False):
         self.root = root / "artifacts"
         from .store import Store
-        self.store = Store(root.parent)
+        self.store = Store(root.parent, readonly=readonly)
 
     def put(self, value: str | bytes | dict | list, kind: str = "document") -> dict:
         text = value if isinstance(value, (str, bytes)) else json.dumps(value, ensure_ascii=True, sort_keys=True)

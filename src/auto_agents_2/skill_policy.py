@@ -44,19 +44,20 @@ class TaskSkillPolicy(Record):
 
 
 class SkillPolicyService:
-    """Capture explicitly bound local packages; other origins await their adapters.
+    """Freeze complete local input observations; other origins await adapters.
 
-    A source-boundary checkpoint is supplied by the controller's safe-boundary
-    owner. Absence/unknown cleanup never becomes quiescence from a PID check.
-    This first slice does not create that receipt or qualify native discovery.
+    Normal startup uses the v2 original-project and managed-writer observation.
+    Historical v1 boundary semantics remain separate. Neither input contract
+    proves whole-host exclusion or qualifies native discovery/tool behavior.
     """
 
     def __init__(self, store):
         self.store = store
-        self.artifacts = ArtifactStore(store.root)
+        self.artifacts = ArtifactStore(store.root, readonly=store.readonly)
         self.workspaces = WorkspaceManager(store.root.parent)
 
     def bind_origin(self, run, project, baseline, *, boundary_key, sensitive_paths=()):
+        """Retain v1 binding semantics; normal startup uses bind_observed_origin."""
         project = Path(project)
         if (project != project.resolve() or project != self.store.root.parent
                 or not project.is_dir() or not baseline
@@ -74,11 +75,27 @@ class SkillPolicyService:
             "boundary": boundary, "sensitive_paths": list(sensitive_paths)}
         return self.artifacts.put(value, "skill_origin_worktree")
 
+    def bind_observed_origin(self, run, project, baseline, *, target, sensitive_paths=()):
+        """Production input observation; no claim of external writer quiescence."""
+        from .skill_origin import original_entry, ref_oid, require_observed_origin
+        entry = original_entry(self.store, run, project, selected_head=ref_oid(project, "refs/heads/" + target),
+            sensitive_paths=sensitive_paths, target=target, observed=True, baseline=baseline)
+        value = {"version": 2, "run": run, "project": str(project), "baseline": baseline, "target": target,
+            "root_identity": entry["root_identity"], "discovery_root": ".agents/skills",
+            "sensitive_paths": list(sensitive_paths), "entry": entry}
+        require_observed_origin(self.store, run, value, baseline, sensitive_paths)
+        return self.artifacts.put(value, "skill_origin_worktree")
+
     def _origin(self, run, ref, baseline, sensitive_paths):
         try:
             value = self.artifacts.json(ref)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise StateConflict("skill_origin_unbound") from exc
+        if value.get("version") == 2:
+            from .skill_origin import require_observed_origin
+            if value.get("run") != run or value.get("baseline") != baseline:
+                raise StateConflict("skill_origin_unbound")
+            return require_observed_origin(self.store, run, value, baseline, sensitive_paths)
         project = Path(value.get("project", ""))
         if (value.get("version") != 1 or value.get("run") != run or value.get("baseline") != baseline
                 or project != self.store.root.parent or project != project.resolve()
@@ -110,7 +127,10 @@ class SkillPolicyService:
             raise StateConflict("skill_package_incomplete_or_unsupported")
         baseline = self.workspaces.entries(origin["baseline"])
         indexed = {}
-        for line in git(Path(origin["project"]), "ls-files", "--stage", "-z").split("\0"):
+        from .skill_origin import ORIGIN_GIT_SETTINGS, observe_git
+        observation_git = observe_git if origin["version"] == 2 else git
+        settings = ORIGIN_GIT_SETTINGS if origin["version"] == 2 else []
+        for line in observation_git(Path(origin["project"]), "ls-files", "--stage", "-z").split("\0"):
             if line:
                 meta, name = line.split("\t", 1)
                 mode, oid, stage = meta.split()
@@ -118,17 +138,21 @@ class SkillPolicyService:
                     raise StateConflict("skill_origin_index_conflict")
                 indexed[name] = {"mode": mode, "oid": oid}
         membership = {}
+        tracked = {name for name in {*baseline, *indexed} if name.startswith(relative + "/")}
+        observed_files = {(path / name).as_posix() for name, row in entries.items() if row["kind"] == "file"}
+        if tracked - observed_files:
+            raise StateConflict("skill_tracked_member_missing_from_original_source")
         for name, row in entries.items():
             logical = (path / name).as_posix()
             old, index = baseline.get(logical), indexed.get(logical)
             if old != index:
                 raise StateConflict("skill_tracked_or_staged_input_changed")
             if old:
-                blob = subprocess.run(["git", "--literal-pathspecs", "-C", origin["project"], "cat-file", "blob", old["oid"]],
+                blob = subprocess.run(["git", "--literal-pathspecs", "-C", origin["project"], *settings, "cat-file", "blob", old["oid"]],
                     env=git_environment(), capture_output=True, check=True, timeout=30).stdout
                 if row["kind"] != "file" or old["mode"] != row["git_mode"] or digest(blob) != row["hash"]:
                     raise StateConflict("skill_tracked_source_differs_from_baseline")
-            ignored = subprocess.run(["git", "-C", origin["project"],
+            ignored = subprocess.run(["git", "-C", origin["project"], *settings,
                 "check-ignore", "--no-index", "--stdin", "-z"], input=(logical + "\0").encode(),
                 env=git_environment(), capture_output=True, timeout=30)
             if ignored.returncode not in {0, 1}:
@@ -152,9 +176,16 @@ class SkillPolicyService:
                 raise StateConflict("skill_policy_already_frozen_from_different_inputs")
             return current
         origin = self._origin(run, origin_worktree_ref, baseline, sensitive_paths)
-        input_guards = {**guards, origin["boundary_key"]: origin["boundary"]}
+        if origin["version"] == 2:
+            if package_paths != origin["entry"]["discovery"]["package_paths"]:
+                raise StateConflict("skill_capture_does_not_cover_discovery_domain")
+            input_guards = {**guards, "skills/original-entry": origin["entry"]}
+        else:
+            input_guards = {**guards, origin["boundary_key"]: origin["boundary"]}
         intent = {"version": 1, "request": request, "phase": "reserved", "guards": input_guards,
                   "origin": origin_worktree_ref}
+        if origin["version"] == 2:
+            intent["managed"] = origin["entry"]["managed"]
         existing = self.store.reserve_skill_admission(run, key, intent, input_guards)
         if existing.get("phase") == "captured":
             policy_ref = existing["policy"]
@@ -163,6 +194,19 @@ class SkillPolicyService:
             return self.store.publish_skill_policy(run, key, existing, policy_ref, input_guards)
         if existing != intent:
             raise StateConflict("skill_admission_outcome_unknown: no recapture")
+        if origin["version"] == 2:
+            from .config import Cleanup
+            from .resources import ResourceManager
+            resource_key = "skills/admission-resources/" + request
+            if self.store.get(run, resource_key) is None:
+                resources = ResourceManager(self.store, Cleanup())
+                path = self.store.root / "candidate-control" / run / ("skill-admission-" + request)
+                resource = resources.register(path, "skill_capture", run)
+                hold = resources.hold(path, "incomplete original skill capture", run)
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if self.store.checkpoint_get_db(db, run, resource_key) is None:
+                        self.store._put(db, run, resource_key, {"resource": resource, "hold": hold, "origin": origin_worktree_ref})
         capturing = {**intent, "phase": "capturing"}
         self.store.transition_skill_admission(run, key, intent, capturing)
         def retain_object(stream, kind):

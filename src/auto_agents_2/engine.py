@@ -144,8 +144,6 @@ from .workspace import (
     path_allowed,
     prepare_changes,
     prepared_before_hash,
-    source_manifest,
-    source_manifest_hash,
     tree_hash,
     validate_prepared,
 )
@@ -233,7 +231,7 @@ class WorkflowEngine:
             if source is not None:
                 if not source.startswith(("http://", "https://")):
                     source = str(Path(source).expanduser().resolve())
-                run = self.store.admit(source, self.config.load().model_dump(mode="json"))
+                run = self.store.admit(source, self.config.load().model_dump(mode="json"), original_project=self.project)
             else:
                 run = self.store.run(run_id) if run_id else self.store.current()
                 if not run:
@@ -1918,14 +1916,8 @@ class WorkflowEngine:
                         raise AA2Error("请选择已存在的本地分支，或在 delivery.target_branch 中明确配置")
                 self.config.select_target(target)
             self.store.update(rid, target_branch=target)
-            base = self.workspaces.committed_baseline(rid, target)
-            target_base = self.workspaces.head(target)
-            initial_inputs = source_manifest(self.project)
-            initial_hash = source_manifest_hash(initial_inputs)
-            self.store.checkpoints(rid, {"target_base": target_base, "baseline": base,
-                "baseline/source_snapshot": {"version": 1, "commit": base, "entries": initial_inputs,
-                                             "source_hash": initial_hash}})
-            self.store.update(rid, project_source_hash=initial_hash)
+            from .skill_startup import initialize
+            initialize(self, rid, target)
         base = self.store.get(rid, "baseline")
         work = self.workspaces.allocate(rid, "integration", base)
         self.resources.register(work, "worktree", rid)

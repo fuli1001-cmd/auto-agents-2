@@ -8,7 +8,6 @@ from authority_review_fixtures import authority_review
 from evidence_test_fixtures import empty_contract
 from test_workflow import CodingAgent, engine
 
-from auto_agents_2.candidate_workspace import directory_identity
 from auto_agents_2.errors import AA2Error
 from auto_agents_2.models import Change, Command, DocumentResult, ImplementationResult, PlanResult, TaskSpec
 from auto_agents_2.skill_policy import SkillPolicyService
@@ -68,20 +67,14 @@ async def test_submitted_skill_request_and_real_accepted_contract_issue_one_dire
     completed = []
 
     async def task(rid, task, base, plan, context):
-        # Isolate the still-unwired startup policy producer. No development
-        # grant or authority acceptance is injected: all above stages ran.
+        # Normal startup and both authority owners have already completed.
+        # No policy, development grant, answer or acceptance is injected.
         assert workflow.store.get(rid, "authority/accepted/design")
         assert workflow.store.get(rid, "authority/accepted/plan")
-        service = SkillPolicyService(workflow.store)
-        boundary = {"version": 1, "run": rid, "source": str(project),
-            "root_identity": [*directory_identity(project), project.stat().st_mode & 0o7777], "status": "quiescent",
-            "evidence": service.artifacts.put({"producer": "controlled synchronous fixture"}, "fixture_boundary")}
-        workflow.store.checkpoint(rid, "fixture/skill-boundary", boundary)
-        baseline = git(project, "rev-parse", "HEAD")
-        origin = service.bind_origin(rid, project, baseline, boundary_key="fixture/skill-boundary")
-        policy = service.freeze_once(rid, baseline, {"codex": {"status": "unqualified"}},
-            workflow.authority.identity(rid), origin_worktree_ref=origin, package_paths=[PACKAGE],
-            guards={"plan": workflow.store.get(rid, "plan")})
+        policy = workflow.store.get(rid, "skills/policy")
+        frozen = SkillPolicyService(workflow.store).require_policy(rid, policy)
+        assert workflow.artifacts.json(frozen.origin_worktree_ref)["version"] == 2
+        assert workflow.store.get(rid, "skills/startup")["phase"] == "completed"
         if drift == "submitted_input":
             capture = workflow.store.get(rid, "capture")
             workflow.store.checkpoint(rid, "capture", {**capture, "hash": "concurrent-input-revision"})

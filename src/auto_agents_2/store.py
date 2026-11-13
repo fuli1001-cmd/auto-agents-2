@@ -407,7 +407,7 @@ class Store:
                 raise AA2Error(f"Unknown run: {run_id}")
             return self._run(row)
 
-    def admit(self, source: str, config: dict) -> dict:
+    def admit(self, source: str, config: dict, *, original_project: Path | None = None) -> dict:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM runs WHERE status NOT IN ('SUCCEEDED','CANCELLED')").fetchone():
@@ -416,6 +416,9 @@ class Store:
             data = {"source": source, "config": redact(config), "outcome": "", "replans": 0}
             db.execute("INSERT INTO runs VALUES(?,?,?,?,?,?)",
                        (rid, "RUNNING", "capture", now(), now(), json.dumps(data)))
+            if original_project is not None:
+                from .skill_startup import bind_project
+                bind_project(self, rid, original_project, db=db)
             self._event(db, rid, "run.created", {"source": source})
         return self.run(rid)
 
@@ -520,6 +523,10 @@ class Store:
                     or intent.get("phase") != "captured" or intent.get("policy") != policy_ref
                     or any(checkpoint_get_db(db, rid, name) != value for name, value in guards.items())):
                 raise StateConflict("skill_policy_publication_inputs_changed")
+            if "managed" in intent:
+                from .skill_origin import managed_observation
+                if managed_observation(self, rid, db=db) != intent["managed"]:
+                    raise StateConflict("skill_managed_boundary_changed_before_publication")
             self._put(db, rid, "skills/policy", policy_ref)
             self._put(db, rid, key, {**intent, "phase": "frozen", "policy": policy_ref})
             self._event(db, rid, "skills.frozen", {"policy": policy_ref})

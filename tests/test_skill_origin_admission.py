@@ -38,11 +38,11 @@ def test_exact_frozen_untracked_and_ignored_members_leave_source_and_index_untou
 
 @pytest.mark.parametrize("boundary", ["before_ref", "after_ref", "third_ref"])
 def test_baseline_ref_interruption_reuses_frozen_input_without_rewriting_other_ref(source, monkeypatch, boundary):
-    from auto_agents_2 import workspace
+    from auto_agents_2 import skill_origin
     branch, entry, policy, receipt = admission(source)
     manager = WorkspaceManager(source.project)
     baseline_ref = "refs/aa2/" + source.run + "/baseline"
-    original_git = workspace.git
+    original_git = skill_origin.observe_git
     once = []
     def interrupted(project, *args, **kwargs):
         if args[:2] == ("update-ref", baseline_ref) and not once:
@@ -51,10 +51,10 @@ def test_baseline_ref_interruption_reuses_frozen_input_without_rewriting_other_r
                 original_git(project, *args, **kwargs)
             raise OSError("controlled baseline ref interruption")
         return original_git(project, *args, **kwargs)
-    monkeypatch.setattr(workspace, "git", interrupted)
+    monkeypatch.setattr(skill_origin, "observe_git", interrupted)
     with pytest.raises(OSError, match="ref interruption"):
         manager.committed_baseline(source.run, branch, skill_admission=(source.run, receipt))
-    monkeypatch.setattr(workspace, "git", original_git)
+    monkeypatch.setattr(skill_origin, "observe_git", original_git)
     monkeypatch.setattr("auto_agents_2.skill_policy.SkillPolicyService._capture", lambda *a, **k: pytest.fail("recovery recaptured host"))
     if boundary == "third_ref":
         tree = git(source.project, "rev-parse", source.base + "^{tree}")
@@ -104,6 +104,22 @@ def test_index_conflict_cannot_be_admitted_as_untracked_skill_input(source):
     with pytest.raises(AA2Error):
         WorkspaceManager(source.project).committed_baseline(source.run, branch, skill_admission=(source.run, receipt))
     assert git(source.project, "ls-files", "--stage", "-z") == conflicted
+
+
+def test_root_replaced_after_clean_cannot_initialize_state_in_the_user_postimage(source, monkeypatch):
+    branch, _, _, receipt = admission(source)
+    manager = WorkspaceManager(source.project)
+    clean = manager.clean_target
+    def replaced(*args, **kwargs):
+        clean(*args, **kwargs)
+        source.project.rename(source.project.with_name("retained-original-project"))
+        source.project.mkdir()
+        (source.project / "user.txt").write_text("untouched replacement root")
+    monkeypatch.setattr(manager, "clean_target", replaced)
+    with pytest.raises(AA2Error, match="state database does not exist"):
+        manager.committed_baseline(source.run, branch, skill_admission=(source.run, receipt))
+    assert not (source.project / ".aa2").exists()
+    assert (source.project / "user.txt").read_text() == "untouched replacement root"
 
 
 @pytest.mark.parametrize("damage", ["ordinary_untracked", "staged", "tracked_dirty", "member", "empty_directory",

@@ -551,8 +551,8 @@ Controlled managed-launcher/bubblewrap tests cover these kernel behaviors, role
 separation, scope/lease drift, and unregistered aliases. They issue no native
 capability receipt.
 
-This is an incomplete implementation milestone. Production origin admission,
-complete provider discovery, native restrictions on mapped paths, normal provider
+This is an incomplete implementation milestone. Complete provider discovery,
+native restrictions on mapped paths, normal provider
 permission dispatch and resource retirement still require integration and capability
 evidence. Controlled controller/kernel tests do not establish native provider readiness.
 
@@ -577,7 +577,28 @@ Only exact regular-file members of a complete frozen package that were absent
 from both baseline and original index may pass the untracked-file check. Ordinary
 untracked files, tracked edits, staging, conflicts and source drift still block.
 The consumer does not stage package contents or change ignore rules. Its baseline
-ref update uses a fixed preimage and refuses a third ref postimage. This currently
-supports an already selected branch; branch-transition and initial engine admission
-still require integration. Input snapshot consistency does not assert that all
-external writers have stopped, nor authorize overwriting their later changes.
+ref update uses a fixed preimage and refuses a third ref postimage. The exact
+exception requires the already selected branch; it grants no branch switch.
+Ordinary clean branch selection retains its separate existing checks.
+
+Normal startup records explicit P ownership atomically with run admission, then
+captures the complete local discovery domain and package contents. V2 observations
+bind root/ancestor absence, directory members, file identities, HEAD/branch/index,
+tracked membership and ignored status. Missing tracked package members conflict.
+Origin Git observations disable fsmonitor/hooks; unsupported clean filters block
+before a helper runs. Unborn repositories use a deterministic private empty commit
+without advancing P's HEAD or creating its real index.
+
+Only aa2-issued writers and managed processes require real cleanup evidence. A
+first startup records that no author was issued; old v1 fixture boundaries do not
+become production proof. Capturing interruptions stay unresolved, captured results
+cannot be replaced with current host bytes, and frozen recovery reads only original
+artifacts. The final Store CAS publishes the archived F and its control guards; it
+is not a filesystem snapshot or whole-host lock. Baseline initialization separately
+journals its expected private-ref pre/postimages and verifies live source inputs
+before publishing its completion. Later user changes are preserved, never reset,
+stashed or overwritten to make an earlier input observation match.
+
+The startup untracked-member exception is not yet a final publication exemption.
+Retained-input binding and no-overlap delivery checks remain separate downstream
+integration work; initial capture alone does not authorize overwriting a host skill.

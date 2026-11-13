@@ -119,8 +119,6 @@ def test_inherited_anchor_cannot_outlive_its_exact_parent_source(source, drift):
 async def test_normal_stages_and_formal_checks_retain_frozen_policy(tmp_path, monkeypatch):
     from test_workflow import CodingAgent, engine
 
-    from auto_agents_2.candidate_workspace import directory_identity
-    from auto_agents_2.skill_policy import SkillPolicyService
     from auto_agents_2.workspace import git
     project = tmp_path / "project"
     project.mkdir()
@@ -128,28 +126,11 @@ async def test_normal_stages_and_formal_checks_retain_frozen_policy(tmp_path, mo
     (project / "README.md").write_text("controlled fixture baseline\n")
     git(project, "add", "README.md")
     git(project, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture")
-    execute = workflow._execute
-    policies = []
-
-    async def frozen_execute(rid, **kwargs):
-        # Empty controlled discovery set tests propagation, not provider closure.
-        service = SkillPolicyService(workflow.store)
-        boundary = {"version": 1, "run": rid, "source": str(project),
-            "root_identity": [*directory_identity(project), project.stat().st_mode & 0o7777], "status": "quiescent",
-            "evidence": service.artifacts.put({"producer": "controlled fixture"}, "fixture_boundary")}
-        workflow.store.checkpoint(rid, "fixture/source-boundary", boundary)
-        baseline = git(project, "rev-parse", "HEAD")
-        origin = service.bind_origin(rid, project, baseline, boundary_key="fixture/source-boundary")
-        policy = service.freeze_once(rid, baseline, {"codex": {"status": "unqualified"}},
-            {"source": "controlled fixture empty collection"}, origin_worktree_ref=origin, package_paths=[], guards={})
-        policies.append(policy)
-        return await execute(rid, **kwargs)
-
-    monkeypatch.setattr(workflow, "_execute", frozen_execute)
     monkeypatch.setattr("auto_agents_2.engine.apply_prepared", lambda *a, **k: pytest.fail("new author used legacy apply"))
     result = await workflow.start(requirements_text="Add two numbers")
     assert result["status"] == "SUCCEEDED" and result["data"]["outcome"] == "DELIVERED"
-    policy, = policies
+    policy = workflow.store.get(result["id"], "skills/policy")
+    assert workflow.store.get(result["id"], "skills/startup")["phase"] == "completed"
     with workflow.store.connect() as db:
         records = workflow.store.checkpoint_rows_db(db, result["id"], prefix="workspace-candidate/")
     assert {data["spec"]["stage"] for _, data in records} >= {"clarify", "provider_research", "design", "plan", "implement", "readme"}
