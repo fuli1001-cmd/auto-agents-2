@@ -140,6 +140,12 @@ else:
     starts = [event["data"] for event in store.events(rid) if event["kind"] == "agent.started"]
     assert len(starts) == 3
     assert all(event["model"] == "test" and event["effort"] == "low" for event in starts)
+    for event in starts:
+        cleanup = store.get(rid, "provider-cleanup/" + event["attempt"])
+        assert cleanup["status"] == "cleaned" and cleanup["stage"] == "review"
+        assert cleanup["operation"] == "operation" and cleanup["provider"] == kind
+        assert cleanup["command_pid"] and cleanup["supervisor_pid"]
+        assert cleanup["config_hash"] == event["config_hash"]
     assert not list((store.root / "processes").glob("*.json"))
     assert not list((store.root / "attempts" / rid).iterdir())
 

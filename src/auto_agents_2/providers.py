@@ -938,6 +938,9 @@ class ProviderRouter:
                         failure_error.evidence = failure_evidence([ref])
 
                 def save_candidate_cleanup():
+                    from .provider_cleanup import retain
+                    retain(self.store, run_id, aid, operation=operation, stage=stage, provider=eff["provider"],
+                        config_hash=eff["fingerprint"], input_identity=input_identity, process=process, outcome=outcome)
                     if access is None:
                         return
                     from .candidate_workspace import CandidateWorkspace
