@@ -3,6 +3,7 @@ from pathlib import Path
 
 from .candidate_final import CandidateFinal, verification_source
 from .candidate_workspace import WorkspaceAccess, execution_scope
+from .errors import PrototypeBrowserError
 from .faults import StateConflict
 from .models import CheckResult, ReviewResult
 from .preview_evidence import PreviewEvidence
@@ -33,9 +34,11 @@ def _terminal(service, rid, journal, owner_key, pending, key, record, ref, reser
     outcome = {"status": "verified" if approved else phase, "candidate": ref.model_dump(), "evidence": key}
     if not approved:
         failure = FailureRecord.create(kind="review" if review is not None else "checks", component="delivery",
-            origin_id="delivery", step="runtime_recheck", phase="runtime", evidence_refs=[key],
+            origin_id="delivery", step="runtime_recheck_browser" if record.get("browser_error") else "runtime_recheck",
+            phase="runtime", evidence_refs=[key],
             obligations=permit["authority_failure"]["obligations"],
             evidence={"checks": record["checks"], "candidate": ref.model_dump(),
+                      **({"visuals": record["visuals"], "browser_error": record["browser_error"]} if record.get("browser_error") else {}),
                       **({"review": review.model_dump()} if review is not None else {})})
         outcome["failure"] = failure.model_dump()
     result = {name: journal[name] for name in ("identity_version", "candidate", "candidate_tree", "work",
@@ -135,8 +138,13 @@ async def complete(service, rid, journal, owner_key, pending, ref, plan, scopes,
                 return _terminal(service, rid, journal, owner_key, pending, key, record, ref, reservation, permit)
             observation = engine._require_candidate_evidence(rid, commands, checks, work, environment,
                 phase="reintegration", expected_source=journal["candidate_binding"]["source_hash"])
-            visuals = (await CandidateFinal(engine).browser(rid, ref, plan.preview, environment, operation=key)
-                       if plan.preview else [])
+            try:
+                visuals = (await CandidateFinal(engine).browser(rid, ref, plan.preview, environment, operation=key)
+                           if plan.preview else [])
+            except PrototypeBrowserError as exc:
+                record = _save(service, rid, key, record,
+                    {**record, "visuals": exc.results, "browser_error": str(exc)}, journal)
+                return _terminal(service, rid, journal, owner_key, pending, key, record, ref, reservation, permit)
             if "request" not in record:
                 context.update(engine._task_design_context(rid, work))
                 context.update(project=engine.contexts.build(work), evidence=record["checks"], implemented_visuals=visuals,

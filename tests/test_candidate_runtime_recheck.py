@@ -61,6 +61,7 @@ async def test_published_runtime_recheck_gets_exact_normal_permit_before_any_ins
     assert len(observed) == 1 and runtime_calls == [True]
     assert [stage for stage, _ in workflow.agent.calls].count("implement") == 1
     assert workflow.store.current()["status"] == "PAUSED"
+
     if damage is not None:
         from auto_agents_2.errors import AA2Error
         from auto_agents_2.util import digest
@@ -99,6 +100,91 @@ async def test_published_runtime_recheck_gets_exact_normal_permit_before_any_ins
         assert workflow.store.get(run, "delivery/journal")["runtime_budget_used"] == journal["runtime_budget_used"]
         if damage == "source":
             assert Path(ref["source"], "calc.py").read_text() == "preserve concurrent candidate edit\n"
+
+
+async def test_completed_browser_refusal_closes_inspection_without_repeating_browser_or_author(tmp_path, monkeypatch):
+    from browser_fixtures import prototype_rows
+    from visual_design_fixtures import URL, acquired_source, visual_brief
+
+    from auto_agents_2.candidate_workspace import current_execution
+    from auto_agents_2.errors import AA2Error, PrototypeBrowserError
+    from auto_agents_2.models import (
+        Change,
+        Command,
+        DesignSelection,
+        DocumentResult,
+        PreviewSpec,
+        SourceEvidence,
+    )
+    class FrontendRecheck(RecheckAgent):
+        async def _respond(self, stage, context, schema, work, run, operation, fresh=False):
+            if stage == "prototype":
+                self.calls.append((stage, fresh))
+                return DocumentResult(summary="prototype", document="Static counter",
+                    sources=[SourceEvidence(url=URL, claim="style")],
+                    design_selection=[DesignSelection(url=URL, rationale="Simple counter", adaptations=["Keep clear controls"])],
+                    files=[Change(path="design/prototypes/index.html", content="<h1>Counter</h1>"),
+                           Change(path="DESIGN.md", content="Simple monochrome counter")])
+            result = await super()._respond(stage, context, schema, work, run, operation, fresh)
+            if stage == "clarify":
+                result.frontend = True
+                result.visual_brief = visual_brief(update="required")
+            if stage == "plan":
+                result.preview = PreviewSpec(command=Command(argv=[sys.executable, "-m", "http.server", "{port}"]))
+            return result
+    project = tmp_path / "project"
+    project.mkdir()
+    workflow = engine(project, FrontendRecheck())
+    rendered, reviewed_browser, questions, runtime = [], [], [], []
+    async def catalogue(*args):
+        return [{"url": URL, "revision": "a" * 40}]
+    async def sources(service, items):
+        return [acquired_source(workflow.artifacts, body="Simple monochrome counter") for _ in items]
+    async def prototype(directory, output, actions):
+        rendered.append(str(directory))
+        return prototype_rows(directory, actions, workflow.artifacts)
+    async def application(preview, work, output, *args):
+        binding = current_execution()
+        assert binding is not None and work == Path(binding.candidate.source)
+        rows = prototype_rows(work / "design/prototypes", preview.actions, workflow.artifacts)
+        reviewed_browser.append(str(output))
+        if len(reviewed_browser) == 2:
+            raise PrototypeBrowserError("Controlled completed recheck browser refusal", rows)
+        return rows
+    async def ensure(*args):
+        return None
+    async def answer(question):
+        assert question["key"] == "prototype-approval" and rendered
+        questions.append(question["id"])
+        return "1"  # Explicit fixture human response; never product auto-approval.
+    async def failed_runtime(*args):
+        runtime.append(True)
+        raise RuntimeVerificationError([{"failure": "controlled published UI runtime failure"}])
+    async def preserve_boundary(run, boundary):
+        raise boundary
+    monkeypatch.setattr("auto_agents_2.engine.DesignCatalog.candidates", catalogue)
+    monkeypatch.setattr("auto_agents_2.engine.ResearchService.verify", sources)
+    monkeypatch.setattr("auto_agents_2.engine.inspect_prototype", prototype)
+    monkeypatch.setattr("auto_agents_2.engine.inspect_application", application)
+    monkeypatch.setattr(workflow, "_ensure_browser", ensure)
+    monkeypatch.setattr(workflow, "_wait_prerequisite", preserve_boundary)
+    monkeypatch.setattr(workflow.delivery, "runtime", failed_runtime)
+    workflow.question_handler = answer
+    with pytest.raises(AA2Error):
+        await workflow.start(requirements_text="Addition with a frontend")
+    run = workflow.store.current()["id"]
+    with workflow.store.connect() as db:
+        records = workflow.store.checkpoint_rows_db(db, run, prefix="candidate/delivery-runtime/")
+    key, record = next((key, row) for key, row in records if key.endswith("/recheck"))
+    assert record["phase"] == "failed" and record["browser_error"]
+    assert record["outcome"]["failure"]["step"] == "runtime_recheck_browser"
+    assert len(reviewed_browser) == 2 and reviewed_browser[0] != reviewed_browser[1]
+    assert len(questions) == 1 and runtime == [True]
+    calls = list(workflow.agent.calls)
+    with pytest.raises(AA2Error):
+        await workflow.start(run_id=run)
+    assert workflow.agent.calls == calls and len(reviewed_browser) == 2
+    assert workflow.store.get(run, key) == record and workflow.store.get(run, "rounds/delivery") is None
 
 
 @pytest.mark.parametrize("boundary", ["normal", "after_checks", "after_review", "after_completion"])

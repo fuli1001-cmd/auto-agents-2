@@ -623,5 +623,6 @@ reservation consumption, permit/cycle outcomes and the consumer terminal state s
 one publication CAS. Reentry consumes that terminal result and remains blocked on
 failure; it cannot silently repeat commands or escalate to a writer. Unknown checker
 completion still leaves its reservation occupied. Browser rechecks have separate
-operation identities/output directories; their additional workflow coverage remains
-outstanding. Existing prototype consent, authority, source and budget guards remain.
+operation identities/output directories. Controlled frontend workflow coverage also
+checks atomic completed-browser refusal and no replay; this does not certify a live
+browser or provider. Existing prototype consent, authority, source and budget guards remain.
