@@ -219,20 +219,33 @@ class CandidateFinal:
         work = Path(ref.source)
         data = self.candidates.record(ref)
         if not data.get("acceptance"):
+            from .candidate_final_recovery import recheck_permit, start_recheck
             commands = self.engine._candidate_checks(plan, work)
             binding = self.candidates.execution_binding(ref, commands, environment=environment.execution_binding())
             with execution_scope(binding, self.candidates):
+                recheck = start_recheck(self.engine, rid, ref, plan)
                 candidate_hash = tree_hash(work)
-                final = await self.engine._verify_final(rid, work, plan, context, result, assessment, verification_only,
-                    None, candidate_hash, environment, candidate_ref=ref,
-                    review_operation=pending.get("review_operation", "final-review"))
+                from .recovery import RecoveryNeeded
+                try:
+                    final = await self.engine._verify_final(rid, work, plan, context, result, assessment, verification_only,
+                        None, candidate_hash, environment, candidate_ref=ref,
+                        review_operation=pending.get("review_operation", "final-review"))
+                except RecoveryNeeded as exc:
+                    from .candidate_final_recovery import retain
+                    self.require_inputs(rid, integration, pending)
+                    raise RecoveryNeeded(retain(self.engine, rid, self.key, pending, ref, exc.failure)) from exc
                 self.require_inputs(rid, integration, pending)
+                if recheck_permit(self.engine, rid, ref, plan) != (
+                        {key: recheck[key] for key in ("key", "permit", "failure")} if recheck else None):
+                    raise StateConflict("Final recheck permit changed during independent verification")
                 checks = self.artifacts.put({"binding": binding.model_dump(), "checks": final["checks"]}, "candidate_formal_checks")
                 review = self.artifacts.put(self.store.get(rid, "invocation/" + pending.get("review_operation", "final-review")),
                                             "candidate_final_review")
                 self.candidates.retain_gate(ref, "formal_checks", [checks], passed=True)
                 self.candidates.retain_gate(ref, "final_review", [review], passed=True)
                 pending["final"] = final
+                if recheck:
+                    pending["final_recheck"] = recheck
                 self.store.checkpoint(rid, self.key, pending)
                 self.candidates.accept(ref, pending["metadata"])
         elif not pending.get("final"):
@@ -257,6 +270,13 @@ class CandidateFinal:
             "commit": commit, "source_hash": final["checks"][0]["source_hash"], "handoff": current["handoff_receipt"]}
         action_outcome = {"status": "verified", "commit": commit, "source_hash": delivery_binding["source_hash"], "evidence": self.key}
         action_updates = self.engine.recovery_policy.completion_updates(rid, action_permit, action_outcome)
+        if pending.get("final_recheck"):
+            from .candidate_final_recovery import completion
+            recheck_outcome = {"status": "verified", "observation": ["final", final["observation_round"]],
+                               "evidence": "verify/checks"}
+            recheck_guards, recheck_updates = completion(self.engine, rid, pending["final_recheck"], recheck_outcome)
+            guards.update(recheck_guards)
+            action_updates.update(recheck_updates)
         documentation = pending["metadata"]
         if pending["spec"]["purpose"] == "delivery_repair":
             # Retain the implementation proposal separately; document consumers

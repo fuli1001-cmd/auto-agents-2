@@ -351,6 +351,15 @@ class RecoveryController:
         return {"prototype_approval": self.engine.approvals.context(approval, actions=prototype.get("browser_actions", []))} if approval else {}
 
     async def resume(self, rid):
+        from .candidate_final_recovery import require, scope
+        active = self.store.get(rid, "recovery/active")
+        value = require(self.engine, rid, FailureRecord.model_validate(active["failure"])) if active else None
+        if value is not None:
+            with scope(self.engine, value):
+                return await self._resume(rid, final_source=value)
+        return await self._resume(rid)
+
+    async def _resume(self, rid, *, final_source=None):
         engine = self.engine
         active = self.store.get(rid, "recovery/active")
         if not active:
@@ -360,7 +369,7 @@ class RecoveryController:
         plan = parse_plan(plan_data) if plan_data else None
         integration = self.store.root / "worktrees" / rid / "integration"
         task_state = self.store.get(rid, "develop/task/" + failure.task_id, {})
-        work = Path(task_state.get("workspace", integration))
+        work = Path(final_source["candidate"]["source"] if final_source else task_state.get("workspace", integration))
         if not work.is_dir():
             work = integration
         if not work.is_dir():
@@ -538,6 +547,8 @@ class RecoveryController:
         active["decision"] = decision.model_dump()
         active["actor"] = (self.store.get(rid, active.get("permit", ""), {}) or {}).get("actor", "rule")
         self.store.checkpoint(rid, "recovery/active", active)
+        if final_source is not None and decision.action not in {"recheck", "diagnose", "blocked"}:
+            raise StateConflict("Final candidate recovery action needs its explicit owner continuation; preserve the decision and edited source")
         activated = decision.action == "plan_patch" and self.store.get(
             rid, f"plan_revision/journal/{failure.id}/{active['attempt']}", {}).get("phase") == "activated"
         retained_patch = decision.action == "plan_patch" and self.store.get(

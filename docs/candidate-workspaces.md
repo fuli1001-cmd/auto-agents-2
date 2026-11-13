@@ -62,6 +62,22 @@ remain blocked. Both original directories receive consumer holds, and their
 identities and complete source observations are checked before the new writer.
 Absence of a protocol field alone never selects this bridge.
 
+Final check and independent-review failures now retain an owned failure binding
+to the exact final candidate and its completed environment. Recovery diagnosis
+and decisions read that candidate under explicit read-only access, rather than
+using the integration checkout as evidence. A final recheck requires the matching
+unused failure/source/plan permit. Changed source, submitted answers, environment
+or permit blocks execution without another writer or counter advance.
+
+The recheck consumer, permit and cycle complete in one transaction. A failed
+observation remains unpassed; reentry without another valid permit cannot rerun
+it. Successful final publication completes those records atomically with the
+consumer result. Tests cover real failed commands, independent review refusal,
+transaction rollback and interruptions after acceptance or publication, while
+reusing the same source and completed environment. Final actions needing a new
+author or another stage owner, and a dedicated browser-failure successor, remain
+separate incomplete migration paths; they do not inherit recheck authority.
+
 Implemented components:
 
 - `candidate_workspace`: owned source directories, durable writer reservations,

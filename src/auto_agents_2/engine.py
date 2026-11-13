@@ -1194,6 +1194,12 @@ class WorkflowEngine:
 
     async def _invoke(self, stage, context, schema, workspace, rid, key, fresh=False, *, interactive_retry=True,
                       _incident_acceptance=None, workspace_access=None, _persisted_only=False):
+        from .candidate_final_recovery import access_for
+        final_access = access_for(stage, workspace, rid)
+        if final_access is not None:
+            if workspace_access not in (None, final_access):
+                raise StateConflict("Final recovery read-only invocation binding changed")
+            workspace_access = final_access
         if stage == "provider_research":
             # Refresh only at a new logical call. ProposalRecovery keeps this input frozen.
             context = {**context, "submitted_answers": self.store.submitted_answers(rid),
@@ -2500,7 +2506,7 @@ class WorkflowEngine:
         self.store.checkpoint(rid, "verify/checks", [r.model_dump() for r in evidence])
         self._replan_checks(rid, "final-checks", commands, evidence, work, environment)
         if not passed(evidence):
-            self._final_progress(rid, plan, observation_round, frontend=result.frontend)
+            self._final_progress(rid, plan, observation_round, frontend=result.frontend, complete_action=candidate_ref is None)
             raise RecoveryNeeded(check_failure(commands, evidence, step="final_checks", evidence_ref="verify/checks"))
         self._require_candidate_evidence(rid, commands, evidence, work, environment,
                                          phase="final", expected_source=candidate_hash)
@@ -2521,7 +2527,7 @@ class WorkflowEngine:
             except PrototypeBrowserError as exc:
                 visuals = self._archive_visuals(exc.results)
                 self.store.checkpoint(rid, "verify/visuals", visuals)
-                self._final_progress(rid, plan, observation_round, frontend=True, visuals=visuals)
+                self._final_progress(rid, plan, observation_round, frontend=True, visuals=visuals, complete_action=candidate_ref is None)
                 raise RecoveryNeeded(FailureRecord.create(kind="checks", component="browser", origin_id="final",
                     step="application_browser", obligations=[r.id for r in result.requirements], evidence_refs=["verify/visuals"],
                     evidence={"results": visuals, "error": str(exc)})) from exc
@@ -2551,7 +2557,7 @@ class WorkflowEngine:
         if not review.approved:
             ReviewEvidence(self.store).complete(rid, consumer_key(), [r.model_dump() for r in evidence],
                 updates={"verify/review": review.model_dump()})
-            self._final_progress(rid, plan, observation_round, frontend=result.frontend, visuals=visuals)
+            self._final_progress(rid, plan, observation_round, frontend=result.frontend, visuals=visuals, complete_action=candidate_ref is None)
             raise RecoveryNeeded(FailureRecord.create(kind="review", component="final_review", origin_id="final",
                 step="final_review", obligations=[r.id for r in result.requirements], evidence_refs=["verify/review", "verify/checks"],
                 evidence={"review": review.model_dump(), "checks": [r.model_dump() for r in evidence]}))
@@ -2851,13 +2857,15 @@ class WorkflowEngine:
                          "reports and generated outputs. This does not approve implementation semantics or "
                          "replace required browser evidence. All acceptance gates revalidate before advancing."}
 
-    def _final_progress(self, rid, plan, token, *, frontend=False, visuals=(), approved=False):
+    def _final_progress(self, rid, plan, token, *, frontend=False, visuals=(), approved=False, complete_action=True):
         observation = self.store.get(rid, "replanning/evidence/final-checks", {})
         if frontend and plan.preview:
             browser = browser_criteria(plan.preview.actions, visuals)
             observation = {**observation, "criteria": {**observation.get("criteria", {}), **browser},
                 "progress_criteria": {**observation.get("progress_criteria", observation.get("criteria", {})), **browser}}
         self.convergence.observe(rid, "final", ["final", token], observation, approved=approved)
+        if not complete_action:
+            return  # Candidate owner commits the result, permit and cycle together.
         permit = self.store.get(rid, "recovery/final-action")
         if permit:
             outcome = {"status": "verified" if approved else "unpassed", "observation": ["final", token],
