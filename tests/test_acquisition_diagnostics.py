@@ -50,7 +50,7 @@ async def test_download_timeout_identifies_operation_without_url_details(tmp_pat
     assert not list(artifacts.root.glob("*/*"))  # Partial input is not published as evidence.
 
 
-@pytest.mark.parametrize("original_addresses", [[], ["10.0.0.9"]])
+@pytest.mark.parametrize("original_addresses", [[], ["10.0.0.9"], ["198.18.0.22"], ["2001:2::22"]])
 async def test_retained_strict_public_dns_prerequisite_cannot_gain_document_fallback(
         tmp_path, monkeypatch, original_addresses):
     from test_research_document_ledger import (
@@ -129,17 +129,32 @@ async def test_unknown_incident_exits_with_a_reason_without_generic_question(tmp
     assert workflow.store.get(run["id"], "recovery/current-fault")["exception_type"] == expected
 
 
-async def test_research_download_timeout_waits_and_resumes_retained_candidate(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exhausted", [False, True])
+async def test_research_download_timeout_preserves_source_budget_and_candidate(tmp_path, monkeypatch, exhausted):
     from auto_agents_2 import research
     from auto_agents_2.models import DocumentResult, SourceEvidence
+    from auto_agents_2.research_acquisition import CONTEXT, CURRENT, WAIT, ResearchRecoveryDocument
+    from auto_agents_2.research_documents import MAX_CAUSE_ATTEMPTS
     from auto_agents_2.util import digest
 
     class ResearchAgent(CodingAgent):
         research_reviews = 0
+        recovery_authors = 0
 
         async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "provider_research":
                 self.calls.append((stage, fresh))
+                if CONTEXT in context:
+                    assert exhausted
+                    self.recovery_authors += 1
+                    actual = context[CONTEXT]
+                    return ResearchRecoveryDocument(summary="Source exhausted its download budget",
+                        document="# Research\nThe original claim remains unsupported.",
+                        acquisition_resolution={"episode_id": actual["episode_id"], "status": "blocked",
+                            "claims": [{"claim_id": row["id"], "disposition": "blocked", "source_indexes": [],
+                                        "requirement_ids": ["R1"], "reason": "No complete acquired reference supports this claim"}
+                                       for row in actual["claims"]],
+                            "missing_information": ["An independent authoritative reference for the original claim"]})
                 return DocumentResult(summary="research", document="# Research\nRetain this candidate.",
                     sources=[SourceEvidence(url="https://docs.example/reference", claim="fixture claim")])
             if context.get("review_kind") == "research":
@@ -161,14 +176,18 @@ async def test_research_download_timeout_waits_and_resumes_retained_candidate(tm
 
         async def aclose(self):
             self.closed = True
+            if not exhausted and len(streams) == MAX_CAUSE_ATTEMPTS - 1:
+                # The next successful capture also runs the real collector;
+                # its subprocess must not inherit the synthetic 20ms deadline.
+                monkeypatch.setattr(research, "ACQUISITION_TIMEOUT", 30)
 
-    stalled = True
+    stalled = exhausted
     streams = []
     requests = []
 
     def respond(request):
         requests.append(str(request.url))
-        if stalled:
+        if stalled or len(requests) < MAX_CAUSE_ATTEMPTS:
             stream = StalledStream()
             streams.append(stream)
             return httpx.Response(200, stream=stream)
@@ -186,39 +205,52 @@ async def test_research_download_timeout_waits_and_resumes_retained_candidate(tm
     questions = []
 
     async def pause(question):
+        assert exhausted
         questions.append(question)
         assert question["key"].startswith("prerequisite/")
-        assert "HTTP_PROXY/HTTPS_PROXY" in question["prompt"]
+        assert "DOCUMENT_ACQUISITION_TIMEOUT" in question["prompt"] and "network" in question["prompt"]
         raise asyncio.CancelledError()
 
     workflow.question_handler = pause
-    with pytest.raises(asyncio.CancelledError) as stopped:
+    with pytest.raises(asyncio.CancelledError):
         await workflow.start(str(request))
-    import traceback
-    assert questions, [(frame.name, frame.lineno) for frame in traceback.extract_tb(stopped.value.__traceback__)]
     rid = workflow.store.current()["id"]
     candidate = workflow.store.get(rid, "candidate/provider_research")
     clarification = workflow.store.get(rid, "clarify")
     replans = workflow.store.run(rid)["data"].get("replans", 0)
-    fault = workflow.store.get(rid, "recovery/current-fault")
-    assert fault["route"] == "human" and fault["reason_code"] == "DOCUMENT_ACQUISITION_TIMEOUT"
-    assert fault["human_requirement"]["evidence"]["source_url_hash"] == digest("https://docs.example/reference")
-    assert workflow.store.get(rid, "provider_research") is None
-    assert agent.research_reviews == 0 and all(stream.closed for stream in streams)
-
-    # An answer is not successful retrieval: the still-broken source must block again.
-    workflow.store.answer(questions[-1]["id"], "y", questions[-1]["artifact_hash"])
-    with pytest.raises(asyncio.CancelledError):
-        await workflow.start(run_id=rid)
-    assert len(questions) == 2 and questions[0]["id"] != questions[1]["id"]
-    assert len(requests) >= 2 and all(stream.closed for stream in streams)
-    assert workflow.store.get(rid, "provider_research") is None and agent.research_reviews == 0
-
-    workflow.store.answer(questions[-1]["id"], "y", questions[-1]["artifact_hash"])
-    stalled = False
-    monkeypatch.setattr(research, "ACQUISITION_TIMEOUT", 30)
-    with pytest.raises(asyncio.CancelledError):
-        await workflow.start(run_id=rid)
+    pointer = workflow.store.get(rid, CURRENT)
+    episode = workflow.store.get(rid, pointer["key"])
+    url = "https://docs.example/reference"
+    outcomes = episode["documents"][url]["outcomes"]
+    assert len(requests) == len(outcomes) == MAX_CAUSE_ATTEMPTS and all(stream.closed for stream in streams)
+    for row in outcomes[:MAX_CAUSE_ATTEMPTS if exhausted else MAX_CAUSE_ATTEMPTS - 1]:
+        assert row["failure"]["code"] == "DOCUMENT_ACQUISITION_TIMEOUT"
+        assert row["failure"]["classification"] == "network" and row["failure"]["automatic"]
+        assert row["failure"]["diagnostic"]["source_url_hash"] == digest(url)
+        assert "retrieval" not in row  # Partial response bytes are not acquired evidence.
+    assert workflow.store.get(rid, WAIT) is None
+    if exhausted:
+        original = workflow.artifacts.json(episode["original_candidate"])
+        assert original["sources"][0]["url"] == url
+        assert workflow.store.get(rid, "provider_research") is None and agent.research_reviews == 0
+        assert len(questions) == 1 and replans == agent.recovery_authors == 1
+        for repaired in (False, True):
+            workflow.store.answer(questions[-1]["id"], "y", questions[-1]["artifact_hash"])
+            if repaired:
+                stalled = False
+                monkeypatch.setattr(research, "ACQUISITION_TIMEOUT", 30)
+            with pytest.raises(asyncio.CancelledError):
+                await workflow.start(run_id=rid)
+            assert len(requests) == MAX_CAUSE_ATTEMPTS and all(stream.closed for stream in streams)
+            assert workflow.store.get(rid, pointer["key"]) == episode
+            assert workflow.store.get(rid, "candidate/provider_research") == candidate
+            assert workflow.store.get(rid, "clarify") == clarification
+            assert workflow.store.get(rid, "provider_research") is None and agent.research_reviews == 0
+            assert workflow.store.run(rid)["data"]["replans"] == replans
+            assert agent.recovery_authors == 1 and [stage for stage, _ in agent.calls].count("provider_research") == 2
+        assert len({question["id"] for question in questions}) == 3
+        return
+    assert not questions and replans == agent.recovery_authors == 0
     accepted = workflow.store.get(rid, "provider_research")
     assert accepted["verified_sources"][0]["retrieval"]["artifact"]["hash"]
     assert workflow.authority.accepted(rid, "provider_research", accepted)
@@ -360,7 +392,7 @@ async def test_special_address_refusal_remains_source_local_without_generic_repl
     assert workflow.store.pending(rid) and not workflow.config.load().research_document_authorizations
 
 
-@pytest.mark.parametrize("denied", [[], ["198.18.0.22"], ["2001:2::22"], ["10.0.0.1"]])
+@pytest.mark.parametrize("denied", [[]])
 async def test_research_dns_rejection_waits_and_rechecks_retained_candidate(tmp_path, monkeypatch, denied):
     from test_research_proxy import RecordingStream, install_network
 
@@ -456,3 +488,64 @@ async def test_research_dns_rejection_waits_and_rechecks_retained_candidate(tmp_
     assert agent.research_reviews == 1
     assert lookups == ["docs.example"] * (rejected_lookups + 1) and connections == [("93.184.216.34", 443)]
     assert stream.closed
+
+
+@pytest.mark.parametrize("address", ["198.18.0.22", "2001:2::22", "10.0.0.1"])
+async def test_new_named_https_document_keeps_unknown_mapping_and_independent_review(tmp_path, monkeypatch, address):
+    # The documented document-policy default admits these NEW connections. Old
+    # public-only observations are exercised separately above, never rewritten.
+    import ssl
+
+    from test_research_proxy import RecordingStream, install_network
+
+    from auto_agents_2 import research
+    from auto_agents_2.models import DocumentResult, SourceEvidence
+    from auto_agents_2.research_acquisition import WAIT
+
+    source_url = "https://docs.example/reference"
+    class ResearchAgent(CodingAgent):
+        research_reviews = 0
+
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+            if stage == "provider_research":
+                self.calls.append((stage, fresh))
+                return DocumentResult(summary="research", document="# Research\nExact original claim.",
+                    sources=[SourceEvidence(url=source_url, claim="fixture claim")])
+            if context.get("review_kind") == "research":
+                self.research_reviews += 1
+                row, = context["retrieved_sources"]
+                assert row["retrieval"]["artifact"]["hash"] and "complete reference" in row["excerpt"]
+            if stage == "design":
+                assert self.research_reviews == 1
+                raise asyncio.CancelledError()
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
+
+    stream = RecordingStream([b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\nContent-Type: text/plain\r\n\r\ncomplete reference"])
+    lookups, connections = install_network(monkeypatch, stream, {"docs.example": [address]})
+    transport = research.PublicHTTPTransport
+    monkeypatch.setattr(research, "PublicHTTPTransport", lambda **kwargs: transport(trust_env=False, **kwargs))
+    project = tmp_path / "project"
+    project.mkdir()
+    agent = ResearchAgent()
+    workflow = engine(project, agent)
+    async def forbidden(question):
+        pytest.fail("A new admitted named HTTPS document manufactured a prerequisite")
+    workflow.question_handler = forbidden
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(requirements_text="Add two numbers")
+    rid = workflow.store.current()["id"]
+    accepted = workflow.store.get(rid, "provider_research")
+    assert accepted and workflow.authority.accepted(rid, "provider_research", accepted)
+    pending = workflow.store.get(rid, "candidate/provider_research")
+    assert pending["integrated"] and pending["commit"] and pending["document"]["sources"][0]["url"] == source_url
+    assert workflow.store.get(rid, WAIT) is None and not workflow.store.pending(rid)
+    assert workflow.store.run(rid)["data"].get("replans", 0) == 0
+    assert [stage for stage, _ in agent.calls].count("provider_research") == agent.research_reviews == 1
+    assert not workflow.config.load().research_document_authorizations
+    assert lookups == ["docs.example"] and connections == [(address, 443)] and stream.closed
+    assert stream.tls == [("docs.example", ssl.CERT_REQUIRED, True)]
+    assert b"Host: docs.example\r\n" in b"".join(stream.writes)
+    policy = accepted["verified_sources"][0]["retrieval"]["network_policy"]["destination_policy"]
+    binding, = policy["tcp_bindings"]
+    assert binding["addresses"] == [address] and binding["classification"] == "unknown"
+    assert binding["mapping_status"] == "not established"

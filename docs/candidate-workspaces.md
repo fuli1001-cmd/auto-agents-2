@@ -216,6 +216,12 @@ Implemented components:
   review binds the complete report and retrieval set, including an empty source
   set; publication atomically completes the exact acquisition episode and stage.
   A restart reuses recorded responses and observations without reacquisition.
+  Controlled production-path tests distinguish empty DNS prerequisites from
+  special-address refusals, and new named HTTPS mapping from retained public-only
+  restrictions. Timeout tests exercise successful collection within the original
+  three-attempt cause budget and exhausted-source recovery without resetting it.
+  Generic replies do not release concrete refusals or exhausted download budgets.
+  These fixtures prove controller behavior, not live provider or network capability.
 - Review quotation views resolve owned document references through their original
   immutable source seals and file objects. Candidate reports, previous contracts
   and prototype specification criteria retain exact UTF-8 bytes and source roles.
