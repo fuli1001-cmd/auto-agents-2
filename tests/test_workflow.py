@@ -233,7 +233,7 @@ def test_interrupted_patch_application_is_idempotent(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_reviewer_rejects_test_weakening_before_any_candidate_is_applied(tmp_path):
+async def test_reviewer_rejects_test_weakening_before_any_candidate_is_applied(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     (project / "tests").mkdir()
@@ -244,17 +244,34 @@ async def test_reviewer_rejects_test_weakening_before_any_candidate_is_applied(t
 
     class MisguidedAgent(CodingAgent):
         attempts = 0
+        bad_source = None
+        bad_candidate = None
+
+        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
+            if stage == "implement" and self.attempts == 0:
+                assert access.mode == "candidate_write"
+                self.bad_source, self.bad_candidate = str(workspace), access.candidate.id
+            if operation.startswith("candidate-protection/"):
+                assert access.mode == "read_only" and access.purpose == "protection_review"
+            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh, access=access)
 
         async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "implement":
                 self.attempts += 1
-                assert (workspace / "tests/test_calc.py").read_text() == test_content
                 if self.attempts == 1:
+                    assert (workspace / "tests/test_calc.py").read_text() == test_content
                     return ImplementationResult(summary="wrong proposal", changes=[
                         Change(path="calc.py", content="def add(a,b): return 0\n"),
                         Change(path="tests/test_calc.py", content="def test_sum(): assert True\n")])
-            if operation.endswith("test-change-review") and self.attempts == 1:
-                assert fresh and not (workspace / "calc.py").exists()
+                assert str(workspace) != self.bad_source
+                assert (workspace / "tests/test_calc.py").read_text() == "def test_sum(): assert True\n"
+                assert (project / "tests/test_calc.py").read_text() == test_content
+            if operation.startswith("candidate-protection/") and self.attempts == 1:
+                assert fresh and str(workspace) == self.bad_source
+                assert (workspace / "calc.py").read_text() == "def add(a,b): return 0\n"
+                assert (workspace / "tests/test_calc.py").read_text() == "def test_sum(): assert True\n"
+                assert (project / "tests/test_calc.py").read_text() == test_content
+                assert context["candidate_protocol"] == "workspace-files-v1" and context["candidate_changes"]["delta"]
                 return authority_review(context, approved=False, summary="assertion weakened", findings=[Finding(
                     severity="blocking", location="tests/test_calc.py", description="Removes the required sum assertion",
                     evidence="proposed assert True", resolution="Preserve the existing acceptance test and fix implementation")])
@@ -262,12 +279,25 @@ async def test_reviewer_rejects_test_weakening_before_any_candidate_is_applied(t
 
     agent = MisguidedAgent()
     workflow = engine(project, agent)
+    ensure, checks = workflow.environments.ensure_candidate, workflow._checks
+    async def guarded_environment(binding, *args, **kwargs):
+        assert binding.candidate.source != agent.bad_source, "Rejected tests reached formal environment preparation"
+        return await ensure(binding, *args, **kwargs)
+    async def guarded_checks(rid, commands, work, environment, *args, **kwargs):
+        assert str(work) != agent.bad_source, "Rejected tests reached formal execution"
+        return await checks(rid, commands, work, environment, *args, **kwargs)
+    monkeypatch.setattr(workflow.environments, "ensure_candidate", guarded_environment)
+    monkeypatch.setattr(workflow, "_checks", guarded_checks)
     git(project, "add", "tests")
     git(project, "-c", "user.name=User", "-c", "user.email=user@example.test", "commit", "-m", "Existing acceptance test")
     result = await workflow.start(str(requirements))
     assert result["data"]["outcome"] == "DELIVERED" and agent.attempts == 2
     assert git(project, "show", result["data"]["delivery_commit"] + ":tests/test_calc.py").strip() == test_content.strip()
     assert Store(project).get(result["id"], "rounds/T1")["round"] == 2
+    rejected = workflow.store.get(result["id"], "workspace-candidate/" + agent.bad_candidate)
+    assert not rejected.get("execution_gate") and not rejected.get("acceptance")
+    assert not workflow.artifacts.json(rejected["protection_observation"])["approved"]
+    assert Path(agent.bad_source, "tests/test_calc.py").read_text() == "def test_sum(): assert True\n"
 
 
 @pytest.mark.asyncio
@@ -519,7 +549,7 @@ async def test_replacement_plan_rejects_new_origins_without_persisting_partial_m
             return result
 
     workflow = engine(project, ReplacementAgent())
-    rid = workflow.store.admit(str(requirements), {})["id"]
+    rid = workflow.store.admit(str(requirements), {}, original_project=project)["id"]
     workflow.store.checkpoint(rid, "task_origins", {"T1": "T1"})
     counters = {"round": 3, "stalled": 1, "failure": "previous failure"}
     workflow.store.checkpoint(rid, "rounds/T1", counters)
