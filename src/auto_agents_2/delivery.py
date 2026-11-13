@@ -44,6 +44,28 @@ class DeliveryCoordinator:
         self.store.checkpoint(rid, "delivery/journal", journal)
         self.store.update(rid, stage="deliver", delivery_phase=journal["phase"])
 
+    def clean_target(self, rid, journal):
+        from .skill_retention import FIELD, prepare
+        receipt = prepare(self.store, rid, journal)
+        if receipt is not None:
+            if journal.get(FIELD) != receipt:
+                if journal.get(FIELD):
+                    journal.setdefault("skill_retention_history", []).append(journal[FIELD])
+                journal[FIELD] = receipt
+                self.save(rid, journal)
+            return self.workspaces.clean_target(journal["target"], publication=(rid, journal))
+        return self.workspaces.clean_target(journal["target"])
+
+    def _retained_reads(self, journal):
+        from contextlib import nullcontext
+
+        from .skill_origin import observe_git
+        from .workspace import manifest_observation
+        run = (journal.get("candidate_binding") or {}).get("candidate", {}).get("run")
+        if journal.get("retained_skill_inputs") or run and self.store.get(run, "skills/policy"):
+            return manifest_observation([self.workspaces.project, Path(journal["work"])], observe_git)
+        return nullcontext()
+
     @staticmethod
     def budget_boundary(reason, setting="delivery.max_runtime_retries"):
         return ResourceBoundary(reason, action=f"处理已记录的运行故障，或明确增加 {setting}。",
@@ -51,6 +73,10 @@ class DeliveryCoordinator:
 
     def published_source(self, rid, journal):
         """Keep candidate identity separate from the actual main-directory execution identity."""
+        with self._retained_reads(journal):
+            return self._published_source(rid, journal)
+
+    def _published_source(self, rid, journal):
         current = tree_hash(self.workspaces.project)
         binding = journal.get("publication_inputs")
         if binding and binding.get("candidate") == journal["candidate"]:
@@ -87,19 +113,22 @@ class DeliveryCoordinator:
         journal = self.store.get(rid, "delivery/journal")
         if not journal:
             run = self.store.run(rid)
+            with self._retained_reads({"candidate_binding": candidate_binding, "work": str(work)}):
+                initial_hash = tree_hash(work)
             journal = {"identity_version": 2, "phase": "ready", "target": run["data"]["target_branch"],
                        "old": self.store.get(rid, "target_base", ""), "candidate": candidate,
                        "work": str(work), "plan": plan.model_dump() if plan else None,
                        "environment": {"prefix": str(environment.prefix), "fingerprint": environment.fingerprint,
                                        "resolution": environment.resolution},
                        "outcome": outcome, "reintegrations": 0, "runtime_budget_used": 0,
-                       "source_hash": tree_hash(work), "validation": self.store.get(rid, "verify/identity"),
+                       "source_hash": initial_hash, "validation": self.store.get(rid, "verify/identity"),
                        "candidate_tree": git(work, "rev-parse", f"{candidate}^{{tree}}")}
             if candidate_binding is not None:
                 journal.update(identity_version=3, candidate_binding=candidate_binding)
             self.save(rid, journal)
         while True:
-            result = await self._advance(rid, journal)
+            with self._retained_reads(journal):
+                result = await self._advance(rid, journal)
             if result is not None:
                 return result
             journal = self.store.get(rid, "delivery/journal")
@@ -149,7 +178,7 @@ class DeliveryCoordinator:
         if journal["phase"] == "repairing_runtime":
             if journal["runtime_budget_used"] >= ConfigStore(project).load().delivery.max_runtime_retries + 1:
                 raise self.budget_boundary("主目录运行重试预算已耗尽；明确增加 delivery.max_runtime_retries 后继续")
-            self.workspaces.clean_target(journal["target"])
+            self.clean_target(rid, journal)
             if self.workspaces.head(journal["target"]) != journal["old"]:
                 raise StateConflict("运行修复期间目标分支变化，请先人工核对")
             result = await self.verify(rid, journal)
@@ -157,7 +186,7 @@ class DeliveryCoordinator:
             journal.pop("runtime_failure", None)
             self.save(rid, journal, "ready")
         if journal["phase"] in {"ready", "reintegrating"}:
-            self.workspaces.clean_target(journal["target"])
+            self.clean_target(rid, journal)
             current = self.workspaces.head(journal["target"])
             if current != journal["old"] or journal["phase"] == "reintegrating":
                 if journal["phase"] != "reintegrating":
@@ -180,25 +209,28 @@ class DeliveryCoordinator:
             # Every new publication consumes the full final observation, including
             # a new candidate after a previous publication or a target-advance race.
             self.require_final_evidence(rid, journal, fresh=True)
-            policy = self.workspaces.checkout_policy(Path(journal["work"]), sorted(self.workspaces.entries(journal["candidate"])))
+            from .skill_origin import observe_git
+            observation = {"git_observer": observe_git} if journal.get("retained_skill_inputs") else {}
+            policy = self.workspaces.checkout_policy(Path(journal["work"]), sorted(self.workspaces.entries(journal["candidate"])), **observation)
             expected = self.store.get(rid, "verify/checkout_policy")
             if expected is not None and policy != expected:
                 raise StateConflict("Publication conversion policy changed after verification")
             journal["checkout_policy"] = policy
-            journal["manifest"] = self.workspaces.publication_manifest(journal["old"], journal["candidate"], Path(journal["work"]))
-            self.workspaces.check_publication_paths(journal["manifest"])
-            journal["index_before"] = git(project, "write-tree")
+            journal["manifest"] = self.workspaces.publication_manifest(journal["old"], journal["candidate"], Path(journal["work"]), **observation)
+            self.workspaces.check_publication_paths(journal["manifest"], **observation)
+            journal["index_before"] = (observe_git if observation else git)(project, "write-tree")
             journal["publication_started"] = True
             self.save(rid, journal, "publishing")
             try:
-                self.workspaces.publish(journal["target"], journal["old"], journal["candidate"])
+                self.workspaces.publish(journal["target"], journal["old"], journal["candidate"],
+                    **({"publication": (rid, journal)} if journal.get("retained_skill_inputs") else {}))
                 # Git may leave canonical-equal files untouched after an attribute change.
                 self.workspaces.recover_publication(journal)
             except AA2Error:
                 # A clean external commit won the race before Git touched our candidate.
                 current = self.workspaces.head(journal["target"])
                 if current != journal["old"] and not self.workspaces.is_ancestor(journal["candidate"], current):
-                    self.workspaces.clean_target(journal["target"])
+                    self.clean_target(rid, journal)
                     self.save(rid, journal, "ready")
                     return None
                 raise
@@ -212,7 +244,7 @@ class DeliveryCoordinator:
                 if journal["phase"] == "ready":
                     return None
             self.require_final_evidence(rid, journal)
-            self.workspaces.clean_target(journal["target"])
+            self.clean_target(rid, journal)
             if self.workspaces.head(journal["target"]) != journal["candidate"]:
                 raise StateConflict("发布后的目标提交发生变化；保留用户提交，需人工核对后继续完成环境交接")
             runtime_source = self.published_source(rid, journal)
@@ -258,7 +290,7 @@ class DeliveryCoordinator:
                 if repeated:
                     raise self.budget_boundary("同一候选和运行输入重复失败，停止自动交付并保留证据") from exc
                 return None
-            self.workspaces.clean_target(journal["target"])
+            self.clean_target(rid, journal)
             if (self.workspaces.head(journal["target"]) != journal["candidate"]
                     or self.published_source(rid, journal) != journal.get("runtime_source_hash", journal["source_hash"])):
                 raise StateConflict("运行环境准备期间源码或目标提交发生变化，保留现场")
@@ -269,6 +301,10 @@ class DeliveryCoordinator:
         return self.store.run(rid)
 
     def runtime_identity(self, journal):
+        with self._retained_reads(journal):
+            return self._runtime_identity(journal)
+
+    def _runtime_identity(self, journal):
         from .builds import generated_entry, runtime_commands, verification_commands
         from .evidence import input_identity, runtime_configuration
         from .util import contained
@@ -290,11 +326,15 @@ class DeliveryCoordinator:
         return digest(inputs)
 
     def complete_pending(self, rid, journal):
+        with self._retained_reads(journal):
+            return self._complete_pending(rid, journal)
+
+    def _complete_pending(self, rid, journal):
         from .artifacts import ArtifactStore
         from .builds import runtime_commands
         from .evidence import reusable
         from .models import CheckResult
-        self.workspaces.clean_target(journal["target"])
+        self.clean_target(rid, journal)
         prefix = Path(journal["environment"]["prefix"])
         if (self.workspaces.head(journal["target"]) != journal["candidate"]
                 or self.published_source(rid, journal) != journal.get("runtime_source_hash", journal["source_hash"])):

@@ -21,15 +21,30 @@ ORIGIN_GIT_SETTINGS = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/
                        "-c", "diff.external=", "-c", "submodule.recurse=false"]
 
 
+def _reject_filter_helpers(project):
+    configured = subprocess.run(["git", "--literal-pathspecs", "-C", str(project), *ORIGIN_GIT_SETTINGS,
+        "config", "--local", "--includes", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
+        env=git_environment(), capture_output=True, timeout=30)
+    if configured.returncode != 1:
+        raise StateConflict("skill_origin_git_filter_observation_unsupported")
+
+
 def observe_git(project, *args, **kwargs):
     """New origin observations must not execute repository-configured helpers."""
     if args and args[0] == "status":
-        configured = subprocess.run(["git", "--literal-pathspecs", "-C", str(project), *ORIGIN_GIT_SETTINGS,
-            "config", "--local", "--includes", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
-            env=git_environment(), capture_output=True, timeout=30)
-        if configured.returncode != 1:
-            raise StateConflict("skill_origin_git_filter_observation_unsupported")
+        _reject_filter_helpers(project)
     return git(project, *ORIGIN_GIT_SETTINGS, *args, **kwargs)
+
+
+def observe_git_bytes(project, *args):
+    """Keep exact blob/checkout bytes; Git's text helper strips a final newline."""
+    if "--filters" in args:
+        _reject_filter_helpers(project)
+    result = subprocess.run(["git", "--literal-pathspecs", "-C", str(project), *ORIGIN_GIT_SETTINGS, *args],
+        env=git_environment(), capture_output=True, timeout=120)
+    if result.returncode:
+        raise StateConflict("skill_origin_git_byte_observation_failed")
+    return result.stdout
 
 
 def ref_oid(project, ref):

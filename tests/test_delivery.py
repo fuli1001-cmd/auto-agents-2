@@ -96,11 +96,16 @@ async def test_ignored_collision_never_overwritten(tmp_path):
     (project / ".gitignore").write_text("calc.py\n")
     commit(project)
     (project / "calc.py").write_text("ignored user file")
-    pause_at_boundary(workflow, "检查失败")
+    pause_at_boundary(workflow, "发布路径与基线不符")
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(str(requirements))
     assert (project / "calc.py").read_text() == "ignored user file"
-    assert Store(project).current()["status"] == "PAUSED"
+    run = Store(project).current()
+    assert run["status"] == "PAUSED"
+    task = workflow.store.get(run["id"], "develop/task/T1")
+    assert task["phase"] == "accepted" and all(row["exit_code"] == 0 for row in task["checks"])
+    assert "return a + b" in git(project, "show", task["commit"] + ":calc.py")
+    assert not workflow.store.get(run["id"], "delivery/journal").get("publication_started")
 
 
 def test_tracked_excluded_files_survive_checkpoint(tmp_path):

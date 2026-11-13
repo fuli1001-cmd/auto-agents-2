@@ -27,6 +27,17 @@ PROTECTED_NAMES = {"AGENTS.md", "CLAUDE.md", "GEMINI.md", "conftest.py", "pytest
 
 
 _git_environment = ContextVar("git_environment", default=None)
+_manifest_observers = ContextVar("manifest_observers", default={})
+
+
+@contextmanager
+def manifest_observation(roots, observer):
+    """Select safe read observers only for the caller's explicit source roots."""
+    token = _manifest_observers.set({**_manifest_observers.get(), **{str(Path(root).absolute()): observer for root in roots}})
+    try:
+        yield
+    finally:
+        _manifest_observers.reset(token)
 
 
 def git_environment(env=None):
@@ -151,7 +162,8 @@ def source_manifest(root: Path, *, git_observer=None) -> dict:
     candidate = scoped_source_manifest(root)
     if candidate is not None:
         return candidate
-    paths, _ = _tree_paths(root, git_observer=git_observer)
+    observer = git_observer or _manifest_observers.get().get(str(root.absolute()))
+    paths, _ = _tree_paths(root, git_observer=observer)
     return {p: input_entry(root / p, root) for p in sorted(paths)}
 
 
@@ -941,13 +953,19 @@ class WorkspaceManager:
         conventional = [b for b in branches if b in {"main", "master"}]
         return conventional if len(conventional) == 1 else branches
 
-    def clean_target(self, branch: str, *, switch: bool = False, skill_admission=None):
+    def clean_target(self, branch: str, *, switch: bool = False, skill_admission=None, publication=None):
         from .skill_origin import observe_git
-        selected_git = observe_git if skill_admission is not None else git
+        selected_git = observe_git if skill_admission is not None or publication is not None else git
         selected_git(self.project, "check-ref-format", "--branch", branch)
         if branch.startswith("-"):
             raise StateConflict("Invalid target branch")
         admitted = {}
+        if publication is not None:
+            from .skill_retention import require
+            from .store import Store
+            if skill_admission is not None or switch or publication[1]["target"] != branch:
+                raise StateConflict("Delivery skill retention is not startup or branch-switch authority")
+            admitted = require(Store(self.project, readonly=True), publication[0], publication[1])
         if skill_admission is not None:
             from .skill_origin import require_clean_admission
             from .store import Store
@@ -972,6 +990,8 @@ class WorkspaceManager:
             selected_git(self.project, "switch", "--no-overwrite-ignore", branch)
         if skill_admission is not None:
             require_clean_admission(Store(self.project, readonly=True), run, self.project, branch, receipt)
+        if publication is not None:
+            require(Store(self.project, readonly=True), publication[0], publication[1])
 
     def committed_baseline(self, rid: str, target: str, *, skill_admission=None) -> str:
         if skill_admission is not None and skill_admission[0] != rid:
@@ -1028,8 +1048,10 @@ class WorkspaceManager:
     def bind_published_inputs(self, journal, baseline, baseline_hash, snapshot=None):
         """Prove retained main-directory inputs without changing verified source or excluding files globally."""
         work = Path(journal["work"])
-        verified = source_manifest(work)
-        current = source_manifest(self.project)
+        from .skill_origin import ORIGIN_GIT_SETTINGS, observe_git
+        observer = observe_git if journal.get("retained_skill_inputs") else None
+        verified = source_manifest(work, git_observer=observer)
+        current = source_manifest(self.project, git_observer=observer)
         if (source_manifest_hash(verified) != journal["source_hash"]
                 or git(work, "rev-parse", "HEAD") != journal["candidate"]):
             raise StateConflict("已验证候选发生变化，无法核对主目录保留输入", phase="delivery")
@@ -1041,10 +1063,12 @@ class WorkspaceManager:
             raise StateConflict("主目录存在无法归因的源码差异", phase="delivery")
         # check-ignore rejects Git's literal-pathspec magic. NUL-delimited stdin
         # supplies exact filenames without shell expansion or option parsing.
-        result = subprocess.run(["git", "-C", str(self.project), "check-ignore", "--no-index", "-z", "--stdin"],
+        result = subprocess.run(["git", "-C", str(self.project), *(ORIGIN_GIT_SETTINGS if observer else []),
+            "check-ignore", "--no-index", "-z", "--stdin"],
             input=os.fsencode("\0".join(retained) + "\0"), capture_output=True, env=git_environment(), timeout=120)
         ignored = set(os.fsdecode(result.stdout).split("\0")) if result.returncode == 0 else set()
-        if not set(retained) <= ignored:
+        skill_files = self.retained_skill_paths(journal)
+        if not set(retained) <= ignored | set(skill_files):
             raise StateConflict("主目录新增文件未通过保留输入核对", phase="delivery")
         if snapshot:
             original = snapshot["entries"]
@@ -1053,6 +1077,8 @@ class WorkspaceManager:
                       and all(original.get(path) == current[path] for path in retained))
             proof = "admission_snapshot"
         else:
+            if journal.get("retained_skill_inputs"):
+                raise StateConflict("Skill input retention requires its original startup snapshot")
             # Old runs recorded a full execution hash but no per-path snapshot.
             # Reconstruct the original baseline from immutable Git objects and
             # still-preserved inputs. Unsupported symlinks fail closed.
@@ -1073,6 +1099,8 @@ class WorkspaceManager:
             "source_paths": sorted(verified), "retained_paths": retained,
             "retained_hash": digest([(path, current[path]) for path in retained]),
             "baseline": baseline, "baseline_hash": baseline_hash, "proof": proof}
+        if journal.get("retained_skill_inputs"):
+            binding["skill_retention"] = journal["retained_skill_inputs"]
         binding["digest"] = digest(binding)
         return binding
 
@@ -1081,7 +1109,12 @@ class WorkspaceManager:
                 or binding.get("digest") != digest({key: value for key, value in binding.items() if key != "digest"})
                 or binding.get("candidate") != journal["candidate"] or binding.get("source_hash") != journal["source_hash"]):
             raise StateConflict("发布输入绑定与已验证候选不符", phase="delivery")
-        current = source_manifest(self.project)
+        if journal.get("retained_skill_inputs"):
+            if binding.get("skill_retention") != journal["retained_skill_inputs"]:
+                raise StateConflict("Published skill input preservation binding changed")
+            self.retained_skill_paths(journal)
+        from .skill_origin import observe_git
+        current = source_manifest(self.project, git_observer=observe_git if journal.get("retained_skill_inputs") else None)
         source_paths, retained = binding["source_paths"], binding["retained_paths"]
         if set(current) != set(source_paths) | set(retained) or set(source_paths) & set(retained):
             raise StateConflict("主目录输入集合发生变化，保留新增或缺失文件的现场", phase="delivery")
@@ -1097,10 +1130,10 @@ class WorkspaceManager:
             return digest(os.readlink(path).encode())
         return file_digest(path) if path.is_file() else None
 
-    def publication_manifest(self, old: str, new: str, work: Path | None = None) -> dict:
+    def publication_manifest(self, old: str, new: str, work: Path | None = None, *, git_observer=None) -> dict:
         before, after = self.entries(old), self.entries(new)
         view = work or self.project
-        self.checkout_policy(view, sorted(after))
+        self.checkout_policy(view, sorted(after), git_observer=git_observer)
         manifest = {}
         structure = {name: {"before": before.get(name), "after": after.get(name)} for name in before.keys() | after.keys()}
         for name in before.keys() | after.keys():
@@ -1108,9 +1141,13 @@ class WorkspaceManager:
             content = None
             if entry:
                 conversion = ["blob", entry["oid"]] if entry["mode"] == "120000" else ["--filters", f"{new}:{name}"]
-                content = subprocess.run(["git", "-C", str(view), "cat-file", *conversion],
-                                         capture_output=True, check=True, env=git_environment(), timeout=120).stdout
-            actual = self.publication_entry(name, structure)
+                if git_observer:
+                    from .skill_origin import observe_git_bytes
+                    content = observe_git_bytes(view, "cat-file", *conversion)
+                else:
+                    content = subprocess.run(["git", "-C", str(view), "cat-file", *conversion],
+                                             capture_output=True, check=True, env=git_environment(), timeout=120).stdout
+            actual = self.publication_entry(name, structure, git_observer=git_observer)
             before_bytes = self.raw_file_hash(self.project / name) if actual and actual != {"directory": True} else None
             after_bytes = digest(content) if content is not None else None
             if before.get(name) != entry or before_bytes != after_bytes:
@@ -1118,7 +1155,7 @@ class WorkspaceManager:
                                   "before_bytes": before_bytes, "after_bytes": after_bytes}
         return manifest
 
-    def file_entry(self, name: str):
+    def file_entry(self, name: str, *, git_observer=None):
         path = self.project / name
         # Never inspect through a symlinked parent.
         for parent in path.parents:
@@ -1136,20 +1173,24 @@ class WorkspaceManager:
             return {"directory": True}
         else:
             return None
+        if git_observer:
+            oid = git_observer(self.project, "hash-object", "--stdin",
+                              *([] if mode == "120000" else ["--path", name]), input=os.fsdecode(content))
+            return {"mode": mode, "oid": oid.strip()}
         proc = subprocess.run(["git", "-C", str(self.project), "hash-object", "--stdin",
                                *([] if mode == "120000" else ["--path", name])], input=content, capture_output=True, check=True, env=git_environment(), timeout=120)
         return {"mode": mode, "oid": proc.stdout.decode().strip()}
 
-    def check_publication_paths(self, manifest: dict):
+    def check_publication_paths(self, manifest: dict, *, git_observer=None):
         for name, images in manifest.items():
-            actual = self.publication_entry(name, manifest)
+            actual = self.publication_entry(name, manifest, git_observer=git_observer)
             if actual == {"directory": True} and images["before"] is None:
-                self._attributable_directory(name, manifest)
+                self._attributable_directory(name, manifest, git_observer=git_observer)
                 continue
             if actual != images["before"]:
                 raise StateConflict(f"发布路径与基线不符（可能含被忽略的用户文件）：{name}")
 
-    def publication_entry(self, name, manifest):
+    def publication_entry(self, name, manifest, *, git_observer=None):
         """A verified file/link ancestor can hide an absent journal descendant."""
         relative = Path(name)
         for parent in reversed(relative.parents):
@@ -1158,14 +1199,14 @@ class WorkspaceManager:
             path = self.project / parent
             if path.is_symlink() or path.is_file():
                 images = manifest.get(parent.as_posix(), {})
-                actual = self.file_entry(parent.as_posix())
+                actual = self.file_entry(parent.as_posix(), git_observer=git_observer)
                 if any(actual == images.get(phase) and images.get(phase) is not None
                        and manifest[name].get(phase) is None for phase in ("before", "after")):
                     return None
                 raise StateConflict(f"Unattributable publication parent: {name}")
-        return self.file_entry(name)
+        return self.file_entry(name, git_observer=git_observer)
 
-    def _attributable_directory(self, name, manifest, recovery=False):
+    def _attributable_directory(self, name, manifest, recovery=False, *, git_observer=None):
         path = self.project / name
         for child in path.rglob("*"):
             relative = child.relative_to(self.project).as_posix()
@@ -1173,14 +1214,15 @@ class WorkspaceManager:
                 continue
             if relative not in manifest or not recovery and manifest[relative]["after"] is not None:
                 raise StateConflict(f"Publication directory contains unrelated data: {relative}")
-            if self.file_entry(relative) not in (manifest[relative]["before"], manifest[relative]["after"] if recovery else None):
+            if self.file_entry(relative, git_observer=git_observer) not in (manifest[relative]["before"], manifest[relative]["after"] if recovery else None):
                 raise StateConflict(f"Publication directory contains modified data: {relative}")
 
     @staticmethod
-    def checkout_policy(work, paths):
+    def checkout_policy(work, paths, *, git_observer=None):
+        selected_git = git_observer or git
         records = []
         for start in range(0, len(paths), 100):
-            raw = git(work, "check-attr", "-z", "filter", "ident", "working-tree-encoding", "text", "eol", "--", *paths[start:start + 100])
+            raw = selected_git(work, "check-attr", "-z", "filter", "ident", "working-tree-encoding", "text", "eol", "--", *paths[start:start + 100])
             fields = raw.split("\0")
             for index in range(0, len(fields) - 2, 3):
                 path, attribute, value = fields[index:index + 3]
@@ -1189,7 +1231,7 @@ class WorkspaceManager:
                 records.append([path, attribute, value])
         for setting in ("core.autocrlf", "core.eol"):
             try:
-                value = git(work, "config", "--get", setting)
+                value = selected_git(work, "config", "--get", setting)
             except AA2Error:
                 value = ""
             records.append([setting, value])
@@ -1208,42 +1250,57 @@ class WorkspaceManager:
                 atomic_write(path, content, stat.S_IMODE(path.stat().st_mode))
         return policy
 
-    def publish(self, target: str, old: str, candidate: str):
-        self.clean_target(target)
+    def retained_skill_paths(self, journal):
+        if not journal.get("retained_skill_inputs"):
+            return {}
+        from .skill_retention import require
+        from .store import Store
+        run = journal.get("candidate_binding", {}).get("candidate", {}).get("run")
+        if not run:
+            raise StateConflict("Retained skill delivery lost its candidate run")
+        return require(Store(self.project, readonly=True), run, journal)
+
+    def publish(self, target: str, old: str, candidate: str, *, publication=None):
+        self.clean_target(target, **({"publication": publication} if publication is not None else {}))
         if self.head(target) != old:
             raise StateConflict("Target advanced before publication; reintegration required")
-        git(self.project, "merge", "--ff-only", "--no-overwrite-ignore", candidate)
+        from .skill_origin import observe_git
+        (observe_git if publication is not None else git)(self.project, "merge", "--ff-only", "--no-overwrite-ignore", candidate)
 
     def recover_publication(self, journal: dict):
         """Repair only journal-attributable pre/post images; never reset a user's tree."""
         target, old, new = journal["target"], journal["old"], journal["candidate"]
+        from .skill_origin import observe_git
+        selected_git = observe_git if journal.get("retained_skill_inputs") else git
+        retained_skills = self.retained_skill_paths(journal)
+        observer = selected_git if journal.get("retained_skill_inputs") else None
         current = self.head(target)
         if current not in {old, new}:
             if self.is_ancestor(new, current):
                 raise StateConflict("交付后目标分支又有新提交，请恢复交付版本或人工核对后继续；不会重置用户提交")
             raise StateConflict("发布中目标分支发生未知变化，需要人工核对")
-        if git(self.project, "symbolic-ref", "-q", "HEAD") != f"refs/heads/{target}":
+        if selected_git(self.project, "symbolic-ref", "-q", "HEAD") != f"refs/heads/{target}":
             raise StateConflict("发布恢复需要主目录位于目标分支")
-        lock = Path(git(self.project, "rev-parse", "--git-path", "index.lock"))
+        lock = Path(selected_git(self.project, "rev-parse", "--git-path", "index.lock"))
         if not lock.is_absolute():
             lock = self.project / lock
         if lock.exists():
             raise StateConflict("Git index.lock 存在，请确认没有其它 Git 进程后处理；aa2 不会删除未知锁")
-        tree = git(self.project, "write-tree")
-        empty = git(self.project, "hash-object", "-t", "tree", "--stdin", input="")
-        old_tree = git(self.project, "rev-parse", f"{old}^{{tree}}") if old else empty
-        new_tree = git(self.project, "rev-parse", f"{new}^{{tree}}")
+        tree = selected_git(self.project, "write-tree")
+        empty = selected_git(self.project, "hash-object", "-t", "tree", "--stdin", input="")
+        old_tree = selected_git(self.project, "rev-parse", f"{old}^{{tree}}") if old else empty
+        new_tree = selected_git(self.project, "rev-parse", f"{new}^{{tree}}")
         if tree not in {old_tree, new_tree}:
             raise StateConflict("发布恢复发现未知暂存区修改，保留现场等待处理")
         manifest = journal["manifest"]
         if journal.get("checkout_policy"):
-            policy = self.checkout_policy(Path(journal["work"]), sorted(self.entries(new)))
+            policy = self.checkout_policy(Path(journal["work"]), sorted(self.entries(new)), git_observer=observer)
             if policy != journal["checkout_policy"]:
                 raise StateConflict("Publication conversion policy changed during recovery")
         for name, images in manifest.items():
-            actual = self.publication_entry(name, manifest)
+            actual = self.publication_entry(name, manifest, git_observer=observer)
             if actual == {"directory": True} and (images["before"] is None or images["after"] is None):
-                self._attributable_directory(name, manifest, recovery=True)
+                self._attributable_directory(name, manifest, recovery=True, git_observer=observer)
                 continue
             if actual not in (images["before"], images["after"]):
                 raise StateConflict(f"发布恢复发现用户修改：{name}")
@@ -1251,16 +1308,16 @@ class WorkspaceManager:
             if "before_bytes" in images and raw not in (images["before_bytes"], images["after_bytes"]):
                 raise StateConflict(f"Publication recovery found changed file bytes: {name}")
         # Unchanged tracked files must remain clean; nonignored untracked files also block.
-        changed = set(git(self.project, "diff", "--name-only", "-z").split("\0")) - {""}
-        untracked = set(git(self.project, "ls-files", "--others", "--exclude-standard", "-z").split("\0")) - {""}
-        if (changed | untracked) - manifest.keys():
+        changed = set(selected_git(self.project, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z").split("\0")) - {""}
+        untracked = set(selected_git(self.project, "ls-files", "--others", "--exclude-standard", "-z").split("\0")) - {""}
+        if changed - manifest.keys() or untracked - manifest.keys() - retained_skills.keys():
             raise StateConflict("发布恢复发现无关用户修改，保留现场等待处理")
         # Remove old leaves before creating parents or replacing directories.
         ordered = sorted(manifest, key=lambda n: (manifest[n]["after"] is not None,
                                                   -len(Path(n).parts) if manifest[n]["after"] is None else len(Path(n).parts), n))
         for name in ordered:
             images = manifest[name]
-            actual = self.publication_entry(name, manifest)
+            actual = self.publication_entry(name, manifest, git_observer=observer)
             raw = self.raw_file_hash(self.project / name) if actual and actual != {"directory": True} else None
             if actual == images["after"] and ("after_bytes" not in images or raw == images["after_bytes"]):
                 continue
@@ -1281,8 +1338,12 @@ class WorkspaceManager:
                         directory.rmdir()
                     path.rmdir()
                 conversion = ["blob", after["oid"]] if after["mode"] == "120000" else ["--filters", f"{new}:{name}"]
-                content = subprocess.run(["git", "-C", str(self.project), "cat-file", *conversion],
-                                         capture_output=True, check=True, env=git_environment(), timeout=120).stdout
+                if observer:
+                    from .skill_origin import observe_git_bytes
+                    content = observe_git_bytes(self.project, "cat-file", *conversion)
+                else:
+                    content = subprocess.run(["git", "-C", str(self.project), "cat-file", *conversion],
+                                             capture_output=True, check=True, env=git_environment(), timeout=120).stdout
                 if "after_bytes" in images and digest(content) != images["after_bytes"]:
                     raise StateConflict("Checkout bytes changed during recovery")
                 if after["mode"] == "120000":
@@ -1293,6 +1354,8 @@ class WorkspaceManager:
                     if path.is_symlink():
                         path.unlink()
                     atomic_write(path, content, 0o755 if after["mode"] == "100755" else 0o644)
-        git(self.project, "read-tree", new)
-        git(self.project, "update-ref", f"refs/heads/{target}", new, current or "0" * len(new))
-        self.clean_target(target)
+        selected_git(self.project, "read-tree", new)
+        selected_git(self.project, "update-ref", f"refs/heads/{target}", new, current or "0" * len(new))
+        publication = ((journal["candidate_binding"]["candidate"]["run"], journal)
+                       if journal.get("retained_skill_inputs") else None)
+        self.clean_target(target, **({"publication": publication} if publication is not None else {}))

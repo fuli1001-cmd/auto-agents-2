@@ -599,6 +599,18 @@ journals its expected private-ref pre/postimages and verifies live source inputs
 before publishing its completion. Later user changes are preserved, never reset,
 stashed or overwritten to make an earlier input observation match.
 
-The startup untracked-member exception is not yet a final publication exemption.
-Retained-input binding and no-overlap delivery checks remain separate downstream
-integration work; initial capture alone does not authorize overwriting a host skill.
+The startup exception is not a final publication exemption. Delivery separately
+derives an owned retention receipt from frozen membership and the actual candidate
+tree. Exact untracked input files and retained directory identities must remain
+unchanged; candidate paths cannot replace them. This receipt is bound to the run,
+policy, target and publication journal, and is checked again during publication,
+Git recovery and runtime-input binding. It neither stages original skills nor
+excludes their directory globally. Unexpected members, same-byte object replacement,
+changed modes, unrelated untracked files and unowned receipts still block.
+
+The new retention path uses isolated Git observers for manifest/clean/recovery
+reads and keeps exact binary checkout bytes, including final newlines. Unsupported
+filters block; fsmonitor and hooks are disabled for these calls without changing
+repository settings. Historical publication behavior remains a separate path.
+Controlled full-workflow tests cover nonconflicting delivery, collision refusal and
+receipt/intent/Git interruption recovery. They are not native provider qualification.
