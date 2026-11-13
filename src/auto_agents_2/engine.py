@@ -810,6 +810,13 @@ class WorkflowEngine:
             record = {"pending": pending, "task": saved, "invocation": invocation,
                       "workspace": str(work), "source_hash": source,
                       "verification_contract": self._verification_contract(commands)}
+            with self.store.connect() as db:
+                original_wires = {name: self.store.checkpoint_wire_bytes_db(db, rid, slot)
+                    for name, slot in (("task", key), ("invocation", "invocation/" + key))}
+            record.update(binding={"task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
+                                   "authority": self.authority.identity(rid)},
+                original_wires={name: self.artifacts.put(wire, "legacy_operation_wire")
+                                for name, wire in original_wires.items()})
             self.store.checkpoint(rid, recovery_key, record)
             with observe_activity(self.store, rid, f"补齐构建前置并复测（{task.id}）") as activity:
                 environment = await self._environment(work, rid, plan)
@@ -823,6 +830,9 @@ class WorkflowEngine:
                     "checks": record["checks"], "recovery_key": recovery_key, "checker_version": CHECKER_VERSION,
                     "verification_contract": record["verification_contract"]}})
                 return False
+            from .legacy_source import clean_reassessment_scene
+            record["reassessment_source"] = clean_reassessment_scene(
+                self, work, git(work, "rev-parse", "HEAD"), commands, record["checks"])
             updated = {**saved, "verification_contract_version": BUILD_CONTRACT_VERSION,
                        "feedback": {**saved.get("feedback", {}), "checks": record["checks"],
                            "controller_recheck": {"previous_request": proposal, "checker_version": CHECKER_VERSION,
@@ -2854,7 +2864,12 @@ class WorkflowEngine:
             self.store.checkpoint(rid, "recovery/final-action", None)
 
     async def _task(self, rid, task, base, plan, context):
-        from .authoring import approval_reassessment, persisted_legacy_task, retained_legacy_inspection
+        from .authoring import (
+            approval_reassessment,
+            build_reassessment,
+            persisted_legacy_task,
+            retained_legacy_inspection,
+        )
         from .output_limit_recovery import Incident
         operation = "develop/task/" + task.id
         saved = self.store.get(rid, operation, {})
@@ -2871,6 +2886,9 @@ class WorkflowEngine:
                 raise incident.stop("task_entry_outside_persisted_incident")
             return await self._legacy_task(rid, task, base, plan, context)
         continuation = approval_reassessment(self, rid, task, base, plan, saved)
+        if continuation is not None:
+            return await self._candidate_task(rid, task, base, plan, context, legacy_reassessment=continuation)
+        continuation = build_reassessment(self, rid, task, base, plan, saved)
         if continuation is not None:
             return await self._candidate_task(rid, task, base, plan, context, legacy_reassessment=continuation)
         if retained_legacy_inspection(self, rid, task, plan, saved):
@@ -3549,6 +3567,11 @@ class WorkflowEngine:
         state = self.store.get(rid, state_key, {"version": 1, "revision": 1,
             "implementation": "pending", "evidence": "absent"})
         counter_key = "rounds/" + (task.origin_id or task.id)
+        retained_reassessment = legacy_reassessment or saved.get("legacy_reassessment")
+        if retained_reassessment and retained_reassessment.get("kind") == "build_prerequisite_reassessment":
+            from .authoring import build_reassessment
+            if build_reassessment(self, rid, task, base, plan, retained_reassessment["consumer"]) != retained_reassessment:
+                raise StateConflict("Historical build reassessment changed after author reservation")
         contracts = {"task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
                      "authority": digest(self.authority.identity(rid))}
         if saved.get("output_protocol") == "workspace-files-v1":
@@ -3606,14 +3629,14 @@ class WorkflowEngine:
             if legacy_reassessment is None:
                 counters = {**counters, "round": counters["round"] + 1}
             elif counters["round"] < 1:
-                raise StateConflict("Historical approval reassessment lost its already reserved task round")
+                raise StateConflict("Historical prerequisite reassessment lost its already reserved task round")
             # This checkout supplies the accepted input context only. Author output
             # is never applied here, and formal checks never execute here.
             baseline_work = self.workspaces.allocate(rid, "task-input-" + task.id + "-" + base[:12], base)
             self.resources.register(baseline_work, "worktree", rid)
             if legacy_reassessment is not None:
                 if tree_hash(baseline_work) != legacy_reassessment["source_hash"]:
-                    raise StateConflict("Historical approval reassessment has uncommitted source; preserve its original worktree")
+                    raise StateConflict("Historical prerequisite reassessment has uncommitted source; preserve its original worktree")
                 saved = {**saved, "legacy_reassessment": legacy_reassessment}
             approval = self._task_approval_context(rid, baseline_work, context)
             design = self._task_design_context(rid, baseline_work)

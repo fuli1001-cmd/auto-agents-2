@@ -3,6 +3,7 @@
 This receipt is an unaccepted input observation. It neither resumes a writer nor
 claims that unknown processes, private inputs or runtime materials are reconciled.
 """
+import os
 import stat
 from pathlib import Path
 
@@ -12,6 +13,60 @@ from .models import ImplementationResult, parse_plan
 from .safe_files import read_regular
 from .util import digest
 from .workspace import GENERATED_DIRECTORIES, git, tree_hash, validate_prepared
+
+
+def clean_reassessment_scene(engine, work, base, commands, checks):
+    """Bind an unchanged Git source and exact completed legacy checker outputs.
+
+    This narrow prerequisite adapter cannot carry unfinished source. Runtime
+    locations come from these completed commands, never global name exclusions.
+    """
+    from .builds import output_hashes
+    from .evidence import CHECKER_VERSION
+    from .models import CheckResult
+    from .verification import passed
+    results = [CheckResult.model_validate(row) for row in checks]
+    if (len(results) != len(commands) or not passed(results)
+            or any(row.checker_version != CHECKER_VERSION for row in results)
+            or any((engine.store.root / "processes").glob("*.json"))):
+        raise StateConflict("Historical prerequisite source lacks completed checker cleanup/evidence")
+    runtime = set()
+    for command, result in zip(commands, results):
+        if command.argv != result.argv or output_hashes(command, work) != result.generated_outputs:
+            raise StateConflict("Historical prerequisite output no longer matches its completed check")
+        runtime.update(command.outputs)
+        runtime.update((Path(command.cwd) / name).as_posix() for name in (".pytest_cache", "test-results"))
+    files = engine.workspaces.entries(base)
+    directories = {parent.as_posix() for path in files for parent in Path(path).parents if parent != Path(".")}
+    scene = {"root": [*directory_identity(work), stat.S_IMODE(work.stat().st_mode)], "entries": {}}
+    if scene["root"][-1] != 0o755:
+        raise StateConflict("Historical prerequisite root mode cannot be silently changed")
+    for parent, folders, names in os.walk(work, followlinks=False):
+        for name in folders + names:
+            path = Path(parent) / name
+            relative = path.relative_to(work).as_posix()
+            info = path.lstat()
+            if relative in runtime and relative not in files and relative not in directories:
+                if not stat.S_ISDIR(info.st_mode):
+                    raise StateConflict("Historical checker runtime location changed type")
+                scene["entries"][relative] = ["runtime", info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)]
+                folders.remove(name)
+            elif relative == ".git":
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise StateConflict("Historical source Git marker changed type")
+                scene["entries"][relative] = ["git", info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode),
+                                              digest(read_regular(path, 4096))]
+            elif relative in directories and stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o755:
+                scene["entries"][relative] = ["directory", 0o755]
+            elif (relative in files and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and files[relative]["mode"] in {"100644", "100755"}
+                    and stat.S_IMODE(info.st_mode) == int(files[relative]["mode"], 8) & 0o777):
+                scene["entries"][relative] = ["file", stat.S_IMODE(info.st_mode)]
+            else:
+                raise StateConflict("Historical prerequisite source has unclassified members or modes; preserve it")
+    if not files.keys() <= scene["entries"].keys() or not directories <= scene["entries"].keys():
+        raise StateConflict("Historical prerequisite source lost accepted members")
+    return scene
 
 
 def capture_task(engine, rid, task, plan, saved):

@@ -196,10 +196,13 @@ async def test_publication_failure_rolls_back_all_generated_directories(tmp_path
 
 async def blocked_workflow(tmp_path, *, failing=False, proposed_changes=False):
     class Agent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             self.calls.append((stage, fresh))
             assert context["verification_contract"]["commands"][0]["outputs"] == ["frontend/dist"]
             if stage == "implement":
+                from auto_agents_2.models import ImplementationMetadata
+                assert schema is ImplementationMetadata and fresh
+                self.author_workspace = workspace
                 assert context["feedback"]["controller_recheck"]["previous_request"]["replan_reason"] == "Build prerequisite missing"
                 return ImplementationResult(summary="Rechecked build and original tests", changes=[])
             assert stage == "review" and fresh and context["checks"][1]["tests"] == 1
@@ -238,9 +241,11 @@ async def blocked_workflow(tmp_path, *, failing=False, proposed_changes=False):
 
 
 @pytest.mark.parametrize("proposed_changes", [False, True])
-async def test_build_recovery_preserves_accepted_work_budgets_and_reviews_full_request(tmp_path, proposed_changes):
+async def test_build_recovery_preserves_accepted_work_budgets_and_reviews_full_request(tmp_path, monkeypatch, proposed_changes):
     workflow, rid, plan, base, work, pending = await blocked_workflow(tmp_path, proposed_changes=proposed_changes)
     counters = workflow.store.get(rid, "rounds/T004"), workflow.store.get(rid, "replanning/progress")
+    with workflow.store.connect() as db:
+        original_wire = workflow.store.checkpoint_wire_bytes_db(db, rid, "invocation/develop/task/T004")
     before = tree_hash(work)
     assert await workflow._refresh_legacy_build_checks(rid)
     assert workflow.store.get(rid, "replanning/pending") is None and not workflow.store.pending(rid)
@@ -250,10 +255,18 @@ async def test_build_recovery_preserves_accepted_work_budgets_and_reviews_full_r
     record = workflow.store.get(rid, "candidate/build-recovery/T004/p0")
     assert record["recovered"] and record["pending"] == pending and record["checks"][0]["generated_outputs"]
     assert bool(record["invocation"]["result"]["changes"]) == proposed_changes
+    assert workflow.artifacts.bytes(record["original_wires"]["invocation"]) == original_wire
     assert not (work / "README.md").exists()
+    def no_json_apply(*args, **kwargs):
+        raise AssertionError("New prerequisite author must directly edit its candidate")
+    monkeypatch.setattr("auto_agents_2.engine.apply_prepared", no_json_apply)
     await workflow._task(rid, plan.tasks[0], base, plan, {"specification": {}})
-    assert workflow.agent.calls == [("implement", False), ("review", True)]
-    assert workflow.store.get(rid, "develop/task/T004")["commit"]
+    assert workflow.agent.calls == [("implement", True), ("review", True)]
+    accepted = workflow.store.get(rid, "develop/task/T004")
+    assert accepted["commit"] and accepted["output_protocol"] == "workspace-files-v1"
+    assert accepted["workspace"] == str(workflow.agent.author_workspace) != str(work)
+    assert all(row["source_hash"] == accepted["source_hash"] for row in accepted["checks"])
+    assert not (work / "README.md").exists()
     assert workflow.store.get(rid, "rounds/T004") == counters[0]
 
 

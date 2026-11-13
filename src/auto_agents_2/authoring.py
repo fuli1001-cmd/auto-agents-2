@@ -178,6 +178,59 @@ def retained_legacy_inspection(engine, rid, task, plan, saved):
     return True
 
 
+def build_reassessment(engine, rid, task, base, plan, saved):
+    """Use a completed owned prerequisite refresh for one already reserved author."""
+    if saved.get("output_protocol") or "controller_recheck" not in saved.get("feedback", {}):
+        return None
+    import json
+
+    from .builds import BUILD_CONTRACT_VERSION
+    from .evidence import CHECKER_VERSION
+    from .models import ImplementationResult, parse_plan
+    from .workspace import git, tree_hash
+    generation = engine.store.run(rid)["data"].get("replans", 0)
+    key = f"candidate/build-recovery/{task.id}/p{generation}"
+    record = engine.store.get(rid, key, {})
+    previous, invocation = record.get("task", {}), record.get("invocation", {})
+    proposal = invocation.get("result", {})
+    expected = {**previous, "verification_contract_version": BUILD_CONTRACT_VERSION,
+        "feedback": {**previous.get("feedback", {}), "checks": record.get("checks"),
+            "controller_recheck": {"previous_request": proposal, "checker_version": CHECKER_VERSION,
+                                   "verification_contract": record.get("verification_contract")}}}
+    work = engine.store.root / "worktrees" / rid / f"{task.id}-p{generation}"
+    if (not record.get("recovered") or record.get("binding") != {
+            "task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
+            "authority": engine.authority.identity(rid)}
+            or saved != expected or previous.get("phase") != "implementing"
+            or any(previous.get(k) for k in ("patch", "implementation", "commit"))
+            or "output_protocol" in previous or "output_protocol" in proposal or "changes" not in proposal
+            or proposal.get("replan_stage") != "plan"
+            or record.get("pending", {}).get("generation") != generation
+            or proposal.get("replan_reason") != record["pending"].get("reason")
+            or invocation != engine.store.get(rid, "invocation/develop/task/" + task.id)
+            or record.get("workspace") != str(work) or work.is_symlink() or not work.is_dir()
+            or tree_hash(work) != record.get("source_hash") or git(work, "rev-parse", "HEAD") != base
+            or parse_plan(engine.store.get(rid, "plan")) != plan
+            or next((row for row in plan.tasks if row.id == task.id), None) != task):
+        raise StateConflict("Historical build reassessment lost its completed source/task/plan binding")
+    wires = record.get("original_wires", {})
+    if (set(wires) != {"task", "invocation"}
+            or json.loads(engine.artifacts.bytes(wires["task"])) != previous
+            or json.loads(engine.artifacts.bytes(wires["invocation"])) != invocation):
+        raise StateConflict("Historical build reassessment lost its original operation bytes")
+    ImplementationResult.model_validate(proposal)
+    commands = engine._task_commands(rid, task, work, plan)
+    if record["verification_contract"] != engine._verification_contract(commands):
+        raise StateConflict("Historical build reassessment check contract changed")
+    from .legacy_source import clean_reassessment_scene
+    if clean_reassessment_scene(engine, work, base, commands, record["checks"]) != record.get("reassessment_source"):
+        raise StateConflict("Historical build reassessment complete source scene changed")
+    return {"version": 1, "kind": "build_prerequisite_reassessment", "recovery": key,
+            "receipt_hash": digest(record), "workspace": str(work), "source_hash": record["source_hash"],
+            "original_invocation": digest(invocation), "task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
+            "consumer": saved}
+
+
 class EngineAuthorAgent:
     """Use the engine's existing context, review authority and durable invocation gates."""
     def __init__(self, engine):

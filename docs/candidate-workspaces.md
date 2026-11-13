@@ -181,6 +181,17 @@ Implemented components:
   or root identity block continuation. A merge conflict returns to recovery before
   another round or author. This does not authorize a new legacy JSON proposal or
   complete the separate historical conflict-to-direct-author adapter.
+- A legacy build-prerequisite refresh can retain its original pending request and
+  reserved implementation round while moving the next author to direct editing.
+  Newly completed refresh receipts bind the current task, plan, authority, source,
+  original checkpoint bytes and full check contract. The old source must still
+  match the accepted Git input, including members, directory and file modes and
+  root/Git-marker identity. Only exact completed command outputs and the existing
+  verifier's per-command runtime directories are classified as runtime material;
+  undeclared directories and source changes block the adapter. The new candidate
+  executes every formal check again on its own authored source. PREPARED reentry
+  rechecks the original receipt; it neither repeats the author nor resets rounds.
+  Older completed receipts without these bindings remain unsupported.
 - Recording correction can use its existing verified capture admission and completed
   diagnosis as historical input provenance without inventing a JSON author. The
   admission owner, observation, diagnosis and restricted permit remain bound.
