@@ -173,7 +173,7 @@ class CandidateFinal:
             raise StateConflict("Final candidate installed environment changed")
         return environment
 
-    async def browser(self, rid, ref, preview, environment):
+    async def browser(self, rid, ref, preview, environment, *, operation=None):
         from .diagnostics import references
         from .engine import inspect_application
         from .errors import PrototypeBrowserError
@@ -181,6 +181,11 @@ class CandidateFinal:
         identity = digest([ref.model_dump(), preview.model_dump(), environment.execution_binding(),
                            self.engine.delivery.application_browser_version()])
         key = "candidate-final-browser/" + ref.id
+        output = self.store.root / "visuals" / rid / "implemented" / ref.id
+        if operation is not None:
+            identity = digest([identity, operation])
+            key += "/" + digest(operation)
+            output = output / digest(operation)
         saved = self.store.get(rid, key)
         if saved is not None:
             if saved.get("identity") != identity or saved.get("phase") != "completed":
@@ -195,7 +200,7 @@ class CandidateFinal:
         error = ""
         try:
             results = await inspect_application(preview, Path(ref.source),
-                self.store.root / "visuals" / rid / "implemented" / ref.id, environment,
+                output, environment,
                 self.engine.sandbox, self.store.root)
         except PrototypeBrowserError as exc:
             results, error = exc.results, str(exc)

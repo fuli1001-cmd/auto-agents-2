@@ -614,3 +614,14 @@ filters block; fsmonitor and hooks are disabled for these calls without changing
 repository settings. Historical publication behavior remains a separate path.
 Controlled full-workflow tests cover nonconflicting delivery, collision refusal and
 receipt/intent/Git interruption recovery. They are not native provider qualification.
+
+Published runtime rechecks now consume a normal source-bound inspection permit on
+the original accepted candidate. They reuse its completed environment, run a new
+operation-bound check batch and request an independent read-only review. No author,
+source copy, reinstall or new Git commit is needed. Check/review refusal records,
+reservation consumption, permit/cycle outcomes and the consumer terminal state share
+one publication CAS. Reentry consumes that terminal result and remains blocked on
+failure; it cannot silently repeat commands or escalate to a writer. Unknown checker
+completion still leaves its reservation occupied. Browser rechecks have separate
+operation identities/output directories; their additional workflow coverage remains
+outstanding. Existing prototype consent, authority, source and budget guards remain.

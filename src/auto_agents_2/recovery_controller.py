@@ -260,7 +260,7 @@ class RecoveryController:
         if tree_hash(work) != evidence_source:
             raise StateConflict("Delivery recovery evidence source changed before dispatch; preserve the candidate")
         journal = self.store.get(rid, "delivery/journal", {}) or {}
-        if published and journal.get("identity_version") == 3 and decision.action == "repair" and permit is None:
+        if published and journal.get("identity_version") == 3 and decision.action in {"repair", "recheck"} and permit is None:
             # Version 3 keeps the existing selected action and budgets, but its
             # direct writer must carry the normal source-bound authorization.
             active_key = "recovery/published-delivery-policy/" + observation
@@ -273,11 +273,12 @@ class RecoveryController:
                 self.store.checkpoint(rid, active_key, active)
             diagnosed = bool(saved and saved.get("round"))
             assessment = self._diagnosis_assessment(failure, decision)[1] if diagnosed else None
+            selected_action = decision.action
             decision, permit = await policy.authorize(rid, failure, active, work, None, decision,
-                operation="published-delivery-repair", candidates={"repair": decision},
+                operation="published-delivery-" + selected_action, candidates={selected_action: decision},
                 established=diagnosed, diagnosis_assessment=assessment)
-            if decision.action != "repair":
-                raise StateConflict("Published recovery did not authorize the requested source repair")
+            if decision.action != selected_action:
+                raise StateConflict("Published recovery did not authorize the requested scoped action")
         updates = {key: {"failure": failure.model_dump(), "decision": decision.model_dump(),
                          "evidence_source_hash": evidence_source, "permit": permit}}
         if decision.action == "recheck":

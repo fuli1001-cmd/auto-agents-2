@@ -204,6 +204,9 @@ class CandidateDelivery:
         parent_data = self.candidates.record(parent)
         with source_identity_scope(parent, parent_data["spec"]["sensitive_paths"], parent_data["placeholders"]):
             source_hash = tree_hash(Path(parent.source))
+            if pending.get("recheck"):
+                from .candidate_runtime_recheck import complete
+                return await complete(self, rid, journal, key, pending, parent, plan, scopes, feedback)
             if not pending.get("repair"):
                 if (journal.get("publication_started") and self.store.get(rid, "rounds/delivery", {"round": 0})["round"]
                         >= self.engine.config.load().execution.max_rounds):
@@ -211,6 +214,9 @@ class CandidateDelivery:
                         condition="发布后修复预算已明确增加，原候选和历史消耗仍可核对。", phase="runtime")
                 action = await self.engine.recovery.delivery_decision(rid, Path(parent.source), feedback, scopes,
                     observation=digest([key, feedback]))
+                if action == "recheck" and merge is None:
+                    from .candidate_runtime_recheck import complete
+                    return await complete(self, rid, journal, key, pending, parent, plan, scopes, feedback)
                 if action != "repair":
                     raise StateConflict("A retained merge conflict requires scoped repair; inspection cannot resolve it")
                 permit_key = self.store.get(rid, "recovery/delivery-action")
