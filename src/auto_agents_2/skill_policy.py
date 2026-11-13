@@ -29,7 +29,7 @@ class SkillPackage(Record):
 
 
 class TaskSkillPolicy(Record):
-    version: Literal[1] = 1
+    version: Literal[1, 2] = 1
     mode: Literal["freeze_existing"] = "freeze_existing"
     run: str
     request: str
@@ -39,6 +39,8 @@ class TaskSkillPolicy(Record):
     authority: dict
     sensitive_paths: list[str]
     packages: list[SkillPackage]
+    external_descriptor: dict | None = None
+    external_roots: list[dict] = []
     promotion: Literal["next_run_only"] = "next_run_only"
     qualification: Literal["content_identity_only"] = "content_identity_only"
 
@@ -55,6 +57,24 @@ class SkillPolicyService:
         self.store = store
         self.artifacts = ArtifactStore(store.root, readonly=store.readonly)
         self.workspaces = WorkspaceManager(store.root.parent)
+
+    def bind_external_domains(self, run, descriptor):
+        from .codex_skill_domains import require_descriptor
+        require_descriptor(descriptor)
+        receipt = self.artifacts.put(descriptor, "skill_discovery_inputs")
+        key = "skills/external-domain-inputs"
+        conflict = False
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = self.store.checkpoint_get_db(db, run, key)
+            if previous not in (None, receipt) or previous is None and self.store.checkpoint_get_db(db, run, "skills/policy"):
+                self.store._put(db, run, "skills/external-domain-conflicts/" + receipt["hash"], receipt)
+                conflict = True
+            else:
+                self.store._put(db, run, key, receipt)
+        if conflict:
+            raise StateConflict("External discovery inputs cannot replace or extend a frozen run")
+        return receipt
 
     def bind_origin(self, run, project, baseline, *, boundary_key, sensitive_paths=()):
         """Retain v1 binding semantics; normal startup uses bind_observed_origin."""
@@ -166,10 +186,14 @@ class SkillPolicyService:
             entries=entries, tree_hash=digest(content), dependencies=dependencies, membership=membership)
 
     def freeze_once(self, run, baseline, provider_bindings, authority, *, origin_worktree_ref,
-                    package_paths, sensitive_paths=(), guards=None, dependencies=None):
+                    package_paths, sensitive_paths=(), guards=None, dependencies=None, external_descriptor=None):
         guards = guards or {}
-        request = digest([run, baseline, provider_bindings, authority, origin_worktree_ref,
-                          package_paths, list(sensitive_paths), guards, dependencies or {}])
+        bound_external = self.store.get(run, "skills/external-domain-inputs")
+        if bound_external != external_descriptor:
+            raise StateConflict("Frozen policy must include its exact bound external discovery inputs")
+        inputs = [run, baseline, provider_bindings, authority, origin_worktree_ref,
+                  package_paths, list(sensitive_paths), guards, dependencies or {}]
+        request = digest(inputs if external_descriptor is None else [*inputs, external_descriptor])
         key = "skills/admission/" + request
         current = self.store.get(run, "skills/policy")
         if current is not None:
@@ -178,6 +202,13 @@ class SkillPolicyService:
                 raise StateConflict("skill_policy_already_frozen_from_different_inputs")
             return current
         origin = self._origin(run, origin_worktree_ref, baseline, sensitive_paths)
+        external_roots = []
+        if external_descriptor is not None:
+            from .skill_external_inputs import selected_roots
+            external_roots = selected_roots(self.artifacts.json(external_descriptor), origin, sensitive_paths)
+            if self.store.get(run, "skills/external-domain-inputs") != external_descriptor:
+                raise StateConflict("External discovery inputs lack their exact run binding")
+            guards = {**guards, "skills/external-domain-inputs": external_descriptor}
         if origin["version"] == 2:
             domain = origin["entry"].get("repo_domain")
             expected_paths = ([path for row in domain["roots"] for path in row["observation"]["package_paths"]]
@@ -194,8 +225,13 @@ class SkillPolicyService:
         existing = self.store.reserve_skill_admission(run, key, intent, input_guards)
         if existing.get("phase") == "captured":
             policy_ref = existing["policy"]
-            self.require_policy(run, policy_ref, published=False)
+            policy = self.require_policy(run, policy_ref, published=False)
             self._origin(run, origin_worktree_ref, baseline, sensitive_paths)
+            if policy.external_descriptor is not None:
+                from .skill_external_inputs import require_unchanged
+                descriptor = self.artifacts.json(policy.external_descriptor)
+                for root in policy.external_roots:
+                    require_unchanged(descriptor, root)
             return self.store.publish_skill_policy(run, key, existing, policy_ref, input_guards)
         if existing != intent:
             raise StateConflict("skill_admission_outcome_unknown: no recapture")
@@ -222,6 +258,14 @@ class SkillPolicyService:
             packages = [self._capture(origin, relative, (dependencies or {}).get(relative, {"status": "unknown"}),
                                       artifacts=SimpleNamespace(put_stream=retain_object))
                         for relative in package_paths]
+            captured_roots = []
+            if external_descriptor is not None:
+                from .skill_external_inputs import observe, require_unchanged
+                descriptor = self.artifacts.json(external_descriptor)
+                captured_roots = [observe(descriptor, root, artifacts=SimpleNamespace(put_stream=retain_object),
+                                          sensitive_paths=sensitive_paths) for root in external_roots]
+                for root in captured_roots:
+                    require_unchanged(descriptor, root)
             for package in packages:
                 observed = collect(Path(origin["project"]) / package.logical_path,
                     expected_root=package.root_identity, sensitive_paths=sensitive_paths,
@@ -229,9 +273,11 @@ class SkillPolicyService:
                 if _shape(observed) != _shape(package.entries):
                     raise StateConflict("skill_package_changed_before_publication")
             self._origin(run, origin_worktree_ref, baseline, sensitive_paths)
-            policy = TaskSkillPolicy(run=run, request=request, baseline=baseline,
+            policy = TaskSkillPolicy(version=2 if external_descriptor is not None else 1,
+                run=run, request=request, baseline=baseline,
                 origin_worktree_ref=origin_worktree_ref, provider_bindings=provider_bindings,
-                authority=authority, sensitive_paths=list(sensitive_paths), packages=packages)
+                authority=authority, sensitive_paths=list(sensitive_paths), packages=packages,
+                external_descriptor=external_descriptor, external_roots=captured_roots)
             policy_ref = self.artifacts.put(policy.model_dump(), "task_skill_policy")
             captured = {**intent, "phase": "captured", "policy": policy_ref}
             self.store.transition_skill_admission(run, key, capturing, captured)
@@ -246,6 +292,19 @@ class SkillPolicyService:
         policy = TaskSkillPolicy.model_validate(self.artifacts.json(policy_ref))
         if policy.run != run:
             raise StateConflict("skill_policy_wrong_owner")
+        if policy.external_descriptor is not None:
+            from .skill_external_inputs import require_objects, selected_roots
+            descriptor = self.artifacts.json(policy.external_descriptor)
+            expected = selected_roots(descriptor, self.artifacts.json(policy.origin_worktree_ref), policy.sensitive_paths)
+            if (policy.version != 2 or self.store.get(run, "skills/external-domain-inputs") != policy.external_descriptor
+                    or [row["root"] for row in policy.external_roots] != expected):
+                raise StateConflict("Frozen external root set lost its original run inputs")
+            for root in policy.external_roots:
+                if root["descriptor_identity"] != digest(descriptor):
+                    raise StateConflict("Frozen external root belongs to another discovery descriptor")
+                require_objects(self.artifacts, root)
+        elif policy.version != 1 or policy.external_roots:
+            raise StateConflict("Skill policy has unbound external roots")
         for package in policy.packages:
             for entry in package.entries.values():
                 if entry["kind"] == "file":

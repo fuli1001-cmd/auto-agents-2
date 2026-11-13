@@ -640,6 +640,22 @@ It reads no HOME or configuration itself and remains a declared-input contract;
 actual invocation inputs, complete content freezing, native cache behavior and
 each provider's permissions still need independent qualification.
 
+Explicit User/System/Admin layer roots can now join the original run admission
+transaction. Their full trees, member identities and absent-root ancestor
+bindings are captured without following links; protected material paths and
+unknown runtime origins are not filtered into partial packages. The system
+marker is archived with the complete tree, while its native embedded-fingerprint
+match remains unproven. Only the exact public native skill root is read; this
+does not change the general `.codex` source restriction or expose private siblings.
+
+External inputs are fixed before capture and cannot be omitted, replaced or added
+after the run policy is frozen. An interrupted capture retains its occupancy and
+objects; replay of a frozen policy uses archived content without rereading HOME.
+Plugin/extraRoots and project configuration roots still need their own supported
+adapters; their presence blocks a partial full-domain policy. External-root
+projection remains explicitly unavailable until its registered mount path is
+implemented and verified. These content/CAS tests grant no provider capability.
+
 This is an incomplete implementation milestone. Complete provider discovery,
 native restrictions on mapped paths, normal provider
 permission dispatch and resource retirement still require integration and capability

@@ -116,3 +116,14 @@ def describe(*, layers, home, home_identity, codex_home, plugins, extra_roots,
         "pending_proofs": ["actual_invocation_layer_stack_and_HOME", "complete_plugin_upstream_manifests",
             "extraRoots_mutation_closure", "all_root_content_and_absence_freeze", "native_discovery_and_cache",
             "system_installation_lifecycle", "native_permissions_and_tools"]}
+
+
+def require_descriptor(value):
+    invocation = value.get("invocation", {})
+    try:
+        expected = describe(layers=value["layers"], plugins=value["plugins"], extra_roots=value["extra_roots"], **invocation)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise StateConflict("Codex skill descriptor is incomplete") from exc
+    if value != expected:
+        raise StateConflict("Codex skill descriptor differs from its explicit discovery inputs")
+    return value

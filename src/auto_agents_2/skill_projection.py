@@ -202,6 +202,9 @@ def prepare_projection(candidates, access):
         raise StateConflict("skill_projection_requires_candidate")
     ref = access.candidate
     data = candidates.record(ref)
+    policy = SkillPolicyService(candidates.store).require_policy(ref.run, data["skill_policy_ref"])
+    if policy.external_roots:
+        raise StateConflict("External skill roots require their complete registered projection before provider construction")
     from .skill_candidates import require_binding
     binding = require_binding(candidates, ref, data)
     if binding is None:
