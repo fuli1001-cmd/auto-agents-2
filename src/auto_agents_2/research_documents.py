@@ -252,7 +252,7 @@ class ResearchDocumentLedger:
         for url in record["documents"]:
             for outcome in self.entry(record, url, allow_pending=True)["outcomes"]:
                 failures = [row for row in self.failures(outcome)
-                            if row["classification"] in {"security", "permission"} and not prerequisite_boundary(row)]
+                            if row["classification"] in {"security", "permission"} and not shared_boundary(row)]
                 if not failures:
                     continue
                 hosts = {urlsplit(url).hostname}

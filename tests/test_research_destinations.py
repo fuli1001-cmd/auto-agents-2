@@ -538,7 +538,7 @@ def test_old_remote_refusal_is_not_reinterpreted_as_a_new_local_scope_gap():
         {"origin": "https://docs.example.test:8443", "path_prefix": "/reference"}]) is None
 
 
-async def blocked_grant_workflow(tmp_path, monkeypatch, *, still_blocked=False):
+async def blocked_grant_workflow(tmp_path, monkeypatch, *, still_blocked=False, public_prerequisite=False):
     from authority_review_fixtures import authority_review
     from test_decisions import ApprovingAgent
     from test_workflow import engine
@@ -599,8 +599,9 @@ async def blocked_grant_workflow(tmp_path, monkeypatch, *, still_blocked=False):
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(str(request))
     rid = workflow.store.current()["id"]
-    assert agent.authors == 2 and agent.reviews == 0 and connections == [] and questions
-    assert workflow.store.run(rid)["data"]["replans"] == 1
+    assert agent.authors == (1 if public_prerequisite else 2)
+    assert agent.reviews == 0 and connections == [] and questions
+    assert workflow.store.run(rid)["data"]["replans"] == (0 if public_prerequisite else 1)
     return workflow, agent, rid, connections, questions
 
 
@@ -707,8 +708,8 @@ async def test_matching_grant_does_not_reset_later_timeout_budget(tmp_path, monk
     assert len(calls) == MAX_CAUSE_ATTEMPTS
 
 
-@pytest.mark.parametrize("defect", ["missing_proof", "old_remote"])
-async def test_exact_owner_grant_does_not_reenter_unproven_or_old_remote_observation(tmp_path, monkeypatch, defect):
+@pytest.mark.parametrize("defect", ["missing_proof", "old_public_prerequisite"])
+async def test_exact_owner_grant_does_not_reenter_unproven_or_old_observation(tmp_path, monkeypatch, defect):
     from auto_agents_2.errors import ResearchDestinationRejected
     from auto_agents_2.research_acquisition import ResearchAcquisitionRecovery
     if defect == "missing_proof":
@@ -725,9 +726,26 @@ async def test_exact_owner_grant_does_not_reenter_unproven_or_old_remote_observa
                                   target_connection_dispatched=False, policy_version=1)
             raise error
         monkeypatch.setattr(ResearchDestinationPolicy, "admit_addresses", old)
-    workflow, agent, rid, connections, _ = await blocked_grant_workflow(tmp_path, monkeypatch)
+    workflow, agent, rid, connections, _ = await blocked_grant_workflow(
+        tmp_path, monkeypatch, public_prerequisite=defect == "old_public_prerequisite")
+    from auto_agents_2.research_acquisition import CURRENT, WAIT
+    wait = workflow.store.get(rid, WAIT)
+    pointer = workflow.store.get(rid, CURRENT)
+    original = workflow.store.get(rid, pointer["key"])
     owner_grants(workflow, [{"origin": "https://docs.example.test:8443", "path_prefix": "/private"}])
     recovery = ResearchAcquisitionRecovery(workflow)
+    if defect == "old_public_prerequisite":
+        # This typed old observation is local DNS admission, not an HTTP refusal.
+        # A document scope grant cannot consume its exact prerequisite answer.
+        from auto_agents_2.faults import HumanIntervention
+        assert wait
+        with pytest.raises(HumanIntervention):
+            recovery.prepare(rid)
+        assert workflow.store.get(rid, WAIT) == wait and workflow.store.get(rid, pointer["key"]) == original
+        assert agent.authors == 1 and workflow.store.run(rid)["data"]["replans"] == 0 and connections == []
+        assert workflow.store.get(rid, "provider_research") is None
+        assert not original.get("document_grant_rechecks")
+        return
     assert recovery.prepare(rid) is None
     assert not recovery.active(rid).get("document_grant_rechecks")
     assert agent.authors == 2 and workflow.store.run(rid)["data"]["replans"] == 1 and connections == []

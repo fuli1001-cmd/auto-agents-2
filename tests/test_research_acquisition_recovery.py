@@ -251,7 +251,9 @@ async def test_no_progress_or_missing_information_stops_with_evidence(tmp_path, 
     record = ResearchAcquisitionRecovery(workflow).active(rid)
     assert len(record["attempts"]) == (2 if mode == "repeat" else 1)
     assert questions and "Claims requiring resolution" in questions[-1]["prompt"]
-    assert URL in questions[-1]["prompt"] and "Observed attempts" in questions[-1]["prompt"]
+    assert "docs.example.test [" + digest(URL)[:12] + "]" in questions[-1]["prompt"]
+    assert URL not in questions[-1]["prompt"] and "Observed attempts" in questions[-1]["prompt"]
+    assert record["attempts"][0]["observations"][0]["url"] == URL
     if mode == "blocked":
         assert "Authoritative statement" in questions[-1]["prompt"]
 
