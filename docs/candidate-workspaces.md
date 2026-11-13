@@ -94,6 +94,17 @@ preservation receipt and never become candidate source. Only an already persiste
 old no-change review operation may use its historical checkout path; loss of a new
 candidate consumer cannot select that compatibility branch or allocate a replacement.
 
+An approved plan may rename an unfinished task while preserving its origin and
+every other task-contract field. This bounded continuation requires the completed
+plan activation/handoff, exact retained task snapshot and history, and the existing
+unused follow-up repair permit. It does not manufacture an authorization or reset
+the origin's rounds. The retained candidate receives a complete precheck before
+private merging; deletion preimages, scope, types, modes and unsupported empty
+directories cannot be laundered through a Git snapshot. The old source remains
+unchanged. A completed merge receipt can be reconciled after interruption; an
+unknown merge cannot be repeated. Other task-contract transitions still require
+their explicit owning continuation rather than this exact-rename exception.
+
 Implemented components:
 
 - `candidate_workspace`: owned source directories, durable writer reservations,

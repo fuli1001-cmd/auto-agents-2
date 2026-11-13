@@ -3604,9 +3604,13 @@ class WorkflowEngine:
         skill_policy = self.store.get(rid, "skills/policy")
         if skill_policy is not None:
             contracts["task_skill_policy"] = skill_policy["hash"]
+        if saved.get("plan_successor"):
+            from .plan_task_successor import require
+            require(self, rid, task, base, plan, saved)
         if saved.get("output_protocol") == "workspace-files-v1":
             if saved["contracts"] != contracts:
-                raise StateConflict("Candidate task baseline or authority changed; retain its source and evidence for reconciliation")
+                from .plan_task_successor import prepare
+                saved = prepare(self, rid, task, base, plan, saved, contracts)
             if saved.get("candidate_recheck") and not saved.get("commit"):
                 from .task_rechecks import require_recheck
                 require_recheck(self, rid, task, saved, base)
@@ -3640,6 +3644,7 @@ class WorkflowEngine:
             self.store.checkpoint(rid, "candidate/task-history/" + task.id + "/" + digest(saved), saved)
             parent = saved.get("candidate")
             saved = {"parent_candidate": parent, "previous_evidence": saved,
+                     **({"plan_successor": saved["plan_successor"]} if saved.get("plan_successor") else {}),
                      **({"baseline_initialization": saved["baseline_initialization"]} if saved.get("baseline_initialization") else {}),
                      "feedback": {**selected_feedback(saved), **{k: saved[k] for k in
                          ("checks", "review", "environment_error", "candidate_error") if k in saved}},
