@@ -570,3 +570,14 @@ formal observations, invokes a fresh read-only review, and publishes the verdict
 with source, authority, journal and budget guards. A crash after the review can
 reuse that exact recorded response; concurrent changes cannot publish its verdict.
 Historical v1/v2 delivery journals retain their existing checkout/hash interpretation.
+
+Original-worktree admission has a separate Git consumer contract. It binds the
+explicit project root, selected/current HEAD, branch and original index identity.
+Only exact regular-file members of a complete frozen package that were absent
+from both baseline and original index may pass the untracked-file check. Ordinary
+untracked files, tracked edits, staging, conflicts and source drift still block.
+The consumer does not stage package contents or change ignore rules. Its baseline
+ref update uses a fixed preimage and refuses a third ref postimage. This currently
+supports an already selected branch; branch-transition and initial engine admission
+still require integration. Input snapshot consistency does not assert that all
+external writers have stopped, nor authorize overwriting their later changes.
