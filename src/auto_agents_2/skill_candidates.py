@@ -22,9 +22,9 @@ def policy_for(candidates, spec):
     return ref
 
 
-def reserve_candidate(candidates, spec, commit, parent, initialization, cid):
+def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edit_authority=None):
     key = "skills/candidate-slot/" + digest([spec.model_dump(), commit,
-        parent.model_dump() if parent else None, initialization])
+        parent.model_dump() if parent else None, initialization, edit_authority])
     value = {"version": 1, "candidate": cid, "spec": spec.model_dump(), "commit": commit}
     with candidates.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -35,10 +35,14 @@ def reserve_candidate(candidates, spec, commit, parent, initialization, cid):
     return cid, True
 
 
-def prepare_anchors(candidates, spec, source, cid, policy_ref):
+def prepare_anchors(candidates, spec, source, cid, policy_ref, *, directories=()):
     """First bounded discovery domain. Other provider roots await their adapter."""
     anchors = []
-    for relative in (".agents", ".agents/skills"):
+    paths = {".agents", ".agents/skills"}
+    for directory in directories:
+        path = Path(canonical(directory))
+        paths.update(parent.as_posix() for parent in (path, *path.parents) if parent != Path("."))
+    for relative in sorted(paths, key=lambda path: (len(Path(path).parts), path)):
         path = source / canonical(relative)
         key = "skills/anchor/" + cid + "/" + digest(relative)
         if candidates.store.get(spec.run, key) is not None:
@@ -88,7 +92,7 @@ def verify_anchors(candidates, ref, data):
     return result
 
 
-def bind_candidate(candidates, spec, ref, policy_ref, anchors, entries):
+def bind_candidate(candidates, spec, ref, policy_ref, anchors, entries, edit_authority=None):
     policy = SkillPolicyService(candidates.store).require_policy(spec.run, policy_ref)
     value = {"version": 1, "run": spec.run, "task": spec.task, "origin": spec.origin,
         "operation": spec.operation, "generation": spec.generation, "candidate": ref.model_dump(),
@@ -98,6 +102,10 @@ def bind_candidate(candidates, spec, ref, policy_ref, anchors, entries):
             "presence": "present" if package.logical_path in entries else "absent",
             "members": {name: (package.logical_path + "/" + name) in entries for name in package.entries}}
             for package in policy.packages}}
+    if edit_authority is not None:
+        from .skill_development import source_entries
+        value.update(source_entries(candidates, spec, ref, policy_ref, edit_authority))
+        value["edit_authority"] = edit_authority
     return candidates.artifacts.put(value, "candidate_skill_binding")
 
 
@@ -119,4 +127,6 @@ def require_binding(candidates, ref, data):
             or binding.get("anchors") != data.get("mount_anchors")):
         raise StateConflict("skill_candidate_binding_changed")
     verify_anchors(candidates, ref, data)
+    from .skill_development import verify_entries
+    verify_entries(ref, binding)
     return binding

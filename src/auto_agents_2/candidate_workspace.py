@@ -480,11 +480,18 @@ class CandidateWorkspace:
             raise StateConflict("Controller baseline observation changed; no author cleanup may be invented")
         return observation
 
-    def create(self, spec: CandidateSpec, commit: str, *, parent: CandidateRef | None = None, initialization=None):
+    def create(self, spec: CandidateSpec, commit: str, *, parent: CandidateRef | None = None, initialization=None,
+               edit_authority=None):
         """Materialize a baseline before dispatch. Never apply a response to a checkout."""
         from .skill_candidates import bind_candidate, policy_for, prepare_anchors, reserve_candidate
         from .workspace import CandidateGit
         skill_policy = policy_for(self, spec)
+        development = None
+        if edit_authority is not None:
+            from .skill_development import require_authority
+            if skill_policy is None:
+                raise StateConflict("skill_development_requires_run_policy")
+            development = require_authority(self, spec, skill_policy, edit_authority)
         if not spec.run or Path(spec.run).name != spec.run or spec.run in {".", ".."}:
             raise PolicyViolation("Invalid candidate run")
         if initialization is not None:
@@ -505,7 +512,7 @@ class CandidateWorkspace:
                 accepted_parent = True
         cid = identifier("candidate")
         if skill_policy is not None:
-            cid, new = reserve_candidate(self, spec, commit, parent, initialization, cid)
+            cid, new = reserve_candidate(self, spec, commit, parent, initialization, cid, edit_authority)
             if not new:
                 retained = self.store.get(spec.run, self._key(cid), {})
                 if retained.get("status") != "PREPARED" or not retained.get("ref"):
@@ -600,7 +607,8 @@ class CandidateWorkspace:
         if skill_policy is not None:
             if accepted_entries is None and (parent is None or accepted_parent):
                 accepted_entries = initial_entries
-            anchors = prepare_anchors(self, spec, source, cid, skill_policy)
+            anchors = prepare_anchors(self, spec, source, cid, skill_policy,
+                directories=[row["path"] for row in development["targets"] if row["kind"] == "directory"] if development else ())
             initial_entries = collect(source, self.artifacts, sensitive_paths=spec.sensitive_paths,
                 placeholders=[".git"], expected_root=root_contract)
         baseline = {"version": 1, "commit": commit, "tree": git.tree(commit), "public": public,
@@ -623,7 +631,7 @@ class CandidateWorkspace:
                 "runtime_mounts": []}
         if skill_policy is not None:
             data.update(skill_policy_ref=skill_policy, mount_anchors=anchors,
-                skill_binding=bind_candidate(self, spec, ref, skill_policy, anchors, initial_entries))
+                skill_binding=bind_candidate(self, spec, ref, skill_policy, anchors, initial_entries, edit_authority))
         self._save(ref, data)
         return ref
 
@@ -655,6 +663,11 @@ class CandidateWorkspace:
         if data["status"] != "PREPARED":
             raise StateConflict("Candidate already dispatched; reconcile it without another writer")
         self.verify_seal(ref, ref.seal)
+        if data.get("skill_binding"):
+            from .skill_development import require_authority
+            binding = self.artifacts.json(data["skill_binding"])
+            if binding.get("edit_authority"):
+                require_authority(self, CandidateSpec.model_validate(data["spec"]), data["skill_policy_ref"], binding["edit_authority"])
         lease = identifier("writer")
         data.update(status="WRITING", writer={"lease": lease, "attempt": attempt, "status": "reserved"})
         self._save(ref, data)
@@ -810,13 +823,22 @@ class CandidateWorkspace:
             if entry["kind"] == "directory" and not any(p.startswith(path + "/") for p in seal.entries):
                 if not anchors.get(path, {}).get("created"):
                     raise PolicyViolation("Git cannot deliver an independent empty directory")
+        skill_changes = []
         if skill_binding:
             for change in seal.delta:
                 path = change["path"]
                 if path in anchors and anchors[path]["created"] and change["after"] == {"kind": "directory", "mode": 0o755}:
                     continue
                 if any(path == root or path.startswith(root + "/") for root in skill_binding["discovery_roots"]):
-                    raise PolicyViolation("Skill source change requires an exact development authority; ordinary scope is insufficient")
+                    from .skill_development import require_authority
+                    authority = skill_binding.get("edit_authority")
+                    if not authority:
+                        raise PolicyViolation("Skill source change requires an exact development authority; ordinary scope is insufficient")
+                    grant = require_authority(self, spec, data["skill_policy_ref"], authority)
+                    if not any(path == row["path"] or row["kind"] == "directory" and path.startswith(row["path"] + "/")
+                               for row in grant["targets"]):
+                        raise PolicyViolation("Skill source delta exceeds its exact development authority")
+                    skill_changes.append(path)
         generated = self._completed_generated_paths(ref, data, seal, spec)
         accepted_merge = self._delivery_recheck_paths(ref, data, spec)
         def author_scope(change):
@@ -849,6 +871,7 @@ class CandidateWorkspace:
             writes.append(change)
         protected_paths = [c["path"] for c in writes if protected_change_path(c["path"])
                            or Path(c["path"]).name in {".gitignore", ".gitattributes"}]
+        protected_paths = sorted(set(protected_paths) | set(skill_changes))
         receipt = self.artifacts.put({"version": 1, "candidate": ref.id, "seal": ref.seal,
             "spec": digest(spec.model_dump()), "protected_paths": protected_paths,
             "delta": seal.delta, **({"accepted_merge": data["initialization"]}
