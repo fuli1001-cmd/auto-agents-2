@@ -2875,6 +2875,9 @@ class WorkflowEngine:
             return await self._candidate_task(rid, task, base, plan, context, legacy_reassessment=continuation)
         if retained_legacy_inspection(self, rid, task, plan, saved):
             return await self._legacy_task(rid, task, base, plan, context)
+        from .legacy_inspection import admit as admit_legacy_inspection
+        if admit_legacy_inspection(self, rid, task, plan, saved, base):
+            return await self._legacy_task(rid, task, base, plan, context)
         if (saved.get("phase") == "rejected" and "output_protocol" not in saved
                 and saved.get("workspace") and not saved.get("candidate")):
             from .legacy_source import task_initialization
@@ -3830,6 +3833,8 @@ class WorkflowEngine:
             saved.update(phase="applied", source_hash=tree_hash(work))
             self.store.checkpoint(rid, key, saved)
         saved, work = refresh_task_baseline(self, rid, task, saved, work, base, state["revision"])
+        if saved.get("legacy_inspection") and saved.get("phase") not in {"reverify", "applied", "tested"}:
+            raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="integration", step="baseline_refresh"))
         # Round counters live outside invalidated plan checkpoints.
         counter_key = f"rounds/{task.origin_id or task.id}"
         counters = self.store.get(rid, counter_key, {"round": 0, "stalled": 0, "failure": ""})

@@ -156,6 +156,8 @@ def refresh_task_baseline(engine, rid, task, saved, work, base, revision):
                 "incoming_base": base, "retained_candidate": artifact, "recovery_ref": record["recovery_ref"]}}
             updated = {"phase": "rejected", "workspace": str(fresh), "source_hash": tree_hash(fresh),
                        "revision": revision, "feedback": feedback, "recovery_permit": saved.get("recovery_permit")}
+            if saved.get("legacy_inspection"):
+                updated["legacy_inspection"] = saved["legacy_inspection"]
             store.checkpoints(rid, {key: {**record, "phase": "repair", "retained_candidate": artifact,
                                           "repair_workspace": str(fresh)}, task_key: updated})
             store.event(rid, "task.baseline_refreshed", {"task": task.id, "base": base, "action": "repair", "journal": key})
@@ -176,6 +178,8 @@ def refresh_task_baseline(engine, rid, task, saved, work, base, revision):
                "feedback": {**prior_feedback, "baseline_refresh": {
                    "incoming_base": base, "reason": "Dependencies merged into the preserved task workspace. This does not establish implementation completeness or acceptance; continue from the recorded task state with fresh verification.",
                    "recovery_ref": record["recovery_ref"]}}}
+    if saved.get("legacy_inspection"):
+        updated["legacy_inspection"] = saved["legacy_inspection"]
     from .task_feedback import retained_author_input
     original_input = retained_author_input(rid, task, saved)
     if original_input is not None:

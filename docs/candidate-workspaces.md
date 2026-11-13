@@ -172,6 +172,15 @@ Implemented components:
   receipt or cleanup drift retains the reservation and prevents another writer.
   Older missing bindings, advanced baselines and unclassified private/runtime
   material remain explicit unsupported continuations pending their adapters.
+- An already persisted historical `reverify` operation can continue without an
+  author when its owned worktree, recorded source and current task/plan agree.
+  The controller preserves the original JSON and wire bytes in an inspection
+  receipt before advancing the old operation. New candidate journals cannot use
+  this compatibility entry. Source drift is admitted only for the existing exact
+  Git-before-checkpoint merge journal; unknown processes, changed scope, receipt
+  or root identity block continuation. A merge conflict returns to recovery before
+  another round or author. This does not authorize a new legacy JSON proposal or
+  complete the separate historical conflict-to-direct-author adapter.
 - Recording correction can use its existing verified capture admission and completed
   diagnosis as historical input provenance without inventing a JSON author. The
   admission owner, observation, diagnosis and restricted permit remain bound.

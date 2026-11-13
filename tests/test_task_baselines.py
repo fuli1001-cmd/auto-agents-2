@@ -36,7 +36,7 @@ def setup_candidate(tmp_path, agent, conflict=False):
                     acceptance=["retained candidate and current dependency both apply"],
                     checks=[Command(argv=[sys.executable, "-m", "pytest", "tests/test_value.py"], expected_tests=1)])
     plan = PlanResult(summary="one task", document="one task", tasks=[task], final_checks=task.checks)
-    workflow.store.checkpoints(rid, {"develop/task/CHILD": {"phase": "reverify", "workspace": str(worker), "source_hash": tree_hash(worker)},
+    workflow.store.checkpoints(rid, {"plan": plan.model_dump(), "develop/task/CHILD": {"phase": "reverify", "workspace": str(worker), "source_hash": tree_hash(worker)},
                                     "rounds/CHILD": {"round": 1, "stalled": 0, "failure": ""}})
     return workflow, rid, task, plan, worker, incoming
 
