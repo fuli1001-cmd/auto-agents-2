@@ -273,7 +273,7 @@ def delta(before, after):
 
 
 def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_paths=(), placeholders=(), expected_root=None,
-            legacy_git_marker=None):
+            legacy_git_marker=None, admission_prefix="", file_kind="candidate_file"):
     """Enumerate every entry without following links or consulting Git/ignore rules.
 
     Unsafe types are observations, never read targets. Sensitive path conflicts
@@ -318,7 +318,7 @@ def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_p
                 finally:
                     os.close(child)
                 continue
-            if sensitive(Path(path), sensitive_paths):
+            if sensitive(Path(admission_prefix) / path, sensitive_paths):
                 raise PolicyViolation("Candidate contains a protected material path; bytes were not archived")
             if ".git" in PurePosixPath(path).parts or ".aa2" in PurePosixPath(path).parts:
                 raise PolicyViolation("Candidate contains unregistered Git or controller metadata")
@@ -338,7 +338,7 @@ def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_p
                     if _stat_identity(os.fstat(stream.fileno())) != _stat_identity(info):
                         raise StateConflict("Candidate file changed before capture")
                     if artifacts is not None and archive:
-                        ref = artifacts.put_stream(stream, "candidate_file")
+                        ref = artifacts.put_stream(stream, file_kind)
                         sha = ref["hash"]
                     else:
                         ref = None

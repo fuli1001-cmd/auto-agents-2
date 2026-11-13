@@ -454,6 +454,77 @@ class Store:
     def checkpoint(self, rid, key, data):
         self.checkpoints(rid, {key: data})
 
+    def reserve_skill_admission(self, rid, key, intent, guards):
+        """Reserve one immutable skill capture request; never refresh its preimage."""
+        from .faults import StateConflict
+        conflict = False
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = checkpoint_get_db(db, rid, key)
+            if existing is not None:
+                if (existing.get("request") != intent["request"]
+                        or checkpoint_get_db(db, rid, "skills/admission-active") != key
+                        or any(checkpoint_get_db(db, rid, name) != value for name, value in guards.items())):
+                    raise StateConflict("skill_admission_conflict: original request retained")
+                return existing
+            if any(checkpoint_get_db(db, rid, name) != value for name, value in guards.items()):
+                raise StateConflict("skill_admission_inputs_changed")
+            active = checkpoint_get_db(db, rid, "skills/admission-active")
+            if active is not None and active != key:
+                conflict = True
+                self._put(db, rid, "skills/admission-conflicts/" + intent["request"], intent)
+                self._event(db, rid, "skills.admission_blocked", {"request": intent["request"], "reason": "different_active_request"})
+            else:
+                self._put(db, rid, key, intent)
+                self._put(db, rid, "skills/admission-active", key)
+                self._event(db, rid, "skills.admission_started", {"request": intent["request"]})
+        if conflict:
+            raise StateConflict("skill_admission_conflict: original active request retained")
+        return intent
+
+    def transition_skill_admission(self, rid, key, previous, updated):
+        from .faults import StateConflict
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (checkpoint_get_db(db, rid, key) != previous
+                    or checkpoint_get_db(db, rid, "skills/admission-active") != key
+                    or any(checkpoint_get_db(db, rid, name) != value for name, value in previous["guards"].items())
+                    or {k: v for k, v in previous.items() if k not in {"phase", "policy"}}
+                       != {k: v for k, v in updated.items() if k not in {"phase", "policy"}}
+                    or (previous["phase"], updated["phase"]) not in {("reserved", "capturing"), ("capturing", "captured")}):
+                raise StateConflict("skill_admission_transition_changed_or_unknown")
+            self._put(db, rid, key, updated)
+
+    def retain_skill_capture_object(self, rid, key, ref):
+        from .faults import StateConflict
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            intent = checkpoint_get_db(db, rid, key, {})
+            if (intent.get("phase") != "capturing" or checkpoint_get_db(db, rid, "skills/admission-active") != key
+                    or any(checkpoint_get_db(db, rid, name) != value for name, value in intent["guards"].items())):
+                raise StateConflict("skill_capture_owner_changed")
+            self._put(db, rid, "skills/admission-objects/" + intent["request"] + "/" + ref["hash"], ref)
+
+    def publish_skill_policy(self, rid, key, intent, policy_ref, guards):
+        """Publish once under the exact admission and input preimages."""
+        from .faults import StateConflict
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = checkpoint_get_db(db, rid, "skills/policy")
+            if current is not None:
+                if current != policy_ref:
+                    raise StateConflict("skill_policy_conflict: both observations retained")
+                return current
+            if (checkpoint_get_db(db, rid, key) != intent
+                    or checkpoint_get_db(db, rid, "skills/admission-active") != key
+                    or intent.get("phase") != "captured" or intent.get("policy") != policy_ref
+                    or any(checkpoint_get_db(db, rid, name) != value for name, value in guards.items())):
+                raise StateConflict("skill_policy_publication_inputs_changed")
+            self._put(db, rid, "skills/policy", policy_ref)
+            self._put(db, rid, key, {**intent, "phase": "frozen", "policy": policy_ref})
+            self._event(db, rid, "skills.frozen", {"policy": policy_ref})
+            return policy_ref
+
     def _research_publication_guard(self, db, rid, values):
         from .research_replacement import CURRENT as replacement_key
         from .research_replacement import current as replacement_current

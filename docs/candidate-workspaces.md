@@ -7,6 +7,16 @@ Creating a seal or Git object does not accept the candidate.
 
 ## Implementation boundary
 
+Skill policy migration now has a controller-only content primitive. It captures
+complete explicitly selected local packages under a bound original project,
+including untracked and ignored members, into ArtifactStore without staging or
+changing Git. A run owns one admission reservation; capture start is durable and
+an interrupted capture cannot silently recapture a changed host. Policy publication
+uses the original guards and a single CAS. The primitive requires an existing
+source-boundary receipt and reports `content_identity_only`: production boundary
+creation, complete provider discovery, snapshot projection, candidate bindings and
+native qualification are not established by these content tests.
+
 The migration is under development. New clarification, research, prototype, task implementation,
 architecture, plan amendments and final documentation use the candidate API. Other recovery and delivery repair handlers are still being
 migrated. This development revision is not a deployment or task-resume candidate
