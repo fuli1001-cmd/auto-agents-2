@@ -265,16 +265,24 @@ class AuthoringService:
         if schema is None:
             raise StateConflict("Unknown author stage/purpose; no write capability was issued")
         context = author_context(spec, context)
+        edit_authority = None
+        if "task_skill_policy" in spec.contracts:
+            from .skill_development import derive_contract_authority
+            policy_ref = self.store.get(spec.run, "skills/policy")
+            edit_authority = derive_contract_authority(self.candidates, spec, policy_ref, commit)
         key = "authoring/" + digest([spec.operation, spec.generation])
         inputs = [spec.model_dump(), commit, context, parent.model_dump() if parent else None]
         if initialization is not None:
             inputs.append(initialization["receipt"])
+        if edit_authority is not None:
+            inputs.append(edit_authority)
         request = digest(inputs)
         saved = self.store.get(spec.run, key)
         if saved and saved.get("request") != request:
             raise StateConflict("Author input changed; retain its original request and candidate")
         if saved is None:
-            ref = self.candidates.create(spec, commit, parent=parent, initialization=initialization)
+            ref = self.candidates.create(spec, commit, parent=parent, initialization=initialization,
+                                         edit_authority=edit_authority)
             saved = {"version": 1, "request": request, "candidate": ref.model_dump(), "context": context,
                      "attempt": identifier("author"), "status": "prepared",
                      **({"initialization": initialization["receipt"]} if initialization is not None else {})}

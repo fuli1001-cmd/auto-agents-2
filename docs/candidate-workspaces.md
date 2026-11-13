@@ -523,3 +523,25 @@ descendants, environment filtering, socket creation and writable scaffolding.
 These no-model probes do not qualify direct file tools, a user's selected native
 profile or live production acceptance. Antigravity settings compilation and an
 unauthenticated startup are likewise not evidence of native tool enforcement.
+
+## Skill inputs and explicit development authority
+
+Skill policy foundations freeze complete package contents as run inputs, separately
+from candidate source. Candidate anchors remain recursively enumerable; an anchor
+does not exempt children from scope or protection checks. Frozen content is never
+silently imported into a candidate or promoted from its edits.
+
+An implementation task may derive exact skill development authority from the
+controller's accepted design and plan. The independent design assessment must
+identify an explicit submitted development instruction for the named package;
+the current accepted task supplies the exact allowed scope. The authority binds
+the policy, task, generation, accepted records and submitted-source identities.
+It is checked again before issuing a writer lease. Existing explicit answers
+remain a separate supported source; an unresolved question cannot be bypassed by
+deriving another grant. Merely using a skill or having broad write scope does not
+authorize modifying it. These records do not grant native tool permissions.
+
+This is an incomplete implementation milestone. Production origin admission,
+complete provider discovery, frozen mount projection, normal provider permission
+dispatch and resource retirement still require integration and capability
+evidence. Controlled controller tests do not establish native provider readiness.

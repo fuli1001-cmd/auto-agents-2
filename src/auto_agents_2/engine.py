@@ -3598,6 +3598,9 @@ class WorkflowEngine:
                 raise StateConflict("Historical build reassessment changed after author reservation")
         contracts = {"task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
                      "authority": digest(self.authority.identity(rid))}
+        skill_policy = self.store.get(rid, "skills/policy")
+        if skill_policy is not None:
+            contracts["task_skill_policy"] = skill_policy["hash"]
         if saved.get("output_protocol") == "workspace-files-v1":
             if saved["contracts"] != contracts:
                 raise StateConflict("Candidate task baseline or authority changed; retain its source and evidence for reconciliation")

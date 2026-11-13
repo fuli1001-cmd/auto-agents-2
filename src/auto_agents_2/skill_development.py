@@ -83,6 +83,14 @@ def require_authority(candidates, spec, policy_ref, ref):
         raise StateConflict("skill_development_authority_wrong_candidate_request")
     if candidates.store.get(spec.run, "skills/development/" + digest(contract)) != ref:
         raise StateConflict("skill_development_authority_unowned")
+    if value["source"]["kind"] == "accepted_contract":
+        if any(candidates.store.get(spec.run, key) != expected for key, expected in value["source"]["guards"].items()):
+            raise StateConflict("skill_development_accepted_contract_changed")
+        from .review_authority import source_identity
+        current = source_identity(lambda key: candidates.store.authority_get(spec.run, key))
+        if current != value["source"]["authority_sources"]:
+            raise StateConflict("skill_development_request_authority_changed")
+        return contract
     question = candidates.store.question(value["source"]["question"])
     if (value["source"]["kind"] != "explicit_user_answer" or not question or question["superseded"]
             or question["run_id"] != spec.run or question["artifact_hash"] != digest(contract)
@@ -90,6 +98,89 @@ def require_authority(candidates, spec, policy_ref, ref):
             or question["prompt"] != prompt(contract)):
         raise StateConflict("skill_development_authority_no_longer_current")
     return contract
+
+
+def derive_contract_authority(candidates, spec, policy_ref, baseline):
+    """Derive an exact grant from controller-accepted explicit design intent.
+
+    No author schema supplies a grant. The design's existing grounded technical
+    choice must name the submitted package path; the accepted plan supplies the
+    current task scope. Missing/derived intent is not permission.
+    """
+    from .models import parse_plan
+    from .review_authority import source_identity, validate_review
+    from .workspace import WorkspaceManager
+    if spec.stage != "implement" or not spec.task:
+        return None
+    scopes = [path.rstrip("/") for path in spec.allowed_paths
+              if path.startswith(".agents/skills/") and not any(char in path for char in "*?[]")]
+    if not scopes:
+        return None
+    store = candidates.store
+    plan_data, design = store.get(spec.run, "plan"), store.get(spec.run, "design")
+    if not plan_data or not design:
+        raise StateConflict("skill_development_accepted_contract_missing")
+    plan = parse_plan(plan_data)
+    task = next((row for row in plan.tasks if row.id == spec.task), None)
+    if (task is None or task.allowed_paths != spec.allowed_paths or (task.origin_id or task.id) != spec.origin
+            or spec.contracts.get("task") != digest(task.model_dump()) or spec.contracts.get("plan") != digest(plan_data)):
+        raise StateConflict("skill_development_task_contract_changed")
+    guards = {"plan": plan_data, "design": design}
+    reviews = {}
+    for owner, document in (("design", design), ("plan", plan_data)):
+        adoption = store.get(spec.run, "authority/accepted/" + owner, {})
+        proof = store.get(spec.run, adoption.get("review_key", ""), {})
+        if (adoption.get("artifact_hash") != digest(document) or proof.get("owned_candidate") != document
+                or not proof.get("review", {}).get("approved")
+                or adoption.get("review_hash") != digest(proof["review"])
+                or proof.get("review_hash") != adoption["review_hash"]):
+            raise StateConflict("skill_development_plan_or_design_not_accepted")
+        validate_review(proof["review"], proof["basis"])
+        guards["authority/accepted/" + owner] = adoption
+        guards[adoption["review_key"]] = proof
+        reviews[owner] = proof
+    sources = source_identity(lambda key: store.authority_get(spec.run, key))
+    for owner, proof in reviews.items():
+        if any(value != sources.get(key) for key, value in proof["basis"]["source_identity"].items()
+               if key not in ({"design", "plan", "plan_revision/current"} if owner == "design" else {"plan", "plan_revision/current"})):
+            raise StateConflict("skill_development_adoption_sources_changed")
+    choices = reviews["design"]["review"]["authority"]["technical_choices"]
+    baseline_entries = WorkspaceManager(store.root.parent).entries(baseline)
+    targets = []
+    for path in sorted(scopes, key=lambda path: (len(Path(path).parts), path)):
+        canonical(path)
+        package = "/".join(Path(path).parts[:3])
+        choice = next((row for row in choices if row["id"] == "skill-development:" + package
+                       and row["method_origin"] == "explicit_input_method" and package in row["input_quote"]), None)
+        if choice is None:
+            raise StateConflict("skill_development_not_explicit_in_submitted_contract")
+        if any(path.startswith(row["path"] + "/") for row in targets if row["kind"] == "directory"):
+            continue
+        kind = "file_in_place" if path in baseline_entries else "directory" if path == package or any(
+            member.startswith(path + "/") for member in baseline_entries) else None
+        if kind is None:
+            raise StateConflict("skill_development_target_kind_unproven")
+        targets.append({"path": path, "kind": kind})
+    contract = request_contract(spec, policy_ref, targets)
+    key = "skills/development/" + digest(contract)
+    existing = store.get(spec.run, key)
+    if existing is not None:
+        require_authority(candidates, spec, policy_ref, existing)
+        return existing
+    value = {"version": 1, "contract": contract,
+             "source": {"kind": "accepted_contract", "guards": guards, "authority_sources": sources}}
+    ref = candidates.artifacts.put(value, "skill_development_authority")
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        def get(name):
+            return store._submitted_answers(db, spec.run) if name == "authority/submitted-answers" else store.checkpoint_get_db(db, spec.run, name)
+        if (any(get(name) != expected for name, expected in guards.items()) or source_identity(get) != sources
+                or get("skills/policy") != policy_ref or get(key) is not None):
+            raise StateConflict("skill_development_contract_publication_changed")
+        if store._decision_questions(db, spec.run, ["skill-development/" + digest(contract)]):
+            raise StateConflict("skill_development_existing_question_requires_its_owner")
+        store._put(db, spec.run, key, ref)
+    return ref
 
 
 def source_entries(candidates, spec, candidate, policy_ref, authority):
