@@ -1929,6 +1929,9 @@ class WorkflowEngine:
         self.resources.register(work, "worktree", rid)
         if self.store.get(rid, "plan_revision/pending-handoff") and not stop_after:
             materialize_plan(self.store, rid, work, parse_plan(self.store.get(rid, "plan")))
+        reuse = self.store.get(rid, "candidate/readme", {})
+        if reuse.get("spec", {}).get("purpose") == "reuse_verification" and not stop_after:
+            return await self._finish_no_changes(rid, work, reuse["input"]["coverage_evidence"])
         source_hash = tree_hash(work)
         original = self.artifacts.read(raw["artifact"])
         raw_hash = raw["artifact"]["hash"]
@@ -4243,6 +4246,10 @@ class WorkflowEngine:
         return archived
 
     async def _finish_no_changes(self, rid, work, evidence_run):
+        pending = self.store.get(rid, "candidate/readme", {})
+        previous_review = self.store.get(rid, "invocation/no-change-review", {})
+        if previous_review.get("workspace_access") and not pending:
+            raise StateConflict("No-changes review lost its candidate consumer; do not enter legacy checkout recovery")
         from .contract_reentry import ACTIVE
         if self.store.get(rid, ACTIVE):
             raise StateConflict("No-changes shortcut cannot replace an unfinished contract rebuild")
@@ -4294,14 +4301,28 @@ class WorkflowEngine:
                 approval_context["prototype_approval"] = await self._ensure_prototype_approval(rid, work)
             except Replan as exc:
                 raise ApprovalBoundary(f"复用前端审批未通过，已保留现场：{exc.reason}") from exc
+        pending = self.store.get(rid, "candidate/readme", {})
+        legacy = self.store.get(rid, "invocation/no-change-review")
+        if pending.get("output_protocol") == "workspace-files-v1" or not legacy:
+            from .candidate_reuse import CandidateReuse
+            return await CandidateReuse(self).execute(rid, work, plan, approval_context, source_run, evidence_run, inherited)
+        # Only an already persisted old review operation keeps its old source path.
         environment = await self._environment(work, rid, plan)
-        # A source-only match cannot establish current environment or evidence identity.
-        candidate = self.workspaces.checkpoint(work, f"refs/aa2/{rid}/candidate", "aa2: dependency lock verification")
-        policy = self.workspaces.normalize_checkout(work, candidate)
-        self.store.checkpoint(rid, "verify/checkout_policy", policy)
-        candidate_hash = tree_hash(work)
-        checks = self._candidate_checks(plan, work) if plan else (
+        return await self._verify_reused_source(rid, work, evidence_run, inherited, plan, approval_context, environment)
+
+    def _reuse_commands(self, rid, work, plan):
+        return self._candidate_checks(plan, work) if plan else (
             parse_intake(self.store.get(rid, "clarify")).verification or self.config.load().verification)
+
+    async def _verify_reused_source(self, rid, work, evidence_run, inherited, plan, approval_context, environment, *, candidate_ref=None):
+        # A source-only match cannot establish current environment or evidence identity.
+        candidate = None
+        if candidate_ref is None:
+            candidate = self.workspaces.checkpoint(work, f"refs/aa2/{rid}/candidate", "aa2: dependency lock verification")
+            policy = self.workspaces.normalize_checkout(work, candidate)
+            self.store.checkpoint(rid, "verify/checkout_policy", policy)
+        candidate_hash = tree_hash(work)
+        checks = self._reuse_commands(rid, work, plan)
         evidence = await self._checks(rid, checks, work, environment, phase="reuse")
         if not passed(evidence):
             self.store.checkpoint(rid, "verify/checks", [c.model_dump() for c in evidence])
@@ -4330,13 +4351,15 @@ class WorkflowEngine:
                           else history.collect_protected(rid, work))
         review = await self._invoke("verify", {**approval_context, "project": self.contexts.build(work),
                                     "source_history": source_history,
-                                    "preview_contracts": PreviewEvidence(self).contracts(source_run or rid, plan),
+                                    "preview_contracts": PreviewEvidence(self).contracts(rid, plan),
                                     "verification_contract": self._verification_contract(checks),
                                     "verification_observation": verification_observation,
                                     "specification": self.store.get(rid, "clarify"),
                                     "approved_prototype_visuals": self.store.get(rid, "prototype_approval", {}).get("visuals", []),
                                     "evidence": [c.model_dump() for c in evidence], "implemented_visuals": visuals},
-                                    ReviewResult, work, rid, "no-change-review", fresh=True)
+                                    ReviewResult, work, rid, "no-change-review", fresh=True,
+                                    **({"interactive_retry": False, "workspace_access": self._final_review_access(candidate_ref)}
+                                       if candidate_ref is not None else {}))
         if not review.approved:
             ReviewEvidence(self.store).complete(rid, consumer_key(), [row.model_dump() for row in evidence],
                 updates={"verify/review": review.model_dump(), "verify/checks": [row.model_dump() for row in evidence]})
@@ -4345,11 +4368,19 @@ class WorkflowEngine:
                 evidence_refs=["verify/review", "verify/checks"],
                 evidence={"review": review.model_dump(), "checks": [row.model_dump() for row in evidence]}))
         self._task_approval_context(rid, work, {"specification": self.store.get(rid, "clarify", {})})
-        if (tree_hash(work) != candidate_hash or git(work, "rev-parse", "HEAD") != candidate
+        if candidate_ref is not None:
+            self.authoring.candidates.verify_seal(candidate_ref, candidate_ref.seal)
+            if tree_hash(work) != candidate_hash:
+                raise StateConflict("Reused candidate changed during verification")
+        elif (tree_hash(work) != candidate_hash or git(work, "rev-parse", "HEAD") != candidate
                 or git(work, "diff", "--name-only", "HEAD")):
             raise StateConflict("Reused candidate changed during verification")
         self._require_candidate_evidence(rid, checks, evidence, work, environment,
                                          phase="reuse", expected_source=candidate_hash)
+        if candidate_ref is not None:
+            return {"checks": [c.model_dump() for c in evidence], "review": review.model_dump(), "visuals": visuals,
+                    "source_hash": candidate_hash, "identity": digest([candidate_hash, environment.fingerprint,
+                        [c.model_dump() for c in evidence], review.model_dump()])}
         ReviewEvidence(self.store).complete(rid, consumer_key(), [c.model_dump() for c in evidence],
             updates={"verify/checks": [c.model_dump() for c in evidence], "verify/review": review.model_dump()})
         self.store.checkpoint(rid, "verify/identity", digest([tree_hash(work), environment.fingerprint,

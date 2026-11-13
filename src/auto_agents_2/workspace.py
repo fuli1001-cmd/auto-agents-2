@@ -468,11 +468,12 @@ class WorkspaceManager:
             # closes initialization; fabricated cleanup must never replace it.
             from .candidate_workspace import CandidateRef, CandidateSpec
             try:
-                candidates.require_initialization_observation(ref, data)
-                initialization = candidates.artifacts.json(data["initialization"])
-                candidates.require_initialization(CandidateSpec.model_validate(data["spec"]),
-                    data["baseline"]["commit"], CandidateRef.model_validate(data["parent"]),
-                    {**initialization, "receipt": data["initialization"]})
+                observation = candidates.require_initialization_observation(ref, data)
+                if observation["kind"] != "controller_baseline_inspection":
+                    initialization = candidates.artifacts.json(data["initialization"])
+                    candidates.require_initialization(CandidateSpec.model_validate(data["spec"]),
+                        data["baseline"]["commit"], CandidateRef.model_validate(data["parent"]),
+                        {**initialization, "receipt": data["initialization"]})
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise StateConflict("Recovery snapshot lost its controller initialization evidence") from exc
         seal = candidates.verify_seal(ref, ref.seal)
@@ -594,6 +595,15 @@ class WorkspaceManager:
         control = self.root / "candidate-control" / ref.run / ref.id
         controller = CandidateGit(self.project, Path(ref.source), control)
         tree = controller.build_tree(data["baseline"], seal, candidates.artifacts)
+        if data["spec"]["purpose"] == "reuse_verification" and tree == controller.tree(data["baseline"]["commit"]):
+            candidates.require_initialization_observation(ref, data)
+            intent = {"version": 1, "kind": "verified_existing_tree", "tree": tree,
+                      "commit": data["baseline"]["commit"], "seal": ref.seal, "acceptance": acceptance}
+            if data.get("commit_intent") not in (None, intent) or data.get("commit") not in (None, intent["commit"]):
+                raise StateConflict("Existing-tree acceptance changed its exact commit binding")
+            candidates._save(ref, {**data, "commit_intent": intent, "commit": intent["commit"],
+                                  "status": "INTEGRATED" if data["status"] == "INTEGRATED" else "COMMITTED"})
+            return intent["commit"]
         parents = [data["baseline"]["commit"]]
         if data["spec"]["purpose"] in {"delivery_recheck", "delivery_repair"} and data.get("initialization"):
             from .candidate_workspace import CandidateRef, CandidateSpec

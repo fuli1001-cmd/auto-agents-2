@@ -18,7 +18,8 @@ def retain(engine, rid, key, pending, ref, failure):
     candidates.execution_state(ref)
     candidates.verify_seal(ref, ref.seal)
     from .models import parse_plan
-    recheck = start_recheck(engine, rid, ref, parse_plan(engine.store.get(rid, "plan")))
+    plan = engine.store.get(rid, "plan")
+    recheck = start_recheck(engine, rid, ref, parse_plan(plan) if plan else None)
     value = {"version": 1, "run": rid, "consumer": key, "pending": pending,
              "candidate": ref.model_dump(), "failure": failure.model_dump(),
              "environment": engine.store.get(rid, "candidate-environment/" + ref.id)}
@@ -88,7 +89,7 @@ def recheck_permit(engine, rid, ref, plan):
             or not permit or permit.get("phase") != "started" or permit.get("owner") != "final"
             or permit.get("action", {}).get("failure_id") != value["failure"]["id"]
             or permit.get("source_hash") != tree_hash(Path(ref.source))
-            or permit.get("plan_hash") != digest(plan.model_dump())
+            or permit.get("plan_hash") != digest(plan.model_dump() if plan else None)
             or permit.get("authority_failure", {}).get("evidence", {}).get("candidate_final_source") != receipt):
         raise StateConflict("Final recheck lacks its exact unused source/plan/failure permit")
     return {"key": key, "permit": permit, "failure": receipt}

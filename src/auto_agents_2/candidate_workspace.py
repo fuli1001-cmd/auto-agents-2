@@ -155,7 +155,7 @@ class CandidateSpec(Record):
     stage: str
     purpose: str
     generation: int = Field(ge=1)
-    allowed_paths: list[str] = Field(min_length=1)
+    allowed_paths: list[str]
     task: str = ""
     origin: str = ""
     revision: str = ""
@@ -163,6 +163,15 @@ class CandidateSpec(Record):
     generated_paths: list[str] = []
     sensitive_paths: list[str] = []
     contracts: dict[str, str] = {}
+
+    @model_validator(mode="after")
+    def scope_kind(self):
+        if not self.allowed_paths and not (self.stage == "readme" and self.purpose == "reuse_verification"
+                                           and self.contracts.get("reuse_input")):
+            raise ValueError("An author candidate requires a nonempty scope")
+        if self.purpose == "reuse_verification" and (self.stage != "readme" or self.allowed_paths):
+            raise ValueError("A no-author reuse candidate requires an empty scope")
+        return self
 
     @classmethod
     def for_run(cls, store, **values):
@@ -485,12 +494,43 @@ class CandidateWorkspace:
     def require_initialization_observation(self, ref, data):
         observation = self.artifacts.json(data.get("initialization_observation", {}))
         initial_ref = ref.model_copy(update={"seal": data["input_seal"]})
+        if observation.get("kind") == "controller_baseline_inspection":
+            owner = self.store.get(ref.run, observation.get("owner", ""), {})
+            if (observation.get("version") != 1 or observation.get("candidate") != initial_ref.model_dump()
+                    or observation.get("spec_hash") != digest(data["spec"])
+                    or observation.get("baseline") != ref.baseline or data.get("parent") or data.get("writer")
+                    or data.get("initialization") or data["spec"]["purpose"] != "reuse_verification"
+                    or owner.get("input") != observation.get("input")
+                    or data["spec"]["contracts"].get("reuse_input") != digest(observation["input"])):
+                raise StateConflict("Controller baseline inspection lost its exact accepted input owner")
+            return observation
         if (observation.get("version") != 1 or observation.get("kind") != "controller_baseline_recheck"
                 or observation.get("candidate") != initial_ref.model_dump()
                 or observation.get("spec_hash") != digest(data["spec"])
                 or observation.get("initialization") != data.get("initialization")
                 or observation.get("parent") != data.get("parent") or data.get("writer")):
             raise StateConflict("Controller baseline observation changed; no author cleanup may be invented")
+        return observation
+
+    def initialize_baseline_inspection(self, ref, owner):
+        data = self.record(ref)
+        pending = self.store.get(ref.run, owner, {})
+        if (data["status"] != "PREPARED" or data.get("writer") or data.get("parent") or data.get("initialization")
+                or data["spec"]["stage"] != "readme" or data["spec"]["purpose"] != "reuse_verification"
+                or data["spec"]["allowed_paths"] or pending.get("spec") != data["spec"]
+                or pending.get("base") != data["baseline"]["commit"]
+                or data["spec"]["contracts"].get("reuse_input") != digest(pending.get("input"))):
+            raise StateConflict("Baseline inspection requires its exact no-author consumer reservation")
+        self.verify_seal(ref, ref.seal)
+        observation = self.artifacts.put({"version": 1, "kind": "controller_baseline_inspection",
+            "candidate": ref.model_dump(), "spec_hash": digest(data["spec"]), "baseline": ref.baseline,
+            "owner": owner, "input": pending["input"]}, "candidate_initialization_observation")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self.store.checkpoint_get_db(db, ref.run, self._key(ref.id)) != data
+                    or self.store.checkpoint_get_db(db, ref.run, owner) != pending):
+                raise StateConflict("Baseline inspection changed before initialization publication")
+            self.store._put(db, ref.run, self._key(ref.id), {**data, "status": "INITIALIZED", "initialization_observation": observation})
         return observation
 
     def create(self, spec: CandidateSpec, commit: str, *, parent: CandidateRef | None = None, initialization=None,
@@ -673,7 +713,7 @@ class CandidateWorkspace:
 
     def begin_write(self, ref, *, attempt):
         data = self.record(ref)
-        if data["spec"]["purpose"] == "delivery_recheck":
+        if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification"}:
             raise StateConflict("Controller delivery inspection cannot issue an author lease")
         if data["status"] != "PREPARED":
             raise StateConflict("Candidate already dispatched; reconcile it without another writer")

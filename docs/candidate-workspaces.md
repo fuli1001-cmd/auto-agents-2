@@ -78,6 +78,22 @@ reusing the same source and completed environment. Final actions needing a new
 author or another stage owner, and a dedicated browser-failure successor, remain
 separate incomplete migration paths; they do not inherit recheck authority.
 
+New NO_CHANGES verification uses a controller-initialized candidate owned by the
+current run. Its empty source-edit scope is permitted only for this no-author
+purpose, and issuing a writer lease is prohibited. Precheck and protection gates
+precede environment preparation; formal checks, browser verification where
+required, and independent review use that same candidate. Environment-generated
+source still needs its exact derivation receipt and protection review.
+
+The accepted candidate is handed off through the ordinary source-bound delivery
+contract. An unchanged tree reuses its existing commit rather than creating an
+empty commit. Submitted-answer or source drift blocks publication. Completed
+environment and acceptance observations survive interruption without another
+author or install. Original untracked/ignored skill inputs retain their distinct
+preservation receipt and never become candidate source. Only an already persisted
+old no-change review operation may use its historical checkout path; loss of a new
+candidate consumer cannot select that compatibility branch or allocate a replacement.
+
 Implemented components:
 
 - `candidate_workspace`: owned source directories, durable writer reservations,
