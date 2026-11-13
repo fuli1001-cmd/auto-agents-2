@@ -3,7 +3,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from . import candidate_exports
-from .candidate_workspace import CandidateRef, CandidateSpec, SourceSeal, source_identity_scope
+from .candidate_workspace import CandidateRef, CandidateSpec, SourceSeal, delta, source_identity_scope
 from .faults import StateConflict
 from .models import CheckResult, ReviewResult, parse_intake
 from .review_authority import source_identity
@@ -151,12 +151,17 @@ def inherited_paths(candidates, ref, data, spec):
     previous = candidates.execution_state(parent)
     parent_seal = candidates.verify_seal(parent, parent.seal)
     if (previous != frozen["guards"].get("workspace-candidate/" + parent.id)
+            or data["baseline"] != candidates.artifacts.json(ref.baseline)
+            or previous["baseline"] != candidates.artifacts.json(parent.baseline)
+            or data["baseline"]["accepted_entries"] != previous["baseline"]["accepted_entries"]
             or previous.get("acceptance") or previous.get("pending_derivation") or previous.get("pending_runtime")):
         raise StateConflict("Final task repair inherited a changed or unfinished final parent")
     candidates._require_generated_scope(parent, previous, parent_seal)
     initial = SourceSeal.model_validate(candidates.artifacts.json(data["input_seal"]))
     current = candidates.verify_seal(ref, ref.seal)
-    if initial.predecessor != parent.seal or initial.entries != parent_seal.entries:
+    accepted = previous["baseline"]["accepted_entries"]
+    if (initial.predecessor != parent.seal or initial.entries != parent_seal.entries
+            or initial.delta != delta(accepted, initial.entries) or current.delta != delta(accepted, current.entries)):
         raise StateConflict("Final task repair initial files differ from its complete failed final seal")
     # The outer precheck still checks every author delta, type and mode. Only
     # exact unchanged parent deltas may cross the task's scope boundary here.
@@ -343,7 +348,7 @@ async def resume(engine, rid, active, plan):
             evidence = {**failure.evidence, "joint_failure": failure.model_dump(), "joint_owner": key}
             child = FailureRecord.create(kind=failure.kind, component="joint_final_task",
                 origin_id="final", step="joint_task_" + failure.step if failure.task_id else failure.step,
-                obligations=failure.obligations, evidence=evidence,
+                obligations=failure.obligations, reason_code=failure.reason_code, evidence=evidence,
                 evidence_refs=list(dict.fromkeys([self.key, *failure.evidence_refs])))
             history_key = "recovery/count/" + child.id
             history = self.store.get(run, history_key, 0)
@@ -414,12 +419,14 @@ async def resume(engine, rid, active, plan):
                     engine._replan_checks(run, "task/" + (task.origin_id or task.id), commands, checks, work, environment,
                                           defer_task_states=True)
                     production = {}
-                    if not passed(checks) or engine._verification_problem(run, commands, checks, work, environment,
-                            phase="task", task=task, expected_source=source_hash, production_out=production):
+                    from .recovery import RecoveryNeeded, check_failure
+                    problem = (check_failure(commands, checks, task=task, evidence_ref=self.key) if not passed(checks)
+                               else engine._verification_problem(run, commands, checks, work, environment,
+                                   phase="task", task=task, expected_source=source_hash, production_out=production))
+                    if problem is not None:
                         observation["phase"] = "rejected"
                         self.store.checkpoint(run, self.key, value)
-                        from .recovery import RecoveryNeeded, check_failure
-                        raise RecoveryNeeded(check_failure(commands, checks, task=task, evidence_ref=self.key))
+                        raise RecoveryNeeded(problem)
                     assessment = engine._verification_observation(commands, checks, environment, production)
                     task_record = {**value["task_records"][task_id], "checks": observation["checks"], "source_hash": source_hash}
                     proposal = value["metadata"] if task_id == author["spec"]["task"] else old.get("implementation", {})

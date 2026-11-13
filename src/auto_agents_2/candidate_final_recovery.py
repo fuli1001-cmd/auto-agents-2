@@ -111,7 +111,9 @@ def reserve_task_repair(engine, rid, active, plan):
             or permit.get("phase") not in {"reserved", "started"} or permit.get("outcome")
             or permit.get("owner") != "final" or permit.get("action") != decision.model_dump()
             or permit.get("plan_hash") != digest(plan.model_dump())
-            or permit.get("task_scopes") != {task: tasks[task].allowed_paths for task in selected}
+            # Final-owner authorization observes the whole plan. Its decision's
+            # named tasks, not this inventory, determine which writers may run.
+            or permit.get("task_scopes") != {task: value.allowed_paths for task, value in tasks.items()}
             or permit.get("authority_failure", {}).get("evidence", {}).get("candidate_final_source")
                 != failure.evidence["candidate_final_source"]):
         raise StateConflict("Final task repair has no exact unused named-task permit")

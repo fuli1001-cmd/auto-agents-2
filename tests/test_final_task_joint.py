@@ -171,7 +171,7 @@ async def test_joint_final_repair_uses_one_successor_and_does_not_repeat_complet
     assert (calls, checks, workflow.store.task_origin_state(rid)) == before
 
 
-@pytest.mark.parametrize("rejection", ["task_checks", "task_review", "final_checks", "final_review"])
+@pytest.mark.parametrize("rejection", ["task_checks", "task_review", "task_evidence", "final_checks", "final_review"])
 async def test_joint_rejection_atomically_hands_over_exact_child_without_acceptance(tmp_path, monkeypatch, rejection):
     import sys
 
@@ -188,6 +188,18 @@ async def test_joint_rejection_atomically_hands_over_exact_child_without_accepta
         workflow.sandbox = SandboxRunner(workflow.store.root)
         workflow.verifier.sandbox = workflow.sandbox
         workflow.authoring.agent.sandbox = workflow.sandbox
+        if rejection == "task_evidence":
+            from auto_agents_2 import check_production
+            from auto_agents_2.verification import passed
+            observe = check_production.observe
+            def production_gap(*items, **options):
+                binding = current_execution()
+                if (options.get("task") is not None and binding
+                        and workflow.authoring.candidates.record(binding.candidate)["spec"]["purpose"] == "final_task_repair"):
+                    assert passed(items[2])
+                    raise check_production.ProductionGap("EXAMPLE_REQUIRED_PRODUCTION_CONTRACT_MISSING", kind="contract")
+                return observe(*items, **options)
+            monkeypatch.setattr(check_production, "observe", production_gap)
         agent = workflow.agent
         respond = agent._respond
         async def proposal(stage, context, schema, work, run, operation, fresh=False):
@@ -238,6 +250,15 @@ async def test_joint_rejection_atomically_hands_over_exact_child_without_accepta
     assert workflow.store.get(rid, "readme") is None and workflow.store.get(rid, "verify/candidate") is None
     assert workflow.store.get(rid, "develop/done") == [] and workflow.store.get(rid, "rounds/T1")["round"] == 2
     assert workflow.agent.implementations == 2 and workflow.agent.readmes == 1
+    if rejection == "task_evidence":
+        failure = active["failure"]
+        original_failure = failure["evidence"]["joint_failure"]
+        assert failure["kind"] == original_failure["kind"] == "contract"
+        assert failure["reason_code"] == original_failure["reason_code"] == "check_production_gap"
+        for field in ("verification_error", "verification_assessment", "checks"):
+            assert failure["evidence"][field] == original_failure["evidence"][field]
+        assert failure["evidence"]["verification_error"] == "EXAMPLE_REQUIRED_PRODUCTION_CONTRACT_MISSING"
+        assert all(row["exit_code"] == 0 for row in failure["evidence"]["checks"])
     before = list(check_calls)
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(run_id=rid)

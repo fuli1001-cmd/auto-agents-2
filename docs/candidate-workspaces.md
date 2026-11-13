@@ -817,3 +817,13 @@ migration milestone: affected-descendant production coverage, remaining refusal
 and interruption cases, and multiple selected writers still require completion.
 Multiple selected writers currently remain explicitly blocked. These fixtures do
 not qualify either native provider or complete resource retirement.
+
+Affected-descendant workflow coverage now includes an accepted dependent task's
+independent revalidation and refusal, plus an unrelated task whose writer and round
+remain unchanged. The final-owner permit inventories the complete plan; only its
+explicitly selected task may write. Empty/incomplete check reservations remain
+occupied, and unchanged inherited files cannot be relabeled as accepted baseline
+entries. Evidence-contract failures after successful commands retain their original
+classification, reason code and verification assessment through child-source
+recovery handover. Multiple selected writers and overall release qualification
+remain unfinished.
