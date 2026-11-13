@@ -125,7 +125,7 @@ class PlanCandidates:
             profile = ProjectProfile.detect(integration, self.engine.config.load().project_profile)
             generated = [(root.relative_to(integration) / name).as_posix() for root in profile.node_roots
                          for name in ("package-lock.json", "next-env.d.ts")]
-            spec = CandidateSpec(run=rid, operation=operation, stage="plan", purpose="plan_amendment",
+            spec = CandidateSpec.for_run(self.store, run=rid, operation=operation, stage="plan", purpose="plan_amendment",
                 generation=1, allowed_paths=["docs/aa2/plan.md"], sensitive_paths=self.engine.config.load().sensitive_paths,
                 generated_paths=generated,
                 permits=[permit] if permit else [],

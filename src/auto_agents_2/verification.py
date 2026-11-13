@@ -110,7 +110,7 @@ class VerificationService:
         # A success-shaped legacy CheckResult cannot hide an ignored file/mode
         # drift: complete collector identity is checked again before publication.
         candidates.verify_seal(ref, binding.seal)
-        if candidates.runtime_inputs(binding.mounts) != binding.input_identities:
+        if candidates.execution_inputs(binding.candidate, binding.mounts) != binding.input_identities:
             raise StateConflict("Dependency inputs changed during formal verification")
         store.checkpoint(ref.run, key, {"version": 1, "status": "completed", "binding": binding.model_dump(),
                                        "checks": [result.model_dump() for result in results]})

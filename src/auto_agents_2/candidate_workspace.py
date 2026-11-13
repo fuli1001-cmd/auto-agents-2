@@ -164,6 +164,19 @@ class CandidateSpec(Record):
     sensitive_paths: list[str] = []
     contracts: dict[str, str] = {}
 
+    @classmethod
+    def for_run(cls, store, **values):
+        """Bind a new reservation; never rewrite an already persisted spec."""
+        contracts = dict(values.get("contracts", {}))
+        policy = store.get(values["run"], "skills/policy")
+        if policy is not None:
+            from .skill_policy import SkillPolicyService
+            SkillPolicyService(store).require_policy(values["run"], policy)
+            if contracts.get("task_skill_policy", policy["hash"]) != policy["hash"]:
+                raise StateConflict("Candidate request has a different run skill policy")
+            contracts["task_skill_policy"] = policy["hash"]
+        return cls(**{**values, "contracts": contracts})
+
 
 class CandidateRef(Record):
     version: Literal[1] = 1
@@ -608,7 +621,8 @@ class CandidateWorkspace:
             if accepted_entries is None and (parent is None or accepted_parent):
                 accepted_entries = initial_entries
             anchors = prepare_anchors(self, spec, source, cid, skill_policy,
-                directories=[row["path"] for row in development["targets"] if row["kind"] == "directory"] if development else ())
+                directories=[row["path"] for row in development["targets"] if row["kind"] == "directory"] if development else (),
+                parent_candidate=parent if parent and initialization is None and not accepted_parent else None)
             initial_entries = collect(source, self.artifacts, sensitive_paths=spec.sensitive_paths,
                 placeholders=[".git"], expected_root=root_contract)
         baseline = {"version": 1, "commit": commit, "tree": git.tree(commit), "public": public,
@@ -821,13 +835,14 @@ class CandidateWorkspace:
             if entry["mode"] not in ({0o755} if entry["kind"] == "directory" else {0o644, 0o755}):
                 raise PolicyViolation("Candidate mode cannot be faithfully delivered by Git")
             if entry["kind"] == "directory" and not any(p.startswith(path + "/") for p in seal.entries):
-                if not anchors.get(path, {}).get("created"):
+                if not (anchors.get(path, {}).get("created") or anchors.get(path, {}).get("inherited")):
                     raise PolicyViolation("Git cannot deliver an independent empty directory")
         skill_changes = []
         if skill_binding:
             for change in seal.delta:
                 path = change["path"]
-                if path in anchors and anchors[path]["created"] and change["after"] == {"kind": "directory", "mode": 0o755}:
+                if (path in anchors and (anchors[path]["created"] or anchors[path].get("inherited"))
+                        and change["after"] == {"kind": "directory", "mode": 0o755}):
                     continue
                 if any(path == root or path.startswith(root + "/") for root in skill_binding["discovery_roots"]):
                     from .skill_development import require_authority
@@ -1097,7 +1112,17 @@ class CandidateWorkspace:
         return ExecutionBinding(candidate=ref, seal=ref.seal, gate=gate,
             commands=[command.model_dump() if hasattr(command, "model_dump") else command for command in commands],
             mounts=list(mounts), environment=environment or {}, derivations=data["derivations"],
-            input_identities=self.runtime_inputs(mounts))
+            input_identities=self.execution_inputs(ref, mounts))
+
+    def execution_inputs(self, ref, mounts):
+        inputs = self.runtime_inputs(mounts)
+        data = self.record(ref)
+        if data.get("skill_policy_ref"):
+            from .skill_candidates import require_binding
+            require_binding(self, ref, data)
+            inputs.update(task_skill_policy=data["skill_policy_ref"]["hash"],
+                          candidate_skill_binding=data["skill_binding"]["hash"])
+        return inputs
 
     @staticmethod
     def runtime_inputs(mounts):

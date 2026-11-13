@@ -80,7 +80,7 @@ class CandidateFinal:
             profile = ProjectProfile.detect(integration, self.engine.config.load().project_profile)
             generated = ["README.md", "AGENTS.md", *[(root.relative_to(integration) / name).as_posix()
                 for root in profile.node_roots for name in ("package-lock.json", "next-env.d.ts")]]
-            spec = CandidateSpec(run=rid, operation="readme", stage="readme", purpose="documentation",
+            spec = CandidateSpec.for_run(self.store, run=rid, operation="readme", stage="readme", purpose="documentation",
                 generation=self.store.run(rid)["data"].get("replans", 0) + 1,
                 allowed_paths=["README.md", "docs", ".env.example"], generated_paths=generated,
                 sensitive_paths=self.engine.config.load().sensitive_paths,

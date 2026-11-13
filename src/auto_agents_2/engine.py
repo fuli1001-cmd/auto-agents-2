@@ -2966,7 +2966,7 @@ class WorkflowEngine:
             sequence = self.store.get(rid, "author-sequence/clarify", 0) + 1
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/clarify", "aa2: accepted clarification inputs")
             path = f"docs/requirements/{rid}.md"
-            spec = CandidateSpec(run=rid, operation=operation, stage="clarify",
+            spec = CandidateSpec.for_run(self.store, run=rid, operation=operation, stage="clarify",
                 purpose="clarification_reentry" if operation != "clarify" else "specification",
                 generation=sequence, allowed_paths=[path], generated_paths=[path],
                 sensitive_paths=self.config.load().sensitive_paths,
@@ -3102,7 +3102,7 @@ class WorkflowEngine:
         data = candidates.record(binding.candidate)
         candidates.verify_seal(binding.candidate, binding.seal)
         if (data.get("execution_gate") != binding.gate or binding.commands != [c.model_dump() for c in commands]
-                or candidates.runtime_inputs(binding.mounts) != binding.input_identities):
+                or candidates.execution_inputs(binding.candidate, binding.mounts) != binding.input_identities):
             raise StateConflict("Existing-coverage execution inputs changed")
         raw = saved["environment"]
         environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"])
@@ -3164,7 +3164,7 @@ class WorkflowEngine:
             recovery.prepare(rid)
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/research", "aa2: accepted research inputs")
             sequence = self.store.get(rid, "author-sequence/provider_research", 0) + 1
-            spec = CandidateSpec(run=rid, operation="provider_research", stage="provider_research",
+            spec = CandidateSpec.for_run(self.store, run=rid, operation="provider_research", stage="provider_research",
                 purpose="research_recovery" if recovery.active(rid) else "research", generation=sequence,
                 allowed_paths=["docs/aa2/provider_research.md"], sensitive_paths=self.config.load().sensitive_paths,
                 contracts={"authority": digest(sources)})
@@ -3295,7 +3295,7 @@ class WorkflowEngine:
             if context["specification"] != self.store.get(rid, "clarify"):
                 raise StateConflict("Design author context does not match the accepted specification")
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/design", "aa2: accepted design inputs")
-            spec = CandidateSpec(run=rid, operation="design", stage="design", purpose="architecture",
+            spec = CandidateSpec.for_run(self.store, run=rid, operation="design", stage="design", purpose="architecture",
                 generation=self.store.run(rid)["data"].get("replans", 0) + 1, allowed_paths=DESIGN_SCOPES,
                 sensitive_paths=self.config.load().sensitive_paths,
                 contracts={"authority": digest(self.authority.identity(rid)), "specification": digest(context["specification"])})
@@ -3397,7 +3397,7 @@ class WorkflowEngine:
             if context["specification"] != self.store.get(rid, "clarify"):
                 raise StateConflict("Planner context differs from the accepted specification")
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/plan", "aa2: accepted planning inputs")
-            spec = CandidateSpec(run=rid, operation="plan", stage="plan", purpose="initial_plan",
+            spec = CandidateSpec.for_run(self.store, run=rid, operation="plan", stage="plan", purpose="initial_plan",
                 generation=self.store.run(rid)["data"].get("replans", 0) + 1, allowed_paths=["docs/aa2/plan.md"],
                 sensitive_paths=self.config.load().sensitive_paths, contracts={"authority": digest(sources)})
             pending = {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
@@ -3704,7 +3704,7 @@ class WorkflowEngine:
             purpose = ("merge_repair" if saved.get("baseline_initialization", {}).get("conflicts") else
                        "task_repair" if saved.get("parent_candidate") or saved.get("baseline_initialization", {}).get("kind") == "legacy_source_initialization"
                        else "implementation")
-            spec = CandidateSpec(run=rid, operation=key, stage="implement", purpose=purpose,
+            spec = CandidateSpec.for_run(self.store, run=rid, operation=key, stage="implement", purpose=purpose,
                 generation=saved["generation"], task=task.id, origin=task.origin_id or task.id,
                 revision=str(state["revision"]), allowed_paths=task.allowed_paths, generated_paths=generated,
                 sensitive_paths=self.config.load().sensitive_paths, contracts=contracts,

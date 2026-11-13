@@ -671,6 +671,11 @@ class WorkspaceManager:
         from .safe_files import directory_fd, regular_file
         data = candidates.record(ref)
         seal = candidates.verify_seal(ref, ref.seal)
+        from .skill_candidates import verify_anchors
+        anchors = verify_anchors(candidates, ref, data)
+        omitted_anchors = sorted(name for name in anchors
+            if not any(path.startswith(name + "/") and entry["kind"] != "directory"
+                        for path, entry in seal.entries.items()))
         if data["status"] not in {"COMMITTED", "INTEGRATED"} or not data.get("acceptance"):
             raise StateConflict("Stage handoff requires a privately committed accepted candidate")
         commit = data["commit"]
@@ -684,10 +689,13 @@ class WorkspaceManager:
                 raise StateConflict("Stage integration baseline changed before handoff")
             intent = {"version": 1, "target": str(target), "before": before, "commit": commit,
                       "tree": data["commit_intent"]["tree"], "seal": ref.seal, "acceptance": data["acceptance"]}
+            if omitted_anchors:
+                intent["git_omitted_anchors"] = omitted_anchors
             data["handoff_intent"] = intent
             candidates._save(ref, data)
         if (intent["target"] != str(target) or intent["commit"] != commit or intent["seal"] != ref.seal
-                or intent["acceptance"] != data["acceptance"] or intent["before"] != data["baseline"]["commit"]):
+                or intent["acceptance"] != data["acceptance"] or intent["before"] != data["baseline"]["commit"]
+                or intent.get("git_omitted_anchors", []) != omitted_anchors):
             raise StateConflict("Stage handoff intent changed")
         head = git(target, "rev-parse", "HEAD")
         if head not in {intent["before"], commit} or git(target, "status", "--porcelain", "--untracked-files=all"):
@@ -731,6 +739,12 @@ class WorkspaceManager:
         # Check real checkout bytes and mode, not merely tree identity. This does
         # not read inherited secret bodies or copy source into the checkout.
         for name, entry in seal.entries.items():
+            if name in intent.get("git_omitted_anchors", []):
+                if (entry["kind"] != "directory" or os.path.lexists(target / name)
+                        or any(path.startswith(name + "/") and child["kind"] != "directory"
+                               for path, child in seal.entries.items())):
+                    raise StateConflict("Git-omitted candidate anchor has an unexpected checkout postimage")
+                continue
             if entry["kind"] == "directory":
                 with directory_fd(target / name) as directory:
                     if stat.S_IMODE(os.fstat(directory).st_mode) != entry["mode"]:

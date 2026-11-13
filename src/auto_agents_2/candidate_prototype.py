@@ -156,7 +156,7 @@ class CandidatePrototype:
                 elif not previous.get("integrated"):
                     raise StateConflict("Retained prototype needs explicit baseline reconciliation before inheritance")
             sequence = self.store.get(rid, "author-sequence/prototype", 0) + 1
-            spec = CandidateSpec(run=rid, operation="prototype", stage="prototype", purpose="prototype",
+            spec = CandidateSpec.for_run(self.store, run=rid, operation="prototype", stage="prototype", purpose="prototype",
                 generation=sequence, allowed_paths=[*paths, REPORT], sensitive_paths=engine.config.load().sensitive_paths,
                 contracts={"specification": digest(assessment), "authority": digest(engine.authority.identity(rid))})
             pending = {"output_protocol": "workspace-files-v1", "identity": digest([

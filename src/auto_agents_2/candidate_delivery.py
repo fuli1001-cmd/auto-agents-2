@@ -131,7 +131,7 @@ class CandidateDelivery:
             entries = controller.entries(pending["merge"]["tree"])
             generated = ["AGENTS.md", "README.md", *[(Path(path).parent / name).as_posix()
                 for path in entries if Path(path).name == "package.json" for name in ("package-lock.json", "next-env.d.ts")]]
-            spec = CandidateSpec(run=rid, operation=key, stage="readme", purpose="delivery_recheck",
+            spec = CandidateSpec.for_run(self.store, run=rid, operation=key, stage="readme", purpose="delivery_recheck",
                 generation=journal["reintegrations"], allowed_paths=["README.md", "docs", ".env.example"],
                 generated_paths=generated, sensitive_paths=self.engine.config.load().sensitive_paths,
                 contracts={"plan": digest(plan.model_dump()), "authority": digest(pending["authority_sources"]),
@@ -230,7 +230,7 @@ class CandidateDelivery:
                 entries = controller.entries(merge["conflict_tree"] if merge else journal["candidate"])
                 generated = ["AGENTS.md", "README.md", *[(Path(path).parent / name).as_posix()
                     for path in entries if Path(path).name == "package.json" for name in ("package-lock.json", "next-env.d.ts")]]
-                spec = CandidateSpec(run=rid, operation="delivery-repair/" + str(reserved["round"]),
+                spec = CandidateSpec.for_run(self.store, run=rid, operation="delivery-repair/" + str(reserved["round"]),
                     stage="implement", purpose="delivery_repair", task="delivery", origin="delivery",
                     generation=reserved["round"], allowed_paths=scopes, generated_paths=generated, permits=[permit_key],
                     sensitive_paths=self.engine.config.load().sensitive_paths,

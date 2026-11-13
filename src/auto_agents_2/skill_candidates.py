@@ -23,21 +23,49 @@ def policy_for(candidates, spec):
 
 
 def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edit_authority=None):
-    key = "skills/candidate-slot/" + digest([spec.model_dump(), commit,
-        parent.model_dump() if parent else None, initialization, edit_authority])
-    value = {"version": 1, "candidate": cid, "spec": spec.model_dump(), "commit": commit}
+    inputs = [spec.model_dump(), commit, parent.model_dump() if parent else None, initialization]
+    key = "skills/candidate-slot/" + digest(inputs)
+    legacy_key = "skills/candidate-slot/" + digest([*inputs, edit_authority])
+    guard = "skills/candidate-reservation/" + digest([spec.operation, spec.generation])
+    request = digest([*inputs, edit_authority])
+    value = {"version": 1, "candidate": cid, "spec": spec.model_dump(), "commit": commit,
+             "edit_authority": edit_authority}
     with candidates.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        previous = candidates.store.checkpoint_get_db(db, spec.run, key)
-        if previous is not None:
+        reservation = candidates.store.checkpoint_get_db(db, spec.run, guard)
+        if reservation is not None:
+            if reservation["request"] != request:
+                raise StateConflict("skill_candidate_reservation_changed")
+            return reservation["candidate"], False
+        # Preserve earlier slot records byte-for-byte. A changed request cannot
+        # allocate another source under the same operation/generation.
+        for old_key, previous in candidates.store.checkpoint_rows_db(db, spec.run, prefix="skills/candidate-slot/"):
+            old_spec = previous["spec"]
+            if (old_spec["operation"], old_spec["generation"]) != (spec.operation, spec.generation):
+                continue
+            if (old_key not in {key, legacy_key}
+                    or old_key == key and previous.get("edit_authority") != edit_authority):
+                raise StateConflict("skill_candidate_reservation_changed")
+            candidates.store._put(db, spec.run, guard, {"request": request, "candidate": previous["candidate"]})
             return previous["candidate"], False
         candidates.store._put(db, spec.run, key, value)
+        candidates.store._put(db, spec.run, guard, {"request": request, "candidate": cid})
     return cid, True
 
 
-def prepare_anchors(candidates, spec, source, cid, policy_ref, *, directories=()):
+def prepare_anchors(candidates, spec, source, cid, policy_ref, *, directories=(), parent_candidate=None):
     """First bounded discovery domain. Other provider roots await their adapter."""
     anchors = []
+    inherited = {}
+    if parent_candidate is not None:
+        previous = candidates.record(parent_candidate)
+        candidates.verify_seal(parent_candidate, parent_candidate.seal)
+        if previous.get("skill_policy_ref") != policy_ref:
+            raise StateConflict("skill_anchor_parent_policy_changed")
+        for ref in previous.get("mount_anchors", []):
+            row = candidates.artifacts.json(ref)
+            if row["created"] or row.get("inherited"):
+                inherited[row["path"]] = ref
     paths = {".agents", ".agents/skills"}
     for directory in directories:
         path = Path(canonical(directory))
@@ -59,6 +87,8 @@ def prepare_anchors(candidates, spec, source, cid, policy_ref, *, directories=()
             intent = {"version": 1, "phase": "reserved", "run": spec.run, "candidate": cid,
                 "path": relative, "parent_identity": parent_identity, "policy": policy_ref,
                 "created": before is None, "mode": 0o755}
+            if before is not None and relative in inherited:
+                intent["inherited"] = {"candidate": parent_candidate.model_dump(), "anchor": inherited[relative]}
             candidates.store.checkpoint(spec.run, key, intent)
             if before is None:
                 os.mkdir(path.name, 0o755, dir_fd=parent)
@@ -83,6 +113,18 @@ def verify_anchors(candidates, ref, data):
         if (row.get("phase") != "completed" or row.get("run") != ref.run or row.get("candidate") != ref.id
                 or row.get("policy") != data.get("skill_policy_ref") or owned.get("receipt") != receipt):
             raise StateConflict("skill_anchor_ownership_changed")
+        if row.get("inherited"):
+            from .candidate_workspace import CandidateRef
+            parent = CandidateRef.model_validate(row["inherited"]["candidate"])
+            if data.get("parent") != parent.model_dump() or parent.id == ref.id:
+                raise StateConflict("skill_anchor_inheritance_changed")
+            previous = candidates.record(parent)
+            candidates.verify_seal(parent, parent.seal)
+            ancestor = candidates.artifacts.json(row["inherited"]["anchor"])
+            if (previous.get("skill_policy_ref") != data.get("skill_policy_ref")
+                    or row["inherited"]["anchor"] not in previous.get("mount_anchors", [])
+                    or ancestor["path"] != row["path"] or not (ancestor["created"] or ancestor.get("inherited"))):
+                raise StateConflict("skill_anchor_inheritance_unowned")
         with directory_fd(path) as directory, directory_fd(path.parent) as parent:
             here, above = os.fstat(directory), os.fstat(parent)
             if ([here.st_dev, here.st_ino, stat.S_IMODE(here.st_mode)] != row["identity"]
