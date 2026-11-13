@@ -184,7 +184,8 @@ async def test_actual_author_and_reviewer_projection_keep_source_protocol_withou
 
 
 @pytest.mark.asyncio
-async def test_pending_delivery_reassesses_legacy_verdict_before_completion(tmp_path, monkeypatch):
+@pytest.mark.parametrize("boundary", ["normal", "after_review", "answers", "source", "budget", "journal"])
+async def test_pending_delivery_reassesses_legacy_verdict_before_completion(tmp_path, monkeypatch, boundary):
     import asyncio
 
     from auto_agents_2.workspace import git
@@ -208,12 +209,86 @@ async def test_pending_delivery_reassesses_legacy_verdict_before_completion(tmp_
     raw.pop("authority")  # Reproduce a previously accepted legacy verdict.
     workflow.store.checkpoint(rid, "verify/review", raw)
     calls = len(workflow.agent.views)
+    original_invoke = workflow._invoke
+    sources = []
+    mutations = []
+    async def same_candidate(stage, context, schema, work, run_id, operation, *args, **kwargs):
+        if operation.startswith("delivery/authority-reaudit/"):
+            binding = journal["candidate_binding"]
+            assert str(work) == binding["candidate"]["source"] and str(work) != journal["work"]
+            assert kwargs["workspace_access"].candidate.model_dump() == binding["candidate"]
+            assert kwargs["workspace_access"].mode == "read_only"
+            sources.append(str(work))
+        result = await original_invoke(stage, context, schema, work, run_id, operation, *args, **kwargs)
+        if operation.startswith("delivery/authority-reaudit/") and boundary in {"answers", "source", "budget", "journal"}:
+            if boundary == "answers":
+                question = workflow.store.request(rid, "clarify/late-boundary/0", "Additional product requirement?", digest("late-boundary"))
+                workflow.store.answer(question["id"], "Preserve the additional explicit fixture requirement", question["artifact_hash"])
+                assert workflow.store.submitted_answers(rid)
+            elif boundary == "source":
+                (work / "calc.py").write_text("preserve_concurrent_user_postimage = True\n")
+            elif boundary == "budget":
+                workflow.store.checkpoint(rid, "rounds/T1", {**rounds, "round": rounds["round"] + 1})
+            else:
+                workflow.store.checkpoint(rid, "delivery/journal", {**journal, "fixture_concurrent_revision": True})
+            mutations.append(boundary)
+        return result
+    monkeypatch.setattr(workflow, "_invoke", same_candidate)
+    if boundary in {"answers", "source", "budget", "journal"}:
+        from auto_agents_2.faults import StateConflict
+        with pytest.raises(StateConflict):
+            await workflow.authority.reaudit_delivery(rid, journal)
+        assert mutations == [boundary] and len(sources) == 1
+        assert workflow.store.get(rid, "delivery/authority-review") is None
+        assert workflow.store.current()["status"] != "SUCCEEDED"
+        assert git(project, "rev-parse", "HEAD") == before
+        if boundary == "source":
+            from pathlib import Path
+            assert Path(sources[0], "calc.py").read_text() == "preserve_concurrent_user_postimage = True\n"
+        if boundary == "budget":
+            assert workflow.store.get(rid, "rounds/T1")["round"] == rounds["round"] + 1
+        return
+    if boundary == "after_review":
+        from auto_agents_2.review_evidence import ReviewEvidence
+        with monkeypatch.context() as patch:
+            def interrupted(*args, **kwargs):
+                raise OSError("fixture review publication interruption")
+            patch.setattr(ReviewEvidence, "complete", interrupted)
+            with pytest.raises(OSError, match="publication interruption"):
+                await workflow.authority.reaudit_delivery(rid, journal)
+        assert workflow.store.get(rid, "delivery/authority-review") is None
     result = await workflow.start(run_id=rid)
     assert result["status"] == "SUCCEEDED"
     assert git(project, "rev-parse", "HEAD") == before
     assert workflow.store.get(rid, "rounds/T1") == rounds
     assert len([s for s, _ in workflow.agent.views[calls:] if s == "verify"]) == 1
     assert workflow.store.get(rid, "delivery/authority-review")["review"]["approved"]
+    assert sources == [journal["candidate_binding"]["candidate"]["source"]] * (2 if boundary == "after_review" else 1)
+
+
+@pytest.mark.parametrize("identity_version", [1, 2])
+async def test_genuine_legacy_delivery_authority_keeps_journal_wire_and_checkout_owner(tmp_path, monkeypatch, identity_version):
+    from test_recovery_policy import ready
+
+    from auto_agents_2.workspace import git, legacy_tree_hash, tree_hash
+    workflow, rid, work, _, _ = ready(tmp_path, SourceAgent())
+    journal = {"identity_version": identity_version, "phase": "completion_pending", "work": str(work),
+        "candidate": git(work, "rev-parse", "HEAD"), "source_hash": (legacy_tree_hash if identity_version == 1 else tree_hash)(work),
+        "plan": None}
+    workflow.store.checkpoints(rid, {"delivery/journal": journal, "verify/review": {"approved": True, "summary": "old verdict", "findings": []},
+        "rounds/T3": {"round": 9, "stalled": 4}})
+    with workflow.store.connect() as db:
+        original = workflow.store.checkpoint_wire_bytes_db(db, rid, "delivery/journal")
+    def forbidden(*args, **kwargs):
+        pytest.fail("Legacy journal was reinterpreted as a v3 candidate")
+    monkeypatch.setattr("auto_agents_2.candidate_final.verification_source", forbidden)
+    await workflow.authority.reaudit_delivery(rid, journal)
+    supplement = workflow.store.get(rid, "delivery/authority-review")
+    assert supplement["review"]["approved"] and "candidate_binding" not in supplement
+    with workflow.store.connect() as db:
+        assert workflow.store.checkpoint_wire_bytes_db(db, rid, "delivery/journal") == original
+        assert not workflow.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/")
+    assert workflow.store.get(rid, "rounds/T3") == {"round": 9, "stalled": 4}
 
 
 @pytest.mark.parametrize("action,allowed", [("repair", False), ("diagnose", True), ("recheck", True)])

@@ -563,3 +563,10 @@ remain consumable by their original journal owner. This guard is an explicit
 incomplete-admission boundary, not a working native dispatch implementation.
 Policy v2 qualification additionally requires observed discovery closure, frozen
 inputs, source entry behavior, native constraint intersection and no promotion.
+
+Pending v3 delivery authority reassessment reads the original accepted candidate
+through its source-to-handoff binding. It preserves the completed environment and
+formal observations, invokes a fresh read-only review, and publishes the verdict
+with source, authority, journal and budget guards. A crash after the review can
+reuse that exact recorded response; concurrent changes cannot publish its verdict.
+Historical v1/v2 delivery journals retain their existing checkout/hash interpretation.

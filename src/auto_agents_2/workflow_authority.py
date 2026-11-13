@@ -423,6 +423,8 @@ class WorkflowAuthority:
             # current-authority review finish. The interim worktree is expected
             # to differ; it is not a stable candidate allowed to be published.
             return
+        if journal.get("identity_version") == 3:
+            return await self._reaudit_candidate_delivery(rid, journal)
         from pathlib import Path
 
         from .faults import ApprovalBoundary
@@ -464,6 +466,59 @@ class WorkflowAuthority:
             # Publication has already occurred: do not let a new review create
             # implicit write authority or mark completion. Existing delivery
             # recovery can assess the retained, grounded failure.
+            raise ApprovalBoundary("Pending delivery requires resolution of its independently grounded review")
+
+    async def _reaudit_candidate_delivery(self, rid, journal):
+        """Review the accepted source, then CAS its separate handoff consumer."""
+        from .candidate_final import verification_source
+        from .candidate_workspace import CandidateRef, WorkspaceAccess
+        from .faults import ApprovalBoundary
+        from .review_evidence import ReviewEvidence
+        from .source_history import SourceHistory
+        from .workspace import tree_hash
+        binding = journal["candidate_binding"]
+        ref = CandidateRef.model_validate(binding["candidate"])
+        supplement = self.store.get(rid, "delivery/authority-review")
+        raw = self.store.get(rid, "verify/review")
+        if supplement and supplement.get("candidate_binding") == binding:
+            raw = supplement.get("review")
+        checks = self.store.get(rid, "verify/checks", [])
+        visuals = self.store.get(rid, "verify/visuals", [])
+        guards = {"delivery/journal": journal, "verify/candidate": binding, "verify/checks": checks,
+                  "verify/visuals": self.store.get(rid, "verify/visuals"),
+                  "verify/review": self.store.get(rid, "verify/review"), "delivery/authority-review": supplement,
+                  "rounds/delivery": self.store.get(rid, "rounds/delivery"),
+                  "authority/accepted/design": self.store.get(rid, "authority/accepted/design")}
+        sources = self.identity(rid)
+        origins = self.store.task_origin_state(rid)
+        with verification_source(self.engine, rid, journal) as (work, _environment):
+            before = tree_hash(work)
+            if self.reusable(rid, raw):
+                proof = self.receipt(rid, raw)
+                if raw["approved"] and proof["basis"]["source_hash"] == before:
+                    return
+            evidence = ReviewEvidence(self.store)
+            if not evidence.retain(rid, "verify/review-evidence", checks):
+                raise StateConflict("Delivery authority review requires retained formal evidence; no automatic re-execution")
+            plan = parse_plan(journal["plan"]) if journal.get("plan") else None
+            history = SourceHistory(self.engine)
+            context = {"project": self.engine.contexts.build(work), "plan": journal.get("plan"),
+                "specification": self.store.get(rid, "clarify"), "previous_verdict": raw, "evidence": checks,
+                "implemented_visuals": visuals,
+                "source_history": history.collect_plan(rid, work, plan) if plan else history.collect_protected(rid, work),
+                "controller_feedback": "Reassess this exact accepted candidate under current requirement authority. "
+                    "The Git handoff is a separate publication consumer, not replacement execution source."}
+            review = await self.engine._invoke("verify", context, ReviewResult, work, rid,
+                "delivery/authority-reaudit/" + journal["candidate"], fresh=True, interactive_retry=False,
+                workspace_access=WorkspaceAccess(mode="read_only", purpose="final_review", candidate=ref, input_seal=ref.seal))
+            if tree_hash(work) != before:
+                raise StateConflict("Delivery candidate changed during authority reassessment")
+            evidence.complete(rid, "verify/review-evidence", checks,
+                guards=guards, authority_sources=sources, source_candidate=ref.model_dump(), origin_state=origins,
+                integration_source={"path": journal["work"], "head": journal["candidate"], "source_hash": journal["source_hash"]},
+                updates={"delivery/authority-review": {"candidate": journal["candidate"], "candidate_binding": binding,
+                    "source_hash": before, "review": review.model_dump()}})
+        if not review.approved:
             raise ApprovalBoundary("Pending delivery requires resolution of its independently grounded review")
 
     def route_dispute(self, rid, result):
