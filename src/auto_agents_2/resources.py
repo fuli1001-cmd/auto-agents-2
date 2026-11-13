@@ -133,20 +133,36 @@ class ResourceManager:
                 remaining = db.execute("SELECT 1 FROM resources WHERE run_id=? AND kind='worktree' AND state!='removed'", (rid,)).fetchone()
             if remaining:
                 raise AA2Error("Delivery worktree cleanup is still pending")
+            with self.store.connect() as db:
+                candidates = self.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/")
+            # Candidate retirement owns these Git anchors and consumer journals.
+            # A terminal run or delivery receipt does not prove that every writer,
+            # environment, retained parent or cross-run source consumer is closed.
+            # Keep the complete owned ref set until that owner reconciles it; even
+            # an integration ref can be an unfinished candidate's only base anchor.
+            if candidates:
+                from .util import digest
+                self.store.checkpoint(rid, "candidate-lifecycle-retention", {
+                    "version": 1, "delivery_receipt": receipt["digest"],
+                    "candidates": {key: digest(value) for key, value in candidates},
+                    "owned_refs": receipt.get("owned_refs", {}),
+                    "reason": "Candidate retirement and consumer closure must precede Git or journal collection"})
             for ref, oid in receipt.get("owned_refs", {}).items():
                 if not ref.startswith(f"refs/aa2/{rid}/"):
                     raise PolicyViolation("Invalid owned delivery ref")
+                if candidates:
+                    continue
                 found = git(self.store.root.parent, "for-each-ref", "--format=%(objectname)", ref)
                 if found:
                     git(self.store.root.parent, "update-ref", "-d", ref, oid)
             with self.store.connect() as db:
                 # Keep compact task verdicts; remove proposal bodies and duplicate contexts.
-                for key, value in receipt["evidence"].items():
+                for key, value in (() if candidates else receipt["evidence"].items()):
                     if key.startswith("develop/task/"):
                         update_wire_db(db, rid, key, json.dumps(value))
-                for prefix in ("candidate/", "invocation/", "provider-result/", "materials/", "presentation/", "proposal-recovery/requests/", "environment/logs/"):
+                for prefix in (() if candidates else ("candidate/", "invocation/", "provider-result/", "materials/", "presentation/", "proposal-recovery/requests/", "environment/logs/")):
                     delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND key LIKE ?', (rid, prefix + '%'))
-                for prefix in ("clarify_context", "replan_feedback", "readme", "delivery/journal"):
+                for prefix in (() if candidates else ("clarify_context", "replan_feedback", "readme", "delivery/journal")):
                     delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND key=?', (rid, prefix))
             self.collect_artifacts()
         except (OSError, AA2Error, sqlite3.Error) as exc:

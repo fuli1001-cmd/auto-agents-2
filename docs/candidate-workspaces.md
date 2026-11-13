@@ -271,6 +271,16 @@ a failed new author operation.
 
 ## Ownership and storage
 
+Run completion is not candidate retirement. While candidate lifecycle records
+exist, generic delivery GC retains their original consumer journals and the
+delivery receipt's complete owned Git ref set, including baseline anchors.
+`candidate-lifecycle-retention` records that ownership decision. This prevents
+generic run cleanup from deleting a retained generation's only Git ancestry or
+rewriting its original operation bytes. Worktree cleanup still follows its
+existing independent rules. Candidate consumer closure and final release remain
+a separate, unfinished migration gate; this retention decision does not claim
+that a writer, environment or source consumer has completed.
+
 Each candidate owns `source`, `public-git` and `runtime` directories below the
 controller's candidate root. Its real Git index is in a separate candidate-control
 directory. Registration and resource holds precede filesystem creation. Holds

@@ -51,7 +51,13 @@ async def test_delivers_root_and_reuses_target_without_run_branches(tmp_path, br
     assert (project / "calc.py").exists()
     assert (project / "existing.txt").read_text() == "keep"
     assert not git(project, "status", "--porcelain")
-    assert not git(project, "for-each-ref", "refs/aa2", "refs/heads/aa2")
+    assert not git(project, "for-each-ref", "refs/heads/aa2")
+    retained = workflow.store.get(run["id"], "candidate-lifecycle-retention")
+    refs = dict(line.split(" ", 1) for line in git(project, "for-each-ref",
+        "--format=%(refname) %(objectname)", "refs/aa2").splitlines())
+    assert refs == retained["owned_refs"]
+    assert retained["delivery_receipt"] == workflow.store.get(run["id"], "delivery/receipt")["digest"]
+    assert all(name.startswith(f"refs/aa2/{run['id']}/") for name in refs)
     assert not run["data"]["cleanup_pending"]
     head = git(project, "rev-parse", "HEAD")
     calls = len(workflow.agent.calls)
@@ -867,9 +873,14 @@ async def test_usage_ledger_and_receipt_survive_artifact_compaction(tmp_path):
     usage = workflow.store.usage_summary(run["id"])
     assert usage["total_tokens"] == len(agent.calls) * 5 and usage["complete"]
     assert workflow.store.get(run["id"], "delivery/receipt")["tokens"] == usage
-    assert workflow.store.get(run["id"], "develop/task/T1").get("implementation") is None
+    task = workflow.store.get(run["id"], "develop/task/T1")
+    assert task["output_protocol"] == "workspace-files-v1" and "changes" not in task["implementation"]
+    with workflow.store.connect() as db:
+        original = workflow.store.checkpoint_wire_bytes_db(db, run["id"], "develop/task/T1")
     workflow.resources.finish_delivery(run["id"])
     assert workflow.store.usage_summary(run["id"]) == usage
+    with workflow.store.connect() as db:
+        assert workflow.store.checkpoint_wire_bytes_db(db, run["id"], "develop/task/T1") == original
 
 
 @pytest.mark.asyncio
