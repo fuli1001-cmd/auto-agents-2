@@ -30,6 +30,8 @@ READ_PURPOSES = {
 PROOFS = frozenset({'outer_projection', 'native_settings', 'source_access', 'direct_file_tools',
     'command_sandbox', 'descendants', 'private_inputs', 'tool_environment', 'tool_network',
     'host_sockets', 'disabled_extensions', 'dynamic_configuration', 'explicit_denials', 'cleanup'})
+SKILL_PROOFS = frozenset({'skill_discovery_closure', 'skill_frozen_inputs', 'skill_source_entries',
+                        'skill_native_constraint_intersection', 'skill_no_promotion'})
 
 
 class ProviderMount(Record):
@@ -79,10 +81,11 @@ class CapabilityReceipt(Record):
     provider_observed: bool = False
 
     def require(self, policy: ProviderInvocationPolicy):
+        required = PROOFS | SKILL_PROOFS if policy.version == 2 else PROOFS
         if (self.policy_hash != digest(policy.model_dump()) or policy.role not in self.roles
                 or not self.provider_observed or self.cleanup != 'cleaned'
-                or set(self.observations) != PROOFS or set(self.evidence) != PROOFS
-                or any(self.observations[name] != 'passed' or not self.evidence[name] for name in PROOFS)):
+                or set(self.observations) != required or set(self.evidence) != required
+                or any(self.observations[name] != 'passed' or not self.evidence[name] for name in required)):
             raise PolicyViolation('Provider capability unavailable or changed; preserve observations without dispatch')
 
 

@@ -250,6 +250,25 @@ class ProviderRouter:
             if token is not None:
                 _workspace_access.reset(token)
 
+    def _require_skill_dispatch(self, stage, run_id, operation, access):
+        if self.store.get(run_id, "skills/policy") is not None:
+            # A local kernel projection is not native admission. Until normal
+            # transport preparation can produce and consume its qualified v2
+            # invocation, do not fall through to the legacy sandbox.spawn path.
+            # This occurs before native dispatch/retry reservations; retained
+            # results are consumed by their existing controller journal owners.
+            from .faults import StateConflict
+            from .skill_policy import SkillPolicyService
+            policy_ref = self.store.get(run_id, "skills/policy")
+            policy = SkillPolicyService(self.store).require_policy(run_id, policy_ref)
+            key = "skills/dispatch-blocked/" + digest([stage, operation, policy_ref,
+                access.model_dump() if access else None])
+            if self.store.get(run_id, key) is None:
+                self.store.checkpoint(run_id, key, {"version": 1, "stage": stage, "operation": operation,
+                    "policy": policy_ref, "qualification": policy.qualification,
+                    "status": "not_dispatched", "reason": "normal_native_policy_dispatch_unqualified"})
+            raise StateConflict("normal_native_policy_dispatch_unqualified: preserve skill policy; no legacy transport fallback")
+
     async def _invoke_access(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
         if access is not None and access.mode == "read_only" and access.purpose == "metadata_correction":
             return await self._correct_metadata(stage, context, schema, workspace, run_id, operation, access)
@@ -300,6 +319,7 @@ class ProviderRouter:
                     and self.store.get(run_id, "candidate-cleanup/" + data["writer"]["attempt"])):
                 return schema.model_validate(retained["result"])
             raise StateConflict("Candidate attempt already reserved or failed; preserve source, counts and refusal")
+        self._require_skill_dispatch(stage, run_id, operation, access)
         candidates.verify_seal(access.candidate, access.input_seal)
         effective = self.effective(stage, cfg.active_provider)
         self.store.checkpoint(run_id, key, {"version": 1, "input": identity, "status": "reserved",
@@ -341,11 +361,15 @@ class ProviderRouter:
                 self.sandbox.confirm_record(retained["cleanup_record"])
                 return schema.model_validate(retained["result"])
             raise StateConflict("Metadata correction is already reserved without completion; no redispatch")
+        self._require_skill_dispatch(stage, run_id, operation, access)
         self.store.checkpoint(run_id, key, {"version": 1, "input": identity, "status": "reserved",
             "candidate": access.candidate.id, "seal": access.input_seal, "config_hash": effective["fingerprint"]})
         return await self._call(effective, stage, context, schema, workspace, run_id, operation, True)
 
     async def _invoke_candidates(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        selected_access = _workspace_access.get()
+        self._require_skill_dispatch(stage, run_id, operation,
+            selected_access[1] if selected_access and selected_access[0] == operation else None)
         cfg = self.config.load()
         scope = CALL.get()
         if scope is not None and scope.role == "correction":

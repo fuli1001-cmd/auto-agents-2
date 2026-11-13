@@ -154,7 +154,8 @@ class CodexTransport:
         # This narrows host discovery only. Observed repo skills can still be
         # discovered, so dynamic_configuration remains an independent failed/
         # unknown capability until the native runtime boundary is demonstrated.
-        result['features']['skip_host_skill_discovery'] = True
+        if policy.version == 1:
+            result['features']['skip_host_skill_discovery'] = True
         for entry in result.get('mcp_servers', {}).values():
             entry['enabled'] = False
         return result
@@ -259,6 +260,9 @@ class AntigravityTransport:
                        for rows in old.values())):
             raise PolicyViolation('Antigravity native permission constraints are not understood')
         allow, deny = [], list(old.get('deny', []))
+        if (policy.version == 2 and any(row.purpose == 'skill_source' for row in policy.mounts)
+                and (old.get('deny') or old.get('ask'))):
+            raise PolicyViolation('Antigravity skill aliases require proven native deny/ask intersection')
         # unsandboxed rules are account-dependent and are not an independent
         # escape barrier. No command allow rule is emitted; native sandbox/ask
         # behavior must still be proven for the selected account before dispatch.

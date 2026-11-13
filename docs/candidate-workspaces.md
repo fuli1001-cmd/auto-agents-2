@@ -555,3 +555,11 @@ This is an incomplete implementation milestone. Production origin admission,
 complete provider discovery, native restrictions on mapped paths, normal provider
 permission dispatch and resource retirement still require integration and capability
 evidence. Controlled controller/kernel tests do not establish native provider readiness.
+
+The normal router currently blocks new calls for a run carrying this content-only
+skill policy before creating native dispatch/retry reservations. It cannot fall
+through to the old transport path. Exact previously persisted author responses
+remain consumable by their original journal owner. This guard is an explicit
+incomplete-admission boundary, not a working native dispatch implementation.
+Policy v2 qualification additionally requires observed discovery closure, frozen
+inputs, source entry behavior, native constraint intersection and no promotion.
