@@ -171,13 +171,13 @@ def task_initialization(engine, rid, task, plan, saved, base):
     from .workspace import EXCLUDED, CandidateGit
     observation = capture_task(engine, rid, task, plan, saved)
     captured = engine.artifacts.json(observation)
-    if captured["head"] != base:
-        raise StateConflict("Historical source requires explicit accepted-baseline reconciliation before a new writer")
     for path, entry in captured["entries"].items():
         if entry["kind"] == "directory" and not any(
                 child.startswith(path + "/") and value["kind"] == "file"
                 for child, value in captured["entries"].items()):
             raise StateConflict("Historical independent empty directories cannot be silently dropped by Git initialization")
+    if captured["head"] != base:
+        return advanced_initialization(engine, rid, task, plan, saved, base, observation)
     key = "legacy-source-initialization/" + observation["hash"]
     retained = engine.store.get(rid, key)
     if retained:
@@ -205,6 +205,82 @@ def task_initialization(engine, rid, task, plan, saved, base):
     return {**value, "receipt": receipt}
 
 
+def advanced_initialization(engine, rid, task, plan, saved, base, observation):
+    """Merge archived actual legacy files privately before issuing a new writer."""
+    from types import SimpleNamespace
+
+    from .private_merge import merge_trees, public_tree, validate_configuration
+    from .readview import sensitive
+    from .workspace import EXCLUDED, CandidateGit, path_allowed
+
+    captured = engine.artifacts.json(observation)
+    integration = engine.store.root / "worktrees" / rid / "integration"
+    def incoming_current():
+        if (not integration.is_dir() or git(integration, "rev-parse", "HEAD") != base
+                or git(integration, "status", "--porcelain", "--untracked-files=all")
+                or not engine.workspaces.is_ancestor(captured["head"], base)):
+            raise StateConflict("Historical merge requires the current accepted descendant integration baseline")
+    incoming_current()
+    key = "legacy-source-initialization/" + observation["hash"] + "/" + base
+    old = engine.store.get(rid, key)
+    if old is not None:
+        if old.get("phase") != "completed":
+            raise StateConflict("Historical private merge outcome unknown; preserve its journal and source")
+        value = engine.artifacts.json(old["receipt"])
+        if any(not path_allowed(row["path"], task.allowed_paths) for row in value["merge"]["conflicts"]):
+            raise StateConflict("Historical baseline conflict lies outside the existing repair scope; retained without a writer")
+        return {**value, "receipt": old["receipt"]}
+    control = engine.store.root / "candidate-control" / rid / ("legacy_merge_" + digest([observation, base]))
+    if control.exists() or control != control.resolve():
+        raise StateConflict("Historical private merge workspace has an unowned preimage")
+    resource = engine.resources.register(control, "candidate_control", rid)
+    hold = engine.resources.hold(control, "historical baseline merge input", rid)
+    intent = {"version": 2, "phase": "started", "observation": observation, "incoming": base,
+              "control": str(control), "resource": resource, "hold": hold}
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if engine.store.checkpoint_get_db(db, rid, key) is not None:
+            raise StateConflict("Historical private merge reservation changed")
+        engine.store._put(db, rid, key, intent)
+    source = control / "source"
+    source.mkdir(parents=True)
+    controller = CandidateGit(engine.project, source, control)
+    validate_configuration(controller)
+    ancestor_entries, incoming_entries = controller.entries(captured["head"]), controller.entries(base)
+    for entries in (ancestor_entries, incoming_entries):
+        if any(sensitive(Path(path), engine.config.load().sensitive_paths) or set(Path(path).parts) & EXCLUDED
+               or entry["mode"] not in {"100644", "100755"} for path, entry in entries.items()):
+            raise StateConflict("Historical private/inherited baseline needs its exact input reconciliation")
+    retained_tree = controller.build_tree({"tree": controller.tree(captured["head"]), "public": ancestor_entries, "inherited": {}},
+        SimpleNamespace(entries=captured["entries"]), engine.artifacts)
+    ancestor_tree = public_tree(controller, ancestor_entries)
+    incoming_tree = public_tree(controller, incoming_entries)
+    retained_tree = public_tree(controller, controller.entries(retained_tree))
+    tree, conflict_tree, conflicts = merge_trees(controller, engine.artifacts,
+        ancestor_tree, incoming_tree, retained_tree, incoming_entries, sensitive_paths=engine.config.load().sensitive_paths)
+    merged_entries = collect(source, engine.artifacts, sensitive_paths=engine.config.load().sensitive_paths)
+    if capture_task(engine, rid, task, plan, saved) != observation:
+        raise StateConflict("Historical source changed while merging its private input")
+    incoming_current()
+    value = {"version": 2, "kind": "legacy_source_initialization", "run": rid, "incoming": base,
+        "tree": conflict_tree or tree, "inherited": {}, "observation": observation, "task": task.id,
+        "origin": task.origin_id or task.id, "scope": task.allowed_paths,
+        "permit": saved["recovery_permit"], "sensitive_paths": engine.config.load().sensitive_paths,
+        "entries": merged_entries, "merge": {"ancestor_tree": ancestor_tree, "incoming_tree": incoming_tree,
+            "retained_tree": retained_tree, "conflicts": conflicts, "index": str(controller.index), "workspace": str(source)}}
+    receipt = engine.artifacts.put(value, "legacy_source_initialization")
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if (engine.store.checkpoint_get_db(db, rid, key) != intent
+                or any(digest(engine.store.checkpoint_wire_bytes_db(db, rid, name)) != expected
+                       for name, expected in captured["wire_bindings"].items())):
+            raise StateConflict("Historical merge inputs changed before publication")
+        engine.store._put(db, rid, key, {**intent, "phase": "completed", "receipt": receipt})
+    if any(not path_allowed(row["path"], task.allowed_paths) for row in conflicts):
+        raise StateConflict("Historical baseline conflict lies outside the existing repair scope; retained without a writer")
+    return {**value, "receipt": receipt}
+
+
 def require_initialization(candidates, spec, commit, initialization):
     """Validate a separate compatibility receipt, without inventing a v1 parent."""
     if any((candidates.store.root / "processes").glob("*.json")):
@@ -213,8 +289,10 @@ def require_initialization(candidates, spec, commit, initialization):
         receipt = initialization["receipt"]
         observation = initialization["observation"]
         captured = candidates.artifacts.json(observation)
-        owned = candidates.store.get(spec.run, "legacy-source-initialization/" + observation["hash"], {})
-        if (initialization.get("version") != 1 or initialization.get("run") != spec.run
+        version = initialization.get("version")
+        key = "legacy-source-initialization/" + observation["hash"] + ("/" + commit if version == 2 else "")
+        owned = candidates.store.get(spec.run, key, {})
+        if (version not in {1, 2} or initialization.get("run") != spec.run
                 or initialization.get("incoming") != commit or initialization.get("task") != spec.task
                 or initialization.get("origin") != spec.origin or initialization.get("scope") != spec.allowed_paths
                 or spec.operation != "develop/task/" + spec.task
@@ -226,6 +304,13 @@ def require_initialization(candidates, spec, commit, initialization):
                 or candidates.artifacts.json(receipt) != {k: v for k, v in initialization.items() if k != "receipt"}
                 or candidates.store.get(spec.run, "legacy-source-capture/" + observation["hash"], {}).get("receipt") != observation):
             raise StateConflict("Historical initialization lost its owned source/scope receipt")
+        if version == 2:
+            from .workspace import path_allowed
+            integration = candidates.store.root / "worktrees" / spec.run / "integration"
+            if (owned.get("phase") != "completed" or git(integration, "rev-parse", "HEAD") != commit
+                    or git(integration, "status", "--porcelain", "--untracked-files=all")
+                    or any(not path_allowed(row["path"], spec.allowed_paths) for row in initialization["merge"]["conflicts"])):
+                raise StateConflict("Historical merged initialization lost its baseline or exact repair scope")
         if digest(parse_plan(candidates.store.get(spec.run, "plan")).model_dump()) != captured["plan_hash"]:
             raise StateConflict("Historical initialization plan changed after capture")
         with candidates.store.connect() as db:

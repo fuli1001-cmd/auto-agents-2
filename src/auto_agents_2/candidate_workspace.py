@@ -612,7 +612,8 @@ class CandidateWorkspace:
                                   expected_root=root_contract)
         if initialization is not None and initialization.get("kind") == "legacy_source_initialization":
             captured = self.artifacts.json(initialization["observation"])
-            if (_shape(initial_entries) != _shape(captured["entries"])
+            expected = initialization["entries"] if initialization.get("version") == 2 else captured["entries"]
+            if (_shape(initial_entries) != _shape(expected)
                     or root_contract[2] != captured["root_identity"][2]):
                 raise StateConflict("Historical candidate input differs from the complete captured source; no writer was issued")
             self.require_initialization(spec, commit, parent, initialization)

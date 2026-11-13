@@ -530,14 +530,8 @@ class WorkspaceManager:
         controller = CandidateGit(self.project, source, control)
         if controller.tree(snapshot["commit"]) != snapshot["intent"]["tree"]:
             raise StateConflict("Recovery snapshot tree changed before baseline merge")
-        # Do not run repository-configured programs before source protection.
-        status, _ = controller.run("config", "--get-regexp", r"^(merge\..*\.driver|filter\..*\.(clean|smudge|process))$",
-                                   return_status=True)
-        if status != 1:
-            raise StateConflict("Private merge cannot execute custom merge/filter drivers")
-        status, default = controller.run("config", "--get", "merge.default", return_status=True)
-        if status not in {0, 1} or status == 0 and default.strip() not in {b"text", b"binary", b"union"}:
-            raise StateConflict("Private merge has an unsupported default merge driver")
+        from .private_merge import merge_trees, public_tree, validate_configuration
+        validate_configuration(controller)
         incoming_entries = controller.entries(incoming)
         public, inherited = {}, {}
         for path, entry in incoming_entries.items():
@@ -553,25 +547,6 @@ class WorkspaceManager:
                for path in retained for hidden in inherited):
             raise StateConflict("Retained source conflicts with the incoming nonpublic baseline")
 
-        def public_tree(entries):
-            controller.run("read-tree", "--empty")
-            rows = b"".join(entry["mode"].encode() + b" " + entry["oid"].encode() + b"\t" + path.encode() + b"\0"
-                            for path, entry in sorted(entries.items()))
-            controller.run("update-index", "-z", "--index-info", raw=rows)
-            paths = b"".join(path.encode() + b"\0" for path in sorted(entries))
-            attrs = controller.run("check-attr", "--cached", "-z", "--stdin", "filter", "ident",
-                                   "working-tree-encoding", "merge", raw=paths).split(b"\0")
-            for index in range(0, len(attrs) - 1, 3):
-                allowed = {b"unspecified", b"unset"}
-                if attrs[index + 1] == b"merge":
-                    allowed |= {b"set", b"text", b"binary", b"union"}
-                if attrs[index + 2] not in allowed:
-                    raise StateConflict("Private merge requires unsupported source conversion or merge attributes")
-            tree = controller.run("write-tree").decode().strip()
-            if controller.entries(tree) != entries:
-                raise StateConflict("Private merge projection differs from its input tree")
-            return tree
-
         ancestor = None
         if common_ancestor:
             ancestors = controller.run("merge-base", "--all", snapshot["commit"], incoming).decode().splitlines()
@@ -584,39 +559,12 @@ class WorkspaceManager:
                 if (not sensitive(Path(path), data["spec"]["sensitive_paths"]) and not set(Path(path).parts) & EXCLUDED
                         and entry["mode"] in {"100644", "100755"}):
                     base_entries[path] = entry
-            base_tree = public_tree(base_entries)
+            base_tree = public_tree(controller, base_entries)
         else:
-            base_tree = public_tree(data["baseline"]["public"])
-        incoming_tree, retained_tree = public_tree(public), public_tree(retained)
-        controller.run("-c", "core.autocrlf=false", "read-tree", "--reset", "-u", incoming_tree)
-        status, _ = controller.run("-c", "core.autocrlf=false", "-c", "rerere.enabled=false",
-            "-c", "merge.renormalize=false", "merge-recursive", base_tree, "--", incoming_tree, retained_tree,
-            return_status=True)
-        if status not in {0, 1}:
-            raise StateConflict("Private Git merge failed; preserve its inputs and workspace")
-        conflicts = []
-        for row in controller.run("ls-files", "-u", "-z").split(b"\0"):
-            if row:
-                meta, path = row.split(b"\t", 1)
-                mode, oid, stage = meta.decode().split()
-                conflicts.append({"path": path.decode("utf-8"), "mode": mode, "oid": oid, "stage": int(stage),
-                    "object": candidates.artifacts.put(controller.blob(oid), "candidate_conflict_input")})
-        if bool(conflicts) != (status == 1):
-            raise StateConflict("Private merge status does not match its retained conflict index")
-        tree = controller.run("write-tree").decode().strip() if not conflicts else None
-        conflict_tree = None
-        if conflicts:
-            from types import SimpleNamespace
-
-            from .candidate_workspace import collect
-            # Preserve the actual unmerged index. A separate private index
-            # captures controller-produced conflict material for the next writer.
-            conflict_control = control / "conflict-tree"
-            conflict_control.mkdir()
-            conflict_git = CandidateGit(self.project, source, conflict_control)
-            entries = collect(source, candidates.artifacts, sensitive_paths=data["spec"]["sensitive_paths"])
-            conflict_tree = conflict_git.build_tree({"tree": incoming_tree, "inherited": {}, "public": public},
-                SimpleNamespace(entries=entries), candidates.artifacts)
+            base_tree = public_tree(controller, data["baseline"]["public"])
+        incoming_tree, retained_tree = public_tree(controller, public), public_tree(controller, retained)
+        tree, conflict_tree, conflicts = merge_trees(controller, candidates.artifacts,
+            base_tree, incoming_tree, retained_tree, public, sensitive_paths=data["spec"]["sensitive_paths"])
         candidates.verify_seal(ref, ref.seal)
         result = {"version": 1, "kind": "unaccepted_baseline_merge", "candidate": ref.model_dump(),
             "snapshot": snapshot["commit"], "incoming": incoming, "base_tree": base_tree,

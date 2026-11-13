@@ -35,6 +35,23 @@ architecture, plan amendments and final documentation use the candidate API. Oth
 migrated. This development revision is not a deployment or task-resume candidate
 for the completed architecture migration.
 
+Historical rejected tasks with an exact unused repair permit may initialize a
+direct-edit successor from their completely captured actual source. If accepted
+dependencies advanced, the controller merges the captured tree with the current
+descendant integration baseline using a private index and private merge directory.
+The historical worktree, its index, original JSON and cumulative counters remain
+unchanged. Both ordinary and conflicting merges retain their input objects;
+conflicts outside the existing repair scope block a writer. No old JSON body is
+applied into the successor.
+
+The merge journal records start before Git work. An interruption before its
+completion receipt remains unknown and cannot silently rerun the merge. A
+completed initialization is reused across a consumer-checkpoint interruption;
+the original full source observation, current integration, plan, permit and wire
+bindings are rechecked before the writer. The successor still requires normal
+scope/protection checks, same-source environment and tests, independent review
+and private Git acceptance. Private merge completion is not task acceptance.
+
 Implemented components:
 
 - `candidate_workspace`: owned source directories, durable writer reservations,

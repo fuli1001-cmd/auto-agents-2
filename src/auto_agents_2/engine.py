@@ -2915,7 +2915,7 @@ class WorkflowEngine:
         if (saved.get("phase") == "rejected" and "output_protocol" not in saved
                 and saved.get("workspace") and not saved.get("candidate")):
             from .legacy_source import task_initialization
-            initialized = task_initialization(self, rid, task, plan, saved, base)
+            initialized = saved.get("baseline_initialization") or task_initialization(self, rid, task, plan, saved, base)
             from .candidate_workspace import CandidateSpec
             self.authoring.candidates.require_initialization(CandidateSpec(run=rid, operation=operation,
                 stage="implement", purpose="task_repair", task=task.id, origin=task.origin_id or task.id,

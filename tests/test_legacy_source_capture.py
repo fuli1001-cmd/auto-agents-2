@@ -15,10 +15,11 @@ from auto_agents_2.util import digest
 from auto_agents_2.workspace import git, tree_hash
 
 
-async def retained(tmp_path):
+async def retained(tmp_path, *, excluded_scope=()):
     engine, rid, integration, plan, _ = ready(tmp_path)
     task = plan.tasks[2]
     task.allowed_paths += ["retained.bin", "tool.sh", "note.txt"]
+    task.allowed_paths = [path for path in task.allowed_paths if path not in excluded_scope]
     engine.store.checkpoint(rid, "plan", plan.model_dump())
     (integration / ".gitignore").write_text("*.bin\n")
     base = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/legacy-base", "fixture accepted base")
@@ -222,7 +223,7 @@ async def test_initialization_rechecks_complete_old_scene_after_receipt(tmp_path
         assert not engine.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/")
 
 
-@pytest.mark.parametrize("fault", [None, "after_author", "late_empty", "forged_tree", "plan", "before_writer_drift", "before_writer_process"])
+@pytest.mark.parametrize("fault", [None, "after_author", "late_empty", "forged_tree", "plan", "before_writer_drift", "before_writer_process", "advanced_base", "advanced_conflict", "advanced_after_init"])
 async def test_historical_new_author_edits_preserved_source_without_legacy_apply(tmp_path, monkeypatch, fault):
     import asyncio
 
@@ -231,6 +232,12 @@ async def test_historical_new_author_edits_preserved_source_without_legacy_apply
     engine, rid, task, plan, saved = await retained(tmp_path)
     old = Path(saved["workspace"])
     base = git(old, "rev-parse", "HEAD")
+    advanced = fault in {"advanced_base", "advanced_conflict", "advanced_after_init"}
+    if advanced:
+        integration = engine.store.root / "worktrees" / rid / "integration"
+        dependency = "part3.py" if fault == "advanced_conflict" else "dependency.py"
+        (integration / dependency).write_text("accepted_dependency = 42\n")
+        base = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/advanced-fixture", "accepted dependency advance")
     original_files = {path.relative_to(old).as_posix(): path.read_bytes() for path in old.rglob("*") if path.is_file()}
     with engine.store.connect() as db:
         old_wire = checkpoint_wire_bytes_db(db, rid, "develop/task/" + task.id)
@@ -244,12 +251,20 @@ async def test_historical_new_author_edits_preserved_source_without_legacy_apply
         if stage == "implement":
             assert schema is ImplementationMetadata and access.mode == "candidate_write"
             assert access.purpose == "task_repair" and workspace != old
-            assert (workspace / "part3.py").read_text() == "retained = True\n"
+            if fault == "advanced_conflict":
+                assert "<<<<<<<" in (workspace / "part3.py").read_text()
+                assert "accepted_dependency = 42" in (workspace / "part3.py").read_text()
+                assert "retained = True" in (workspace / "part3.py").read_text()
+            else:
+                assert (workspace / "part3.py").read_text() == "retained = True\n"
             assert (workspace / "retained.bin").read_bytes() == b"\x00\xfflegacy"
             assert (workspace / "tool.sh").stat().st_mode & 0o777 == 0o755
+            if advanced and fault != "advanced_conflict":
+                assert (workspace / "dependency.py").read_text() == "accepted_dependency = 42\n"
             assert context["feedback"]["retained_legacy_source"]["observation"]
             authored.append(str(workspace))
-            (workspace / "part3.py").write_text("retained = True\nvalue = 3\n")
+            (workspace / "part3.py").write_text("retained = True\nvalue = 3\n" + (
+                "accepted_dependency = 42\n" if fault == "advanced_conflict" else ""))
             (workspace / "tests").mkdir()
             (workspace / "tests/test_3.py").write_text("from part3 import value, retained\ndef test_three(): assert retained and value == 3\n")
             writer = engine.authoring.candidates.record(access.candidate)["writer"]
@@ -280,9 +295,19 @@ async def test_historical_new_author_edits_preserved_source_without_legacy_apply
     def interrupted(run, key, value):
         if fault == "after_author" and key == "develop/task/" + task.id and value.get("phase") == "sealed":
             raise asyncio.CancelledError()
+        if (fault == "advanced_after_init" and key == "develop/task/" + task.id
+                and value.get("baseline_initialization") and not value.get("output_protocol")):
+            checkpoint(run, key, value)
+            raise asyncio.CancelledError()
         return checkpoint(run, key, value)
     monkeypatch.setattr(legacy_source, "task_initialization", changed_input)
     monkeypatch.setattr(engine.store, "checkpoint", interrupted)
+    if fault == "advanced_after_init":
+        with pytest.raises(asyncio.CancelledError):
+            await engine._task(rid, task, base, plan, {"specification": engine.store.get(rid, "clarify")})
+        assert not authored and engine.store.get(rid, "rounds/" + task.id)["round"] == 7
+        monkeypatch.setattr(engine.store, "checkpoint", checkpoint)
+        monkeypatch.setattr(legacy_source, "task_initialization", lambda *a, **k: pytest.fail("completed initialization recaptured"))
     if fault in {"before_writer_drift", "before_writer_process"}:
         begin = engine.authoring.candidates.begin_write
         def reserved(*args, **kwargs):
@@ -343,8 +368,135 @@ async def test_historical_new_author_edits_preserved_source_without_legacy_apply
     assert original_files == {path.relative_to(old).as_posix(): path.read_bytes() for path in old.rglob("*") if path.is_file()}
     assert git(engine.project, "show", commit + ":note.txt") == "Untracked unfinished work"
     assert git(engine.project, "show", commit + ":retained.bin").encode(errors="surrogateescape") == b"\x00\xfflegacy"
+    if advanced:
+        assert "accepted_dependency = 42" in git(engine.project, "show", commit + ":" + dependency)
     assert await engine._task(rid, task, base, plan, {"specification": engine.store.get(rid, "clarify")}) == commit
     assert len(authored) == 1 and engine.store.get(rid, "rounds/" + task.id)["round"] == 8
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_legacy_private_baseline_merge_preserves_old_source_index_refs_and_wires(tmp_path, conflict):
+    from auto_agents_2.candidate_workspace import _shape, collect
+    engine, rid, task, plan, saved = await retained(tmp_path)
+    work = Path(saved["workspace"])
+    integration = engine.store.root / "worktrees" / rid / "integration"
+    path = "part3.py" if conflict else "dependency.py"
+    (integration / path).write_text("accepted_dependency = 42\n")
+    incoming = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/advanced-fixture", "accepted dependency advance")
+    old_head = git(work, "rev-parse", "HEAD")
+    before = collect(work, legacy_git_marker=engine.artifacts.json(capture_task(engine, rid, task, plan, saved))["git_marker"])
+    index = Path(git(engine.project, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    index_bytes = index.read_bytes() if index.exists() else None
+    refs = git(engine.project, "show-ref")
+    with engine.store.connect() as db:
+        wires = {key: checkpoint_wire_bytes_db(db, rid, key) for key in (
+            "develop/task/" + task.id, "invocation/develop/task/" + task.id, saved["recovery_permit"], "rounds/" + task.id)}
+    initialization = task_initialization(engine, rid, task, plan, saved, incoming)
+    assert bool(initialization["merge"]["conflicts"]) == conflict
+    assert initialization["version"] == 2
+    assert task_initialization(engine, rid, task, plan, saved, incoming) == initialization
+    spec = CandidateSpec(run=rid, operation="develop/task/" + task.id, stage="implement", purpose="task_repair",
+        task=task.id, origin=task.origin_id or task.id, generation=8, allowed_paths=task.allowed_paths,
+        permits=[saved["recovery_permit"]], sensitive_paths=engine.config.load().sensitive_paths,
+        contracts={"task": digest(task.model_dump()), "plan": digest(plan.model_dump())})
+    ref = engine.authoring.candidates.create(spec, incoming, initialization=initialization)
+    source = Path(ref.source)
+    assert (source / "retained.bin").read_bytes() == b"\x00\xfflegacy"
+    assert (source / "tool.sh").stat().st_mode & 0o777 == 0o755
+    assert (source / path).read_text().count("accepted_dependency = 42") == 1
+    if conflict:
+        assert "<<<<<<<" in (source / path).read_text() and "retained = True" in (source / path).read_text()
+    else:
+        assert (source / "part3.py").read_text() == "retained = True\n"
+    assert git(work, "rev-parse", "HEAD") == old_head
+    assert _shape(collect(work, legacy_git_marker=engine.artifacts.json(initialization["observation"])["git_marker"])) == _shape(before)
+    assert git(engine.project, "show-ref") == refs
+    assert (index.read_bytes() if index.exists() else None) == index_bytes
+    with engine.store.connect() as db:
+        assert {key: checkpoint_wire_bytes_db(db, rid, key) for key in wires} == wires
+    assert not engine.authoring.candidates.record(ref).get("writer")
+
+
+@pytest.mark.parametrize("fault", ["after_merge", "after_receipt", "old_source", "incoming", "permit"])
+async def test_advanced_legacy_initialization_preserves_unknown_merge_and_rejects_drift(tmp_path, monkeypatch, fault):
+    import asyncio
+
+    from auto_agents_2 import private_merge
+    engine, rid, task, plan, saved = await retained(tmp_path)
+    old = Path(saved["workspace"])
+    integration = engine.store.root / "worktrees" / rid / "integration"
+    (integration / "dependency.py").write_text("accepted_dependency = 42\n")
+    incoming = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/advanced-fixture", "accepted dependency advance")
+    count = []
+    merge = private_merge.merge_trees
+    def interrupted_merge(*args, **kwargs):
+        result = merge(*args, **kwargs)
+        count.append(True)
+        if fault == "after_merge":
+            raise asyncio.CancelledError()
+        return result
+    monkeypatch.setattr(private_merge, "merge_trees", interrupted_merge)
+    put = engine.artifacts.put
+    def interrupted_receipt(value, kind="document"):
+        result = put(value, kind)
+        if fault == "after_receipt" and kind == "legacy_source_initialization":
+            raise asyncio.CancelledError()
+        return result
+    monkeypatch.setattr(engine.artifacts, "put", interrupted_receipt)
+    if fault in {"after_merge", "after_receipt"}:
+        with pytest.raises(asyncio.CancelledError):
+            task_initialization(engine, rid, task, plan, saved, incoming)
+        for _ in range(2):
+            with pytest.raises(AA2Error, match="outcome unknown"):
+                task_initialization(engine, rid, task, plan, saved, incoming)
+        assert count == [True]
+    else:
+        init = task_initialization(engine, rid, task, plan, saved, incoming)
+        if fault == "old_source":
+            (old / "user/nested/empty").mkdir(parents=True)
+        elif fault == "incoming":
+            (integration / "dependency.py").write_text("concurrent accepted-source edit")
+        else:
+            grant = engine.store.get(rid, saved["recovery_permit"])
+            engine.store.checkpoint(rid, saved["recovery_permit"], {**grant, "phase": "completed"})
+        spec = CandidateSpec(run=rid, operation="develop/task/" + task.id, stage="implement", purpose="task_repair",
+            task=task.id, origin=task.origin_id or task.id, generation=8, allowed_paths=task.allowed_paths,
+            permits=[saved["recovery_permit"]], sensitive_paths=engine.config.load().sensitive_paths,
+            contracts={"task": digest(task.model_dump()), "plan": digest(plan.model_dump())})
+        with pytest.raises(AA2Error):
+            engine.authoring.candidates.create(spec, incoming, initialization=init)
+        if fault == "old_source":
+            assert (old / "user/nested/empty").is_dir()
+        if fault == "incoming":
+            assert (integration / "dependency.py").read_text() == "concurrent accepted-source edit"
+    assert engine.store.get(rid, "rounds/" + task.id) == {"round": 7, "stalled": 2}
+    assert engine.store.get(rid, "develop/task/" + task.id) == saved
+    with engine.store.connect() as db:
+        assert not engine.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/")
+
+
+async def test_advanced_legacy_conflict_outside_scope_stays_rejected_on_reentry(tmp_path):
+    engine, rid, task, plan, saved = await retained(tmp_path, excluded_scope=("note.txt",))
+    old = Path(saved["workspace"])
+    integration = engine.store.root / "worktrees" / rid / "integration"
+    (integration / "note.txt").write_text("Accepted dependency-owned note\n")
+    incoming = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/advanced-fixture", "accepted dependency advance")
+    index = Path(git(old, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    before_index = index.read_bytes()
+    for _ in range(2):
+        with pytest.raises(AA2Error, match="outside the existing repair scope"):
+            task_initialization(engine, rid, task, plan, saved, incoming)
+    assert (old / "note.txt").read_text() == "Untracked unfinished work\n"
+    assert (integration / "note.txt").read_text() == "Accepted dependency-owned note\n"
+    assert index.read_bytes() == before_index
+    assert engine.store.get(rid, "rounds/" + task.id) == {"round": 7, "stalled": 2}
+    assert engine.store.get(rid, "develop/task/" + task.id) == saved
+    with engine.store.connect() as db:
+        assert not engine.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/")
+        records = engine.store.checkpoint_rows_db(db, rid, prefix="legacy-source-initialization/")
+    assert len(records) == 1 and records[0][1]["phase"] == "completed"
+    receipt = engine.artifacts.json(records[0][1]["receipt"])
+    assert {row["path"] for row in receipt["merge"]["conflicts"]} == {"note.txt"}
 
 
 async def test_legacy_initialization_waits_for_real_owned_process_cleanup(tmp_path):
