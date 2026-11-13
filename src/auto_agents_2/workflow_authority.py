@@ -142,8 +142,17 @@ class WorkflowAuthority:
     def validate(self, rid, result, context):
         basis = context.get("controller_review_basis")
         assessment = validate_review(result, basis)
-        if basis["source_identity"] != self.identity(rid):
-            raise InvalidAuthorityReview("authority_sources_changed_during_review", result.model_dump())
+        current_sources = self.identity(rid)
+        if basis["source_identity"] != current_sources:
+            # A valid response to an old request is not a schema-format failure.
+            # Preserve it, but never spend a format retry against changed input.
+            observation = {"version": 1, "response": result.model_dump(), "basis": basis,
+                           "current_source_identity": current_sources}
+            ref = self.engine.artifacts.put(observation, "stale_authority_review")
+            key = "authority/source-drift/" + digest(observation)
+            self.store.checkpoint(rid, key, ref)
+            raise StateConflict("Review authority inputs changed during review; preserve the response and current answers",
+                                phase=basis["scope"], evidence_refs=[key])
         from .contract_reentry import current_revision
         if basis["scope"] in {"coverage_review", "plan"}:
             current_revision(lambda key: self.store.get(rid, key), basis,

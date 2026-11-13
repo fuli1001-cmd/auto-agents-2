@@ -331,6 +331,10 @@ async def test_target_advance_is_reintegrated_and_reverified(tmp_path, monkeypat
         assert [s for s, _ in workflow.agent.calls].count("readme") == 1
         if boundary in {"authority", "protection_answer"}:
             assert workflow.store.submitted_answers(rid)[-1]["answer"] == "Preserve the new requirement"
+            with workflow.store.connect() as db:
+                assert workflow.store.checkpoint_rows_db(db, rid, prefix="authority/source-drift/")
+                assert not workflow.store.checkpoint_rows_db(db, rid, prefix="proposal-recovery/count/")
+            assert not any(stage == "decision" for stage, _ in workflow.agent.calls)
         if boundary == "upstream_source":
             assert (project / "docs/requirements/concurrent.md").read_text() == "Preserve this new specification\n"
         if boundary in {"budget", "binding"}:
