@@ -30,6 +30,16 @@ skill source deltas even under broad ordinary scope. Exact development grants an
 controller-owned local projections are implemented; complete native discovery and
 qualified production dispatch remain incomplete.
 
+Codex discovery descriptors distinguish legacy root inventories from versioned
+invocation inputs. The latter retain disabled configuration layers, actual source
+cwd separately from configuration cwd, independent HOME/CODEX_HOME identities,
+argv/native identities, effective plugin state and extra-root inventory provenance.
+An observed configuration read is not an immutable exec configuration snapshot.
+Fresh-default empty extra roots cannot qualify a resumed, forked or shared service.
+These descriptors can bind the existing run-level content freeze, but cannot
+qualify native dispatch. Enabled or unknown plugins remain represented; the
+controller does not disable them to manufacture an empty inventory.
+
 The migration is under development. New clarification, research, prototype, task implementation,
 architecture, plan amendments and final documentation use the candidate API. Other recovery and delivery repair handlers are still being
 migrated. This development revision is not a deployment or task-resume candidate

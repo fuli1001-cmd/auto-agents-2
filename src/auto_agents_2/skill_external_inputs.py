@@ -9,7 +9,7 @@ import stat
 from pathlib import Path
 
 from .candidate_workspace import _shape, _stat_identity, collect
-from .codex_skill_domains import ADAPTER, SOURCE_COMMIT, absolute, require_descriptor
+from .codex_skill_domains import ADAPTER, INVOCATION_ADAPTER, SOURCE_COMMIT, absolute, require_descriptor
 from .faults import StateConflict
 from .readview import SENSITIVE_DIRS, sensitive
 from .safe_files import directory_fd
@@ -51,7 +51,7 @@ def _configured(path, patterns):
 
 def admitted(descriptor, selected, sensitive_paths):
     require_descriptor(descriptor)
-    if (descriptor.get("adapter") != ADAPTER or descriptor.get("source_commit") != SOURCE_COMMIT
+    if (descriptor.get("adapter") not in {ADAPTER, INVOCATION_ADAPTER} or descriptor.get("source_commit") != SOURCE_COMMIT
             or selected not in descriptor.get("roots", []) or selected.get("scope") not in {"User", "System", "Admin"}
             or not selected.get("origin", "").startswith("layer/")):
         raise StateConflict("External skill root lacks its exact supported layer descriptor")

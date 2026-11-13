@@ -8,7 +8,7 @@ from test_skill_external_inputs import roots as roots_fixture
 from test_skill_policy import source as source_fixture
 
 from auto_agents_2 import skill_external_inputs
-from auto_agents_2.codex_skill_domains import describe
+from auto_agents_2.codex_skill_domains import describe, describe_invocation
 from auto_agents_2.errors import AA2Error
 from auto_agents_2.skill_repo_domain import ADAPTER
 from auto_agents_2.workspace import git
@@ -25,7 +25,21 @@ def binding(source, roots):
     return dict(origin_worktree_ref=origin, package_paths=[".agents/skills/demo"], external_descriptor=external)
 
 
-def test_all_declared_layer_roots_freeze_in_one_run_policy_and_replay_only_archived_content(source, roots, monkeypatch):
+@pytest.mark.parametrize("binding_version", [1, 2])
+def test_all_declared_layer_roots_freeze_in_one_run_policy_and_replay_only_archived_content(
+        source, roots, monkeypatch, binding_version):
+    if binding_version == 2:
+        old = roots[0]
+        layers = copy.deepcopy(old["layers"])
+        for layer in layers["layers"]:
+            layer["disabled"] = False
+        invocation = {**old["invocation"], "mode": "fresh_exec", "config_cwd": old["invocation"]["cwd"],
+            "codex_home_identity": "fixture-native-root", "argv_identity": "fixture-native-argv",
+            "configuration_identity": "fixture-all-inputs", "configuration_observation": "declared_exec_input",
+            "plugins_effective": "unknown"}
+        descriptor = describe_invocation(invocation=invocation, layers=layers, plugins=old["plugins"],
+                                        extra_roots=old["extra_roots"], extra_roots_origin="explicit_inventory")
+        roots = (descriptor, *roots[1:])
     args = binding(source, roots)
     ref = source.service.freeze_once(source.run, source.base, source.bindings, source.authority, **args)
     policy = source.service.require_policy(source.run, ref)

@@ -4,7 +4,12 @@ import copy
 import pytest
 from pydantic import ValidationError
 
-from auto_agents_2.codex_skill_domains import describe
+from auto_agents_2.codex_skill_domains import (
+    describe,
+    describe_invocation,
+    require_descriptor,
+    require_invocation,
+)
 from auto_agents_2.errors import AA2Error
 from auto_agents_2.util import digest
 
@@ -81,3 +86,87 @@ def test_explicit_empty_inventories_keep_absent_root_obligations_and_system_life
         "/fixture/project/.agents/skills", "/fixture/project/app/.agents/skills", "/fixture/project/app/sub/.agents/skills"]
     assert all(row["freeze_absence"] for row in value["roots"])
     assert "system_installation_lifecycle" in value["pending_proofs"]
+
+
+def invocation_inputs():
+    args = inputs()
+    layers = copy.deepcopy(args["layers"])
+    for row in layers["layers"]:
+        row["disabled"] = row["kind"] == "project"
+    names = ("cwd", "repo_root", "additional_dirs", "home", "home_identity", "codex_home", "native_identity")
+    invocation = {name: args[name] for name in names}
+    invocation.update(mode="fresh_exec", config_cwd="/fixture/config-selection", codex_home_identity="native-root-object",
+        argv_identity="exact-argv-hash", configuration_identity="all-effective-inputs-hash",
+        configuration_observation="live_config_read", plugins_effective="enabled")
+    return dict(invocation=invocation, layers=layers, plugins=args["plugins"], extra_roots=args["extra_roots"],
+                extra_roots_origin="explicit_inventory")
+
+
+def test_disabled_layers_and_primary_cwd_remain_complete_without_falsifying_native_proof():
+    args = invocation_inputs()
+    value = describe_invocation(**args)
+    assert require_invocation(value, args["invocation"]) == value
+    assert value["roots"] == describe(**inputs())["roots"]
+    assert value["invocation_binding"]["layers"] == args["layers"]
+    assert value["invocation"]["home"] != value["invocation"]["codex_home"]
+    assert not any("config-selection" in row["path"] for row in value["roots"])
+    assert value["plugins"]["roots"] == args["plugins"]["roots"]
+    assert value["invocation_binding"]["invocation"]["plugins_effective"] == "enabled"
+    assert value["qualification"] == "declared_domain_descriptors_only"
+    assert "immutable_effective_exec_configuration" in value["pending_proofs"]
+    assert "management_client_and_extraRoots_setter_closure" in value["pending_proofs"]
+
+
+@pytest.mark.parametrize("field", ["mode", "cwd", "config_cwd", "home", "home_identity", "codex_home",
+                                   "codex_home_identity", "native_identity", "argv_identity", "configuration_identity",
+                                   "configuration_observation", "plugins_effective", "additional_dirs"])
+def test_invocation_drift_cannot_reuse_a_frozen_descriptor(field):
+    args = invocation_inputs()
+    value = describe_invocation(**args)
+    changed = copy.deepcopy(args["invocation"])
+    if field == "mode":
+        changed[field] = "resume_exec"
+    elif field == "configuration_observation":
+        changed[field] = "declared_exec_input"
+    elif field == "plugins_effective":
+        changed[field] = "unknown"
+    elif field == "additional_dirs":
+        changed[field].append("/fixture/another")
+    else:
+        changed[field] += "-changed"
+    with pytest.raises(AA2Error, match="differs"):
+        require_invocation(value, changed)
+
+
+@pytest.mark.parametrize("mode", ["resume_exec", "fork_exec", "shared_service"])
+def test_fresh_empty_extra_roots_are_not_a_resume_or_shared_service_contract(mode):
+    args = invocation_inputs()
+    args.update(extra_roots={"generation": 0, "inventory_identity": "explicit-fresh-shape", "roots": []},
+                extra_roots_origin="fresh_default_empty")
+    declared = describe_invocation(**args)
+    assert "extraRoots_mutation_closure" in declared["pending_proofs"]
+    args["invocation"]["mode"] = mode
+    with pytest.raises(AA2Error, match="fresh exec"):
+        describe_invocation(**args)
+
+
+@pytest.mark.parametrize("change", ["disabled", "drop_layer", "feature_override"])
+def test_layer_or_effective_feature_change_cannot_relabel_existing_inputs(change):
+    value = describe_invocation(**invocation_inputs())
+    if change == "disabled":
+        value["invocation_binding"]["layers"]["layers"][1]["disabled"] = False
+    elif change == "drop_layer":
+        value["invocation_binding"]["layers"]["layers"].pop(1)
+    else:
+        value["invocation_binding"]["invocation"]["plugins_effective"] = "disabled"
+    with pytest.raises(AA2Error):
+        require_descriptor(value)
+
+
+def test_legacy_descriptor_bytes_are_not_upgraded_to_an_invocation_observation():
+    value = describe(**inputs())
+    original = copy.deepcopy(value)
+    assert require_descriptor(value) == original
+    with pytest.raises(AA2Error, match="differs"):
+        require_invocation(value, invocation_inputs()["invocation"])
+    assert value == original

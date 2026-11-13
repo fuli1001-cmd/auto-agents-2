@@ -14,6 +14,7 @@ from .util import digest
 
 SOURCE_COMMIT = "086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a"
 ADAPTER = "codex-root-descriptors-v1"
+INVOCATION_ADAPTER = "codex-root-descriptors-v2"
 
 
 class Layer(Record):
@@ -46,6 +47,69 @@ class ExtraRoots(Record):
     generation: int = Field(ge=0)
     inventory_identity: str = Field(min_length=1)
     roots: list[str]
+
+
+class InvocationLayer(Layer):
+    # Disabled project layers still participate in the native skill root scan.
+    disabled: bool
+
+
+class InvocationLayers(Layers):
+    layers: list[InvocationLayer]
+
+
+class Invocation(Record):
+    mode: Literal["fresh_exec", "resume_exec", "fork_exec", "shared_service"]
+    cwd: str
+    config_cwd: str
+    repo_root: str
+    additional_dirs: list[str]
+    home: str
+    home_identity: str = Field(min_length=1)
+    codex_home: str
+    codex_home_identity: str = Field(min_length=1)
+    native_identity: str | dict = Field(min_length=1)
+    argv_identity: str = Field(min_length=1)
+    configuration_identity: str = Field(min_length=1)
+    configuration_observation: Literal["declared_exec_input", "live_config_read"]
+    plugins_effective: Literal["enabled", "disabled", "unknown"]
+
+
+def describe_invocation(*, invocation, layers, plugins, extra_roots, extra_roots_origin):
+    """Bind explicit exec inputs without equating config/read to an exec snapshot."""
+    selected = Invocation.model_validate(invocation)
+    observed = InvocationLayers.model_validate(layers)
+    for path in (selected.config_cwd, selected.codex_home):
+        absolute(path)
+    extras = ExtraRoots.model_validate(extra_roots)
+    installed_plugins = Plugins.model_validate(plugins)
+    if extra_roots_origin not in {"explicit_inventory", "fresh_default_empty"}:
+        raise StateConflict("Codex extra roots need an explicit inventory origin")
+    if extra_roots_origin == "fresh_default_empty" and (
+            selected.mode != "fresh_exec" or extras.roots or extras.generation != 0):
+        raise StateConflict("A resumed or mutated service cannot borrow fresh exec's empty extra roots")
+    if selected.plugins_effective == "disabled" and installed_plugins.roots:
+        raise StateConflict("Disabled effective plugins contradict the supplied plugin roots")
+    legacy_layers = {**observed.model_dump(), "layers": [row.model_dump(exclude={"disabled"}) for row in observed.layers]}
+    names = ("cwd", "repo_root", "additional_dirs", "home", "home_identity", "codex_home", "native_identity")
+    value = describe(layers=legacy_layers, plugins=installed_plugins.model_dump(), extra_roots=extras.model_dump(),
+                     **{name: getattr(selected, name) for name in names})
+    binding = {"invocation": selected.model_dump(), "layers": observed.model_dump(),
+               "extra_roots_origin": extra_roots_origin}
+    return {**value, "version": 2, "adapter": INVOCATION_ADAPTER, "invocation_binding": binding,
+            "input_identity": digest([value["input_identity"], binding]),
+            "pending_proofs": [*value["pending_proofs"], "immutable_effective_exec_configuration",
+                               "primary_environment_matches_bound_cwd", "effective_plugin_state",
+                               "management_client_and_extraRoots_setter_closure"]}
+
+
+def require_invocation(value, invocation):
+    """Reject changed dispatch inputs before a caller reserves any native work."""
+    require_descriptor(value)
+    if (value.get("version") != 2
+            or value["invocation_binding"]["invocation"] != Invocation.model_validate(invocation).model_dump()):
+        raise StateConflict("Codex invocation differs from its frozen skill discovery inputs")
+    return value
 
 
 def absolute(value):
@@ -121,7 +185,11 @@ def describe(*, layers, home, home_identity, codex_home, plugins, extra_roots,
 def require_descriptor(value):
     invocation = value.get("invocation", {})
     try:
-        expected = describe(layers=value["layers"], plugins=value["plugins"], extra_roots=value["extra_roots"], **invocation)
+        if value.get("version") == 2:
+            expected = describe_invocation(**value["invocation_binding"],
+                plugins=value["plugins"], extra_roots=value["extra_roots"])
+        else:
+            expected = describe(layers=value["layers"], plugins=value["plugins"], extra_roots=value["extra_roots"], **invocation)
     except (KeyError, TypeError, ValueError) as exc:
         raise StateConflict("Codex skill descriptor is incomplete") from exc
     if value != expected:

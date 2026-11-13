@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from auto_agents_2.artifacts import ArtifactStore
-from auto_agents_2.codex_skill_domains import describe
+from auto_agents_2.codex_skill_domains import describe, describe_invocation, require_invocation
 from auto_agents_2.errors import AA2Error
 from auto_agents_2.skill_external_inputs import observe, require_objects, require_unchanged
 from auto_agents_2.store import Store
@@ -54,6 +54,31 @@ def test_complete_system_tree_and_marker_are_archived_without_private_siblings_o
     assert (package.parents[2] / "auth.json").read_text() == "UNMISTAKABLE_PRIVATE_FIXTURE_SENTINEL"
     shutil.rmtree(Path(root["path"]))
     require_objects(artifacts, captured)  # Frozen content verification never rediscovers HOME.
+
+
+def test_invocation_bound_descriptor_captures_exact_system_tree_without_claiming_qualification(roots):
+    old, _, artifacts, package = roots
+    layers = copy.deepcopy(old["layers"])
+    for layer in layers["layers"]:
+        layer["disabled"] = True
+    invocation = {**old["invocation"], "mode": "fresh_exec", "config_cwd": old["invocation"]["cwd"],
+        "codex_home_identity": "fixture-codex-home-object", "argv_identity": "fixture-argv",
+        "configuration_identity": "fixture-config-read", "configuration_observation": "live_config_read",
+        "plugins_effective": "unknown"}
+    descriptor = describe_invocation(invocation=invocation, layers=layers, plugins=old["plugins"],
+                                    extra_roots=old["extra_roots"], extra_roots_origin="explicit_inventory")
+    require_invocation(descriptor, invocation)
+    selected = next(row for row in descriptor["roots"] if row["scope"] == "System")
+    captured = observe(descriptor, selected, artifacts=artifacts)
+    require_objects(artifacts, captured)
+    require_unchanged(descriptor, captured)
+    assert artifacts.bytes(captured["entries"]["demo/scripts/helper"]["object"]) == b"fixture\x00\xff"
+    assert captured["native_fingerprint_match"] == "unproven"
+    assert descriptor["invocation_binding"]["invocation"]["plugins_effective"] == "unknown"
+    assert "auth.json" not in captured["entries"]
+    assert (package.parents[2] / "auth.json").read_text() == "UNMISTAKABLE_PRIVATE_FIXTURE_SENTINEL"
+    with pytest.raises(AA2Error, match="differs"):
+        require_invocation(descriptor, {**invocation, "configuration_identity": "later-config-read"})
 
 
 @pytest.mark.parametrize("damage", ["member", "mode", "same_bytes_replacement", "marker", "root", "absent_ancestor"])
