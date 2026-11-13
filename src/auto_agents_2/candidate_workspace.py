@@ -482,7 +482,9 @@ class CandidateWorkspace:
 
     def create(self, spec: CandidateSpec, commit: str, *, parent: CandidateRef | None = None, initialization=None):
         """Materialize a baseline before dispatch. Never apply a response to a checkout."""
+        from .skill_candidates import bind_candidate, policy_for, prepare_anchors, reserve_candidate
         from .workspace import CandidateGit
+        skill_policy = policy_for(self, spec)
         if not spec.run or Path(spec.run).name != spec.run or spec.run in {".", ".."}:
             raise PolicyViolation("Invalid candidate run")
         if initialization is not None:
@@ -502,6 +504,15 @@ class CandidateWorkspace:
                     raise StateConflict("Parent candidate requires exact accepted-commit or explicit merge reconciliation")
                 accepted_parent = True
         cid = identifier("candidate")
+        if skill_policy is not None:
+            cid, new = reserve_candidate(self, spec, commit, parent, initialization, cid)
+            if not new:
+                retained = self.store.get(spec.run, self._key(cid), {})
+                if retained.get("status") != "PREPARED" or not retained.get("ref"):
+                    raise StateConflict("skill_candidate_initialization_unknown: no replacement candidate")
+                ref = CandidateRef.model_validate(retained["ref"])
+                self.verify_seal(ref, ref.seal)
+                return ref
         base = self.store.root / "candidates" / spec.run / cid
         control = self.store.root / "candidate-control" / spec.run / cid
         # Registration precedes creation. A hold survives terminal-run GC too.
@@ -585,6 +596,13 @@ class CandidateWorkspace:
                     or root_contract[2] != captured["root_identity"][2]):
                 raise StateConflict("Historical candidate input differs from the complete captured source; no writer was issued")
             self.require_initialization(spec, commit, parent, initialization)
+        anchors = []
+        if skill_policy is not None:
+            if accepted_entries is None and (parent is None or accepted_parent):
+                accepted_entries = initial_entries
+            anchors = prepare_anchors(self, spec, source, cid, skill_policy)
+            initial_entries = collect(source, self.artifacts, sensitive_paths=spec.sensitive_paths,
+                placeholders=[".git"], expected_root=root_contract)
         baseline = {"version": 1, "commit": commit, "tree": git.tree(commit), "public": public,
                     "inherited": inherited, "contracts": spec.contracts,
                     "accepted_entries": (accepted_entries if accepted_entries is not None else
@@ -603,11 +621,16 @@ class CandidateWorkspace:
                 "input_seal": ref.seal, "seals": [ref.seal], "derivations": [],
                 "placeholders": {".git": {"kind": "directory", "identity": directory_identity(source / ".git")}},
                 "runtime_mounts": []}
+        if skill_policy is not None:
+            data.update(skill_policy_ref=skill_policy, mount_anchors=anchors,
+                skill_binding=bind_candidate(self, spec, ref, skill_policy, anchors, initial_entries))
         self._save(ref, data)
         return ref
 
     def verify_seal(self, ref, seal):
         data = self.record(ref)
+        from .skill_candidates import require_binding
+        require_binding(self, ref, data)
         if seal is None or seal not in data["seals"]:
             raise StateConflict("Candidate seal is not owned by this lifecycle")
         saved = SourceSeal.model_validate(self.artifacts.json(seal))
@@ -772,6 +795,9 @@ class CandidateWorkspace:
             self.require_initialization_observation(ref, data)
         seal = self.verify_seal(ref, ref.seal)
         spec = CandidateSpec.model_validate(data["spec"])
+        from .skill_candidates import require_binding, verify_anchors
+        skill_binding = require_binding(self, ref, data)
+        anchors = verify_anchors(self, ref, data)
         inherited = data["baseline"]["inherited"]
         for path, entry in seal.entries.items():
             if any(path == other or path.startswith(other + "/") or other.startswith(path + "/")
@@ -782,7 +808,15 @@ class CandidateWorkspace:
             if entry["mode"] not in ({0o755} if entry["kind"] == "directory" else {0o644, 0o755}):
                 raise PolicyViolation("Candidate mode cannot be faithfully delivered by Git")
             if entry["kind"] == "directory" and not any(p.startswith(path + "/") for p in seal.entries):
-                raise PolicyViolation("Git cannot deliver an independent empty directory")
+                if not anchors.get(path, {}).get("created"):
+                    raise PolicyViolation("Git cannot deliver an independent empty directory")
+        if skill_binding:
+            for change in seal.delta:
+                path = change["path"]
+                if path in anchors and anchors[path]["created"] and change["after"] == {"kind": "directory", "mode": 0o755}:
+                    continue
+                if any(path == root or path.startswith(root + "/") for root in skill_binding["discovery_roots"]):
+                    raise PolicyViolation("Skill source change requires an exact development authority; ordinary scope is insufficient")
         generated = self._completed_generated_paths(ref, data, seal, spec)
         accepted_merge = self._delivery_recheck_paths(ref, data, spec)
         def author_scope(change):

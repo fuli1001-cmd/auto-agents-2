@@ -17,6 +17,18 @@ source-boundary receipt and reports `content_identity_only`: production boundary
 creation, complete provider discovery, snapshot projection, candidate bindings and
 native qualification are not established by these content tests.
 
+The first candidate adapter binds that policy into the candidate contract and
+initial seal. For the registered local `.agents/skills` domain it prepares
+descriptor-relative anchors before the seal, recording absence, parent identity
+and completion. Anchors remain recursively enumerable; only a matching
+controller-created empty directory can avoid an unsupported empty-directory
+failure. Frozen runtime packages are not seeded into candidate source. Package
+and member presence are recorded independently, and a later accepted baseline
+can contain a newer source version while the run retains its original policy.
+Unknown initialization blocks replacement allocation. The current adapter denies
+skill source deltas even under broad ordinary scope; exact development grants,
+additional discovery adapters and provider mounts remain to be integrated.
+
 The migration is under development. New clarification, research, prototype, task implementation,
 architecture, plan amendments and final documentation use the candidate API. Other recovery and delivery repair handlers are still being
 migrated. This development revision is not a deployment or task-resume candidate
