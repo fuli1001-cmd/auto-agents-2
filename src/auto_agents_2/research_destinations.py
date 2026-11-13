@@ -10,6 +10,7 @@ import httpx
 
 from .errors import (
     ResearchDestinationPolicyRejected,
+    ResearchDestinationRejected,
     ResearchDocumentAuthorizationRequired,
     ResearchSourceExcluded,
     ResearchURLRejected,
@@ -185,8 +186,9 @@ def source_cookie_jar():
 
 class ResearchDestinationPolicy:
     """One capture's frozen document grants and exact request/connection evidence."""
-    def __init__(self, source, authorizations=()):
+    def __init__(self, source, authorizations=(), *, require_public=False):
         self.source = source
+        self.require_public = require_public
         self.authorizations = tuple(normalize_document_authorization(
             row.model_dump() if hasattr(row, "model_dump") else dict(row)) for row in authorizations)
         self.current = None
@@ -271,7 +273,12 @@ class ResearchDestinationPolicy:
             values = tuple(str(ipaddress.ip_address(value)) for value in targets)
         except ValueError:
             self.reject(current_host, "invalid_address")
-        if not values or any(special_address(value) for value in values):
+        if not values:
+            error = ResearchDestinationRejected(current_host, empty_resolution=True)
+            if not self.require_public:
+                error.evidence["destination_policy_version"] = POLICY_VERSION
+            raise error
+        if any(special_address(value) for value in values):
             self.reject(current_host, "special_address")
         try:
             literal = str(ipaddress.ip_address(current_host))
@@ -280,6 +287,8 @@ class ResearchDestinationPolicy:
         if literal is not None and any(value != literal for value in values):
             self.reject(current_host, "literal_address_mismatch")
         public = all(public_address(value) for value in values)
+        if self.require_public and not public:
+            raise ResearchDestinationRejected(current_host)
         if public_document_action(path) and not public:
             self.reject(current_host, "document_action_requires_public_connection")
         explicit = self.permitted_document(url, path)
@@ -307,5 +316,7 @@ class ResearchDestinationPolicy:
                   "unknown_default": "Named HTTPS documents on port 443 with strict original-host TLS",
                   "cookies": "neither stored nor sent", "origin_authentication": "none",
                   "mapping": "Never inferred from an IP range or successful TLS"}
+        if self.require_public:
+            policy["retained_public_only_prerequisite"] = True
         return {"policy": policy, "policy_hash": digest(policy), "tcp_bindings": self.connections,
                 "scope": "Document acquisition only; no source approval or permission to retry a denied operation"}

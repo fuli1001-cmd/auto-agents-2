@@ -1289,6 +1289,15 @@ new main failure charge. Exact old consumed shared prerequisites are checked in
 the original episode; unknown/unconsumed prerequisites and hard holds remain.
 A local non-public/empty DNS admission rejection stays an exact prerequisite, not
 a permanent site-wide permission refusal. Other concrete denials retain their scope.
+An empty result from the document destination policy uses this same prerequisite,
+not the special-address refusal. Its controller observation records the destination
+policy version. A retained public-only DNS observation without that marker keeps
+its original public-only connection restriction during a modern document-policy
+recheck; neither the named-document mapping default nor a document subtree grant
+can release it. The matching submitted answer permits a fresh bounded observation,
+not acceptance of the source. Unchanged DNS blocks again; successful collection
+still requires the original candidate's independent review. Special-address,
+certificate and remote permission refusals keep their separate refusal rules.
 
 Ordinary Codex input projection includes only base configuration, authentication
 and the selected profile. Unselected providers are not resolved merely to compute

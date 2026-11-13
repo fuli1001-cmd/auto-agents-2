@@ -48,11 +48,22 @@ def shared_boundary(failure):
         or diagnostic.get("connection_scope") == "shared_proxy"))
 
 
+def local_dns_prerequisite(failure):
+    diagnostic = failure["diagnostic"]
+    return (failure["code"] == "RESEARCH_DESTINATION_REJECTED" and not failure["automatic"]
+            and diagnostic.get("operation") == "research_connect"
+            and diagnostic.get("resolution") in {"empty", "non_public"})
+
+
+def prerequisite_boundary(failure):
+    # An absent local destination is not evidence of shared infrastructure or a
+    # remote refusal. It retains the existing exact question/consumption gate.
+    return shared_boundary(failure) or local_dns_prerequisite(failure)
+
+
 def denied_hosts(url, failure):
     diagnostic = failure["diagnostic"]
-    local_dns = (failure["code"] == "RESEARCH_DESTINATION_REJECTED"
-                 and diagnostic.get("operation") == "research_connect"
-                 and diagnostic.get("resolution") in {"non_public", "empty"})
+    local_dns = local_dns_prerequisite(failure)
     if local_dns or shared_boundary(failure) or failure["classification"] not in {"security", "permission"}:
         return []
     diagnostic = failure["diagnostic"]
@@ -241,7 +252,7 @@ class ResearchDocumentLedger:
         for url in record["documents"]:
             for outcome in self.entry(record, url, allow_pending=True)["outcomes"]:
                 failures = [row for row in self.failures(outcome)
-                            if row["classification"] in {"security", "permission"} and not shared_boundary(row)]
+                            if row["classification"] in {"security", "permission"} and not prerequisite_boundary(row)]
                 if not failures:
                     continue
                 hosts = {urlsplit(url).hostname}
@@ -275,7 +286,7 @@ class ResearchDocumentLedger:
             for row, fact in reversed(observed):
                 if fact["automatic"]:
                     continue
-                if shared_boundary(fact) and self.consumed_shared_wait(record, url, row, fact):
+                if prerequisite_boundary(fact) and self.consumed_shared_wait(record, url, row, fact):
                     continue
                 if matching_document_grant(fact, document_authorizations) is not None:
                     continue
@@ -286,6 +297,13 @@ class ResearchDocumentLedger:
             if not retryable(failure) or count >= MAX_CAUSE_ATTEMPTS:
                 raise RetainedDocumentFailure(last, failure)
         return None
+
+    def requires_public_recheck(self, url):
+        # Called after this capture's normal start() reservation. Inspecting past
+        # restrictions grants no dispatch; previous()/start() still reject unknown work.
+        record = self.record()
+        return any(local_dns_prerequisite(failure) and not failure["diagnostic"].get("destination_policy_version")
+                   for outcome in self.entry(record, url, allow_pending=True)["outcomes"] for failure in self.failures(outcome))
 
     @staticmethod
     def failures(outcome):

@@ -102,7 +102,8 @@ class ResearchService:
         label = f"Research document download for {urlsplit(url).hostname}"
         resolver = None
         from .research_destinations import ResearchDestinationPolicy, source_cookie_jar
-        policy = (ResearchDestinationPolicy(url, self.document_authorizations)
+        policy = (ResearchDestinationPolicy(url, self.document_authorizations,
+                    require_public=self.ledger.requires_public_recheck(url) if self.ledger is not None else False)
                   if self.document_authorizations is not None else None)
         history.destination_policy = policy
         transport_options = {"destination_policy": policy} if policy is not None else {}

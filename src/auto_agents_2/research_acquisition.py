@@ -149,7 +149,7 @@ class ResearchAcquisitionRecovery:
 
     @staticmethod
     def refusals(report, *, shared_only=False):
-        from .research_documents import shared_boundary
+        from .research_documents import prerequisite_boundary
         result = []
         for row in report:
             facts = ([row["failure"]] if row["status"] == "failed" else []) + row.get("observed_failures", [])
@@ -157,7 +157,7 @@ class ResearchAcquisitionRecovery:
             for failure in facts:
                 if (failure["code"] in SOURCE_CODES and failure["code"] != ResearchDocumentAuthorizationRequired.code
                         and not failure["automatic"]
-                        and failure not in selected and (not shared_only or shared_boundary(failure))):
+                        and failure not in selected and (not shared_only or prerequisite_boundary(failure))):
                     selected.append(failure)
             if selected:
                 result.append({"url": row["url"], "failures": selected})
@@ -209,7 +209,9 @@ class ResearchAcquisitionRecovery:
         representative = self.source_representative(own)
         requirement = HumanRequirement(kind="external_input",
             reason="Research acquisition observed an unresolved source boundary: " + "; ".join(
-                row["url"] + " (" + ", ".join(failure["classification"] for failure in row["failures"]) + ")"
+                (urlsplit(row["url"]).hostname or "unknown source") + " [" + digest(row["url"])[:12] + "] (" + ", ".join(
+                    "DNS " + failure["diagnostic"]["resolution"] if failure["diagnostic"].get("operation") == "research_connect"
+                    else failure["classification"] for failure in row["failures"]) + ")"
                 for row in own),
             action="Provide new relevant authoritative material or verify the original source/network prerequisite is fixed; "
                    "do not waive permission, certificate, public-address or unknown failures.",
@@ -622,20 +624,20 @@ class ResearchAcquisitionRecovery:
         duplicate = any(row["facts_hash"] == attempt["facts_hash"] for row in record["attempts"])
         attempts = record["attempts"] if attempt in record["attempts"] else [*record["attempts"], attempt]
         failed = [row for row in report if row["status"] == "failed"]
-        from .research_documents import RetainedDocumentFailure, shared_boundary
+        from .research_documents import RetainedDocumentFailure, prerequisite_boundary
         def agent_row(row):
             if row["status"] == "retrieved":
                 return True
             if row["status"] == "failed":
                 failure = row["failure"]
                 return ((failure["automatic"] or durable_flow and failure["code"] in SOURCE_CODES
-                         and not shared_boundary(failure))
+                         and not prerequisite_boundary(failure))
                         and not failure["diagnostic"].get("recording_failure"))
             if durable_flow and row["status"] == "not_executed":
                 boundary = row.get("boundary", {}).get("blocked_by", {})
                 # A blocked request is not an HTTP failure. Only its exact
                 # actually observed, non-shared owner can reach the agent.
-                return any(not shared_boundary(failure) and boundary == {
+                return any(not prerequisite_boundary(failure) and boundary == {
                     "code": failure["code"], "diagnostic": failure["diagnostic"]}
                     for observed in report for failure in (
                         ([observed["failure"]] if observed["status"] == "failed" else [])
@@ -649,12 +651,12 @@ class ResearchAcquisitionRecovery:
         for observed in attempts:
             for row in observed["observations"]:
                 for failure in row.get("observed_failures", []):
-                    if not failure["automatic"] and (not durable_flow or shared_boundary(failure)):
+                    if not failure["automatic"] and (not durable_flow or prerequisite_boundary(failure)):
                         unresolved.add(row["url"])
                 if row["status"] == "retrieved":
                     unresolved.discard(row["url"])
                 elif row["status"] == "failed" and not row["failure"]["automatic"] and (
-                        not durable_flow or shared_boundary(row["failure"])):
+                        not durable_flow or prerequisite_boundary(row["failure"])):
                     unresolved.add(row["url"])
         automatic = automatic and not unresolved
         reason = "Research acquisition " + record["id"] + ": " + "; ".join(
@@ -779,7 +781,7 @@ class ResearchAcquisitionRecovery:
                    "proposal": document, "missing_information": resolution.get("missing_information", [])}
         self.store.checkpoint(rid, PREFIX + record["id"] + "/blocked/" + digest(details), details)
         summary = "; ".join(row["source"]["claim"] for row in record["claims"])
-        tried = "; ".join(f"{row['url']}: {row['status']}" +
+        tried = "; ".join(f"{urlsplit(row['url']).hostname or 'unknown source'} [{digest(row['url'])[:12]}]: {row['status']}" +
             (f"/{row['failure']['classification']}/{row['failure']['code']}" if row.get("failure") else "")
             for attempt in record["attempts"] for row in attempt["observations"])
         missing = "; ".join(details["missing_information"])

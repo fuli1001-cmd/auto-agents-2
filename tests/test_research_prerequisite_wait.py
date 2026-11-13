@@ -190,7 +190,10 @@ async def paused_engine(tmp_path, monkeypatch, *, normal=False, unknown=False, l
             await capture_started(task, state["closing"])
             task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 5)
+            # Normal startup includes the real WSL storage observation before
+            # acquisition. The cancellation contract starts at capture/answer,
+            # not at a five-second whole-workflow startup deadline.
+            await asyncio.wait_for(task, 30)
     finally:
         if not task.done():
             task.cancel()
