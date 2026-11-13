@@ -16,6 +16,8 @@ KEY = "candidate/readme"
 
 
 class CandidateFinal:
+    checks_gate = "formal_checks"
+
     def __init__(self, engine, *, key=KEY):
         self.engine, self.store, self.key = engine, engine.store, key
         self.candidates, self.artifacts = engine.authoring.candidates, engine.artifacts
@@ -102,11 +104,12 @@ class CandidateFinal:
                 pending["base"], pending["request"],
                 **({"parent": CandidateRef.model_validate(pending["parent"]),
                     **({"initialization": pending["merge"]} if pending.get("merge") else {})}
-                   if pending["spec"]["purpose"] == "delivery_repair" else {}))
+                   if pending["spec"]["purpose"] in {"delivery_repair", "final_task_repair"} else {}))
             self.candidates.document(outcome.candidate_ref, "README.md")
             pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=outcome.metadata.model_dump(), phase="sealed")
             self.store.checkpoint(rid, self.key, pending)
-        document = (ImplementationMetadata if pending["spec"]["purpose"] == "delivery_repair" else DocumentMetadata).model_validate(pending["metadata"])
+        document = (ImplementationMetadata if pending["spec"]["purpose"] in {"delivery_repair", "final_task_repair"}
+                    else DocumentMetadata).model_validate(pending["metadata"])
         if getattr(document, "recovery_request", None):
             raise StateConflict("Delivery author requested recovery; preserve its edited source and proposal for the existing recovery owner")
         if getattr(document, "questions", None):
@@ -227,21 +230,23 @@ class CandidateFinal:
                 candidate_hash = tree_hash(work)
                 from .recovery import RecoveryNeeded
                 try:
+                    await self.implementation_gates(rid, pending, ref, plan, context, environment)
                     final = await self.engine._verify_final(rid, work, plan, context, result, assessment, verification_only,
                         None, candidate_hash, environment, candidate_ref=ref,
-                        review_operation=pending.get("review_operation", "final-review"))
+                        review_operation=pending.get("review_operation", "final-review"),
+                        **({"defer_task_states": True} if pending["spec"]["purpose"] == "final_task_repair" else {}))
                 except RecoveryNeeded as exc:
-                    from .candidate_final_recovery import retain
                     self.require_inputs(rid, integration, pending)
-                    raise RecoveryNeeded(retain(self.engine, rid, self.key, pending, ref, exc.failure)) from exc
+                    raise RecoveryNeeded(self.failure_observation(rid, pending, ref, exc.failure)) from exc
                 self.require_inputs(rid, integration, pending)
+                self.revalidate_implementation(rid, pending, ref, plan, environment)
                 if recheck_permit(self.engine, rid, ref, plan) != (
                         {key: recheck[key] for key in ("key", "permit", "failure")} if recheck else None):
                     raise StateConflict("Final recheck permit changed during independent verification")
                 checks = self.artifacts.put({"binding": binding.model_dump(), "checks": final["checks"]}, "candidate_formal_checks")
                 review = self.artifacts.put(self.store.get(rid, "invocation/" + pending.get("review_operation", "final-review")),
                                             "candidate_final_review")
-                self.candidates.retain_gate(ref, "formal_checks", [checks], passed=True)
+                self.candidates.retain_gate(ref, self.checks_gate, [checks], passed=True)
                 self.candidates.retain_gate(ref, "final_review", [review], passed=True)
                 pending["final"] = final
                 if recheck:
@@ -265,6 +270,7 @@ class CandidateFinal:
             "verify/visuals": final["visual_checkpoint"], "automation/final-round": final["observation_round"],
             "verify/candidate": pending.get("publication_binding", pending.get("previous_verification_binding"))}
         guards.update(publication_guards or {})
+        guards.update(self.consumer_guards(rid, pending))
         policy = self.engine.workspaces.checkout_policy(integration, sorted(self.engine.workspaces.entries(commit)))
         delivery_binding = {"version": 1, "candidate": ref.model_dump(), "acceptance": current["acceptance"],
             "commit": commit, "source_hash": final["checks"][0]["source_hash"], "handoff": current["handoff_receipt"]}
@@ -278,7 +284,7 @@ class CandidateFinal:
             guards.update(recheck_guards)
             action_updates.update(recheck_updates)
         documentation = pending["metadata"]
-        if pending["spec"]["purpose"] == "delivery_repair":
+        if pending["spec"]["purpose"] in {"delivery_repair", "final_task_repair"}:
             # Retain the implementation proposal separately; document consumers
             # receive the original document metadata with its verified new view.
             documentation = DocumentMetadata.model_validate(pending["documentation_base"]).model_copy(
@@ -289,7 +295,8 @@ class CandidateFinal:
                 "readme": documentation,
                 "verify/review": final["review"], "verify/review_identity": final["review_identity"],
                 "verify/checkout_policy": policy, "verify/candidate": delivery_binding,
-                **action_updates}, origin_state=pending["origin_state"])
+                **action_updates, **self.consumer_updates(rid, pending, ref, commit, delivery_binding)},
+            origin_state=pending["origin_state"])
         self.engine._final_progress(rid, plan, final["observation_round"], frontend=result.frontend,
                                    visuals=final["visuals"], approved=True)
         self.engine._task_approval_context(rid, integration, context)
@@ -302,6 +309,22 @@ class CandidateFinal:
                     "fingerprint": environment.fingerprint, "resolution": environment.resolution}}
         return await self.engine.delivery.finish(rid, candidate=commit, work=integration, environment=environment, plan=plan,
             outcome="NO_CHANGES" if verification_only else "DELIVERED", candidate_binding=delivery_binding)
+
+    async def implementation_gates(self, rid, pending, ref, plan, context, environment):
+        """Joint repair supplies task observations before the existing final gate."""
+
+    def failure_observation(self, rid, pending, ref, failure):
+        from .candidate_final_recovery import retain
+        return retain(self.engine, rid, self.key, pending, ref, failure)
+
+    def consumer_updates(self, rid, pending, ref, commit, binding):
+        return {}
+
+    def consumer_guards(self, rid, pending):
+        return {}
+
+    def revalidate_implementation(self, rid, pending, ref, plan, environment):
+        """Joint consumers recheck their reviewed evidence after final commands."""
 
 
 @contextmanager

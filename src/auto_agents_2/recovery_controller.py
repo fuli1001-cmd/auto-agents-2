@@ -353,6 +353,12 @@ class RecoveryController:
     async def resume(self, rid):
         from .candidate_final_recovery import require, scope
         active = self.store.get(rid, "recovery/active")
+        if active:
+            from . import final_task_repair
+            owner = final_task_repair.owner(active)
+            retained = self.store.get(rid, owner, {}) if owner else {}
+            if retained.get("author"):
+                return await final_task_repair.resume(self.engine, rid, active, parse_plan(self.store.get(rid, "plan")))
         value = require(self.engine, rid, FailureRecord.model_validate(active["failure"])) if active else None
         if value is not None:
             with scope(self.engine, value):
@@ -551,6 +557,8 @@ class RecoveryController:
             if decision.action == "repair":
                 from .candidate_final_recovery import reserve_task_repair
                 reserve_task_repair(engine, rid, active, plan)
+                from .final_task_repair import resume
+                return await resume(engine, rid, active, plan)
             raise StateConflict("Final candidate recovery action needs its explicit owner continuation; preserve the decision and edited source")
         activated = decision.action == "plan_patch" and self.store.get(
             rid, f"plan_revision/journal/{failure.id}/{active['attempt']}", {}).get("phase") == "activated"

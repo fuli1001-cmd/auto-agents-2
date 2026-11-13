@@ -169,10 +169,13 @@ async def test_real_final_review_repair_reexecutes_checks_and_waits_for_new_acce
 
     class FinalAgent(CodingAgent):
         implementations = 0
+        readmes = 0
         final_reviews = 0
         protection_reviews = 0
 
         async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+            if stage == "readme":
+                self.readmes += 1
             if stage == "implement":
                 self.implementations += 1
                 return ImplementationResult(summary="addition candidate", changes=[
@@ -208,6 +211,7 @@ async def test_real_final_review_repair_reexecutes_checks_and_waits_for_new_acce
     requirements.write_text("Add two numbers")
     agent = FinalAgent()
     workflow = engine(project, agent)
+    monkeypatch.setattr("auto_agents_2.engine.apply_prepared", lambda *a, **k: pytest.fail("New author used JSON apply"))
     if boundary is not None:
         from pathlib import Path
 
@@ -261,6 +265,7 @@ async def test_real_final_review_repair_reexecutes_checks_and_waits_for_new_acce
     result = await workflow.start(str(requirements))
     assert result["status"] == "SUCCEEDED" and result["data"]["outcome"] == "DELIVERED"
     assert agent.implementations == 2 and agent.final_reviews == 2
+    assert agent.readmes == 1
     rid = result["id"]
     assert workflow.store.get(rid, "rounds/T1")["round"] == 2
     assert workflow.store.get(rid, "develop/done") == ["T1"]

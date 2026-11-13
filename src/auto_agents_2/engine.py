@@ -562,7 +562,7 @@ class WorkflowEngine:
         })
         raise Replan("clarify", reason, supersede_keys=[question_key] if questions and not answered else [])
 
-    def _replan_checks(self, rid, scope, commands, results, work, environment):
+    def _replan_checks(self, rid, scope, commands, results, work, environment, *, defer_task_states=False):
         source = tree_hash(work)
         updates = IssueLedger(self.store, self.artifacts).check_updates(
             rid, scope.removeprefix("task/"), commands, results, work, environment)
@@ -601,6 +601,8 @@ class WorkflowEngine:
                     state = self.store.get(rid, key, {"version": 1, "revision": 1, "implementation": "accepted"})
                     observed = updates["recovery/observations/" + (task.origin_id or task.id)]
                     updates[key] = {**state, "evidence": "valid" if all(r["passed"] for r in observed) else "failed"}
+        if defer_task_states:
+            updates = {key: value for key, value in updates.items() if not key.startswith("task_state/")}
         self.store.checkpoints(rid, updates)
         owner = "final" if scope == "final-checks" else scope.removeprefix("task/")
         summaries = updates["recovery/observations/" + scope.removeprefix("task/")]
@@ -2491,7 +2493,8 @@ class WorkflowEngine:
                                         candidate, candidate_hash, environment)
 
     async def _verify_final(self, rid, work, plan, context, result, assessment, verification_only,
-                            candidate, candidate_hash, environment, *, candidate_ref=None, review_operation="final-review"):
+                            candidate, candidate_hash, environment, *, candidate_ref=None, review_operation="final-review",
+                            defer_task_states=False):
         verify_key = digest([candidate_hash, environment.fingerprint, plan.model_dump(), assessment,
                              self.store.get(rid, "prototype_approval", {}), context.get("provider_research", {}),
                              *([candidate_ref.model_dump()] if candidate_ref is not None else [])])
@@ -2507,7 +2510,8 @@ class WorkflowEngine:
         observation_round = self.store.get(rid, "automation/final-round", 0)
         self.store.checkpoint(rid, "verify/identity", verify_key)
         self.store.checkpoint(rid, "verify/checks", [r.model_dump() for r in evidence])
-        self._replan_checks(rid, "final-checks", commands, evidence, work, environment)
+        self._replan_checks(rid, "final-checks", commands, evidence, work, environment,
+                            **({"defer_task_states": True} if defer_task_states else {}))
         if not passed(evidence):
             self._final_progress(rid, plan, observation_round, frontend=result.frontend, complete_action=candidate_ref is None)
             raise RecoveryNeeded(check_failure(commands, evidence, step="final_checks", evidence_ref="verify/checks"))
@@ -2903,6 +2907,11 @@ class WorkflowEngine:
                     or saved.get("workspace") != request["workspace"]):
                 raise incident.stop("task_entry_outside_persisted_incident")
             return await self._legacy_task(rid, task, base, plan, context)
+        if saved.get("final_task_repair"):
+            from .final_task_repair import accepted_task
+            accepted = accepted_task(self, rid, task, saved, base, plan)
+            if accepted is not None:
+                return accepted
         if (saved.get("output_protocol") == "workspace-files-v1" and saved.get("candidate_reaudit")
                 and saved.get("phase") == "reaudit"):
             from .task_reaudits import complete
@@ -3577,6 +3586,45 @@ class WorkflowEngine:
                 "candidate_source": environment.candidate_source}})
         return ref, environment
 
+    def _candidate_task_request(self, rid, task, work, plan, context, state, feedback, saved):
+        approval = self._task_approval_context(rid, work, context)
+        design = self._task_design_context(rid, work)
+        commands = self._task_commands(rid, task, work, plan)
+        request = {**approval, **design, "task": task.model_dump(), "specification": context["specification"],
+            "design": context.get("design"), "feedback": feedback,
+            "verification_contract": self._verification_contract(commands),
+            "unresolved_issues": IssueLedger(self.store, self.artifacts).unresolved(rid),
+            "project": self.contexts.build(work, scopes=task.allowed_paths),
+            "source_history": SourceHistory(self).collect_task(rid, work, task),
+            "execution_contract": ExecutionContract(
+                plan_revision=self.store.get(rid, "plan_revision/current", {}).get("revision", 1),
+                task_revision=state["revision"], task_id=task.id, origin_id=task.origin_id or task.id,
+                allowed_paths=task.allowed_paths, approval=approval, commands=commands).model_dump()}
+        if plan.preview:
+            request["preview_contracts"] = PreviewEvidence(self).contracts(rid, plan)
+        from . import recording_recovery
+        recording = recording_recovery.task_record(self, rid, saved, task)
+        if recording:
+            request["controller_recording_recovery"] = recording_recovery.context(recording)
+        return request
+
+    def _implementation_review_context(self, rid, task, saved, plan, context, implementation, ref,
+                                       observation, environment, *, record_outcome=True):
+        work = Path(ref.source)
+        review_context = {**saved["request"], **self._task_approval_context(rid, work, context),
+            **self._task_design_context(rid, work), "review_kind": "implementation",
+            "implementation": implementation, "candidate_seal": ref.seal,
+            "actual_source": self.authoring.candidates.verify_seal(ref, ref.seal).model_dump(),
+            "project": self.contexts.build(work, scopes=task.allowed_paths),
+            "source_history": SourceHistory(self).collect_task(rid, work, task),
+            "verification_observation": observation, "checks": saved["checks"], "source_hash": saved["source_hash"]}
+        preview = PreviewEvidence(self).context(rid, work, plan, environment, task_id=task.id)
+        if saved.get("preview_permit") and not preview:
+            raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="evidence", step="preview_stale",
+                                                   record_outcome=record_outcome))
+        review_context.update(preview)
+        return review_context
+
     async def _candidate_task(self, rid, task, base, plan, context, *, legacy_reassessment=None):
         from .candidate_workspace import (
             CandidateRef,
@@ -3676,26 +3724,8 @@ class WorkflowEngine:
                 if tree_hash(baseline_work) != legacy_reassessment["source_hash"]:
                     raise StateConflict("Historical prerequisite reassessment has uncommitted source; preserve its original worktree")
                 saved = {**saved, "legacy_reassessment": legacy_reassessment}
-            approval = self._task_approval_context(rid, baseline_work, context)
-            design = self._task_design_context(rid, baseline_work)
-            commands = self._task_commands(rid, task, baseline_work, plan)
             feedback = selected_feedback(saved)
-            request = {**approval, **design, "task": task.model_dump(), "specification": context["specification"],
-                "design": context.get("design"), "feedback": feedback,
-                "verification_contract": self._verification_contract(commands),
-                "unresolved_issues": IssueLedger(self.store, self.artifacts).unresolved(rid),
-                "project": self.contexts.build(baseline_work, scopes=task.allowed_paths),
-                "source_history": SourceHistory(self).collect_task(rid, baseline_work, task),
-                "execution_contract": ExecutionContract(
-                    plan_revision=self.store.get(rid, "plan_revision/current", {}).get("revision", 1),
-                    task_revision=state["revision"], task_id=task.id, origin_id=task.origin_id or task.id,
-                    allowed_paths=task.allowed_paths, approval=approval, commands=commands).model_dump()}
-            if plan.preview:
-                request["preview_contracts"] = PreviewEvidence(self).contracts(rid, plan)
-            from . import recording_recovery
-            recording = recording_recovery.task_record(self, rid, saved, task)
-            if recording:
-                request["controller_recording_recovery"] = recording_recovery.context(recording)
+            request = self._candidate_task_request(rid, task, baseline_work, plan, context, state, feedback, saved)
             saved = {**saved, "output_protocol": "workspace-files-v1", "phase": "authoring", "base": base,
                 "contracts": contracts, "authority_sources": self.authority.identity(rid),
                 "generation": counters["round"], "request": request,
@@ -3800,17 +3830,8 @@ class WorkflowEngine:
                         "kind": failure.kind, "evidence": key, "observation": digest(failure.evidence)})
                     raise RecoveryNeeded(failure)
                 observation = self._require_task_evidence(rid, task, saved, commands, checks, work, environment)
-                review_context = {**saved["request"], **self._task_approval_context(rid, work, context),
-                    **self._task_design_context(rid, work), "review_kind": "implementation",
-                    "implementation": change.model_dump(), "candidate_seal": ref.seal,
-                    "actual_source": candidates.verify_seal(ref, ref.seal).model_dump(),
-                    "project": self.contexts.build(work, scopes=task.allowed_paths),
-                    "source_history": SourceHistory(self).collect_task(rid, work, task),
-                    "verification_observation": observation, "checks": saved["checks"], "source_hash": saved["source_hash"]}
-                preview = PreviewEvidence(self).context(rid, work, plan, environment, task_id=task.id)
-                if saved.get("preview_permit") and not preview:
-                    raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="evidence", step="preview_stale"))
-                review_context.update(preview)
+                review_context = self._implementation_review_context(rid, task, saved, plan, context,
+                    change.model_dump(), ref, observation, environment)
                 review_key = key + "/candidate-review/" + digest([ref.seal, saved.get("observation_id"), saved.get("recovery_permit")])
                 review = await self._invoke("review", review_context, ReviewResult, work, rid, review_key,
                     fresh=True, interactive_retry=False,

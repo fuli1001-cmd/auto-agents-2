@@ -126,6 +126,7 @@ def reserve_task_repair(engine, rid, active, plan):
             or tree_hash(integration) != value["pending"]["baseline_hash"]):
         raise StateConflict("Final task repair integration baseline changed")
     guards = {"recovery/active": active, key: permit, "candidate/readme": value["pending"],
+              "recovery/cycles/" + permit["cycle_id"]: engine.store.get(rid, "recovery/cycles/" + permit["cycle_id"]),
               "plan": plan.model_dump(), "workspace-candidate/" + ref.id: data,
               "candidate-environment/" + ref.id: value["environment"],
               "develop/done": engine.store.get(rid, "develop/done"),
@@ -198,6 +199,16 @@ def completion(engine, rid, recheck, outcome, *, failure_receipt=None):
     updates = {**engine.recovery_policy.completion_updates(rid, key, outcome),
                recheck["reservation"]: completed, "recovery/final-action": None}
     return guards, updates
+
+
+@contextmanager
+def author_scope():
+    """The reserved successor uses its own candidate capability, not diagnosis's view."""
+    token = _current.set(None)
+    try:
+        yield
+    finally:
+        _current.reset(token)
 
 
 @contextmanager

@@ -791,3 +791,29 @@ completion still leaves its reservation occupied. Browser rechecks have separate
 operation identities/output directories. Controlled frontend workflow coverage also
 checks atomic completed-browser refusal and no replay; this does not certify a live
 browser or provider. Existing prototype consent, authority, source and budget guards remain.
+
+Final-failure named-task repair now has a distinct joint candidate contract. One
+selected task author inherits the complete failed final seal while retaining its
+true accepted integration baseline. Unchanged parent deltas require their exact
+precheck and derivation history; they do not become accepted input or enlarge the
+task's allowed paths. Task checks and implementation reviews have separate gate
+receipts from final checks and final review. All source derivation precedes these
+observations, and reviewed task evidence is checked again after final commands and
+at publication. The original prototype approval rules remain independent.
+
+The successor has one writer reservation and one acceptance. Private Git commit
+and checkout handoff retain their own journals. A final Store transaction publishes
+task and final consumers, consumes their check evidence, and completes the permit
+and cycle. A completed refusal instead retains the failed child and atomically
+transfers recovery ownership to its source-bound observation. Completed check
+batches and persisted reviews can be reconciled after consumer interruptions;
+missing or incomplete completion evidence cannot authorize command replay.
+
+Controlled tests cover the single-task path, original-source preservation, several
+check/review/Git/Store interruptions, four refusal paths and evidence/consumer
+substitution. Normal task request, history, verification and preview material
+construction is shared with the ordinary task path. This remains an incomplete
+migration milestone: affected-descendant production coverage, remaining refusal
+and interruption cases, and multiple selected writers still require completion.
+Multiple selected writers currently remain explicitly blocked. These fixtures do
+not qualify either native provider or complete resource retirement.

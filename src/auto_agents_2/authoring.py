@@ -27,6 +27,7 @@ AUTHOR_SCHEMAS = {
     ("implement", "task_repair"): ImplementationMetadata,
     ("implement", "merge_repair"): ImplementationMetadata,
     ("implement", "delivery_repair"): ImplementationMetadata,
+    ("implement", "final_task_repair"): ImplementationMetadata,
     ("readme", "documentation"): DocumentMetadata,
 }
 

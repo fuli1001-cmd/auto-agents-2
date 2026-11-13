@@ -539,6 +539,9 @@ class CandidateWorkspace:
         from .skill_candidates import bind_candidate, policy_for, prepare_anchors, reserve_candidate
         from .workspace import CandidateGit
         skill_policy = policy_for(self, spec)
+        if spec.purpose == "final_task_repair":
+            from .final_task_repair import require_author
+            require_author(self, spec, commit, parent)
         development = None
         if edit_authority is not None:
             from .skill_development import require_authority
@@ -713,6 +716,10 @@ class CandidateWorkspace:
 
     def begin_write(self, ref, *, attempt):
         data = self.record(ref)
+        if data["spec"]["purpose"] == "final_task_repair":
+            from .final_task_repair import require_author
+            require_author(self, CandidateSpec.model_validate(data["spec"]), data["baseline"]["commit"],
+                           CandidateRef.model_validate(data["parent"]))
         if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification"}:
             raise StateConflict("Controller delivery inspection cannot issue an author lease")
         if data["status"] != "PREPARED":
@@ -897,6 +904,8 @@ class CandidateWorkspace:
                     skill_changes.append(path)
         generated = self._completed_generated_paths(ref, data, seal, spec)
         accepted_merge = self._delivery_recheck_paths(ref, data, spec)
+        from .final_task_repair import inherited_paths
+        final_inheritance = inherited_paths(self, ref, data, spec)
         def author_scope(change):
             path = change["path"]
             entries = [item for item in (change["before"], change["after"]) if item]
@@ -922,7 +931,7 @@ class CandidateWorkspace:
             entries = [item for item in (change["before"], change["after"]) if item]
             if all(item["kind"] == "directory" for item in entries):
                 continue
-            if change["path"] not in generated and change["path"] not in accepted_merge:
+            if change["path"] not in generated and change["path"] not in accepted_merge and change["path"] not in final_inheritance:
                 author_scope(change)
             writes.append(change)
         protected_paths = [c["path"] for c in writes if protected_change_path(c["path"])
@@ -980,7 +989,7 @@ class CandidateWorkspace:
         if data["status"] in {"ACCEPTED", "COMMITTED", "INTEGRATED"}:
             raise StateConflict("An accepted candidate cannot acquire a replacement gate")
         allowed = {"coverage_review", "research_review", "prototype_review", "human_approval", "browser_checks",
-                   "design_review", "plan_review", "formal_checks", "implementation_review", "final_review"}
+                   "design_review", "plan_review", "formal_checks", "implementation_review", "final_checks", "final_review"}
         if name not in allowed or not evidence or type(passed) is not bool:
             raise PolicyViolation("Unknown or incomplete candidate gate observation")
         for item in evidence:
@@ -1019,6 +1028,12 @@ class CandidateWorkspace:
             raise PolicyViolation("Unknown candidate acceptance stage")
         if data["spec"]["stage"] == "implement" and data["spec"]["purpose"] == "delivery_repair":
             required = {"formal_checks", "final_review"}
+        if data["spec"]["purpose"] == "final_task_repair":
+            if data["spec"]["stage"] != "implement":
+                raise StateConflict("Joint final task acceptance requires its implementation owner")
+            from .final_task_repair import require_acceptance
+            require_acceptance(self, ref, data)
+            required = {"formal_checks", "implementation_review", "final_checks", "final_review"}
         if not data.get("precheck"):
             raise StateConflict("Candidate acceptance requires a complete precheck")
         precheck = self.artifacts.json(data["precheck"])
