@@ -192,6 +192,14 @@ Implemented components:
   executes every formal check again on its own authored source. PREPARED reentry
   rechecks the original receipt; it neither repeats the author nor resets rounds.
   Older completed receipts without these bindings remain unsupported.
+- Historical delivery JSON repair accepts only an exact retained operation with
+  its original feedback, scope, source, trigger and proposal. Missing or rejected
+  proposals cannot reserve a successor round or dispatch a new JSON author. The
+  mutable operation's original wire bytes are archived before continuation;
+  completed Git intents remain recoverable without repeating the model. Anchor
+  correction can consume an already persisted response only. The version-2
+  delivery adapter for a newly required direct author is still incomplete and
+  remains an explicit block, rather than falling through to the old protocol.
 - Recording correction can use its existing verified capture admission and completed
   diagnosis as historical input provenance without inventing a JSON author. The
   admission owner, observation, diagnosis and restricted permit remain bound.

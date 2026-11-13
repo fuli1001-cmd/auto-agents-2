@@ -45,10 +45,11 @@ def setup(tmp_path, responses):
     return workflow, agent, run["id"]
 
 
-async def prepare(workflow, rid, work, changes, *, stage="implement", scopes=None, contracts=False, operation="fixture"):
+async def prepare(workflow, rid, work, changes, *, stage="implement", scopes=None, contracts=False, operation="fixture",
+                  persisted_only=False):
     return await workflow.patch_repair.prepare(rid, work, changes, scopes or ["*.txt"], stage=stage,
         context={"specification": "Preserve every requirement", "acceptance": ["unchanged"]},
-        operation=operation, contracts=contracts)
+        operation=operation, contracts=contracts, persisted_only=persisted_only)
 
 
 @pytest.mark.parametrize("stage", ["prototype", "readme", "implement"])
@@ -129,7 +130,7 @@ async def test_resume_after_response_saved_does_not_call_model_twice(tmp_path, m
         await prepare(workflow, rid, tmp_path, changes)
     assert (tmp_path / "app.txt").read_text() == "actual"
     restarted = engine(tmp_path, agent)
-    repaired, patch = await prepare(restarted, rid, tmp_path, changes)
+    repaired, patch = await prepare(restarted, rid, tmp_path, changes, persisted_only=True)
     assert len(agent.repairs) == 1
     apply_prepared(tmp_path, patch)
     assert (tmp_path / "app.txt").read_text() == "new"

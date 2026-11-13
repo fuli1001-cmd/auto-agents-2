@@ -27,7 +27,8 @@ class PatchRepairService:
     def __init__(self, engine):
         self.engine = engine
 
-    async def prepare(self, rid, work, changes, scopes, *, stage, context, operation, contracts=False, artifact_owner=None):
+    async def prepare(self, rid, work, changes, scopes, *, stage, context, operation, contracts=False, artifact_owner=None,
+                      persisted_only=False):
         """Return corrected proposals and a validated patch, without writing source.
 
         Only the failed replace's two text fields may change. All other operations,
@@ -55,6 +56,9 @@ class PatchRepairService:
                     state.update(phase="validated", candidate=[c.model_dump() for c in current])
                     engine.store.checkpoint(rid, key, state)
                 return current, prepared
+
+            if persisted_only and state.get("active") is None:
+                raise PatchRepairBlocked("Historical replacement has no retained correction operation; preserve its proposal without a new JSON call")
 
             project = engine.contexts.build(work, scopes=[failure["path"]])
             if failure["path"] not in project["inventory"]:
@@ -94,7 +98,8 @@ class PatchRepairService:
                 raise PatchRepairBlocked("补丁纠错期间工作区已改变，已保留用户修改")
             try:
                 correction = await engine._invoke(stage, request, ReplacementCorrection, work, rid,
-                                                 f"{key}/{number + 1}", fresh=True, interactive_retry=False)
+                    f"{key}/{number + 1}", fresh=True, interactive_retry=False,
+                    **({"_persisted_only": True} if persisted_only else {}))
             except ProviderError as exc:
                 attempt["error_type"] = type(exc).__name__
                 state.update(active=None)

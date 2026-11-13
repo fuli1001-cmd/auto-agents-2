@@ -61,7 +61,6 @@ from .faults import (
     HumanIntervention,
     HumanRequirement,
     InternalWorkflowError,
-    ResourceBoundary,
     StateConflict,
     known_exception,
 )
@@ -4539,10 +4538,31 @@ class WorkflowEngine:
         return True
 
     async def _delivery_repair(self, rid, work, feedback, scopes, *, observation=None):
-        key = "rounds/delivery"
         pending_key = "candidate/delivery-repair"
         previous = self.store.get(rid, pending_key, {})
         feedback_identity = digest([feedback, scopes])
+        # This handler is a narrow reader of an already persisted JSON repair.
+        # A new author, including a successor to a rejected old proposal, must
+        # enter the direct candidate adapter before reserving another round.
+        if (not previous or previous.get("feedback_identity") != feedback_identity
+                or previous.get("phase") == "rejected" or "output_protocol" in previous
+                or "candidate" in previous or previous.get("scopes") != scopes or previous.get("feedback") != feedback
+                or observation is not None and previous.get("trigger") != observation
+                or previous.get("identity") != digest([previous.get("trigger"), feedback_identity])):
+            raise StateConflict("Historical delivery needs a direct-author continuation; original journal and budgets retained")
+        if previous.get("commit"):
+            if (previous.get("result_source") != tree_hash(work)
+                    or git(work, "rev-parse", "HEAD") != previous["commit"]):
+                raise StateConflict("Completed historical delivery repair changed; preserve its source")
+            self._retain_legacy_delivery_wire(rid, previous)
+            return
+        retained = previous.get("proposal") or self.store.get(rid,
+            f"invocation/delivery-repair/{previous.get('round')}", {}).get("result")
+        if not previous.get("commit_intent"):
+            if not isinstance(retained, dict) or "changes" not in retained or "output_protocol" in retained:
+                raise StateConflict("Historical delivery has no exact retained JSON proposal; no new author or round was dispatched")
+            ImplementationResult.model_validate(retained)
+        self._retain_legacy_delivery_wire(rid, previous)
         resuming = (previous.get("feedback_identity") == feedback_identity
                     and not previous.get("commit") and previous.get("phase") != "rejected")
         if resuming and previous.get("commit_intent"):
@@ -4562,28 +4582,9 @@ class WorkflowEngine:
             return
         while True:
             pending = self.store.get(rid, pending_key, {})
+            if pending.get("phase") == "rejected" or pending.get("identity") != identity:
+                raise StateConflict("Rejected historical delivery proposal requires a direct successor; retain its original outcome")
             rejection = pending.get("rejection", {})
-            if pending.get("identity") != identity or pending.get("phase") == "rejected":
-                count = self.store.get(rid, key, {"round": 0})["round"]
-                published = bool((self.store.get(rid, "delivery/journal", {}) or {}).get("publication_started"))
-                if published and count >= self.config.load().execution.max_rounds:
-                    raise ResourceBoundary("主分支集成修复预算耗尽，请人工核对规划", action="核对交付故障并明确增加 execution.max_rounds。", condition="发布后修复预算已明确增加，原候选和历史消耗仍可核对。", phase="runtime")
-                if pending.get("phase") == "rejected" and not published:
-                    self.recovery.complete_delivery_action(rid, pending.get("recovery_permit"),
-                        {"status": "rejected", "feedback": rejection})
-                    action = await self.recovery.delivery_decision(rid, work,
-                        {"prior_failure": feedback, **rejection}, scopes,
-                        observation=digest([trigger, count, rejection]))
-                    if action == "recheck":
-                        return
-                if pending:
-                    self.artifacts.put(pending, "delivery-repair-history")
-                pending = {"identity": identity, "trigger": trigger, "feedback_identity": feedback_identity,
-                           "feedback": feedback, "scopes": scopes,
-                           "base_source": tree_hash(work), "base_head": git(work, "rev-parse", "HEAD"),
-                           "round": count + 1, "rejection": rejection,
-                           "recovery_permit": self.store.get(rid, "recovery/delivery-action")}
-                self.store.checkpoints(rid, {key: {"round": count + 1}, pending_key: pending})
             if pending.get("commit"):
                 if (pending.get("result_source") != tree_hash(work)
                         or git(work, "rev-parse", "HEAD") != pending["commit"]):
@@ -4603,7 +4604,8 @@ class WorkflowEngine:
                 task_id="delivery", origin_id="delivery", allowed_paths=scopes,
                 approval={"prototype_approval": context["prototype_approval"]} if approval else {}).model_dump()
             proposal = (ImplementationResult.model_validate(pending["proposal"]) if pending.get("proposal") else
-                        await self._invoke("implement", context, ImplementationResult, work, rid, f"delivery-repair/{count}"))
+                        await self._invoke("implement", context, ImplementationResult, work, rid, f"delivery-repair/{count}",
+                                           _persisted_only=True))
             if request_from(proposal):
                 self.store.checkpoint(rid, pending_key, {**pending, "proposal": proposal.model_dump()})
                 action = await self.recovery.delivery_decision(rid, work, {"proposal": proposal.model_dump(), "prior_failure": feedback}, scopes)
@@ -4624,7 +4626,7 @@ class WorkflowEngine:
                 if pending.get("patch") is None:
                     changes, pending["patch"] = await self.patch_repair.prepare(rid, work, proposal.changes, scopes,
                         stage="implement", context=context, operation=f"delivery-repair/{count}", contracts=contracts,
-                        artifact_owner="prototype" if contracts else "develop")
+                        artifact_owner="prototype" if contracts else "develop", persisted_only=True)
                     proposal = proposal.model_copy(update={"changes": changes})
                     pending["proposal"] = proposal.model_dump()
             except (PolicyViolation, PatchRepairExhausted) as exc:
@@ -4654,6 +4656,44 @@ class WorkflowEngine:
             self.recovery.complete_delivery_action(rid, pending.get("recovery_permit"),
                 {"status": "applied", "commit": pending["commit"], "source_hash": pending["result_source"]})
             return
+
+    def _retain_legacy_delivery_wire(self, rid, previous):
+        """Retain original bytes before the mutable old operation advances."""
+        key = "legacy-delivery-operation/" + previous["identity"]
+        def wire(db, slot):
+            try:
+                return self.store.checkpoint_wire_bytes_db(db, rid, slot)
+            except KeyError:
+                return None
+        archived = self.store.get(rid, key)
+        if archived is not None:
+            try:
+                original = self.artifacts.json(archived["wires"]["consumer"])
+                if (archived.get("version") != 1 or archived.get("identity") != previous["identity"]
+                        or any(original.get(name) != previous.get(name) for name in (
+                            "identity", "trigger", "feedback_identity", "scopes", "round", "base_source", "base_head"))):
+                    raise ValueError("Historical operation archive binding changed")
+                for ref in archived["wires"].values():
+                    self.artifacts.bytes(ref)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise StateConflict("Historical delivery original bytes are missing or corrupt") from exc
+            return
+        with self.store.connect() as db:
+            wires = {name: wire(db, slot) for name, slot in (
+                ("consumer", "candidate/delivery-repair"),
+                ("invocation", f"invocation/delivery-repair/{previous.get('round')}"))}
+        value = {"version": 1, "identity": previous["identity"],
+                 "wires": {name: self.artifacts.put(wire, "legacy_operation_wire")
+                           for name, wire in wires.items() if wire is not None}}
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self.store.checkpoint_get_db(db, rid, "candidate/delivery-repair") != previous
+                    or any(wire(db, slot) != wires[name]
+                        for name, slot in (("consumer", "candidate/delivery-repair"),
+                            ("invocation", f"invocation/delivery-repair/{previous.get('round')}")))):
+                raise StateConflict("Historical delivery operation changed before its archival boundary")
+            if self.store.checkpoint_get_db(db, rid, key) is None:
+                self.store._put(db, rid, key, value)
 
     def _delivery_final_evidence(self, rid, journal, *, fresh):
         from .contract_reentry import ACTIVE
