@@ -21,7 +21,7 @@ class SourceAgent(ApprovingAgent):
         self.invalid_review = invalid_review
         self.views = []
 
-    async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+    async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
         self.views.append((stage, copy.deepcopy(context)))
         if stage == "design":
             self.designs += 1
@@ -50,7 +50,7 @@ class SourceAgent(ApprovingAgent):
                     "new_quote": GOOD_METHOD, "preserve_ids": correction["preserve_ids"],
                     "reason": "Remove the extra method, retain every actual goal"} for clause in correction["clauses"]]
             return result
-        return await super().invoke(stage, context, schema, work, rid, operation, fresh)
+        return await super()._respond(stage, context, schema, work, rid, operation, fresh)
 
 
 @pytest.mark.parametrize("kind,key", [("coverage_review", "assessment"), ("research", "research"),
@@ -109,15 +109,15 @@ async def test_source_dispute_returns_to_owner_with_preservation_and_new_permiss
     assert result["status"] == "SUCCEEDED"
     rid = result["id"]
     assert agent.designs == 2 and agent.design_reviews == 2
-    assert workflow.store.get(rid, "design")["document"] == GOOD_METHOD
-    assert workflow.store.get(rid, "authority/correction")["previous"]["document"] == BAD_METHOD
+    assert workflow.authority.document_text(workflow.store.get(rid, "design")["document_refs"][0]) == GOOD_METHOD
+    assert workflow.authority.document_text(workflow.store.get(rid, "authority/correction")["previous"]["document_refs"][0]) == BAD_METHOD
     assert workflow.store.get(rid, "authority/correction")["completed"]["artifact_hash"] == digest(workflow.store.get(rid, "design"))
     assert workflow.authority.author_scope(rid, "design")["correction"] is None
     assert workflow.store.run(rid)["data"]["replans"] == 1
     second_author = [ctx for stage, ctx in agent.views if stage == "design"][1]
     assert second_author["controller_authority_scope"]["correction"]["clauses"] == [BAD_METHOD]
     history = workflow.store.get(rid, "recovery/gate-history/0")
-    assert history["checkpoints"]["candidate/design"]["document"]["document"] == BAD_METHOD
+    assert workflow.authority.document_text(history["checkpoints"]["candidate/design"]["metadata"]["document_refs"][0]) == BAD_METHOD
     assert history["pending"]["permit"]
     permit = workflow.store.get(rid, history["pending"]["permit"])
     assert permit["action"]["action"] == "design" and permit["phase"] == "completed"
@@ -281,12 +281,12 @@ async def test_delivery_work_in_progress_resumes_before_stable_candidate_authori
     request.write_text('Add two numbers')
     class Agent(ApprovingAgent):
         advanced = False
-        async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+        async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
             if stage == 'implement' and operation.startswith('delivery-repair/'):
                 self.calls.append((stage, fresh))
                 return ImplementationResult(summary='Repair retained runtime candidate', changes=[
                     Change(path='calc.py', content='# Runtime repair\ndef add(a, b):\n    return a + b\n')])
-            result = await super().invoke(stage, context, schema, work, rid, operation, fresh)
+            result = await super()._respond(stage, context, schema, work, rid, operation, fresh)
             if phase == 'reintegrating' and operation == 'final-review' and not self.advanced:
                 self.advanced = True
                 (project / 'user.txt').write_text('Retain this concurrent user change')

@@ -289,6 +289,15 @@ the actual Git directory, source directory and candidate index explicitly.
 
 ## Writer and observation boundaries
 
+Candidate reviews retain the existing permitted structured-response correction
+policy. Corrections keep the exact read-only candidate access and source seal;
+the controller checks that seal again after the correction decision. Format
+correction never reopens the writer or enables provider-error retries. Original
+failed verdicts, request counters, correction permits and completion receipts
+remain separate from product acceptance. A completed correction is reused after
+a receipt-publication interruption; source drift and unknown/refused native
+operations remain blocked under their existing rules.
+
 An author receives one exclusive writer lease, a frozen input seal and an explicit
 stage/purpose contract. Unknown purposes cannot obtain a writer. Native model,
 effort, approval and network settings remain user configuration. An explicitly

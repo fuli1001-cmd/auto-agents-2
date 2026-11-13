@@ -81,16 +81,27 @@ class ProposalRecovery:
         store.checkpoint(spec.run, key, state)
         return result
 
-    async def invoke(self, stage, context, schema, work, rid, operation, fresh):
+    async def invoke(self, stage, context, schema, work, rid, operation, fresh, *,
+                     workspace_access=None, interactive_retry=True):
         engine, store = self.engine, self.engine.store
+        if workspace_access is not None and workspace_access.mode != "read_only":
+            raise StateConflict("Proposal correction cannot reopen a candidate writer")
         source = tree_hash(work)
         owner = "proposal/" + digest([stage, operation])
         counter = "proposal-recovery/count/" + owner
         generation = store.run(rid)["data"].get("replans", 0)
-        identity = digest([stage, operation, context, schema.model_json_schema(), str(work), source, generation])
+        inputs = [stage, operation, context, schema.model_json_schema(), str(work), source, generation]
+        if workspace_access is not None:
+            inputs.append(workspace_access.model_dump())
+        identity = digest(inputs)
         key = "proposal-recovery/requests/" + identity
         state = store.get(rid, key, {})
         while True:
+            if workspace_access is not None:
+                ref = workspace_access.candidate
+                if ref is None or str(work) != ref.source or workspace_access.input_seal != ref.seal:
+                    raise StateConflict("Read-only proposal correction lost its exact candidate binding")
+                engine.authoring.candidates.verify_seal(ref, ref.seal)
             if tree_hash(work) != source:
                 raise StateConflict("Proposal recovery inputs changed; preserve the original request and user edits")
             if state.get("phase") == "completed":
@@ -123,9 +134,12 @@ class ProposalRecovery:
             }}
             call_key = operation if not attempt else f"{operation}/response-retry/{attempt}"
             engine.recovery_policy.start(rid, state.get("permit"))
+            if workspace_access is not None:
+                engine.authoring.candidates.verify_seal(workspace_access.candidate, workspace_access.input_seal)
             try:
                 result = await engine._invoke_once(stage, request, schema, work, rid, call_key, fresh,
-                                                  logical_operation=operation, logical_context=context)
+                    logical_operation=operation, logical_context=context,
+                    workspace_access=workspace_access, interactive_retry=interactive_retry)
             except InvalidStructuredResponse as exc:
                 if tree_hash(work) != source:
                     raise StateConflict("Proposal source changed after an invalid response; preserve user edits") from None

@@ -1198,8 +1198,9 @@ class WorkflowEngine:
             if acquisition:
                 context[RESEARCH_ACQUISITION_CONTEXT] = acquisition
         elif stage == "review" and context.get("review_kind") == "research":
+            research = context.get("research")
             context = {**context, "controller_research_output": research_output_contract(
-                context.get("research", {}).get("output_protocol"))}
+                research.get("output_protocol") if isinstance(research, dict) else None)}
         purpose = context.get("review_kind", "implementation") if stage == "review" else stage
         if purpose in UI_PURPOSES and not (stage == "review" and purpose == "prototype"):
             spec = self.store.get(rid, "clarify", {})
@@ -1262,6 +1263,13 @@ class WorkflowEngine:
             with incident.workflow_call(self, stage, context, schema, workspace, key, _incident_acceptance):
                 result = await self._invoke_once(stage, context, schema, workspace, rid, key, fresh,
                                                 interactive_retry=False)
+        elif (workspace_access is not None and workspace_access.mode == "read_only"
+                and workspace_access.candidate is not None and self.authority.consumes(schema)
+                and not _persisted_only and workspace_access.purpose != "metadata_correction"
+                and stage not in {"decision", "recovery_diagnosis", "material_probe"}
+                and not context.get("patch_repair")):
+            result = await ProposalRecovery(self).invoke(stage, context, schema, workspace, rid, key, fresh,
+                workspace_access=workspace_access, interactive_retry=False)
         elif _persisted_only or not interactive_retry or stage in {"decision", "recovery_diagnosis", "material_probe"} or context.get("patch_repair"):
             result = await self._invoke_once(stage, context, schema, workspace, rid, key, fresh,
                                            interactive_retry=interactive_retry, workspace_access=workspace_access,
