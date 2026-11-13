@@ -11,7 +11,7 @@ from evidence_test_fixtures import empty_contract
 from test_workflow import CodingAgent, engine
 
 from auto_agents_2.faults import StateConflict
-from auto_agents_2.models import Change, Command, ImplementationResult, PlanResult, TaskSpec
+from auto_agents_2.models import Change, Command, ImplementationResult, PlanResult, TaskSpec, parse_plan
 from auto_agents_2.plan_revision import PlanPatch
 from auto_agents_2.planning import ready_batch
 from auto_agents_2.recovery import Diagnosis, RepairTarget
@@ -35,10 +35,10 @@ class RepairOrderAgent(CodingAgent):
         self.patch_calls = 0
         self.diagnoses = []
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         if schema in (PlanPatch, EvidencePlanPatch):
             self.patch_calls += 1
-            plan = PlanResult.model_validate(context['plan'])
+            plan = parse_plan(context['plan'])
             child = plan.tasks[1].model_copy(update={
                 'description': 'Preserve child and run its complete compile check',
                 'checks': [CHILD_CHECK, COMPILE]})
@@ -78,7 +78,7 @@ class RepairOrderAgent(CodingAgent):
             self.reviews.append((task, context['source_hash']))
             if task == 'C' and self.implementations.count('C') >= 2 and not self.patch_calls:
                 return authority_review(context, approved=False, summary='Actual compile evidence is absent')
-        return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
 
 @pytest.mark.asyncio
@@ -141,7 +141,7 @@ async def paused_at_repair(tmp_path, monkeypatch):
     rid = workflow.store.current()['id']
     assert workflow.store.current()['status'] == 'PAUSED'
     assert agent.implementations == ['P', 'C', 'C']
-    plan = PlanResult.model_validate(workflow.store.get(rid, 'plan'))
+    plan = parse_plan(workflow.store.get(rid, 'plan'))
     integration = workflow.store.root / 'worktrees' / rid / 'integration'
     return workflow, rid, plan, git(integration, 'rev-parse', 'HEAD'), agent
 
@@ -352,7 +352,7 @@ def test_normal_readiness_waits_for_all_ancestors_after_repair():
 
 async def test_failed_prioritized_repair_does_not_clear_parent_or_accept_candidate(tmp_path, monkeypatch):
     workflow, rid, plan, base, agent = await paused_at_repair(tmp_path, monkeypatch)
-    original = agent.invoke
+    original = agent._respond
 
     async def failing(stage, context, schema, workspace, run_id, operation, fresh=False):
         if stage == 'recovery_diagnosis' and agent.implementations.count('C') == 3:
@@ -362,7 +362,7 @@ async def test_failed_prioritized_repair_does_not_clear_parent_or_accept_candida
             result.changes[0].content = 'still_invalid = (\n'
         return result
 
-    monkeypatch.setattr(agent, 'invoke', failing)
+    monkeypatch.setattr(agent, '_respond', failing)
     resumed = engine(workflow.project, agent)
     with pytest.raises(asyncio.CancelledError):
         await resumed.start()

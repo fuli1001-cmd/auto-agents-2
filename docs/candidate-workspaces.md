@@ -836,3 +836,32 @@ remain active through final consumer publication, including a transaction-time
 answer check. Repeated identical resolved questions and forged answered checkpoints
 cannot open another author attempt. Historical JSON documentation keeps its narrow
 persisted-operation path.
+
+Task acceptance continuity replays each plan amendment using its explicit stored
+protocol. The reconstructed candidate, unchanged global/task contracts, complete
+document references and seals, independent review receipt and reviewed source must
+all agree. Metadata reviews bind the actual plan candidate source, while historical
+JSON journals retain their original source interpretation. Unknown protocols or a
+missing completed handoff require re-verification. This proof still uses the
+caller's state transaction and exact-key reader; it does not create another
+connection, eagerly decode unrelated state or suppress storage failures.
+
+Historical controller plan documents may have mode 0600 even though Git records
+them as non-executable files. A new amendment records that exact old document's
+content, file/root identity, mode and plan contract before dispatch. The ordinary
+Git handoff accepts this preimage only for the bound plan reservation. If the blob
+is unchanged, a journaled mode-only handoff reconciles the same inode to the already
+accepted candidate's 0644 mode; it never copies document bytes. Crashes before or
+after Git/chmod reuse the fixed intent. Content, identity, mode or receipt drift
+blocks publication and preserves the user's postimage. This is not a general
+permission to normalize source modes or reinterpret old task records.
+
+Controlled regression coverage includes multi-hop continuity, original lazy-state
+and error propagation assertions, contract corrections, document/reference/source
+substitution, historical document handoff interruptions, and user drift before
+activation or after Git. The full offline regression on b1a5566 completed with
+5835 passed, 456 failed and 115 skipped; it is a retained failure baseline, not
+release qualification. Subsequent targeted repairs do not reclassify that result.
+In particular, final-owner plan amendments following a rejected joint task repair
+remain blocked pending their exact source-bound continuation. Native qualification,
+provider smokes and resource retirement remain separate incomplete gates.

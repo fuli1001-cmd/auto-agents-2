@@ -33,7 +33,8 @@ class Planner:
             task.allowed_paths.append("fixture_extra.py")
             path = work / "docs/aa2/plan.md"
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("# Complete amended plan\nRetain all tasks, checks and origins; extend only T3 scope.\n")
+            if not getattr(self, "unchanged_document", False):
+                path.write_text("# Complete amended plan\nRetain all tasks, checks and origins; extend only T3 scope.\n")
             writer = self.engine.authoring.candidates.record(access.candidate)["writer"]
             self.engine.store.checkpoint(rid, "candidate-cleanup/" + writer["attempt"], {
                 "version": 1, "status": "cleaned", "attempt": writer["attempt"],
@@ -44,11 +45,14 @@ class Planner:
                 evidence_update={"mode": "preserve", "base_contract_hash": digest(previous.evidence_contract.model_dump())})
         assert stage == "review" and access.mode == "read_only" and context["review_kind"] == "plan_patch"
         assert "document" not in context["plan"] and "document" not in context["patch"]
-        assert (work / "docs/aa2/plan.md").read_text().startswith("# Complete amended plan")
+        if getattr(self, "unchanged_document", False):
+            assert (work / "docs/aa2/plan.md").read_text() == self.original_document
+        else:
+            assert (work / "docs/aa2/plan.md").read_text().startswith("# Complete amended plan")
         return evidence_review(context)
 
 
-async def setup(tmp_path, monkeypatch):
+async def setup(tmp_path, monkeypatch, *, legacy_document=False, unchanged_document=False):
     agent = Planner()
     engine, rid, work, plan, failure = ready(tmp_path, agent)
     agent.engine = engine
@@ -58,6 +62,12 @@ async def setup(tmp_path, monkeypatch):
     engine.store.checkpoints(rid, {"plan": plan.model_dump(),
         "task_origins": {task.id: task.origin_id for task in plan.tasks}})
     engine.store.checkpoint(rid, "rounds/T3", {"round": 7, "stalled": 2})
+    if legacy_document:
+        from auto_agents_2.plan_revision import materialize_plan
+        materialize_plan(engine.store, rid, work, plan)
+        engine.workspaces.checkpoint(work, "refs/aa2/fixture/legacy-plan", "existing controller plan")
+    agent.unchanged_document = unchanged_document
+    agent.original_document = plan.document
     decision = RecoveryDecision(failure_id=failure.id, action="plan_patch", task_ids=["T3"],
         budget_owner="T3", reason="Extend the existing task scope", evidence_refs=failure.evidence_refs)
     active = engine.store.get(rid, "recovery/active")

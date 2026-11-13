@@ -15,7 +15,7 @@ from auto_agents_2 import state_codec
 from auto_agents_2 import task_plan_continuity as continuity
 from auto_agents_2.errors import AA2Error
 from auto_agents_2.faults import StateConflict
-from auto_agents_2.models import PlanResult
+from auto_agents_2.models import parse_plan
 from auto_agents_2.state_codec import CheckpointReader, checkpoint_get_db, put_wire_db
 from auto_agents_2.state_connection import StateConnection
 from auto_agents_2.state_wire import Integrity
@@ -161,7 +161,7 @@ async def test_full_multihop_namespace_and_dict_chain_remain_equivalent(tmp_path
     workflow, rid, work, plan, records = await amended(tmp_path)
     workflow.recovery.submit(rid, failure(evidence={"next": "second unrelated amendment"}))
     await workflow.recovery.resume(rid)
-    plan = PlanResult.model_validate(workflow.store.get(rid, "plan"))
+    plan = parse_plan(workflow.store.get(rid, "plan"))
     workflow.workspaces.checkpoint(work, "refs/aa2/fixture/lazy-second", "second reviewed local amendment")
     with workflow.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")

@@ -16,7 +16,7 @@ from auto_agents_2.workspace import tree_hash
 
 async def paused_at_recheck(tmp_path, monkeypatch):
     workflow, rid, plan, base, agent = await paused_at_repair(tmp_path, monkeypatch)
-    original = agent.invoke
+    original = agent._respond
 
     async def retained(stage, context, schema, workspace, run_id, operation, fresh=False):
         if stage == 'implement' and context['task']['id'] == 'C':
@@ -31,7 +31,7 @@ async def paused_at_recheck(tmp_path, monkeypatch):
                 reason='Recheck the retained source under its current unchanged checks')
         return await original(stage, context, schema, workspace, run_id, operation, fresh)
 
-    monkeypatch.setattr(agent, 'invoke', retained)
+    monkeypatch.setattr(agent, '_respond', retained)
     resumed = engine(workflow.project, agent)
     observe = resumed._observed_task
     scheduled = []
@@ -195,7 +195,7 @@ async def test_failed_recheck_preserves_both_failures_without_edit_permission(tm
     resumed = engine(workflow.project, agent)
     key = resumed.store.get(rid, 'develop/task/C')['recovery_permit']
     original = resumed._checks
-    original_invoke = agent.invoke
+    original_invoke = agent._respond
 
     async def fail_check(run_id, commands, work, environment, task=None):
         rows = await original(run_id, commands, work, environment, task)
@@ -210,7 +210,7 @@ async def test_failed_recheck_preserves_both_failures_without_edit_permission(tm
         return await original_invoke(stage, *args, **kwargs)
 
     monkeypatch.setattr(resumed, '_checks', fail_check)
-    monkeypatch.setattr(agent, 'invoke', stop_diagnosis)
+    monkeypatch.setattr(agent, '_respond', stop_diagnosis)
     with pytest.raises(asyncio.CancelledError):
         await resumed.start()
     saved = resumed.store.get(rid, 'develop/task/C')

@@ -12,7 +12,7 @@ from pathlib import PurePosixPath
 from .errors import AA2Error
 from .faults import StateConflict
 from .models import parse_plan
-from .plan_revision import PlanPatch, apply_patch
+from .plan_revision import apply_patch, parse_plan_patch
 from .planning import task_dependencies
 from .review_authority import source_identity, validate_review
 from .util import digest
@@ -137,8 +137,26 @@ def _chain(rows, identity, task, saved, basis, *, journal_items=None):
                 or historical.get("task_state/" + task.id, {}).get("implementation") != "accepted"
                 or historical.get("task_state/" + task.id, {}).get("evidence") != "valid"):
             return None
-        if ({k: v for k, v in previous.items() if k not in {"document", "tasks"}}
-                != {k: v for k, v in current.items() if k not in {"document", "tasks"}}):
+        protocol = journal.get("output_protocol")
+        if protocol not in {None, "workspace-files-v1"}:
+            return None
+        document_fields = {"document", "tasks"}
+        if protocol == "workspace-files-v1":
+            from .candidate_workspace import CandidateRef, DocumentRef
+            ref = CandidateRef.model_validate(journal["candidate"])
+            documents = [DocumentRef.model_validate(row) for row in current["document_refs"]]
+            if (current.get("output_protocol") != protocol or journal["patch"].get("output_protocol") != protocol
+                    or len(documents) != 1 or documents[0].path != "docs/aa2/plan.md"
+                    or documents[0].seal != ref.seal or not journal.get("handoff_completed")):
+                return None
+            # The document is intentionally revised. Its complete references are
+            # still checked by patch reconstruction and the independent receipt
+            # below; they are not global task/check obligations.
+            document_fields |= {"document_refs", "output_protocol"}
+        elif any("output_protocol" in value for value in (previous, current, journal["patch"])):
+            return None
+        if ({k: v for k, v in previous.items() if k not in document_fields}
+                != {k: v for k, v in current.items() if k not in document_fields}):
             return None
         if journal["patch"].get("contract_corrections"):
             # Revalidate the explicit correction in its original plan context.
@@ -155,7 +173,7 @@ def _chain(rows, identity, task, saved, basis, *, journal_items=None):
                 return rows.get(key, default)
             validate_contract_journal(journal, historical_get)
         old = parse_plan(previous)
-        patch = PlanPatch.model_validate(journal["patch"])
+        patch = parse_plan_patch(journal["patch"])
         candidate, affected, reopen = apply_patch(old, patch, revision - 1, set(patch.failure_ids),
                                                   {t.id: t.origin_id for t in old.tasks})
         from .check_production import journal_affected
@@ -170,7 +188,8 @@ def _chain(rows, identity, task, saved, basis, *, journal_items=None):
         proof = review["basis"]
         if (proof["source_identity"] != prior
                 or proof != journal.get("evidence_admission", {}).get("authority")
-                or proof["source_hash"] != journal.get("source_hash")
+                or proof["source_hash"] != (journal.get("candidate_source_hash")
+                    if protocol == "workspace-files-v1" else journal.get("source_hash"))
                 or proof["candidate_hash"] != digest({k: journal[k] for k in ("plan", "patch", "previous_plan")})):
             return None
         links.append({"journal": key, "journal_hash": digest(journal), "review_hash": review["review_hash"]})

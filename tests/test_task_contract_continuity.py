@@ -6,18 +6,18 @@ from test_stage_contract_corrections import review_for
 from test_task_plan_continuity import LocalPatchAgent, amended, invalidate
 
 from auto_agents_2.contract_corrections import ContractCorrection
-from auto_agents_2.models import PlanResult
-from auto_agents_2.plan_revision import PlanPatch
+from auto_agents_2.models import parse_plan
+from auto_agents_2.plan_revision import PlanPatch, parse_plan_patch
 from auto_agents_2.state_codec import update_wire_db
 from auto_agents_2.util import digest
 
 
 def local_timeout_patch(monkeypatch):
-    invoke = LocalPatchAgent.invoke
+    invoke = LocalPatchAgent._respond
 
     async def corrected(self, stage, context, schema, *args, **kwargs):
         if schema in (PlanPatch, EvidencePlanPatch):
-            old = PlanResult.model_validate(context["plan"])
+            old = parse_plan(context["plan"])
             task = old.tasks[2].model_copy(deep=True)
             before = task.checks[0].model_copy(deep=True)
             task.checks[0].timeout = before.timeout * 2
@@ -31,10 +31,10 @@ def local_timeout_patch(monkeypatch):
                 document="One reviewed local timeout correction", upsert_tasks=[task],
                 contract_corrections=[correction], evidence_contract=empty_contract(context)), context, schema)
         if context.get("review_kind") == "plan_patch":
-            return evidence_review(context, review_for(PlanPatch.model_validate(context["patch"])))
+            return evidence_review(context, review_for(parse_plan_patch(context["patch"])))
         return await invoke(self, stage, context, schema, *args, **kwargs)
 
-    monkeypatch.setattr(LocalPatchAgent, "invoke", corrected)
+    monkeypatch.setattr(LocalPatchAgent, "_respond", corrected)
 
 
 @pytest.mark.parametrize("restoring", [False, True])

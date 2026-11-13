@@ -653,6 +653,8 @@ class WorkspaceManager:
         target = target.absolute()
         if target != target.resolve() or not target.is_relative_to(self.root / "worktrees" / ref.run):
             raise StateConflict("Stage handoff target is not its owned integration checkout")
+        from .legacy_plan_document import finish_mode, handoff_preimage, mode_intent, require_mode_preimage
+        legacy_mode = mode_intent(candidates, ref, data, target, seal)
         if intent is None:
             before = git(target, "rev-parse", "HEAD")
             if before != data["baseline"]["commit"] or git(target, "status", "--porcelain", "--untracked-files=all"):
@@ -661,21 +663,27 @@ class WorkspaceManager:
                       "tree": data["commit_intent"]["tree"], "seal": ref.seal, "acceptance": data["acceptance"]}
             if omitted_anchors:
                 intent["git_omitted_anchors"] = omitted_anchors
+            if legacy_mode:
+                intent["legacy_plan_mode"] = legacy_mode
             data["handoff_intent"] = intent
             candidates._save(ref, data)
         if (intent["target"] != str(target) or intent["commit"] != commit or intent["seal"] != ref.seal
                 or intent["acceptance"] != data["acceptance"] or intent["before"] != data["baseline"]["commit"]
-                or intent.get("git_omitted_anchors", []) != omitted_anchors):
+                or intent.get("git_omitted_anchors", []) != omitted_anchors
+                or intent.get("legacy_plan_mode") != legacy_mode):
             raise StateConflict("Stage handoff intent changed")
         head = git(target, "rev-parse", "HEAD")
         if head not in {intent["before"], commit} or git(target, "status", "--porcelain", "--untracked-files=all"):
             raise StateConflict("Stage handoff has a third user postimage; preserve the journal")
         if head == intent["before"]:
+            if legacy_mode:
+                require_mode_preimage(candidates, ref, data, target)
             # Git may overwrite ignored untracked files during checkout. Validate
             # the complete source delta's preimages before granting Git that step.
             for change in seal.delta:
                 path = target / change["path"]
                 before = change["before"]
+                before = handoff_preimage(candidates, ref, data, target, change["path"], before)
                 if before is None:
                     if os.path.lexists(path):
                         raise StateConflict("Stage handoff would overwrite an unowned path, including ignored user files")
@@ -694,6 +702,7 @@ class WorkspaceManager:
                             raise StateConflict("Stage source preimage changed before handoff")
             git(target, "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
                 "merge", "--ff-only", "--no-edit", commit)
+        finish_mode(target, intent)
         self.verify_stage_checkout(target, intent, seal)
         data.update(status="INTEGRATED", handoff_receipt={**intent, "status": "completed"})
         candidates._save(ref, data)

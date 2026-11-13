@@ -10,7 +10,7 @@ from evidence_test_fixtures import empty_contract, evidence_review, seed_check_p
 from test_decisions import ApprovingAgent
 from test_recovery_policy import ready
 
-from auto_agents_2.models import ImplementationResult, PlanResult, ReviewResult
+from auto_agents_2.models import ImplementationResult, ReviewResult, parse_plan
 from auto_agents_2.plan_revision import PlanPatch, materialize_plan
 from auto_agents_2.recovery import Diagnosis
 from auto_agents_2.state_codec import checkpoint_query_db
@@ -19,12 +19,12 @@ from auto_agents_2.workspace import git, tree_hash
 
 
 class LocalPatchAgent(ApprovingAgent):
-    async def invoke(self, stage, context, schema, *args, **kwargs):
+    async def _respond(self, stage, context, schema, *args, **kwargs):
         if schema is Diagnosis:
             return Diagnosis(action="plan_patch", task_ids=["T3"], reason="Local task correction",
                              evidence_refs=["failure", "plan"])
         if schema in (PlanPatch, EvidencePlanPatch):
-            previous = PlanResult.model_validate(context["plan"])
+            previous = parse_plan(context["plan"])
             task = previous.tasks[2].model_copy(deep=True)
             task.checks[0].expected_tests += 1
             return proposal_response(PlanPatch(base_revision=context["base_revision"], failure_ids=[context["failure"]["id"]],
@@ -32,7 +32,7 @@ class LocalPatchAgent(ApprovingAgent):
                 upsert_tasks=[task], evidence_contract=empty_contract(context)), context, schema)
         if context.get("review_kind") == "plan_patch":
             return evidence_review(context)
-        return await super().invoke(stage, context, schema, *args, **kwargs)
+        return await super()._respond(stage, context, schema, *args, **kwargs)
 
 
 async def amended(tmp_path, input_alias=None):
@@ -70,7 +70,7 @@ async def amended(tmp_path, input_alias=None):
             "task_state/" + task.id: {"version": 1, "revision": 1, "implementation": "accepted", "evidence": "valid"}})
     workflow.store.checkpoint(rid, "develop/done", ["T1", "T2"])
     await workflow.recovery.resume(rid)
-    current = PlanResult.model_validate(workflow.store.get(rid, "plan"))
+    current = parse_plan(workflow.store.get(rid, "plan"))
     workflow.workspaces.checkpoint(work, "refs/aa2/fixture/amended", "materialized reviewed local plan")
     assert workflow.store.get(rid, "plan_revision/current")["revision"] == 2
     assert workflow.store.get(rid, "develop/done") == ["T1", "T2"]
@@ -160,7 +160,7 @@ async def test_damaged_or_changed_proof_keeps_original_reverify_gate(tmp_path, d
         elif damage == "global": current["final_checks"][0]["expected_tests"] += 1
         else: current["tasks"][1]["checks"][0]["inputs"] = []
         store.checkpoint(rid, "plan", current)
-        task = PlanResult.model_validate(current).tasks[1]
+        task = parse_plan(current).tasks[1]
     elif damage == "checks": saved["checks"][0]["tests"] += 1
     elif damage == "implementation": saved["implementation"]["summary"] = "not reviewed"
     elif damage == "source_hash": saved["source_hash"] = "wrong-source"
@@ -235,7 +235,7 @@ async def test_multiple_reviewed_local_patches_preserve_original_review_chain(tm
     assert workflow.authority.retain_task(rid, plan.tasks[0], records["T1"], work=work) == records["T1"]
     workflow.recovery.submit(rid, failure(evidence={"next": "local amendment"}))
     await workflow.recovery.resume(rid)
-    current = PlanResult.model_validate(workflow.store.get(rid, "plan"))
+    current = parse_plan(workflow.store.get(rid, "plan"))
     workflow.workspaces.checkpoint(work, "refs/aa2/fixture/second", "second local amendment")
     assert workflow.store.get(rid, "plan_revision/current")["revision"] == 3
     assert workflow.authority.retain_task(rid, current.tasks[0], records["T1"], work=work) == records["T1"]
@@ -253,6 +253,52 @@ async def test_previously_retained_proof_cannot_mask_later_input_change(tmp_path
     result = workflow.authority.retain_task(rid, task, records[task.id], work=work)
     assert result["phase"] == "reverify" and task.id not in workflow.store.get(rid, "develop/done")
     assert workflow.store.get(rid, "authority/task-continuity/" + task.id) == old  # Historical proof only.
+
+
+async def test_metadata_continuity_requires_exact_protocol_document_and_review_source(tmp_path):
+    from auto_agents_2 import task_plan_continuity as continuity
+    from auto_agents_2.errors import AA2Error
+    workflow, rid, work, plan, records = await amended(tmp_path)
+    with workflow.store.connect() as db:
+        original = {key: workflow.store.checkpoint_get_db(db, rid, key)
+                    for key in workflow.store.checkpoint_keys_db(db, rid)}
+        original["authority/submitted-answers"] = workflow.store._submitted_answers(db, rid)
+    key = next(key for key in original if key.startswith("plan_revision/journal/"))
+    basis = original["authority/reviews/" + digest(records["T1"]["review"])]["basis"]
+    assert continuity._chain(original, continuity.source_identity(original.get), plan.tasks[0], records["T1"], basis)
+    for damage in ("unknown_journal", "missing_protocol", "unknown_plan", "unknown_patch",
+                   "document_seal", "document_object", "review_source", "global", "handoff"):
+        rows = copy.deepcopy(original)
+        journal = rows[key]
+        if damage == "unknown_journal":
+            journal["output_protocol"] = "future-unknown"
+        elif damage == "missing_protocol":
+            del journal["output_protocol"]
+        elif damage == "unknown_plan":
+            rows["plan"]["output_protocol"] = "future-unknown"
+        elif damage == "unknown_patch":
+            journal["patch"]["output_protocol"] = "future-unknown"
+        elif damage == "document_seal":
+            journal["candidate"]["seal"]["hash"] = "0" * 64
+        elif damage == "document_object":
+            rows["plan"]["document_refs"][0]["object"]["hash"] = "0" * 64
+            journal["patch"]["document_refs"] = copy.deepcopy(rows["plan"]["document_refs"])
+        elif damage == "review_source":
+            journal["candidate_source_hash"] = journal["source_hash"]
+        elif damage == "global":
+            rows["plan"]["final_checks"][0]["timeout"] += 1
+        else:
+            journal["handoff_completed"] = False
+        journal["plan"] = copy.deepcopy(rows["plan"])
+        try:
+            result = continuity._chain(rows, continuity.source_identity(rows.get),
+                                       plan.tasks[0], records["T1"], basis)
+        except (AA2Error, ValueError):
+            result = None  # Public retention catches these exact invalid proof types.
+        assert result is None, damage
+    assert workflow.store.get(rid, "develop/task/T1") == records["T1"]
+    assert workflow.store.get(rid, "rounds/T1") == {"round": 7}
+    assert workflow.store.get(rid, "authority/task-continuity/T1") is None
 
 
 @pytest.mark.parametrize("input_alias", ["./tests/test_2.py", "tests//test_2.py", "tests/test_2.py", "./", ".//"])
@@ -284,7 +330,7 @@ async def test_corrupted_intermediate_receipt_rejects_multihop_reuse(tmp_path):
     assert workflow.authority.retain_task(rid, plan.tasks[0], records["T1"], work=work) == records["T1"]
     workflow.recovery.submit(rid, failure(evidence={"next": "local amendment"}))
     await workflow.recovery.resume(rid)
-    current = PlanResult.model_validate(workflow.store.get(rid, "plan"))
+    current = parse_plan(workflow.store.get(rid, "plan"))
     workflow.workspaces.checkpoint(work, "refs/aa2/fixture/second", "second local amendment")
     receipt = workflow.store.get(rid, first); receipt["review_hash"] = "damaged intermediate receipt"
     workflow.store.checkpoint(rid, first, receipt)

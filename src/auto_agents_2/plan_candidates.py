@@ -33,6 +33,8 @@ class PlanCandidates:
 
     def require_inputs(self, rid, integration, pending, *, verify_source=True):
         require_environment_completion(rid, pending, lambda key: self.store.get(rid, key))
+        from .legacy_plan_document import require
+        require(integration, pending)
         if (str(integration) != pending["integration"]
                 or git(integration, "rev-parse", "HEAD") != pending["base_commit"]
                 or tree_hash(integration) != pending["source_hash"]
@@ -125,11 +127,14 @@ class PlanCandidates:
             profile = ProjectProfile.detect(integration, self.engine.config.load().project_profile)
             generated = [(root.relative_to(integration) / name).as_posix() for root in profile.node_roots
                          for name in ("package-lock.json", "next-env.d.ts")]
+            from .legacy_plan_document import observe
+            legacy_document = observe(integration, self.store.get(rid, "plan"))
             spec = CandidateSpec.for_run(self.store, run=rid, operation=operation, stage="plan", purpose="plan_amendment",
                 generation=1, allowed_paths=["docs/aa2/plan.md"], sensitive_paths=self.engine.config.load().sensitive_paths,
                 generated_paths=generated,
                 permits=[permit] if permit else [],
                 contracts={"base_plan": digest(self.store.get(rid, "plan")),
+                           **({"legacy_plan_document": digest(legacy_document)} if legacy_document else {}),
                            "authority": digest(self.engine.authority.identity(rid))})
             pending = {"version": 1, "output_protocol": "workspace-files-v1", "phase": "reserved",
                 "spec": spec.model_dump(), "integration": str(integration),
@@ -137,6 +142,8 @@ class PlanCandidates:
                 "authority_sources": self.engine.authority.identity(rid),
                 "upstream_receipts": {key: digest(self.store.get(rid, key)) for key in UPSTREAM},
                 "origin_state": self.store.task_origin_state(rid), "context": context}
+            if legacy_document:
+                pending["legacy_plan_document"] = legacy_document
             self.store.checkpoint(rid, key, pending)
         if (pending.get("version") != 1 or pending.get("output_protocol") != "workspace-files-v1"
                 or pending.get("context") != context or pending["spec"]["permits"] != ([permit] if permit else [])):
@@ -278,6 +285,9 @@ def validate_candidate_journal(store, rid, journal, get):
         raise StateConflict("Plan activation candidate evidence is missing or corrupt; preserve its journal and source") from exc
     pending = get(journal["candidate_reservation"]) or {}
     require_environment_completion(rid, pending, get)
+    if journal["phase"] != "activated":
+        from .legacy_plan_document import require
+        require(Path(journal["integration"]), pending)
     if (pending.get("candidate") != ref.model_dump() or pending.get("base_commit") != journal["base_commit"]
             or pending.get("source_hash") != journal["source_hash"]
             or data.get("status") not in {"COMMITTED", "INTEGRATED"}
