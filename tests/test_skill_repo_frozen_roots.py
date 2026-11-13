@@ -17,7 +17,7 @@ from auto_agents_2.workspace import git
 source = source_fixture
 
 
-def inputs(source):
+def inputs(source, *, adapter="codex-repo-domain-v1"):
     for prefix in ("app", "app/sub", "extra", "empty/child"):
         directory = source.project / prefix
         directory.mkdir(parents=True, exist_ok=True)
@@ -31,7 +31,7 @@ def inputs(source):
         (package / "binary.bin").write_bytes(prefix.encode() + b"\x00\xff")
     (source.project / "empty/.agents/skills").mkdir(parents=True)
     layout = {"cwd": "app/sub", "additional_dirs": ["empty/child", "extra"],
-        "native_identity": {"core_sha256": digest("synthetic native identity; never executed")}, "adapter": "codex-repo-domain-v1"}
+        "native_identity": {"core_sha256": digest("synthetic native identity; never executed")}, "adapter": adapter}
     base = git(source.project, "rev-parse", "HEAD")
     target = git(source.project, "symbolic-ref", "--short", "HEAD")
     origin = source.service.bind_observed_origin(source.run, source.project, base, target=target, repo_layout=layout)
@@ -40,6 +40,26 @@ def inputs(source):
     packages = [path for row in roots for path in row["observation"]["package_paths"]]
     args = dict(origin_worktree_ref=origin, package_paths=packages)
     return base, roots, args
+
+
+def test_v2_frozen_repo_layout_reaches_exact_candidate_projection_in_root_order(source):
+    from auto_agents_2.skill_repo_domain import ADAPTER
+    base, roots, args = inputs(source, adapter=ADAPTER)
+    policy = source.service.freeze_once(source.run, base, source.bindings, source.authority, **args)
+    expected = [".agents/skills", "app/.agents/skills", "app/sub/.agents/skills"]
+    assert [row["observation"]["root"] for row in roots] == expected
+    service = CandidateWorkspace(source.store, ResourceManager(source.store, Cleanup(min_free_bytes=0)))
+    spec = CandidateSpec(run=source.run, operation="v2-repo-layout", stage="implement", purpose="implementation",
+        generation=1, allowed_paths=["*"], contracts={"task_skill_policy": policy["hash"]})
+    ref = service.create(spec, base)
+    access = service.begin_write(ref, attempt="fixture-v2")
+    value = service.artifacts.json(prepare_projection(service, access))
+    assert [row["root"] for row in value["snapshot"]["roots"]] == expected
+    domain = service.artifacts.json(value["repo_domain"])
+    assert domain["adapter"] == ADAPTER and [row["relative"] for row in domain["roots"]] == expected
+    assert len(domain["additional_dirs"]) == 2 and len(domain["locations"]) == 3
+    assert value["qualification"] == "local_origin_projection_only"
+    assert not list((source.store.root / "processes").glob("*.json"))
 
 
 def test_same_name_packages_and_empty_roots_materialize_from_one_frozen_domain(source):

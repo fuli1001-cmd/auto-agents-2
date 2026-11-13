@@ -178,15 +178,26 @@ def index_identity(project):
 
 def repo_observation(project, sensitive_paths, layout):
     """An explicit controller layout, frozen before authors; no native winner inference."""
+    from .skill_repo_domain import ADAPTER, LEGACY_ADAPTER, _directory
     if (set(layout) != {"cwd", "additional_dirs", "native_identity", "adapter"}
-            or layout["adapter"] != "codex-repo-domain-v1" or not layout["native_identity"]):
+            or layout["adapter"] not in {ADAPTER, LEGACY_ADAPTER} or not layout["native_identity"]):
         raise StateConflict("skill_repo_layout_unbound")
-    roots = []
+    roots, locations = [], []
     for chain, name in enumerate([layout["cwd"], *layout["additional_dirs"]]):
         relative = Path(".") if name == "." else Path(canonical(name))
-        for ancestor in [relative, *relative.parents]:
+        if layout["adapter"] == ADAPTER:
+            locations.append({"path": name, "identity": _directory(project / relative)})
+            if chain:
+                continue
+        ancestors = [relative, *relative.parents]
+        if layout["adapter"] == ADAPTER:
+            ancestors.reverse()
+        for ancestor in ancestors:
             root = (ancestor / ".agents/skills").as_posix()
             roots.append({"chain": chain, "observation": discovery_observation(project, sensitive_paths, root_relative=root)})
+    if layout["adapter"] == ADAPTER:
+        return {"layout": layout, "roots": roots, "locations": locations,
+                "ordering": "project root to cwd; additional_dirs are bindings, not extraRoots"}
     return {"layout": layout, "roots": roots, "ordering": "declared chains, cwd to root; not native precedence"}
 
 

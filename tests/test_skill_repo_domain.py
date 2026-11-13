@@ -7,7 +7,7 @@ from test_candidate_workspace import sealed
 
 from auto_agents_2.candidate_workspace import CandidateSpec, WorkspaceAccess
 from auto_agents_2.errors import AA2Error
-from auto_agents_2.skill_repo_domain import bind, require
+from auto_agents_2.skill_repo_domain import ADAPTER, LEGACY_ADAPTER, bind, require
 from auto_agents_2.util import digest
 from auto_agents_2.workspace import git
 
@@ -34,8 +34,26 @@ def domain(candidate):
     access = WorkspaceAccess(mode="read_only", purpose="research_review", candidate=ref, input_seal=ref.seal)
     inputs = {"cwd": Path(ref.source) / "app/sub", "repo_root": Path(ref.source),
               "additional_dirs": [Path(ref.source) / "empty/child", Path(ref.source) / "extra"],
+              "adapter": LEGACY_ADAPTER,
               "native_identity": {"core_sha256": digest("controlled installed-identity placeholder")}}
     return service, ref, access, inputs
+
+
+def test_v2_repo_order_is_root_to_cwd_without_invented_extra_roots(candidate):
+    service, ref, access, inputs = domain(candidate)
+    old = bind(service, access, **inputs)
+    inputs["adapter"] = ADAPTER
+    current = bind(service, access, **inputs)
+    value = require(service, access, current, **inputs)
+    assert [row["relative"] for row in value["roots"]] == [".agents/skills", "app/.agents/skills", "app/sub/.agents/skills"]
+    assert len(value["locations"]) == 3 and len(value["roots"]) == 3
+    assert len({row["packages"][0]["manifest"]["hash"] for row in value["roots"]}) == 3
+    assert current != old and value["qualification"] == "repo_domain_observation_only"
+    legacy = require(service, access, old, **{k: v for k, v in inputs.items() if k != "adapter"})
+    assert legacy["adapter"] == LEGACY_ADAPTER and len(legacy["roots"]) == 8
+    with pytest.raises(AA2Error):
+        require(service, access, old, **inputs)
+    assert not service.store.get(ref.run, "skills/policy")
 
 
 def test_all_repo_ancestor_roots_are_ordered_without_name_deduplication(candidate):

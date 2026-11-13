@@ -605,10 +605,11 @@ Controlled managed-launcher/bubblewrap tests cover these kernel behaviors, role
 separation, scope/lease drift, and unregistered aliases. They issue no native
 capability receipt.
 
-The repo-domain adapter records ordered candidate-cwd-to-public-Git-root chains
-and declared additional directories inside that root. Same-name packages and
-repeated root occurrences retain their identities and order; the adapter does
-not infer native precedence. Original-project admission can freeze the matching
+The legacy v1 repo observation retains its original cwd-to-root chains and
+additional-directory observations; it never qualified native discovery. The v2
+adapter enumerates the repo chain from project root to cwd. Additional directories
+remain invocation bindings and do not imply native extraRoots. Same-name packages
+retain their separate identities. Original-project admission can freeze the matching
 explicit repo layout once. Each root, including absent and empty roots, receives
 its own artifact-derived snapshot and recursively collected candidate anchors.
 Ordinary `.agents` siblings remain candidate source. Controlled managed-launcher
@@ -625,6 +626,19 @@ the source mount remains the exact candidate root even for a nested cwd.
 Normal native argument compilation, all other domains and native precedence still
 require end-to-end dispatch integration. These projection tests are not
 installed-native discovery evidence.
+
+`codex_skill_domains` describes explicit configuration layers in supplied
+high-to-low order, followed by plugin inputs, extraRoots, and the repo cwd chain.
+Root-path duplicates retain the first occurrence while all provenance occurrences
+remain recorded. Catalog ordering and canonical manifest-path deduplication are
+separate from root enumeration; general skill names do not select a winner.
+Missing plugin/extra-root inventories cannot silently become empty lists.
+Descriptors include the `.system` marker and installation target as an unproven
+lifecycle boundary, never permission to write the host cache. The implementation
+follows the pinned [native root source](https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/ext/skills/src/host_roots.rs).
+It reads no HOME or configuration itself and remains a declared-input contract;
+actual invocation inputs, complete content freezing, native cache behavior and
+each provider's permissions still need independent qualification.
 
 This is an incomplete implementation milestone. Complete provider discovery,
 native restrictions on mapped paths, normal provider

@@ -8,7 +8,8 @@ from .safe_files import directory_fd
 from .util import digest
 from .workspace import git
 
-ADAPTER = "codex-repo-domain-v1"
+LEGACY_ADAPTER = "codex-repo-domain-v1"
+ADAPTER = "codex-repo-domain-v2"
 
 
 def _directory(path):
@@ -20,7 +21,7 @@ def _directory(path):
 
 def _observe(candidates, access, *, cwd, repo_root, additional_dirs, native_identity, adapter):
     ref = access.candidate
-    if ref is None or ref.seal != access.input_seal or adapter != ADAPTER or not native_identity:
+    if ref is None or ref.seal != access.input_seal or adapter not in {ADAPTER, LEGACY_ADAPTER} or not native_identity:
         raise StateConflict("skill_repo_domain_invocation_unbound")
     root, cwd = Path(repo_root), Path(cwd)
     if root != Path(ref.source) or root != root.resolve():
@@ -40,9 +41,12 @@ def _observe(candidates, access, *, cwd, repo_root, additional_dirs, native_iden
         if directory != directory.resolve() or not directory.is_relative_to(root):
             raise StateConflict("skill_repo_domain_external_or_alias_directory_unadmitted")
         locations.append({"path": str(directory), "identity": _directory(directory)})
-        for ancestor in [directory, *directory.parents]:
-            if not ancestor.is_relative_to(root):
-                break
+        if adapter == ADAPTER and number:
+            continue  # --add-dir is not evidence of a native extraRoots entry.
+        ancestors = [ancestor for ancestor in [directory, *directory.parents] if ancestor.is_relative_to(root)]
+        if adapter == ADAPTER:
+            ancestors.reverse()
+        for ancestor in ancestors:
             relative = (ancestor / ".agents/skills").relative_to(root).as_posix()
             path = root / relative
             chain = {}
@@ -69,12 +73,13 @@ def _observe(candidates, access, *, cwd, repo_root, additional_dirs, native_iden
                                 if key.startswith(prefix)}})
             roots.append({"chain": number, "path": str(path), "relative": relative, "ancestors": chain,
                 "present": missing is None, "missing": missing, "members": members, "packages": packages})
-    return {"version": 1, "provider_kind": "codex", "adapter": adapter, "native_identity": native_identity,
+    return {"version": 2 if adapter == ADAPTER else 1, "provider_kind": "codex", "adapter": adapter, "native_identity": native_identity,
         "candidate": ref.model_dump(), "access": access.model_dump(), "cwd": str(cwd), "repo_root": str(root),
         "additional_dirs": list(map(str, additional_dirs)), "locations": locations,
         "public_git": {"path": str(public_git), "identity": _directory(public_git), "tree": git(public_git, "rev-parse", "HEAD^{tree}")},
         "roots": roots, "source_role": "candidate_data_not_frozen_skill_rules",
-        "ordering": "cwd_to_repo_root_then_declared_additional_chains; native precedence not asserted",
+        "ordering": ("project_root_to_cwd; additional_dirs are bindings, not extraRoots; catalog order is separate"
+                     if adapter == ADAPTER else "cwd_to_repo_root_then_declared_additional_chains; native precedence not asserted"),
         "qualification": "repo_domain_observation_only"}
 
 
@@ -96,7 +101,8 @@ def bind(candidates, access, *, cwd, repo_root, additional_dirs=(), native_ident
 
 
 def require(candidates, access, receipt, **inputs):
-    value = _observe(candidates, access, adapter=inputs.pop("adapter", ADAPTER),
+    persisted = candidates.artifacts.json(receipt)
+    value = _observe(candidates, access, adapter=inputs.pop("adapter", persisted.get("adapter")),
                      additional_dirs=inputs.pop("additional_dirs", ()), **inputs)
     key = "skills/repo-domain/" + digest([access.model_dump(), value["cwd"], value["repo_root"],
         value["additional_dirs"], value["native_identity"], value["adapter"]])
