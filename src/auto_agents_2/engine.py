@@ -816,6 +816,12 @@ class WorkflowEngine:
                                    "authority": self.authority.identity(rid)},
                 original_wires={name: self.artifacts.put(wire, "legacy_operation_wire")
                                 for name, wire in original_wires.items()})
+            guards = {"plan": plan_data, "invocation/" + key: invocation,
+                "rounds/" + (task.origin_id or task.id): self.store.get(rid, "rounds/" + (task.origin_id or task.id))}
+            questions = self.store.decision_questions(rid, [f"replan-stalled/{pending['evaluation']}"])
+            if any(row["answer"] is not None for row in questions):
+                return False  # Let the original answered request follow its normal owner.
+            record["publication_guard"] = {"checkpoints": guards, "questions": questions}
             self.store.checkpoint(rid, recovery_key, record)
             with observe_activity(self.store, rid, f"补齐构建前置并复测（{task.id}）") as activity:
                 environment = await self._environment(work, rid, plan)
@@ -825,9 +831,10 @@ class WorkflowEngine:
             self.store.checkpoint(rid, recovery_key, record)
             self._replan_checks(rid, f"task/{task.origin_id or task.id}", commands, checks, work, environment)
             if tree_hash(work) != source or not reusable(commands, checks, work, environment, self.artifacts).allowed:
-                self.store.checkpoint(rid, "replanning/pending", {**pending, "verification_recheck": {
+                self.store.observe_task_replan(rid, pending, key, saved, {
                     "checks": record["checks"], "recovery_key": recovery_key, "checker_version": CHECKER_VERSION,
-                    "verification_contract": record["verification_contract"]}})
+                    "verification_contract": record["verification_contract"]}, guards=guards,
+                    authority_sources=record["binding"]["authority"], questions=questions)
                 return False
             from .legacy_source import clean_reassessment_scene
             record["reassessment_source"] = clean_reassessment_scene(
@@ -836,7 +843,8 @@ class WorkflowEngine:
                        "feedback": {**saved.get("feedback", {}), "checks": record["checks"],
                            "controller_recheck": {"previous_request": proposal, "checker_version": CHECKER_VERSION,
                                                   "verification_contract": record["verification_contract"]}}}
-            self.store.recover_task_replan(rid, pending, key, saved, updated, recovery_key, record, "build.recovered")
+            self.store.recover_task_replan(rid, pending, key, saved, updated, recovery_key, record, "build.recovered",
+                guards=guards, authority_sources=record["binding"]["authority"], questions=questions)
             self._replan_checks(rid, f"task/{task.origin_id or task.id}", commands, checks, work, environment)
             return True
         return False

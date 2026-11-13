@@ -192,6 +192,12 @@ Implemented components:
   executes every formal check again on its own authored source. PREPARED reentry
   rechecks the original receipt; it neither repeats the author nor resets rounds.
   Older completed receipts without these bindings remain unsupported.
+  Both successful recovery publication and failed-check observation publication
+  compare the original task/request, plan, invocation, task round, authority,
+  submitted answers and stalled-question snapshot in one transaction. Concurrent
+  changes retain the original request and the separately recorded check results.
+  An already answered stalled request stays with its normal owner instead of
+  being consumed by automatic compatibility refresh.
 - Historical delivery JSON repair accepts only an exact retained operation with
   its original feedback, scope, source, trigger and proposal. Missing or rejected
   proposals cannot reserve a successor round or dispatch a new JSON author. The
