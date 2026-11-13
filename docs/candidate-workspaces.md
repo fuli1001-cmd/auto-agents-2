@@ -652,9 +652,19 @@ External inputs are fixed before capture and cannot be omitted, replaced or adde
 after the run policy is frozen. An interrupted capture retains its occupancy and
 objects; replay of a frozen policy uses archived content without rereading HOME.
 Plugin/extraRoots and project configuration roots still need their own supported
-adapters; their presence blocks a partial full-domain policy. External-root
-projection remains explicitly unavailable until its registered mount path is
-implemented and verified. These content/CAS tests grant no provider capability.
+adapters; their presence blocks a partial full-domain policy.
+
+Exact layer-root projection now uses the existing artifact-only materialization
+journal and resource holds. Nested system roots share the corresponding parent
+snapshot subtree; no later child mount can reopen a frozen root. A missing nested
+root adds only policy-bound empty namespace directories, separately recorded from
+the original captured content. All external mounts are read-only and cannot
+overlap candidate source. Controlled managed-bwrap tests cover author/reviewer
+roles, private-sibling exclusion, missing system roots, modes, corruption and
+interrupted materialization. They neither install native system skills nor prove
+the installed CLI's marker behavior, discovery closure or tool restrictions.
+Normal qualified provider dispatch remains incomplete. These content, CAS and
+kernel tests grant no provider capability.
 
 This is an incomplete implementation milestone. Complete provider discovery,
 native restrictions on mapped paths, normal provider

@@ -33,7 +33,7 @@ def roots(tmp_path):
         home=str(home), home_identity="fixture-home", codex_home=str(native),
         plugins={"generation": 0, "inventory_identity": "explicit-fixture-empty", "roots": []},
         extra_roots={"generation": 0, "inventory_identity": "explicit-fixture-empty", "roots": []},
-        cwd=str(tmp_path / "project"), repo_root=str(tmp_path / "project"), native_identity="fixture-native")
+        cwd=str(tmp_path / "project"), repo_root=str(tmp_path / "project"), native_identity={"core_sha256": "fixture-native"})
     store = Store(tmp_path / "controller")
     store.admit("synthetic external root capture", {})
     artifacts = ArtifactStore(store.root)

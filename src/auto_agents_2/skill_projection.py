@@ -45,47 +45,64 @@ def snapshot_entries(policy, origin=None, *, root_relative=".agents/skills"):
     return entries
 
 
-def require_snapshot(candidates, run, policy_ref, receipt, *, root_relative=".agents/skills"):
+def _snapshot_input(candidates, policy, policy_ref, root_relative, external_root):
+    if external_root is not None:
+        from .skill_external_projection import tree
+        entries, mode, anchors = tree(policy, external_root)
+        return entries, mode, anchors, digest([policy_ref, "external", external_root])
+    entries = snapshot_entries(policy, candidates.artifacts.json(policy.origin_worktree_ref), root_relative=root_relative)
+    token = policy_ref["hash"] if root_relative == ".agents/skills" else digest([policy_ref, root_relative])
+    return entries, 0o755, [], token
+
+
+def require_snapshot(candidates, run, policy_ref, receipt, *, root_relative=".agents/skills", external_root=None):
     service = SkillPolicyService(candidates.store)
     policy = service.require_policy(run, policy_ref)
-    token = policy_ref["hash"] if root_relative == ".agents/skills" else digest([policy_ref, root_relative])
+    if external_root is not None:
+        root_relative = ""
+    entries, mode, anchors, token = _snapshot_input(candidates, policy, policy_ref, root_relative, external_root)
     key = "skills/snapshot/" + token
     owned = candidates.store.get(run, key, {})
     value = candidates.artifacts.json(receipt)
     path = candidates.store.root / "candidate-control" / run / ("skill-snapshot-" + token) / "tree"
     if (owned.get("phase") != "completed" or owned.get("receipt") != receipt
             or value.get("run") != run or value.get("policy") != policy_ref or value.get("path") != str(path)
-            or value.get("root_relative", ".agents/skills") != root_relative):
+            or value.get("root_relative", ".agents/skills") != root_relative
+            or value.get("external_root") != external_root or value["root_identity"][2] != mode
+            or value.get("namespace_anchors", []) != anchors):
         raise StateConflict("skill_snapshot_unowned")
     observed = collect(path, sensitive_paths=policy.sensitive_paths, admission_prefix=root_relative,
                        expected_root=value["root_identity"])
-    expected = _shape(snapshot_entries(policy, candidates.artifacts.json(policy.origin_worktree_ref), root_relative=root_relative))
+    expected = _shape(entries)
     if _shape(observed) != expected or value["entries"] != expected:
         raise StateConflict("skill_snapshot_changed: retain evidence; no host refresh")
     return value
 
 
-def materialize_snapshot(candidates, run, policy_ref, *, root_relative=".agents/skills"):
+def materialize_snapshot(candidates, run, policy_ref, *, root_relative=".agents/skills", external_root=None):
     """Once-only materialization from immutable artifacts, including empty roots.
 
     An interrupted write remains unknown. This method never recaptures the host,
     overwrites retained material or manufactures a provider capability receipt.
     """
     policy = SkillPolicyService(candidates.store).require_policy(run, policy_ref)
-    entries = snapshot_entries(policy, candidates.artifacts.json(policy.origin_worktree_ref), root_relative=root_relative)
-    token = policy_ref["hash"] if root_relative == ".agents/skills" else digest([policy_ref, root_relative])
+    if external_root is not None:
+        root_relative = ""
+    entries, mode, anchors, token = _snapshot_input(candidates, policy, policy_ref, root_relative, external_root)
     key = "skills/snapshot/" + token
     existing = candidates.store.get(run, key)
     if existing is not None:
         if existing.get("phase") != "completed":
             raise StateConflict("skill_snapshot_materialization_unknown")
-        require_snapshot(candidates, run, policy_ref, existing["receipt"], root_relative=root_relative)
+        require_snapshot(candidates, run, policy_ref, existing["receipt"], root_relative=root_relative, external_root=external_root)
         return existing["receipt"]
     root = candidates.store.root / "candidate-control" / run / ("skill-snapshot-" + token)
     resource = candidates.resources.register(root, "skill_snapshot", run)
     hold = candidates.resources.hold(root, "frozen run skill input", run)
     intent = {"version": 1, "phase": "started", "run": run, "policy": policy_ref,
               "path": str(root / "tree"), "resource": resource, "hold": hold, "root_relative": root_relative}
+    if external_root is not None:
+        intent.update(external_root=external_root, namespace_anchors=anchors)
     with candidates.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         if (candidates.store.checkpoint_get_db(db, run, key) is not None
@@ -98,7 +115,7 @@ def materialize_snapshot(candidates, run, policy_ref, *, root_relative=".agents/
     path = root / "tree"
     with directory_fd(path) as directory:
         os.fchmod(directory, 0o755)
-    identity = [*directory_identity(path), stat.S_IMODE(path.stat().st_mode)]
+    identity = [*directory_identity(path), mode]
     for name, entry in sorted(entries.items(), key=lambda row: (len(Path(row[0]).parts), row[0])):
         target = path / canonical(name)
         with directory_fd(target.parent) as parent:
@@ -120,6 +137,9 @@ def materialize_snapshot(candidates, run, policy_ref, *, root_relative=".agents/
             with directory_fd(path / name) as directory:
                 os.fchmod(directory, entry["mode"])
                 os.fsync(directory)
+    with directory_fd(path) as directory:
+        os.fchmod(directory, mode)
+        os.fsync(directory)
     observed = collect(path, sensitive_paths=policy.sensitive_paths, admission_prefix=root_relative, expected_root=identity)
     if _shape(observed) != _shape(entries):
         raise StateConflict("skill_snapshot_materialization_changed")
@@ -131,7 +151,7 @@ def materialize_snapshot(candidates, run, policy_ref, *, root_relative=".agents/
                 or candidates.store.checkpoint_get_db(db, run, "skills/policy") != policy_ref):
             raise StateConflict("skill_snapshot_publication_changed")
         candidates.store._put(db, run, key, {**intent, "phase": "completed", "receipt": receipt})
-    require_snapshot(candidates, run, policy_ref, receipt, root_relative=root_relative)
+    require_snapshot(candidates, run, policy_ref, receipt, root_relative=root_relative, external_root=external_root)
     return receipt
 
 
@@ -147,7 +167,7 @@ def _repo_invocation(candidates, access, policy_ref):
             "native_identity": layout["native_identity"], "adapter": layout["adapter"]}
 
 
-def _projection(candidates, access, snapshot, repo_domain=None):
+def _projection(candidates, access, snapshot, repo_domain=None, external=None):
     from .skill_candidates import require_binding, verify_anchors
     from .skill_development import invocation_entries
     ref = access.candidate
@@ -187,12 +207,26 @@ def _projection(candidates, access, snapshot, repo_domain=None):
                        "permission": "read", "purpose": "skill_snapshot"})
     mounts.extend({"source": str(source / row["path"]), "target": row["alias"],
                    "permission": row["permission"], "purpose": "skill_source"} for row in entries)
+    policy = SkillPolicyService(candidates.store).require_policy(ref.run, data["skill_policy_ref"])
+    external_value = None
+    if policy.external_roots:
+        from .skill_external_projection import require
+        if external is None:
+            raise StateConflict("External skill roots require their complete registered projection")
+        extra_mounts, external_value = require(candidates, ref.run, data["skill_policy_ref"], policy, external)
+        if any(Path(row["target"]).is_relative_to(source) or source.is_relative_to(Path(row["target"])) for row in extra_mounts):
+            raise StateConflict("External skill root cannot obscure or contain candidate source")
+        mounts.extend(extra_mounts)
+    elif external:
+        raise StateConflict("Unexpected external skill projection")
     value = {"version": 1, "run": ref.run, "role": role, "candidate": ref.model_dump(),
             "binding": data["skill_binding"], "policy": data["skill_policy_ref"], "access": access.model_dump(),
             "snapshot": snapshot, "mounts": mounts, "entries": entries,
             "qualification": "local_origin_projection_only"}
     if invocation is not None:
         value.update(invocation=invocation, repo_domain=repo_domain)
+    if external_value is not None:
+        value["external"] = external_value
     return value
 
 
@@ -203,8 +237,6 @@ def prepare_projection(candidates, access):
     ref = access.candidate
     data = candidates.record(ref)
     policy = SkillPolicyService(candidates.store).require_policy(ref.run, data["skill_policy_ref"])
-    if policy.external_roots:
-        raise StateConflict("External skill roots require their complete registered projection before provider construction")
     from .skill_candidates import require_binding
     binding = require_binding(candidates, ref, data)
     if binding is None:
@@ -219,7 +251,11 @@ def prepare_projection(candidates, access):
     if invocation is not None:
         from .skill_repo_domain import bind
         repo_domain = bind(candidates, access, **invocation)
-    value = _projection(candidates, access, snapshot, repo_domain)
+    external = None
+    if policy.external_roots:
+        from .skill_external_projection import prepare
+        external = prepare(candidates, ref.run, data["skill_policy_ref"], policy)
+    value = _projection(candidates, access, snapshot, repo_domain, external)
     key = "skills/projection/" + digest([value["access"], snapshot])
     receipt = candidates.artifacts.put(value, "skill_projection")
     with candidates.store.connect() as db:
@@ -252,6 +288,7 @@ def require_projection(candidates, policy, source, *, cwd=None):
             raise StateConflict("skill_projection_native_or_cwd_changed")
     elif Path(cwd or source) != Path(source):
         raise StateConflict("skill_projection_unbound_invocation_cwd")
-    if role != policy.role or value != _projection(candidates, access, value["snapshot"], value.get("repo_domain")):
+    if role != policy.role or value != _projection(candidates, access, value["snapshot"], value.get("repo_domain"),
+                                                   value.get("external", {}).get("snapshots")):
         raise StateConflict("skill_projection_role_or_source_changed")
     return value["mounts"]
