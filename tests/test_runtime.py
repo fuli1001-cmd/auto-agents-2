@@ -148,6 +148,10 @@ else:
         assert cleanup["config_hash"] == event["config_hash"]
     assert not list((store.root / "processes").glob("*.json"))
     assert not list((store.root / "attempts" / rid).iterdir())
+    from auto_agents_2.skill_origin import managed_observation
+    observed = managed_observation(store, rid)
+    assert observed["state"] == "cleaned" and observed["scope"] == "aa2_managed_only"
+    assert set(observed["provider_cleanup"]) == {event["attempt"] for event in starts}
 
 
 @pytest.mark.asyncio

@@ -58,7 +58,7 @@ def ref_oid(project, ref):
 
 
 def managed_observation(store, run, *, db=None):
-    """Facts about aa2-issued writers only; never an external-host exclusion."""
+    """Facts about aa2-managed launches; never an external-host exclusion."""
     from .process_records import read_record
     if db is None:
         with store.connect() as connection:
@@ -80,18 +80,25 @@ def managed_observation(store, run, *, db=None):
         writers[key] = {"writer": writer, "cleanup": cleanup}
         if cleanup.get("transport_attempt"):
             accounted.add(cleanup["transport_attempt"])
-    starts = {json.loads(row[0])["attempt"] for row in db.execute(
-        "SELECT data FROM events WHERE run_id=? AND kind='agent.started'", (run,))}
-    if starts - accounted:
-        raise StateConflict("skill_origin_managed_launch_cleanup_unproven")
+    starts, readers = set(), {}
+    from .provider_cleanup import require as require_cleanup
+    for row in db.execute("SELECT data FROM events WHERE run_id=? AND kind='agent.started'", (run,)):
+        started = json.loads(row[0])
+        attempt = started["attempt"]
+        starts.add(attempt)
+        if attempt not in accounted:
+            readers[attempt] = require_cleanup(store, run, started, db=db)
     processes = {}
     for path in sorted((store.root / "processes").glob("*.json")):
         value = read_record(path)
         if value.get("version") != 3 or value.get("status") != "cleaned":
             raise StateConflict("skill_origin_managed_process_unresolved")
         processes[path.name] = digest(value)
-    return {"version": 1, "scope": "aa2_managed_only", "writers": writers, "processes": processes,
-            "agent_attempts": sorted(starts), "state": "cleaned" if writers or processes else "no_author_issued"}
+    value = {"version": 1, "scope": "aa2_managed_only", "writers": writers, "processes": processes,
+            "agent_attempts": sorted(starts), "state": "cleaned" if writers or readers or processes else "no_author_issued"}
+    if readers:
+        value["provider_cleanup"] = readers
+    return value
 
 
 def discovery_observation(project, sensitive_paths, *, root_relative=".agents/skills"):

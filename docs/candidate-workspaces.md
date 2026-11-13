@@ -481,6 +481,14 @@ separate native proofs for each provider and production candidate acceptance.
 An unknown or failed capability must remain unavailable; no provider fallback
 can substitute for its qualification.
 
+Managed provider cleanup is recorded for readers as well as writers. Input
+admission consumes the exact run/attempt/operation/stage/provider/configuration
+receipt and supervisor identity. A finished response, vanished PID or absent
+process file cannot substitute for that receipt. The final policy publication
+transaction rechecks the managed-launch set; a newly unresolved launch blocks
+publication. These facts cover aa2-managed processes, not external user writers,
+and do not by themselves authorize resource retirement.
+
 The candidate tests exercise actual filesystem edits, ignored binary Git objects,
 mode and type rejection, cleanup holds, enumeration races, interrupted recording,
 private-ref reconciliation, protected execution and derived-source drift. Provider

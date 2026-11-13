@@ -178,3 +178,43 @@ async def test_managed_writer_requires_real_cleanup_but_not_external_quiescence(
     assert bound[3]["entry"]["managed"]["state"] == "cleaned"
     capture(source, bound)
     assert not list((source.store.root / "processes").glob("*.json"))
+
+
+@pytest.mark.parametrize("late_launch", [False, True])
+async def test_readonly_cleanup_is_consumed_and_new_launch_blocks_final_policy_cas(source, monkeypatch, late_launch):
+    from auto_agents_2.managed_process import spawn_managed
+    from auto_agents_2.provider_cleanup import retain
+    from auto_agents_2.sandbox import SandboxRunner
+
+    event = {"attempt": "controlled-reader", "operation": "review", "stage": "review",
+             "provider": "controlled-script", "config_hash": "fixture-config"}
+    source.store.event(source.run, "agent.started", event)
+    with pytest.raises(AA2Error, match="managed_launch_cleanup_unproven"):
+        observed(source)
+    process = await spawn_managed([sys.executable, "-c", "pass"], source.project,
+        {"PATH": str(Path(sys.executable).parent)}, source.store.root, [source.project])
+    try:
+        _, error = await process.communicate()
+        assert process.returncode == 0, error.decode()
+    finally:
+        await SandboxRunner(source.store.root).stop(process)
+    cleanup = retain(source.store, source.run, event["attempt"], operation=event["operation"], stage=event["stage"],
+        provider=event["provider"], config_hash=event["config_hash"], input_identity="fixture-input", process=process, outcome="success")
+    bound = observed(source)
+    assert bound[3]["entry"]["managed"]["provider_cleanup"] == {event["attempt"]: cleanup}
+    if late_launch:
+        put = source.service.artifacts.put
+        def started_after_observation(value, kind="document"):
+            receipt = put(value, kind)
+            if kind == "task_skill_policy":
+                source.store.event(source.run, "agent.started", {**event, "attempt": "late-unresolved-reader"})
+            return receipt
+        monkeypatch.setattr(source.service.artifacts, "put", started_after_observation)
+        with pytest.raises(AA2Error, match="managed_launch_cleanup_unproven"):
+            capture(source, bound)
+        assert source.store.get(source.run, "skills/policy") is None
+    else:
+        assert capture(source, bound) == source.store.get(source.run, "skills/policy")
+    assert source.store.get(source.run, "provider-cleanup/" + event["attempt"]) == cleanup
+    assert source.store.get(source.run, "rounds/T1") == {"round": 7}
+    assert process.cleanup_confirmed and not process.record.exists()
