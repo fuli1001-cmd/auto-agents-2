@@ -10,10 +10,15 @@ from .skill_policy import SkillPolicyService
 from .util import digest
 
 
-def snapshot_entries(policy, origin=None):
+def snapshot_entries(policy, origin=None, *, root_relative=".agents/skills"):
     """Merge complete package observations without inventing container modes."""
     entries = {}
-    root = Path(".agents/skills")
+    root = Path(canonical(root_relative))
+    domains = (origin or {}).get("entry", {}).get("repo_domain", {}).get("roots", [])
+    roots = {row["observation"]["root"]: row["observation"] for row in domains}
+    if root_relative not in (roots or {".agents/skills": {}}):
+        raise StateConflict("skill_snapshot_root_not_frozen")
+    observation = roots.get(root_relative, (origin or {}).get("entry", {}).get("discovery", {}))
     def add(name, entry):
         previous = entries.get(name)
         if previous is not None and _shape({name: previous}) != _shape({name: entry}):
@@ -21,14 +26,16 @@ def snapshot_entries(policy, origin=None):
         entries[name] = entry
     for package in policy.packages:
         path = Path(canonical(package.logical_path))
-        if not path.is_relative_to(root) or path == root:
+        if not path.is_relative_to(root):
+            continue
+        if path == root:
             raise StateConflict("skill_snapshot_origin_domain_unknown")
         relative = path.relative_to(root)
         for parent in reversed(relative.parents):
             if parent == Path("."):
                 continue
             logical = (root / parent).as_posix()
-            observed = (origin or {}).get("entry", {}).get("discovery", {}).get("entries", {}).get(logical)
+            observed = observation.get("entries", {}).get(logical)
             if not observed or observed[2] != stat.S_IFDIR:
                 raise StateConflict("skill_snapshot_container_observation_missing")
             add(parent.as_posix(), {"kind": "directory", "mode": observed[3]})
@@ -38,44 +45,47 @@ def snapshot_entries(policy, origin=None):
     return entries
 
 
-def require_snapshot(candidates, run, policy_ref, receipt):
+def require_snapshot(candidates, run, policy_ref, receipt, *, root_relative=".agents/skills"):
     service = SkillPolicyService(candidates.store)
     policy = service.require_policy(run, policy_ref)
-    key = "skills/snapshot/" + policy_ref["hash"]
+    token = policy_ref["hash"] if root_relative == ".agents/skills" else digest([policy_ref, root_relative])
+    key = "skills/snapshot/" + token
     owned = candidates.store.get(run, key, {})
     value = candidates.artifacts.json(receipt)
-    path = candidates.store.root / "candidate-control" / run / ("skill-snapshot-" + policy_ref["hash"]) / "tree"
+    path = candidates.store.root / "candidate-control" / run / ("skill-snapshot-" + token) / "tree"
     if (owned.get("phase") != "completed" or owned.get("receipt") != receipt
-            or value.get("run") != run or value.get("policy") != policy_ref or value.get("path") != str(path)):
+            or value.get("run") != run or value.get("policy") != policy_ref or value.get("path") != str(path)
+            or value.get("root_relative", ".agents/skills") != root_relative):
         raise StateConflict("skill_snapshot_unowned")
-    observed = collect(path, sensitive_paths=policy.sensitive_paths, admission_prefix=".agents/skills",
+    observed = collect(path, sensitive_paths=policy.sensitive_paths, admission_prefix=root_relative,
                        expected_root=value["root_identity"])
-    expected = _shape(snapshot_entries(policy, candidates.artifacts.json(policy.origin_worktree_ref)))
+    expected = _shape(snapshot_entries(policy, candidates.artifacts.json(policy.origin_worktree_ref), root_relative=root_relative))
     if _shape(observed) != expected or value["entries"] != expected:
         raise StateConflict("skill_snapshot_changed: retain evidence; no host refresh")
     return value
 
 
-def materialize_snapshot(candidates, run, policy_ref):
+def materialize_snapshot(candidates, run, policy_ref, *, root_relative=".agents/skills"):
     """Once-only materialization from immutable artifacts, including empty roots.
 
     An interrupted write remains unknown. This method never recaptures the host,
     overwrites retained material or manufactures a provider capability receipt.
     """
     policy = SkillPolicyService(candidates.store).require_policy(run, policy_ref)
-    entries = snapshot_entries(policy, candidates.artifacts.json(policy.origin_worktree_ref))
-    key = "skills/snapshot/" + policy_ref["hash"]
+    entries = snapshot_entries(policy, candidates.artifacts.json(policy.origin_worktree_ref), root_relative=root_relative)
+    token = policy_ref["hash"] if root_relative == ".agents/skills" else digest([policy_ref, root_relative])
+    key = "skills/snapshot/" + token
     existing = candidates.store.get(run, key)
     if existing is not None:
         if existing.get("phase") != "completed":
             raise StateConflict("skill_snapshot_materialization_unknown")
-        require_snapshot(candidates, run, policy_ref, existing["receipt"])
+        require_snapshot(candidates, run, policy_ref, existing["receipt"], root_relative=root_relative)
         return existing["receipt"]
-    root = candidates.store.root / "candidate-control" / run / ("skill-snapshot-" + policy_ref["hash"])
+    root = candidates.store.root / "candidate-control" / run / ("skill-snapshot-" + token)
     resource = candidates.resources.register(root, "skill_snapshot", run)
     hold = candidates.resources.hold(root, "frozen run skill input", run)
     intent = {"version": 1, "phase": "started", "run": run, "policy": policy_ref,
-              "path": str(root / "tree"), "resource": resource, "hold": hold}
+              "path": str(root / "tree"), "resource": resource, "hold": hold, "root_relative": root_relative}
     with candidates.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         if (candidates.store.checkpoint_get_db(db, run, key) is not None
@@ -110,7 +120,7 @@ def materialize_snapshot(candidates, run, policy_ref):
             with directory_fd(path / name) as directory:
                 os.fchmod(directory, entry["mode"])
                 os.fsync(directory)
-    observed = collect(path, sensitive_paths=policy.sensitive_paths, admission_prefix=".agents/skills", expected_root=identity)
+    observed = collect(path, sensitive_paths=policy.sensitive_paths, admission_prefix=root_relative, expected_root=identity)
     if _shape(observed) != _shape(entries):
         raise StateConflict("skill_snapshot_materialization_changed")
     receipt = candidates.artifacts.put({**intent, "phase": "completed", "root_identity": identity,
@@ -121,7 +131,7 @@ def materialize_snapshot(candidates, run, policy_ref):
                 or candidates.store.checkpoint_get_db(db, run, "skills/policy") != policy_ref):
             raise StateConflict("skill_snapshot_publication_changed")
         candidates.store._put(db, run, key, {**intent, "phase": "completed", "receipt": receipt})
-    require_snapshot(candidates, run, policy_ref, receipt)
+    require_snapshot(candidates, run, policy_ref, receipt, root_relative=root_relative)
     return receipt
 
 
@@ -136,16 +146,27 @@ def _projection(candidates, access, snapshot):
     if binding is None:
         raise StateConflict("skill_projection_requires_run_policy")
     entries = invocation_entries(candidates, access)
-    frozen = require_snapshot(candidates, ref.run, data["skill_policy_ref"], snapshot)
     role = "author" if access.mode == "candidate_write" else "read_only"
     anchors = verify_anchors(candidates, ref, data)
-    if binding["discovery_roots"] != [".agents/skills"] or ".agents" not in anchors:
-        raise StateConflict("skill_projection_discovery_domain_not_implemented")
+    roots = list(dict.fromkeys(binding["discovery_roots"]))
+    snapshots = snapshot.get("roots") if "roots" in snapshot else [{"root": ".agents/skills", "snapshot": snapshot}]
+    if [row["root"] for row in snapshots] != roots:
+        raise StateConflict("skill_projection_frozen_roots_changed")
+    # A discovery root inside another frozen root needs its own alias topology.
+    # Do not accidentally cover a source entry with a different frozen tree.
+    if any(a != b and Path(a).is_relative_to(Path(b)) for a in roots for b in roots):
+        raise StateConflict("skill_projection_nested_discovery_roots_unqualified")
     source = Path(ref.source)
-    mounts = [{"source": str(source / ".agents"), "target": str(source / ".agents"),
-               "permission": "write" if role == "author" else "read", "purpose": "skill_anchor"},
-              {"source": frozen["path"], "target": str(source / ".agents/skills"),
-               "permission": "read", "purpose": "skill_snapshot"}]
+    parents = {parent.as_posix() for root in roots for parent in Path(root).parents if parent != Path(".")}
+    if not parents.issubset(anchors):
+        raise StateConflict("skill_projection_discovery_anchor_missing")
+    mounts = [{"source": str(source / parent), "target": str(source / parent),
+               "permission": "write" if role == "author" else "read", "purpose": "skill_anchor"}
+              for parent in sorted(parents, key=lambda path: (len(Path(path).parts), path))]
+    for row in snapshots:
+        frozen = require_snapshot(candidates, ref.run, data["skill_policy_ref"], row["snapshot"], root_relative=row["root"])
+        mounts.append({"source": frozen["path"], "target": str(source / row["root"]),
+                       "permission": "read", "purpose": "skill_snapshot"})
     mounts.extend({"source": str(source / row["path"]), "target": row["alias"],
                    "permission": row["permission"], "purpose": "skill_source"} for row in entries)
     return {"version": 1, "run": ref.run, "role": role, "candidate": ref.model_dump(),
@@ -160,7 +181,15 @@ def prepare_projection(candidates, access):
         raise StateConflict("skill_projection_requires_candidate")
     ref = access.candidate
     data = candidates.record(ref)
-    snapshot = materialize_snapshot(candidates, ref.run, data["skill_policy_ref"])
+    from .skill_candidates import require_binding
+    binding = require_binding(candidates, ref, data)
+    if binding is None:
+        raise StateConflict("skill_projection_requires_run_policy")
+    roots = list(dict.fromkeys(binding["discovery_roots"]))
+    snapshot = (materialize_snapshot(candidates, ref.run, data["skill_policy_ref"])
+                if roots == [".agents/skills"] else {"roots": [
+                    {"root": root, "snapshot": materialize_snapshot(candidates, ref.run, data["skill_policy_ref"], root_relative=root)}
+                    for root in roots]})
     value = _projection(candidates, access, snapshot)
     key = "skills/projection/" + digest([value["access"], snapshot])
     receipt = candidates.artifacts.put(value, "skill_projection")

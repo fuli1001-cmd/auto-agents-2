@@ -12,13 +12,13 @@ complete explicitly selected local packages under a bound original project,
 including untracked and ignored members, into ArtifactStore without staging or
 changing Git. A run owns one admission reservation; capture start is durable and
 an interrupted capture cannot silently recapture a changed host. Policy publication
-uses the original guards and a single CAS. The primitive requires an existing
-source-boundary receipt and reports `content_identity_only`: production boundary
-creation, complete provider discovery, snapshot projection, candidate bindings and
-native qualification are not established by these content tests.
+uses the original guards and a single CAS. Normal original-project admission now
+produces complete observed-input and managed-process facts before freezing;
+older fixture boundary records retain their original meaning. The policy reports
+`content_identity_only`, which does not establish native qualification.
 
-The first candidate adapter binds that policy into the candidate contract and
-initial seal. For the registered local `.agents/skills` domain it prepares
+The candidate adapter binds that policy into the candidate contract and
+initial seal. For the registered local repo skill domains it prepares
 descriptor-relative anchors before the seal, recording absence, parent identity
 and completion. Anchors remain recursively enumerable; only a matching
 controller-created empty directory can avoid an unsupported empty-directory
@@ -26,8 +26,9 @@ failure. Frozen runtime packages are not seeded into candidate source. Package
 and member presence are recorded independently, and a later accepted baseline
 can contain a newer source version while the run retains its original policy.
 Unknown initialization blocks replacement allocation. The current adapter denies
-skill source deltas even under broad ordinary scope; exact development grants,
-additional discovery adapters and provider mounts remain to be integrated.
+skill source deltas even under broad ordinary scope. Exact development grants and
+controller-owned local projections are implemented; complete native discovery and
+qualified production dispatch remain incomplete.
 
 The migration is under development. New clarification, research, prototype, task implementation,
 architecture, plan amendments and final documentation use the candidate API. Other recovery and delivery repair handlers are still being
@@ -467,9 +468,11 @@ The controlled workload and its descendant receive neither that descriptor nor
 the lifecycle control socket, and cleanup is confirmed. This qualifies that
 launcher contract only; it does not qualify native authentication refresh or
 descriptors opened by the CLI after launch. Same-version native source review also
-finds the host skill provider registered for `exec`; discovery/display switches
-and exact existing-skill exclusions do not establish a closed set of future repo
-skills. Automatic dispatch therefore remains unavailable.
+finds the host skill provider registered for `exec`. The approved policy permits
+existing frozen skills; it does not require disabling all skills. Discovery/display
+switches and exact exclusions alone do not establish complete discovery closure.
+Automatic dispatch remains unavailable until the frozen domains and independent
+native restrictions are qualified.
 
 These interfaces are not yet connected to normal provider dispatch. Their
 existence does not enable automatic author execution. Completion requires frozen
@@ -550,6 +553,22 @@ single-file entries permit only in-place writes and do not expose a writable par
 Controlled managed-launcher/bubblewrap tests cover these kernel behaviors, role
 separation, scope/lease drift, and unregistered aliases. They issue no native
 capability receipt.
+
+The repo-domain adapter records ordered candidate-cwd-to-public-Git-root chains
+and declared additional directories inside that root. Same-name packages and
+repeated root occurrences retain their identities and order; the adapter does
+not infer native precedence. Original-project admission can freeze the matching
+explicit repo layout once. Each root, including absent and empty roots, receives
+its own artifact-derived snapshot and recursively collected candidate anchors.
+Ordinary `.agents` siblings remain candidate source. Controlled managed-launcher
+tests verify that every selected root reads its frozen package while new skill
+writes are refused. Snapshot materialization never rereads the live host.
+
+This repo-only primitive does not qualify user, administrator, native-home,
+plugin or Antigravity alias/manifest domains. Roots nested inside another frozen
+discovery root remain explicitly blocked pending a qualified mount topology.
+Invocation layout binding and native precedence still require end-to-end dispatch
+integration; these projection tests are not installed-native discovery evidence.
 
 This is an incomplete implementation milestone. Complete provider discovery,
 native restrictions on mapped paths, normal provider

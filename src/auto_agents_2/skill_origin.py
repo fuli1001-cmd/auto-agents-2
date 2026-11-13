@@ -9,7 +9,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-from .candidate_workspace import _shape, collect, directory_identity
+from .candidate_workspace import _shape, canonical, collect, directory_identity
 from .faults import StateConflict
 from .readview import sensitive
 from .safe_files import directory_fd, regular_file
@@ -94,20 +94,24 @@ def managed_observation(store, run, *, db=None):
             "agent_attempts": sorted(starts), "state": "cleaned" if writers or processes else "no_author_issued"}
 
 
-def discovery_observation(project, sensitive_paths):
+def discovery_observation(project, sensitive_paths, *, root_relative=".agents/skills"):
     """Observe the entire local discovery domain, including absent ancestors."""
     def identity(info):
         return [info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), stat.S_IMODE(info.st_mode),
                 info.st_size, info.st_mtime_ns, info.st_ctime_ns]
     ancestors = {}
-    for relative in (".", ".agents", ".agents/skills"):
+    root_relative = canonical(root_relative)
+    if Path(root_relative).parts[-2:] != (".agents", "skills") or sensitive(Path(root_relative), sensitive_paths):
+        raise StateConflict("skill_discovery_root_unadmitted")
+    root_parts = Path(root_relative).parts
+    for relative in [".", *[Path(*root_parts[:index]).as_posix() for index in range(1, len(root_parts) + 1)]]:
         path = project / relative
         try:
             with directory_fd(path) as fd:
                 info = os.fstat(fd)
                 ancestors[relative] = identity(info)[:4]
         except FileNotFoundError:
-            return {"version": 1, "root": ".agents/skills", "present": False, "missing": relative,
+            return {"version": 1, "root": root_relative, "present": False, "missing": relative,
                     "ancestors": ancestors, "entries": {}, "package_paths": []}
     entries, packages = {}, []
     def visit(fd, relative):
@@ -131,17 +135,17 @@ def discovery_observation(project, sensitive_paths):
                     os.close(child)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 if name == "SKILL.md":
-                    if relative.as_posix() == ".agents/skills":
+                    if relative.as_posix() == root_relative:
                         raise StateConflict("skill_discovery_root_package_unsupported")
                     packages.append(relative.as_posix())
             else:
                 raise StateConflict("skill_discovery_unsupported_type")
         if identity(os.fstat(fd)) != identity(before) or sorted(os.listdir(fd)) != names:
             raise StateConflict("skill_discovery_members_changed")
-    with directory_fd(project / ".agents/skills") as root:
+    with directory_fd(project / root_relative) as root:
         root_identity = identity(os.fstat(root))
-        visit(root, Path(".agents/skills"))
-    return {"version": 1, "root": ".agents/skills", "present": True, "ancestors": ancestors,
+        visit(root, Path(root_relative))
+    return {"version": 1, "root": root_relative, "present": True, "ancestors": ancestors,
             "root_identity": root_identity, "entries": entries, "package_paths": sorted(packages)}
 
 
@@ -165,7 +169,21 @@ def index_identity(project):
         return {"path": str(path), "present": True, "identity": identity(before), "hash": sha}
 
 
-def original_entry(store, run, project, *, selected_head, sensitive_paths, target=None, observed=False, baseline=None):
+def repo_observation(project, sensitive_paths, layout):
+    """An explicit controller layout, frozen before authors; no native winner inference."""
+    if (set(layout) != {"cwd", "additional_dirs", "native_identity", "adapter"}
+            or layout["adapter"] != "codex-repo-domain-v1" or not layout["native_identity"]):
+        raise StateConflict("skill_repo_layout_unbound")
+    roots = []
+    for chain, name in enumerate([layout["cwd"], *layout["additional_dirs"]]):
+        relative = Path(".") if name == "." else Path(canonical(name))
+        for ancestor in [relative, *relative.parents]:
+            root = (ancestor / ".agents/skills").as_posix()
+            roots.append({"chain": chain, "observation": discovery_observation(project, sensitive_paths, root_relative=root)})
+    return {"layout": layout, "roots": roots, "ordering": "declared chains, cwd to root; not native precedence"}
+
+
+def original_entry(store, run, project, *, selected_head, sensitive_paths, target=None, observed=False, baseline=None, repo_layout=None):
     """Persist the explicit original P and preimages, without asserting quiescence."""
     project = Path(project)
     if project != project.resolve() or project != store.root.parent:
@@ -180,6 +198,8 @@ def original_entry(store, run, project, *, selected_head, sensitive_paths, targe
             discovery=discovery_observation(project, sensitive_paths),
             status=observe_git(project, "status", "--porcelain", "--untracked-files=all", "-z"),
             consistency="complete_read_observation_not_atomic_host_snapshot")
+        if repo_layout is not None:
+            value["repo_domain"] = repo_observation(project, sensitive_paths, repo_layout)
     key = "skills/original-entry"
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -216,6 +236,8 @@ def require_observed_origin(store, run, value, baseline, sensitive_paths):
             or observe_git(project, "status", "--porcelain", "--untracked-files=all", "-z") != entry["status"]
             or managed_observation(store, run) != entry["managed"]):
         raise StateConflict("skill_origin_observation_changed")
+    if entry.get("repo_domain") and repo_observation(project, sensitive_paths, entry["repo_domain"]["layout"]) != entry["repo_domain"]:
+        raise StateConflict("skill_origin_repo_domain_changed")
     return value
 
 

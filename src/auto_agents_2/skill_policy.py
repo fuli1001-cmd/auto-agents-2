@@ -75,11 +75,11 @@ class SkillPolicyService:
             "boundary": boundary, "sensitive_paths": list(sensitive_paths)}
         return self.artifacts.put(value, "skill_origin_worktree")
 
-    def bind_observed_origin(self, run, project, baseline, *, target, sensitive_paths=()):
+    def bind_observed_origin(self, run, project, baseline, *, target, sensitive_paths=(), repo_layout=None):
         """Production input observation; no claim of external writer quiescence."""
         from .skill_origin import original_entry, ref_oid, require_observed_origin
         entry = original_entry(self.store, run, project, selected_head=ref_oid(project, "refs/heads/" + target),
-            sensitive_paths=sensitive_paths, target=target, observed=True, baseline=baseline)
+            sensitive_paths=sensitive_paths, target=target, observed=True, baseline=baseline, repo_layout=repo_layout)
         value = {"version": 2, "run": run, "project": str(project), "baseline": baseline, "target": target,
             "root_identity": entry["root_identity"], "discovery_root": ".agents/skills",
             "sensitive_paths": list(sensitive_paths), "entry": entry}
@@ -112,7 +112,9 @@ class SkillPolicyService:
     def _capture(self, origin, relative, dependencies, *, artifacts=None):
         relative = canonical(relative)
         path = Path(relative)
-        if (not path.is_relative_to(".agents/skills") or path == Path(".agents/skills")
+        roots = ([row["observation"]["root"] for row in origin.get("entry", {}).get("repo_domain", {}).get("roots", [])]
+                 or [".agents/skills"])
+        if (not any(path.is_relative_to(root) and path != Path(root) for root in roots)
                 or sensitive(path, origin["sensitive_paths"])):
             raise StateConflict("skill_package_origin_outside_admitted_root")
         root = Path(origin["project"]) / relative
@@ -177,7 +179,10 @@ class SkillPolicyService:
             return current
         origin = self._origin(run, origin_worktree_ref, baseline, sensitive_paths)
         if origin["version"] == 2:
-            if package_paths != origin["entry"]["discovery"]["package_paths"]:
+            domain = origin["entry"].get("repo_domain")
+            expected_paths = ([path for row in domain["roots"] for path in row["observation"]["package_paths"]]
+                              if domain else origin["entry"]["discovery"]["package_paths"])
+            if package_paths != expected_paths:
                 raise StateConflict("skill_capture_does_not_cover_discovery_domain")
             input_guards = {**guards, "skills/original-entry": origin["entry"]}
         else:

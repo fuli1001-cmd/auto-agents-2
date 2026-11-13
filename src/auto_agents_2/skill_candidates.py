@@ -12,6 +12,13 @@ from .util import digest
 CONTRACT = "task_skill_policy"
 
 
+def discovery_roots(candidates, run, policy_ref):
+    policy = SkillPolicyService(candidates.store).require_policy(run, policy_ref)
+    origin = candidates.artifacts.json(policy.origin_worktree_ref)
+    domain = origin.get("entry", {}).get("repo_domain")
+    return [row["observation"]["root"] for row in domain["roots"]] if domain else [".agents/skills"]
+
+
 def policy_for(candidates, spec):
     ref = candidates.store.get(spec.run, "skills/policy")
     if ref is None and CONTRACT not in spec.contracts:
@@ -54,7 +61,7 @@ def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edi
 
 
 def prepare_anchors(candidates, spec, source, cid, policy_ref, *, directories=(), parent_candidate=None):
-    """First bounded discovery domain. Other provider roots await their adapter."""
+    """Prepare every frozen repo root; other provider domains remain unqualified."""
     anchors = []
     inherited = {}
     if parent_candidate is not None:
@@ -66,8 +73,8 @@ def prepare_anchors(candidates, spec, source, cid, policy_ref, *, directories=()
             row = candidates.artifacts.json(ref)
             if row["created"] or row.get("inherited"):
                 inherited[row["path"]] = ref
-    paths = {".agents", ".agents/skills"}
-    for directory in directories:
+    paths = set()
+    for directory in [*discovery_roots(candidates, spec.run, policy_ref), *directories]:
         path = Path(canonical(directory))
         paths.update(parent.as_posix() for parent in (path, *path.parents) if parent != Path("."))
     for relative in sorted(paths, key=lambda path: (len(Path(path).parts), path)):
@@ -139,7 +146,7 @@ def bind_candidate(candidates, spec, ref, policy_ref, anchors, entries, edit_aut
     value = {"version": 1, "run": spec.run, "task": spec.task, "origin": spec.origin,
         "operation": spec.operation, "generation": spec.generation, "candidate": ref.model_dump(),
         "spec_hash": digest(spec.model_dump()), "policy": policy_ref, "anchors": anchors,
-        "discovery_roots": [".agents/skills"], "edit_authority": None,
+        "discovery_roots": discovery_roots(candidates, spec.run, policy_ref), "edit_authority": None,
         "source_members": {package.id: {"path": package.logical_path,
             "presence": "present" if package.logical_path in entries else "absent",
             "members": {name: (package.logical_path + "/" + name) in entries for name in package.entries}}
@@ -150,7 +157,7 @@ def bind_candidate(candidates, spec, ref, policy_ref, anchors, entries, edit_aut
         value["edit_authority"] = edit_authority
     from .skill_development import describe_entries
     present = [{"path": path, "kind": "directory"} for path, entry in entries.items()
-               if Path(path).parent.as_posix() == ".agents/skills" and entry["kind"] == "directory"]
+               if Path(path).parent.as_posix() in value["discovery_roots"] and entry["kind"] == "directory"]
     selected = value.get("source_entries", [])
     for target in present:
         if not any(row["path"] == target["path"] for row in selected):
@@ -174,7 +181,8 @@ def require_binding(candidates, ref, data):
             or binding.get("candidate", {}).get("source") != ref.source
             or binding.get("candidate", {}).get("directory_identity") != directory_identity(Path(ref.source))
             or binding.get("candidate", {}).get("seal") != data["input_seal"]
-            or binding.get("anchors") != data.get("mount_anchors")):
+            or binding.get("anchors") != data.get("mount_anchors")
+            or binding.get("discovery_roots") != discovery_roots(candidates, ref.run, policy_ref)):
         raise StateConflict("skill_candidate_binding_changed")
     verify_anchors(candidates, ref, data)
     from .skill_development import verify_entries
