@@ -541,7 +541,17 @@ remain a separate supported source; an unresolved question cannot be bypassed by
 deriving another grant. Merely using a skill or having broad write scope does not
 authorize modifying it. These records do not grant native tool permissions.
 
+The local-origin projection materializes complete frozen packages from artifacts,
+with a durable resource hold and a once-only write journal. Partial or changed
+materialization blocks reuse without recapturing the host. Provider policy v2 can
+reference an owned projection: exact candidate ancestors, read-only frozen trees,
+and registered same-source data entries. Directory entries permit member replacement;
+single-file entries permit only in-place writes and do not expose a writable parent.
+Controlled managed-launcher/bubblewrap tests cover these kernel behaviors, role
+separation, scope/lease drift, and unregistered aliases. They issue no native
+capability receipt.
+
 This is an incomplete implementation milestone. Production origin admission,
-complete provider discovery, frozen mount projection, normal provider permission
-dispatch and resource retirement still require integration and capability
-evidence. Controlled controller tests do not establish native provider readiness.
+complete provider discovery, native restrictions on mapped paths, normal provider
+permission dispatch and resource retirement still require integration and capability
+evidence. Controlled controller/kernel tests do not establish native provider readiness.

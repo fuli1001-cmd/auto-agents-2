@@ -1,0 +1,170 @@
+"""Frozen skill materialization, distinct from candidate and native capability."""
+import os
+import stat
+from pathlib import Path
+
+from .candidate_workspace import _shape, canonical, collect, directory_identity
+from .faults import StateConflict
+from .safe_files import directory_fd, write_regular
+from .skill_policy import SkillPolicyService
+from .util import digest
+
+
+def snapshot_entries(policy):
+    """The currently supported origin domain; no provider discovery is inferred."""
+    entries = {}
+    for package in policy.packages:
+        path = Path(canonical(package.logical_path))
+        if path.parent.as_posix() != ".agents/skills" or path.name in entries:
+            raise StateConflict("skill_snapshot_origin_domain_unknown")
+        entries[path.name] = {"kind": "directory", "mode": package.root_identity[2]}
+        for name, entry in package.entries.items():
+            entries[path.name + "/" + canonical(name)] = entry
+    return entries
+
+
+def require_snapshot(candidates, run, policy_ref, receipt):
+    service = SkillPolicyService(candidates.store)
+    policy = service.require_policy(run, policy_ref)
+    key = "skills/snapshot/" + policy_ref["hash"]
+    owned = candidates.store.get(run, key, {})
+    value = candidates.artifacts.json(receipt)
+    path = candidates.store.root / "candidate-control" / run / ("skill-snapshot-" + policy_ref["hash"]) / "tree"
+    if (owned.get("phase") != "completed" or owned.get("receipt") != receipt
+            or value.get("run") != run or value.get("policy") != policy_ref or value.get("path") != str(path)):
+        raise StateConflict("skill_snapshot_unowned")
+    observed = collect(path, sensitive_paths=policy.sensitive_paths, admission_prefix=".agents/skills",
+                       expected_root=value["root_identity"])
+    expected = _shape(snapshot_entries(policy))
+    if _shape(observed) != expected or value["entries"] != expected:
+        raise StateConflict("skill_snapshot_changed: retain evidence; no host refresh")
+    return value
+
+
+def materialize_snapshot(candidates, run, policy_ref):
+    """Once-only materialization from immutable artifacts, including empty roots.
+
+    An interrupted write remains unknown. This method never recaptures the host,
+    overwrites retained material or manufactures a provider capability receipt.
+    """
+    policy = SkillPolicyService(candidates.store).require_policy(run, policy_ref)
+    entries = snapshot_entries(policy)
+    key = "skills/snapshot/" + policy_ref["hash"]
+    existing = candidates.store.get(run, key)
+    if existing is not None:
+        if existing.get("phase") != "completed":
+            raise StateConflict("skill_snapshot_materialization_unknown")
+        require_snapshot(candidates, run, policy_ref, existing["receipt"])
+        return existing["receipt"]
+    root = candidates.store.root / "candidate-control" / run / ("skill-snapshot-" + policy_ref["hash"])
+    resource = candidates.resources.register(root, "skill_snapshot", run)
+    hold = candidates.resources.hold(root, "frozen run skill input", run)
+    intent = {"version": 1, "phase": "started", "run": run, "policy": policy_ref,
+              "path": str(root / "tree"), "resource": resource, "hold": hold}
+    with candidates.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if (candidates.store.checkpoint_get_db(db, run, key) is not None
+                or candidates.store.checkpoint_get_db(db, run, "skills/policy") != policy_ref):
+            raise StateConflict("skill_snapshot_reservation_changed")
+        candidates.store._put(db, run, key, intent)
+    with directory_fd(root, create=True) as parent:
+        os.mkdir("tree", mode=0o755, dir_fd=parent)
+        os.fsync(parent)
+    path = root / "tree"
+    with directory_fd(path) as directory:
+        os.fchmod(directory, 0o755)
+    identity = [*directory_identity(path), stat.S_IMODE(path.stat().st_mode)]
+    for name, entry in sorted(entries.items(), key=lambda row: (len(Path(row[0]).parts), row[0])):
+        target = path / canonical(name)
+        with directory_fd(target.parent) as parent:
+            if entry["kind"] == "directory":
+                os.mkdir(target.name, mode=entry["mode"], dir_fd=parent)
+                with directory_fd(target) as directory:
+                    os.fchmod(directory, entry["mode"])
+                os.fsync(parent)
+            elif entry["kind"] == "file":
+                if os.path.lexists(target):
+                    raise StateConflict("skill_snapshot_unexpected_existing_member")
+                write_regular(parent, target.name, candidates.artifacts.bytes(entry["object"]), mode=entry["mode"])
+            else:
+                raise StateConflict("skill_snapshot_unsupported_entry")
+    observed = collect(path, sensitive_paths=policy.sensitive_paths, admission_prefix=".agents/skills", expected_root=identity)
+    if _shape(observed) != _shape(entries):
+        raise StateConflict("skill_snapshot_materialization_changed")
+    receipt = candidates.artifacts.put({**intent, "phase": "completed", "root_identity": identity,
+                                       "entries": _shape(entries)}, "skill_snapshot")
+    with candidates.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if (candidates.store.checkpoint_get_db(db, run, key) != intent
+                or candidates.store.checkpoint_get_db(db, run, "skills/policy") != policy_ref):
+            raise StateConflict("skill_snapshot_publication_changed")
+        candidates.store._put(db, run, key, {**intent, "phase": "completed", "receipt": receipt})
+    require_snapshot(candidates, run, policy_ref, receipt)
+    return receipt
+
+
+def _projection(candidates, access, snapshot):
+    from .skill_candidates import require_binding, verify_anchors
+    from .skill_development import invocation_entries
+    ref = access.candidate
+    if ref is None:
+        raise StateConflict("skill_projection_requires_candidate")
+    data = candidates.record(ref)
+    binding = require_binding(candidates, ref, data)
+    if binding is None:
+        raise StateConflict("skill_projection_requires_run_policy")
+    entries = invocation_entries(candidates, access)
+    frozen = require_snapshot(candidates, ref.run, data["skill_policy_ref"], snapshot)
+    role = "author" if access.mode == "candidate_write" else "read_only"
+    anchors = verify_anchors(candidates, ref, data)
+    if binding["discovery_roots"] != [".agents/skills"] or ".agents" not in anchors:
+        raise StateConflict("skill_projection_discovery_domain_not_implemented")
+    source = Path(ref.source)
+    mounts = [{"source": str(source / ".agents"), "target": str(source / ".agents"),
+               "permission": "write" if role == "author" else "read", "purpose": "skill_anchor"},
+              {"source": frozen["path"], "target": str(source / ".agents/skills"),
+               "permission": "read", "purpose": "skill_snapshot"}]
+    mounts.extend({"source": str(source / row["path"]), "target": row["alias"],
+                   "permission": row["permission"], "purpose": "skill_source"} for row in entries)
+    return {"version": 1, "run": ref.run, "role": role, "candidate": ref.model_dump(),
+            "binding": data["skill_binding"], "policy": data["skill_policy_ref"], "access": access.model_dump(),
+            "snapshot": snapshot, "mounts": mounts, "entries": entries,
+            "qualification": "local_origin_projection_only"}
+
+
+def prepare_projection(candidates, access):
+    """Prepare exact local-origin kernel inputs; no native capability is issued."""
+    if access.candidate is None:
+        raise StateConflict("skill_projection_requires_candidate")
+    ref = access.candidate
+    data = candidates.record(ref)
+    snapshot = materialize_snapshot(candidates, ref.run, data["skill_policy_ref"])
+    value = _projection(candidates, access, snapshot)
+    key = "skills/projection/" + digest([value["access"], snapshot])
+    receipt = candidates.artifacts.put(value, "skill_projection")
+    with candidates.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if (candidates.store.checkpoint_get_db(db, ref.run, candidates._key(ref.id)) != data
+                or candidates.store.checkpoint_get_db(db, ref.run, "skills/policy") != data["skill_policy_ref"]):
+            raise StateConflict("skill_projection_inputs_changed_before_publication")
+        old = candidates.store.checkpoint_get_db(db, ref.run, key)
+        if old not in (None, receipt):
+            raise StateConflict("skill_projection_conflict")
+        candidates.store._put(db, ref.run, key, receipt)
+    return receipt
+
+
+def require_projection(candidates, policy, source):
+    from .candidate_workspace import WorkspaceAccess
+    from .provider_permissions import invocation_role
+    value = candidates.artifacts.json(policy.skill_projection)
+    access = WorkspaceAccess.model_validate(value["access"])
+    key = "skills/projection/" + digest([value["access"], value["snapshot"]])
+    if (policy.version != 2 or candidates.store.get(policy.run, key) != policy.skill_projection
+            or policy.access_hash != digest(access.model_dump()) or policy.purpose != access.purpose or access.candidate is None
+            or access.candidate.source != str(source) or access.candidate.run != policy.run):
+        raise StateConflict("skill_projection_invocation_binding_changed")
+    role = invocation_role(policy.stage, access, candidates, run=policy.run, operation=policy.operation, attempt=policy.attempt)
+    if role != policy.role or value != _projection(candidates, access, value["snapshot"]):
+        raise StateConflict("skill_projection_role_or_source_changed")
+    return value["mounts"]

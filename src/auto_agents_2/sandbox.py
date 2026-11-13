@@ -202,7 +202,14 @@ class SandboxRunner:
         if current_execution() is not None:
             raise PolicyViolation('Provider projection cannot inherit a formal execution binding')
         cwd = canonical_path(str(cwd))
-        mounts = validate_mounts(policy.mounts, role=policy.role, source=cwd, forbidden=forbidden)
+        skill_mounts = []
+        if policy.skill_projection is not None:
+            from .candidate_workspace import CandidateWorkspace
+            from .skill_projection import require_projection
+            from .store import Store
+            skill_mounts = require_projection(CandidateWorkspace(Store(self.root.parent), None), policy, cwd)
+        mounts = validate_mounts(policy.mounts, role=policy.role, source=cwd, forbidden=forbidden,
+                                 skill_mounts=skill_mounts)
         for row in mounts:
             backing = Path(row.source)
             if row.permission == 'write' and not backing.is_relative_to(self.root):

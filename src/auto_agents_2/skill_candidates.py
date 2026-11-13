@@ -148,6 +148,14 @@ def bind_candidate(candidates, spec, ref, policy_ref, anchors, entries, edit_aut
         from .skill_development import source_entries
         value.update(source_entries(candidates, spec, ref, policy_ref, edit_authority))
         value["edit_authority"] = edit_authority
+    from .skill_development import describe_entries
+    present = [{"path": path, "kind": "directory"} for path, entry in entries.items()
+               if Path(path).parent.as_posix() == ".agents/skills" and entry["kind"] == "directory"]
+    selected = value.get("source_entries", [])
+    for target in present:
+        if not any(row["path"] == target["path"] for row in selected):
+            selected.extend(describe_entries(candidates, ref, [target])["source_entries"])
+    value["source_entries"] = selected
     return candidates.artifacts.put(value, "candidate_skill_binding")
 
 

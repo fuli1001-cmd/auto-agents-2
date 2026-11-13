@@ -185,8 +185,13 @@ def derive_contract_authority(candidates, spec, policy_ref, baseline):
 
 def source_entries(candidates, spec, candidate, policy_ref, authority):
     contract = require_authority(candidates, spec, policy_ref, authority)
+    return describe_entries(candidates, candidate, contract["targets"])
+
+
+def describe_entries(candidates, candidate, targets):
+    """Bind real source objects; describing them grants no write permission."""
     entries = []
-    for target in contract["targets"]:
+    for target in targets:
         path = Path(candidate.source) / target["path"]
         if not path.exists():
             raise StateConflict("skill_source_entry_missing: no file placeholder or wider parent")
@@ -242,13 +247,16 @@ def invocation_entries(candidates, access):
     if access.mode == "candidate_write":
         writer = data.get("writer", {})
         if (data["status"] != "WRITING" or writer.get("lease") != access.lease
-                or data["input_seal"] != access.input_seal or access.purpose != data["spec"]["purpose"]
-                or not binding.get("edit_authority")):
+                or data["input_seal"] != access.input_seal or access.purpose != data["spec"]["purpose"]):
             raise StateConflict("skill_source_entry_writer_lease_mismatch")
-        require_authority(candidates, CandidateSpec.model_validate(data["spec"]), data["skill_policy_ref"], binding["edit_authority"])
-        permission = "write"
+        if binding.get("edit_authority"):
+            contract = require_authority(candidates, CandidateSpec.model_validate(data["spec"]), data["skill_policy_ref"], binding["edit_authority"])
+            permission = "write"
     elif access.lease:
         raise StateConflict("skill_readonly_entry_cannot_inherit_writer_lease")
-    return [{**row, "permission": permission, "candidate": ref.id, "input_seal": access.input_seal,
-             "lease": access.lease if permission == "write" else "", "binding": data["skill_binding"]}
-            for row in binding.get("source_entries", [])]
+    result = []
+    for row in binding.get("source_entries", []):
+        writable = permission == "write" and {"path": row["path"], "kind": row["kind"]} in contract["targets"]
+        result.append({**row, "permission": "write" if writable else "read", "candidate": ref.id,
+            "input_seal": access.input_seal, "lease": access.lease if writable else "", "binding": data["skill_binding"]})
+    return result

@@ -37,11 +37,11 @@ class ProviderMount(Record):
     target: str
     permission: Literal['read', 'write']
     purpose: Literal['source', 'public_git', 'material', 'runtime', 'system', 'scratch',
-                     'native_private', 'native_settings', 'output']
+                     'native_private', 'native_settings', 'output', 'skill_snapshot', 'skill_anchor', 'skill_source']
 
 
 class ProviderInvocationPolicy(Record):
-    version: Literal[1] = 1
+    version: Literal[1, 2] = 1
     role: Literal['author', 'read_only']
     stage: str
     purpose: str
@@ -65,6 +65,7 @@ class ProviderInvocationPolicy(Record):
     backend: str
     constraints_hash: str
     authorization_ref: str
+    skill_projection: dict | None = None
 
 
 class CapabilityReceipt(Record):
@@ -126,12 +127,15 @@ def canonical_path(value):
     return path
 
 
-def validate_mounts(mounts, *, role, source, forbidden=()):
+def validate_mounts(mounts, *, role, source, forbidden=(), skill_mounts=()):
     """Validate final mounts, including intentional read-only child overlays."""
     source = canonical_path(str(source))
     prohibited = [canonical_path(str(p)) for p in forbidden]
     roots = []
     business = []
+    selected = [row.model_dump() for row in mounts if row.purpose.startswith('skill_')]
+    if selected != list(skill_mounts):
+        raise PolicyViolation('Skill mounts require the exact verified controller projection')
     for row in mounts:
         backing, target = canonical_path(row.source), canonical_path(row.target)
         if backing in set(map(Path, ('/', '/home', '/tmp', '/var', '/etc', '/opt', '/usr', '/usr/local', '/root'))):
@@ -139,8 +143,13 @@ def validate_mounts(mounts, *, role, source, forbidden=()):
         if target == Path('/') or any(target == p or target.is_relative_to(p)
                 for p in map(Path, ('/proc', '/dev', '/sys', '/run', '/mnt'))):
             raise PolicyViolation('Provider projection cannot expose a host root or interface')
+        if target.is_relative_to('/aa2-skill-data') and row.purpose != 'skill_source':
+            raise PolicyViolation('Skill data namespace permits only exact registered entries')
         if any(backing == p or backing.is_relative_to(p) or p.is_relative_to(backing) for p in prohibited):
             raise PolicyViolation('Provider projection overlaps a protected input')
+        if (source.is_relative_to(backing) and backing != source
+                or backing.is_relative_to(source) and target != backing and row.purpose != 'skill_source'):
+            raise PolicyViolation('Provider source aliases require exact skill source authority')
         info = backing.stat()
         if (not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
                 or stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
@@ -149,18 +158,31 @@ def validate_mounts(mounts, *, role, source, forbidden=()):
             business.append(row)
             if backing != source or target != source or row.permission != ('write' if role == 'author' else 'read'):
                 raise PolicyViolation('Provider source mount differs from its role or candidate')
-        elif row.permission == 'write' and row.purpose not in {'scratch', 'native_private', 'output'}:
+        elif row.permission == 'write' and row.purpose not in {'scratch', 'native_private', 'output', 'skill_anchor', 'skill_source'}:
             raise PolicyViolation('Only source and invocation-private runtime may be writable')
+        if row.purpose.startswith('skill_'):
+            if row.permission == 'write' and role != 'author':
+                raise PolicyViolation('Read-only roles cannot inherit writable skill entries')
+            if row.purpose == 'skill_snapshot' and row.permission != 'read':
+                raise PolicyViolation('Frozen skills must remain read-only')
+            if row.purpose == 'skill_anchor' and (backing != target or not backing.is_relative_to(source)):
+                raise PolicyViolation('Skill anchors must be exact candidate self-bindings')
+            if row.purpose == 'skill_source' and (not backing.is_relative_to(source)
+                    or target.parent != Path('/aa2-skill-data')):
+                raise PolicyViolation('Skill source alias must name its exact candidate object')
         for previous, old in roots:
             if target == old:
                 raise PolicyViolation('Duplicate provider mount destination')
             if target.is_relative_to(old):
-                if row.permission != 'read' or row.purpose not in {'public_git', 'native_settings', 'material'}:
+                if previous.purpose == 'skill_snapshot':
+                    raise PolicyViolation('A later mount cannot obscure a frozen skill tree')
+                if (row.purpose not in {'skill_anchor', 'skill_snapshot'}
+                        and (row.permission != 'read' or row.purpose not in {'public_git', 'native_settings', 'material'})):
                     raise PolicyViolation('Provider child mount could reopen a parent capability')
             elif old.is_relative_to(target):
                 raise PolicyViolation('Provider parent mount could obscure a frozen child')
             prior_backing = Path(previous.source)
-            if backing == prior_backing and target != old:
+            if backing == prior_backing and target != old and row.purpose != 'skill_source':
                 raise PolicyViolation('Provider input has multiple destination aliases')
         roots.append((row, target))
     if len(business) != 1:
