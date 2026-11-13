@@ -865,3 +865,19 @@ release qualification. Subsequent targeted repairs do not reclassify that result
 In particular, final-owner plan amendments following a rejected joint task repair
 remain blocked pending their exact source-bound continuation. Native qualification,
 provider smokes and resource retirement remain separate incomplete gates.
+
+A pending task carrying a repair permit now validates that exact started,
+unconsumed permit before reserving an author round. A dispatch made stale by an
+independently reviewed metadata plan amendment may enter the existing read-only
+authority reassessment, preserving the old permit and physical source. A new
+source-bound permit can then use the complete historical-source/private-merge
+bridge for one direct author. No diagnostic-time merge is invented when the
+historical source is unchanged; genuinely persisted old baseline merges retain
+their separate proof path. The original scopes, cumulative rounds, independent
+reviews and prototype consent remain mandatory.
+
+Candidate npm lock generation uses the same owned diagnostic directory and runtime
+identity evidence as the existing npm command path. A failed generator does not
+become a successful derivation or a retry grant. Candidate-aware admission of those
+unknown failures remains incomplete and preserves the unfinished environment and
+source rather than replaying installation.

@@ -161,7 +161,7 @@ class TimingAgent(ApprovingAgent):
         self.verdict, self.interrupt = verdict, interrupt
         self.views = []
 
-    async def invoke(self, stage, context, schema, workspace, rid, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, rid, operation, fresh=False):
         if schema is Diagnosis:
             return Diagnosis(action='plan_patch', task_ids=['T3'], evidence_refs=['plan.tasks[2].acceptance'],
                              reason='Correct the candidate review timing without changing obligations.')
@@ -183,7 +183,7 @@ class TimingAgent(ApprovingAgent):
             if self.verdict == 'empty':
                 return evidence_review(context, TimingPlanReview(approved=True, summary='Unsupported blanket approval'))
             return evidence_review(context, review())
-        return await super().invoke(stage, context, schema, workspace, rid, operation, fresh)
+        return await super()._respond(stage, context, schema, workspace, rid, operation, fresh)
 
 
 def setup_timing(tmp_path, agent):

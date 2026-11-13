@@ -712,6 +712,12 @@ class RecoveryController:
             updates[key] = {**saved, "phase": "rejected" if repair else "reverify", "revision": state["revision"],
                             "feedback": feedback,
                             "recovery_permit": saved.get("recovery_permit") if retained_repair else active.get("permit")}
+            from .task_authority import is_reassessment
+            if is_reassessment(failure) and task_id == failure.task_id:
+                proof = failure.evidence["authority_reassessment"]
+                if saved.get("workspace") != proof["workspace"] or tree_hash(work) != proof["source_hash"]:
+                    raise StateConflict("Reassessed task source changed before fresh dispatch")
+                updates[key]["source_hash"] = proof["source_hash"]
             if not repair:
                 updates[key]["observation_id"] = ["recheck", failure.id, active["attempt"], task_id]
             if detection.get("task_id") == task_id and detection.get("evidence", {}).get("checks"):

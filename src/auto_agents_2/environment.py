@@ -128,9 +128,9 @@ class EnvironmentManager:
         # An empty placeholder is not a lock or resolver evidence.
         atomic_write(lock, b"", 0o644)
         with derivation_scope(binding, candidates, intent), self.resources.temporary("candidate-lock") as scratch:
-            await self._command([str(environment.prefix / "bin/npm"), "install", "--package-lock-only", "--ignore-scripts"],
+            await self._npm_command([str(environment.prefix / "bin/npm"), "install", "--package-lock-only", "--ignore-scripts"],
                 work, environment.variables(scratch), [lock, scratch], [environment.prefix],
-                npm_resolution=True, completion=completion)
+                environment, completion=completion)
         from .node_inputs import lock_inputs
         lock_inputs(work, lock)
         return candidates.finish_derivation(ref, intent, cleanup=completion)

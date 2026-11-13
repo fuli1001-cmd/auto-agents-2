@@ -150,14 +150,22 @@ class ReferenceTimingAgent(TimingAgent):
         super().__init__()
         self.reference_roles = []
 
-    async def invoke(self, stage, context, schema, workspace, rid, operation, fresh=False):
+    async def invoke(self, stage, context, schema, workspace, rid, operation, fresh=False, *, access=None):
+        if stage == 'decision':
+            return await self._respond(stage, context, schema, workspace, rid, operation, fresh)
+        return await super().invoke(stage, context, schema, workspace, rid, operation, fresh, access=access)
+
+    async def _respond(self, stage, context, schema, workspace, rid, operation, fresh=False):
         from auto_agents_2.plan_revision import EvidencePatchReview
         if schema in {Diagnosis, PlanPatch, EvidencePlanPatch} or issubclass(schema, EvidencePatchReview) or stage == 'decision':
             evidence = context['decision_request']['evidence'] if stage == 'decision' else context
             assert evidence['controller_stage_contract'] == stage_contract()
             assert 'controller_stage_contract' in context['evidence_reference_contract']['roots']
             self.reference_roles.append('timing_review' if issubclass(schema, EvidencePatchReview) else stage)
-        response = await super().invoke(stage, context, schema, workspace, rid, operation, fresh)
+        if stage == 'decision':
+            response = await super().invoke(stage, context, schema, workspace, rid, operation, fresh)
+        else:
+            response = await super()._respond(stage, context, schema, workspace, rid, operation, fresh)
         if schema is Diagnosis or stage == 'decision':
             response.evidence_refs.append('controller_stage_contract')
         elif schema in (PlanPatch, EvidencePlanPatch):

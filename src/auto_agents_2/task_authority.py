@@ -117,7 +117,7 @@ def _baseline_chain(store, rid, task, saved, historical):
         seen.add(key)
         chain.append({"journal": key, "journal_hash": digest(record), "record": record})
         current = record["previous_task"]
-    return chain or None
+    return chain  # An exact unchanged historical slot needs no invented merge.
 
 
 def _frozen_dispatch(store, rid, key, permit, previous):
@@ -154,8 +154,16 @@ def _frozen_dispatch(store, rid, key, permit, previous):
 def plan_reassessment(engine, rid, task, saved):
     """Return a diagnosis observation only; do not consume/complete the old grant."""
     store, authority = engine.store, engine.authority
-    if (not store.get(rid, "authority/protocol") or saved.get("phase") != "rejected"
-            or not saved.get("source_hash") or not _unimplemented(saved)):
+    source_hash = saved.get("source_hash")
+    if saved.get("phase") == "pending" and not saved.get("output_protocol"):
+        previous = saved.get("previous_evidence", {})
+        if previous.get("workspace") == saved.get("workspace"):
+            source_hash = source_hash or previous.get("source_hash")
+    if (not store.get(rid, "authority/protocol") or saved.get("phase") not in {"pending", "rejected"}
+            or not source_hash or not _unimplemented(saved)):
+        return None
+    from pathlib import Path
+    if not saved.get("workspace") or tree_hash(Path(saved["workspace"])) != source_hash:
         return None
     key = saved.get("recovery_permit", "")
     permit = store.get(rid, key, {})
@@ -181,6 +189,27 @@ def plan_reassessment(engine, rid, task, saved):
         return None
     journal_key, journal = matches[0]
     previous = journal["previous_plan"]
+    protocol = journal.get("output_protocol")
+    document_fields = {"tasks", "document", "summary"}
+    if protocol == "workspace-files-v1":
+        from .candidate_workspace import CandidateRef, DocumentRef
+        from .models import parse_plan
+        from .plan_revision import apply_patch, parse_plan_patch
+        try:
+            parent = parse_plan(previous)
+            patch = parse_plan_patch(journal["patch"])
+            reconstructed, _, _ = apply_patch(parent, patch, journal["base_revision"],
+                set(patch.failure_ids), {t.id: t.origin_id for t in parent.tasks})
+            ref = CandidateRef.model_validate(journal["candidate"])
+            docs = [DocumentRef.model_validate(row) for row in plan["document_refs"]]
+            if (reconstructed.model_dump() != plan or len(docs) != 1 or docs[0].path != "docs/aa2/plan.md"
+                    or docs[0].seal != ref.seal or not journal.get("handoff_completed")):
+                return None
+        except (AA2Error, KeyError, TypeError, ValueError):
+            return None
+        document_fields |= {"output_protocol", "document_refs"}
+    elif protocol is not None or any("output_protocol" in item for item in (previous, plan, journal["patch"])):
+        return None
     base = journal.get("base_revision")
     history_key = f"plan_revision/history/{base}"
     history = store.get(rid, history_key, {})
@@ -189,8 +218,8 @@ def plan_reassessment(engine, rid, task, saved):
             or digest(prior_revision) != before["plan_revision/current"]
             or history.get("plan") != previous or task.id in journal.get("affected", [])
             or task.id in journal.get("reopen", []) or task.model_dump() not in previous.get("tasks", [])
-            or {k: v for k, v in previous.items() if k not in {"tasks", "document", "summary"}}
-               != {k: v for k, v in plan.items() if k not in {"tasks", "document", "summary"}}):
+            or {k: v for k, v in previous.items() if k not in document_fields}
+               != {k: v for k, v in plan.items() if k not in document_fields}):
         return None
     historical = history.get("tasks", {}).get("develop/task/" + task.id, {})
     if historical.get("recovery_permit") != key:
@@ -208,7 +237,8 @@ def plan_reassessment(engine, rid, task, saved):
     basis = receipt["basis"]
     accepted = store.get(rid, "authority/accepted/plan", {})
     if (not raw.get("approved") or basis.get("scope") != "plan_patch"
-            or basis.get("source_identity") != before or basis.get("source_hash") != journal.get("source_hash")
+            or basis.get("source_identity") != before or basis.get("source_hash") != (
+                journal.get("candidate_source_hash") if protocol == "workspace-files-v1" else journal.get("source_hash"))
             or basis.get("candidate_hash") != digest({k: journal[k] for k in ("plan", "patch", "previous_plan")})
             or accepted.get("artifact_hash") != digest(plan) or accepted.get("review_hash") != digest(raw)
             or accepted.get("review_key") != "authority/reviews/" + digest(raw)):
@@ -218,7 +248,7 @@ def plan_reassessment(engine, rid, task, saved):
         "retained_baselines": chain}, "task_authority_history")
     proof = {"version": 1, "previous_permit": key, "previous_permit_hash": digest(permit),
         "previous_sources": before, "current_sources": after, "history_artifact": archive,
-        "workspace": saved["workspace"], "source_hash": saved["source_hash"],
+        "workspace": saved["workspace"], "source_hash": source_hash,
         "transition": {"journal": journal_key, "journal_hash": digest(journal), "history": history_key,
                        "base_revision": base, "revision": base + 1, "review_hash": digest(raw)},
         "retained_baselines": [{"journal": row["journal"], "journal_hash": row["journal_hash"]} for row in chain],
@@ -233,3 +263,36 @@ def plan_reassessment(engine, rid, task, saved):
         task_id=task.id, step="authority_reassessment", obligations=task.requirement_ids,
         evidence_refs=["develop/task/" + task.id, key, journal_key, history_key],
         evidence={"task": task.model_dump(), "checks": [], "authority_reassessment": proof})
+
+
+def repair_source_admission(engine, rid, task, plan, saved, permit):
+    """A fresh scoped permit may carry the exact unimplemented historical source.
+
+The old dispatch remains immutable. This is input provenance for the existing
+complete-source/private-merge bridge, not a legacy author permission.
+"""
+    raw = permit.get("authority_failure", {})
+    if (raw.get("component"), raw.get("kind"), raw.get("step")) != (
+            "task_authority", "contract", "authority_reassessment"):
+        return None
+    proof = raw.get("evidence", {}).get("authority_reassessment", {})
+    if not proof:
+        raise StateConflict("Task authority repair lost its original reassessment proof")
+    archive = engine.artifacts.json(proof["history_artifact"])
+    transition = proof["transition"]
+    history = engine.store.get(rid, transition["history"], {})
+    journal = engine.store.get(rid, transition["journal"])
+    old = engine.store.get(rid, proof["previous_permit"])
+    if (raw.get("task_id") != task.id or proof.get("task") != task.model_dump()
+            or permit.get("plan_hash") != digest(plan.model_dump())
+            or proof.get("current_sources") != engine.authority.identity(rid)
+            or proof.get("workspace") != saved.get("workspace") or proof.get("source_hash") != saved.get("source_hash")
+            or digest(old) != proof["previous_permit_hash"]
+            or old != archive["historical_dispatch"]["permit"]
+            or journal != archive["transition"]["journal"] or digest(journal) != transition["journal_hash"]
+            or history.get("tasks", {}).get("develop/task/" + task.id) != proof["retained_task"]
+            or archive["transition"]["task_history"] != proof["retained_task"]
+            or not _unimplemented(proof["retained_task"])):
+        raise StateConflict("Task authority repair source or original dispatch proof changed")
+    engine.authority.receipt(rid, archive["transition"]["receipt"]["review"])
+    return [proof["previous_permit"], transition["journal"], transition["history"]]

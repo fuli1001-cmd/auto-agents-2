@@ -28,7 +28,7 @@ class ResolutionAgent(CodingAgent):
         self.by_task = {}
         self.diagnoses = []
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         if context.get("review_kind") == "recovery_diagnosis":
             self.diagnoses.append(context)
             assert context["failure"]["evidence"]["environment_failure"]["classification"] == "unknown"
@@ -42,10 +42,10 @@ class ResolutionAgent(CodingAgent):
                     summary="fixture repair through normal implementation",
                     changes=[Change(path="package.json", content='{"name":"fixture","version":"1.0.1"}')],
                 )
-            result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
             result.changes.append(Change(path="package.json", content='{"name":"fixture","version":"1.0.0"}'))
             return result
-        return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
 
 def configured_case(tmp_path, message=UNKNOWN):
@@ -82,6 +82,12 @@ else:
 
     workflow.environments.ensure = ensure
     workflow.environments.with_resolution = resolution
+    # Keep the real candidate gate/derivation/installer chain; only the isolated
+    # environment and its executable are synthetic. The generic CodingAgent
+    # fixture deliberately has no Node installer.
+    for method in ("ensure_candidate", "generate_candidate_lock", "install_candidate_node", "generate_candidate_types"):
+        setattr(workflow.environments, method, getattr(EnvironmentManager, method).__get__(workflow.environments))
+    workflow.environments.valid = EnvironmentManager.valid
     rid = workflow.store.admit("addition", {})["id"]
     seed_original(workflow, rid)
     proposal = plan()
@@ -97,6 +103,30 @@ async def failed_command(tmp_path, message=UNKNOWN):
     with pytest.raises(HumanIntervention) as caught:
         await workflow._observed_task(rid, proposal.tasks[0], base, proposal, context)
     return workflow, rid, proposal, base, context, caught.value
+
+
+async def test_candidate_lock_unknown_failure_retains_diagnostics_without_command_replay(tmp_path, monkeypatch):
+    from auto_agents_2.faults import StateConflict
+    workflow, rid, proposal, base, context, boundary = await failed_command(tmp_path)
+    evidence = boundary.requirement.evidence
+    assert evidence["classification"] == "unknown" and evidence["capture_status"] == "complete"
+    assert evidence["npm_debug"]["status"] == "captured"
+    assert evidence["runtime_identity"] == (await workflow.environments.ensure(None)).fingerprint
+    assert any(UNKNOWN in workflow.artifacts.bytes(ref).decode() for ref in evidence["npm_debug"]["logs"])
+    saved = workflow.store.get(rid, "develop/task/T1")
+    assert saved["output_protocol"] == "workspace-files-v1"
+    candidate = workflow.store.get(rid, "workspace-candidate/" + saved["candidate"]["id"])
+    assert candidate["pending_derivation"]["generator"] == "npm-package-lock-only"
+    assert workflow.agent.implementations == 1 and workflow.store.get(rid, "rounds/T1")["round"] == 1
+
+    async def no_replay(*args, **kwargs):
+        raise AssertionError("Incomplete candidate environment cannot replay a native command")
+
+    monkeypatch.setattr(workflow.environments, "_command", no_replay)
+    with pytest.raises(StateConflict):
+        await workflow._observed_task(rid, proposal.tasks[0], base, proposal, context)
+    assert workflow.agent.implementations == 1 and workflow.store.get(rid, "rounds/T1")["round"] == 1
+    assert workflow.store.get(rid, "workspace-candidate/" + saved["candidate"]["id"]) == candidate
 
 
 async def test_real_unknown_npm_task_enters_diagnosis_then_protected_repair(tmp_path):
@@ -463,7 +493,7 @@ async def test_invalid_diagnosis_retries_once_without_gaining_write_permission(t
     from auto_agents_2.recovery import Diagnosis
 
     workflow, rid, _, _, _, boundary = await failed_command(tmp_path)
-    original = workflow.agent.invoke
+    original = workflow.agent._respond
     bad = True
 
     async def invoke(stage, context, schema, *args, **kwargs):
@@ -478,7 +508,7 @@ async def test_invalid_diagnosis_retries_once_without_gaining_write_permission(t
             )
         return await original(stage, context, schema, *args, **kwargs)
 
-    workflow.agent.invoke = invoke
+    workflow.agent._respond = invoke
     await workflow._wait_prerequisite(rid, boundary)
     await workflow.recovery.resume(rid)
     first = workflow.store.get(rid, "recovery/active")
@@ -557,7 +587,7 @@ async def test_ci_admission_requires_preexisting_lock_source_identity(tmp_path, 
         )
         binary.write_text(body)
     else:
-        original = workflow.agent.invoke
+        original = workflow.agent._respond
 
         async def invoke(stage, *args, **kwargs):
             result = await original(stage, *args, **kwargs)
@@ -567,7 +597,7 @@ async def test_ci_admission_requires_preexisting_lock_source_identity(tmp_path, 
                 )
             return result
 
-        workflow.agent.invoke = invoke
+        workflow.agent._respond = invoke
     ready = {"fingerprint": "fixture-node", "integrity": EnvironmentManager.integrity(runtime.prefix)}
     (runtime.prefix / "aa2-ready.json").write_text(json.dumps(ready))
     runtime = Environment(runtime.prefix, EnvironmentManager.installed_identity(runtime.prefix))
@@ -593,7 +623,7 @@ async def test_unknown_failure_closes_previous_repair_and_does_not_replay_it(tmp
     await workflow._wait_prerequisite(rid, boundary)
     await workflow.recovery.resume(rid)
     key = workflow.store.get(rid, "develop/task/T1")["recovery_permit"]
-    original = workflow.agent.invoke
+    original = workflow.agent._respond
 
     async def invoke(stage, *args, **kwargs):
         result = await original(stage, *args, **kwargs)
@@ -601,7 +631,7 @@ async def test_unknown_failure_closes_previous_repair_and_does_not_replay_it(tmp
             result.changes[0].content = '{"name":"fixture","version":"1.0.0","description":"new candidate"}'
         return result
 
-    workflow.agent.invoke = invoke
+    workflow.agent._respond = invoke
     with pytest.raises(HumanIntervention) as failure:
         await workflow._observed_task(rid, proposal.tasks[0], base, proposal, context)
     assert workflow.store.get(rid, key)["phase"] == "started"
@@ -621,7 +651,7 @@ async def test_unknown_failure_closes_previous_repair_and_does_not_replay_it(tmp
 async def test_unknown_diagnosis_can_activate_plan_patch_and_authorized_followup(tmp_path):
     from evidence_test_fixtures import empty_contract
 
-    from auto_agents_2.models import PlanResult
+    from auto_agents_2.models import parse_plan
     from auto_agents_2.plan_revision import PlanPatch
     from auto_agents_2.recovery import Diagnosis
     from auto_agents_2.review_authority import VERSION
@@ -635,7 +665,7 @@ async def test_unknown_diagnosis_can_activate_plan_patch_and_authorized_followup
     seed_requirements(workflow, rid, proposal)
     base = git(Path(workflow.store.get(rid, "develop/task/T1")["workspace"]), "rev-parse", "HEAD")
     workflow.workspaces.allocate(rid, "integration", base)
-    original = workflow.agent.invoke
+    original = workflow.agent._respond
 
     async def invoke(stage, context, schema, *args, **kwargs):
         if schema is Diagnosis:
@@ -646,7 +676,7 @@ async def test_unknown_diagnosis_can_activate_plan_patch_and_authorized_followup
                 reason="Clarify the owned dependency preparation without deleting the original checks",
             )
         if schema in (PlanPatch, EvidencePlanPatch):
-            revised = PlanResult.model_validate(context["plan"]).tasks[0].model_copy(deep=True)
+            revised = parse_plan(context["plan"]).tasks[0].model_copy(deep=True)
             revised.description += "; retain all checks and clarify existing dependency setup"
             return proposal_response(PlanPatch(
                 base_revision=context["base_revision"],
@@ -658,7 +688,7 @@ async def test_unknown_diagnosis_can_activate_plan_patch_and_authorized_followup
             ), context, schema)
         return await original(stage, context, schema, *args, **kwargs)
 
-    workflow.agent.invoke = invoke
+    workflow.agent._respond = invoke
     await workflow._wait_prerequisite(rid, boundary)
     active = workflow.store.get(rid, "recovery/active")
     await workflow.recovery.resume(rid)
@@ -670,7 +700,7 @@ async def test_unknown_diagnosis_can_activate_plan_patch_and_authorized_followup
         rid, saved["recovery_permit"], expected={"repair"}
     )
     assert continuation["resolution_diagnosis"]["patch_permit"]
-    updated = PlanResult.model_validate(workflow.store.get(rid, "plan"))
+    updated = parse_plan(workflow.store.get(rid, "plan"))
     assert updated.tasks[0].checks == proposal.tasks[0].checks
     assert updated.tasks[0].allowed_paths == proposal.tasks[0].allowed_paths
 
@@ -681,7 +711,7 @@ async def test_actual_diagnosis_no_progress_limit_is_not_increased(tmp_path):
     from auto_agents_2.recovery import Diagnosis
 
     workflow, rid, proposal, base, context, boundary = await failed_command(tmp_path)
-    original = workflow.agent.invoke
+    original = workflow.agent._respond
     diagnoses, options = [], []
 
     async def invoke(stage, context, schema, *args, **kwargs):
@@ -707,7 +737,7 @@ async def test_actual_diagnosis_no_progress_limit_is_not_increased(tmp_path):
     async def pause(question):
         raise asyncio.CancelledError()
 
-    workflow.agent.invoke = invoke
+    workflow.agent._respond = invoke
     workflow.question_handler = pause
     workflow.store.checkpoint(rid, "recovery/budgets/diagnosis/T1", {"round": 10})
     await workflow._wait_prerequisite(rid, boundary)
@@ -766,7 +796,7 @@ async def test_new_wait_cannot_consume_invalid_previous_repair(tmp_path, damage)
     await workflow._wait_prerequisite(rid, boundary)
     await workflow.recovery.resume(rid)
     key = workflow.store.get(rid, "develop/task/T1")["recovery_permit"]
-    original = workflow.agent.invoke
+    original = workflow.agent._respond
 
     async def invoke(stage, *args, **kwargs):
         result = await original(stage, *args, **kwargs)
@@ -774,7 +804,7 @@ async def test_new_wait_cannot_consume_invalid_previous_repair(tmp_path, damage)
             result.changes[0].content = '{"name":"fixture","version":"1.0.0","description":"new candidate"}'
         return result
 
-    workflow.agent.invoke = invoke
+    workflow.agent._respond = invoke
     with pytest.raises(HumanIntervention) as failure:
         await workflow._observed_task(rid, proposal.tasks[0], base, proposal, context)
     value = workflow.store.get(rid, key)
@@ -809,7 +839,7 @@ async def test_invalid_patch_retains_admission_and_can_be_corrected(tmp_path):
     seed_requirements(workflow, rid, proposal)
     work = Path(workflow.store.get(rid, "develop/task/T1")["workspace"])
     workflow.workspaces.allocate(rid, "integration", git(work, "rev-parse", "HEAD"))
-    original = workflow.agent.invoke
+    original = workflow.agent._respond
     bad_patch = True
 
     async def invoke(stage, context, schema, *args, **kwargs):
@@ -839,7 +869,7 @@ async def test_invalid_patch_retains_admission_and_can_be_corrected(tmp_path):
             ), context, schema)
         return await original(stage, context, schema, *args, **kwargs)
 
-    workflow.agent.invoke = invoke
+    workflow.agent._respond = invoke
     await workflow._wait_prerequisite(rid, boundary)
     await workflow.recovery.resume(rid)
     assert workflow.store.get(rid, "recovery/active")["attempt"] == 2

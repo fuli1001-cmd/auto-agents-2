@@ -101,12 +101,16 @@ def capture_task(engine, rid, task, plan, saved):
             or not saved.get("source_hash") or permit.get("source_hash") != saved["source_hash"]
             or tree_hash(work) != saved["source_hash"]):
         raise StateConflict("Legacy capture lost its exact unused source/plan/scope permit")
-    recording_keys, inspection = [], None
+    recording_keys, inspection, authority_keys = [], None, None
     if not legacy_json:
         from .legacy_inspection import repair_admission
         from .recording_recovery import OWNER, task_record
+        from .task_authority import repair_source_admission
+        authority_keys = repair_source_admission(engine, rid, task, plan, saved, permit)
         inspection = repair_admission(engine, rid, task, plan, saved)
-        if inspection:
+        if authority_keys:
+            recording_keys = authority_keys
+        elif inspection:
             recording_keys = inspection["keys"]
         else:
             recording = task_record(engine, rid, saved, task)
@@ -179,7 +183,8 @@ def capture_task(engine, rid, task, plan, saved):
                for key, value in bindings.items()):
             raise StateConflict("Legacy operation or permit changed during capture")
     receipt = engine.artifacts.put({"version": 1, "kind": "unaccepted_legacy_task_source", "run": rid,
-        "origin_protocol": "legacy_json_operation" if legacy_json else "legacy_inspection_repair" if inspection else "legacy_recording_admission",
+        "origin_protocol": "legacy_json_operation" if legacy_json else "legacy_inspection_repair" if inspection
+            else "legacy_authority_reassessment" if authority_keys else "legacy_recording_admission",
         **({"retained_source": retained_source} if retained_source else {}),
         "task": task.id, "origin": task.origin_id or task.id, "workspace": str(work), "source_hash": saved["source_hash"],
         "head": head, "root_identity": root, "git_marker": marker_binding,

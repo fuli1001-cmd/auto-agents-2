@@ -2908,6 +2908,11 @@ class WorkflowEngine:
                     or saved.get("workspace") != request["workspace"]):
                 raise incident.stop("task_entry_outside_persisted_incident")
             return await self._legacy_task(rid, task, base, plan, context)
+        if saved.get("recovery_permit") and saved.get("phase") in {"pending", "rejected"}:
+            from .task_authority import plan_reassessment
+            reassessment = plan_reassessment(self, rid, task, saved)
+            if reassessment is not None:
+                raise RecoveryNeeded(reassessment)
         if saved.get("final_task_repair"):
             from .final_task_repair import accepted_task
             accepted = accepted_task(self, rid, task, saved, base, plan)
@@ -3712,6 +3717,10 @@ class WorkflowEngine:
         if not saved.get("output_protocol"):
             if saved.get("phase") in {"implementing", "applied", "tested", "reverify"} and legacy_reassessment is None:
                 raise StateConflict("Unversioned unfinished task needs exact legacy reconciliation before new authoring")
+            if saved.get("recovery_permit"):
+                permit = self.store.get(rid, saved["recovery_permit"], {})
+                if permit.get("phase") != "started" or not self.recovery_policy.task_authorized(rid, saved, task):
+                    raise StateConflict("New task author lacks its exact unconsumed repair permit")
             counters = self.store.get(rid, counter_key, {"round": 0, "stalled": 0, "failure": ""})
             if legacy_reassessment is None:
                 counters = {**counters, "round": counters["round"] + 1}
