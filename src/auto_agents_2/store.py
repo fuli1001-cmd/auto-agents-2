@@ -214,6 +214,8 @@ class Store:
             key = "plan_revision/journal/" + journal_id
             get(key)
             journal = rows[key]
+            from .final_plan_transition import validate_activation
+            validate_activation(self, rid, journal, get)
             from .plan_candidates import validate_candidate_journal
             validate_candidate_journal(self, rid, journal, get)
             from .plan_proposals import validate_materialization
@@ -344,6 +346,8 @@ class Store:
             for prefix in ("readme", "candidate/readme", "verify"):
                 delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, prefix, len(prefix) + 1, prefix + '/'))
             self._put(db, rid, key, {**journal, "phase": "activated"})
+            from .final_plan_transition import record_activation
+            record_activation(self, db, rid, journal)
             if journal.get("output_protocol") == "workspace-files-v1":
                 self._put(db, rid, "plan_revision/pending-handoff", {"journal": key,
                     "candidate": journal["candidate"], "commit": journal["candidate_commit"]})
@@ -380,6 +384,9 @@ class Store:
             actual = source_identity(lambda key: self._submitted_answers(db, rid) if key == "authority/submitted-answers" else get(key))
             if actual != sources:
                 raise StateConflict("Plan authority or answers changed before final handoff publication")
+            from .final_plan_transition import validate_activation
+            validate_activation(self, rid, journal, lambda key:
+                self._submitted_answers(db, rid) if key == "authority/submitted-answers" else get(key))
             upstream = {k: v for k, v in sources.items() if k not in {"plan", "plan_revision/current"}}
             upstream["provider_research"] = digest(get("provider_research"))
             self._put(db, rid, "candidate/plan", {"output_protocol": "workspace-files-v1",

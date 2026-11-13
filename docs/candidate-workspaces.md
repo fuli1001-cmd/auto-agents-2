@@ -881,3 +881,37 @@ identity evidence as the existing npm command path. A failed generator does not
 become a successful derivation or a retry grant. Candidate-aware admission of those
 unknown failures remains incomplete and preserves the unfinished environment and
 source rather than replaying installation.
+
+Final-owner plan amendments now keep the failed final candidate F as a separate,
+explicitly unaccepted input. The plan author edits an independent candidate based
+on accepted integration; its review binds both the proposed plan and the retained
+F view. Plan activation and ordinary Git handoff have separate durable records.
+Completed handoff recovery verifies the exact published checkout before recording
+its postimage; it cannot adopt a later user edit by sampling a fresh hash.
+
+An accepted plan transition can issue a new scoped followup permit bound to F and
+the new plan. A private merge uses F's original unaccepted baseline, preserving F
+and integration while deriving initialization M. Only the accepted plan tree is
+the successor's accepted baseline. Unchanged inherited repair/documentation bytes
+still require their original seal and derivation evidence; they do not enlarge the
+named writer's scope. Completed merge evidence can be reconciled after interruption;
+missing or ambiguous completion does not authorize another merge.
+
+The single named repair writer then uses M and the existing joint task/final gates.
+Other tasks require genuine historical implementation acceptance before read-only
+reverification. This includes tasks whose root-relative command inputs changed
+between their accepted source and M, or may be affected by the writer's scope;
+command cwd does not rebase those inputs. Published joint writers and other joint
+task consumers use their explicit owner/observation mappings. Newly affected tasks
+outside the supported closure, reopened nonwriters and changed implementation
+scopes block before author reservation. Plan rejection publishes a new observation
+and source receipt for the same F, retaining the original receipt, permit history,
+logical failure count and no-progress budget. Continuation publication checks
+current answers and authority inside the Store transaction.
+
+Controlled tests cover the original single-writer repair/plan-amendment sequence,
+same-source task and final reviews, explicit/nonroot command inputs, private merge
+and Git interruptions, independent plan refusal, and authority/publication races.
+This is still an incomplete migration: zero-author joint recheck, remaining
+interruption/compatibility cases, conflicts or multiple selected writers, native
+qualification and resource retirement retain their separate completion gates.

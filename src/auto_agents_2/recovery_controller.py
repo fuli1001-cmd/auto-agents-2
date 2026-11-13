@@ -359,6 +359,13 @@ class RecoveryController:
             retained = self.store.get(rid, owner, {}) if owner else {}
             if retained.get("author"):
                 return await final_task_repair.resume(self.engine, rid, active, parse_plan(self.store.get(rid, "plan")))
+            from . import final_plan_transition
+            transition = active.get("final_plan_transition")
+            if not transition and active.get("failure", {}).get("evidence", {}).get("candidate_final_source"):
+                transition = final_plan_transition.PREFIX + digest([
+                    active["failure"]["evidence"]["candidate_final_source"], active.get("patch_permit") or active.get("permit")])
+            if transition and self.store.get(rid, transition + "/activation"):
+                return await final_plan_transition.resume(self.engine, rid, transition)
         value = require(self.engine, rid, FailureRecord.model_validate(active["failure"])) if active else None
         if value is not None:
             with scope(self.engine, value):
@@ -559,6 +566,14 @@ class RecoveryController:
                 reserve_task_repair(engine, rid, active, plan)
                 from .final_task_repair import resume
                 return await resume(engine, rid, active, plan)
+            if decision.action == "plan_patch":
+                from .final_plan_transition import prepare, reserve
+                policy.start(rid, active.get("permit"))
+                key, inputs = reserve(engine, rid, active, plan)
+                if await prepare(engine, rid, active, plan, key, inputs) is None:
+                    return
+                from .final_plan_transition import resume
+                return await resume(engine, rid, key)
             raise StateConflict("Final candidate recovery action needs its explicit owner continuation; preserve the decision and edited source")
         activated = decision.action == "plan_patch" and self.store.get(
             rid, f"plan_revision/journal/{failure.id}/{active['attempt']}", {}).get("phase") == "activated"
@@ -858,7 +873,7 @@ class RecoveryController:
                 **later_observation},
             "replanning/pending": None}, pending, replan=replan, successor=successor)
 
-    async def _patch(self, rid, active, failure, plan, work):
+    async def _patch(self, rid, active, failure, plan, work, *, final_transition=None, defer_activation=False):
         from .plan_candidates import (
             PlanCandidates,
             finish_handoff,
@@ -878,6 +893,12 @@ class RecoveryController:
         identity = f"{failure.id}/{active['attempt']}"
         journal_key = "plan_revision/journal/" + identity
         journal = self.store.get(rid, journal_key)
+        final_binding, final_view = None, None
+        if final_transition:
+            from .final_plan_transition import plan_input
+            final_binding, final_view = plan_input(engine, rid, final_transition)
+            if journal and journal.get("final_source_input") != final_binding:
+                raise StateConflict("Plan journal lost its exact unaccepted final source")
         plans = PlanCandidates(engine)
         from . import recording_recovery
         recording = recording_recovery.current(engine, rid, failure.task_id) if failure.task_id else None
@@ -900,6 +921,10 @@ class RecoveryController:
                 raise StateConflict("Retained plan patch has missing or invalid original review or proposal; "
                                     "preserve the journal for reconciliation") from exc
             validate_candidate_journal(self.store, rid, journal, lambda key: self.store.get(rid, key))
+            if defer_activation:
+                if journal["phase"] != "prepared":
+                    raise StateConflict("Deferred plan preparation cannot reinterpret an activated journal")
+                return True
             if journal["phase"] != "activated" and (tree_hash(work) != journal["source_hash"]
                     or git(work, "rev-parse", "HEAD") != journal["base_commit"]):
                 raise StateConflict("Integration changed before patch activation; preserved journal requires reconciliation")
@@ -975,6 +1000,10 @@ class RecoveryController:
         await engine._grant_replan(rid, pending)
         revision = self.store.get(rid, "plan_revision/current", {}).get("revision", 1)
         def unchanged(proposal):
+            if final_transition:
+                from .final_plan_transition import plan_input
+                if plan_input(engine, rid, final_transition)[0] != final_binding:
+                    raise StateConflict("Final source changed during plan amendment")
             if tree_hash(work) != baseline["source_hash"] or git(work, "rev-parse", "HEAD") != baseline["base_commit"]:
                 self.store.checkpoint(rid, "recovery/patch-drift/" + identity, {**baseline, **proposal})
                 raise StateConflict("Integration baseline changed during plan amendment; preserved proposal requires reconciliation")
@@ -1021,6 +1050,9 @@ class RecoveryController:
             "controller_authority_scope": engine.authority.author_scope(rid, "plan"),
             "plan": plan.model_dump(), "failure": failure.model_dump(), "task_origins": self.store.task_origin_state(rid),
             "specification": self.store.get(rid, "clarify"), "project": engine.contexts.build(work)}
+        if final_binding:
+            patch_context["retained_candidates"] = {"final_source": final_view}
+            patch_context["final_source_input"] = final_binding
         if recording:
             patch_context['controller_recording_recovery'] = recording_recovery.context(recording)
             patch_context['recording_patch_constraint'] = (
@@ -1040,8 +1072,14 @@ class RecoveryController:
         progress_key = "recovery/patch-progress-basis/" + identity
         if self.store.get(rid, progress_key) is None:
             progress_context = {**patch_context, "prototype_approval": self.store.get(rid, "prototype_approval")}
+            progress_source = tree_hash(work)
+            if final_transition:
+                frozen = self.store.get(rid, final_transition)
+                progress_context = engine.recovery_policy.progress.inputs(
+                    rid, failure, Path(frozen["snapshot"]["candidate"]["source"]), plan)
+                progress_source = frozen["snapshot"]["source_hash"]
             self.store.checkpoint(rid, progress_key, engine.recovery_policy.progress.basis(
-                progress_context, tree_hash(work), "plan_patch"))
+                progress_context, progress_source, "plan_patch"))
         metadata = recovery_context.get(PROTOCOL_KEY, {}).get("output_protocol") == "workspace-files-v1"
         schema = EvidencePlanMetadata if metadata else EvidencePlanPatch if PROTOCOL_KEY in recovery_context else PlanPatch
         candidate_pending = None
@@ -1157,6 +1195,9 @@ class RecoveryController:
             "retained_candidates": candidates,
             "affected": sorted(affected), "reopen": sorted(reopen), "specification": self.store.get(rid, "clarify"),
             "project": plans.project(candidate_pending) if metadata else engine.contexts.build(work)}
+        if final_binding:
+            review_context["retained_candidates"] = {**candidates, "final_source": final_view}
+            review_context["final_source_input"] = final_binding
         if materialization:
             candidate_artifact = engine.artifacts.put(candidate.model_dump(), "materialized_plan_candidate")
             review_context.update(plan_patch_proposal=proposal.model_dump(),
@@ -1262,7 +1303,14 @@ class RecoveryController:
             journal['recording_review'] = result.model_dump()
         if metadata:
             journal.update(plans.accept(rid, candidate_pending, candidate, review))
+        if final_binding:
+            unchanged({"phase": "reviewed"})
+            journal["final_source_input"] = final_binding
+            journal["final_source_review"] = engine.artifacts.put(
+                review_context["retained_candidates"], "plan_retained_candidates")
         self.store.checkpoint(rid, journal_key, journal)
+        if defer_activation:
+            return True
         self.store.activate_plan_patch(rid, identity)
         # A derived document is written only after activation. Startup materializes
         # it again from the accepted plan; the journal is the recovery authority.
@@ -1270,6 +1318,9 @@ class RecoveryController:
         return True
 
     def _reject_patch(self, rid, active, failure, identity, evidence):
+        if failure.evidence.get("candidate_final_source"):
+            from .final_plan_transition import reject
+            return reject(self.engine, rid, active, failure, identity, evidence)
         key = "recovery/patch-rejection/" + identity
         self.store.checkpoint(rid, key, evidence)
         if (any(evidence.get("patch", {}).get(k) for k in ("timing_corrections", "contract_corrections", "evidence_contract"))

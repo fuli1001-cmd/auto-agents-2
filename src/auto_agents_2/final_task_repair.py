@@ -20,6 +20,92 @@ def owner(active):
     return "candidate/final-task-repair/" + digest([failure, permit]) if failure and permit else None
 
 
+def require_retained_implementation(engine, rid, task, historical, current):
+    """Readonly verification needs a real accepted implementation, never a label."""
+    saved = historical.get("develop/task/" + task.id) or {}
+    state = current.get("task_state/" + task.id) or {}
+    original_state = historical.get("task_state/" + task.id) or {}
+    if (not saved.get("commit") or saved.get("output_protocol") != "workspace-files-v1"
+            or original_state.get("implementation") != "accepted"
+            or state.get("implementation") != "accepted" or not saved.get("review", {}).get("approved")):
+        raise StateConflict("Joint readonly task has no retained accepted implementation; an additional writer is not authorized")
+    from .models import TaskSpec
+    previous = TaskSpec.model_validate(saved.get("request", {}).get("task", {}))
+    if (saved.get("contracts", {}).get("task") != digest(previous.model_dump())
+            or previous.model_dump(exclude={"checks"}) != task.model_dump(exclude={"checks"})):
+        raise StateConflict("Joint readonly task changed its implementation contract or scope")
+    ref = CandidateRef.model_validate(saved["candidate"])
+    data = engine.authoring.candidates.execution_state(ref)
+    engine.authoring.candidates.verify_seal(ref, ref.seal)
+    review = engine.authority.receipt(rid, saved["review"])
+    if (ref.run != rid or data.get("commit") != saved["commit"] or not data.get("acceptance")
+            or review["basis"].get("scope") != "implementation"
+            or review["basis"]["source_hash"] != saved.get("source_hash")
+            or review["basis"]["observations"].get("checks") != digest(saved.get("checks"))
+            or review["basis"]["observations"].get("implementation") != digest(saved.get("implementation"))):
+        raise StateConflict("Joint readonly task lost its source-bound independent implementation acceptance")
+    if saved.get("final_task_repair"):
+        prior = engine.store.get(rid, saved.get("final_task_repair", ""), {})
+        consumer = engine.store.get(rid, prior.get("consumer", ""), {})
+        observation = consumer.get("task_observations", {}).get(task.id, {})
+        if (prior.get("phase") != "published" or consumer.get("phase") != "published"
+                or data["spec"]["contracts"].get(CONTRACT) != saved["final_task_repair"]
+                or prior.get("author", {}).get("spec") != data["spec"]
+                or consumer.get("candidate") != ref.model_dump() or observation.get("candidate") != ref.model_dump()
+                or observation.get("review") != saved["review"] or observation.get("checks") != saved["checks"]
+                or consumer.get("task_records", {}).get(task.id, {}).get("contracts") != saved["contracts"]):
+            raise StateConflict("Joint readonly task lost its explicit multi-task acceptance mapping")
+    elif data["spec"]["task"] != task.id or data["spec"]["contracts"] != saved["contracts"]:
+        raise StateConflict("Joint readonly task source differs from its accepted contract")
+
+
+def input_affected_tasks(engine, rid, plan, writer, frozen):
+    """Actual M changes and possible writer effects invalidate retained inputs."""
+    import re
+    from pathlib import PurePosixPath
+
+    from .workspace import path_allowed
+    historical = engine.store.get(rid, frozen["plan_advance"]["owner"])["guards"]
+    merged = engine.workspaces.entries(frozen["initialization"]["tree"])
+    result = set()
+
+    def overlaps(left, right):
+        if path_allowed(left, [right]) or path_allowed(right, [left]):
+            return True
+        if any(char in left + right for char in "*?["):
+            # Unresolved glob intersection is conservative. It never grants a
+            # writer; it requires an independent read-only evidence episode.
+            a = re.split(r"[*?\[]", left, 1)[0].rpartition("/")[0] if any(c in left for c in "*?[") else left
+            b = re.split(r"[*?\[]", right, 1)[0].rpartition("/")[0] if any(c in right for c in "*?[") else right
+            return not a or not b or path_allowed(a, [b]) or path_allowed(b, [a])
+        return False
+
+    for task in plan.tasks:
+        saved = historical.get("develop/task/" + task.id) or {}
+        if task.id == writer.id or not saved.get("commit"):
+            continue
+        if not isinstance(saved["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", saved["commit"]):
+            raise StateConflict("Joint readonly task has no exact retained commit identity")
+        inputs, global_input = [], False
+        for command in task.checks:
+            if not command.inputs:
+                global_input = True
+            for item in command.inputs:
+                # Evidence inputs are workspace-root-relative; cwd controls only
+                # command execution, matching evidence.input_identity.
+                raw = PurePosixPath(item)
+                if raw.is_absolute() or ".." in raw.parts or raw.as_posix() in {".", ""}:
+                    global_input = True
+                else:
+                    inputs.append(raw.as_posix())
+        old = engine.workspaces.entries(saved["commit"])
+        changed = {name for name in old.keys() | merged.keys() if old.get(name) != merged.get(name)}
+        if (global_input or any(path_allowed(name, inputs) for name in changed)
+                or any(overlaps(read, write) for read in inputs for write in writer.allowed_paths)):
+            result.add(task.id)
+    return result
+
+
 def retained_handoff(engine, rid, key, record):
     pending = engine.store.get(rid, key + "/candidate", {})
     if not pending.get("candidate"):
@@ -69,7 +155,7 @@ def reserve_author(engine, rid, active, plan):
     from .candidate_final_recovery import reserve_task_repair
     key = owner(active)
     record = engine.store.get(rid, key) if key else None
-    if record is None or not record.get("author"):
+    if record is None or not record.get("author") and not record.get("plan_advance"):
         key, record = reserve_task_repair(engine, rid, active, plan)
     frozen, parent = require_inputs(engine, rid, key, record,
         handoff=retained_handoff(engine, rid, key, record) if record.get("author") else None)
@@ -84,7 +170,18 @@ def reserve_author(engine, rid, active, plan):
     permit_key = frozen["permit"]
     permit = frozen["guards"][permit_key]
     from .plan_revision import descendants
-    affected = sorted(descendants(plan, [task.id]))
+    affected = descendants(plan, [task.id])
+    if frozen.get("plan_advance"):
+        # An accepted task with undeclared/global check inputs cannot retain its
+        # old evidence across this source/plan advance. Recheck it independently
+        # on V; the named writer and its scope/round remain unchanged.
+        affected |= input_affected_tasks(engine, rid, plan, task, frozen)
+    affected = sorted(affected)
+    historical = (engine.store.get(rid, frozen["plan_advance"]["owner"])["guards"]
+                  if frozen.get("plan_advance") else frozen["guards"])
+    for task_id in set(affected) - {task.id}:
+        require_retained_implementation(engine, rid, next(row for row in plan.tasks if row.id == task_id),
+                                        historical, frozen["guards"])
     permit_after = {**permit, "phase": "started", "outcome": {"expected_tasks": affected, "tasks": {}}}
     states = {}
     for task_id in affected:
@@ -98,6 +195,7 @@ def reserve_author(engine, rid, active, plan):
         allowed_paths=task.allowed_paths, permits=[permit_key], generated_paths=["AGENTS.md", "README.md"],
         sensitive_paths=engine.config.load().sensitive_paths,
         contracts={CONTRACT: key, "task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
+                   **({"final_plan_transition": digest(frozen["plan_advance"])} if frozen.get("plan_advance") else {}),
                    "authority": digest(frozen["authority_sources"]), candidate_exports.GENERATOR: candidate_exports.CONTRACT})
     postimages = {round_key: reserved, permit_key: permit_after, **states,
                   "develop/done": sorted(set(frozen["guards"]["develop/done"] or []) - set(affected))}
@@ -120,7 +218,7 @@ def reserve_author(engine, rid, active, plan):
     return key, updated
 
 
-def require_author(candidates, spec, commit, parent):
+def require_author(candidates, spec, commit, parent, *, initialization=None):
     key = spec.contracts.get(CONTRACT)
     record = candidates.store.get(spec.run, key, {}) if key else {}
     author, frozen = record.get("author", {}), record.get("input", {})
@@ -128,12 +226,77 @@ def require_author(candidates, spec, commit, parent):
             or parent is None or parent.model_dump() != author.get("parent")
             or frozen.get("base") != commit or frozen.get("candidate") != parent.model_dump()):
         raise StateConflict("Final task author has no exact reserved successor source")
+    if frozen.get("plan_advance"):
+        advance = frozen["plan_advance"]
+        merge = candidates.store.get(spec.run, advance["owner"] + "/merge", {})
+        if (spec.contracts.get("final_plan_transition") != digest(advance)
+                or digest(merge) != advance["merge_hash"] or merge.get("phase") != "completed"
+                or merge.get("initialization") != initialization or initialization != frozen.get("initialization")):
+            raise StateConflict("Final task author lost its exact private plan-advance initialization")
+        candidates.require_initialization(spec, commit, parent, initialization)
+    elif initialization is not None:
+        raise StateConflict("Final task initialization has no approved plan-advance owner")
     guards = {**frozen["guards"], **author["postimages"]}
     if (any(candidates.store.get(spec.run, name) != value for name, value in guards.items())
             or source_identity(lambda name: candidates.store.authority_get(spec.run, name)) != frozen["authority_sources"]
             or candidates.store.task_origin_state(spec.run) != author["origin_state"]):
         raise StateConflict("Final task author inputs changed after its one round reservation")
     candidates.verify_seal(parent, parent.seal)
+
+
+def initialization(candidates, data):
+    receipt = data.get("initialization")
+    return {**candidates.artifacts.json(receipt), "receipt": receipt} if receipt else None
+
+
+def require_merge_input(candidates, ref, data, frozen):
+    """Prove M and its new accepted baseline from private Git, before any writer."""
+    from .candidate_workspace import _shape
+    from .skill_candidates import verify_anchors
+    from .workspace import CandidateGit
+    merged = frozen["initialization"]
+    if data.get("initialization") != merged["receipt"]:
+        raise StateConflict("Final task candidate substituted its initialization receipt")
+    controller = CandidateGit(candidates.store.root.parent, Path(ref.source),
+                              candidates.store.root / "candidate-control" / ref.run / ref.id)
+    incoming = controller.entries(frozen["base"])
+    if (data["baseline"] != candidates.artifacts.json(ref.baseline)
+            or data["baseline"]["tree"] != controller.tree(frozen["base"])
+            or data["baseline"]["inherited"] != merged["inherited"]
+            or data["baseline"]["public"] != {name: value for name, value in incoming.items()
+                                                if name not in merged["inherited"]}):
+        raise StateConflict("Final plan candidate changed its true accepted Git baseline")
+
+    def shape(tree, inherited=()):
+        result = {}
+        for name, entry in controller.entries(tree).items():
+            if name in inherited:
+                continue
+            if entry["mode"] not in {"100644", "100755"}:
+                raise StateConflict("Final plan initialization contains unsupported source types")
+            raw = controller.blob(entry["oid"])
+            result[name] = {"kind": "file", "mode": 0o755 if entry["mode"] == "100755" else 0o644,
+                            "size": len(raw), "hash": digest(raw), "git_mode": entry["mode"]}
+            for parent in Path(name).parents:
+                if parent != Path("."):
+                    result.setdefault(parent.as_posix(), {"kind": "directory", "mode": 0o755})
+        return result
+
+    accepted = shape(frozen["base"], merged["inherited"])
+    expected = shape(merged["tree"])
+    initial = SourceSeal.model_validate(candidates.artifacts.json(data["input_seal"]))
+    for name in verify_anchors(candidates, ref, data):
+        expected.setdefault(name, {"kind": "directory", "mode": 0o755})
+    parent = CandidateRef.model_validate(frozen["candidate"])
+    parent_data = candidates.record(parent)
+    parent_seal = candidates.verify_seal(parent, parent.seal)
+    parent_anchors = verify_anchors(candidates, parent, parent_data)
+    if (any(entry["kind"] == "directory" and name not in expected and name not in parent_anchors
+            for name, entry in parent_seal.entries.items())
+            or _shape(data["baseline"]["accepted_entries"]) != accepted
+            or _shape(initial.entries) != expected or initial.predecessor != parent.seal):
+        raise StateConflict("Final plan initialization differs from its complete retained/accepted source inputs")
+    return initial
 
 
 def inherited_paths(candidates, ref, data, spec):
@@ -153,20 +316,22 @@ def inherited_paths(candidates, ref, data, spec):
     if (previous != frozen["guards"].get("workspace-candidate/" + parent.id)
             or data["baseline"] != candidates.artifacts.json(ref.baseline)
             or previous["baseline"] != candidates.artifacts.json(parent.baseline)
-            or data["baseline"]["accepted_entries"] != previous["baseline"]["accepted_entries"]
+            or not frozen.get("plan_advance") and data["baseline"]["accepted_entries"] != previous["baseline"]["accepted_entries"]
             or previous.get("acceptance") or previous.get("pending_derivation") or previous.get("pending_runtime")):
         raise StateConflict("Final task repair inherited a changed or unfinished final parent")
     candidates._require_generated_scope(parent, previous, parent_seal)
-    initial = SourceSeal.model_validate(candidates.artifacts.json(data["input_seal"]))
+    initial = (require_merge_input(candidates, ref, data, frozen) if frozen.get("plan_advance")
+               else SourceSeal.model_validate(candidates.artifacts.json(data["input_seal"])))
     current = candidates.verify_seal(ref, ref.seal)
-    accepted = previous["baseline"]["accepted_entries"]
-    if (initial.predecessor != parent.seal or initial.entries != parent_seal.entries
+    accepted = data["baseline"]["accepted_entries"]
+    if (initial.predecessor != parent.seal or not frozen.get("plan_advance") and initial.entries != parent_seal.entries
             or initial.delta != delta(accepted, initial.entries) or current.delta != delta(accepted, current.entries)):
         raise StateConflict("Final task repair initial files differ from its complete failed final seal")
     # The outer precheck still checks every author delta, type and mode. Only
     # exact unchanged parent deltas may cross the task's scope boundary here.
     return {row["path"] for row in parent_seal.delta
-            if current.entries.get(row["path"]) == parent_seal.entries.get(row["path"])}
+            if initial.entries.get(row["path"]) == parent_seal.entries.get(row["path"])
+            and current.entries.get(row["path"]) == parent_seal.entries.get(row["path"])}
 
 
 def require_acceptance(candidates, ref, data):
@@ -179,7 +344,8 @@ def require_acceptance(candidates, ref, data):
     if (not tasks or set(observations) != set(tasks) or pending.get("candidate") != ref.model_dump()
             or pending.get("spec") != spec.model_dump() or not pending.get("final")):
         raise StateConflict("Joint acceptance is missing a named task or final consumer")
-    require_author(candidates, spec, data["baseline"]["commit"], CandidateRef.model_validate(data["parent"]))
+    require_author(candidates, spec, data["baseline"]["commit"], CandidateRef.model_validate(data["parent"]),
+                   initialization=initialization(candidates, data))
     inherited_paths(candidates, ref, data, spec)
     for gate, field in (("formal_checks", "checks_ref"), ("implementation_review", "review_ref")):
         proof = candidates.artifacts.json(data.get("gates", {}).get(gate, {}))
@@ -284,7 +450,7 @@ async def resume(engine, rid, active, plan):
     consumer = key + "/candidate"
     pending = engine.store.get(rid, consumer)
     if pending is None:
-        original = frozen["guards"]["candidate/readme"]
+        original = frozen.get("documentation_input") or frozen["guards"]["candidate/readme"]
         task = next(task for task in plan.tasks if task.id == author["spec"]["task"])
         feedback = {"failure": active["failure"], "controller_recovery": active["decision"]}
         task_records = {}
@@ -316,6 +482,7 @@ async def resume(engine, rid, active, plan):
                 task_records[task_id] = current
         request = task_records[task.id]["request"]
         pending = {"version": 1, "output_protocol": "workspace-files-v1", "phase": "reserved",
+            **({"merge": frozen["initialization"]} if frozen.get("plan_advance") else {}),
             "spec": author["spec"], "parent": parent.model_dump(), "base": frozen["base"],
             "baseline_hash": frozen["baseline_hash"], "request": request,
             "authority_sources": frozen["authority_sources"], "origin_state": author["origin_state"],
@@ -332,6 +499,8 @@ async def resume(engine, rid, active, plan):
 
         def require_inputs(self, run, integration, value):
             child = CandidateRef.model_validate(value["candidate"]) if value.get("candidate") else None
+            if child and frozen.get("plan_advance"):
+                require_merge_input(self.candidates, child, self.candidates.record(child), frozen)
             handoff = child if child and self.candidates.record(child).get("handoff_receipt", {}).get("status") == "completed" else None
             require_inputs(engine, run, key, record, handoff=handoff)
             super().require_inputs(run, integration, value)
@@ -502,7 +671,8 @@ async def resume(engine, rid, active, plan):
             for name, observed in self.consumer_guards(run, value).items():
                 updates[name] = {"phase": "consumed", "observation": observed["observation"]}
             published = {**value, "phase": "published", "commit": commit, "publication_binding": binding}
-            updates.update({"candidate/readme": published, "develop/done": frozen["guards"]["develop/done"],
+            updates.update({"candidate/readme": published, "develop/done": sorted(
+                set(frozen["guards"]["develop/done"] or []) | set(author["affected"])),
                 "recovery/active": None, key: {**record, "phase": "published", "consumer": self.key, "commit": commit},
                 f"recovery/completed/{active['failure']['id']}/{active['attempt']}": {
                     **active, "phase": "completed", "joint_candidate": ref.model_dump(), "consumer": self.key}})
@@ -512,6 +682,7 @@ async def resume(engine, rid, active, plan):
     from .candidate_final_recovery import author_scope
     with author_scope():
         return await JointFinal(engine, key=consumer).execute(rid, Path(frozen["integration"]), plan,
-            deepcopy(frozen["guards"]["candidate/readme"]["request"]), parse_intake(engine.store.get(rid, "clarify")),
+            deepcopy((frozen.get("documentation_input") or frozen["guards"]["candidate/readme"])["request"]),
+            parse_intake(engine.store.get(rid, "clarify")),
             engine.store.get(rid, "clarify"), plan.mode == "verification_only", deliver=False,
             publication_guards=guards)

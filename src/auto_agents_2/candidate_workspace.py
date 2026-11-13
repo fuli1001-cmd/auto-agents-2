@@ -541,7 +541,7 @@ class CandidateWorkspace:
         skill_policy = policy_for(self, spec)
         if spec.purpose == "final_task_repair":
             from .final_task_repair import require_author
-            require_author(self, spec, commit, parent)
+            require_author(self, spec, commit, parent, initialization=initialization)
         development = None
         if edit_authority is not None:
             from .skill_development import require_authority
@@ -717,9 +717,12 @@ class CandidateWorkspace:
     def begin_write(self, ref, *, attempt):
         data = self.record(ref)
         if data["spec"]["purpose"] == "final_task_repair":
-            from .final_task_repair import require_author
+            from .final_task_repair import initialization, require_author, require_merge_input
             require_author(self, CandidateSpec.model_validate(data["spec"]), data["baseline"]["commit"],
-                           CandidateRef.model_validate(data["parent"]))
+                           CandidateRef.model_validate(data["parent"]), initialization=initialization(self, data))
+            if data["spec"]["contracts"].get("final_plan_transition"):
+                owner = self.store.get(ref.run, data["spec"]["contracts"]["final_task_repair"])
+                require_merge_input(self, ref, data, owner["input"])
         if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification"}:
             raise StateConflict("Controller delivery inspection cannot issue an author lease")
         if data["status"] != "PREPARED":
