@@ -10,16 +10,31 @@ from .skill_policy import SkillPolicyService
 from .util import digest
 
 
-def snapshot_entries(policy):
-    """The currently supported origin domain; no provider discovery is inferred."""
+def snapshot_entries(policy, origin=None):
+    """Merge complete package observations without inventing container modes."""
     entries = {}
+    root = Path(".agents/skills")
+    def add(name, entry):
+        previous = entries.get(name)
+        if previous is not None and _shape({name: previous}) != _shape({name: entry}):
+            raise StateConflict("skill_snapshot_overlapping_package_observations_disagree")
+        entries[name] = entry
     for package in policy.packages:
         path = Path(canonical(package.logical_path))
-        if path.parent.as_posix() != ".agents/skills" or path.name in entries:
+        if not path.is_relative_to(root) or path == root:
             raise StateConflict("skill_snapshot_origin_domain_unknown")
-        entries[path.name] = {"kind": "directory", "mode": package.root_identity[2]}
+        relative = path.relative_to(root)
+        for parent in reversed(relative.parents):
+            if parent == Path("."):
+                continue
+            logical = (root / parent).as_posix()
+            observed = (origin or {}).get("entry", {}).get("discovery", {}).get("entries", {}).get(logical)
+            if not observed or observed[2] != stat.S_IFDIR:
+                raise StateConflict("skill_snapshot_container_observation_missing")
+            add(parent.as_posix(), {"kind": "directory", "mode": observed[3]})
+        add(relative.as_posix(), {"kind": "directory", "mode": package.root_identity[2]})
         for name, entry in package.entries.items():
-            entries[path.name + "/" + canonical(name)] = entry
+            add(relative.as_posix() + "/" + canonical(name), entry)
     return entries
 
 
@@ -35,7 +50,7 @@ def require_snapshot(candidates, run, policy_ref, receipt):
         raise StateConflict("skill_snapshot_unowned")
     observed = collect(path, sensitive_paths=policy.sensitive_paths, admission_prefix=".agents/skills",
                        expected_root=value["root_identity"])
-    expected = _shape(snapshot_entries(policy))
+    expected = _shape(snapshot_entries(policy, candidates.artifacts.json(policy.origin_worktree_ref)))
     if _shape(observed) != expected or value["entries"] != expected:
         raise StateConflict("skill_snapshot_changed: retain evidence; no host refresh")
     return value
@@ -48,7 +63,7 @@ def materialize_snapshot(candidates, run, policy_ref):
     overwrites retained material or manufactures a provider capability receipt.
     """
     policy = SkillPolicyService(candidates.store).require_policy(run, policy_ref)
-    entries = snapshot_entries(policy)
+    entries = snapshot_entries(policy, candidates.artifacts.json(policy.origin_worktree_ref))
     key = "skills/snapshot/" + policy_ref["hash"]
     existing = candidates.store.get(run, key)
     if existing is not None:
@@ -78,9 +93,11 @@ def materialize_snapshot(candidates, run, policy_ref):
         target = path / canonical(name)
         with directory_fd(target.parent) as parent:
             if entry["kind"] == "directory":
-                os.mkdir(target.name, mode=entry["mode"], dir_fd=parent)
+                # Materialization is controller-owned. Restore original modes
+                # after children exist, including read-only package directories.
+                os.mkdir(target.name, mode=0o700, dir_fd=parent)
                 with directory_fd(target) as directory:
-                    os.fchmod(directory, entry["mode"])
+                    os.fchmod(directory, 0o700)
                 os.fsync(parent)
             elif entry["kind"] == "file":
                 if os.path.lexists(target):
@@ -88,6 +105,11 @@ def materialize_snapshot(candidates, run, policy_ref):
                 write_regular(parent, target.name, candidates.artifacts.bytes(entry["object"]), mode=entry["mode"])
             else:
                 raise StateConflict("skill_snapshot_unsupported_entry")
+    for name, entry in sorted(entries.items(), key=lambda row: -len(Path(row[0]).parts)):
+        if entry["kind"] == "directory":
+            with directory_fd(path / name) as directory:
+                os.fchmod(directory, entry["mode"])
+                os.fsync(directory)
     observed = collect(path, sensitive_paths=policy.sensitive_paths, admission_prefix=".agents/skills", expected_root=identity)
     if _shape(observed) != _shape(entries):
         raise StateConflict("skill_snapshot_materialization_changed")
