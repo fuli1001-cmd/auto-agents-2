@@ -101,17 +101,43 @@ def capture_task(engine, rid, task, plan, saved):
             or not saved.get("source_hash") or permit.get("source_hash") != saved["source_hash"]
             or tree_hash(work) != saved["source_hash"]):
         raise StateConflict("Legacy capture lost its exact unused source/plan/scope permit")
-    recording_keys = []
+    recording_keys, inspection = [], None
     if not legacy_json:
+        from .legacy_inspection import repair_admission
         from .recording_recovery import OWNER, task_record
-        recording = task_record(engine, rid, saved, task)
-        proof = permit.get("recording", {})
-        if not recording or not proof.get("observation") or not proof.get("diagnosis_permit"):
-            raise StateConflict("Historical source has neither a terminal JSON operation nor an exact completed recording admission")
-        recording_keys = [OWNER + task.id, proof["receipt"], proof["observation"], proof["diagnosis_permit"]]
+        inspection = repair_admission(engine, rid, task, plan, saved)
+        if inspection:
+            recording_keys = inspection["keys"]
+        else:
+            recording = task_record(engine, rid, saved, task)
+            proof = permit.get("recording", {})
+            if not recording or not proof.get("observation") or not proof.get("diagnosis_permit"):
+                raise StateConflict("Historical source has neither a terminal JSON operation nor an exact completed recording admission")
+            recording_keys = [OWNER + task.id, proof["receipt"], proof["observation"], proof["diagnosis_permit"]]
     # No inference from absent PIDs, and no process-record deletion as a side effect.
     if any((store.root / "processes").glob("*.json")):
         raise StateConflict("Legacy capture awaits explicit process cleanup reconciliation")
+    retained_source = None
+    if inspection:
+        old = Path(inspection["workspace"])
+        if any(path.name in GENERATED_DIRECTORIES for path in old.rglob("*")):
+            raise StateConflict("Historical inspection runtime material needs its owned-input reconciliation before capture")
+        marker = old / ".git"
+        info = marker.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096:
+            raise StateConflict("Historical inspected source Git marker changed")
+        marker_binding = {"identity": [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode), info.st_size],
+                          "hash": digest(read_regular(marker, 4096))}
+        root = [*directory_identity(old), stat.S_IMODE(old.stat().st_mode)]
+        entries = collect(old, engine.artifacts, sensitive_paths=engine.config.load().sensitive_paths,
+                          expected_root=root, legacy_git_marker=marker_binding)
+        if any(entry["kind"] not in {"file", "directory"}
+               or entry["mode"] not in ({0o755} if entry["kind"] == "directory" else {0o644, 0o755})
+               for entry in entries.values()):
+            raise StateConflict("Historical inspection source contains an unsupported type or mode")
+        if repair_admission(engine, rid, task, plan, saved) != inspection:
+            raise StateConflict("Historical inspection source changed during complete capture")
+        retained_source = {**inspection, "entries": entries, "root_identity": root, "git_marker": marker_binding}
     for path in work.rglob("*"):
         if path.name in GENERATED_DIRECTORIES:
             raise StateConflict("Legacy runtime material needs its owned-input reconciliation before capture")
@@ -153,13 +179,23 @@ def capture_task(engine, rid, task, plan, saved):
                for key, value in bindings.items()):
             raise StateConflict("Legacy operation or permit changed during capture")
     receipt = engine.artifacts.put({"version": 1, "kind": "unaccepted_legacy_task_source", "run": rid,
-        "origin_protocol": "legacy_json_operation" if legacy_json else "legacy_recording_admission",
+        "origin_protocol": "legacy_json_operation" if legacy_json else "legacy_inspection_repair" if inspection else "legacy_recording_admission",
+        **({"retained_source": retained_source} if retained_source else {}),
         "task": task.id, "origin": task.origin_id or task.id, "workspace": str(work), "source_hash": saved["source_hash"],
         "head": head, "root_identity": root, "git_marker": marker_binding,
         "task_hash": digest(task.model_dump()), "plan_hash": digest(plan.model_dump()), "permit": permit_key,
         "wire_bindings": bindings, "original_wires": {key: engine.artifacts.put(value, "legacy_operation_wire")
             for key, value in wires.items()}, "entries": entries}, "legacy_source_observation")
-    store.checkpoint(rid, "legacy-source-capture/" + receipt["hash"], {"version": 1, "receipt": receipt})
+    # The new candidate's initialization still consumes these exact directories.
+    # Terminal run state alone cannot retire their physical source bindings.
+    held = [str(work), *([retained_source["workspace"]] if retained_source else [])]
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        for path in held:
+            hold = "legacy-source/" + rid + "/" + receipt["hash"] + "/" + digest(path)
+            db.execute("INSERT OR IGNORE INTO resource_holds VALUES(?,?,?,?)",
+                       (hold, path, rid, "historical source initialization consumer"))
+        store._put(db, rid, "legacy-source-capture/" + receipt["hash"], {"version": 1, "receipt": receipt})
     return receipt
 
 
@@ -331,6 +367,14 @@ def require_initialization(candidates, spec, commit, initialization):
                 if wire is None or digest(wire) != expected:
                     raise StateConflict("Historical operation or dispatched permit changed before initialization")
         work = Path(captured["workspace"])
+        if captured.get("retained_source"):
+            retained = captured["retained_source"]
+            old = Path(retained["workspace"])
+            entries = collect(old, sensitive_paths=initialization["sensitive_paths"],
+                expected_root=retained["root_identity"], legacy_git_marker=retained["git_marker"])
+            if (_shape(entries) != _shape(retained["entries"]) or git(old, "rev-parse", "HEAD") != retained["head"]
+                    or tree_hash(old) != retained["source_hash"]):
+                raise StateConflict("Historical inspected source changed before direct-author continuation")
         observed = collect(work, sensitive_paths=initialization["sensitive_paths"],
             expected_root=captured["root_identity"], legacy_git_marker=captured["git_marker"])
         if _shape(observed) != _shape(captured["entries"]):

@@ -1,5 +1,4 @@
 import asyncio
-import json
 import sys
 from pathlib import Path
 
@@ -98,17 +97,19 @@ async def test_dependency_merge_recovers_after_git_before_sqlite_and_protects_us
     assert workflow.store.get(rid, "rounds/CHILD")["round"] == 1
 
 
-async def test_conflict_keeps_old_candidate_and_repairs_on_current_dependency_base(tmp_path):
+async def test_conflict_keeps_old_candidate_and_repairs_on_current_dependency_base(tmp_path, monkeypatch):
+    authored = []
     class Agent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "implement":
+                authored.append(str(workspace))
                 assert (workspace / "value.py").read_text() == "value = 20\n"
                 assert context["feedback"]["baseline_refresh"]["retained_candidate"]
-                retained = json.loads(Path(context["context_files"][0]).read_text())
+                retained = self.direct_engine.artifacts.json(context["feedback"]["baseline_refresh"]["retained_candidate"])
                 assert {row["path"]: row["content"] for row in retained["files"]}["value.py"] == "value = 10\n"
                 return ImplementationResult(summary="Preserve current base 20 plus retained increment 10", changes=[
                     Change(path="value.py", operation="replace", old_text="value = 20\n", content="value = 30\n")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     workflow, rid, task, plan, worker, incoming = setup_candidate(tmp_path, Agent(), conflict=True)
     workflow.store.checkpoint(rid, "plan", plan.model_dump())
@@ -117,14 +118,81 @@ async def test_conflict_keeps_old_candidate_and_repairs_on_current_dependency_ba
     assert caught.value.failure.kind == "integration"
     workflow.recovery.submit(rid, caught.value.failure)
     await workflow.recovery.resume(rid)
+    monkeypatch.setattr("auto_agents_2.engine.apply_prepared", lambda *a, **k: pytest.fail("new author used legacy application"))
     commit = await workflow._task(rid, task, incoming, plan, {"specification": {}})
     saved = workflow.store.get(rid, "develop/task/CHILD")
     assert Path(saved["workspace"]) != worker
     assert (worker / "value.py").read_text() == "value = 10\n"
     assert workflow.workspaces.is_ancestor(incoming, commit)
-    assert git(Path(saved["workspace"]), "show", "HEAD:value.py") == "value = 30"
-    assert workflow.store.get(rid, "rounds/CHILD")["round"] == 2
+    assert Path(saved["workspace"], "value.py").read_text() == "value = 30\n"
+    assert git(workflow.project, "show", commit + ":value.py") == "value = 30"
     assert saved["checks"][0]["exit_code"] == 0
+    assert saved["output_protocol"] == "workspace-files-v1" and authored == [saved["workspace"]]
+    assert workflow.store.get(rid, "rounds/CHILD")["round"] == 2
+    captured = workflow.artifacts.json(saved["baseline_initialization"]["observation"])
+    assert captured["origin_protocol"] == "legacy_inspection_repair"
+    assert captured["retained_source"]["workspace"] == str(worker)
+    with workflow.store.connect() as db:
+        held = workflow.resources.held_paths(db)
+    assert worker in held and Path(captured["workspace"]) in held
+    workflow.store.update(rid, status="CANCELLED")  # Terminal alone must not retire these consumers.
+    proposed = workflow.resources.collect(dry_run=True)["candidates"]
+    assert str(worker) not in proposed and captured["workspace"] not in proposed
+    assert (worker / "value.py").read_text() == "value = 10\n"
+
+
+@pytest.mark.parametrize("damage", ["inspection", "journal", "source", "permit", "after_capture", "runtime"])
+async def test_inspection_conflict_bridge_refuses_changed_provenance_without_author_or_budget(tmp_path, monkeypatch, damage):
+    from auto_agents_2 import legacy_source
+    agent = CodingAgent()
+    workflow, rid, task, plan, worker, incoming = setup_candidate(tmp_path, agent, conflict=True)
+    with pytest.raises(RecoveryNeeded) as caught:
+        await workflow._task(rid, task, incoming, plan, {"specification": {}})
+    workflow.recovery.submit(rid, caught.value.failure)
+    await workflow.recovery.resume(rid)
+    saved = workflow.store.get(rid, "develop/task/CHILD")
+    before_calls = list(agent.calls)
+    before_rounds = workflow.store.get(rid, "rounds/CHILD")
+    before_state = workflow.store.get(rid, "task_state/CHILD")
+    if damage == "inspection":
+        key = saved["legacy_inspection"]
+        value = workflow.store.get(rid, key)
+        workflow.store.checkpoint(rid, key, {**value, "source_hash": "changed"})
+    elif damage == "journal":
+        with workflow.store.connect() as db:
+            rows = workflow.store.checkpoint_rows_db(db, rid, prefix="recovery/task-baselines/CHILD/")
+        key, value = rows[0]
+        workflow.store.checkpoint(rid, key, {**value, "repair_workspace": str(worker)})
+    elif damage == "source":
+        (worker / "value.py").write_text("preserve user correction\n")
+    elif damage == "runtime":
+        (worker / "node_modules").mkdir()
+        (worker / "node_modules/owned-runtime.txt").write_text("retain unknown runtime ownership")
+    elif damage == "permit":
+        key = saved["recovery_permit"]
+        value = workflow.store.get(rid, key)
+        workflow.store.checkpoint(rid, key, {**value, "phase": "completed"})
+    else:
+        initialize = legacy_source.task_initialization
+        def drift(*args, **kwargs):
+            result = initialize(*args, **kwargs)
+            (worker / "new/nested/empty").mkdir(parents=True)
+            return result
+        monkeypatch.setattr(legacy_source, "task_initialization", drift)
+    with pytest.raises(AA2Error):
+        await workflow._task(rid, task, incoming, plan, {"specification": {}})
+    assert agent.calls == before_calls
+    assert workflow.store.get(rid, "rounds/CHILD") == before_rounds
+    assert workflow.store.get(rid, "task_state/CHILD") == before_state
+    assert workflow.store.get(rid, "develop/task/CHILD") == saved
+    with workflow.store.connect() as db:
+        assert not workflow.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/")
+    if damage == "after_capture":
+        assert (worker / "new/nested/empty").is_dir()
+    if damage == "source":
+        assert (worker / "value.py").read_text() == "preserve user correction\n"
+    if damage == "runtime":
+        assert (worker / "node_modules/owned-runtime.txt").read_text() == "retain unknown runtime ownership"
 
 
 @pytest.mark.parametrize("user_edit", [False, True])

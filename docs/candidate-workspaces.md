@@ -52,6 +52,16 @@ bindings are rechecked before the writer. The successor still requires normal
 scope/protection checks, same-source environment and tests, independent review
 and private Git acceptance. Private merge completion is not task acceptance.
 
+A historical no-author inspection may also reach an existing conflict journal
+and a newly authorized scoped repair. That continuation requires the original
+owned inspection receipt, unchanged task/plan, exact retained and repair worktree
+bindings, conflict snapshot/ref, and current unused repair permit. It archives the
+complete retained source separately from the repair input; the old feedback is
+history, not a JSON application request. Runtime materials with unknown ownership
+remain blocked. Both original directories receive consumer holds, and their
+identities and complete source observations are checked before the new writer.
+Absence of a protocol field alone never selects this bridge.
+
 Implemented components:
 
 - `candidate_workspace`: owned source directories, durable writer reservations,

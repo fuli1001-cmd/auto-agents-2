@@ -39,8 +39,25 @@ def author_input(engine, rid, task, saved, feedback, *, capture):
     if record is None:
         result["baseline_journal"] = {"status": "unavailable", "checkpoint": key}
         return result
+    workspace = saved.get("workspace")
+    initialization = saved.get("baseline_initialization", {})
+    if workspace not in {record.get("workspace"), record.get("repair_workspace")} and initialization.get("kind") == "legacy_source_initialization":
+        observation = initialization.get("observation", {})
+        captured = engine.artifacts.json(observation)
+        owner = "legacy-source-initialization/" + observation["hash"]
+        if initialization.get("version") == 2:
+            owner += "/" + initialization["incoming"]
+        with engine.store.connect() as db:
+            wire = engine.store.checkpoint_wire_bytes_db(db, rid, key)
+        if (engine.store.get(rid, owner, {}).get("receipt") != initialization.get("receipt")
+                or engine.artifacts.json(initialization["receipt"]) != {k: v for k, v in initialization.items() if k != "receipt"}
+                or captured.get("task_hash") != digest(task.model_dump())
+                or captured.get("retained_source", {}).get("journal") != key
+                or wire is None or captured.get("wire_bindings", {}).get(key) != digest(wire)):
+            raise StateConflict("Direct author feedback lost its exact historical initialization/journal binding")
+        workspace = captured["workspace"]
     if (record.get("recovery_ref") != ref or record.get("base") != refresh.get("incoming_base")
-            or saved.get("workspace") not in {record.get("workspace"), record.get("repair_workspace")}):
+            or workspace not in {record.get("workspace"), record.get("repair_workspace")}):
         raise StateConflict("Author feedback baseline journal does not match its task workspace and dependency input")
     # No recursive previous_task/candidate prose or unselected private paths.
     journal = {name: copy.deepcopy(record[name]) for name in

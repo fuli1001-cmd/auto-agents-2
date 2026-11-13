@@ -7,6 +7,51 @@ from .util import digest
 from .workspace import git, tree_hash
 
 
+def repair_admission(engine, rid, task, plan, saved):
+    """Recognize only the owned inspection -> conflict -> scoped repair chain."""
+    marker = saved.get("legacy_inspection")
+    if not marker:
+        return None
+    store = engine.store
+    receipt = store.get(rid, marker, {})
+    if receipt.get("version") != 1 or marker != "legacy-inspection/" + digest(receipt):
+        raise StateConflict("Historical repair lost its owned inspection receipt")
+    original = engine.artifacts.json(receipt["original"])
+    binding = receipt["binding"]
+    old = Path(binding["workspace"])
+    common = Path(git(old, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    expected = Path(git(engine.project, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    if common.resolve() != expected.resolve() or Path(git(old, "rev-parse", "--show-toplevel")) != old:
+        raise StateConflict("Historical inspection repair source lost controller Git ownership")
+    refresh = saved.get("feedback", {}).get("baseline_refresh", {})
+    incoming = refresh.get("incoming_base")
+    key = f"recovery/task-baselines/{task.id}/" + digest([str(old), incoming])[:16]
+    journal = store.get(rid, key, {})
+    previous = journal.get("previous_task", {})
+    retained = engine.artifacts.json(journal["retained_candidate"]) if journal.get("retained_candidate") else {}
+    if (saved.get("phase") != "rejected" or original.get("phase") != "reverify"
+            or original.get("implementation") or original.get("patch") is not None or original.get("recovery_permit")
+            or binding.get("task") != digest(task.model_dump()) or binding.get("plan") != digest(plan.model_dump())
+            or original.get("workspace") != str(old) or receipt.get("source_hash") != original.get("source_hash")
+            or old != old.resolve() or not old.is_relative_to(store.root / "worktrees" / rid)
+            or [old.stat().st_dev, old.stat().st_ino] != binding.get("root")
+            or journal.get("version") != 1 or journal.get("phase") != "repair"
+            or journal.get("workspace") != str(old) or journal.get("repair_workspace") != saved.get("workspace")
+            or journal.get("base") != incoming or previous.get("legacy_inspection") != marker
+            or {k: v for k, v in previous.items() if k != "legacy_inspection"} != original
+            or journal.get("source_hash") != receipt["source_hash"] or tree_hash(old) != receipt["source_hash"]
+            or git(old, "rev-parse", "HEAD") != journal.get("snapshot")
+            or git(engine.project, "rev-parse", journal.get("recovery_ref", "")) != journal.get("snapshot")
+            or refresh.get("recovery_ref") != journal.get("recovery_ref")
+            or refresh.get("retained_candidate") != journal.get("retained_candidate")
+            or retained.get("snapshot") != journal.get("snapshot")
+            or git(Path(saved["workspace"]), "rev-parse", "HEAD") != incoming):
+        raise StateConflict("Historical inspection repair source, scope or baseline journal changed")
+    return {"keys": [marker, key], "workspace": str(old), "root": binding["root"],
+            "head": journal["snapshot"], "source_hash": receipt["source_hash"],
+            "inspection": marker, "journal": key, "retained_candidate": journal["retained_candidate"]}
+
+
 def admit(engine, rid, task, plan, saved, base):
     marker = saved.get("legacy_inspection")
     if not marker and (saved.get("phase") != "reverify" or saved.get("implementation")
