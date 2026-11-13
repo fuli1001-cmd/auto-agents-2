@@ -133,11 +133,13 @@ async def test_managed_projection_freezes_every_repo_root_and_keeps_siblings_wri
     runner, _, _, policy, env, _ = projection((service, ref, source.project), "author")
     policy = policy.model_copy(update={"version": 2, "run": ref.run, "access_hash": digest(access.model_dump()),
         "stage": spec.stage, "purpose": access.purpose, "operation": spec.operation + "/workspace/1",
+        "native_identity": value["invocation"]["native_identity"],
         "skill_projection": receipt, "mounts": [*policy.mounts, *[ProviderMount(**row) for row in value["mounts"]]]})
     script = '''
 from pathlib import Path
 import sys
 root = Path(sys.argv[1])
+assert Path.cwd() == root/'app/sub'
 for name in sys.argv[2:]:
     skill_root = root/name
     assert skill_root.is_dir()
@@ -152,9 +154,10 @@ assert (root/'app/sub/.agents/skills/demo/SKILL.md').read_text() == '# app/sub d
 assert (root/'app/.agents/skills/demo/SKILL.md').read_text() == '# app distinct same-name skill\\n'
 assert (root/'.agents/skills/demo/SKILL.md').read_text() == '# Existing fixture skill\\n'
 '''
+    cwd = Path(ref.source) / "app/sub"
     command = runner.provider_command([str(Path(sys.executable).resolve()), "-c", script, ref.source,
-                                       *dict.fromkeys(roots)], Path(ref.source), policy)
-    process = await spawn_managed(command, Path(ref.source), env, runner.root,
+                                       *dict.fromkeys(roots)], cwd, policy)
+    process = await spawn_managed(command, cwd, env, runner.root,
                                   [Path(row.source) for row in policy.mounts])
     try:
         _, stderr = await process.communicate()
@@ -167,3 +170,40 @@ assert (root/'.agents/skills/demo/SKILL.md').read_text() == '# Existing fixture 
         assert not (Path(ref.source) / root / "demo").exists()  # F never imported into C.
         assert (Path(ref.source) / root).parent.joinpath("ordinary.txt").read_text() == "ordinary candidate sibling"
     service.precheck(stopped(service, access))
+
+
+@pytest.mark.parametrize("drift", ["cwd", "native", "kind", "public_git", "additional_dir"])
+def test_frozen_repo_invocation_drift_blocks_command_before_launch(source, drift):
+    from test_provider_permissions import projection
+
+    from auto_agents_2.provider_permissions import ProviderMount
+
+    service, spec, ref, _ = bound_candidate(source)
+    access = service.begin_write(ref, attempt="fixture-attempt")
+    receipt = prepare_projection(service, access)
+    value = service.artifacts.json(receipt)
+    runner, _, _, policy, _, _ = projection((service, ref, source.project), "author")
+    policy = policy.model_copy(update={"version": 2, "run": ref.run, "access_hash": digest(access.model_dump()),
+        "stage": spec.stage, "purpose": access.purpose, "operation": spec.operation + "/workspace/1",
+        "native_identity": value["invocation"]["native_identity"], "skill_projection": receipt,
+        "mounts": [*policy.mounts, *[ProviderMount(**row) for row in value["mounts"]]]})
+    cwd = Path(value["invocation"]["cwd"])
+    if drift == "cwd":
+        cwd = cwd.parent
+    elif drift == "native":
+        policy = policy.model_copy(update={"native_identity": {"core_sha256": "changed"}})
+    elif drift == "kind":
+        policy = policy.model_copy(update={"kind": "antigravity"})
+    elif drift == "public_git":
+        path = Path(ref.source).parent / "public-git"
+        path.rename(path.with_name("retained-public-git"))
+        path.mkdir()
+    else:
+        path = Path(ref.source) / "extra"
+        path.rename(path.with_name("retained-extra"))
+        path.mkdir()
+    with pytest.raises(AA2Error):
+        runner.provider_command([str(Path(sys.executable).resolve()), "-c", "raise AssertionError('not launched')"], cwd, policy)
+    assert not list((runner.root / "processes").glob("*.json"))
+    assert service.record(ref)["status"] == "WRITING"
+    assert source.store.get(source.run, "rounds/T1") == {"round": 7}

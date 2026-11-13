@@ -567,8 +567,13 @@ writes are refused. Snapshot materialization never rereads the live host.
 This repo-only primitive does not qualify user, administrator, native-home,
 plugin or Antigravity alias/manifest domains. Roots nested inside another frozen
 discovery root remain explicitly blocked pending a qualified mount topology.
-Invocation layout binding and native precedence still require end-to-end dispatch
-integration; these projection tests are not installed-native discovery evidence.
+For an explicitly frozen repo layout, the projection now binds the actual
+candidate cwd, additional-directory identities, public Git root, adapter and
+native identity. Command construction rechecks those bindings before launch;
+the source mount remains the exact candidate root even for a nested cwd.
+Normal native argument compilation, all other domains and native precedence still
+require end-to-end dispatch integration. These projection tests are not
+installed-native discovery evidence.
 
 This is an incomplete implementation milestone. Complete provider discovery,
 native restrictions on mapped paths, normal provider

@@ -135,7 +135,19 @@ def materialize_snapshot(candidates, run, policy_ref, *, root_relative=".agents/
     return receipt
 
 
-def _projection(candidates, access, snapshot):
+def _repo_invocation(candidates, access, policy_ref):
+    policy = SkillPolicyService(candidates.store).require_policy(access.candidate.run, policy_ref)
+    origin = candidates.artifacts.json(policy.origin_worktree_ref)
+    layout = origin.get("entry", {}).get("repo_domain", {}).get("layout")
+    if layout is None:
+        return None
+    root = Path(access.candidate.source)
+    return {"cwd": str(root / layout["cwd"]), "repo_root": str(root),
+            "additional_dirs": [str(root / name) for name in layout["additional_dirs"]],
+            "native_identity": layout["native_identity"], "adapter": layout["adapter"]}
+
+
+def _projection(candidates, access, snapshot, repo_domain=None):
     from .skill_candidates import require_binding, verify_anchors
     from .skill_development import invocation_entries
     ref = access.candidate
@@ -145,6 +157,12 @@ def _projection(candidates, access, snapshot):
     binding = require_binding(candidates, ref, data)
     if binding is None:
         raise StateConflict("skill_projection_requires_run_policy")
+    invocation = _repo_invocation(candidates, access, data["skill_policy_ref"])
+    if invocation is not None:
+        from .skill_repo_domain import require
+        require(candidates, access, repo_domain, **invocation)
+    elif repo_domain is not None:
+        raise StateConflict("skill_projection_unbound_repo_domain")
     entries = invocation_entries(candidates, access)
     role = "author" if access.mode == "candidate_write" else "read_only"
     anchors = verify_anchors(candidates, ref, data)
@@ -169,10 +187,13 @@ def _projection(candidates, access, snapshot):
                        "permission": "read", "purpose": "skill_snapshot"})
     mounts.extend({"source": str(source / row["path"]), "target": row["alias"],
                    "permission": row["permission"], "purpose": "skill_source"} for row in entries)
-    return {"version": 1, "run": ref.run, "role": role, "candidate": ref.model_dump(),
+    value = {"version": 1, "run": ref.run, "role": role, "candidate": ref.model_dump(),
             "binding": data["skill_binding"], "policy": data["skill_policy_ref"], "access": access.model_dump(),
             "snapshot": snapshot, "mounts": mounts, "entries": entries,
             "qualification": "local_origin_projection_only"}
+    if invocation is not None:
+        value.update(invocation=invocation, repo_domain=repo_domain)
+    return value
 
 
 def prepare_projection(candidates, access):
@@ -190,7 +211,12 @@ def prepare_projection(candidates, access):
                 if roots == [".agents/skills"] else {"roots": [
                     {"root": root, "snapshot": materialize_snapshot(candidates, ref.run, data["skill_policy_ref"], root_relative=root)}
                     for root in roots]})
-    value = _projection(candidates, access, snapshot)
+    invocation = _repo_invocation(candidates, access, data["skill_policy_ref"])
+    repo_domain = None
+    if invocation is not None:
+        from .skill_repo_domain import bind
+        repo_domain = bind(candidates, access, **invocation)
+    value = _projection(candidates, access, snapshot, repo_domain)
     key = "skills/projection/" + digest([value["access"], snapshot])
     receipt = candidates.artifacts.put(value, "skill_projection")
     with candidates.store.connect() as db:
@@ -205,7 +231,7 @@ def prepare_projection(candidates, access):
     return receipt
 
 
-def require_projection(candidates, policy, source):
+def require_projection(candidates, policy, source, *, cwd=None):
     from .candidate_workspace import WorkspaceAccess
     from .provider_permissions import invocation_role
     value = candidates.artifacts.json(policy.skill_projection)
@@ -216,6 +242,13 @@ def require_projection(candidates, policy, source):
             or access.candidate.source != str(source) or access.candidate.run != policy.run):
         raise StateConflict("skill_projection_invocation_binding_changed")
     role = invocation_role(policy.stage, access, candidates, run=policy.run, operation=policy.operation, attempt=policy.attempt)
-    if role != policy.role or value != _projection(candidates, access, value["snapshot"]):
+    invocation = value.get("invocation")
+    if invocation is not None:
+        if (policy.kind != "codex" or policy.native_identity != invocation["native_identity"]
+                or str(cwd or source) != invocation["cwd"]):
+            raise StateConflict("skill_projection_native_or_cwd_changed")
+    elif Path(cwd or source) != Path(source):
+        raise StateConflict("skill_projection_unbound_invocation_cwd")
+    if role != policy.role or value != _projection(candidates, access, value["snapshot"], value.get("repo_domain")):
         raise StateConflict("skill_projection_role_or_source_changed")
     return value["mounts"]
