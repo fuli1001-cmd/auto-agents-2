@@ -71,7 +71,7 @@ async def test_exact_saved_author_result_is_consumed_without_new_native_admissio
 
 def test_codex_skill_layer_preserves_candidate_cwd_and_exact_frozen_vs_source_permissions(source):
     _, ref, _, _, policy, _, frozen = projected(source, "development")
-    native = {"sandbox_mode": "workspace-write", "approval_policy": "on-request"}
+    native = {"sandbox_mode": "workspace-write", "approval_policy": "on-request", "features": {"plugins": False}}
     policy.native_identity["cli_version"] = "0.167.0"
     policy.constraints_hash = digest(native)
     policy.tool_environment_hash = digest({})
@@ -82,7 +82,7 @@ def test_codex_skill_layer_preserves_candidate_cwd_and_exact_frozen_vs_source_pe
     assert filesystem[ref.source + "/.agents/skills"] == "read"
     assert filesystem[frozen["entries"][0]["alias"]] == "write"
     assert layer["projects"] == {ref.source: {"trust_level": "untrusted"}}
-    assert native == {"sandbox_mode": "workspace-write", "approval_policy": "on-request"}
+    assert native == {"sandbox_mode": "workspace-write", "approval_policy": "on-request", "features": {"plugins": False}}
 
 
 @pytest.mark.parametrize("constraint", ["deny", "ask"])

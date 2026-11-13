@@ -666,6 +666,13 @@ the installed CLI's marker behavior, discovery closure or tool restrictions.
 Normal qualified provider dispatch remains incomplete. These content, CAS and
 kernel tests grant no provider capability.
 
+The Codex permission compiler must not disable enabled plugins or plugin-provided
+skills to simplify qualification. Enabled or unknown plugin state remains blocked.
+An explicitly already-disabled input can be compiled as that bounded shape, but
+the actual effective setting across all invocation layers still needs native
+proof. Configuration reload summaries are not an immutable exec snapshot, and
+no persistent host setting is changed by the compiler.
+
 This is an incomplete implementation milestone. Complete provider discovery,
 native restrictions on mapped paths, normal provider
 permission dispatch and resource retirement still require integration and capability

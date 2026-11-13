@@ -242,6 +242,7 @@ def test_codex_private_layer_disables_external_tools_without_changing_global_set
     import copy
     _, _, scratch, p, _, _ = projection(candidate, 'author')
     native = {'sandbox_mode': 'workspace-write', 'approval_policy': 'on-request',
+        'features': {'plugins': False},  # Explicit synthetic already-disabled input, not native qualification.
         'mcp_servers': {'weixin-articles': {'enabled': True, 'command': 'EXAMPLE_UNUSED_TOOL'}},
         'model': 'gpt-6-astra', 'model_reasoning_effort': 'high'}
     original = copy.deepcopy(native)
@@ -264,6 +265,20 @@ def test_codex_private_layer_disables_external_tools_without_changing_global_set
     assert filesystem[root + '/.codex'] == filesystem[root + '/.agents'] == 'write'
     assert result['projects'] == {root: {'trust_level': 'untrusted'}}
     assert not any(key in result['permissions']['aa2-invocation']['filesystem'] for key in (':root', '/'))
+
+
+@pytest.mark.parametrize('effective_features', [None, {}, {'plugins': True}, {'plugins': True, 'remote_plugin': True}])
+def test_codex_plugin_enabled_or_unknown_is_not_forced_off(effective_features):
+    import copy
+    native = {'sandbox_mode': 'workspace-write', 'approval_policy': 'on-request'}
+    if effective_features is not None:
+        native['features'] = effective_features
+    original = copy.deepcopy(native)
+    p = policy(constraints_hash=digest(native), native_identity={'cli_version': '0.167.0'},
+               mounts=[ProviderMount(source='/EXAMPLE_CANDIDATE', target='/EXAMPLE_CANDIDATE', permission='write', purpose='source')])
+    with pytest.raises(PolicyViolation, match='existing plugins and skills must not be disabled'):
+        CodexTransport().policy_layer(native, p, {})
+    assert native == original
 
 
 @pytest.mark.parametrize('constraint', [{'sandbox_mode': 'read-only'}, {'approval_policy': 'untrusted'},

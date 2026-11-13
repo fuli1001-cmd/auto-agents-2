@@ -150,7 +150,11 @@ class CodexTransport:
         if (not isinstance(features, dict) or set(features) - set(disabled)
                 or any(type(value) is not bool for value in features.values())):
             raise PolicyViolation('Codex native feature configuration requires explicit capability classification')
-        result['features'] = {**native.get('features', {}), **dict.fromkeys(disabled, False)}
+        if features.get('plugins') is not False:
+            raise PolicyViolation('Codex enabled or unknown plugin state remains unqualified; existing plugins and skills must not be disabled for admission')
+        # False must already be an input of this selected shape. Native effective
+        # resolution still needs independent proof; this compiler cannot create it.
+        result['features'] = {**features, **dict.fromkeys((name for name in disabled if name != 'plugins'), False)}
         # This narrows host discovery only. Observed repo skills can still be
         # discovered, so dynamic_configuration remains an independent failed/
         # unknown capability until the native runtime boundary is demonstrated.
