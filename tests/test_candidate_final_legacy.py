@@ -57,12 +57,21 @@ async def test_persisted_legacy_readme_never_dispatches_a_new_json_author(tmp_pa
     monkeypatch.setattr(engine_module, "apply_prepared", historical_only)
     requirements = tmp_path / "requirements.md"
     requirements.write_text("Add two numbers")
+    # A real older admission already has its committed baseline and no run skill
+    # policy. Do not manufacture legacy delivery inside a newly frozen v3 run,
+    # or delete that new run's policy to make it look historical.
+    rid = workflow.store.admit(str(requirements), workflow.config.load().model_dump(mode="json"),
+                              original_project=project)["id"]
+    base = workflow.workspaces.committed_baseline(rid, "main")
+    workflow.store.checkpoint(rid, "baseline", base)
+    workflow.store.update(rid, target_branch="main")
+    assert workflow.store.get(rid, "skills/policy") is None
     if damage:
         with pytest.raises(HumanIntervention):
-            await workflow.start(str(requirements))
+            await workflow.start(run_id=rid)
         assert not applied and not (project / "README.md").exists()
     else:
-        result = await workflow.start(str(requirements))
+        result = await workflow.start(run_id=rid)
         assert result["status"] == "SUCCEEDED" and len(applied) == 1
         assert (project / "README.md").read_text().startswith("# Historical user guide\n")
         assert preserved == [result["id"]]

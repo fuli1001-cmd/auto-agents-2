@@ -813,8 +813,8 @@ Controlled tests cover the single-task path, original-source preservation, sever
 check/review/Git/Store interruptions, four refusal paths and evidence/consumer
 substitution. Normal task request, history, verification and preview material
 construction is shared with the ordinary task path. This remains an incomplete
-migration milestone: affected-descendant production coverage, remaining refusal
-and interruption cases, and multiple selected writers still require completion.
+migration milestone: remaining late-drift and preview cases, broader compatibility,
+and multiple selected writers still require completion.
 Multiple selected writers currently remain explicitly blocked. These fixtures do
 not qualify either native provider or complete resource retirement.
 

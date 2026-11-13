@@ -1931,7 +1931,7 @@ class WorkflowEngine:
         self.resources.register(work, "worktree", rid)
         if self.store.get(rid, "plan_revision/pending-handoff") and not stop_after:
             materialize_plan(self.store, rid, work, parse_plan(self.store.get(rid, "plan")))
-        reuse = self.store.get(rid, "candidate/readme", {})
+        reuse = self.store.get(rid, "candidate/readme") or {}
         if reuse.get("spec", {}).get("purpose") == "reuse_verification" and not stop_after:
             return await self._finish_no_changes(rid, work, reuse["input"]["coverage_evidence"])
         source_hash = tree_hash(work)
