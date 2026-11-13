@@ -10,7 +10,7 @@ from test_workflow import engine
 from auto_agents_2.engine import Replan
 from auto_agents_2.errors import RecoveryPathExhausted
 from auto_agents_2.faults import StateConflict
-from auto_agents_2.models import Change, ImplementationResult, PlanResult, ReviewResult
+from auto_agents_2.models import Change, ImplementationResult, ReviewResult
 from auto_agents_2.recovery_policy import ActionPermit
 from auto_agents_2.review_authority import InvalidAuthorityReview, validate_review
 from auto_agents_2.util import digest
@@ -333,7 +333,6 @@ async def test_completed_task_is_reverified_without_another_implementation_round
 @pytest.mark.parametrize("bad", [None, "partial", "missing_task_input", "other_call", "task_changed", "repair_grant"])
 async def test_legacy_first_candidate_reassessed_without_reauthoring_or_new_round(tmp_path, monkeypatch, bad):
     import asyncio
-    from pathlib import Path
 
     from auto_agents_2.context_plan import ContextPlanner
     from auto_agents_2.workspace import apply_prepared
@@ -343,30 +342,52 @@ async def test_legacy_first_candidate_reassessed_without_reauthoring_or_new_roun
     request = tmp_path / "request.md"
     request.write_text("Add two numbers")
     workflow = engine(project, SourceAgent(invalid_review=True))
-    def stop(work, patch):
-        if any(item["path"] == "calc.py" for item in patch):
-            raise asyncio.CancelledError()
-        return apply_prepared(work, patch)
+    captured = {}
+    async def stop(rid, task, base, plan, context):
+        captured.update(task=task, base=base, context=context)
+        raise asyncio.CancelledError()
     with monkeypatch.context() as changed:
-        changed.setattr("auto_agents_2.engine.apply_prepared", stop)
+        changed.setattr(workflow, "_task", stop)
         with pytest.raises(asyncio.CancelledError):
             await workflow.start(str(request))
     rid = workflow.store.current()["id"]
     key = "develop/task/T1"
-    saved = workflow.store.get(rid, key)
+    task = captured["task"]
+    work = workflow.workspaces.allocate(rid, "T1-p0", captured["base"])
+    # A genuine old operation, before any v1 task writer was reserved. Its JSON
+    # proposal and prepared preimage are durable historical input, not metadata
+    # stripped from a newly authored candidate.
+    proposal = ImplementationResult(summary="Historical first implementation", changes=[
+        Change(path="calc.py", content="def add(a, b):\n    return a + b\n"),
+        Change(path="tests/test_calc.py", content="from calc import add\ndef test_sum(): assert add(2, 3) == 5\n")])
+    source = tree_hash(work)
+    saved = {"phase": "implementing", "workspace": str(work), "source_hash": source,
+             "implementation": proposal.model_dump(),
+             "patch": prepare_changes(work, proposal.changes, task.allowed_paths, protected=False)}
+    original_task = {**captured["context"], "task": task.model_dump(),
+                     "verification_contract": workflow._verification_contract(task.checks)}
+    from auto_agents_2.evidence import invocation_identity
+    call = {"identity": invocation_identity("implement", original_task, ImplementationResult,
+                work, workflow.config.load(), source), "result": proposal.model_dump()}
+    workflow.store.checkpoints(rid, {key: saved, "invocation/" + key: call,
+        "rounds/T1": {"round": 1, "stalled": 0, "failure": ""},
+        "task_state/T1": {"version": 1, "revision": 1, "implementation": "in_progress", "evidence": "absent"}})
     rounds = workflow.store.get(rid, "rounds/T1")
-    work = Path(saved["workspace"])
-    original_task = next(ctx for stage, ctx in workflow.agent.views if stage == "implement")
-    call = workflow.store.get(rid, "invocation/" + key)
-    # Scenario agents bypass ProviderRouter; freeze their ACTUAL author input
-    # through the same production projector and exact invocation identity.
+    assert not any(stage == "implement" for stage, _ in workflow.agent.views)
+    with workflow.store.connect() as db:
+        assert not any(row.get("spec", {}).get("task") == task.id for _, row in
+            workflow.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/"))
+    # Freeze this historical operation's declared original controller input
+    # through the production projector and its exact invocation identity.
     prepared = ContextPlanner(workflow.artifacts).prepare("implement", original_task, work, key, run_id=rid)
     ref = workflow.artifacts.put(prepared.record(), "prepared_context")
     if bad != "missing_task_input":
         identity = "another-call" if bad == "other_call" else call["identity"]
         workflow.store.checkpoint(rid, "presentation/" + key + "/" + identity,
                                   {"identity": identity, "artifact": ref})
-    saved.pop("authority_sources")
+    with workflow.store.connect() as db:
+        original_wire = workflow.store.checkpoint_wire_bytes_db(db, rid, "invocation/" + key)
+    saved.pop("authority_sources", None)
     saved.pop("protected_review", None)
     saved.pop("protected_patch_hash", None)
     if bad == "partial":
@@ -375,7 +396,8 @@ async def test_legacy_first_candidate_reassessed_without_reauthoring_or_new_roun
         saved["recovery_permit"] = "old-unproven-repair"
     workflow.store.checkpoint(rid, key, saved)
     plan_value = workflow.store.get(rid, "plan")
-    task = PlanResult.model_validate(plan_value).tasks[0]
+    from auto_agents_2.models import parse_plan
+    task = parse_plan(plan_value).tasks[0]
     if bad == "task_changed":
         task.acceptance.append("Another constraint with the same task id")
         plan_value["tasks"][0] = task.model_dump()
@@ -393,3 +415,5 @@ async def test_legacy_first_candidate_reassessed_without_reauthoring_or_new_roun
         assert not any(stage == "implement" for stage, _ in workflow.agent.views[calls:])
         assert any(ctx.get("review_kind") == "test_changes" for _, ctx in workflow.agent.views[calls:])
     assert workflow.store.get(rid, "rounds/T1") == rounds
+    with workflow.store.connect() as db:
+        assert workflow.store.checkpoint_wire_bytes_db(db, rid, "invocation/" + key) == original_wire
