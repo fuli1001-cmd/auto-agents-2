@@ -161,7 +161,8 @@ async def test_old_pending_diagnosis_answer_is_preserved_then_new_call_can_targe
     assert workflow.store.get(rid, "verify/identity") is None
 
 
-async def test_real_final_review_repair_reexecutes_checks_and_waits_for_new_acceptance(tmp_path):
+@pytest.mark.parametrize("boundary", [None, "reservation", "source", "permit", "budget", "answers", "baseline"])
+async def test_real_final_review_repair_reexecutes_checks_and_waits_for_new_acceptance(tmp_path, monkeypatch, boundary):
     from test_workflow import CodingAgent, engine
 
     from auto_agents_2.models import Change, Finding, ImplementationResult
@@ -171,7 +172,7 @@ async def test_real_final_review_repair_reexecutes_checks_and_waits_for_new_acce
         final_reviews = 0
         protection_reviews = 0
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "implement":
                 self.implementations += 1
                 return ImplementationResult(summary="addition candidate", changes=[
@@ -199,7 +200,7 @@ async def test_real_final_review_repair_reexecutes_checks_and_waits_for_new_acce
                 return authority_review(context, approved=True, summary="New checks and source resolve the final finding")
             if context.get("review_kind") == "test_changes":
                 self.protection_reviews += 1
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     project = tmp_path/"project"
     project.mkdir()
@@ -207,6 +208,56 @@ async def test_real_final_review_repair_reexecutes_checks_and_waits_for_new_acce
     requirements.write_text("Add two numbers")
     agent = FinalAgent()
     workflow = engine(project, agent)
+    if boundary is not None:
+        from pathlib import Path
+
+        from auto_agents_2 import candidate_final_recovery
+        reserve = candidate_final_recovery.reserve_task_repair
+        observed = []
+        def inspect(engine, rid, active, plan):
+            owner, frozen = reserve(engine, rid, active, plan)
+            assert reserve(engine, rid, active, plan) == (owner, frozen)
+            assert frozen["phase"] == "input_frozen" and frozen["tasks"] == [plan.tasks[0].model_dump()]
+            assert agent.implementations == agent.final_reviews == 1
+            permit_key = frozen["permit"]
+            permit = engine.store.get(rid, permit_key)
+            assert permit["phase"] == "reserved" and not permit["outcome"]
+            assert permit["source_hash"] == frozen["source_hash"]
+            assert engine.store.get(rid, "rounds/T1")["round"] == 1
+            assert engine.store.get(rid, "develop/done") == ["T1"]
+            source = Path(frozen["candidate"]["source"])
+            assert "return 5" in (source / "calc.py").read_text() and (source / "README.md").is_file()
+            if boundary == "source":
+                (source / "README.md").write_text("Concurrent user postimage\n")
+            elif boundary == "permit":
+                engine.store.checkpoint(rid, permit_key, {**permit, "phase": "completed", "outcome": {"status": "other"}})
+            elif boundary == "budget":
+                engine.store.checkpoint(rid, "rounds/T1", {"round": 2})
+            elif boundary == "answers":
+                question = engine.store.request(rid, "clarify/final-repair/0", "New source input", "fixture")
+                engine.store.answer(question["id"], "Changed specification", "fixture")
+                assert engine.store.submitted_answers(rid)[-1]["answer"] == "Changed specification"
+            elif boundary == "baseline":
+                (Path(frozen["integration"]) / "README.md").write_text("Concurrent baseline postimage\n")
+            after_permit = engine.store.get(rid, permit_key)
+            after_rounds = engine.store.task_origin_state(rid)
+            if boundary != "reservation":
+                with pytest.raises(StateConflict):
+                    reserve(engine, rid, active, plan)
+            assert engine.store.get(rid, owner) == frozen
+            assert engine.store.get(rid, permit_key) == after_permit
+            assert engine.store.task_origin_state(rid) == after_rounds
+            assert engine.store.get(rid, "readme") is None and engine.store.get(rid, "verify/candidate") is None
+            assert agent.implementations == agent.final_reviews == 1
+            if boundary == "source":
+                assert (source / "README.md").read_text() == "Concurrent user postimage\n"
+            observed.append(owner)
+            raise asyncio.CancelledError("Retain final repair input without dispatching a new writer")
+        monkeypatch.setattr(candidate_final_recovery, "reserve_task_repair", inspect)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(str(requirements))
+        assert len(observed) == 1
+        return
     result = await workflow.start(str(requirements))
     assert result["status"] == "SUCCEEDED" and result["data"]["outcome"] == "DELIVERED"
     assert agent.implementations == 2 and agent.final_reviews == 2

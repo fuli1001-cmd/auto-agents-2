@@ -95,6 +95,72 @@ def recheck_permit(engine, rid, ref, plan):
     return {"key": key, "permit": permit, "failure": receipt}
 
 
+def reserve_task_repair(engine, rid, active, plan):
+    """Freeze an existing scoped repair's input; this does not dispatch a writer."""
+    from .recovery import FailureRecord, RecoveryDecision
+    from .workspace import git
+    failure = FailureRecord.model_validate(active["failure"])
+    value = require(engine, rid, failure)
+    decision = RecoveryDecision.model_validate(active["decision"])
+    key = active.get("permit")
+    permit = engine.recovery_policy.validate_consumption(rid, key, expected={"repair"})
+    tasks = {task.id: task for task in plan.tasks}
+    selected = decision.task_ids
+    if (value is None or decision.action != "repair" or not selected or len(set(selected)) != len(selected)
+            or any(task not in tasks for task in selected) or not permit
+            or permit.get("phase") not in {"reserved", "started"} or permit.get("outcome")
+            or permit.get("owner") != "final" or permit.get("action") != decision.model_dump()
+            or permit.get("plan_hash") != digest(plan.model_dump())
+            or permit.get("task_scopes") != {task: tasks[task].allowed_paths for task in selected}
+            or permit.get("authority_failure", {}).get("evidence", {}).get("candidate_final_source")
+                != failure.evidence["candidate_final_source"]):
+        raise StateConflict("Final task repair has no exact unused named-task permit")
+    ref = CandidateRef.model_validate(value["candidate"])
+    data = engine.authoring.candidates.record(ref)
+    with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+        source = tree_hash(Path(ref.source))
+    if permit.get("source_hash") != source:
+        raise StateConflict("Final task repair permit belongs to another failed source")
+    integration = engine.store.root / "worktrees" / rid / "integration"
+    if (git(integration, "rev-parse", "HEAD") != value["pending"]["base"]
+            or tree_hash(integration) != value["pending"]["baseline_hash"]):
+        raise StateConflict("Final task repair integration baseline changed")
+    guards = {"recovery/active": active, key: permit, "candidate/readme": value["pending"],
+              "plan": plan.model_dump(), "workspace-candidate/" + ref.id: data,
+              "candidate-environment/" + ref.id: value["environment"],
+              "develop/done": engine.store.get(rid, "develop/done"),
+              "task_origins": engine.store.get(rid, "task_origins"),
+              **{name: engine.store.get(rid, name) for task in plan.tasks for name in (
+                  "develop/task/" + task.id, "task_state/" + task.id,
+                  "rounds/" + (task.origin_id or task.id))}}
+    record = {"version": 1, "phase": "input_frozen", "failure": failure.evidence["candidate_final_source"],
+              "candidate": ref.model_dump(), "source_hash": source, "permit": key,
+              "tasks": [tasks[task].model_dump() for task in selected], "guards": guards,
+              "authority_sources": engine.authority.identity(rid), "origin_state": engine.store.task_origin_state(rid),
+              "integration": str(integration), "base": value["pending"]["base"],
+              "baseline_hash": value["pending"]["baseline_hash"]}
+    owner = "candidate/final-task-repair/" + digest([record["failure"], key])
+    existing = engine.store.get(rid, owner)
+    if existing is not None and existing != record:
+        raise StateConflict("Final task repair frozen input changed; preserve its original reservation")
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        from .review_authority import source_identity
+        def get(name):
+            return (engine.store._submitted_answers(db, rid) if name == "authority/submitted-answers"
+                    else engine.store.checkpoint_get_db(db, rid, name))
+        if (engine.store.checkpoint_get_db(db, rid, owner) not in (None, record)
+                or any(engine.store.checkpoint_get_db(db, rid, name) != expected for name, expected in guards.items())
+                or source_identity(get) != record["authority_sources"]):
+            raise StateConflict("Final task repair lost input ownership before reservation")
+        engine.authoring.candidates.verify_seal(ref, ref.seal)
+        if (git(integration, "rev-parse", "HEAD") != record["base"]
+                or tree_hash(integration) != record["baseline_hash"]):
+            raise StateConflict("Final task repair baseline changed before reservation")
+        engine.store._put(db, rid, owner, record)
+    return owner, record
+
+
 def start_recheck(engine, rid, ref, plan):
     recheck = recheck_permit(engine, rid, ref, plan)
     if recheck is None:

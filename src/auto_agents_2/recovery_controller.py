@@ -548,6 +548,9 @@ class RecoveryController:
         active["actor"] = (self.store.get(rid, active.get("permit", ""), {}) or {}).get("actor", "rule")
         self.store.checkpoint(rid, "recovery/active", active)
         if final_source is not None and decision.action not in {"recheck", "diagnose", "blocked"}:
+            if decision.action == "repair":
+                from .candidate_final_recovery import reserve_task_repair
+                reserve_task_repair(engine, rid, active, plan)
             raise StateConflict("Final candidate recovery action needs its explicit owner continuation; preserve the decision and edited source")
         activated = decision.action == "plan_patch" and self.store.get(
             rid, f"plan_revision/journal/{failure.id}/{active['attempt']}", {}).get("phase") == "activated"
