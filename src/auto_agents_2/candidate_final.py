@@ -24,6 +24,10 @@ class CandidateFinal:
         self.guards = {}
 
     def require_inputs(self, rid, integration, pending):
+        if pending.get("answer_dependencies"):
+            from .candidate_final_questions import require_binding
+            with self.store.connect() as db:
+                require_binding(self.store, db, rid, pending["answer_dependencies"])
         if any(self.store.get(rid, key) != value for key, value in self.guards.items()):
             raise StateConflict("Final candidate's owning operation changed; preserve its source and observations")
         if self.store.get(rid, "verify/candidate") != pending.get("publication_binding", pending.get("previous_verification_binding")):
@@ -104,7 +108,7 @@ class CandidateFinal:
                 pending["base"], pending["request"],
                 **({"parent": CandidateRef.model_validate(pending["parent"]),
                     **({"initialization": pending["merge"]} if pending.get("merge") else {})}
-                   if pending["spec"]["purpose"] in {"delivery_repair", "final_task_repair"} else {}))
+                   if pending.get("parent") else {}))
             self.candidates.document(outcome.candidate_ref, "README.md")
             pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=outcome.metadata.model_dump(), phase="sealed")
             self.store.checkpoint(rid, self.key, pending)
@@ -113,8 +117,9 @@ class CandidateFinal:
         if getattr(document, "recovery_request", None):
             raise StateConflict("Delivery author requested recovery; preserve its edited source and proposal for the existing recovery owner")
         if getattr(document, "questions", None):
-            await self.engine._questions(rid, "readme", document.questions, digest(document.model_dump()))
-            raise Replan("readme", "Revise the retained documentation using the submitted answers")
+            from .candidate_final_questions import continue_answers
+            await continue_answers(self, rid, integration, pending, document)
+            return await self.prepare(rid, integration, plan, context)
         ref = self.candidates.derived_ref(CandidateRef.model_validate(pending["candidate"]))
         data = self.candidates.record(ref)
         if data.get("acceptance"):
@@ -271,6 +276,8 @@ class CandidateFinal:
             "verify/candidate": pending.get("publication_binding", pending.get("previous_verification_binding"))}
         guards.update(publication_guards or {})
         guards.update(self.consumer_guards(rid, pending))
+        answer_rows = [value["question"] for value in pending.get("answer_dependencies", []) if value["actor"] == "human"]
+        guards.update({value["key"]: value["receipt"] for value in pending.get("answer_dependencies", []) if value["actor"] == "agent"})
         policy = self.engine.workspaces.checkout_policy(integration, sorted(self.engine.workspaces.entries(commit)))
         delivery_binding = {"version": 1, "candidate": ref.model_dump(), "acceptance": current["acceptance"],
             "commit": commit, "source_hash": final["checks"][0]["source_hash"], "handoff": current["handoff_receipt"]}
@@ -296,7 +303,7 @@ class CandidateFinal:
                 "verify/review": final["review"], "verify/review_identity": final["review_identity"],
                 "verify/checkout_policy": policy, "verify/candidate": delivery_binding,
                 **action_updates, **self.consumer_updates(rid, pending, ref, commit, delivery_binding)},
-            origin_state=pending["origin_state"])
+            origin_state=pending["origin_state"], **({"question_guards": answer_rows} if answer_rows else {}))
         self.engine._final_progress(rid, plan, final["observation_round"], frontend=result.frontend,
                                    visuals=final["visuals"], approved=True)
         self.engine._task_approval_context(rid, integration, context)

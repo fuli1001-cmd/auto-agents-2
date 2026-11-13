@@ -827,3 +827,12 @@ entries. Evidence-contract failures after successful commands retain their origi
 classification, reason code and verification assessment through child-source
 recovery handover. Multiple selected writers and overall release qualification
 remain unfinished.
+
+README clarification preserves its actual draft as the next author's parent seal.
+Exact submitted answers or existing factual-decision receipts bind that successor;
+the question transition does not reset implementation tasks or replan counters.
+Decision calls use an explicit read-only candidate view. Question and input guards
+remain active through final consumer publication, including a transaction-time
+answer check. Repeated identical resolved questions and forged answered checkpoints
+cannot open another author attempt. Historical JSON documentation keeps its narrow
+persisted-operation path.

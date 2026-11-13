@@ -46,7 +46,7 @@ class ReviewEvidence:
         return True
 
     def complete(self, rid, key, checks, *, updates=None, guards=None, authority_sources=None, source_candidate=None,
-                 origin_state=None, integration_source=None):
+                 origin_state=None, integration_source=None, question_guards=None):
         """Consume only this observation after its review/issue handoff is durable.
 
         Result updates and release share a transaction. A stale completion cannot
@@ -63,6 +63,10 @@ class ReviewEvidence:
                 return json.loads(row[0]) if row else None
             if any(get(name) != value for name, value in (guards or {}).items()):
                 raise StateConflict("Review publication inputs changed; preserve the retained observation")
+            for expected in question_guards or []:
+                row = db.execute("SELECT * FROM questions WHERE run_id=? AND id=?", (rid, expected["id"])).fetchone()
+                if row is None or self.store._question(row) != expected:
+                    raise StateConflict("Review publication answer changed; preserve the answered candidate")
             if integration_source is not None:
                 from pathlib import Path
 

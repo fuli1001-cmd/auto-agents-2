@@ -84,7 +84,7 @@ class DecisionService:
                 "recovery/diagnosis_grants/" + owner, *extra]
         return {key: self.store.get(rid, key) for key in keys}
 
-    async def propose(self, rid, request, work):
+    async def propose(self, rid, request, work, *, workspace_access=None):
         """At most one response and one correction, including across restarts."""
         key = "decisions/requests/" + digest(request.model_dump())
         saved = self.store.get(rid, key)
@@ -118,7 +118,8 @@ class DecisionService:
             self.store.checkpoint(rid, key, saved)
             try:
                 result = await self.engine._invoke("decision", context,
-                    DecisionResult, work, rid, key + f"/{saved['attempts']}", fresh=True, interactive_retry=False)
+                    DecisionResult, work, rid, key + f"/{saved['attempts']}", fresh=True, interactive_retry=False,
+                    **({"workspace_access": workspace_access} if workspace_access is not None else {}))
                 if not isinstance(result, DecisionResult):
                     raise ValueError("Expected DecisionResult")
                 self.validate(request, result)
@@ -330,7 +331,7 @@ class DecisionService:
             facts[f"specification.verification.{i}"] = f"{command.get('cwd', '.')}: " + " ".join(command["argv"])
         return facts
 
-    async def clarify(self, rid, key, questions, fingerprint, work):
+    async def clarify(self, rid, key, questions, fingerprint, work, *, workspace_access=None):
         eligible = {str(i): {"prompt": q if isinstance(q, str) else q.prompt,
                              "options": [] if isinstance(q, str) else q.options}
                     for i, q in enumerate(questions) if not is_prototype_approval(q)}
@@ -350,7 +351,8 @@ class DecisionService:
         saved = self.store.get(rid, receipt)
         if saved:
             return {int(i): answer for i, answer in saved["answers"].items() if f"{key}/{i}" not in answered}
-        result_key, result = await self.propose(rid, request, work)
+        result_key, result = await self.propose(rid, request, work,
+            **({"workspace_access": workspace_access} if workspace_access is not None else {}))
         answers = {a.index: facts[a.fact_ref] for a in result.answers
                    if f"{key}/{a.index}" not in answered} if result.action == "answer" else {}
         if not answers:

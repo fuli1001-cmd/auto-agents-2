@@ -1457,10 +1457,11 @@ class WorkflowEngine:
             **({"attempt_operation": key} if logical_operation and logical_operation != key else {}), "artifact": artifact})
         return result
 
-    async def _questions(self, rid, key, questions, fingerprint, *, work=None):
+    async def _questions(self, rid, key, questions, fingerprint, *, work=None, workspace_access=None):
         answers = []
         work = work or self.store.root / "worktrees" / rid / "integration"
-        automatic = await self.decisions.clarify(rid, key, questions, fingerprint, work) if work.is_dir() else {}
+        automatic = await self.decisions.clarify(rid, key, questions, fingerprint, work,
+            **({"workspace_access": workspace_access} if workspace_access is not None else {})) if work.is_dir() else {}
         for index, question in enumerate(questions):
             prompt = question if isinstance(question, str) else question.prompt
             options = [] if isinstance(question, str) else question.options

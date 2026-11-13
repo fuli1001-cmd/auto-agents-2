@@ -478,12 +478,12 @@ async def test_invalid_diagnosis_schema_gets_one_correction_then_a_continuation_
 async def test_real_task_keeps_progressing_past_four_rounds_and_stops_when_verified(tmp_path):
     class ImprovingAgent(ApprovingAgent):
         implementations = 0
-        async def invoke(self, stage, context, schema, *args, **kwargs):
+        async def _respond(self, stage, context, schema, *args, **kwargs):
             if stage == "implement":
                 self.implementations += 1
                 return ImplementationResult(summary="Next fixed obligation", changes=[Change(path="value.py",
                     content=f"value = {self.implementations}\n")])
-            return await super().invoke(stage, context, schema, *args, **kwargs)
+            return await super()._respond(stage, context, schema, *args, **kwargs)
     (tmp_path / "test_value.py").write_text("import pytest\nfrom value import value\n@pytest.mark.parametrize('n', range(1, 7))\ndef test_value(n): assert value >= n\n")
     agent = ImprovingAgent()
     workflow, rid = setup(tmp_path, agent)
@@ -516,16 +516,19 @@ async def test_review_wording_changes_are_not_progress_and_decision_can_request_
     class RejectedAgent(ApprovingAgent):
         iterations = 0
         async def invoke(self, stage, context, schema, *args, **kwargs):
+            if stage == "decision" and self.iterations == 3:
+                return DecisionResult(action="ask_user", reason="Repeated review rejection without progress")
+            return await super().invoke(stage, context, schema, *args, **kwargs)
+
+        async def _respond(self, stage, context, schema, *args, **kwargs):
             if stage == "implement":
                 self.iterations += 1
                 return ImplementationResult(summary="candidate", changes=[Change(path="value.py", content=f"value = {self.iterations}\n")])
-            if stage == "decision" and self.iterations == 3:
-                return DecisionResult(action="ask_user", reason="Repeated review rejection without progress")
             if issubclass(schema, ReviewResult):
                 from authority_review_fixtures import authority_review
                 return authority_review(context, approved=False, summary=f"still missing {self.iterations}", findings=[Finding(
                     severity="major", location=f"line {self.iterations}", description="same unmet requirement", evidence="source", resolution="fix")])
-            return await super().invoke(stage, context, schema, *args, **kwargs)
+            return await super()._respond(stage, context, schema, *args, **kwargs)
     agent = RejectedAgent()
     workflow, rid = setup(tmp_path, agent)
     base = workflow.workspaces.committed_baseline(rid, "main")
