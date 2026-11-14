@@ -225,10 +225,16 @@ async def old_wait(workflow, rid, boundary, monkeypatch):
 async def test_unanswered_wait_converts_atomically_and_reentry_does_not_repeat(tmp_path, monkeypatch):
     from auto_agents_2.resolution_diagnosis import PREFIX
 
-    workflow, rid, _, _, _, boundary = await failed_command(tmp_path)
+    workflow, rid, proposal, base, context = configured_case(tmp_path)
+    # An opaque retained slot is not an approval grant (this task is not a UI
+    # task). It must already exist in the author's authority preimage.
+    approval = {"fixture_history": "unused nonfrontend approval slot; no approval grant"}
+    workflow.store.checkpoint(rid, "prototype_approval", approval)
+    with pytest.raises(HumanIntervention) as caught:
+        await workflow._observed_task(rid, proposal.tasks[0], base, proposal, context)
+    boundary = caught.value
     q = await old_wait(workflow, rid, boundary, monkeypatch)
     old = workflow.store.get(rid, "environment/prerequisite-wait")
-    workflow.store.checkpoint(rid, "prototype_approval", {"untouched": "original-bound-approval"})
     before_round = workflow.store.get(rid, "rounds/T1")
     await workflow._resume_environment_waits(rid)
     active = workflow.store.get(rid, "recovery/active")
@@ -237,7 +243,7 @@ async def test_unanswered_wait_converts_atomically_and_reentry_does_not_repeat(t
     assert workflow.store.question(q["id"])["superseded"] == 1
     assert workflow.store.question(q["id"])["answer"] is None
     assert workflow.store.question(q["id"])["prompt"] == q["prompt"]
-    assert workflow.store.get(rid, "prototype_approval") == {"untouched": "original-bound-approval"}
+    assert workflow.store.get(rid, "prototype_approval") == approval
     assert workflow.store.get(rid, "rounds/T1") == before_round
     assert workflow.store.get(rid, "prerequisite/" + old["identity"], 0) == 0
     await workflow._resume_environment_waits(rid)
@@ -253,6 +259,7 @@ async def test_conversion_interrupt_keeps_whole_old_or_new_state(tmp_path, monke
     workflow, rid, _, _, _, boundary = await failed_command(tmp_path)
     q = await old_wait(workflow, rid, boundary, monkeypatch)
     original = workflow.store.get(rid, "environment/prerequisite-wait")
+    original_consumer = workflow.store.get(rid, "develop/task/T1")
     method = workflow.store.admit_resolution_diagnosis
     put = workflow.store._put
     with monkeypatch.context() as patch:
@@ -279,7 +286,13 @@ async def test_conversion_interrupt_keeps_whole_old_or_new_state(tmp_path, monke
     assert bool(workflow.store.get(rid, "recovery/active")) == converted
     assert bool(workflow.store.question(q["id"])["superseded"]) == converted
     assert workflow.store.question(q["id"])["answer"] is None
-    assert workflow.store.get(rid, "develop/task/T1")["phase"] == ("rejected" if converted else "applied")
+    consumer = workflow.store.get(rid, "develop/task/T1")
+    if converted:
+        assert consumer["phase"] == "rejected"
+        assert consumer["candidate"] == original_consumer["candidate"]
+        assert consumer["author_input"] == original_consumer["author_input"]
+    else:
+        assert consumer == original_consumer
     await workflow._resume_environment_waits(rid)
     active = workflow.store.get(rid, "recovery/active")
     assert workflow.store.get(rid, "recovery/count/" + active["failure"]["id"]) == 1
@@ -664,15 +677,15 @@ async def test_unknown_diagnosis_can_activate_plan_patch_and_authorized_followup
     from auto_agents_2.recovery import Diagnosis
     from auto_agents_2.review_authority import VERSION
 
-    workflow, rid, proposal, _, _, boundary = await failed_command(tmp_path)
+    workflow, rid, proposal, base, context = configured_case(tmp_path)
     workflow.store.checkpoint(rid, "authority/protocol", VERSION)
     from test_recovery_policy import seed_requirements
 
-    from auto_agents_2.workspace import git
-
     seed_requirements(workflow, rid, proposal)
-    base = git(Path(workflow.store.get(rid, "develop/task/T1")["workspace"]), "rev-parse", "HEAD")
     workflow.workspaces.allocate(rid, "integration", base)
+    with pytest.raises(HumanIntervention) as caught:
+        await workflow._observed_task(rid, proposal.tasks[0], base, proposal, context)
+    boundary = caught.value
     original = workflow.agent._respond
 
     async def invoke(stage, context, schema, *args, **kwargs):
@@ -841,12 +854,12 @@ async def test_invalid_patch_retains_admission_and_can_be_corrected(tmp_path):
     from auto_agents_2.decisions import DecisionResult
     from auto_agents_2.plan_revision import PlanPatch
     from auto_agents_2.recovery import Diagnosis
-    from auto_agents_2.workspace import git
-
-    workflow, rid, proposal, _, _, boundary = await failed_command(tmp_path)
+    workflow, rid, proposal, base, context = configured_case(tmp_path)
     seed_requirements(workflow, rid, proposal)
-    work = Path(workflow.store.get(rid, "develop/task/T1")["workspace"])
-    workflow.workspaces.allocate(rid, "integration", git(work, "rev-parse", "HEAD"))
+    workflow.workspaces.allocate(rid, "integration", base)
+    with pytest.raises(HumanIntervention) as caught:
+        await workflow._observed_task(rid, proposal.tasks[0], base, proposal, context)
+    boundary = caught.value
     original = workflow.agent._respond
     bad_patch = True
 
