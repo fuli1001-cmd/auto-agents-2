@@ -296,7 +296,7 @@ async def test_requested_inspection_inherits_unchanged_non_descendant_obligation
     assert (project / "shared.py").read_text() == "value = 7\n"
 
 
-@pytest.mark.parametrize("boundary", ["derivation", "environment", "acceptance", "publication"])
+@pytest.mark.parametrize("boundary", ["derivation", "environment", "acceptance", "handoff", "publication"])
 async def test_same_source_inspection_reconciles_owned_preparation_without_reauthoring(tmp_path, monkeypatch, boundary):
     import asyncio
 
@@ -308,6 +308,7 @@ async def test_same_source_inspection_reconciles_owned_preparation_without_reaut
         finish = workflow.authoring.candidates.finish_derivation
         prepare = workflow._candidate_environment
         accept = workflow.authoring.candidates.accept
+        handoff = workflow.workspaces.handoff_candidate
         complete = ReviewEvidence.complete
         render = workflow._agent_instruction_text
         def annotated(work, plan):
@@ -342,6 +343,27 @@ async def test_same_source_inspection_reconciles_owned_preparation_without_reaut
                 cut(ref)
             return result
         monkeypatch.setattr(workflow.authoring.candidates, "accept", accepted)
+        def handed_off(candidates, ref, work):
+            result = handoff(candidates, ref, work)
+            if boundary == "handoff" and not state and is_subject(ref):
+                from copy import deepcopy
+
+                from auto_agents_2.workspace import git
+                data = candidates.record(ref)
+                assert data["handoff_receipt"]["status"] == "completed" and git(work, "rev-parse", "HEAD") == data["commit"]
+                state["gates"] = deepcopy(data["gates"])
+                run_checks = workflow.verifier.run
+                async def no_repeated_checks(commands, workspace, environment=None):
+                    if workspace == Path(ref.source):
+                        raise AssertionError("Completed inspection checks must not execute again")
+                    return await run_checks(commands, workspace, environment)  # First post-publication runtime checks remain required.
+                async def no_work(*args, **kwargs):
+                    raise AssertionError("Completed handoff must not repeat checks or environment preparation")
+                monkeypatch.setattr(workflow.verifier, "run", no_repeated_checks)
+                monkeypatch.setattr(workflow.environments, "ensure_candidate", no_work)
+                cut(ref)
+            return result
+        monkeypatch.setattr(workflow.workspaces, "handoff_candidate", handed_off)
         def published(service, rid, key, checks, **kwargs):
             result = complete(service, rid, key, checks, **kwargs)
             value = (kwargs.get("updates") or {}).get("verify/candidate")
@@ -367,6 +389,8 @@ async def test_same_source_inspection_reconciles_owned_preparation_without_reaut
     assert original["entries"]["AGENTS.md"]["hash"] != final.entries["AGENTS.md"]["hash"]
     if boundary == "derivation":
         assert workflow.authoring.candidates.record(current)["derivations"].count(state["derivation"]) == 1
+    if boundary == "handoff":
+        assert workflow.authoring.candidates.record(current)["gates"] == state["gates"]
 
 
 async def test_same_source_published_task_retains_precise_historical_owner_mapping(tmp_path, monkeypatch):

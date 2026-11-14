@@ -126,8 +126,13 @@ def retained_handoff(engine, rid, key, record):
     if intent is None:
         return None
     frozen = record["input"]
+    parent_matches = data.get("parent") == frozen["candidate"]
+    if record.get("author", {}).get("same_source"):
+        episode_key, episode = same_source_state(engine.authoring.candidates, ref, data)
+        parent_matches = (episode_key == key and episode == record
+            and engine.authoring.candidates.derived_ref(CandidateRef.model_validate(frozen["candidate"])) == ref)
     if (pending.get("joint_owner") != key or not pending.get("final")
-            or data["spec"] != record["author"]["spec"] or data.get("parent") != frozen["candidate"]
+            or data["spec"] != record["author"]["spec"] or not parent_matches
             or intent.get("before") != frozen["base"] or intent.get("target") != frozen["integration"]
             or intent.get("seal") != ref.seal or intent.get("acceptance") != data.get("acceptance")
             or intent.get("commit") != data.get("commit")):
