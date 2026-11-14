@@ -923,7 +923,7 @@ class CandidateWorkspace:
         seal = SourceSeal.model_validate(self.artifacts.json(data["input_seal"]))
         return {row["path"] for row in seal.delta}
 
-    def precheck(self, ref):
+    def precheck(self, ref, *, publication=None):
         from .stage_responsibilities import validate_stage_writes
         from .workspace import path_allowed, protected_change_path
         data = self.record(ref)
@@ -1009,7 +1009,10 @@ class CandidateWorkspace:
                             if self.artifacts.json(item).get("intent") is not None]}} if generated else {})},
             "candidate_precheck")
         data.update(status="PRECHECKED", precheck=receipt)
-        self._save(ref, data)
+        if publication is None:
+            self._save(ref, data)
+        else:
+            publication(ref, data, receipt)
         return receipt
 
     def _require_generated_scope(self, ref, data, seal):

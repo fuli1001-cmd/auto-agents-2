@@ -248,7 +248,7 @@ async def run_generator(engine, rid, task, base, plan, saved):
     existing = store.get(rid, key + '/command')
     if existing is not None:
         if store.get(rid, key + '/completion') is not None:
-            return publish_command(candidates, rid, key)
+            return finish_command(engine, rid, key)
         raise StateConflict('Generator command launch/result is unknown; do not retry')
     key, restoration = restore_outputs(engine, rid, task, base, plan, saved)
     ref = CandidateRef.model_validate(value['candidate'])
@@ -316,7 +316,7 @@ async def run_generator(engine, rid, task, base, plan, saved):
             completed = store.get(rid, key + '/completion')
             if completed['candidate'] != updated.model_dump() or completed['receipt'] != receipt:
                 raise StateConflict('Generator derivation returned another completion')
-        return publish_command(candidates, rid, key)
+        return finish_command(engine, rid, key)
     finally:
         _command_scope.reset(token)
 
@@ -388,7 +388,20 @@ def validate_completion(candidates, rid, key, command, completed):
         raise StateConflict('Generator completion lost its returned command observation')
     expected = completed_candidate(candidates, command, completed)
     ref = CandidateRef.model_validate(expected['ref'])
-    if candidates.record(ref) != expected or completed.get('candidate_after') != expected:
+    observed = expected
+    precheck = candidates.store.get(rid, key + '/precheck')
+    if precheck is not None:
+        if completed['phase'] != 'succeeded':
+            raise StateConflict('A failed generator command cannot own a successful precheck')
+        observed = {**expected, 'status': 'PRECHECKED', 'precheck': precheck.get('receipt')}
+        receipt = candidates.artifacts.json(precheck['receipt'])
+        seal = SourceSeal.model_validate(candidates.artifacts.json(ref.seal))
+        if (precheck != {'version': 1, 'command': digest(completed), 'input': expected,
+                        'candidate': ref.model_dump(), 'receipt': precheck['receipt'], 'postimage': observed}
+                or receipt.get('candidate') != ref.id or receipt.get('seal') != ref.seal
+                or receipt.get('spec') != digest(expected['spec']) or receipt.get('delta') != seal.delta):
+            raise StateConflict('Generator precheck lost its exact source/spec/command receipt')
+    if candidates.record(ref) != observed or completed.get('candidate_after') != expected:
         raise StateConflict('Generator completion changed spec/writer/source or another candidate field')
     if completed['phase'] == 'failed':
         marker = expected['failed_derivation']
@@ -442,6 +455,42 @@ def publish_command(candidates, rid, key):
             raise StateConflict('Generator result publication producer changed')
         store._put(db, rid, key + '/command', result)
     return key, result
+
+
+def precheck_success(engine, rid, key):
+    """The normal full precheck publishes only this episode's exact postimage."""
+    candidates, store = engine.authoring.candidates, engine.store
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        value = store.checkpoint_get_db(db, rid, key)
+        require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+        completion = store.checkpoint_get_db(db, rid, key + '/completion')
+        if completion.get('phase') != 'succeeded':
+            raise StateConflict('Only a completed successful command may enter precheck')
+        old = store.checkpoint_get_db(db, rid, key + '/precheck')
+        if old is not None:
+            return old['receipt']
+    ref = CandidateRef.model_validate(completion['candidate'])
+    def publish(current, postimage, receipt):
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+            if (store.checkpoint_get_db(db, rid, key + '/completion') != completion
+                    or store.checkpoint_get_db(db, rid, key + '/precheck') is not None
+                    or current != ref or postimage != {**completion['candidate_after'], 'status': 'PRECHECKED', 'precheck': receipt}):
+                raise StateConflict('Generator precheck changed its frozen publication input')
+            record = {'version': 1, 'command': digest(completion), 'input': completion['candidate_after'],
+                      'candidate': ref.model_dump(), 'receipt': receipt, 'postimage': postimage}
+            store._put(db, rid, key + '/precheck', record)
+            store._put(db, rid, candidates._key(ref.id), postimage)
+    return candidates.precheck(ref, publication=publish)
+
+
+def finish_command(engine, rid, key):
+    result = publish_command(engine.authoring.candidates, rid, key)
+    if result[1]['phase'] == 'succeeded':
+        precheck_success(engine, rid, key)
+    return result
 
 
 def _identity(info):

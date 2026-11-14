@@ -1190,9 +1190,11 @@ published with a completion receipt in one transaction, checking authority,
 permit/cycle, full budgets and the frozen candidate preimage. Only the declared
 seal, receipt and invalidated gates may change; spec, cleaned writer and author
 seal remain unchanged. A crash before command-result publication reconciles this
-receipt without another command. Successful output remains AUTHOR_SEALED: normal
-precheck, any protection review, environment completion and formal acceptance are
-still required. Unknown nonzero results now return through the production task's normal external
+receipt without another command. Successful output passes the normal complete precheck on that same directory.
+Its precheck receipt and exact PRECHECKED postimage publish under the original
+owner, permit/cycle, full budgets and source guards. Restart consumes that receipt
+without another command or precheck. Protection review, environment completion
+and formal acceptance are still required and remain blocked at this boundary. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the
 same observation without another command. Existing diagnosis admission atomically
 closes the original recheck permit/cycle and old episode, publishes the new source

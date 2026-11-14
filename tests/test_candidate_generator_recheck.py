@@ -450,7 +450,8 @@ async def test_completed_command_receipt_reconciles_without_native_replay(tmp_pa
     if success:
         assert result['receipt'] in current['derivations']
         assert (Path(ref.source) / 'package-lock.json').read_text() == '{"lockfileVersion":3,"packages":{}}'
-        assert current['status'] == 'AUTHOR_SEALED' and not current.get('acceptance')
+        assert current['status'] == 'PRECHECKED' and not current.get('acceptance')
+        assert engine.store.get(rid, key + '/precheck')['receipt'] == current['precheck']
     assert inspection.publish_command(engine.authoring.candidates, rid, key) == (key, result)
     assert publish is inspection.publish_command
 
@@ -571,3 +572,94 @@ async def test_lost_episode_marker_cannot_fall_back_to_ordinary_publication(tmp_
     assert engine.store.get(rid, changed['key'] + '/completion') is None
     assert engine.store.get(rid, changed['key'] + '/observation')['phase'] == ('succeeded' if success else 'failed')
     assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
+
+
+@pytest.mark.parametrize('drift', ['permit', 'budget', 'writer', 'source'])
+async def test_success_precheck_publication_revalidates_frozen_owner_and_source(tmp_path, monkeypatch, drift):
+    import json
+
+    from auto_agents_2 import candidate_generator_recheck as inspection
+    from auto_agents_2.state_codec import put_wire_db
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True)
+    command = engine.environments._command
+    async def success(argv, work, env, *args, **kwargs):
+        return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', success)
+    put = engine.authoring.candidates.artifacts.put
+    changed = {}
+    def race(value, kind, *args, **kwargs):
+        result = put(value, kind, *args, **kwargs)
+        if kind == 'candidate_precheck' and not changed:
+            candidate = engine.store.get(rid, engine.authoring.candidates._key(ref.id))
+            key = candidate['generator_recheck']
+            record = engine.store.get(rid, key)
+            if drift == 'source':
+                (Path(ref.source) / 'package-lock.json').write_text('preserve post-precheck user change')
+                changed['source'] = True
+            else:
+                name = {'permit': record['permit_key'], 'budget': 'rounds/unrelated',
+                        'writer': engine.authoring.candidates._key(ref.id)}[drift]
+                data = engine.store.get(rid, name, {})
+                if drift == 'writer':
+                    data['writer']['concurrent'] = True
+                else:
+                    data['concurrent'] = True
+                with engine.store.connect() as db:
+                    put_wire_db(db, rid, name, json.dumps(data))
+                changed[name] = data
+        return result
+    monkeypatch.setattr(engine.authoring.candidates.artifacts, 'put', race)
+    with pytest.raises(StateConflict):
+        await inspection.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    data = engine.store.get(rid, engine.authoring.candidates._key(ref.id))
+    key = data['generator_recheck']
+    assert changed and engine.store.get(rid, key + '/precheck') is None
+    assert data['status'] == 'AUTHOR_SEALED' and not data.get('execution_gate') and not data.get('acceptance')
+    assert engine.store.get(rid, key + '/command')['phase'] == 'succeeded'
+    assert engine.agent.implementations == 1 and engine.store.get(rid, 'rounds/T1')['round'] == 1
+    if drift == 'source':
+        assert (Path(ref.source) / 'package-lock.json').read_text() == 'preserve post-precheck user change'
+    else:
+        assert all(engine.store.get(rid, name) == value for name, value in changed.items())
+
+
+async def test_published_success_precheck_reuses_receipt_without_command_or_recheck(tmp_path, monkeypatch):
+    import asyncio
+
+    from auto_agents_2 import candidate_generator_recheck as inspection
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True)
+    command = engine.environments._command
+    async def success(argv, work, env, *args, **kwargs):
+        return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', success)
+    precheck = inspection.precheck_success
+    def completed_then_interrupted(*args):
+        precheck(*args)
+        raise asyncio.CancelledError('Precheck receipt and candidate postimage committed')
+    with monkeypatch.context() as patch:
+        patch.setattr(inspection, 'precheck_success', completed_then_interrupted)
+        with pytest.raises(asyncio.CancelledError):
+            await inspection.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    candidates = engine.authoring.candidates
+    data = engine.store.get(rid, candidates._key(ref.id))
+    key = data['generator_recheck']
+    receipt = engine.store.get(rid, key + '/precheck')
+    assert 'package-lock.json' in engine.artifacts.json(receipt['receipt'])['protected_paths']
+    assert data['status'] == 'PRECHECKED' and not data.get('execution_gate') and not data.get('acceptance')
+    def forbidden(*args, **kwargs):
+        pytest.fail('Completed command and published precheck must only consume their receipts')
+    monkeypatch.setattr(engine.environments, '_command', forbidden)
+    monkeypatch.setattr(candidates, 'precheck', forbidden)
+    assert (await inspection.run_generator(engine, rid, plan.tasks[0], base, plan, saved))[0] == key
+    assert engine.store.get(rid, key + '/precheck') == receipt
+    assert engine.store.get(rid, candidates._key(ref.id)) == data
+    from auto_agents_2.candidate_workspace import CandidateRef
+    current = CandidateRef.model_validate(data['ref'])
+    assert current.id == ref.id and current.source == ref.source and current.directory_identity == ref.directory_identity
+    with pytest.raises(StateConflict):
+        candidates.execution_binding(current, [])
+    with pytest.raises(StateConflict):
+        candidates.accept(current, {'output_protocol': 'workspace-files-v1', 'summary': 'No formal acceptance proof'})
+    assert engine.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'started'
+    assert engine.store.get(rid, 'develop/task/T1') == saved
+    assert engine.agent.implementations == 1 and engine.store.get(rid, 'rounds/T1')['round'] == 1
