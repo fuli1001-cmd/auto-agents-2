@@ -1152,3 +1152,18 @@ one atomic observation under the full owner/budget CAS and leaves the budget
 unchanged; it cannot overwrite a concurrent stalled count. A missing recognized
 owner or failure marker is a conflict, never a route into historical submit.
 Unknown-failure admission continues to require its separate persisted receipt.
+
+Historical commit-only successors have a distinct readonly input reservation.
+It requires the exact dispatched dependency-invalidation receipt, unchanged old
+task record, successor observation ID and a real accepted/valid predecessor with
+matching independent review, candidate spec and scoped permit outcome. A successor
+in `expected_tasks` does not join the author's writable scope. The bounded initial
+case supports one completed predecessor repair and its exact clean integration
+merge; old acceptance and repair commits must both be ancestors.
+The observer binds the real worktree gitfile, common directory, root identity,
+full membership, bytes and canonical Git modes. Hidden index flags, extra empty
+directories and unknown HEAD changes reject admission. Reentry compares current
+consumer/raw wire, task states, permit/cycle, dispatch receipt, predecessor,
+authority and all budgets in one transaction; it cannot refresh a stale input.
+This reservation alone does not reconstruct a workspace, run checks or complete
+the historical successor. That no-author continuation remains unfinished.
