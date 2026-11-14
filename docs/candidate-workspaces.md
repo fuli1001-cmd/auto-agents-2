@@ -1233,7 +1233,16 @@ failed `candidate-environment` record and publishes a distinct episode completio
 Raw native output/cleanup and the exact resolution artifact are retained at their
 producer boundaries; final and replay checks bind both independent observations,
 execution, the complete environment value/final seal, and frozen node/browser/plan
-inputs. This does not accept the task. Additional roots or pending generated type
+inputs. The supported continuation reserves a separate formal task-check episode
+against that exact environment receipt, candidate directory and commands. It uses
+the ordinary verifier and checks the full recovery controls, independent environment
+producers, source and execution inputs again before spawning. Completed verifier
+evidence can reconcile an interrupted consumer; unknown execution remains occupied.
+The task consumer, author round and original failure history stay unchanged. Human
+prototype approval and design-review entry checks still apply. Independent task
+review, failure handoff and final acceptance/publication remain separate pending
+gates; completing these checks does not accept the task.
+Additional roots or pending generated type
 source remain explicitly blocked until their own finite continuations exist. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the
 same observation without another command. Existing diagnosis admission atomically

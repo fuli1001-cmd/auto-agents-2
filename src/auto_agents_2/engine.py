@@ -3711,6 +3711,8 @@ class WorkflowEngine:
                     await publish_browser(self, rid, episode)
                 from .candidate_generator_completion import complete as complete_environment
                 await complete_environment(self, rid, episode)
+                from .candidate_generator_checks import run as generator_checks
+                await generator_checks(self, rid, episode, task, plan, context)
                 raise StateConflict('Generator environment prepared; formal task verification and acceptance still require their own consumers')
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)

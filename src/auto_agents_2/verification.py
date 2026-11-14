@@ -280,6 +280,10 @@ class VerificationService:
                 log = AsyncLog(log_root / name, secrets)
                 logs.append(log)
                 await log.open()
+            from .candidate_generator_checks import before_check
+            from .candidate_workspace import CandidateWorkspace
+            if current_execution() is not None:
+                before_check(CandidateWorkspace(self.resources.store, self.resources), current_execution())
             process = await self.sandbox.spawn(argv, cwd, env, outputs,
                 [workspace, environment.prefix, *self.sandbox.execution_reads(workspace)] if environment else [workspace], overlays=overlays)
         except BaseException:
