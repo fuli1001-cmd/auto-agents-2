@@ -270,6 +270,10 @@ class ProviderRouter:
             raise StateConflict("normal_native_policy_dispatch_unqualified: preserve skill policy; no legacy transport fallback")
 
     async def _invoke_access(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
+        from .candidate_environment_failure import provider_read_binding
+        failed_read = provider_read_binding(self.store, stage, workspace, run_id, access)
+        if failed_read is not None:
+            return await self._invoke_failed_readonly(stage, context, schema, workspace, run_id, operation, access, failed_read)
         if access is not None and access.mode == "read_only" and access.purpose == "metadata_correction":
             return await self._correct_metadata(stage, context, schema, workspace, run_id, operation, access)
         if access is not None and access.mode == "candidate_write":
@@ -291,6 +295,54 @@ class ProviderRouter:
             if completed and completed != previous and not isinstance(exc, PostCommitError):
                 raise PostCommitError("Provider result saved; resume reconciles completion without redispatch") from exc
             raise
+
+    async def _invoke_failed_readonly(self, stage, context, schema, workspace, run_id, operation, access, binding):
+        """One bound readonly attempt; no writer lease, fallback or unknown replay."""
+        from .faults import StateConflict
+        from .research_replacement import guard_provider
+        guard_provider(self.store, run_id)
+        incident = Incident(self.store, run_id)
+        if incident.active():
+            raise incident.stop('failed_source_diagnosis_outside_persisted_incident')
+        self._require_skill_dispatch(stage, run_id, operation, access)
+        cfg = self.config.load()
+        effective = self.effective(stage, cfg.active_provider)
+        key = 'failed-source-dispatch/' + digest([operation, binding['observation']])
+        if self.store.get(run_id, key) is not None:
+            raise StateConflict('Failed source readonly attempt already reserved; reconcile its result, refusal and cleanup before another call')
+        return await self._call(effective, stage, context, schema, workspace, run_id, operation, True)
+
+    async def _prepare_failed_materials(self, eff, run_id, operation, binding, image_read):
+        from .candidate_environment_failure import material_preparation_scope, require_owner
+        from .faults import StateConflict
+        key = 'failed-source-materials/' + digest([operation, binding['observation'], eff['fingerprint'], image_read])
+        saved = self.store.get(run_id, key)
+        if saved is not None:
+            capability = saved.get('capability', {})
+            if (saved.get('phase') != 'completed' or self.store.get(run_id, capability.get('key', '')) != capability.get('record')
+                    or file_digest(Path(eff['binary'])) != capability.get('identity', {}).get('binary_hash')):
+                raise StateConflict('Failed source material preparation is unknown or changed; diagnosis was not dispatched')
+            eff['native_cache_layout'] = saved.get('native_cache_layout')
+            return capability
+        started = {'version': 1, 'phase': 'started', 'source': binding['observation'],
+                   'operation': operation, 'config_hash': eff['fingerprint'], 'image_read': image_read}
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            require_owner(self.store, db, run_id, binding)
+            if self.store.checkpoint_get_db(db, run_id, key) is not None:
+                raise StateConflict('Material preparation already has an owner')
+            self.store._put(db, run_id, key, started)
+        resources = ResourceManager(self.store, self.config.load().cleanup)
+        with resources.temporary('failed-source-material-probe') as probe, material_preparation_scope():
+            capability = await self._ensure_material_read(eff, probe, run_id, image_read)
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            require_owner(self.store, db, run_id, binding)
+            if self.store.checkpoint_get_db(db, run_id, key) != started:
+                raise StateConflict('Material preparation changed before completion')
+            self.store._put(db, run_id, key, {**started, 'phase': 'completed', 'capability': capability,
+                'native_cache_layout': eff.get('native_cache_layout')})
+        return capability
 
     async def _invoke_author(self, stage, context, schema, workspace, run_id, operation, access):
         from .authoring import AUTHOR_SCHEMAS
@@ -538,6 +590,11 @@ class ProviderRouter:
 
     async def _call_with_materials(self, eff, stage, context, schema, workspace, run_id, operation, fresh):
         access = _writer_access(operation)
+        from .candidate_environment_failure import provider_read_binding
+        role = _workspace_access.get()
+        selected_access = role[1] if role and role[0] == operation else None
+        failed_read = provider_read_binding(self.store, stage, workspace, run_id, selected_access)
+        read_access = selected_access if failed_read is not None else None
         scope = current_call(self.store, run_id, stage, operation)
         if scope is not None:
             from .output_limit_runtime import require_binding
@@ -571,14 +628,25 @@ class ProviderRouter:
             context = prepared.payload
             role = _workspace_access.get()
             metadata_correction = bool(role and role[0] == operation and role[1].purpose == "metadata_correction")
+            public_git_materials = None
             if access:
                 # Only the current public Git snapshot is immutable. The source
                 # itself is the writer's real candidate and is never duplicated.
                 review_materials = ReviewMaterials(workspace.parent / "public-git")
+            elif read_access:
+                # This is the actual retained directory, always mounted readonly.
+                # It has no writer lease and cannot inherit author overlays.
+                review_materials = ReviewMaterials(workspace)
+                public_git_materials = ReviewMaterials(workspace.parent / 'public-git')
             else:
                 workspace = create_view(workspace, root / "workspace", self.config.load().sensitive_paths,
                                         **({"maintenance": False} if scope is not None or is_review(stage) or metadata_correction else {}))
                 review_materials = ReviewMaterials(workspace) if is_review(stage) or metadata_correction else None
+            def verify_review_materials():
+                if review_materials is not None:
+                    review_materials.verify()
+                if public_git_materials is not None:
+                    public_git_materials.verify()
             if scope is not None:
                 from .output_limit_runtime import prepared_tree
                 workspace_view_manifest = prepared_tree(workspace)
@@ -680,7 +748,10 @@ class ProviderRouter:
             if stage == "material_probe" and delivery.file:
                 raise ProviderError("Material read probe exceeds the native input limit")
             if stage != "material_probe" and (context_files or image_read or source_read or delivery.file):
-                await self._ensure_material_read(eff, workspace, run_id, image_read)
+                if read_access:
+                    await self._prepare_failed_materials(eff, run_id, operation, failed_read, image_read)
+                else:
+                    await self._ensure_material_read(eff, workspace, run_id, image_read)
                 read_status = "observed_read"
             material = bundle(prompt, strict_schema(schema), context_files, assets,
                               {"provider": eff["kind"], "profile": eff["fingerprint"], "view": VIEW_VERSION,
@@ -695,6 +766,10 @@ class ProviderRouter:
                 on_demand_bytes=sum(p.stat().st_size for p in context_files),
                 over_target_reason="Mandatory instructions, constraints or unclassified extension" if material["over_target"] else "",
                 usage_scope="Initial prompt/schema characters and available attachment bytes; actual native tokens are recorded separately")
+            if read_access:
+                material['failed_source_read'] = {'source': str(workspace), 'mode': 'read_only',
+                    'candidate': failed_read['candidate']['id'], 'observation': failed_read['observation'],
+                    'input_seal': read_access.input_seal, 'public_git': public_git_materials.record()}
             self.store.checkpoint(run_id, "materials/" + presentation_owner, material)
             # One selective read-only tree avoids one bwrap mount per evidence file.
             # Preserve every original address, including references inside attachments.
@@ -712,17 +787,17 @@ class ProviderRouter:
                     review_materials.admit_projection(projected, destination)
                 material["review_inputs"] = review_materials.record()
                 self.store.checkpoint(run_id, "materials/" + presentation_owner, material)
-            if access:
+            if access or read_access:
                 readonly_overlays.append((workspace.parent / "public-git", workspace / ".git"))
             argv = transport.argv(eff, workspace, schema_file, out / "result.json", delivery.text, previous,
-                                  assets, context_files, **({"access": access} if access else {}))
+                                  assets, context_files, **({"access": access or read_access} if access or read_access else {}))
             env = dict(eff["environment"])
             cache_invocation = {"attempt": aid, "operation": operation, "provider": eff["provider"],
                                 "session_key": session_key, "input_identity": input_identity}
             if scope is not None:
                 cache_invocation.update(workspace_view_root=str(workspace), workspace_view_manifest=workspace_view_manifest,
                     artifact_projection_manifests={str(source): prepared_tree(source) for source, _ in readonly_overlays})
-            overlays = self._session_overlay(eff, run_id, presentation_owner + (aid if access else "") + VIEW_VERSION + PROMPT_VERSION + CONTEXT_VERSION + eff["fingerprint"] + digest(self.config.load().sensitive_paths),
+            overlays = self._session_overlay(eff, run_id, presentation_owner + (aid if access or read_access else "") + VIEW_VERSION + PROMPT_VERSION + CONTEXT_VERSION + eff["fingerprint"] + digest(self.config.load().sensitive_paths),
                                              cache_invocation=cache_invocation)
             secret_values = [v for k, v in env.items() if any(s in k.upper() for s in ("TOKEN", "SECRET", "API_KEY", "PASSWORD"))]
             self.store.event(run_id, "agent.started", {"attempt": aid, "operation": operation, "stage": stage,
@@ -793,9 +868,24 @@ class ProviderRouter:
                         semantic_workspace, cache_invocation, [out], reads, overlays,
                         [self.config.project, original_workspace], readonly_overlays)
                 if review_materials is not None:
-                    review_materials.verify()
+                    verify_review_materials()
+                if read_access:
+                    provider_read_binding(self.store, stage, workspace, run_id, read_access)
+                if read_access:
+                    from .candidate_environment_failure import require_owner
+                    from .faults import StateConflict
+                    reservation = 'failed-source-dispatch/' + digest([operation, failed_read['observation']])
+                    with self.store.connect() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        require_owner(self.store, db, run_id, failed_read)
+                        if self.store.checkpoint_get_db(db, run_id, reservation) is not None:
+                            raise StateConflict('Failed source readonly attempt already reserved')
+                        self.store._put(db, run_id, reservation, {'version': 1, 'status': 'reserved',
+                            'operation': operation, 'provider': eff['provider'], 'input': input_identity,
+                            'access': read_access.model_dump(), 'source': failed_read['observation'],
+                            'config_hash': eff['fingerprint']})
                 process = await self.sandbox.spawn(argv, workspace, env, [out, *([workspace] if access else [])], reads, overlays,
-                                                   hidden=[self.config.project] if access else [self.config.project, original_workspace],
+                                                   hidden=[self.config.project] if access or read_access else [self.config.project, original_workspace],
                                                    readonly_overlays=readonly_overlays,
                                                    discover_git=scope is not None,
                                                    **({"_incident_launch": managed_launch} if scope is not None else {}))
@@ -838,7 +928,7 @@ class ProviderRouter:
                         reader.cancel()
                     await asyncio.gather(*readers, return_exceptions=True)
                 failure_phase = "terminal_validation"
-                if access and ("result.denied_actions" in failure_facts.sources or not failure_facts.projection_complete):
+                if (access or read_access) and ("result.denied_actions" in failure_facts.sources or not failure_facts.projection_complete):
                     raise ProviderError("Candidate native refusal or incomplete failure observation; preserve the operation")
                 if process.returncode != 0 or decoder.error or not decoder.finished:
                     message = decoder.error or getattr(decoder, "stream_error", "") or "".join(errors)
@@ -858,7 +948,7 @@ class ProviderRouter:
                     raise ProviderError("Unsafe or invalid structured response file") from exc
                 if review_materials is not None:
                     try:
-                        review_materials.verify()
+                        verify_review_materials()
                     except ReviewMaterialChanged:
                         unaccepted = ArtifactStore(self.store.root).put({"response": response}, "unaccepted_review_response")
                         self.store.event(run_id, "review.result_unaccepted",
@@ -881,7 +971,7 @@ class ProviderRouter:
                     raise InvalidStructuredResponse("Invalid structured response: schema validation failed") from exc
                 if review_materials is not None:
                     try:
-                        review_materials.verify()
+                        verify_review_materials()
                     except ReviewMaterialChanged:
                         unaccepted = ArtifactStore(self.store.root).put(result.model_dump(mode="json"), "unaccepted_review")
                         self.store.event(run_id, "review.result_unaccepted",
@@ -916,7 +1006,7 @@ class ProviderRouter:
                 from .cleanup import finalize_async
                 if review_materials is not None and outcome != "success":
                     try:
-                        review_materials.verify()
+                        verify_review_materials()
                     except Exception:
                         try:
                             self.store.event(run_id, "review.materials_invalid",
@@ -1048,10 +1138,11 @@ class ProviderRouter:
                 "binary_hash": binary_hash, "version_hash": digest(version)}
 
     async def _ensure_material_read(self, eff, workspace, run_id, image_read):
-        identity = (await self._material_identity(eff, workspace, image_read))["key"]
+        observed = await self._material_identity(eff, workspace, image_read)
+        identity = observed['key']
         key = "material-capability/" + identity
         if self.store.get(run_id, key, {}).get("status") == "observed_read":
-            return
+            return {'key': key, 'record': self.store.get(run_id, key), 'identity': observed}
         if CALL.get() is not None:
             return await CALL.get().material_probe(self, eff, workspace, identity, image_read)
         resources = ResourceManager(self.store, self.config.load().cleanup)
@@ -1062,6 +1153,7 @@ class ProviderRouter:
             proof = confirm_read(response, expected)
             self.store.checkpoint(run_id, key, {**proof, "capability": identity,
                                               "scope": "text and PNG read; not task correctness" if image_read else "text read; not task correctness"})
+            return {'key': key, 'record': self.store.get(run_id, key), 'identity': observed}
 
     def _session_overlay(self, eff, run_id, operation, *, cache_invocation=None):
         env = eff["environment"]

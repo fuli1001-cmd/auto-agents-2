@@ -84,15 +84,20 @@ def eligible(engine, rid, pending):
         task = next(t for t in plan.tasks if t.id == binding['task_id'])
         saved = engine.store.get(rid, 'develop/task/' + task.id, {})
         work = Path(saved['workspace'])
-        owned = engine.store.root / 'worktrees' / rid
+        candidate_source = None
+        if saved.get('output_protocol') == 'workspace-files-v1':
+            from .candidate_environment_failure import diagnosis_binding
+            candidate_source = diagnosis_binding(engine, rid, pending, plan, task, saved)
+        owned = engine.store.root / ('candidates' if candidate_source else 'worktrees') / rid
         if (not work.is_absolute() or work.is_symlink() or not work.resolve().is_relative_to(owned.resolve())
-                or saved.get('commit') or saved.get('phase') not in {'applied', 'tested'}
+                or saved.get('commit') or saved.get('phase') not in ({'sealed'} if candidate_source else {'applied', 'tested'})
                 or binding != {'task_id': task.id, 'origin_id': task.origin_id or task.id,
                     'plan_hash': digest(plan.model_dump()), 'task_hash': digest(task.model_dump()),
-                    'base': git(work, 'rev-parse', 'HEAD'), 'source_hash': saved.get('source_hash'),
+                    'base': saved['base'] if candidate_source else git(work, 'rev-parse', 'HEAD'),
+                    'source_hash': saved.get('source_hash'),
                     'workspace': str(work),
                     'task_revision': engine.store.get(rid, 'task_state/' + task.id, {}).get('revision')}
-                or not saved.get('source_hash') or tree_hash(work) != saved['source_hash']):
+                or not saved.get('source_hash') or not candidate_source and tree_hash(work) != saved['source_hash']):
             return None
         argv = evidence['argv']
         if not isinstance(argv, list) or argv[1:] not in [['install', '--package-lock-only', '--ignore-scripts'], ['ci']]:
@@ -109,6 +114,10 @@ def eligible(engine, rid, pending):
         cwd = Path(evidence['cwd'])
         if argv[1:] == ['ci']:
             selected = [p for p in roots if p == cwd and (p / 'package-lock.json').is_file()]
+        elif candidate_source:
+            # This is the actual candidate cwd, with its failed declared output
+            # preserved. It is not the old temporary resolver-copy protocol.
+            selected = [p for p in roots if p == cwd]
         else:
             if (cwd.name != 'resolve' or cwd.parent.parent != engine.store.root / 'tmp'
                     or not re.fullmatch('node_[0-9a-f]+', cwd.parent.name)):
@@ -145,6 +154,10 @@ def admit(engine, rid, pending):
     if not checked:
         return False
     plan, task, saved, work = checked
+    candidate_source = None
+    if saved.get('output_protocol') == 'workspace-files-v1':
+        from .candidate_environment_failure import diagnosis_binding
+        candidate_source = diagnosis_binding(engine, rid, pending, plan, task, saved)
     task_key = 'develop/task/' + task.id
     queue = store.get(rid, QUEUE, {})
     current = store.get(rid, WAIT)
@@ -163,7 +176,15 @@ def admit(engine, rid, pending):
         raise StateConflict('Resolution admission changed while its evidence was being checked')
     failed = {**saved, 'phase': 'rejected', 'environment_error': pending['requirement']['reason'],
               'environment_failure': pending['requirement']['evidence']}
+    if candidate_source:
+        failed.update(source_hash=candidate_source['source_hash'], candidate_environment_failure=candidate_source)
+        guards.update({candidate_source['observation']['key']: candidate_source['capture_record'],
+            'workspace-candidate/' + candidate_source['candidate']['id']: candidate_source['candidate_record'],
+            'candidate-environment/' + candidate_source['candidate']['id']: candidate_source['environment']})
     failure = engine._task_failure(rid, task, failed, kind='environment', step='environment', record_outcome=False)
+    if candidate_source:
+        failure = failure.model_copy(update={'evidence': {**failure.evidence,
+            'candidate_environment_failure': candidate_source}})
     marker = {'version': 1, 'receipt': receipt_key, 'observation': identity}
     failure = failure.model_copy(update={'evidence': {**failure.evidence, 'resolution_diagnosis': marker}})
     count_key = 'recovery/count/' + failure.id
@@ -195,11 +216,23 @@ def admit(engine, rid, pending):
         QUEUE: {k: v for k, v in queue.items() if k != identity}, WAIT: None if current == pending else current,
         'recovery/active': {'version': 2, 'failure': failure.model_dump(), 'attempt': number},
         history_key: failure.model_dump(), count_key: number})
+    if candidate_source:
+        owner_key = candidate_source['owner']
+        guards[owner_key] = store.get(rid, owner_key)
+        if guards[owner_key] is not None:
+            raise StateConflict('Failed source diagnosis already owns a consumer reservation')
+        updates[owner_key] = {'version': 1, 'phase': 'admitted', 'binding': candidate_source,
+            'consumer': failed, 'task_state': guards['task_state/' + task.id]}
     record = {**marker, 'failure': failure.model_dump(), 'attempt': number,
-              'source_hash': saved['source_hash'], 'plan_hash': digest(plan.model_dump()),
+              'source_hash': failed['source_hash'], 'plan_hash': digest(plan.model_dump()),
               'task_key': task_key, 'questions': questions, 'previous_permit': previous_key,
               'allowed_initial_action': 'diagnose'}
-    if tree_hash(work) != saved['source_hash']:
+    if candidate_source:
+        from .candidate_environment_failure import require_diagnosis_source
+        require_diagnosis_source(engine.authoring.candidates, candidate_source)
+        record['candidate_source'] = candidate_source
+        record['previous_task'] = saved
+    elif tree_hash(work) != saved['source_hash']:
         raise StateConflict('Installation evidence source changed during admission')
     store.admit_resolution_diagnosis(rid, receipt_key, record, guards, updates, question_keys, questions)
     return True
@@ -255,6 +288,10 @@ def validate_permit(policy, rid, permit):
         return
     failure = FailureRecord.model_validate(raw)
     record = _receipt(policy, rid, failure)
+    if binding := record.get('candidate_source'):
+        from .candidate_environment_failure import require_owner
+        with policy.store.connect() as db:
+            require_owner(policy.store, db, rid, binding)
     if permit['action']['action'] == 'diagnose':
         if permit['source_hash'] != record['source_hash'] or permit['plan_hash'] != record['plan_hash']:
             raise StateConflict('Diagnosis admission inputs changed')

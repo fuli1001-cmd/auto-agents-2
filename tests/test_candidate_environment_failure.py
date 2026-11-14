@@ -217,3 +217,211 @@ async def test_failed_file_archive_loss_cannot_be_repaired_from_live_source(tmp_
     assert (Path(ref.source) / name).read_bytes() == source_bytes
     assert (not archive.exists()) if damage == 'missing' else archive.read_bytes() == b'corrupt retained object'
     assert workflow.agent.implementations == 1 and workflow.store.get(rid, 'rounds/T1')['round'] == 1
+
+
+@pytest.mark.parametrize('action', ['repair', 'recheck'])
+async def test_failed_candidate_enters_normal_readonly_diagnosis_without_retry(tmp_path, monkeypatch, action):
+    from auto_agents_2.provider_permissions import invocation_role
+    case = prepared(tmp_path)
+    workflow, rid, plan, base, context = case
+    boundary, original, ref = await fail(case)
+    marker = boundary.requirement.evidence['candidate_failed_generator']
+    initial = workflow.authoring.candidates.record(ref)
+    original_rounds = workflow.store.get(rid, 'rounds/T1')
+    await workflow._wait_prerequisite(rid, boundary)
+    active = workflow.store.get(rid, 'recovery/active')
+    binding = active['failure']['evidence']['candidate_environment_failure']
+    assert binding['candidate'] == ref.model_dump() and binding['observation'] == marker
+    assert active['failure']['kind'] == 'environment' and not workflow.store.pending(rid)
+    saved = workflow.store.get(rid, 'develop/task/T1')
+    assert saved['phase'] == 'rejected' and saved['author_input'] == original['author_input']
+    assert saved['source_hash'] == binding['source_hash']
+    invoke = workflow.agent.invoke
+    seen = []
+    async def diagnosis(stage, request, schema, work, run, operation, fresh=False, *, access=None):
+        assert stage in {'decision', 'recovery_diagnosis'}
+        assert work == Path(ref.source) and [work.stat().st_dev, work.stat().st_ino] == ref.directory_identity
+        assert access.mode == 'read_only' and not access.lease and access.input_seal == binding['source']
+        assert invocation_role(stage, access, workflow.authoring.candidates, run=rid,
+                               operation=operation, attempt='controlled-readonly-diagnosis') == 'read_only'
+        seen.append(stage)
+        result = await invoke(stage, request, schema, work, run, operation, fresh, access=access)
+        return result.model_copy(update={'action': action}) if stage == 'recovery_diagnosis' else result
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Diagnosis is not permission to repeat installation or dispatch another writer')
+    monkeypatch.setattr(workflow.agent, 'invoke', diagnosis)
+    monkeypatch.setattr(workflow.environments, '_command', forbidden)
+    monkeypatch.setattr(workflow.authoring, 'generate', forbidden)
+    await workflow.recovery.resume(rid)
+    assert seen == ['recovery_diagnosis'] and len(workflow.agent.diagnoses) == 1
+    assert workflow.agent.implementations == 1 and workflow.store.get(rid, 'rounds/T1') == original_rounds
+    saved = workflow.store.get(rid, 'develop/task/T1')
+    permit = workflow.store.get(rid, saved['recovery_permit'])
+    assert permit['phase'] == 'started' and permit['action']['action'] == action
+    assert permit['outcome']['tasks'] == {} and permit['resolution_diagnosis']['diagnosis_permit']
+    assert workflow.authoring.candidates.record(ref) == initial
+    assert not saved.get('commit') and not initial.get('acceptance')
+    if action == 'recheck':
+        assert saved['observation_id'] == ['recheck', active['failure']['id'], active['attempt'], 'T1']
+        assert saved['phase'] == 'reverify'
+
+
+@pytest.mark.parametrize('drift', ['source', 'answer', 'new_budget', 'environment', 'capture', 'archive'])
+async def test_failed_candidate_admission_cas_preserves_new_inputs(tmp_path, monkeypatch, drift):
+    case = prepared(tmp_path)
+    workflow, rid, plan, base, context = case
+    boundary, saved, ref = await fail(case)
+    marker = boundary.requirement.evidence['candidate_failed_generator']
+    admit = workflow.store.admit_resolution_diagnosis
+    retained = {}
+    answered = []
+    def compete(run, key, record, guards, updates, question_keys, questions):
+        names = set(guards) | set(updates) | {key}
+        if drift == 'source':
+            (Path(ref.source) / '.ignored-output').write_bytes(b'\x00concurrent-user-input')
+        elif drift == 'answer':
+            question = workflow.store.request(rid, 'clarify/concurrent/0', 'Fixture requirement input', 'fixture-answer')
+            workflow.store.answer(question['id'], 'Preserve the new user requirement')
+            answered.append(question['id'])
+        elif drift == 'new_budget':
+            name = 'rounds/concurrent_origin'
+            workflow.store.checkpoint(rid, name, {'round': 9, 'stalled': 2})
+            names.add(name)
+        elif drift == 'environment':
+            name = 'candidate-environment/' + ref.id
+            old = workflow.store.get(rid, name)
+            workflow.store.checkpoint(rid, name, {**old, 'concurrent_unknown_outcome': True})
+        elif drift == 'capture':
+            old = workflow.store.get(rid, marker['key'])
+            workflow.store.checkpoint(rid, marker['key'], {**old, 'phase': 'capturing'})
+        else:
+            receipt = workflow.artifacts.json(marker['receipt'])
+            source = workflow.artifacts.json(receipt['source'])
+            obj = source['entries']['package-lock.json']['object']
+            (workflow.artifacts.root / obj['hash'][:2] / obj['hash']).unlink()
+        retained.update({name: workflow.store.get(rid, name) for name in names})
+        return admit(run, key, record, guards, updates, question_keys, questions)
+    monkeypatch.setattr(workflow.store, 'admit_resolution_diagnosis', compete)
+    with pytest.raises((StateConflict, FileNotFoundError, ValueError)):
+        await workflow._wait_prerequisite(rid, boundary)
+    assert retained and {name: workflow.store.get(rid, name) for name in retained} == retained
+    assert workflow.store.get(rid, 'recovery/active') is None
+    assert workflow.store.get(rid, 'develop/task/T1') == saved
+    assert workflow.agent.implementations == 1 and not workflow.agent.diagnoses
+    assert workflow.store.get(rid, 'rounds/T1')['round'] == 1
+    if answered:
+        assert workflow.store.question(answered[0])['answer'] == 'Preserve the new user requirement'
+    if drift == 'source':
+        assert (Path(ref.source) / '.ignored-output').read_bytes() == b'\x00concurrent-user-input'
+
+
+@pytest.mark.parametrize('cut', ['admitted', 'provider_return', 'finish'])
+@pytest.mark.parametrize('drift', ['task', 'state', 'answer', 'new_budget'])
+async def test_diagnostic_consumer_and_authority_drift_cannot_dispatch(tmp_path, monkeypatch, cut, drift):
+    case = prepared(tmp_path)
+    workflow, rid, plan, base, context = case
+    boundary, original, ref = await fail(case)
+    await workflow._wait_prerequisite(rid, boundary)
+    active = workflow.store.get(rid, 'recovery/active')
+    binding = active['failure']['evidence']['candidate_environment_failure']
+    original_counts = workflow.store.get(rid, 'rounds/T1')
+    changed = {}
+    answers = []
+    def mutate():
+        assert not changed and not answers
+        if drift == 'answer':
+            question = workflow.store.request(rid, 'clarify/during-diagnosis/0', 'Concurrent user input', 'fixture-answer')
+            workflow.store.answer(question['id'], 'Retain this new answer')
+            answers.append(question['id'])
+        else:
+            key = {'task': 'develop/task/T1', 'state': 'task_state/T1', 'new_budget': 'rounds/new-origin'}[drift]
+            previous = workflow.store.get(rid, key, {})
+            value = ({**previous, 'revision': previous.get('revision', 0) + 1} if drift == 'state' else
+                     {'round': 7, 'stalled': 2} if drift == 'new_budget' else
+                     {**previous, 'concurrent_task_replacement': True})
+            workflow.store.checkpoint(rid, key, value)
+            changed[key] = value
+    invoke, finish = workflow.agent.invoke, workflow.store.finish_recovery
+    async def after_provider(*args, **kwargs):
+        result = await invoke(*args, **kwargs)
+        if args[0] == 'recovery_diagnosis':
+            mutate()
+        return result
+    def before_finish(*args, **kwargs):
+        mutate()
+        return finish(*args, **kwargs)
+    if cut == 'admitted':
+        mutate()
+    elif cut == 'provider_return':
+        monkeypatch.setattr(workflow.agent, 'invoke', after_provider)
+    else:
+        monkeypatch.setattr(workflow.store, 'finish_recovery', before_finish)
+    with pytest.raises(StateConflict):
+        await workflow.recovery.resume(rid)
+    assert {key: workflow.store.get(rid, key) for key in changed} == changed
+    if answers:
+        assert workflow.store.question(answers[0])['answer'] == 'Retain this new answer'
+    assert workflow.store.get(rid, 'rounds/T1') == original_counts
+    assert workflow.agent.implementations == 1
+    owner = workflow.store.get(rid, binding['owner'])
+    assert owner['phase'] == 'admitted'
+    with workflow.store.connect() as db:
+        permits = workflow.store.checkpoint_rows_db(db, rid, prefix='recovery/permits/')
+    own = [(key, value) for key, value in permits if value.get('authority_failure', {}).get('evidence', {}).get(
+        'candidate_environment_failure') == binding]
+    assert not any(value.get('outcome', {}).get('expected_tasks') for _, value in own)
+    if cut != 'finish':
+        assert not any(value['phase'] == 'completed' or value['action']['action'] != 'diagnose' for _, value in own)
+    for key, value in own:
+        if value['action']['action'] != 'diagnose':
+            with pytest.raises(StateConflict):
+                workflow.recovery_policy.validate_consumption(rid, key)
+    assert workflow.store.get(rid, 'recovery/completed/' + active['failure']['id'] + '/' + str(active['attempt'])) is None
+    assert len(workflow.agent.diagnoses) == (0 if cut == 'admitted' else 1)
+
+
+async def test_failed_source_privacy_drift_blocks_before_file_read(tmp_path, monkeypatch):
+    from auto_agents_2 import candidate_environment_failure as failure_module
+    from auto_agents_2.util import write_json
+    case = prepared(tmp_path)
+    workflow, rid, plan, base, context = case
+    boundary, saved, ref = await fail(case)
+    marker = boundary.requirement.evidence['candidate_failed_generator']
+    record = workflow.store.get(rid, marker['key'])
+    configuration = workflow.config.load().model_dump(mode='json')
+    configuration['sensitive_paths'] = ['package.json']
+    write_json(workflow.config.path, configuration)
+    def forbidden(*args, **kwargs):
+        pytest.fail('Changed privacy must be rejected before collecting any source body')
+    monkeypatch.setattr(failure_module, 'collect', forbidden)
+    with pytest.raises(StateConflict, match='privacy policy changed'):
+        require_failure(workflow.authoring.candidates, ref, marker['key'])
+    assert workflow.store.get(rid, marker['key']) == record
+    assert workflow.config.load().sensitive_paths == ['package.json']
+    assert workflow.agent.implementations == 1 and not workflow.agent.diagnoses
+
+
+@pytest.mark.parametrize('action', ['repair', 'recheck'])
+async def test_failed_dispatch_cannot_substitute_recheck_observation_id(tmp_path, monkeypatch, action):
+    case = prepared(tmp_path)
+    workflow, rid, plan, base, context = case
+    boundary, saved, ref = await fail(case)
+    await workflow._wait_prerequisite(rid, boundary)
+    before = workflow.store.get(rid, 'develop/task/T1')
+    counts = workflow.store.get(rid, 'rounds/T1')
+    respond = workflow.agent._respond
+    async def choice(stage, *args, **kwargs):
+        result = await respond(stage, *args, **kwargs)
+        return result.model_copy(update={'action': action}) if stage == 'recovery_diagnosis' else result
+    finish = workflow.store.finish_recovery
+    def wrong_observation(run, updates, pending, **kwargs):
+        changed = copy.deepcopy(updates)
+        changed['develop/task/T1']['observation_id'] = ['recheck', 'unrelated-failure', 99, 'T1']
+        return finish(run, changed, pending, **kwargs)
+    monkeypatch.setattr(workflow.agent, '_respond', choice)
+    monkeypatch.setattr(workflow.store, 'finish_recovery', wrong_observation)
+    with pytest.raises(StateConflict):
+        await workflow.recovery.resume(rid)
+    assert workflow.store.get(rid, 'develop/task/T1') == before
+    assert workflow.store.get(rid, 'rounds/T1') == counts and workflow.agent.implementations == 1
+    assert workflow.authoring.candidates.record(ref)['pending_derivation']

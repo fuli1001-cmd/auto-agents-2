@@ -3,6 +3,8 @@
 The successful derivation chain, candidate ref and pending intent stay unchanged.
 This observation is a prerequisite for later diagnosis, not retry authorization.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 
 from .candidate_workspace import SourceSeal, _shape, collect, delta
@@ -10,9 +12,16 @@ from .faults import StateConflict
 from .util import digest
 
 
+def _privacy(store, data):
+    from .config import ConfigStore
+    if ConfigStore(store.root.parent).load().sensitive_paths != data['spec']['sensitive_paths']:
+        raise StateConflict('Failed source privacy policy changed; preserve the snapshot without reading source bodies')
+
+
 def retain_lock_failure(candidates, ref, intent, evidence, cleanup, environment):
     store = candidates.store
     data = candidates.record(ref)
+    _privacy(store, data)
     source = Path(ref.source)
     outputs = intent.get('outputs', [])
     if (data.get('pending_derivation') != intent or intent.get('input_seal') != ref.seal
@@ -82,6 +91,7 @@ def require_failure(candidates, ref, key):
         raise StateConflict('Failed generator source capture has no known completion')
     receipt = candidates.artifacts.json(record['receipt'])
     data = candidates.record(ref)
+    _privacy(candidates.store, data)
     expected = record.get('input', {})
     if (receipt.get('version') != 1 or receipt.get('kind') != 'failed_generator'
             or receipt.get('input') != expected or expected.get('candidate') != ref.model_dump()
@@ -107,3 +117,215 @@ def require_failure(candidates, ref, key):
             if len(raw) != entry['size'] or digest(raw) != entry['hash']:
                 raise StateConflict('Failed generator file archive is corrupt')
     return receipt
+
+
+def diagnosis_binding(engine, rid, pending, plan, task, saved):
+    """Bind an original native failure to a retained task; no execution grant."""
+    from .candidate_workspace import CandidateRef
+    from .workspace import source_manifest_hash
+    marker = pending['requirement']['evidence'].get('candidate_failed_generator')
+    if not isinstance(marker, dict) or set(marker) != {'key', 'receipt'}:
+        raise StateConflict('Candidate environment failure lacks its exact captured source')
+    ref = CandidateRef.model_validate(saved['candidate'])
+    candidates = engine.authoring.candidates
+    receipt = require_failure(candidates, ref, marker['key'])
+    data = candidates.record(ref)
+    environment = engine.store.get(rid, 'candidate-environment/' + ref.id)
+    native = {k: v for k, v in pending['requirement']['evidence'].items()
+              if k not in {'candidate_failed_generator', 'controller_task'}}
+    if (ref.run != rid or saved.get('phase') != 'sealed' or saved.get('commit')
+            or data.get('failed_derivation') != marker or receipt['unexpected_paths']
+            or receipt['input']['failure'] != native or data.get('acceptance')
+            or saved.get('workspace') != ref.source or data['spec']['task'] != task.id
+            or data['spec']['origin'] != (task.origin_id or task.id)
+            or data['spec']['allowed_paths'] != task.allowed_paths
+            or data['spec']['contracts'].get('task') != digest(task.model_dump())
+            or data['spec']['contracts'].get('plan') != digest(plan.model_dump())
+            or data['spec']['contracts'] != saved.get('contracts')
+            or saved.get('authority_sources') != engine.authority.identity(rid)
+            or data['baseline']['commit'] != saved.get('base')
+            or not environment or environment.get('status') != 'started'
+            or environment.get('input_seal') != ref.seal or environment.get('plan_hash') != digest(plan.model_dump())):
+        raise StateConflict('Failed generator no longer belongs to this task, environment or authority')
+    snapshot = SourceSeal.model_validate(engine.artifacts.json(receipt['source']))
+    if any(entry['kind'] not in {'file', 'directory'} for entry in snapshot.entries.values()):
+        raise StateConflict('Failed generator source contains an inadmissible entry type')
+    return {'version': 1, 'candidate': ref.model_dump(), 'observation': marker, 'source': receipt['source'],
+        'owner': 'candidate-failed-diagnosis/' + pending['identity'],
+        'task_key': 'develop/task/' + task.id, 'state_key': 'task_state/' + task.id,
+        'source_hash': source_manifest_hash({'': {'kind': 'root', 'mode': ref.directory_mode}, **_shape(snapshot.entries)}),
+        'authority_sources': engine.authority.identity(rid), 'origin_state': engine.store.task_origin_state(rid),
+        'environment': environment, 'candidate_record': data,
+        'capture_record': engine.store.get(rid, marker['key'])}
+
+
+def require_diagnosis_source(candidates, binding):
+    from .candidate_workspace import CandidateRef
+    from .workspace import source_manifest_hash
+    ref = CandidateRef.model_validate(binding['candidate'])
+    receipt = require_failure(candidates, ref, binding['observation']['key'])
+    snapshot = SourceSeal.model_validate(candidates.artifacts.json(receipt['source']))
+    if (binding.get('version') != 1 or receipt['source'] != binding['source']
+            or receipt['unexpected_paths'] or candidates.record(ref) != binding['candidate_record']
+            or candidates.store.get(ref.run, binding['observation']['key']) != binding['capture_record']
+            or candidates.store.get(ref.run, 'candidate-environment/' + ref.id) != binding['environment']
+            or binding['source_hash'] != source_manifest_hash(
+                {'': {'kind': 'root', 'mode': ref.directory_mode}, **_shape(snapshot.entries)})):
+        raise StateConflict('Failed diagnostic source or its frozen owner changed')
+    return ref
+
+
+_diagnostic_source = ContextVar('failed_environment_diagnostic_source', default=None)
+
+
+@contextmanager
+def diagnosis_scope(engine, rid, binding):
+    from .candidate_workspace import source_identity_scope
+    candidates = engine.authoring.candidates
+    ref = require_diagnosis_source(candidates, binding)
+    if (ref.run != rid or engine.authority.identity(rid) != binding['authority_sources']
+            or engine.store.task_origin_state(rid) != binding['origin_state']):
+        raise StateConflict('Failed diagnostic source authority or budgets changed')
+    data = candidates.record(ref)
+    with engine.store.connect() as db:
+        require_owner(engine.store, db, rid, binding)
+    token = _diagnostic_source.set(binding)
+    try:
+        with source_identity_scope(ref, data['spec']['sensitive_paths'], data['placeholders']):
+            yield
+            require_diagnosis_source(candidates, binding)
+            with engine.store.connect() as db:
+                require_owner(engine.store, db, rid, binding)
+            if (engine.authority.identity(rid) != binding['authority_sources']
+                    or engine.store.task_origin_state(rid) != binding['origin_state']):
+                raise StateConflict('Failed source inputs changed during readonly recovery')
+    finally:
+        _diagnostic_source.reset(token)
+
+
+def diagnosis_access(stage, work, rid):
+    from .candidate_workspace import WorkspaceAccess
+    binding = _diagnostic_source.get()
+    if binding is None:
+        return None
+    ref = binding['candidate']
+    if stage not in {'decision', 'recovery_diagnosis'} or rid != ref['run'] or str(work) != ref['source']:
+        raise StateConflict('A failed environment observation grants only its exact readonly diagnosis/decision view')
+    # The failed snapshot is not the candidate's successful execution seal.
+    # Keep it as an explicitly bound readonly input, never mint a candidate
+    # execution reference or writer lease from the incomplete derivation.
+    return WorkspaceAccess(mode='read_only', purpose='decision' if stage == 'decision' else 'diagnosis',
+                           input_seal=binding['source'])
+
+
+def provider_read_binding(store, stage, work, rid, access):
+    binding = _diagnostic_source.get()
+    if binding is None:
+        return None
+    if access != diagnosis_access(stage, work, rid) or access.mode != 'read_only' or access.lease:
+        raise StateConflict('Failed source transport lost its explicit readonly access')
+    with store.connect() as db:
+        require_owner(store, db, rid, binding)
+    return binding
+
+
+@contextmanager
+def material_preparation_scope():
+    """A controlled material probe has its own empty view, not diagnostic roles."""
+    token = _diagnostic_source.set(None)
+    try:
+        yield
+    finally:
+        _diagnostic_source.reset(token)
+
+
+def require_owner(store, db, rid, binding):
+    """Check the retained consumer and complete source facts in the caller's transaction."""
+    from .candidate_workspace import CandidateWorkspace
+    from .review_authority import source_identity
+    def get(name):
+        return (store._submitted_answers(db, rid) if name == 'authority/submitted-answers'
+                else store.checkpoint_get_db(db, rid, name))
+    owner = get(binding['owner'])
+    active = get('recovery/active') or {}
+    rounds = store.checkpoint_rows_db(db, rid, prefix='rounds/')
+    origins = {'origins': get('task_origins') or {}, 'budgets': {
+        key.removeprefix('rounds/'): value for key, value in rounds if key != 'rounds/delivery'}}
+    if (not owner or owner.get('version') != 1 or owner.get('phase') not in {'admitted', 'dispatched'}
+            or owner.get('binding') != binding or binding['candidate']['run'] != rid
+            or get(binding['task_key']) != owner.get('consumer')
+            or get(binding['state_key']) != owner.get('task_state')
+            or any(get(key) != value for key, value in owner.get('controls', {}).items())
+            or owner.get('phase') == 'admitted' and active.get('failure', {}).get('evidence', {}).get(
+                'candidate_environment_failure') != binding
+            or source_identity(get) != binding['authority_sources'] or origins != binding['origin_state']):
+        raise StateConflict('Failed diagnostic consumer, authority, answers or full budget map changed')
+    require_diagnosis_source(CandidateWorkspace(store, None), binding)
+    return owner
+
+
+def recovery_transaction_guard(store, db, rid, updates, *, dispatch=False):
+    """Guard only this typed failure's recovery writes, not unrelated user input."""
+    relevant = any(name == 'recovery/active' or name.startswith((
+        'recovery/permits/', 'recovery/cycles/', 'recovery/diagnosis-progress-enrollment/',
+        'recovery/no-progress/')) for name in updates)
+    if not relevant and not dispatch:
+        return None
+    bindings = []
+    for name, value in updates.items():
+        raw = value.get('authority_failure', {}) if name.startswith('recovery/permits/') and isinstance(value, dict) else {}
+        if source := raw.get('evidence', {}).get('candidate_environment_failure'):
+            bindings.append(source)
+    active = store.checkpoint_get_db(db, rid, 'recovery/active', {}) or {}
+    if source := active.get('failure', {}).get('evidence', {}).get('candidate_environment_failure'):
+        bindings.append(source)
+    if not bindings:
+        return None
+    binding = bindings[0]
+    if any(row != binding for row in bindings):
+        raise StateConflict('Recovery transaction mixed different failed source owners')
+    owner = require_owner(store, db, rid, binding)
+    if ('recovery/active' in updates or dispatch) and active.get('failure', {}).get('evidence', {}).get(
+            'candidate_environment_failure') != binding:
+        raise StateConflict('Failed source recovery active owner was replaced')
+    if not dispatch:
+        if binding['task_key'] in updates or binding['state_key'] in updates:
+            raise StateConflict('Failed diagnostic consumers advance only with their dispatched action')
+        return binding, owner
+    consumer = updates.get(binding['task_key'])
+    state = updates.get(binding['state_key'])
+    if consumer is None and state is None:
+        return binding, owner  # A terminal refusal can retain the unchanged task.
+    if consumer is None or state is None:
+        raise StateConflict('Failed diagnostic dispatch lacks its exact task and state postimages')
+    permit_key = consumer.get('recovery_permit')
+    permit = updates.get(permit_key, store.checkpoint_get_db(db, rid, permit_key or '', {}))
+    action = permit.get('action', {}).get('action')
+    task = binding['task_key'].removeprefix('develop/task/')
+    mutable = {'phase', 'feedback', 'recovery_permit', 'revision'}
+    if action == 'recheck':
+        if consumer.get('observation_id') != ['recheck', active['failure']['id'], active['attempt'], task]:
+            raise StateConflict('Failed diagnostic recheck lost its exact independent observation identity')
+        mutable.add('observation_id')
+    if ({k: v for k, v in consumer.items() if k not in mutable}
+            != {k: v for k, v in owner['consumer'].items() if k not in mutable}):
+        raise StateConflict('Failed diagnostic dispatch would replace its retained source or author input')
+    if (action not in {'repair', 'recheck'} or permit.get('phase') != 'started'
+            or permit.get('outcome') != {'expected_tasks': [task], 'tasks': {}}
+            or permit.get('authority_failure', {}).get('evidence', {}).get('candidate_environment_failure') != binding
+            or consumer['phase'] != ('rejected' if action == 'repair' else 'reverify')
+            or state.get('evidence') != 'stale' or state.get('revision') != owner['task_state'].get('revision')):
+        raise StateConflict('Failed diagnostic dispatch lost its exact authorized action')
+    return binding, {**owner, 'phase': 'dispatched', 'consumer': consumer, 'task_state': state,
+                     'permit': permit_key}
+
+
+def publish_recovery_owner(store, db, rid, owned, updates):
+    if owned is None:
+        return
+    binding, owner = owned
+    controls = {**owner.get('controls', {})}
+    for key in updates:
+        if key.startswith(('recovery/permits/', 'recovery/cycles/')):
+            controls[key] = store.checkpoint_get_db(db, rid, key)
+    store._put(db, rid, binding['owner'], {**owner, 'controls': controls})

@@ -265,11 +265,13 @@ def test_old_v6_state_is_rejected_without_changing_counts_pause_or_answer(tmp_pa
 async def test_task_reaches_verified_result_after_twenty_failed_rounds(tmp_path):
     class PersistentAgent(ApprovingAgent):
         implementations = 0
-        async def invoke(self, stage, context, schema, *args, **kwargs):
+        async def _respond(self, stage, context, schema, *args, **kwargs):
             if stage == "implement":
                 self.implementations += 1
                 return ImplementationResult(summary="Next attempt", changes=[Change(path="value.py",
                     content=f"value = {self.implementations}\n")])
+            return await super()._respond(stage, context, schema, *args, **kwargs)
+        async def invoke(self, stage, context, schema, *args, **kwargs):
             if stage == "decision":
                 self.calls.append((stage, True))
                 return DecisionResult(action="approve", selected_action="repair", evidence_refs=["failure"],
@@ -319,12 +321,30 @@ async def test_environment_retry_exhaustion_is_a_decision_not_a_stop(tmp_path):
 
 
 async def test_exhausted_candidate_correction_returns_to_recovery_without_missing_check_count(tmp_path):
+    from auto_agents_2.context_plan import ContextPlanner
+    from auto_agents_2.evidence import invocation_identity
     workflow, rid = setup(tmp_path)
     base = workflow.workspaces.committed_baseline(rid, "main")
     command = Command(argv=[sys.executable, "-c", "assert True"])
     task = TaskSpec(id="T1", title="candidate", description="candidate", requirement_ids=["R1"],
                     allowed_paths=["calc.py", "tests"], acceptance=["valid candidate"], checks=[command])
     contract = PlanResult(summary="candidate", document="candidate", tasks=[task], final_checks=[command])
+    workflow.store.checkpoint(rid, 'plan', contract.model_dump())
+    work = workflow.workspaces.allocate(rid, 'T1-p0', base)
+    source = tree_hash(work)
+    original = {'task': task.model_dump(), 'specification': {},
+                'verification_contract': workflow._verification_contract(task.checks)}
+    proposal = ImplementationResult(summary='Persisted historical candidate awaiting patch preparation',
+        changes=[Change(path='calc.py', content='value = 1\n')]).model_dump()
+    call = {'identity': invocation_identity('implement', original, ImplementationResult,
+        work, workflow.config.load(), source), 'result': proposal}
+    presentation = ContextPlanner(workflow.artifacts).prepare('implement', original, work, 'develop/task/T1', run_id=rid)
+    workflow.store.checkpoints(rid, {'develop/task/T1': {'phase': 'implementing', 'workspace': str(work),
+        'source_hash': source, 'implementation': proposal}, 'invocation/develop/task/T1': call,
+        'presentation/develop/task/T1/' + call['identity']: {'identity': call['identity'],
+            'artifact': workflow.artifacts.put(presentation.record(), 'prepared_context')},
+        'rounds/T1': {'round': 1, 'stalled': 0, 'failure': ''},
+        'task_state/T1': {'version': 1, 'revision': 1, 'implementation': 'in_progress', 'evidence': 'absent'}})
     async def exhausted(*args, **kwargs):
         raise PatchRepairExhausted("fixture replacement correction exhausted")
     workflow.patch_repair.prepare = exhausted
@@ -333,6 +353,9 @@ async def test_exhausted_candidate_correction_returns_to_recovery_without_missin
     assert caught.value.failure.kind == "proposal" and caught.value.failure.step == "candidate"
     progress = workflow.convergence.state(rid, "T1")
     assert progress["missing"] == 0 and progress["stage_failures"] == {"candidate": 1}
+    assert workflow.store.get(rid, 'invocation/develop/task/T1') == call
+    assert tree_hash(work) == source and not (work / 'calc.py').exists()
+    assert not any(stage == 'implement' for stage, _ in workflow.agent.calls)
 
 
 async def test_pending_human_authorization_cannot_follow_plan_drift(tmp_path):
@@ -375,20 +398,79 @@ async def test_unpublished_delivery_can_diagnose_beyond_legacy_limit(tmp_path, g
     assert not workflow.store.pending(rid)
 
 
-async def test_user_edit_after_repair_dispatch_is_preserved(tmp_path):
-    workflow, rid, work, contract, _ = ready(tmp_path)
-    target = work / "part3.py"
-    target.write_text("retained = True\n")
-    workflow.store.checkpoint(rid, "develop/task/T3", {"phase": "rejected", "workspace": str(work),
-        "source_hash": tree_hash(work)})
+async def legacy_dispatch_user_edit_case(tmp_path, *, user_edit):
+    from auto_agents_2.context_plan import ContextPlanner
+    from auto_agents_2.evidence import invocation_identity
+    from auto_agents_2.faults import StateConflict
+    from auto_agents_2.legacy_source import capture_task
+    from auto_agents_2.workspace import git
+
+    class Agent(ApprovingAgent):
+        implementations = []
+        async def _respond(self, stage, context, schema, workspace, run, operation, fresh=False):
+            if stage == 'implement':
+                assert context['task']['id'] == 'T3'
+                assert (workspace / 'part3.py').read_text() == 'retained = True\n'
+                self.implementations.append(workspace)
+                return ImplementationResult(summary='Scoped direct repair retains old source', changes=[
+                    Change(path='part3.py', content='retained = True\nfixed = True\n'),
+                    Change(path='tests/test_3.py', content='from part3 import retained, fixed\ndef test_retained(): assert retained and fixed\n')])
+            return await super()._respond(stage, context, schema, workspace, run, operation, fresh)
+    actor = Agent()
+    workflow, rid, work, contract, _ = ready(tmp_path, actor)
+    base = git(work, 'rev-parse', 'HEAD')
+    work = workflow.workspaces.allocate(rid, 'T3-p0', base)
+    task = contract.tasks[2]
+    target = work / 'part3.py'
+    before = tree_hash(work)
+    original = {'task': task.model_dump(), 'specification': {},
+                'verification_contract': workflow._verification_contract(task.checks)}
+    proposal = ImplementationResult(summary='Historical stopped proposal', changes=[
+        Change(path='part3.py', content='retained = True\n')]).model_dump()
+    call = {'identity': invocation_identity('implement', original, ImplementationResult,
+        work, workflow.config.load(), before), 'result': proposal}
+    presentation = ContextPlanner(workflow.artifacts).prepare('implement', original, work, 'develop/task/T3', run_id=rid)
+    target.write_text('retained = True\n')
+    workflow.store.checkpoints(rid, {'develop/task/T3': {'phase': 'rejected', 'workspace': str(work),
+        'source_hash': tree_hash(work), 'implementation': proposal}, 'invocation/develop/task/T3': call,
+        'presentation/develop/task/T3/' + call['identity']: {'identity': call['identity'],
+            'artifact': workflow.artifacts.put(presentation.record(), 'prepared_context')},
+        'rounds/T3': {'round': 1, 'stalled': 0, 'failure': ''},
+        'task_state/T3': {'version': 1, 'revision': 1, 'implementation': 'needs_repair', 'evidence': 'stale'}})
     await workflow.recovery.resume(rid)
+    saved = workflow.store.get(rid, 'develop/task/T3')
+    capture_task(workflow, rid, task, contract, saved)  # Prove the unchanged old input is admissible.
+    permit_key = saved['recovery_permit']
+    permit = workflow.store.get(rid, permit_key)
+    counts = workflow.store.get(rid, 'rounds/T3')
     calls = len(workflow.agent.calls)
-    target.write_text("user_edit = True\n")
-    base = workflow.workspaces.committed_baseline(rid, "main")
-    with pytest.raises(AA2Error, match="preserve user edits"):
-        await workflow._task(rid, contract.tasks[2], base, contract, {"specification": {}})
-    assert target.read_text() == "user_edit = True\n"
-    assert len(workflow.agent.calls) == calls
+    if user_edit:
+        target.write_text('user_edit = True\n')
+        with pytest.raises(StateConflict, match='unused source/plan/scope permit'):
+            await workflow._task(rid, task, base, contract, {'specification': {}})
+        assert target.read_text() == 'user_edit = True\n'
+        assert workflow.store.get(rid, 'develop/task/T3') == saved
+        assert workflow.store.get(rid, permit_key) == permit and permit['outcome']['tasks'] == {}
+        assert workflow.store.get(rid, 'rounds/T3') == counts
+        assert len(workflow.agent.calls) == calls and not actor.implementations
+    else:
+        commit = await workflow._task(rid, task, base, contract, {'specification': {}})
+        accepted = workflow.store.get(rid, 'develop/task/T3')
+        assert accepted['commit'] == commit and accepted['output_protocol'] == 'workspace-files-v1'
+        assert accepted['review']['approved'] and accepted['checks'][0]['exit_code'] == 0
+        assert actor.implementations == [Path(accepted['workspace'])] and Path(accepted['workspace']) != work
+        assert target.read_text() == 'retained = True\n'
+        assert workflow.store.get(rid, 'rounds/T3')['round'] == 2
+        assert workflow.store.get(rid, permit_key)['outcome']['tasks']['T3']['status'] == 'verified'
+    assert workflow.store.get(rid, 'invocation/develop/task/T3') == call
+
+
+async def test_user_edit_after_repair_dispatch_is_preserved(tmp_path):
+    await legacy_dispatch_user_edit_case(tmp_path, user_edit=True)
+
+
+async def test_unchanged_historical_repair_input_continues_through_direct_author(tmp_path):
+    await legacy_dispatch_user_edit_case(tmp_path, user_edit=False)
 
 
 async def test_unpublished_identical_delivery_recheck_requires_a_new_model_permit(tmp_path):

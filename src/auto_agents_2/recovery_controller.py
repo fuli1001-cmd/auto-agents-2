@@ -370,6 +370,10 @@ class RecoveryController:
         if value is not None:
             with scope(self.engine, value):
                 return await self._resume(rid, final_source=value)
+        if active and (failed_source := active.get("failure", {}).get("evidence", {}).get("candidate_environment_failure")):
+            from .candidate_environment_failure import diagnosis_scope
+            with diagnosis_scope(self.engine, rid, failed_source):
+                return await self._resume(rid)
         return await self._resume(rid)
 
     async def _resume(self, rid, *, final_source=None):

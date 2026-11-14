@@ -116,8 +116,11 @@ class Store:
         """Dispatch and retire the obsolete question together; retain raw history."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            from .candidate_environment_failure import publish_recovery_owner, recovery_transaction_guard
+            failed_owner = recovery_transaction_guard(self, db, rid, updates, dispatch=True)
             for key, value in updates.items():
                 self._put(db, rid, key, value)
+            publish_recovery_owner(self, db, rid, failed_owner, updates)
             if pending:
                 db.execute("UPDATE questions SET superseded=1 WHERE run_id=? AND key=?",
                            (rid, f"replan-stalled/{pending['evaluation']}"))
@@ -580,6 +583,8 @@ class Store:
         """Publish related phases, round counters and evidence references atomically."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            from .candidate_environment_failure import publish_recovery_owner, recovery_transaction_guard
+            failed_owner = recovery_transaction_guard(self, db, rid, values)
             if usage:
                 provider, attempt, body = usage
                 db.execute("INSERT OR IGNORE INTO usage VALUES(?,?,?,?,?)",
@@ -592,6 +597,7 @@ class Store:
                         data = {**data, "round": max(data.get("round", 0), json.loads(existing[0]).get("round", 0))}
                 self._put(db, rid, key, data)
                 self._event(db, rid, "checkpoint.saved", {"key": key})
+            publish_recovery_owner(self, db, rid, failed_owner, values)
             if event is not None:
                 kind, data = event
                 self._event(db, rid, kind, data)
@@ -1058,6 +1064,8 @@ class Store:
         """CAS the state, human answers, grant and audit receipt in one transaction."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            from .candidate_environment_failure import publish_recovery_owner, recovery_transaction_guard
+            failed_owner = recovery_transaction_guard(self, db, rid, updates)
             if db.execute('SELECT 1 FROM checkpoint_records WHERE run_id=? AND key=?', (rid, receipt)).fetchone():
                 return True
             status = db.execute("SELECT status FROM runs WHERE id=?", (rid,)).fetchone()[0]
@@ -1072,6 +1080,7 @@ class Store:
                 return False
             for key, value in updates.items():
                 self._put(db, rid, key, value)
+            publish_recovery_owner(self, db, rid, failed_owner, updates)
             self._put(db, rid, receipt, {"actor": actor, "request": request, "result": result,
                 "result_key": result_key, "answers": answers or {}, "applied": True})
             db.execute("UPDATE questions SET superseded=1 WHERE run_id=? AND key LIKE 'incident/%' AND answer IS NULL", (rid,))
@@ -1439,6 +1448,20 @@ class Store:
             current = self._resolution_wait_questions(db, rid, question_keys)
             if current != questions or any(q["answer"] is not None for q in current):
                 raise StateConflict("Resolution admission cannot replace a concurrent human answer")
+            if source := record.get("candidate_source"):
+                from .candidate_environment_failure import require_diagnosis_source
+                from .candidate_workspace import CandidateWorkspace
+                from .review_authority import source_identity
+                def get(name):
+                    return (self._submitted_answers(db, rid) if name == "authority/submitted-answers"
+                            else self.checkpoint_get_db(db, rid, name))
+                origins = {key: value for key, value in self.checkpoint_rows_db(db, rid, prefix="rounds/")}
+                actual = {"origins": get("task_origins") or {}, "budgets": {
+                    key.removeprefix("rounds/"): value for key, value in origins.items() if key != "rounds/delivery"}}
+                if (source["candidate"]["run"] != rid or source_identity(get) != source["authority_sources"]
+                        or actual != source["origin_state"]):
+                    raise StateConflict("Failed source authority, submitted answers or budgets changed before diagnosis admission")
+                require_diagnosis_source(CandidateWorkspace(self, None), source)
             for key, value in updates.items():
                 self._put(db, rid, key, value)
             self._put(db, rid, receipt, record)

@@ -1065,6 +1065,23 @@ objects cannot be repaired by recapturing current files.
 The capture reservation precedes enumeration; an interrupted capture remains
 unknown and cannot rediscover a newer scene. This receipt leaves the original
 candidate reference, successful derivation chain and pending derivation unchanged.
-It grants no execution, installation retry or acceptance. Normal diagnosis and
-authorized repair continuation from this failed observation remain separate
+It grants no execution, installation retry or acceptance. Normal diagnosis can
+admit the exact observation through the existing unanswered-wait transaction.
+The owner freezes task/state postimages, authority and submitted answers, the
+complete origin budget map, candidate, capture and environment. Diagnosis
+completion, permit issuance/consumption and dispatch check these bindings inside
+their write transactions; legitimate permit/cycle and task transitions retain
+their exact controlled postimages. A recheck receives only its precise new
+observation identity and does not start an installer.
+
+Bound failed-source readers retain the actual directory and readonly public-Git
+overlay. Both are included in material verification; readers receive no writer
+lease or author mount. Required material preparation uses an independent empty
+probe directory before diagnosis reservation. Its unknown outcome remains
+occupied. The diagnosis itself is reserved only after projection, argv, session
+preparation and final input checks, immediately before its single launch; it
+cannot fall back to another provider or repeat an unknown launch. Controlled
+transport tests stop before provider launch or inject terminal bytes solely to
+test rejection, and provide no native qualification or live smoke evidence.
+Authorized repair initialization and full acceptance after this failure remain
 unfinished integration work.

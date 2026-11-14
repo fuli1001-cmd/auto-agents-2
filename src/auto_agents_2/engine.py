@@ -1202,6 +1202,12 @@ class WorkflowEngine:
             if workspace_access not in (None, final_access):
                 raise StateConflict("Final recovery read-only invocation binding changed")
             workspace_access = final_access
+        from .candidate_environment_failure import diagnosis_access
+        failed_access = diagnosis_access(stage, workspace, rid)
+        if failed_access is not None:
+            if workspace_access not in (None, failed_access):
+                raise StateConflict("Failed environment diagnostic read binding changed")
+            workspace_access = failed_access
         if stage == "provider_research":
             # Refresh only at a new logical call. ProposalRecovery keeps this input frozen.
             context = {**context, "submitted_answers": self.store.submitted_answers(rid),
