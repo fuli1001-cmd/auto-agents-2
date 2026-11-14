@@ -14,7 +14,7 @@ from auto_agents_2.recovery import Diagnosis
 from auto_agents_2.util import digest
 
 
-@pytest.mark.parametrize('drift', [None, 'answer', 'permit', 'failed_source'])
+@pytest.mark.parametrize('drift', [None, 'answer', 'permit', 'failed_source', 'native_bytes', 'native_status'])
 async def test_plan_author_has_own_scope_and_preserves_failed_input(tmp_path, monkeypatch, drift):
     engine, rid, plan, base, context = configured_case(tmp_path)
     seed_requirements(engine, rid, plan)
@@ -45,7 +45,7 @@ async def test_plan_author_has_own_scope_and_preserves_failed_input(tmp_path, mo
     changes = {}
     def race(ref, *, attempt):
         access = create(ref, attempt=attempt)
-        if engine.authoring.candidates.record(ref)['spec']['purpose'] == 'plan_amendment' and drift:
+        if engine.authoring.candidates.record(ref)['spec']['purpose'] == 'plan_amendment' and drift and not drift.startswith('native_'):
             if drift == 'answer':
                 question = engine.store.request(rid, 'clarify/plan-source-race/0', 'Concurrent input', 'fixture')
                 engine.store.answer(question['id'], 'preserve new answer')
@@ -59,6 +59,47 @@ async def test_plan_author_has_own_scope_and_preserves_failed_input(tmp_path, mo
                 (old_path / 'package.json').write_text('{"name":"preserve concurrent source"}')
         return access
     monkeypatch.setattr(engine.authoring.candidates, 'begin_write', race)
+    native_changes = []
+    if drift and drift.startswith('native_'):
+        from types import SimpleNamespace
+
+        from auto_agents_2.providers import ProviderRouter
+        from auto_agents_2.transports import CodexTransport
+        transport = CodexTransport()
+        native = engine.store.root / 'fake-plan-native'
+        native.mkdir()
+        monkeypatch.setattr(transport, 'native_home', lambda _: native)
+        router = ProviderRouter(engine.config, engine.store, engine.sandbox, transports={'codex': transport})
+        effective = {'kind': 'codex', 'provider': 'codex', 'binary': '/usr/bin/false', 'model': 'EXAMPLE_MODEL',
+            'effort': 'high', 'native_profile': '', 'level': 'fixture', 'prompt_profile': '', 'args': [],
+            'environment': {'CODEX_HOME': str(native)}, 'fingerprint': digest('no-launch-plan-fixture')}
+        monkeypatch.setattr(router, 'effective', lambda *args: effective)
+        monkeypatch.setattr(router, '_prepare_context', lambda *args: SimpleNamespace(payload={'fixture': 'inline plan'},
+            version='fixture-inline', purpose='plan', selections=[], reference_map={}))
+        argv = transport.argv
+        def changed_argv(*args, **kwargs):
+            result = argv(*args, **kwargs)
+            access = kwargs['access']
+            if drift == 'native_bytes':
+                target = Path(access.candidate.source) / 'concurrent-plan-input.txt'
+                target.write_text('preserve concurrent plan input')
+                native_changes.append(target)
+            else:
+                data = engine.authoring.candidates.record(access.candidate)
+                data.update(status='QUIESCENT', writer={**data['writer'], 'status': 'cleaned'})
+                key = 'workspace-candidate/' + access.candidate.id
+                engine.store.checkpoint(rid, key, data)
+                native_changes.append((key, data))
+            return result
+        monkeypatch.setattr(transport, 'argv', changed_argv)
+        async def forbidden_spawn(*args, **kwargs):
+            pytest.fail('Changed writer lifecycle/input after argv preparation must not spawn')
+        monkeypatch.setattr(router.sandbox, 'spawn', forbidden_spawn)
+        invoke = engine.agent.invoke
+        async def route(stage, ctx, schema, work, run, operation, fresh=False, *, access=None):
+            target = router.invoke if stage == 'plan' else invoke
+            return await target(stage, ctx, schema, work, run, operation, fresh, access=access)
+        monkeypatch.setattr(engine.agent, 'invoke', route)
     generate = engine.authoring.generate
     sealed = []
     async def after_author(*args, **kwargs):
@@ -72,6 +113,13 @@ async def test_plan_author_has_own_scope_and_preserves_failed_input(tmp_path, mo
     assert not engine.store.get(rid, 'develop/task/T1').get('commit')
     if drift:
         assert not authors and not sealed
+        if drift.startswith('native_'):
+            assert len(native_changes) == 1
+            if drift == 'native_bytes':
+                assert native_changes[0].read_text() == 'preserve concurrent plan input'
+            else:
+                key, data = native_changes[0]
+                assert engine.store.get(rid, key) == data
         for key, value in changes.items():
             assert (engine.store.question(value)['answer'] == 'preserve new answer' if key == 'question'
                     else engine.store.get(rid, key) == value)

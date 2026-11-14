@@ -123,18 +123,24 @@ def diagnosis_binding(engine, rid, pending, plan, task, saved):
     """Bind an original native failure to a retained task; no execution grant."""
     from .candidate_workspace import CandidateRef
     from .workspace import source_manifest_hash
-    marker = pending['requirement']['evidence'].get('candidate_failed_generator')
+    installation = 'candidate_failed_installation' in pending['requirement']['evidence']
+    marker_name = 'candidate_failed_installation' if installation else 'candidate_failed_generator'
+    marker = pending['requirement']['evidence'].get(marker_name)
     if not isinstance(marker, dict) or set(marker) != {'key', 'receipt'}:
         raise StateConflict('Candidate environment failure lacks its exact captured source')
     ref = CandidateRef.model_validate(saved['candidate'])
     candidates = engine.authoring.candidates
-    receipt = require_failure(candidates, ref, marker['key'])
+    if installation:
+        from .candidate_install_failure import require_ci_failure
+        receipt = require_ci_failure(candidates, ref, marker['key'])
+    else:
+        receipt = require_failure(candidates, ref, marker['key'])
     data = candidates.record(ref)
     environment = engine.store.get(rid, 'candidate-environment/' + ref.id)
     native = {k: v for k, v in pending['requirement']['evidence'].items()
-              if k not in {'candidate_failed_generator', 'controller_task'}}
+              if k not in {marker_name, 'controller_task'}}
     if (ref.run != rid or saved.get('phase') != 'sealed' or saved.get('commit')
-            or data.get('failed_derivation') != marker or receipt['unexpected_paths']
+            or data.get('failed_installation' if installation else 'failed_derivation') != marker or receipt['unexpected_paths']
             or receipt['input']['failure'] != native or data.get('acceptance')
             or saved.get('workspace') != ref.source or data['spec']['task'] != task.id
             or data['spec']['origin'] != (task.origin_id or task.id)
@@ -151,6 +157,7 @@ def diagnosis_binding(engine, rid, pending, plan, task, saved):
     if any(entry['kind'] not in {'file', 'directory'} for entry in snapshot.entries.values()):
         raise StateConflict('Failed generator source contains an inadmissible entry type')
     return {'version': 1, 'candidate': ref.model_dump(), 'observation': marker, 'source': receipt['source'],
+        **({'failure_kind': 'npm_ci'} if installation else {}),
         'owner': 'candidate-failed-diagnosis/' + pending['identity'],
         'task_key': 'develop/task/' + task.id, 'state_key': 'task_state/' + task.id,
         'source_hash': source_manifest_hash({'': {'kind': 'root', 'mode': ref.directory_mode}, **_shape(snapshot.entries)}),
@@ -163,7 +170,11 @@ def require_diagnosis_source(candidates, binding):
     from .candidate_workspace import CandidateRef
     from .workspace import source_manifest_hash
     ref = CandidateRef.model_validate(binding['candidate'])
-    receipt = require_failure(candidates, ref, binding['observation']['key'])
+    if binding.get('failure_kind') == 'npm_ci':
+        from .candidate_install_failure import require_ci_failure
+        receipt = require_ci_failure(candidates, ref, binding['observation']['key'])
+    else:
+        receipt = require_failure(candidates, ref, binding['observation']['key'])
     snapshot = SourceSeal.model_validate(candidates.artifacts.json(receipt['source']))
     if (binding.get('version') != 1 or receipt['source'] != binding['source']
             or receipt['unexpected_paths'] or candidates.record(ref) != binding['candidate_record']
@@ -203,8 +214,18 @@ def _require_plan_author(engine, rid, frozen, access=None, *, stage=None, work=N
             if (stage != 'plan' or not ref or ref.run != rid or str(work) != ref.source
                     or ref.id == binding['candidate']['id'] or data.get('spec') != pending['spec']
                     or access.mode != 'candidate_write' or not access.lease
-                    or data.get('writer', {}).get('lease') != access.lease):
+                    or data.get('status') != 'WRITING' or data.get('ref') != ref.model_dump()
+                    or data.get('writer', {}).get('status') != 'reserved'
+                    or data.get('writer', {}).get('lease') != access.lease
+                    or data.get('input_seal') != access.input_seal or ref.seal != access.input_seal):
                 raise StateConflict('Plan author must use its own exact candidate write lease, never failed source access')
+            producer = store.checkpoint_get_db(db, rid,
+                'authoring/' + digest([data['spec']['operation'], data['spec']['generation']]), {})
+            if (producer.get('status') != 'dispatched' or producer.get('access') != access.model_dump()
+                    or producer.get('candidate') != ref.model_dump()
+                    or producer.get('attempt') != data['writer']['attempt']):
+                raise StateConflict('Plan author writer producer changed before dispatch')
+            engine.authoring.candidates.verify_seal(ref, access.input_seal)
     from .plan_candidates import PlanCandidates
     PlanCandidates(engine).require_inputs(rid, Path(pending['integration']), pending)
 

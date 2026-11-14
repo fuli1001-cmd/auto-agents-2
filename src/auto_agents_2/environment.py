@@ -156,8 +156,17 @@ class EnvironmentManager:
         work = source if directory == "." else contained(source, directory)
         if not (work / "package-lock.json").is_file():
             raise PolicyViolation("Candidate npm ci requires a sealed and reviewed lock")
-        with execution_scope(binding, candidates):
-            await self.install_node(work, environment, frozen=True)
+        completion = {}
+        try:
+            with execution_scope(binding, candidates):
+                await self.install_node(work, environment, frozen=True, completion=completion)
+        except EnvironmentCommandError as exc:
+            from .candidate_install_failure import authored_lock, retain_ci_failure
+            if (exc.evidence.get('outcome') == 'nonzero_exit' and exc.evidence.get('capture_status') == 'complete'
+                    and completion.get('status') == 'cleaned' and authored_lock(candidates, ref, directory)):
+                observation = retain_ci_failure(candidates, binding, directory, exc.evidence, completion, environment)
+                exc.evidence = {**exc.evidence, 'candidate_failed_installation': observation}
+            raise
         candidates.verify_seal(ref, ref.seal)
 
     async def generate_candidate_types(self, binding, environment, directory="."):
@@ -541,15 +550,15 @@ class EnvironmentManager:
                                 "npm_debug": debug}
                 raise
 
-    async def install_node(self, workspace: Path, environment: Environment, *, frozen: bool = False):
+    async def install_node(self, workspace: Path, environment: Environment, *, frozen: bool = False, completion=None):
         from .candidate_workspace import require_execution_access
         require_execution_access(workspace, self.root)
         if not (workspace / "package.json").is_file():
             return
         async with self.shared.downloads(("npm",)) as caches:
-            return await self._install_node_cached(workspace, environment, frozen=frozen, caches=caches)
+            return await self._install_node_cached(workspace, environment, frozen=frozen, caches=caches, completion=completion)
 
-    async def _install_node_cached(self, workspace: Path, environment: Environment, *, frozen: bool, caches):
+    async def _install_node_cached(self, workspace: Path, environment: Environment, *, frozen: bool, caches, completion=None):
         with DiagnosticOperation(self.store, self.resources, "node/" + str(workspace)):
             if not (workspace / "package.json").is_file():
                 return
@@ -608,7 +617,8 @@ class EnvironmentManager:
                         await self.prepare_generated_types(workspace, environment)
                     return
                 await self._npm_command([npm, "ci"], workspace, variables, [modules, scratch, package_cache],
-                                        [environment.prefix], environment, timeout=900, cache_writes=list(caches.values()))
+                                        [environment.prefix], environment, timeout=900, cache_writes=list(caches.values()),
+                                        **({'completion': completion} if completion is not None else {}))
                 if digest([node_dependency_inputs(workspace) + lock_inputs(workspace, lock), lock.read_bytes().hex()]) != locked_inputs:
                     raise AA2Error("Npm installation inputs changed; installed files retained for reconciliation")
                 await self.prepare_node_browsers(workspace, environment)

@@ -1121,3 +1121,16 @@ reused after interruption, and invalid amendments retain normal rejection and
 correction handling. Full activation from this failed-generator source still
 requires a typed retained-source snapshot and subsequent consumer handoff; the
 ordinary successful-seal snapshot does not admit the failed generator delta.
+
+A complete nonzero `npm ci` exit with confirmed owned cleanup has a separate
+installation-failure observation. Initial admission is limited to an unchanged
+lock already present in the author seal. The receipt binds the execution gate,
+source seal, exact command and directory, environment identity and cleanup; it
+reuses verified archived source objects rather than inventing a generator delta.
+Missing cleanup or a changed command/source cannot create this receipt. The
+capture intent and candidate blocking marker are published in one transaction;
+a started capture without completion remains unknown. The failure marker blocks ordinary
+execution and acceptance, and the retained environment operation blocks automatic
+reinstallation. Readonly diagnosis can consume this evidence; a later repair or
+inspection still needs its own explicit continuation. A lock produced during the
+failed environment operation is not admitted by this initial implementation.

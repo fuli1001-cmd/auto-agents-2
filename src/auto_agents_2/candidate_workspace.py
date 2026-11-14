@@ -1078,7 +1078,7 @@ class CandidateWorkspace:
             entry = seal.entries.get(parsed.path)
             if not entry or parsed.seal != ref.seal or parsed.object != entry.get("object"):
                 raise StateConflict("Accepted document reference does not match the final source seal")
-        if data.get("pending_derivation") or data.get("pending_runtime"):
+        if data.get("pending_derivation") or data.get("pending_runtime") or data.get('failed_installation'):
             raise StateConflict("Unfinished controller operations block candidate acceptance")
         required = {
             "clarify": {"coverage_review"}, "provider_research": {"research_review"},
@@ -1206,6 +1206,8 @@ class CandidateWorkspace:
     def execution_state(self, ref):
         """Inspection may revisit accepted bytes; it cannot reopen source mutation."""
         data = self.record(ref)
+        if data.get('failed_installation'):
+            raise StateConflict('Failed candidate installation needs an independently authorized continuation')
         if data["status"] in {"ACCEPTED", "COMMITTED", "INTEGRATED"}:
             receipt = AcceptanceReceipt.model_validate(self.artifacts.json(data.get("acceptance", {})))
             if (receipt.candidate != ref.id or receipt.seal != ref.seal
