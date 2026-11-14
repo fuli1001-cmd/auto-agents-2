@@ -1134,3 +1134,14 @@ execution and acceptance, and the retained environment operation blocks automati
 reinstallation. Readonly diagnosis can consume this evidence; a later repair or
 inspection still needs its own explicit continuation. A lock produced during the
 failed environment operation is not admitted by this initial implementation.
+
+Recognized resolver crashes and declared-resolution failures also bind the actual
+completed failure scene. Their original classification and command diagnostics
+remain unchanged. Retention archives the native metadata consumer and full source
+receipt without starting recovery; normal `submit` then atomically publishes the
+active failure, cumulative observation count and readonly source owner. Both
+boundaries recheck source, authority, answers, task/state and all origin budgets.
+An interrupted submit rolls back together, and an identical submitted failure
+does not increment the count again. This first-failure path does not silently
+close an already outstanding repair/recheck permit; a repeated failure needs its
+separate terminal handoff before another continuation can be admitted.

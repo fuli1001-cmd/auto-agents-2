@@ -119,28 +119,25 @@ def test_solver_failure_outside_task_does_not_become_internal_incident():
 
 
 @pytest.mark.parametrize('interrupt', [False, True])
-async def test_engine_routes_real_npm_failure_to_diagnosis_and_preserves_resume(tmp_path, interrupt):
+async def test_engine_routes_real_npm_failure_to_diagnosis_and_preserves_resume(tmp_path, monkeypatch, interrupt):
     from test_manifest_references import plan
 
     class Agent(CodingAgent):
         attempts = 0
         stopped = False
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == 'implement':
                 if self.attempts:
                     assert 'edgesOut' in context['feedback']['environment_error']
-                    if interrupt and not self.stopped:
-                        self.stopped = True
-                        raise asyncio.CancelledError()
                     self.attempts += 1
                     return ImplementationResult(summary='scope-limited fixture repair', changes=[
                         Change(path='package.json', content='{"name":"fixture","version":"1.0.1"}')])
                 self.attempts += 1
-                result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+                result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
                 result.changes.append(Change(path='package.json', content='{"name":"fixture","version":"1.0.0"}'))
                 return result
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = Agent()
     workflow = engine(tmp_path, agent)
@@ -165,6 +162,8 @@ else:
             return environment
         workflow.environments.ensure = ensure
         workflow.environments.with_resolution = resolution
+        for name in ('ensure_candidate', 'generate_candidate_lock', 'install_candidate_node', 'generate_candidate_types'):
+            setattr(workflow.environments, name, getattr(EnvironmentManager, name).__get__(workflow.environments))
 
     bind(workflow)
     rid = workflow.store.admit('addition', {})['id']
@@ -179,12 +178,24 @@ else:
     assert caught.value.failure.kind == 'environment'
     assert not caught.value.failure.evidence['checks']
     assert workflow.store.get(rid, 'rounds/T1')['round'] == 1
-    failure_key = 'candidate/environment-failures/T1/p0/r1'
-    retained = workflow.store.get(rid, failure_key)
-    assert retained['patch'] and retained['implementation'] and not retained.get('commit')
+    with workflow.store.connect() as db:
+        failures = workflow.store.checkpoint_rows_db(db, rid, prefix='candidate/environment-failures/T1/recognized-')
+    assert len(failures) == 1
+    failure_key, retained = failures[0]
+    assert retained['output_protocol'] == 'workspace-files-v1' and retained['implementation'] and not retained.get('commit')
+    source = workflow.artifacts.json(retained['candidate_environment_failure']['source'])
+    assert {'calc.py', 'tests/test_calc.py', 'package.json', 'package-lock.json'} <= source['entries'].keys()
+    assert source['author_delta'] and retained['environment_failure']['classification'] == 'solver_crash'
     workflow.recovery.submit(rid, caught.value.failure)
     await workflow.recovery.resume(rid)
     if interrupt:
+        begin = workflow.authoring.candidates.begin_write
+        def before_writer(ref, *, attempt):
+            if workflow.authoring.candidates.record(ref)['spec']['generation'] == 2 and not agent.stopped:
+                agent.stopped = True
+                raise asyncio.CancelledError('Prepared repair input; no author has been dispatched')
+            return begin(ref, attempt=attempt)
+        monkeypatch.setattr(workflow.authoring.candidates, 'begin_write', before_writer)
         with pytest.raises(asyncio.CancelledError):
             await workflow._task(rid, proposal.tasks[0], base, proposal, context)
         workflow = engine(tmp_path, agent)

@@ -336,11 +336,12 @@ def require_owner(store, db, rid, binding):
     rounds = store.checkpoint_rows_db(db, rid, prefix='rounds/')
     origins = {'origins': get('task_origins') or {}, 'budgets': {
         key.removeprefix('rounds/'): value for key, value in rounds if key != 'rounds/delivery'}}
-    if (not owner or owner.get('version') != 1 or owner.get('phase') not in {'admitted', 'dispatched'}
+    if (not owner or owner.get('version') != 1 or owner.get('phase') not in {'retained', 'admitted', 'dispatched'}
             or owner.get('binding') != binding or binding['candidate']['run'] != rid
             or get(binding['task_key']) != owner.get('consumer')
             or get(binding['state_key']) != owner.get('task_state')
             or any(get(key) != value for key, value in owner.get('controls', {}).items())
+            or owner.get('phase') == 'retained' and (active or not owner.get('direct_failure'))
             or owner.get('phase') == 'admitted' and active.get('failure', {}).get('evidence', {}).get(
                 'candidate_environment_failure') != binding
             or source_identity(get) != binding['authority_sources'] or origins != binding['origin_state']):

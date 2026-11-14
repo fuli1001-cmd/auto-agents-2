@@ -214,7 +214,7 @@ async def test_failed_install_artifact_integrity_is_required_before_dispatch(tmp
 
 
 @pytest.mark.parametrize('interrupt', [False, True])
-async def test_real_engine_failure_diagnosis_mount_and_repair_resume(tmp_path, interrupt):
+async def test_real_engine_failure_diagnosis_mount_and_repair_resume(tmp_path, monkeypatch, interrupt):
     from test_manifest_references import plan
     from test_workflow import CodingAgent, engine
 
@@ -227,29 +227,29 @@ async def test_real_engine_failure_diagnosis_mount_and_repair_resume(tmp_path, i
     class Agent(CodingAgent):
         attempts = 0
         stopped = False
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
             if stage == 'recovery_diagnosis':
                 detail = context['failure']['evidence']['environment_failure']
                 assert detail['source_hash'] == tree_hash(workspace)
                 assert detail['runtime_identity'] == 'fixture-environment'
                 assert detail['npm_debug']['status'] == 'captured'
                 self.diagnosis_context = copy.deepcopy(context)
-                return await self.router.invoke(stage, context, schema, workspace, run_id, operation, fresh=fresh)
+                return await self.router.invoke(stage, context, schema, workspace, run_id, operation, fresh=fresh, access=access)
+            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh, access=access)
+
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == 'implement':
                 if self.attempts:
                     detail = context['feedback']['environment_failure']
                     assert any('ROOT_CAUSE_WITNESS' in workflow.artifacts.read(r) for r in detail['npm_debug']['logs'])
-                    if interrupt and not self.stopped:
-                        self.stopped = True
-                        raise asyncio.CancelledError()
                     self.attempts += 1
                     return ImplementationResult(summary='fixture causal correction', changes=[
                         Change(path='package.json', content='{"name":"fixture","version":"1.0.1"}')])
                 self.attempts += 1
-                result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+                result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
                 result.changes.append(Change(path='package.json', content='{"name":"fixture","version":"1.0.0"}'))
                 return result
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     project = tmp_path/'project'
     project.mkdir()
@@ -321,6 +321,8 @@ else:Path('node_modules').mkdir(exist_ok=True)
         async def resolution(work, environment): return environment
         e.environments.ensure = ensure
         e.environments.with_resolution = resolution
+        for name in ('ensure_candidate', 'generate_candidate_lock', 'install_candidate_node', 'generate_candidate_types'):
+            setattr(e.environments, name, getattr(EnvironmentManager, name).__get__(e.environments))
     bind(workflow)
     rid = workflow.store.admit('addition',{})['id']
     seed_original(workflow, rid)
@@ -331,17 +333,29 @@ else:Path('node_modules').mkdir(exist_ok=True)
     workflow.store.checkpoint(rid,'plan',proposal.model_dump())
     with pytest.raises(RecoveryNeeded) as caught:
         await workflow._task(rid,proposal.tasks[0],base,proposal,context)
-    retained = workflow.store.get(rid,'candidate/environment-failures/T1/p0/r1')
+    with workflow.store.connect() as db:
+        failures = workflow.store.checkpoint_rows_db(db, rid, prefix='candidate/environment-failures/T1/recognized-')
+    assert len(failures) == 1
+    failure_key, retained = failures[0]
+    assert retained['candidate_environment_failure']['source']
+    assert retained['environment_failure']['classification'] == 'solver_crash'
     workflow.recovery.submit(rid,caught.value.failure)
     await workflow.recovery.resume(rid)
     assert workflow.store.get(rid,'materials/recovery/diagnose/'+caught.value.failure.id+'/1')['materials']
     if interrupt:
+        begin = workflow.authoring.candidates.begin_write
+        def before_writer(ref, *, attempt):
+            if workflow.authoring.candidates.record(ref)['spec']['generation'] == 2 and not agent.stopped:
+                agent.stopped = True
+                raise asyncio.CancelledError('Prepared repair input; no author has been dispatched')
+            return begin(ref, attempt=attempt)
+        monkeypatch.setattr(workflow.authoring.candidates, 'begin_write', before_writer)
         with pytest.raises(asyncio.CancelledError):
             await workflow._task(rid,proposal.tasks[0],base,proposal,context)
         workflow = engine(project,agent)
         bind(workflow)
     await workflow._task(rid,proposal.tasks[0],base,proposal,context)
-    assert workflow.store.get(rid,'candidate/environment-failures/T1/p0/r1') == retained
+    assert workflow.store.get(rid, failure_key) == retained
     saved = workflow.store.get(rid,'develop/task/T1')
     assert saved['commit'] and saved['checks'][0]['exit_code']==0
     assert workflow.store.get(rid,'rounds/T1')['round']==2

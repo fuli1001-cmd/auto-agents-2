@@ -3875,12 +3875,10 @@ class WorkflowEngine:
             try:
                 ref, environment = await self._candidate_environment(ref, rid, plan, saved["request"])
             except DependencyResolutionError as exc:
-                saved.update(phase="rejected", environment_error=str(exc))
-                if exc.evidence:
-                    saved["environment_failure"] = {**exc.evidence, "source_hash": saved["source_hash"]}
-                self.store.checkpoint(rid, key, saved)
+                from .candidate_resolution_failure import retain
+                saved, failure = retain(self, rid, task, plan, saved, exc)
                 self._task_progress(rid, task, saved)
-                raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="environment", step="environment")) from exc
+                raise RecoveryNeeded(failure) from exc
             saved.update(candidate=ref.model_dump(), phase="execution_ready")
             self.store.checkpoint(rid, key, saved)
             commands = self._task_commands(rid, task, work, plan)

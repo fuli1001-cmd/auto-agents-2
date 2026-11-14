@@ -61,6 +61,9 @@ class RecoveryController:
         self.store = engine.store
 
     def submit(self, rid, failure):
+        from .candidate_resolution_failure import submit
+        if submit(self.engine, rid, failure):
+            return
         active = self.store.get(rid, "recovery/active")
         if active:
             if active["failure"]["id"] != failure.id:
