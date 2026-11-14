@@ -55,6 +55,8 @@ class ReviewEvidence:
         import json
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            from .candidate_environment_repair import validate_terminal_publication
+            validate_terminal_publication(self.store, db, rid, updates or {})
             def get(name):
                 if name == "authority/submitted-answers":
                     return self.store._submitted_answers(db, rid)

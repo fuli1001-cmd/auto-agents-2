@@ -374,9 +374,17 @@ class ProviderRouter:
         self._require_skill_dispatch(stage, run_id, operation, access)
         candidates.verify_seal(access.candidate, access.input_seal)
         effective = self.effective(stage, cfg.active_provider)
-        self.store.checkpoint(run_id, key, {"version": 1, "input": identity, "status": "reserved",
+        reservation = {"version": 1, "input": identity, "status": "reserved",
             "provider": effective["provider"], "model": effective["model"], "effort": effective["effort"],
-            "config_hash": effective["fingerprint"], "attempt": data["writer"]["attempt"]})
+            "config_hash": effective["fingerprint"], "attempt": data["writer"]["attempt"]}
+        failed_repair = bool(data.get('initialization') and candidates.artifacts.json(data['initialization']).get('kind') == 'failed_generator_repair_input')
+        if failed_repair:
+            from .candidate_environment_repair import reserve_native_call
+            reservation['failed_generator_repair'] = data['initialization']
+            if not reserve_native_call(candidates, access, operation, key, reservation):
+                raise StateConflict('Typed repair native reservation cannot fall through to ordinary dispatch')
+        else:
+            self.store.checkpoint(run_id, key, reservation)
         # A failed writer never enters the ordinary retry/failover loop. Even
         # no final message may accompany filesystem side effects.
         return await self._call(effective, stage, context, schema, workspace, run_id, operation, True)
@@ -590,6 +598,14 @@ class ProviderRouter:
 
     async def _call_with_materials(self, eff, stage, context, schema, workspace, run_id, operation, fresh):
         access = _writer_access(operation)
+        failed_writer = False
+        if access:
+            from .candidate_workspace import CandidateWorkspace
+            candidate_reader = CandidateWorkspace(self.store, None)
+            writer_data = candidate_reader.record(access.candidate)
+            failed_writer = bool(writer_data.get('initialization') and candidate_reader.artifacts.json(
+                writer_data['initialization']).get('kind') == 'failed_generator_repair_input')
+            failed_writer = failed_writer or bool(self.store.get(run_id, 'candidate-dispatch/' + access.lease, {}).get('failed_generator_repair'))
         from .candidate_environment_failure import provider_read_binding
         role = _workspace_access.get()
         selected_access = role[1] if role and role[0] == operation else None
@@ -884,6 +900,10 @@ class ProviderRouter:
                             'operation': operation, 'provider': eff['provider'], 'input': input_identity,
                             'access': read_access.model_dump(), 'source': failed_read['observation'],
                             'config_hash': eff['fingerprint']})
+                if access:
+                    from .candidate_environment_repair import require_native_call
+                    from .candidate_workspace import CandidateWorkspace
+                    require_native_call(CandidateWorkspace(self.store, resource_manager), access, operation, required=failed_writer)
                 process = await self.sandbox.spawn(argv, workspace, env, [out, *([workspace] if access else [])], reads, overlays,
                                                    hidden=[self.config.project] if access or read_access else [self.config.project, original_workspace],
                                                    readonly_overlays=readonly_overlays,

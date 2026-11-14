@@ -742,6 +742,9 @@ class RecoveryPolicy:
             cycle = self.store.get(rid, cycle_key)
         if cycle:
             updates[cycle_key] = {**cycle, "phase": "completed" if complete else "verifying", "outcomes": results}
+        if saved.get('failed_generator_repair') and complete:
+            from .candidate_environment_repair import terminal_updates
+            updates.update(terminal_updates(self.engine, rid, saved, task_id, outcome, updates))
         return updates
 
     def dispatch_updates(self, rid, active, targets):

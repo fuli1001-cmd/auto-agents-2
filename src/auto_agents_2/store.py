@@ -585,6 +585,8 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             from .candidate_environment_failure import publish_recovery_owner, recovery_transaction_guard
             failed_owner = recovery_transaction_guard(self, db, rid, values)
+            from .candidate_environment_repair import validate_terminal_publication
+            validate_terminal_publication(self, db, rid, values)
             if usage:
                 provider, attempt, body = usage
                 db.execute("INSERT OR IGNORE INTO usage VALUES(?,?,?,?,?)",

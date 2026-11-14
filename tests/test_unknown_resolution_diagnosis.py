@@ -1,6 +1,4 @@
 """Unknown solver observations admit diagnosis, never implicit repair or retry."""
-from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
-
 import asyncio
 import json
 import sys
@@ -8,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from authority_review_fixtures import seed_original
+from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 from test_manifest_references import plan
 from test_npm_failure_routing import installer
 from test_workflow import CodingAgent, engine
@@ -130,8 +129,14 @@ async def test_candidate_lock_unknown_failure_retains_diagnostics_without_comman
 
 
 async def test_real_unknown_npm_task_enters_diagnosis_then_protected_repair(tmp_path):
+    from auto_agents_2.candidate_workspace import CandidateRef, source_identity_scope
+    from auto_agents_2.workspace import tree_hash
     workflow, rid, proposal, base, context, boundary = await failed_command(tmp_path)
-    source = workflow.store.get(rid, "develop/task/T1")["source_hash"]
+    original = workflow.store.get(rid, 'develop/task/T1')
+    ref = CandidateRef.model_validate(original['candidate'])
+    data = workflow.authoring.candidates.record(ref)
+    with source_identity_scope(ref, data['spec']['sensitive_paths'], data['placeholders']):
+        source = tree_hash(Path(ref.source))  # Includes the actual failed lock output, not the earlier author input.
     await workflow._wait_prerequisite(rid, boundary)
     active = workflow.store.get(rid, "recovery/active")
     assert active["failure"]["kind"] == "environment"
@@ -143,6 +148,9 @@ async def test_real_unknown_npm_task_enters_diagnosis_then_protected_repair(tmp_
     assert len(workflow.agent.diagnoses) == 1
     saved = workflow.store.get(rid, "develop/task/T1")
     assert saved["source_hash"] == source and saved["recovery_permit"]
+    assert saved['author_input'] == original['author_input'] and saved['candidate'] == original['candidate']
+    with source_identity_scope(ref, data['spec']['sensitive_paths'], data['placeholders']):
+        assert tree_hash(Path(ref.source)) == source
     await workflow._task(rid, proposal.tasks[0], base, proposal, context)
     saved = workflow.store.get(rid, "develop/task/T1")
     assert saved["commit"] and saved["checks"][0]["exit_code"] == 0

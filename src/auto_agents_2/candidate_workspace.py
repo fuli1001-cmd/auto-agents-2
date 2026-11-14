@@ -772,9 +772,8 @@ class CandidateWorkspace:
         if data.get('initialization'):
             initialization = self.artifacts.json(data['initialization'])
             if initialization.get('kind') == 'failed_generator_repair_input':
-                from .candidate_environment_repair import require_initialization
-                require_initialization(self, CandidateSpec.model_validate(data['spec']), data['baseline']['commit'],
-                    {**initialization, 'receipt': data['initialization']}, writing=True)
+                from .candidate_environment_repair import begin_writer
+                return begin_writer(self, ref, attempt)
         if data.get("inspection_owner"):
             raise StateConflict("A same-source inspection cannot issue a new author lease")
         if data["spec"]["purpose"] == "final_task_repair":

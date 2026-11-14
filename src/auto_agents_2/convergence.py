@@ -60,6 +60,8 @@ class Convergence:
             after = {**budget, "stalled": state.get("stalled", 0)}
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
+                from .candidate_environment_repair import validate_progress
+                validate_progress(self.store, db, rid, receipt_context, approved)
                 if (self.store.checkpoint_get_db(db, rid, key) != prior_checkpoint
                         or self.store.checkpoint_get_db(db, rid, receipt) is not None
                         or self.store.checkpoint_get_db(db, rid, "rounds/" + owner) != budget):

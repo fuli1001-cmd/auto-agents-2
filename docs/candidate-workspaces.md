@@ -1091,6 +1091,23 @@ repeated. Candidate materialization consumes the complete entries and root mode,
 including directory metadata that Git cannot represent, then checks the full
 postimage. Revision and generated paths must match the frozen contract. This
 does not relax the normal precheck rejection of independent empty directories.
-Writer reservation and full acceptance after this failure remain unfinished
-integration work; both task entry and writer issuance block before consuming a
-new round until that explicit handoff exists.
+The unchanged-plan, single-task repair path consumes the existing scoped permit
+and atomically reserves one next implementation round. Its prepared producer,
+initialization receipt and candidate lease are checked in the same transaction;
+logical invocation and native dispatch consume that exact reservation separately.
+Missing writer markers and unknown launch outcomes block repeat dispatch.
+The new author edits the materialized candidate directly. Protection, controlled
+environment preparation, formal checks and independent implementation review all
+run on that directory before private Git acceptance. Task acceptance, the permit
+and cycle outcome, and the terminal repair receipt publish together under exact
+source, authority, answers and cumulative-budget guards. The source hash is
+derived from the verified seal inside publication, not trusted from the consumer.
+A completed publication can only be repeated as an exact no-op.
+
+Failed checks or independent review retain one atomic progress observation with
+its before/after budget and rejected consumer. Only that observation may explain
+the corresponding stalled-count change. Recovery after observation publication
+finishes the same refusal without rerunning checks, review, installation or the
+author. External origin/budget changes still block publication. This bounded
+repair path does not qualify native dispatch or complete the remaining failed
+environment recheck, plan-advance and lifecycle migration gates.

@@ -2757,10 +2757,15 @@ class WorkflowEngine:
         observation = self.store.get(rid, "replanning/evidence/task/" + owner) if checked else None
         phase = "checks" if checked else "environment" if saved.get("environment_error") else (
             "candidate" if saved.get("candidate_error") else "proposal")
+        atomic_progress = saved.get("plan_recheck") or saved.get("failed_generator_repair") and checked
+        receipt_context = ({"failure": saved["failed_repair_failure"], "consumer": saved}
+            if saved.get("failed_repair_failure") else {"consumer": saved}
+            if saved.get("failed_generator_repair") else None)
         progress = self.convergence.observe(rid, owner, token, observation, approved=approved, phase=phase,
             **({"budget": counters, **({"receipt_context": {"failure": saved["plan_recheck_failure"],
-                "consumer": saved}} if saved.get("plan_recheck_failure") else {})} if saved.get("plan_recheck") else {}))
-        if not saved.get("plan_recheck"):
+                "consumer": saved}} if saved.get("plan_recheck_failure") else
+                {"receipt_context": receipt_context} if receipt_context else {})} if atomic_progress else {}))
+        if not atomic_progress:
             self.store.checkpoint(rid, "rounds/" + owner, {**counters, "stalled": progress.get("stalled", 0)})
         return progress
 
@@ -3663,7 +3668,21 @@ class WorkflowEngine:
         key = "develop/task/" + task.id
         saved = self.store.get(rid, key, {})
         if saved.get('candidate_environment_failure') and saved.get('phase') in {'rejected', 'reverify'}:
-            raise StateConflict('Failed generator continuation requires its explicit input and author reservation; no new round or installer was started')
+            if saved['phase'] != 'rejected':
+                raise StateConflict('Failed generator inspection needs its own completed derivation continuation; no installer was started')
+            from .candidate_environment_repair import reserve_author
+            saved = reserve_author(self, rid, task, base, plan, saved, context)
+        if saved.get('failed_generator_repair'):
+            from .candidate_environment_failure import require_owner
+            reservation = self.store.get(rid, saved['failed_generator_repair'], {})
+            with self.store.connect() as db:
+                require_owner(self.store, db, rid, reservation['inputs']['source'])
+            from .candidate_environment_repair import finish_failure
+            failure = finish_failure(self, rid, task, saved)
+            if failure is not None:
+                raise RecoveryNeeded(failure)
+            if saved.get('phase') == 'rejected':
+                raise StateConflict('Reserved repair rejection needs its exact terminal handoff; another writer cannot reuse the permit')
         state_key = "task_state/" + task.id
         state = self.store.get(rid, state_key, {"version": 1, "revision": 1,
             "implementation": "pending", "evidence": "absent"})
@@ -3783,7 +3802,8 @@ class WorkflowEngine:
                 if scope.endswith(("package-lock.json", "next-env.d.ts")):
                     generated.append(scope)
             purpose = ("merge_repair" if saved.get("baseline_initialization", {}).get("conflicts") else
-                       "task_repair" if saved.get("parent_candidate") or saved.get("baseline_initialization", {}).get("kind") == "legacy_source_initialization"
+                       "task_repair" if saved.get("parent_candidate") or saved.get("baseline_initialization", {}).get("kind") in {
+                           "legacy_source_initialization", "failed_generator_repair_input"}
                        else "implementation")
             spec = CandidateSpec.for_run(self.store, run=rid, operation=key, stage="implement", purpose=purpose,
                 generation=saved["generation"], task=task.id, origin=task.origin_id or task.id,
@@ -3845,6 +3865,7 @@ class WorkflowEngine:
                 raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="proposal", step="candidate")) from exc
         # Accepted/committed candidates reconcile Git without reinstalling,
         # rerunning checks or obtaining another review.
+        self.store.checkpoint(rid, key, saved)
         data = candidates.record(ref)
         if data.get("acceptance") and not saved.get("candidate_recheck"):
             if saved.get("phase") == "reverify":
@@ -3876,6 +3897,11 @@ class WorkflowEngine:
                     failure = check_failure(commands, checks, task=task, evidence_ref=key)
                     failure = failure.model_copy(update={"evidence": {
                         **failure.evidence, **failure_input(self, rid, task, saved)}})
+                    if saved.get('failed_generator_repair'):
+                        saved['failed_repair_failure'] = failure.model_dump()
+                        self._task_progress(rid, task, saved, checked=True)
+                        from .candidate_environment_repair import finish_failure
+                        raise RecoveryNeeded(finish_failure(self, rid, task, self.store.get(rid, key)))
                     if saved.get("plan_recheck"):
                         saved["plan_recheck_failure"] = failure.model_dump()
                         self._task_progress(rid, task, saved, checked=True)
@@ -3900,6 +3926,12 @@ class WorkflowEngine:
                 self._task_design_context(rid, work)
                 if not review.approved:
                     saved["phase"] = "rejected"
+                    if saved.get('failed_generator_repair'):
+                        failure = self._task_failure(rid, task, saved, kind='review', step='review', record_outcome=False)
+                        saved['failed_repair_failure'] = failure.model_dump()
+                        self._task_progress(rid, task, saved, checked=True)
+                        from .candidate_environment_repair import finish_failure
+                        raise RecoveryNeeded(finish_failure(self, rid, task, self.store.get(rid, key)))
                     if saved.get("plan_recheck"):
                         failure = self._task_failure(rid, task, saved, kind="review", step="review", record_outcome=False)
                         saved["plan_recheck_failure"] = failure.model_dump()

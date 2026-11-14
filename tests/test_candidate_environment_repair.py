@@ -103,7 +103,7 @@ async def test_private_input_interruption_is_retained_without_rebuild(tmp_path, 
     assert (Path(ref.source) / 'package-lock.json').read_bytes() == b''
 
 
-async def test_repair_candidate_consumes_full_entries_and_root_mode_before_writer(tmp_path):
+async def test_repair_candidate_consumes_full_entries_and_root_mode_before_writer(tmp_path, monkeypatch):
     from auto_agents_2.candidate_workspace import CandidateSpec, _shape
     case = prepared(tmp_path)
     engine, rid, plan, base, context = case
@@ -123,11 +123,27 @@ async def test_repair_candidate_consumes_full_entries_and_root_mode_before_write
     assert child.directory_identity != ref.directory_identity
     with pytest.raises(StateConflict, match='author reservation'):
         engine.authoring.candidates.begin_write(child, attempt='must-not-issue-a-writer')
-    with pytest.raises(StateConflict, match='no new round'):
+    reserved = []
+    def before_lease(candidate, *, attempt):
+        # The standalone materialization above has no authoring journal. The
+        # normal controller owns a separately created PREPARED input; neither
+        # directory has been authored, so no authored source is copied here.
+        data = engine.authoring.candidates.record(candidate)
+        actual = engine.authoring.candidates.verify_seal(candidate, candidate.seal)
+        assert data['initialization'] == value['receipt']
+        assert _shape(actual.entries) == _shape(value['entries'])
+        assert candidate.directory_mode == value['root_mode']
+        reserved.append(candidate)
+        raise asyncio.CancelledError('Controller reserved the real next round; writer not started')
+    monkeypatch.setattr(engine.authoring.candidates, 'begin_write', before_lease)
+    with pytest.raises(asyncio.CancelledError):
         await engine._task(rid, plan.tasks[0], base, plan, context)
     assert engine.authoring.candidates.record(child)['status'] == 'PREPARED'
     assert not engine.authoring.candidates.record(child).get('writer')
-    assert engine.store.get(rid, 'rounds/T1')['round'] == 1 and engine.agent.implementations == 1
+    assert len(reserved) == 1
+    assert engine.authoring.candidates.record(reserved[0])['status'] == 'PREPARED'
+    assert not engine.authoring.candidates.record(reserved[0]).get('writer')
+    assert engine.store.get(rid, 'rounds/T1')['round'] == 2 and engine.agent.implementations == 1
     assert engine.authoring.candidates.record(ref) == original
 
 

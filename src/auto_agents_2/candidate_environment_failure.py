@@ -247,6 +247,10 @@ def require_owner(store, db, rid, binding):
         return (store._submitted_answers(db, rid) if name == 'authority/submitted-answers'
                 else store.checkpoint_get_db(db, rid, name))
     owner = get(binding['owner'])
+    if owner and owner.get('phase') == 'author_reserved':
+        from .candidate_environment_repair import require_author_owner
+        require_author_owner(store, db, rid, binding, owner)
+        return owner
     active = get('recovery/active') or {}
     rounds = store.checkpoint_rows_db(db, rid, prefix='rounds/')
     origins = {'origins': get('task_origins') or {}, 'budgets': {
@@ -285,6 +289,10 @@ def recovery_transaction_guard(store, db, rid, updates, *, dispatch=False):
     if any(row != binding for row in bindings):
         raise StateConflict('Recovery transaction mixed different failed source owners')
     owner = require_owner(store, db, rid, binding)
+    if owner.get('phase') == 'author_reserved':
+        if dispatch or 'recovery/active' in updates:
+            raise StateConflict('A reserved repair author cannot reopen its earlier diagnostic dispatcher')
+        return binding, owner
     if ('recovery/active' in updates or dispatch) and active.get('failure', {}).get('evidence', {}).get(
             'candidate_environment_failure') != binding:
         raise StateConflict('Failed source recovery active owner was replaced')
@@ -324,6 +332,8 @@ def publish_recovery_owner(store, db, rid, owned, updates):
     if owned is None:
         return
     binding, owner = owned
+    if owner.get('phase') == 'author_reserved':
+        return  # The immutable author handoff owns its distinct terminal receipt.
     controls = {**owner.get('controls', {})}
     for key in updates:
         if key.startswith(('recovery/permits/', 'recovery/cycles/')):
