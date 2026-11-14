@@ -75,11 +75,19 @@ class Convergence:
                         or self.store.checkpoint_get_db(db, rid, receipt) is not None
                         or self.store.checkpoint_get_db(db, rid, "rounds/" + owner) != budget):
                     raise StateConflict("Inspection progress inputs changed before observation publication")
+                progress_receipt = {**result, 'state': state, 'budget_before': budget, 'budget_after': after,
+                    'approved': approved, 'phase': phase, **({'context': receipt_context} if receipt_context is not None else {})}
+                terminal_updates = {}
+                if receipt_context and receipt_context.get('generator_inspection'):
+                    from .candidate_generator_failure import publication_updates
+                    terminal_updates = publication_updates(self.store, db, rid, receipt_context, progress_receipt)
                 self.store._put(db, rid, key, state)
                 self.store._put(db, rid, receipt, {**result, "state": state,
                     "budget_before": budget, "budget_after": after, "approved": approved,
                     "phase": phase, **({"context": receipt_context} if receipt_context is not None else {})})
                 self.store._put(db, rid, "rounds/" + owner, after)
+                for name, value in terminal_updates.items():
+                    self.store._put(db, rid, name, value)
                 self.store._event(db, rid, "automation.progress", event)
         return state
 

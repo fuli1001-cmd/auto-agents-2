@@ -1246,9 +1246,16 @@ source history, verification observation and required preview context on that sa
 source and frozen runtime. Its authority receipt binds the exact operation, request
 and readonly candidate access. Approval and rejection remain durable observations;
 known responses reconcile without another call, while unknown calls stay blocked.
-Evidence and authority drift prevent observation publication. Failure handoff and
-final acceptance/publication remain separate pending gates; neither these checks
-nor an approved review accepts the task.
+Evidence and authority drift prevent observation publication. A real failed check
+or independently rejected implementation now retains one exact refusal input.
+Progress measurement, the rejected task consumer, the original permit/cycle failure
+and terminal receipt publish in one transaction. Only that observation's precise
+budget postimage is valid on restart; other source, authority, task or budget drift
+still blocks. Completed refusals reproduce the original failure without commands,
+reviews or new author rounds, and require the original reports and archives to
+remain intact. A new task/plan/base cannot borrow that terminal observation.
+Successful acceptance/Git publication and subsequent newly authorized recovery
+remain separate continuations; neither checks nor an approved review accepts the task.
 Additional roots or pending generated type
 source remain explicitly blocked until their own finite continuations exist. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the

@@ -86,10 +86,14 @@ def _require_controls(store, db, rid, binding, owner):
         raise StateConflict('Generator recheck owner is missing')
     key = owner.get('inspection', '')
     value = store.checkpoint_get_db(db, rid, key, {})
+    from .candidate_generator_failure import terminal_preimages
+    preimages, owner = terminal_preimages(store, db, rid, key, value, owner)
     def get(name):
+        if name in preimages:
+            return preimages[name]
         return store._submitted_answers(db, rid) if name == 'authority/submitted-answers' else store.checkpoint_get_db(db, rid, name)
     origins = {'origins': get('task_origins') or {}, 'budgets': {
-        name.removeprefix('rounds/'): data for name, data in store.checkpoint_rows_db(db, rid, prefix='rounds/')
+        name.removeprefix('rounds/'): get(name) for name, data in store.checkpoint_rows_db(db, rid, prefix='rounds/')
         if name != 'rounds/delivery'}}
     from .candidate_generator_handoff import pending_consumer
     from .candidate_workspace import CandidateWorkspace

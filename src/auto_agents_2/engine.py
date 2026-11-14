@@ -3665,6 +3665,14 @@ class WorkflowEngine:
         candidates = self.authoring.candidates
         key = "develop/task/" + task.id
         saved = self.store.get(rid, key, {})
+        if saved.get('generator_inspection_failure'):
+            from .candidate_generator_failure import finish as finish_inspection_failure
+            inspection_key = saved['generator_inspection_failure']
+            previous = self.store.get(rid, inspection_key, {})
+            if saved.get('recovery_permit') == previous.get('permit_key'):
+                if base != previous.get('base'):
+                    raise StateConflict('Failed inspection baseline changed; retain its exact source for a bound continuation')
+                raise RecoveryNeeded(finish_inspection_failure(self, rid, inspection_key, task, plan, context))
         if saved.get('generator_recheck_episode') and saved.get('phase') == 'sealed':
             from .candidate_generator_handoff import rethrow
             rethrow(self, rid, saved)
@@ -3701,7 +3709,10 @@ class WorkflowEngine:
                 from .candidate_generator_checks import run as generator_checks
                 await generator_checks(self, rid, episode, task, plan, context)
                 from .candidate_generator_review import review as generator_review
-                await generator_review(self, rid, episode, task, plan, context)
+                inspection_review = await generator_review(self, rid, episode, task, plan, context)
+                if not inspection_review.approved:
+                    from .candidate_generator_failure import finish as finish_inspection_failure
+                    raise RecoveryNeeded(finish_inspection_failure(self, rid, episode, task, plan, context))
                 raise StateConflict('Generator environment prepared; formal task verification and acceptance still require their own consumers')
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)

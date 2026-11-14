@@ -57,8 +57,9 @@ def materials(engine, rid, key, task, plan, context):
         if problem:
             # The exact failed evidence is retained; terminal recovery is a separate gate.
             store.checkpoint(rid, key + '/verification-problem', problem.model_dump())
-            raise StateConflict('Formal task evidence rejected; preserve its exact failure before recovery publication',
-                                evidence_refs=[key + '/verification-problem'])
+            from .candidate_generator_failure import finish
+            from .recovery import RecoveryNeeded
+            raise RecoveryNeeded(finish(engine, rid, key, task, plan, context))
         observation = engine._verification_observation(commands, checks, environment, production)
         consumer = {**deepcopy(value['consumer']), 'candidate': ref.model_dump(), 'workspace': ref.source,
                     'source_hash': tree_hash(work), 'checks': checked['checks']}

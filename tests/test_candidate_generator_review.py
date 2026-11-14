@@ -5,6 +5,7 @@ import pytest
 from test_candidate_generator_recheck import dispatched
 
 from auto_agents_2.faults import StateConflict
+from auto_agents_2.recovery import RecoveryNeeded
 from auto_agents_2.verification import VerificationService
 
 
@@ -56,8 +57,12 @@ async def test_production_generator_recheck_independent_review_same_source(tmp_p
             pytest.fail('Review restart must not spawn checks or another provider call')
         monkeypatch.setattr(engine.agent, 'invoke', forbidden)
         monkeypatch.setattr(engine.sandbox, 'spawn', forbidden)
-    with pytest.raises(StateConflict, match='outcome is unknown' if boundary == 'unknown' else 'formal task verification and acceptance still require'):
-        await engine._observed_task(rid, plan.tasks[0], base, plan, {})
+    if boundary == 'reject':
+        with pytest.raises(RecoveryNeeded) as rejected:
+            await engine._observed_task(rid, plan.tasks[0], base, plan, {})
+    else:
+        with pytest.raises(StateConflict, match='outcome is unknown' if boundary == 'unknown' else 'formal task verification and acceptance still require'):
+            await engine._observed_task(rid, plan.tasks[0], base, plan, {})
     data = engine.store.get(rid, engine.authoring.candidates._key(original.id))
     key = data['generator_recheck']
     reviewed = engine.store.get(rid, key + '/review')
@@ -67,16 +72,28 @@ async def test_production_generator_recheck_independent_review_same_source(tmp_p
         assert reviewed['phase'] == ('rejected' if boundary == 'reject' else 'approved')
         assert reviewed['review']['approved'] is (boundary != 'reject')
         assert reviewed['authority']['operation'] == calls[0] and len(calls) == 1
-    assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
-    assert engine.store.task_origin_state(rid) == counts and not data.get('acceptance')
+    assert engine.agent.implementations == 1 and not data.get('acceptance')
+    if boundary != 'reject':
+        assert engine.store.get(rid, 'develop/task/T1') == saved
+        assert engine.store.task_origin_state(rid) == counts
     if boundary == 'reject':
         async def forbidden(*args, **kwargs):
             pytest.fail('Persisted rejected review cannot dispatch again or rerun checks')
         monkeypatch.setattr(engine.agent, 'invoke', forbidden)
         monkeypatch.setattr(engine.sandbox, 'spawn', forbidden)
-        with pytest.raises(StateConflict, match='formal task verification and acceptance still require'):
+        terminal = engine.store.get(rid, key + '/terminal')
+        after = engine.store.task_origin_state(rid)
+        assert terminal['failure']['failure'] == rejected.value.failure.model_dump()
+        assert terminal['permit']['phase'] == terminal['cycle']['phase'] == 'completed'
+        assert terminal['permit']['outcome']['tasks']['T1']['kind'] == 'review'
+        assert after['budgets']['T1']['round'] == counts['budgets']['T1']['round'] == 1
+        with pytest.raises(RecoveryNeeded) as replay:
             await engine._observed_task(rid, plan.tasks[0], base, plan, {})
+        assert replay.value.failure == rejected.value.failure
         assert engine.store.get(rid, key + '/review') == reviewed
+        assert engine.store.get(rid, 'develop/task/T1') == terminal['consumer']
+        assert terminal['consumer']['request'] == saved['request']
+        assert engine.store.task_origin_state(rid) == after
 
 
 @pytest.mark.parametrize('drift', ['checks', 'environment', 'authority', 'source', 'cached_invocation',

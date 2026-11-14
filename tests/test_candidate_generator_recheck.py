@@ -8,9 +8,19 @@ from auto_agents_2.candidate_generator_recheck import reserve
 from auto_agents_2.faults import StateConflict
 
 
-async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False, browser_package=False, shared_cache_root=None, browser_native=False, metadata_runtime=False):
+async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False, browser_package=False, shared_cache_root=None, browser_native=False, metadata_runtime=False, broken_implementation=False):
     case = prepared(tmp_path)
     engine, rid, plan, base, context = case
+    if broken_implementation:
+        original_author_response = engine.agent._respond
+        async def broken(stage, *args, **kwargs):
+            result = await original_author_response(stage, *args, **kwargs)
+            if stage == 'implement':
+                for change in result.changes:
+                    if change.path == 'calc.py':
+                        change.content = 'def add(a, b): return 0\n'
+            return result
+        monkeypatch.setattr(engine.agent, '_respond', broken)
     if shared_cache_root is not None:
         from auto_agents_2.shared_cache import SharedCache
         from auto_agents_2.util import write_json
