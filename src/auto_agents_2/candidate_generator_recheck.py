@@ -204,7 +204,7 @@ def command_scene(candidates, rid, key, value, command, before):
     raise StateConflict('Generator command result is unknown; never replay it')
 
 
-def before_command(store, argv, work):
+def before_command(store, argv, work, *, env=None):
     import os
     from pathlib import Path
 
@@ -217,6 +217,9 @@ def before_command(store, argv, work):
     data = candidates.record(binding.candidate)
     key = data.get('generator_recheck')
     if not key:
+        return
+    from .candidate_browser_commands import before_command as before_browser_command
+    if before_browser_command(store, argv, work, binding, env or {}):
         return
     from .candidate_generator_environment import before_command as before_node_command
     if before_node_command(store, argv, work, binding):

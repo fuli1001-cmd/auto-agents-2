@@ -71,6 +71,9 @@ def expected_candidate(candidates, rid, key, value, protected, record):
 
 
 def require_execution(candidates, ref, data):
+    from .candidate_browser_commands import require_binding
+    if require_binding(candidates, ref, data):
+        return
     key = data['generator_recheck']
     record = candidates.store.get(ref.run, key + '/node-ci', {})
     if (_scope.get() != (str(candidates.store.root), ref.run, key)

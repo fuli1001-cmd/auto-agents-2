@@ -368,7 +368,7 @@ class EnvironmentManager:
         from .candidate_workspace import require_execution_access
         require_execution_access(workspace, self.root)
         from .candidate_generator_recheck import before_command
-        before_command(self.store, argv, workspace)
+        before_command(self.store, argv, workspace, env=env)
         options = {"cache_writes": list(cache_writes)} if cache_writes else {}
         logs = []
         secrets = [v for k, v in env.items() if SECRET.search(k)] + sensitive_values(workspace, self.config.load().sensitive_paths)

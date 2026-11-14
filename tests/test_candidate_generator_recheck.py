@@ -8,7 +8,7 @@ from auto_agents_2.candidate_generator_recheck import reserve
 from auto_agents_2.faults import StateConflict
 
 
-async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False, browser_package=False, shared_cache_root=None):
+async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False, browser_package=False, shared_cache_root=None, browser_native=False):
     case = prepared(tmp_path)
     engine, rid, plan, base, context = case
     if shared_cache_root is not None:
@@ -18,7 +18,7 @@ async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variabl
         body['shared_cache'] = {'enabled': True, 'root': str(shared_cache_root)}
         write_json(engine.config.path, body)
         engine.environments.shared = SharedCache(engine.config)
-    if successful_recheck or variable_exit or browser_package:
+    if successful_recheck or variable_exit or browser_package or browser_native:
         import json
 
         from auto_agents_2.environment import Environment, EnvironmentManager
@@ -37,6 +37,36 @@ async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variabl
                 "    Path('node_modules/playwright-core').mkdir(exist_ok=True)\n"
                 "    Path('node_modules/playwright-core/package.json').write_text(json.dumps({'name':'playwright-core','version':'1.55.1'}))\n"
                 "    Path('node_modules/playwright-core/browsers.json').write_text(json.dumps({'browsers':[{'name':'chromium','revision':'123'}]}))")
+        if browser_native:
+            browser_script = """import os, sys
+from pathlib import Path
+root = Path(os.environ['PLAYWRIGHT_BROWSERS_PATH'])
+if '--dry-run' in sys.argv:
+    print('unsupported fixture dry-run format' if os.environ.get('AA2_SYNTHETIC_BROWSER_FORMAT') else 'browser: chromium\\n  Install location: ' + str(root / 'chromium-123'))
+else:
+    assert sys.argv[1:] == ['install', 'chromium']
+    component = root / 'chromium-123'
+    component.mkdir(parents=True)
+    (component / 'INSTALLATION_COMPLETE').touch()
+    binary = component / 'chrome'
+    binary.write_text('#!/bin/sh\\nexit 0\\n')
+    binary.chmod(0o755)
+    (root / '.links').mkdir()
+    (root / '.links/client').write_text('synthetic package client')
+    print('installed synthetic browser material')
+"""
+            first, rest = script.split("\n", 1)
+            script = first + "\nBROWSER_SCRIPT = " + repr(browser_script) + "\n" + rest
+            script = script.replace("write_text('throw new Error(\"browser stage must be separate\");')", "write_text(BROWSER_SCRIPT)")
+            node = prefix / 'bin/node'
+            node.write_text(f"#!{__import__('sys').executable}\n" + """import json, os, sys
+from pathlib import Path
+if sys.argv[1] == '-e':
+    print(json.dumps([str(Path(os.environ['PLAYWRIGHT_BROWSERS_PATH']) / 'chromium-123/chrome') for _ in sys.argv[4:]]))
+else:
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+""")
+            node.chmod(0o755)
         npm.write_text(script)
         (prefix / 'aa2-ready.json').write_text(json.dumps({
             'fingerprint': 'fixture-node', 'integrity': EnvironmentManager.integrity(prefix)}))

@@ -1215,8 +1215,15 @@ object, source-alias/index proof, original CI integrity, module/parent directory
 identities and actual publication descriptors are checked. Only the declared
 browser alias may differ from the original CI material. Alias/file publication
 never overwrites an occupied unrelated postimage, and completed binding reentry
-reuses its original receipt. Cache miss and local installation remain explicitly
-pending until finite command consumers exist. These observations do not publish
+reuses its original receipt. Cache-miss preparation now has separate finite dry-run, install and executable-path
+probe consumers for the configured shared-cache protocol. Every command binds
+its exact argv/cwd, candidate execution, download configuration, scratch/install
+directory identities and original dependencies. Actual stdout/cleanup observations
+precede parsing and publication; known results reconcile without another command,
+while unknown launches remain occupied. Install/probe material is captured at
+command return and compared at final CAS. Client `.links` normalization has its
+own exact before/after intent. These staged command results still require cache
+publication and binding; local installation remains explicitly pending. These observations do not publish
 complete environment or task acceptance. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the
 same observation without another command. Existing diagnosis admission atomically

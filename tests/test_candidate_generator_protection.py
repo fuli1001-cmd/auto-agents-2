@@ -13,8 +13,8 @@ from auto_agents_2.candidate_workspace import CandidateRef
 from auto_agents_2.faults import StateConflict
 
 
-async def successful(tmp_path, monkeypatch, *, browser_package=False, shared_cache_root=None):
-    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True, browser_package=browser_package, shared_cache_root=shared_cache_root)
+async def successful(tmp_path, monkeypatch, *, browser_package=False, shared_cache_root=None, browser_native=False):
+    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True, browser_package=browser_package, shared_cache_root=shared_cache_root, browser_native=browser_native)
     command = engine.environments._command
     async def execute(argv, work, env, *args, **kwargs):
         return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
