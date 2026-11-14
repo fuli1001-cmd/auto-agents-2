@@ -327,36 +327,46 @@ async def test_declared_generated_input_invalidates_cached_check(tmp_path):
 async def test_delivery_repair_replays_partial_replace_once(tmp_path, monkeypatch):
     import asyncio
 
-    from test_workflow import CodingAgent, engine
+    from test_decisions import ApprovingAgent
+    from test_workflow import engine
 
     from auto_agents_2.models import ImplementationResult
-    class RepairAgent(CodingAgent):
-        proposals = 0
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
-            if context.get("review_kind") == "recovery_diagnosis":
-                return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
-            if stage == "implement":
-                self.proposals += 1
-                return ImplementationResult(summary="repair", changes=[Change(path=name, operation="replace", old_text="old", content="new") for name in ("one.py", "two.py")])
-            return authority_review(context, approved=True, summary="approved")
-    agent = RepairAgent()
+    class RetainedAgent(ApprovingAgent):
+        async def _respond(self, stage, *args, **kwargs):
+            assert stage != 'implement', 'A persisted old repair must not request a new JSON author'
+            return await super()._respond(stage, *args, **kwargs)
+    agent = RetainedAgent()
     workflow = engine(tmp_path, agent)
-    (tmp_path / "one.py").write_text("old")
-    (tmp_path / "two.py").write_text("old")
-    workflow.workspaces.checkpoint(tmp_path, "refs/aa2/fixture/base", "baseline")
-    rid = workflow.store.admit("idea", {})["id"]
+    for name in ('one.py', 'two.py'):
+        (tmp_path / name).write_text('old')
+    base = workflow.workspaces.checkpoint(tmp_path, 'refs/aa2/fixture/base', 'baseline')
+    rid = workflow.store.admit('historical repair', {})['id']
     seed_original(workflow, rid)
+    feedback, scopes = {'failure': 'same'}, ['one.py', 'two.py']
+    proposal = ImplementationResult(summary='Persisted historical repair', changes=[
+        Change(path=name, operation='replace', old_text='old', content='new') for name in scopes])
+    feedback_id = digest([feedback, scopes])
+    trigger = digest([tree_hash(tmp_path), feedback_id])
+    pending = {'identity': digest([trigger, feedback_id]), 'trigger': trigger, 'feedback_identity': feedback_id,
+        'feedback': feedback, 'scopes': scopes, 'base_source': tree_hash(tmp_path), 'base_head': base,
+        'round': 1, 'rejection': {}, 'recovery_permit': None, 'proposal': proposal.model_dump()}
+    workflow.store.checkpoints(rid, {'candidate/delivery-repair': pending, 'rounds/delivery': {'round': 1}})
+    with workflow.store.connect() as db:
+        original_wire = workflow.store.checkpoint_wire_bytes_db(db, rid, 'candidate/delivery-repair')
     def interrupted(work, patch):
         apply_prepared(work, patch[:1])
         raise asyncio.CancelledError()
-    monkeypatch.setattr("auto_agents_2.engine.apply_prepared", interrupted)
+    monkeypatch.setattr('auto_agents_2.engine.apply_prepared', interrupted)
     with pytest.raises(asyncio.CancelledError):
-        await workflow._delivery_repair(rid, tmp_path, {"failure": "same"}, ["one.py", "two.py"])
-    monkeypatch.setattr("auto_agents_2.engine.apply_prepared", apply_prepared)
-    await workflow._delivery_repair(rid, tmp_path, {"failure": "same"}, ["one.py", "two.py"])
-    assert agent.proposals == 1
-    assert workflow.store.get(rid, "rounds/delivery")["round"] == 1
-    assert (tmp_path / "two.py").read_text() == "new"
+        await workflow._delivery_repair(rid, tmp_path, feedback, scopes)
+    assert (tmp_path / 'one.py').read_text() == 'new' and (tmp_path / 'two.py').read_text() == 'old'
+    monkeypatch.setattr('auto_agents_2.engine.apply_prepared', apply_prepared)
+    await workflow._delivery_repair(rid, tmp_path, feedback, scopes)
+    assert not any(stage == 'implement' for stage, _ in agent.calls)
+    archive = workflow.store.get(rid, 'legacy-delivery-operation/' + pending['identity'])
+    assert workflow.artifacts.bytes(archive['wires']['consumer']) == original_wire
+    assert workflow.store.get(rid, 'rounds/delivery')['round'] == 1
+    assert all((tmp_path / name).read_text() == 'new' for name in scopes)
 
 
 @pytest.mark.asyncio
@@ -401,19 +411,45 @@ def test_all_images_are_attached_and_material_targets_do_not_truncate(tmp_path):
 
 
 @pytest.mark.asyncio
+def historical_delivery_fixture(project, requirement):
+    """A real older admission and persisted JSON document, before v1 allocation."""
+    from test_workflow import CodingAgent, engine
+
+    from auto_agents_2.models import DocumentResult
+    document = DocumentResult(summary='Historical delivery guide', document='# Historical guide',
+        files=[Change(path='README.md', content='# Historical user guide\nRun pytest tests.\n')]).model_dump()
+    class HistoricalAgent(CodingAgent):
+        async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
+            assert stage != 'readme', 'Historical document must not dispatch another JSON author'
+            result = await super()._respond(stage, context, schema, work, rid, operation, fresh)
+            if stage == 'implement':
+                workflow.store.checkpoints(rid, {'invocation/readme': {
+                    'identity': 'historical-quality-document', 'result': document},
+                    'candidate/readme': {'document': document}})
+            return result
+    agent = HistoricalAgent()
+    workflow = engine(project, agent)
+    rid = workflow.store.admit(str(requirement), workflow.config.load().model_dump(mode='json'),
+                              original_project=project)['id']
+    base = workflow.workspaces.committed_baseline(rid, 'main')
+    workflow.store.checkpoint(rid, 'baseline', base)
+    workflow.store.update(rid, target_branch='main')
+    assert workflow.store.get(rid, 'skills/policy') is None
+    return workflow, agent, rid
+
+
 @pytest.mark.parametrize("phase", ["ready", "publishing", "published", "runtime"])
 async def test_legacy_delivery_resume_preserves_publication_and_budgets(tmp_path, phase):
     import asyncio
 
-    from test_workflow import CodingAgent, engine
+    from test_workflow import engine
 
     from auto_agents_2.workspace import legacy_tree_hash
     project = tmp_path / "project"
     project.mkdir()
     requirement = tmp_path / "request.md"
     requirement.write_text("Add numbers")
-    agent = CodingAgent()
-    workflow = engine(project, agent)
+    workflow, agent, rid = historical_delivery_fixture(project, requirement)
     save = workflow.delivery.save
     def interrupt(rid, journal, next_phase=None):
         save(rid, journal, next_phase)
@@ -421,9 +457,10 @@ async def test_legacy_delivery_resume_preserves_publication_and_budgets(tmp_path
             raise asyncio.CancelledError()
     workflow.delivery.save = interrupt
     with pytest.raises(asyncio.CancelledError):
-        await workflow.start(str(requirement))
+        await workflow.start(run_id=rid)
     rid = workflow.store.current()["id"]
     journal = workflow.store.get(rid, "delivery/journal")
+    assert journal["identity_version"] == 2 and not journal.get("source_candidate")
     journal.pop("identity_version")
     source = project if phase in {"published", "runtime"} else Path(journal["work"])
     journal["source_hash"] = legacy_tree_hash(source)
@@ -546,7 +583,8 @@ def test_project_rules_are_mandatory_above_context_soft_target(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_corrupt_delivery_environment_reverified_before_publication(tmp_path):
+@pytest.mark.parametrize('historical', [True, False])
+async def test_corrupt_delivery_environment_reverified_before_publication(tmp_path, monkeypatch, historical):
     import asyncio
 
     from test_workflow import CodingAgent, engine
@@ -554,8 +592,12 @@ async def test_corrupt_delivery_environment_reverified_before_publication(tmp_pa
     project.mkdir()
     request = tmp_path / "request.md"
     request.write_text("Add numbers")
-    agent = CodingAgent()
-    workflow = engine(project, agent)
+    if historical:
+        workflow, agent, rid = historical_delivery_fixture(project, request)
+    else:
+        agent = CodingAgent()
+        workflow = engine(project, agent)
+        rid = None
     save = workflow.delivery.save
     def interrupt(rid, journal, phase=None):
         save(rid, journal, phase)
@@ -563,7 +605,7 @@ async def test_corrupt_delivery_environment_reverified_before_publication(tmp_pa
             raise asyncio.CancelledError()
     workflow.delivery.save = interrupt
     with pytest.raises(asyncio.CancelledError):
-        await workflow.start(str(request))
+        await workflow.start(run_id=rid) if historical else await workflow.start(str(request))
     rid = workflow.store.current()["id"]
     damaged = workflow.store.root / "environments/damaged"
     (damaged / "bin").mkdir(parents=True)
@@ -572,6 +614,19 @@ async def test_corrupt_delivery_environment_reverified_before_publication(tmp_pa
     journal["environment"] = {"prefix": str(damaged), "fingerprint": "obsolete"}
     workflow.store.checkpoint(rid, "delivery/journal", journal)
     resumed = engine(project, agent)
+    if not historical:
+        from auto_agents_2.faults import HumanIntervention
+        async def retain_boundary(rid, boundary):
+            raise boundary
+        monkeypatch.setattr(resumed, '_wait_prerequisite', retain_boundary)
+        calls = list(agent.calls)
+        with pytest.raises(HumanIntervention, match='environment differs from the completed candidate preparation'):
+            await resumed.start()
+        assert agent.calls == calls
+        assert resumed.store.get(rid, 'delivery/journal') == journal
+        assert not resumed.store.get(rid, 'delivery/receipt')
+        assert (damaged / 'bin/python').read_text() == 'retain damaged instance'
+        return
     result = await resumed.start()
     assert result["status"] == "SUCCEEDED"
     assert resumed.store.get(rid, "delivery/environment-recovery")
