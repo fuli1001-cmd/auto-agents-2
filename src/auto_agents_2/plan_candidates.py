@@ -153,8 +153,10 @@ class PlanCandidates:
             pending = self.environment_outcome(rid, pending, current)
         self.require_inputs(rid, integration, pending)
         if not pending.get("proposal"):
-            outcome = await self.engine.authoring.generate(CandidateSpec.model_validate(pending["spec"]),
-                                                           pending["base_commit"], pending["context"])
+            from .candidate_environment_failure import plan_author_scope
+            with plan_author_scope(self.engine, rid, key, pending, permit):
+                outcome = await self.engine.authoring.generate(CandidateSpec.model_validate(pending["spec"]),
+                                                               pending["base_commit"], pending["context"])
             ref = outcome.candidate_ref
             proposal = outcome.metadata.model_copy(update={"output_protocol": "workspace-files-v1",
                 "document_refs": [self.candidates.document(ref, "docs/aa2/plan.md").model_dump()]})

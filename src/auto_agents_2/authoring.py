@@ -239,7 +239,9 @@ class EngineAuthorAgent:
         self.sandbox = engine.sandbox
 
     async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access):
+        from .candidate_environment_failure import require_plan_author_dispatch
         from .candidate_workspace import source_identity_scope
+        require_plan_author_dispatch(stage, workspace, run_id, access)
         if access.candidate is None:
             raise StateConflict("Candidate invocation lacks its controller source reference")
         candidates = self.engine.authoring.candidates

@@ -1111,3 +1111,13 @@ finishes the same refusal without rerunning checks, review, installation or the
 author. External origin/budget changes still block publication. This bounded
 repair path does not qualify native dispatch or complete the remaining failed
 environment recheck, plan-advance and lifecycle migration gates.
+
+An independently authorized plan amendment can reserve its own candidate while
+the failed task remains immutable. Its author invocation binds the exact plan
+reservation, started plan permit, original failed source and authority inputs;
+these are rechecked before dispatch. This does not extend the failed task's
+readonly diagnosis access to a plan writer. A sealed author response can be
+reused after interruption, and invalid amendments retain normal rejection and
+correction handling. Full activation from this failed-generator source still
+requires a typed retained-source snapshot and subsequent consumer handoff; the
+ordinary successful-seal snapshot does not admit the failed generator delta.

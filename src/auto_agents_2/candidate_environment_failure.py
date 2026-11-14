@@ -176,6 +176,66 @@ def require_diagnosis_source(candidates, binding):
 
 
 _diagnostic_source = ContextVar('failed_environment_diagnostic_source', default=None)
+_plan_author_source = ContextVar('failed_environment_plan_author_source', default=None)
+
+
+def _require_plan_author(engine, rid, frozen, access=None, *, stage=None, work=None):
+    binding, pending, key, permit_key, permit = frozen
+    store = engine.store
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        require_owner(store, db, rid, binding)
+        active = store.checkpoint_get_db(db, rid, 'recovery/active', {})
+        if (store.checkpoint_get_db(db, rid, key) != pending
+                or store.checkpoint_get_db(db, rid, permit_key) != permit
+                or active.get('permit') != permit_key
+                or active.get('failure') != pending['context'].get('failure')
+                or active.get('failure', {}).get('evidence', {}).get('candidate_environment_failure') != binding
+                or permit.get('phase') != 'started' or permit.get('action', {}).get('action') != 'plan_patch'
+                or permit.get('authority_failure', {}).get('evidence', {}).get('candidate_environment_failure') != binding
+                or pending['spec'].get('permits') != [permit_key]
+                or pending['spec'].get('purpose') != 'plan_amendment'
+                or pending['spec'].get('allowed_paths') != ['docs/aa2/plan.md']):
+            raise StateConflict('Failed-source plan author lost its separate scoped action and reservation')
+        if access is not None:
+            ref = access.candidate
+            data = engine.authoring.candidates.record(ref) if ref else {}
+            if (stage != 'plan' or not ref or ref.run != rid or str(work) != ref.source
+                    or ref.id == binding['candidate']['id'] or data.get('spec') != pending['spec']
+                    or access.mode != 'candidate_write' or not access.lease
+                    or data.get('writer', {}).get('lease') != access.lease):
+                raise StateConflict('Plan author must use its own exact candidate write lease, never failed source access')
+    from .plan_candidates import PlanCandidates
+    PlanCandidates(engine).require_inputs(rid, Path(pending['integration']), pending)
+
+
+@contextmanager
+def plan_author_scope(engine, rid, key, pending, permit_key):
+    """An already authorized plan author has its own candidate, not diagnosis access."""
+    binding = _diagnostic_source.get()
+    if binding is None:
+        yield
+        return
+    frozen = (binding, pending, key, permit_key, engine.store.get(rid, permit_key, {}))
+    _require_plan_author(engine, rid, frozen)
+    source_token = _diagnostic_source.set(None)
+    author_token = _plan_author_source.set((engine, rid, frozen))
+    try:
+        yield
+        _require_plan_author(engine, rid, frozen)
+    finally:
+        _plan_author_source.reset(author_token)
+        _diagnostic_source.reset(source_token)
+
+
+def require_plan_author_dispatch(stage, work, rid, access):
+    selected = _plan_author_source.get()
+    if selected is None:
+        return
+    engine, run, frozen = selected
+    if run != rid or access is None:
+        raise StateConflict('Failed-source plan author lost its bound invocation access')
+    _require_plan_author(engine, rid, frozen, access, stage=stage, work=work)
 
 
 @contextmanager

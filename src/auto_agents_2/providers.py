@@ -901,6 +901,8 @@ class ProviderRouter:
                             'access': read_access.model_dump(), 'source': failed_read['observation'],
                             'config_hash': eff['fingerprint']})
                 if access:
+                    from .candidate_environment_failure import require_plan_author_dispatch
+                    require_plan_author_dispatch(stage, workspace, run_id, access)
                     from .candidate_environment_repair import require_native_call
                     from .candidate_workspace import CandidateWorkspace
                     require_native_call(CandidateWorkspace(self.store, resource_manager), access, operation, required=failed_writer)
