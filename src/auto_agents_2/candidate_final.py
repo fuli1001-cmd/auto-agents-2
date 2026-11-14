@@ -115,7 +115,7 @@ class CandidateFinal:
         document = (ImplementationMetadata if pending["spec"]["purpose"] in {"delivery_repair", "final_task_repair", "final_task_recheck"}
                     else DocumentMetadata).model_validate(pending["metadata"])
         if getattr(document, "recovery_request", None):
-            raise StateConflict("Delivery author requested recovery; preserve its edited source and proposal for the existing recovery owner")
+            self.author_request(rid, pending, document)
         if getattr(document, "questions", None):
             from .candidate_final_questions import continue_answers
             await continue_answers(self, rid, integration, pending, document)
@@ -247,6 +247,7 @@ class CandidateFinal:
                     final = await self.engine._verify_final(rid, work, plan, context, result, assessment, verification_only,
                         None, candidate_hash, environment, candidate_ref=ref,
                         review_operation=pending.get("review_operation", "final-review"),
+                        **({"inspection_episode": data["inspection_owner"]} if data.get("inspection_owner") else {}),
                         **({"defer_task_states": True} if pending["spec"]["purpose"] in {"final_task_repair", "final_task_recheck"} else {}))
                 except RecoveryNeeded as exc:
                     self.require_inputs(rid, integration, pending)
@@ -256,8 +257,9 @@ class CandidateFinal:
                 if recheck_permit(self.engine, rid, ref, plan) != (
                         {key: recheck[key] for key in ("key", "permit", "failure")} if recheck else None):
                     raise StateConflict("Final recheck permit changed during independent verification")
-                checks = self.artifacts.put({"binding": binding.model_dump(), "checks": final["checks"]}, "candidate_formal_checks")
-                review = self.artifacts.put(self.store.get(rid, "invocation/" + pending.get("review_operation", "final-review")),
+                episode = {"joint_owner": pending["joint_owner"]} if pending.get("joint_owner") else {}
+                checks = self.artifacts.put({"binding": binding.model_dump(), "checks": final["checks"], **episode}, "candidate_formal_checks")
+                review = self.artifacts.put({**self.store.get(rid, "invocation/" + pending.get("review_operation", "final-review")), **episode},
                                             "candidate_final_review")
                 self.candidates.retain_gate(ref, self.checks_gate, [checks], passed=True)
                 self.candidates.retain_gate(ref, "final_review", [review], passed=True)
@@ -327,6 +329,9 @@ class CandidateFinal:
 
     async def implementation_gates(self, rid, pending, ref, plan, context, environment):
         """Joint repair supplies task observations before the existing final gate."""
+
+    def author_request(self, rid, pending, document):
+        raise StateConflict("Delivery author requested recovery; preserve its edited source and proposal for the existing recovery owner")
 
     def failure_observation(self, rid, pending, ref, failure):
         from .candidate_final_recovery import retain

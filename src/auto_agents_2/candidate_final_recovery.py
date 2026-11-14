@@ -11,6 +11,85 @@ from .workspace import tree_hash
 _current = ContextVar("final_recovery_source", default=None)
 
 
+def terminal_owner_guards(engine, value, receipt):
+    """The previous failure's terminal action remains immutable input evidence."""
+    owner_key = value.get("pending", {}).get("joint_owner")
+    if not owner_key:
+        return {}
+    run = value["run"]
+    owner = engine.store.get(run, owner_key, {})
+    permit_key = owner.get("input", {}).get("permit")
+    permit = engine.store.get(run, permit_key, {}) if permit_key else {}
+    cycle_key = "recovery/cycles/" + permit.get("cycle_id", "")
+    cycle = engine.store.get(run, cycle_key, {})
+    expected = {"status": "rejected", "expected_tasks": owner.get("author", {}).get("affected", []),
+        "tasks": {task: {"status": "not_accepted", "evidence": owner.get("consumer")}
+                  for task in owner.get("author", {}).get("affected", [])},
+        "successor_failure": owner.get("failure", {}).get("id"), "candidate_final_source": receipt}
+    original = owner.get("author", {}).get("postimages", {}).get(permit_key, {})
+    result_fields = {"phase", "outcome", "outcome_hash"}
+    if (owner.get("phase") != "rejected" or not expected["expected_tasks"]
+            or owner.get("failure", {}).get("evidence", {}).get("candidate_final_source") != receipt
+            or permit.get("phase") != "completed" or permit.get("outcome") != expected
+            or permit.get("outcome_hash") != digest(expected)
+            or {k: v for k, v in permit.items() if k not in result_fields} != {k: v for k, v in original.items() if k not in result_fields}
+            or cycle.get("phase") != "completed" or cycle.get("outcomes") != expected):
+        raise StateConflict("Final source lost its exact previous terminal permit and cycle outcome")
+    return {owner_key: owner, permit_key: permit, cycle_key: cycle}
+
+
+def inspection_kind(engine, value, receipt=None):
+    if value.get("kind") == "sealed_author_request":
+        receipt = receipt or engine.store.get(value["run"], "candidate/final-failure-current/" + value["candidate"]["id"])
+        terminal_owner_guards(engine, value, receipt)
+        return "sealed_author_request"
+    ref = CandidateRef.model_validate(value["candidate"])
+    data = engine.authoring.candidates.record(ref)
+    if not data.get("inspection_owner"):
+        if value.get("kind") == "same_source_inspection_failure":
+            raise StateConflict("Inspection failure lost its completed episode owner")
+        return None
+    owner = engine.store.get(ref.run, data["inspection_owner"], {})
+    if owner.get("phase") != "rejected" or value["pending"].get("joint_owner") != data["inspection_owner"]:
+        raise StateConflict("Inspection failure does not belong to its terminal episode")
+    from .final_task_repair import same_source_state
+    same_source_state(engine.authoring.candidates, ref, data, terminal=True)
+    receipt = receipt or engine.store.get(ref.run, "candidate/final-failure-current/" + ref.id)
+    permit = engine.store.get(ref.run, owner["input"]["permit"], {})
+    if (engine.artifacts.json(receipt) != value
+            or owner.get("failure", {}).get("evidence", {}).get("candidate_final_source") != receipt
+            or permit.get("phase") != "completed" or permit.get("outcome", {}).get("status") != "rejected"
+            or permit["outcome"].get("candidate_final_source") != receipt):
+        raise StateConflict("Inspection failure lost its exact source and completed old permit")
+    terminal_owner_guards(engine, value, receipt)
+    return "same_source_inspection_failure"
+
+
+def require_author_request(candidates, ref, pending, failure):
+    """A sealed author request is diagnostic input, not formal execution evidence."""
+    from .models import ImplementationMetadata
+    data = candidates.record(ref)
+    candidates.verify_seal(ref, ref.seal)
+    proposal = ImplementationMetadata.model_validate(pending["metadata"])
+    spec = data["spec"]
+    author = candidates.store.get(ref.run, "authoring/" + digest([spec["operation"], spec["generation"]]), {})
+    if (spec["purpose"] != "final_task_repair" or spec != pending["spec"]
+            or not proposal.recovery_request or failure.evidence.get("proposal") != proposal.model_dump()
+            or failure.evidence.get("author_request") != proposal.recovery_request.model_dump()
+            or data["status"] != "PRECHECKED" or data.get("acceptance") or data.get("execution_gate")
+            or data.get("pending_derivation") or data.get("pending_runtime") or data.get("derivations")
+            or data.get("author_seal") != ref.seal or data.get("cleanup", {}).get("status") != "cleaned"
+            or data.get("writer", {}).get("status") != "cleaned"
+            or author.get("status") != "sealed" or author.get("candidate") != ref.model_dump()
+            or author.get("metadata") != pending["metadata"]
+            or candidates.store.get(ref.run, "candidate-environment/" + ref.id) is not None):
+        raise StateConflict("Final author request lost its exact cleaned source and original metadata")
+    precheck = candidates.artifacts.json(data["precheck"])
+    if precheck.get("seal") != ref.seal or precheck.get("spec") != digest(spec):
+        raise StateConflict("Final author request lacks its complete source precheck")
+    return data
+
+
 def retain(engine, rid, key, pending, ref, failure):
     if key != "candidate/readme" or failure.origin_id != "final" or failure.task_id:
         return failure  # Delivery repair has a separate operation/permit owner.
@@ -56,7 +135,14 @@ def require(engine, rid, failure):
             or engine.store.get(rid, value["consumer"]) != value["pending"]):
         raise StateConflict("Final recovery lost its exact failure and consumer source binding")
     ref = CandidateRef.model_validate(value["candidate"])
-    data = engine.authoring.candidates.execution_state(ref)
+    terminal_owner_guards(engine, value, receipt)
+    author_request = value.get("kind") == "sealed_author_request"
+    if value.get("kind") not in {None, "sealed_author_request", "same_source_inspection_failure"}:
+        raise StateConflict("Unknown final failure source contract")
+    if not author_request and value.get("pending", {}).get("joint_owner"):
+        inspection_kind(engine, value, receipt)
+    data = (require_author_request(engine.authoring.candidates, ref, value["pending"], failure)
+            if author_request else engine.authoring.candidates.execution_state(ref))
     engine.authoring.candidates.verify_seal(ref, ref.seal)
     allowed_refs = set(value["failure"]["evidence_refs"]) | set(engine.contexts.build(Path(ref.source)).get("inventory", []))
     if not set(value["failure"]["evidence_refs"]).issubset(failure.evidence_refs) or not set(failure.evidence_refs) <= allowed_refs:
@@ -67,7 +153,8 @@ def require(engine, rid, failure):
             or engine.store.get(rid, "candidate-environment/" + ref.id) != value["environment"]):
         raise StateConflict("Final recovery authority, budget, environment or source changed")
     from .candidate_final import CandidateFinal
-    CandidateFinal(engine).environment(rid, value["pending"])
+    if not author_request:
+        CandidateFinal(engine).environment(rid, value["pending"])
     with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
         source_hash = tree_hash(Path(ref.source))
     if any(row.get("source_hash") != source_hash for row in failure.evidence.get("checks", [])):
@@ -76,6 +163,15 @@ def require(engine, rid, failure):
 
 
 def recheck_permit(engine, rid, ref, plan):
+    data = engine.authoring.candidates.record(ref)
+    if data.get("inspection_owner"):
+        from .final_task_repair import require_inputs, same_source_state
+        key, record = same_source_state(engine.authoring.candidates, ref, data)
+        require_inputs(engine, rid, key, record)
+        permit = engine.recovery_policy.validate_consumption(rid, record["input"]["permit"], expected={"recheck"})
+        if permit.get("phase") != "started" or engine.store.get(rid, "recovery/final-action"):
+            raise StateConflict("Same-source joint inspection lost its separate unused recheck permit")
+        return None  # The explicit joint episode owns its task/final completion.
     receipt = engine.store.get(rid, "candidate/final-failure-current/" + ref.id)
     if receipt is None:
         if engine.store.get(rid, "recovery/final-action"):
@@ -95,7 +191,7 @@ def recheck_permit(engine, rid, ref, plan):
     return {"key": key, "permit": permit, "failure": receipt}
 
 
-def reserve_task_repair(engine, rid, active, plan):
+def reserve_task_repair(engine, rid, active, plan, *, inspection=False):
     """Freeze an existing scoped repair's input; this does not dispatch a writer."""
     from .recovery import FailureRecord, RecoveryDecision
     from .workspace import git
@@ -103,10 +199,17 @@ def reserve_task_repair(engine, rid, active, plan):
     value = require(engine, rid, failure)
     decision = RecoveryDecision.model_validate(active["decision"])
     key = active.get("permit")
-    permit = engine.recovery_policy.validate_consumption(rid, key, expected={"repair"})
+    action = "recheck" if inspection else "repair"
+    permit = engine.recovery_policy.validate_consumption(rid, key, expected={action})
     tasks = {task.id: task for task in plan.tasks}
     selected = decision.task_ids
-    if (value is None or decision.action != "repair" or not selected or len(set(selected)) != len(selected)
+    kind = inspection_kind(engine, value, failure.evidence["candidate_final_source"]) if value else None
+    if inspection and not selected and kind in {"sealed_author_request", "same_source_inspection_failure"}:
+        # A final-owner readonly permit can cover the whole final contract. Its
+        # original action stays unchanged; the retained owner identifies the
+        # unaccepted task and all previously reserved readonly obligations.
+        selected = [value["pending"]["spec"]["task"]]
+    if (value is None or decision.action != action or not selected or len(set(selected)) != len(selected)
             or any(task not in tasks for task in selected) or not permit
             or permit.get("phase") not in {"reserved", "started"} or permit.get("outcome")
             or permit.get("owner") != "final" or permit.get("action") != decision.model_dump()
@@ -117,8 +220,14 @@ def reserve_task_repair(engine, rid, active, plan):
             or permit.get("authority_failure", {}).get("evidence", {}).get("candidate_final_source")
                 != failure.evidence["candidate_final_source"]):
         raise StateConflict("Final task repair has no exact unused named-task permit")
+    if inspection and (kind not in {"sealed_author_request", "same_source_inspection_failure"}
+            or selected != [value["pending"]["spec"]["task"]]):
+        raise StateConflict("Requested final inspection must retain its exact named author source")
     ref = CandidateRef.model_validate(value["candidate"])
     data = engine.authoring.candidates.record(ref)
+    research = engine.store.get(rid, "provider_research")
+    if digest(research) != value["pending"]["research"] or data["spec"]["sensitive_paths"] != engine.config.load().sensitive_paths:
+        raise StateConflict("Final task continuation research or source privacy inputs changed")
     with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
         source = tree_hash(Path(ref.source))
     if permit.get("source_hash") != source:
@@ -127,7 +236,7 @@ def reserve_task_repair(engine, rid, active, plan):
     if (git(integration, "rev-parse", "HEAD") != value["pending"]["base"]
             or tree_hash(integration) != value["pending"]["baseline_hash"]):
         raise StateConflict("Final task repair integration baseline changed")
-    guards = {"recovery/active": active, key: permit, "candidate/readme": value["pending"],
+    guards = {"recovery/active": active, key: permit, "candidate/readme": value["pending"], "provider_research": research,
               "recovery/cycles/" + permit["cycle_id"]: engine.store.get(rid, "recovery/cycles/" + permit["cycle_id"]),
               "plan": plan.model_dump(), "workspace-candidate/" + ref.id: data,
               "candidate-environment/" + ref.id: value["environment"],
@@ -136,7 +245,10 @@ def reserve_task_repair(engine, rid, active, plan):
               **{name: engine.store.get(rid, name) for task in plan.tasks for name in (
                   "develop/task/" + task.id, "task_state/" + task.id,
                   "rounds/" + (task.origin_id or task.id))}}
+    guards.update(terminal_owner_guards(engine, value, failure.evidence["candidate_final_source"]))
     record = {"version": 1, "phase": "input_frozen", "failure": failure.evidence["candidate_final_source"],
+              **({"source_kind": kind} if kind else {}),
+              **({"inspection": True, "documentation_input": value["pending"]} if inspection else {}),
               "candidate": ref.model_dump(), "source_hash": source, "permit": key,
               "tasks": [tasks[task].model_dump() for task in selected], "guards": guards,
               "authority_sources": engine.authority.identity(rid), "origin_state": engine.store.task_origin_state(rid),

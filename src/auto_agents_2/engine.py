@@ -2495,10 +2495,11 @@ class WorkflowEngine:
 
     async def _verify_final(self, rid, work, plan, context, result, assessment, verification_only,
                             candidate, candidate_hash, environment, *, candidate_ref=None, review_operation="final-review",
-                            defer_task_states=False):
+                            defer_task_states=False, inspection_episode=None):
         verify_key = digest([candidate_hash, environment.fingerprint, plan.model_dump(), assessment,
                              self.store.get(rid, "prototype_approval", {}), context.get("provider_research", {}),
-                             *([candidate_ref.model_dump()] if candidate_ref is not None else [])])
+                             *([candidate_ref.model_dump()] if candidate_ref is not None else []),
+                             *([inspection_episode] if inspection_episode is not None else [])])
         previous_checks = self.store.get(rid, "verify/checks", []) if self.store.get(rid, "verify/identity") == verify_key else []
         evidence = [CheckResult.model_validate(c) for c in previous_checks]
         commands = self._candidate_checks(plan, work)
@@ -2507,7 +2508,8 @@ class WorkflowEngine:
                 or not ReviewEvidence(self.store).retain(rid, consumer_key(), [c.model_dump() for c in evidence])):
             observation_round = self.store.get(rid, "automation/final-round", 0) + 1
             self.store.checkpoint(rid, "automation/final-round", observation_round)
-            evidence = await self._checks(rid, commands, work, environment)
+            evidence = await self._checks(rid, commands, work, environment,
+                **({"operation": ["same_source_inspection", inspection_episode]} if inspection_episode is not None else {}))
         observation_round = self.store.get(rid, "automation/final-round", 0)
         self.store.checkpoint(rid, "verify/identity", verify_key)
         self.store.checkpoint(rid, "verify/checks", [r.model_dump() for r in evidence])
@@ -3529,6 +3531,7 @@ class WorkflowEngine:
         from .candidate_workspace import execution_scope
         from .environment import Environment
         candidates = self.authoring.candidates
+        inspection_owner = candidates.record(candidates.derived_ref(ref)).get("inspection_owner")
         def current():
             if require_current is not None:
                 require_current()
@@ -3539,6 +3542,8 @@ class WorkflowEngine:
         key = "candidate-environment/" + ref.id
         saved = self.store.get(rid, key)
         if saved:
+            if inspection_owner and saved.get("inspection_owner") != inspection_owner:
+                raise StateConflict("Candidate environment belongs to another source inspection episode")
             if saved.get("status") != "completed" or saved["plan_hash"] != contract_hash:
                 raise StateConflict("Candidate environment has an unfinished or changed operation; preserve it without reinstalling")
             ref = candidates.derived_ref(ref)
@@ -3550,7 +3555,8 @@ class WorkflowEngine:
                 raise StateConflict("Prepared candidate environment changed; retain its installation evidence")
             return ref, environment
         self.store.checkpoint(rid, key, {"version": 1, "status": "started", "input_seal": ref.seal,
-                                        "plan_hash": contract_hash})
+                                        "plan_hash": contract_hash,
+                                        **({"inspection_owner": inspection_owner} if inspection_owner else {})})
         profile = ProjectProfile.detect(work, self.config.load().project_profile)
         mounts = []
         for directory in profile.node_roots:
@@ -3594,7 +3600,8 @@ class WorkflowEngine:
         self.store.checkpoint(rid, key, {"version": 1, "status": "completed", "final_seal": ref.seal,
             "plan_hash": contract_hash, "environment": {"prefix": str(environment.prefix),
                 "fingerprint": environment.fingerprint, "resolution": environment.resolution,
-                "candidate_source": environment.candidate_source}})
+                "candidate_source": environment.candidate_source},
+            **({"inspection_owner": inspection_owner} if inspection_owner else {})})
         return ref, environment
 
     def _candidate_task_request(self, rid, task, work, plan, context, state, feedback, saved):

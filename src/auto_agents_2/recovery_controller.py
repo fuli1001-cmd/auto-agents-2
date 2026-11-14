@@ -600,6 +600,11 @@ class RecoveryController:
             active["recheck_reservation"] = key
             self.store.checkpoints(rid, {**updates, "recovery/active": active})
         self.store.event(rid, "recovery.decided", {**decision.model_dump(), "actor": active["actor"]})
+        if final_source is not None and decision.action == "recheck":
+            from .candidate_final_recovery import inspection_kind
+            if inspection_kind(engine, final_source, failure.evidence["candidate_final_source"]):
+                from .final_task_repair import resume
+                return await resume(engine, rid, active, plan)
         if decision.action == "blocked":
             self._finish(rid, active, {}, successor=failure.model_dump())
             return

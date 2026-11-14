@@ -998,3 +998,37 @@ environment derivation recovery; failure observation interruptions; and cycle,
 research, origin and implementation-state races. A real bwrap check fixture
 verifies the same source boundary. These synthetic provider fixtures do not
 qualify native providers or close the remaining migration and release gates.
+
+A joint repair author's recovery request is an unverified proposal. The
+controller can retain it as diagnostic input only after writer cleanup, complete
+source sealing and precheck. This source classification supplies neither an
+execution gate nor an environment or acceptance receipt. Request fields,
+including copies nested inside a joint failure, cannot serve as factual citations
+by themselves. The original joint owner, permit and cycle finish atomically with
+the newly bound failure observation.
+
+If an independently authorized recheck has no baseline advance, it inspects the
+original authored directory. Candidate id, path, inode, spec, author seal and the
+historical cleaned writer record remain unchanged. A separate inspection owner
+binds the new permit; it cannot issue a new writer lease or reopen the rejected
+owner. Complete owned controller derivations can advance the current validation
+seal in that directory. The run retains the original author input and immutable
+derivation history, and a completed environment can be reconciled without a
+repeated installation.
+
+The new episode inherits every previously reserved task obligation, including
+non-descendants whose possible inputs caused their earlier inclusion, and adds
+newly affected inputs. All task checks/reviews and final checks/review bind this
+episode and the same validation source. Prior named gates cannot substitute for
+those receipts. Accepted historical consumers verify the explicit mapping from
+the current episode to the original spec owner and acceptance. A later refusal
+requires a new independently authorized episode; the old owner and terminal
+permit/cycle remain immutable. Their exact outcomes, hashes and matching cycle
+states are frozen guards at both reservation and publication. A final-owner
+global readonly permit may select its already bound task responsibilities without
+rewriting the permit or granting write authority.
+
+Controlled tests forbid replacement candidate creation and private source merges
+for unchanged-base requests, and check actual directory identity, owned
+derivation/restart, retained obligations, historical consumption and terminal
+action races. Baseline-advance initialization remains a separate contract.

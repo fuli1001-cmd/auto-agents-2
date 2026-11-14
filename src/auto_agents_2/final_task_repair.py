@@ -49,8 +49,15 @@ def require_retained_implementation(engine, rid, task, historical, current):
         prior = engine.store.get(rid, saved.get("final_task_repair", ""), {})
         consumer = engine.store.get(rid, prior.get("consumer", ""), {})
         observation = consumer.get("task_observations", {}).get(task.id, {})
+        scope_owner = data["spec"]["contracts"].get(CONTRACT)
+        if prior.get("author", {}).get("same_source"):
+            episode, _ = same_source_state(engine.authoring.candidates, ref, data)
+            if (episode != saved["final_task_repair"] or prior["input"]["source_owner"]["key"] != scope_owner
+                    or consumer.get("publication_binding", {}).get("acceptance") != data.get("acceptance")):
+                raise StateConflict("Historical inspection lost its episode, original scope owner or acceptance mapping")
+            scope_owner = episode
         if (prior.get("phase") != "published" or consumer.get("phase") != "published"
-                or data["spec"]["contracts"].get(CONTRACT) != saved["final_task_repair"]
+                or scope_owner != saved["final_task_repair"]
                 or prior.get("author", {}).get("spec") != data["spec"]
                 or consumer.get("candidate") != ref.model_dump() or observation.get("candidate") != ref.model_dump()
                 or observation.get("review") != saved["review"] or observation.get("checks") != saved["checks"]
@@ -66,8 +73,10 @@ def input_affected_tasks(engine, rid, plan, writer, frozen, *, writing=True):
     from pathlib import PurePosixPath
 
     from .workspace import path_allowed
-    historical = engine.store.get(rid, frozen["plan_advance"]["owner"])["guards"]
-    merged = engine.workspaces.entries(frozen["initialization"]["tree"])
+    historical = frozen.get("inspection_history") or (engine.store.get(rid, frozen["plan_advance"]["owner"])["guards"]
+                  if frozen.get("plan_advance") else frozen["guards"])
+    merged = engine.workspaces.entries(frozen["initialization"]["tree"] if frozen.get("initialization")
+                                       else frozen["inspection_snapshot"]["commit"])
     result = set()
 
     def overlaps(left, right):
@@ -111,7 +120,7 @@ def retained_handoff(engine, rid, key, record):
     pending = engine.store.get(rid, key + "/candidate", {})
     if not pending.get("candidate"):
         return None
-    ref = CandidateRef.model_validate(pending["candidate"])
+    ref = engine.authoring.candidates.derived_ref(CandidateRef.model_validate(pending["candidate"]))
     data = engine.authoring.candidates.record(ref)
     intent = data.get("handoff_intent")
     if intent is None:
@@ -126,6 +135,95 @@ def retained_handoff(engine, rid, key, record):
     return ref  # handoff_candidate reconciles only the exact journaled before/after.
 
 
+def parent_state(candidates, frozen, parent):
+    if frozen.get("source_kind") == "sealed_author_request":
+        from .candidate_final_recovery import require_author_request
+        from .recovery import FailureRecord
+        source = candidates.artifacts.json(frozen["failure"])
+        if source.get("kind") != "sealed_author_request" or source.get("candidate") != parent.model_dump():
+            raise StateConflict("Joint inspection substituted its sealed author-request source")
+        return require_author_request(candidates, parent, source["pending"], FailureRecord.model_validate(source["failure"]))
+    return candidates.execution_state(parent)
+
+
+def reserve_inspection_input(engine, rid, key, record):
+    """Freeze an inspection of F itself; never create an execution-source copy."""
+    frozen, parent = require_inputs(engine, rid, key, record)
+    source = engine.artifacts.json(frozen["failure"])
+    from .candidate_final_recovery import terminal_owner_guards
+    terminal = terminal_owner_guards(engine, source, frozen["failure"])
+    if any(frozen["guards"].get(name) != value for name, value in terminal.items()):
+        raise StateConflict("Requested inspection changed the previous terminal action after reservation")
+    old_key = source["pending"].get("joint_owner")
+    old = engine.store.get(rid, old_key, {}) if old_key else {}
+    affected = old.get("author", {}).get("affected", [])
+    if (old.get("phase") != "rejected" or not affected
+            or set(affected) != set(source["pending"].get("task_records", {}))
+            or old.get("failure", {}).get("evidence", {}).get("candidate_final_source") != frozen["failure"]):
+        raise StateConflict("Requested inspection lost its exact previous joint obligations")
+    original = old["input"]
+    history_owner = original.get("plan_advance", {}).get("owner")
+    history_record = engine.store.get(rid, history_owner) if history_owner else None
+    historical = original.get("inspection_history") or (history_record["guards"] if history_owner else original["guards"])
+    scope_key = engine.authoring.candidates.record(parent)["spec"]["contracts"][CONTRACT]
+    scope_owner = engine.store.get(rid, scope_key)
+    if old.get("author", {}).get("same_source") and old["input"]["source_owner"] != {"key": scope_key, "record": scope_owner}:
+        raise StateConflict("Next inspection lost the immutable original author owner")
+    snapshot = engine.workspaces.snapshot_candidate(engine.authoring.candidates, parent)
+    updated = {**record, "same_source_inspection": True, "inspection_snapshot": snapshot,
+        "source_owner": {"key": scope_key, "record": scope_owner}, "previous_episode": {"key": old_key, "record": old},
+        "inspection_affected": affected,
+        "inspection_history": historical, "guards": {**record["guards"], old_key: old, scope_key: scope_owner,
+            **({history_owner: history_record} if history_owner else {})}}
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if (engine.store.checkpoint_get_db(db, rid, key) != record
+                or any(engine.store.checkpoint_get_db(db, rid, name) != value for name, value in updated["guards"].items())):
+            raise StateConflict("Requested inspection ownership changed before binding original source")
+        require_inputs(engine, rid, key, record)
+        engine.store._put(db, rid, key, updated)
+    return updated
+
+
+def same_source_state(candidates, ref, data, *, terminal=False):
+    """Preserve the historical writer/spec while authorizing only this inspection."""
+    key = data.get("inspection_owner")
+    record = candidates.store.get(ref.run, key, {}) if key else {}
+    frozen, author = record.get("input", {}), record.get("author", {})
+    original = frozen.get("guards", {}).get("workspace-candidate/" + ref.id, {})
+    old = frozen.get("source_owner", {})
+    if (record.get("version") != 1 or record.get("phase") not in ({"inspection_reserved", "published", "rejected"} if terminal else {"inspection_reserved", "published"})
+            or author.get("readonly") is not True or author.get("same_source") is not True
+            or frozen.get("same_source_inspection") is not True or frozen.get("source_kind") not in {"sealed_author_request", "same_source_inspection_failure"}
+            or original.get("ref") != frozen.get("candidate") or author.get("spec") != data.get("spec")
+            or candidates.store.get(ref.run, old.get("key", "")) != old.get("record")
+            or any(data.get(name) != original.get(name) for name in (
+                "version", "protocol", "spec", "baseline", "input_seal", "author_seal", "parent", "initialization", "writer", "cleanup"))
+            or data.get("writer", {}).get("status") != "cleaned" or data.get("cleanup", {}).get("status") != "cleaned"):
+        raise StateConflict("Same-source inspection lost its original writer, scope or rejected owner")
+    if candidates.derived_ref(CandidateRef.model_validate(frozen["candidate"])) != ref:
+        raise StateConflict("Inspection substituted the actual authored directory or derivation chain")
+    if data.get("acceptance"):
+        candidates.execution_state(ref)
+        for name in ("formal_checks", "implementation_review", "final_checks", "final_review"):
+            gate = candidates.artifacts.json(data.get("gates", {}).get(name, {}))
+            if not gate.get("evidence") or any(candidates.artifacts.json(item).get("joint_owner") != key for item in gate["evidence"]):
+                raise StateConflict("Same-source inspection lost its own four acceptance gates")
+    environment = candidates.store.get(ref.run, "candidate-environment/" + ref.id)
+    if environment is not None:
+        seals = [original["author_seal"], ref.seal]
+        for item in data.get("derivations", []):
+            derived = candidates.artifacts.json(item)
+            seals.extend((derived["input_seal"], derived["output_seal"]))
+        inherited_environment = frozen["guards"].get("candidate-environment/" + ref.id)
+        if ((environment.get("inspection_owner") != key and environment != inherited_environment)
+                or environment.get("plan_hash") != data["spec"]["contracts"]["plan"]
+                or environment.get("status") not in {"started", "completed"}
+                or environment.get("input_seal" if environment["status"] == "started" else "final_seal") not in seals):
+            raise StateConflict("Same-source inspection environment is not its owned source preparation")
+    return key, record
+
+
 def require_inputs(engine, rid, key, record, *, handoff=None):
     """Own reservations have an explicit postimage; original guards are immutable."""
     if engine.store.get(rid, key) != record or record.get("version") != 1:
@@ -133,15 +231,25 @@ def require_inputs(engine, rid, key, record, *, handoff=None):
     frozen = record.get("input", record)
     author = record.get("author")
     guards = {**frozen["guards"], **(author["postimages"] if author else {})}
+    same_source = bool(author and author.get("same_source"))
+    if same_source:
+        guards.pop("workspace-candidate/" + frozen["candidate"]["id"])
+        if frozen["guards"].get("candidate-environment/" + frozen["candidate"]["id"]) is None:
+            guards.pop("candidate-environment/" + frozen["candidate"]["id"])
     if (any(engine.store.get(rid, name) != value for name, value in guards.items())
             or engine.authority.identity(rid) != frozen["authority_sources"]
             or engine.store.task_origin_state(rid) != (author["origin_state"] if author else frozen["origin_state"])):
         raise StateConflict("Final task repair authority, answers, scope, permit or cumulative budget changed")
     parent = CandidateRef.model_validate(frozen["candidate"])
-    data = engine.authoring.candidates.execution_state(parent)
+    if same_source:
+        parent = engine.authoring.candidates.derived_ref(parent)
+        data = engine.authoring.candidates.record(parent)
+        same_source_state(engine.authoring.candidates, parent, data)
+    else:
+        data = parent_state(engine.authoring.candidates, frozen, parent)
     engine.authoring.candidates.verify_seal(parent, parent.seal)
-    if (data != frozen["guards"]["workspace-candidate/" + parent.id]
-            or data.get("acceptance") or data.get("pending_derivation") or data.get("pending_runtime")):
+    if (not same_source and data != frozen["guards"]["workspace-candidate/" + parent.id]
+            or not same_source and data.get("acceptance") or data.get("pending_derivation") or data.get("pending_runtime")):
         raise StateConflict("Final task repair parent is no longer the complete unaccepted failure source")
     integration = Path(frozen["integration"])
     if handoff is not None:
@@ -156,8 +264,14 @@ def reserve_author(engine, rid, active, plan):
     from .candidate_final_recovery import reserve_task_repair
     key = owner(active)
     record = engine.store.get(rid, key) if key else None
-    if record is None or not record.get("author") and not record.get("plan_advance"):
-        key, record = reserve_task_repair(engine, rid, active, plan)
+    if record is None or not record.get("author") and not record.get("plan_advance") and not record.get("inspection"):
+        key, record = reserve_task_repair(engine, rid, active, plan,
+            inspection=active.get("decision", {}).get("action") == "recheck")
+    if (record.get("author") and record.get("input", {}).get("source_kind") in {"sealed_author_request", "same_source_inspection_failure"}
+            and record["author"].get("readonly") and not record["author"].get("same_source")):
+        raise StateConflict("A requested inspection cannot substitute another directory for its authored source")
+    if record.get("inspection") and record.get("source_kind") in {"sealed_author_request", "same_source_inspection_failure"} and not record.get("author") and not record.get("same_source_inspection"):
+        record = reserve_inspection_input(engine, rid, key, record)
     frozen, parent = require_inputs(engine, rid, key, record,
         handoff=retained_handoff(engine, rid, key, record) if record.get("author") else None)
     if record.get("author"):
@@ -175,13 +289,14 @@ def reserve_author(engine, rid, active, plan):
         raise StateConflict("Joint execution reservation has the wrong author/inspection permit")
     from .plan_revision import descendants
     affected = descendants(plan, [task.id])
-    if frozen.get("plan_advance"):
+    if frozen.get("plan_advance") or readonly:
         # An accepted task with undeclared/global check inputs cannot retain its
         # old evidence across this source/plan advance. Recheck it independently
         # on V; the named writer and its scope/round remain unchanged.
         affected |= input_affected_tasks(engine, rid, plan, task, frozen, writing=not readonly)
+    affected |= set(frozen.get("inspection_affected", []))
     affected = sorted(affected)
-    historical = (engine.store.get(rid, frozen["plan_advance"]["owner"])["guards"]
+    historical = frozen.get("inspection_history") or (engine.store.get(rid, frozen["plan_advance"]["owner"])["guards"]
                   if frozen.get("plan_advance") else frozen["guards"])
     for task_id in set(affected) - {task.id}:
         require_retained_implementation(engine, rid, next(row for row in plan.tasks if row.id == task_id),
@@ -202,12 +317,23 @@ def reserve_author(engine, rid, active, plan):
         contracts={CONTRACT: key, "task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
                    **({"final_plan_transition": digest(frozen["plan_advance"])} if frozen.get("plan_advance") else {}),
                    "authority": digest(frozen["authority_sources"]), candidate_exports.GENERATOR: candidate_exports.CONTRACT})
+    same_source = frozen.get("same_source_inspection", False)
+    original_data = engine.authoring.candidates.record(parent)
+    if same_source:
+        spec = CandidateSpec.model_validate(original_data["spec"])
+        if prior["round"] != spec.generation or spec.contracts["plan"] != digest(plan.model_dump()):
+            raise StateConflict("Same-source inspection cannot reset its author round or change its plan")
     postimages = {**({round_key: reserved} if not readonly else {}), permit_key: permit_after, **states,
                   "develop/done": sorted(set(frozen["guards"]["develop/done"] or []) - set(affected))}
+    if same_source:
+        postimages["workspace-candidate/" + parent.id] = {**original_data, "inspection_owner": key,
+            "gates": {name: value for name, value in original_data.get("gates", {}).items()
+                      if name not in {"formal_checks", "implementation_review", "final_checks", "final_review"}}}
     origins = deepcopy(frozen["origin_state"])
     origins["budgets"][task.origin_id or task.id] = reserved
     author = {"spec": spec.model_dump(), "parent": parent.model_dump(), "affected": affected,
-              "postimages": postimages, "origin_state": origins, **({"readonly": True} if readonly else {})}
+              "postimages": postimages, "origin_state": origins, **({"readonly": True} if readonly else {}),
+              **({"same_source": True} if same_source else {})}
     updated = {"version": 1, "phase": "inspection_reserved" if readonly else "author_reserved", "input": frozen, "author": author}
     with engine.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -312,14 +438,19 @@ def inherited_paths(candidates, ref, data, spec):
         return set()
     key = spec.contracts.get(CONTRACT)
     record = candidates.store.get(ref.run, key, {}) if key else {}
+    inspecting = bool(data.get("inspection_owner"))
+    if inspecting:
+        _, episode = same_source_state(candidates, ref, data)
+        if episode["input"]["source_owner"] != {"key": key, "record": record}:
+            raise StateConflict("Inspection changed its historical author scope owner")
     author, frozen = record.get("author", {}), record.get("input", {})
     if (spec.stage != "implement" or author.get("spec") != spec.model_dump()
             or data.get("parent") != author.get("parent") or frozen.get("candidate") != data.get("parent")
             or frozen.get("base") != data["baseline"]["commit"]
-            or record.get("phase") != ("inspection_reserved" if author.get("readonly") else "author_reserved")):
+            or record.get("phase") != ("rejected" if inspecting else "inspection_reserved" if author.get("readonly") else "author_reserved")):
         raise StateConflict("Final task repair lacks its exact parent and narrow named-task contract")
     parent = CandidateRef.model_validate(data["parent"])
-    previous = candidates.execution_state(parent)
+    previous = parent_state(candidates, frozen, parent)
     parent_seal = candidates.verify_seal(parent, parent.seal)
     if (previous != frozen["guards"].get("workspace-candidate/" + parent.id)
             or data["baseline"] != candidates.artifacts.json(ref.baseline)
@@ -328,7 +459,7 @@ def inherited_paths(candidates, ref, data, spec):
             or previous.get("acceptance") or previous.get("pending_derivation") or previous.get("pending_runtime")):
         raise StateConflict("Final task repair inherited a changed or unfinished final parent")
     candidates._require_generated_scope(parent, previous, parent_seal)
-    initial = (require_merge_input(candidates, ref, data, frozen) if frozen.get("plan_advance")
+    initial = (require_merge_input(candidates, ref, data, frozen) if frozen.get("initialization")
                else SourceSeal.model_validate(candidates.artifacts.json(data["input_seal"])))
     current = candidates.verify_seal(ref, ref.seal)
     accepted = data["baseline"]["accepted_entries"]
@@ -346,6 +477,9 @@ def require_acceptance(candidates, ref, data):
     spec = CandidateSpec.model_validate(data["spec"])
     key = spec.contracts.get(CONTRACT)
     record = candidates.store.get(ref.run, key, {}) if key else {}
+    same_source = bool(data.get("inspection_owner"))
+    if same_source:
+        key, record = same_source_state(candidates, ref, data)
     pending = candidates.store.get(ref.run, key + "/candidate", {}) if key else {}
     tasks = record.get("author", {}).get("affected", [])
     if spec.purpose == RECHECK_PURPOSE:
@@ -356,8 +490,14 @@ def require_acceptance(candidates, ref, data):
     if (not tasks or set(observations) != set(tasks) or pending.get("candidate") != ref.model_dump()
             or pending.get("spec") != spec.model_dump() or not pending.get("final")):
         raise StateConflict("Joint acceptance is missing a named task or final consumer")
-    require_author(candidates, spec, data["baseline"]["commit"], CandidateRef.model_validate(data["parent"]),
-                   initialization=initialization(candidates, data))
+    if not same_source:
+        require_author(candidates, spec, data["baseline"]["commit"], CandidateRef.model_validate(data["parent"]),
+                       initialization=initialization(candidates, data))
+    else:
+        for name in ("formal_checks", "implementation_review", "final_checks", "final_review"):
+            gate = candidates.artifacts.json(data.get("gates", {}).get(name, {}))
+            if not gate.get("evidence") or any(candidates.artifacts.json(item).get("joint_owner") != key for item in gate["evidence"]):
+                raise StateConflict("Same-source acceptance cannot borrow another episode's gate")
     inherited_paths(candidates, ref, data, spec)
     for gate, field in (("formal_checks", "checks_ref"), ("implementation_review", "review_ref")):
         proof = candidates.artifacts.json(data.get("gates", {}).get(gate, {}))
@@ -391,7 +531,12 @@ def accepted_task(engine, rid, task, saved, base, plan):
     observation = pending.get("task_observations", {}).get(task.id, {})
     state = engine.store.get(rid, "task_state/" + task.id, {})
     readonly = record.get("author", {}).get("readonly", False)
-    if type(readonly) is not bool or data["spec"]["purpose"] != (RECHECK_PURPOSE if readonly else PURPOSE):
+    same_source = record.get("author", {}).get("same_source", False)
+    if same_source:
+        actual_key, _ = same_source_state(engine.authoring.candidates, ref, data)
+        if actual_key != key or readonly is not True:
+            raise StateConflict("Published same-source inspection lost its explicit episode")
+    if type(readonly) is not bool or data["spec"]["purpose"] != (RECHECK_PURPOSE if readonly and not same_source else PURPOSE):
         raise StateConflict("Published joint owner and candidate disagree on author/inspection responsibility")
     permit = engine.recovery_policy.validate_consumption(rid, saved.get("recovery_permit"),
                                                         expected={"recheck" if readonly else "repair"})
@@ -498,18 +643,28 @@ async def resume(engine, rid, active, plan):
                     current["observation_id"] = ["recheck", active["failure"]["id"], active["attempt"], task_id]
                     if task_id == task.id:
                         current["generation"] = author["spec"]["generation"]
-                        current["inspection_input"] = {"parent": parent.model_dump(),
-                            "initialization": frozen["initialization"]["receipt"], "permit": frozen["permit"]}
+                        current["inspection_input"] = {"parent": frozen["candidate"], "permit": frozen["permit"],
+                            **({"same_source": True, "author_seal": parent_data["author_seal"]} if author.get("same_source") else
+                               {"initialization": frozen["initialization"]["receipt"]})}
+                        if author.get("same_source"):
+                            current["author_input"] = deepcopy(original["task_records"][task_id].get("author_input"))
                 task_records[task_id] = current
         request = task_records[task.id]["request"]
         pending = {"version": 1, "output_protocol": "workspace-files-v1", "phase": "reserved",
-            **({"merge": frozen["initialization"]} if frozen.get("plan_advance") else {}),
+            **({"merge": frozen["initialization"]} if frozen.get("initialization") else {}),
             "spec": author["spec"], "parent": parent.model_dump(), "base": frozen["base"],
             "baseline_hash": frozen["baseline_hash"], "request": request,
             "authority_sources": frozen["authority_sources"], "origin_state": author["origin_state"],
             "research": original["research"], "previous_verification_binding": original["previous_verification_binding"],
             "documentation_base": original.get("documentation_base", original["metadata"]),
             "review_operation": key + "/final-review", "joint_owner": key, "task_records": task_records}
+        if author.get("same_source"):
+            from .models import ImplementationMetadata
+            pending.update(candidate=parent.model_dump(), phase="sealed",
+                metadata=ImplementationMetadata(summary="Controller inspection of the actual authored source").model_dump(),
+                inspection_input={"candidate": frozen["candidate"], "permit": frozen["permit"], "same_source": True})
+            if frozen["source_kind"] == "same_source_inspection_failure":
+                pending.update({name: deepcopy(original[name]) for name in ("static", "environment_completion", "exports")})
         engine.store.checkpoint(rid, consumer, pending)
     from .candidate_final import CandidateFinal
     from .candidate_workspace import WorkspaceAccess, execution_scope
@@ -518,8 +673,23 @@ async def resume(engine, rid, active, plan):
     class JointFinal(CandidateFinal):
         checks_gate = "final_checks"
 
-        async def prepare(self, run, integration, current_plan, context):
+        def author_request(self, run, value, document):
+            from .recovery import FailureRecord, RecoveryNeeded
             if author.get("readonly"):
+                raise StateConflict("A readonly inspection cannot manufacture another author request")
+            ref = CandidateRef.model_validate(value["candidate"])
+            data = self.candidates.record(ref)
+            if data["status"] == "AUTHOR_SEALED":
+                self.candidates.precheck(ref)
+            task = next(row for row in plan.tasks if row.id == author["spec"]["task"])
+            failure = FailureRecord.create(kind="proposal", component="implementation", origin_id=task.origin_id or task.id,
+                task_id=task.id, step="author_request", obligations=task.requirement_ids, evidence_refs=[self.key],
+                evidence={"proposal": document.model_dump(), "author_request": document.recovery_request.model_dump(),
+                          "task": task.model_dump()})
+            raise RecoveryNeeded(self.failure_observation(run, value, ref, failure))
+
+        async def prepare(self, run, integration, current_plan, context):
+            if author.get("readonly") and not author.get("same_source"):
                 value = self.store.get(run, self.key)
                 self.require_inputs(run, integration, value)
                 if not value.get("candidate"):
@@ -550,7 +720,11 @@ async def resume(engine, rid, active, plan):
                     require_merge_input(self.candidates, initialized, self.candidates.record(initialized), frozen)
                     self.store.checkpoint(run, input_key, {**intent, "phase": "created", "candidate": initialized.model_dump()})
                     original = frozen["documentation_input"]
-                    value.update(candidate=initialized.model_dump(), metadata=deepcopy(original["metadata"]), phase="sealed",
+                    metadata = deepcopy(original["metadata"])
+                    if frozen.get("source_kind") == "sealed_author_request":
+                        from .models import ImplementationMetadata
+                        metadata = ImplementationMetadata(summary="Controller inspection of preserved requested source").model_dump()
+                    value.update(candidate=initialized.model_dump(), metadata=metadata, phase="sealed",
                                  inspection_input=input_key)
                     self.store.checkpoint(run, self.key, value)
                 initialized = CandidateRef.model_validate(value["candidate"])
@@ -560,8 +734,8 @@ async def resume(engine, rid, active, plan):
             return await super().prepare(run, integration, current_plan, context)
 
         def require_inputs(self, run, integration, value):
-            child = CandidateRef.model_validate(value["candidate"]) if value.get("candidate") else None
-            if child and frozen.get("plan_advance"):
+            child = self.candidates.derived_ref(CandidateRef.model_validate(value["candidate"])) if value.get("candidate") else None
+            if child and frozen.get("initialization"):
                 require_merge_input(self.candidates, child, self.candidates.record(child), frozen)
             handoff = child if child and self.candidates.record(child).get("handoff_receipt", {}).get("status") == "completed" else None
             require_inputs(engine, run, key, record, handoff=handoff)
@@ -573,7 +747,12 @@ async def resume(engine, rid, active, plan):
             if failure.evidence.get("execution_interrupted") or failure.step == "execution_interrupted":
                 raise StateConflict("Joint repair execution has no durable completion; retain its original reservation")
             self.require_inputs(run, Path(frozen["integration"]), value)
-            data = self.candidates.execution_state(ref)
+            author_request = failure.step == "author_request" and failure.kind == "proposal"
+            if author_request:
+                from .candidate_final_recovery import require_author_request
+                data = require_author_request(self.candidates, ref, value, failure)
+            else:
+                data = self.candidates.execution_state(ref)
             if data.get("acceptance"):
                 raise StateConflict("An accepted joint candidate cannot be reclassified by a failed consumer")
             evidence = {**failure.evidence, "joint_failure": failure.model_dump(), "joint_owner": key}
@@ -587,6 +766,8 @@ async def resume(engine, rid, active, plan):
             retained = {**deepcopy(value), "phase": "rejected", "joint_rejection": child.model_dump()}
             source = {"version": 1, "run": run, "consumer": "candidate/readme", "pending": retained,
                 "candidate": ref.model_dump(), "failure": child.model_dump(),
+                **({"kind": "sealed_author_request"} if author_request else {}),
+                **({"kind": "same_source_inspection_failure"} if author.get("same_source") else {}),
                 "environment": self.store.get(run, "candidate-environment/" + ref.id)}
             receipt = self.artifacts.put(source, "candidate_final_failure")
             child = child.model_copy(update={"evidence": {**child.evidence, "candidate_final_source": receipt}})
@@ -608,7 +789,8 @@ async def resume(engine, rid, active, plan):
                 history_key: self.store.get(run, history_key)}
             task = next((task for task in plan.tasks if task.id == failure.task_id), None)
             checks = failure.evidence.get("checks", [])
-            ReviewEvidence(self.store).complete(run, consumer_key(task), checks, updates=updates, guards=expected,
+            ReviewEvidence(self.store).complete(run, self.key + "/author-request" if author_request else consumer_key(task),
+                checks, updates=updates, guards=expected,
                 authority_sources=frozen["authority_sources"], origin_state=author["origin_state"],
                 source_candidate=ref.model_dump())
             return child
@@ -678,9 +860,9 @@ async def resume(engine, rid, active, plan):
                     self.candidates.verify_seal(ref, ref.seal)
                     self.require_inputs(run, Path(frozen["integration"]), value)
                     observation.update(phase="completed" if review.approved else "rejected", review=review.model_dump(),
-                        checks_ref=self.artifacts.put({"task": task_id, "binding": binding.model_dump(), "checks": observation["checks"]},
+                        checks_ref=self.artifacts.put({"task": task_id, "binding": binding.model_dump(), "checks": observation["checks"], "joint_owner": key},
                                                       "candidate_formal_checks"),
-                        review_ref=self.artifacts.put(self.store.get(run, "invocation/" + operation), "candidate_implementation_review"))
+                        review_ref=self.artifacts.put({**self.store.get(run, "invocation/" + operation), "joint_owner": key}, "candidate_implementation_review"))
                     self.store.checkpoint(run, self.key, value)
                     if not review.approved:
                         from .recovery import RecoveryNeeded
@@ -741,6 +923,10 @@ async def resume(engine, rid, active, plan):
             return updates
 
     guards = {**frozen["guards"], **author["postimages"], key: record}
+    if author.get("same_source"):
+        guards.pop("workspace-candidate/" + frozen["candidate"]["id"])
+        if frozen["guards"].get("candidate-environment/" + frozen["candidate"]["id"]) is None:
+            guards.pop("candidate-environment/" + frozen["candidate"]["id"])
     from .candidate_final_recovery import author_scope
     with author_scope():
         return await JointFinal(engine, key=consumer).execute(rid, Path(frozen["integration"]), plan,

@@ -716,6 +716,8 @@ class CandidateWorkspace:
 
     def begin_write(self, ref, *, attempt):
         data = self.record(ref)
+        if data.get("inspection_owner"):
+            raise StateConflict("A same-source inspection cannot issue a new author lease")
         if data["spec"]["purpose"] == "final_task_repair":
             from .final_task_repair import initialization, require_author, require_merge_input
             require_author(self, CandidateSpec.model_validate(data["spec"]), data["baseline"]["commit"],

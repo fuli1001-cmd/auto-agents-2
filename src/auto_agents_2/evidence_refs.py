@@ -79,7 +79,7 @@ def reference_catalog(value, *, prefixes=("",), provenance=None, observation_id=
                 refs.add(item["hash"], path, "controller")
             for key, child in item.items():
                 visit(child, f"{path}.{key}" if path else key,
-                      proposal or key in {"proposal", "recovery_request", "original_proposal"})
+                      proposal or key in {"proposal", "recovery_request", "author_request", "original_proposal"})
         elif isinstance(item, list):
             for index, child in enumerate(item):
                 visit(child, f"{path}[{index}]", proposal)
@@ -150,6 +150,8 @@ def controller_context_catalog(context, *, aliases=(), provenance=None):
         origins["failure.proposal"] = "proposal"
         # The record proves which input was supplied, not the truth of its advice.
         origins["failure.evidence.author_input.feedback"] = "proposal"
+        origins["failure.evidence.author_request"] = "proposal"
+        origins["failure.evidence.joint_failure.evidence.author_request"] = "proposal"
     history = context.get("history") or {}
     if isinstance(history, dict):
         for index, row in enumerate(history.get("recent", [])):
@@ -163,7 +165,7 @@ def controller_context_catalog(context, *, aliases=(), provenance=None):
             origins[f"excluded_actions.{action}.operations.{operation}.diagnosis"] = "proposal"
     origins["diagnosis_request.proposal"] = "proposal"
     origins["diagnosis_feedback.diagnosis"] = "proposal"
-    for name in ("diagnosis", "original_proposal", "raw_response", "plan_patch_proposal", "plan_patch_materialization", "plan_materialized_candidate"):
+    for name in ("diagnosis", "author_request", "original_proposal", "raw_response", "plan_patch_proposal", "plan_patch_materialization", "plan_materialized_candidate"):
         if name in context:
             origins[name] = "proposal"
     origins.update(provenance or {})
