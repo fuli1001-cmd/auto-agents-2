@@ -1143,7 +1143,7 @@ class CandidateWorkspace:
         self._save(ref, data)
         return accepted
 
-    def authorize_execution(self, ref):
+    def authorize_execution(self, ref, *, publication=None):
         """A protection receipt authorizes execution only, never acceptance."""
         data = self.record(ref)
         if data["status"] not in {"PRECHECKED", "EXECUTION_AUTHORIZED"}:
@@ -1161,7 +1161,10 @@ class CandidateWorkspace:
             receipt = self.artifacts.put({"version": 1, "candidate": ref.id, "seal": ref.seal,
                 "kind": "no_protected_delta", "precheck": data["precheck"]}, "execution_gate")
         data.update(status="EXECUTION_AUTHORIZED", execution_gate=receipt)
-        self._save(ref, data)
+        if publication is None:
+            self._save(ref, data)
+        else:
+            publication(ref, data, receipt)
         return receipt
 
     def prepare_runtime(self, ref, mounts):

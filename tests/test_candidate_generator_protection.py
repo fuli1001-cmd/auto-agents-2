@@ -13,8 +13,8 @@ from auto_agents_2.candidate_workspace import CandidateRef
 from auto_agents_2.faults import StateConflict
 
 
-async def successful(tmp_path, monkeypatch):
-    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True)
+async def successful(tmp_path, monkeypatch, *, browser_package=False):
+    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True, browser_package=browser_package)
     command = engine.environments._command
     async def execute(argv, work, env, *args, **kwargs):
         return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
@@ -128,14 +128,14 @@ async def test_protection_result_cannot_publish_over_changed_episode(tmp_path, m
         assert all(engine.store.get(rid, name) == row for name, row in changed.items())
 
 
-async def test_production_success_recheck_reaches_protection_but_not_environment(tmp_path, monkeypatch):
+async def test_production_success_recheck_reaches_ci_but_not_final_environment(tmp_path, monkeypatch):
     engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True)
     environment = engine.store.get(rid, 'candidate-environment/' + original.id)
     command = engine.environments._command
     async def execute(argv, work, env, *args, **kwargs):
         return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
     monkeypatch.setattr(engine.environments, '_command', execute)
-    with pytest.raises(StateConflict, match='Protected generator inspection still requires'):
+    with pytest.raises(StateConflict, match='Generator npm-ci completed'):
         await engine._observed_task(rid, plan.tasks[0], base, plan, {})
     data = engine.store.get(rid, engine.authoring.candidates._key(original.id))
     record = engine.store.get(rid, data['generator_recheck'] + '/protection')
@@ -143,7 +143,11 @@ async def test_production_success_recheck_reaches_protection_but_not_environment
     assert data['ref']['source'] == original.source and data['ref']['directory_identity'] == original.directory_identity
     assert engine.store.get(rid, 'candidate-environment/' + original.id) == environment
     assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
-    assert not data.get('execution_gate') and not data.get('acceptance')
+    node = engine.store.get(rid, data['generator_recheck'] + '/node-ci')
+    assert node['phase'] == 'completed' and node['material']['record']['browser_preparation'] == 'pending'
+    assert data['execution_gate'] == record['receipt'] and not data.get('acceptance')
+    with pytest.raises(StateConflict):
+        engine.authoring.candidates.execution_binding(CandidateRef.model_validate(data['ref']), [])
 
 
 @pytest.mark.parametrize('substitute', ['operation', 'request', 'other_task'])

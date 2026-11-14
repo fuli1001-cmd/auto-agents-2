@@ -1200,9 +1200,17 @@ and current authority basis. The `test_changes` receipt binds `reviewed_changes`
 to the complete candidate changes; another valid approval cannot be transplanted.
 Its request and result are published under the same episode guards; rejection remains durable, an unknown invocation cannot
 repeat, and a completed invocation can reconcile without another model call.
-An approved protection receipt leaves the candidate PRECHECKED. Subsequent
-installation, environment completion and formal acceptance remain blocked until
-their separate episode consumers are connected. Unknown nonzero results now return through the production task's normal external
+An approved protection receipt leaves the candidate PRECHECKED. The next installation consumer now reserves exactly one `npm ci` on the same
+source, under that protection receipt and full episode guards. Its launch,
+managed cleanup and CI material result are distinct durable records. Completed
+reentry verifies the original execution reservation, independent observation,
+cleanup and actual dependency material; it never reinstalls. Unknown launches or
+incomplete producer results remain blocked.
+This bounded step does not call Playwright dry-run/install and does not publish a
+full Node-ready marker. Its CI receipt explicitly leaves browser preparation
+pending, including when the installed package exposes a Playwright CLI. Browser
+preparation, complete environment publication and formal acceptance still need
+their separate consumers. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the
 same observation without another command. Existing diagnosis admission atomically
 closes the original recheck permit/cycle and old episode, publishes the new source

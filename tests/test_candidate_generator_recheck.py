@@ -8,10 +8,10 @@ from auto_agents_2.candidate_generator_recheck import reserve
 from auto_agents_2.faults import StateConflict
 
 
-async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False):
+async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False, browser_package=False):
     case = prepared(tmp_path)
     engine, rid, plan, base, context = case
-    if successful_recheck or variable_exit:
+    if successful_recheck or variable_exit or browser_package:
         import json
 
         from auto_agents_2.environment import Environment, EnvironmentManager
@@ -23,6 +23,10 @@ async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variabl
                 "if json.loads(Path('package.json').read_text())['version'] == '1.0.0' and not os.environ.get('AA2_SYNTHETIC_RESOLVER_READY'):")
         if variable_exit:
             script = script.replace('sys.exit(1)', "sys.exit(int(os.environ.get('AA2_SYNTHETIC_EXIT', '1')))")
+        if browser_package:
+            script = script.replace("    Path('node_modules').mkdir(exist_ok=True)",
+                "    Path('node_modules/playwright').mkdir(parents=True, exist_ok=True)\n"
+                "    Path('node_modules/playwright/cli.js').write_text('throw new Error(\"browser stage must be separate\");')")
         npm.write_text(script)
         (prefix / 'aa2-ready.json').write_text(json.dumps({
             'fingerprint': 'fixture-node', 'integrity': EnvironmentManager.integrity(prefix)}))

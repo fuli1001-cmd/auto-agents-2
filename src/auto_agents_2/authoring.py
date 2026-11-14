@@ -493,10 +493,15 @@ def protection_request(candidates, ref, context, *, recording_binding=None):
         raise StateConflict("Protection review requires a complete precheck")
     seal = candidates.verify_seal(ref, ref.seal)
     precheck = candidates.artifacts.json(data["precheck"])
+    request = protection_context(ref, context, seal, data["precheck"], recording_binding=recording_binding)
+    return data, precheck, request
+
+
+def protection_context(ref, context, seal, precheck, *, recording_binding=None):
     request = {**context, "review_kind": "test_changes", "candidate_protocol": "workspace-files-v1",
                "candidate_seal": ref.seal, "actual_source": seal.model_dump(),
                "candidate_changes": {"protocol": "workspace-files-v1", "seal": ref.seal, "delta": seal.delta},
-               "precheck": data["precheck"], "controller_execution_boundary":
+               "precheck": precheck, "controller_execution_boundary":
                    "The candidate is already edited and sealed. This review authorizes formal execution only. "
                    "Compare all actual test/config changes with original requirements and historical assertions. "
                    "Author self-run results cannot establish checks or acceptance."}
@@ -504,7 +509,7 @@ def protection_request(candidates, ref, context, *, recording_binding=None):
         request.update(recording_review_binding=recording_binding, recording_review_instruction=
             "Inspect this exact source delta and all adopted methods. Preserve every assertion, executed test, viewport "
             "and required PNG/state/download byte. Only recording representation changes may be approved.")
-    return data, precheck, request
+    return request
 
 
 def author_instructions(stage, purpose=None):

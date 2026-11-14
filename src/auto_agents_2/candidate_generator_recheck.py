@@ -156,6 +156,9 @@ def require_scene(candidates, rid, key, value):
 
 def require_execution(candidates, ref, data):
     key = data['generator_recheck']
+    if candidates.store.get(ref.run, key + '/node-ci') is not None:
+        from .candidate_generator_environment import require_execution as require_node_execution
+        return require_node_execution(candidates, ref, data)
     if _command_scope.get() != (str(candidates.store.root), ref.run, key):
         raise StateConflict('Generator inspection has no single-command execution reservation in this scope')
     command = candidates.store.get(ref.run, key + '/command', {})
@@ -214,6 +217,9 @@ def before_command(store, argv, work):
     data = candidates.record(binding.candidate)
     key = data.get('generator_recheck')
     if not key:
+        return
+    from .candidate_generator_environment import before_command as before_node_command
+    if before_node_command(store, argv, work, binding):
         return
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -408,6 +414,12 @@ def validate_completion(candidates, rid, key, command, completed):
             raise StateConflict('Generator protection has no completed precheck')
         value = candidates.store.get(rid, key)
         observed = expected_candidate(candidates, rid, key, value, observed, protection)
+    node = candidates.store.get(rid, key + '/node-ci')
+    if node is not None:
+        from .candidate_generator_environment import expected_candidate as node_candidate
+        if protection is None:
+            raise StateConflict('Generator node installation has no protection observation')
+        observed = node_candidate(candidates, rid, key, value, observed, node)
     if candidates.record(ref) != observed or completed.get('candidate_after') != expected:
         raise StateConflict('Generator completion changed spec/writer/source or another candidate field')
     if completed['phase'] == 'failed':

@@ -143,7 +143,7 @@ class EnvironmentManager:
         lock_inputs(work, lock)
         return candidates.finish_derivation(ref, intent, cleanup=completion)
 
-    async def install_candidate_node(self, binding, environment, directory="."):
+    async def install_candidate_node(self, binding, environment, directory=".", *, completion=None, prepare_browsers=True):
         """Install resolved inputs after the current seal's supplemental review."""
         from .candidate_workspace import CandidateWorkspace, execution_scope
         candidates = CandidateWorkspace(self.store, self.resources)
@@ -156,10 +156,11 @@ class EnvironmentManager:
         work = source if directory == "." else contained(source, directory)
         if not (work / "package-lock.json").is_file():
             raise PolicyViolation("Candidate npm ci requires a sealed and reviewed lock")
-        completion = {}
+        completion = {} if completion is None else completion
         try:
             with execution_scope(binding, candidates):
-                await self.install_node(work, environment, frozen=True, completion=completion)
+                await self.install_node(work, environment, frozen=True, completion=completion,
+                    **({"prepare_browsers": False} if not prepare_browsers else {}))
         except EnvironmentCommandError as exc:
             from .candidate_install_failure import authored_lock, retain_ci_failure
             if (exc.evidence.get('outcome') == 'nonzero_exit' and exc.evidence.get('capture_status') == 'complete'
@@ -552,15 +553,16 @@ class EnvironmentManager:
                                 "npm_debug": debug}
                 raise
 
-    async def install_node(self, workspace: Path, environment: Environment, *, frozen: bool = False, completion=None):
+    async def install_node(self, workspace: Path, environment: Environment, *, frozen: bool = False, completion=None, prepare_browsers=True):
         from .candidate_workspace import require_execution_access
         require_execution_access(workspace, self.root)
         if not (workspace / "package.json").is_file():
             return
         async with self.shared.downloads(("npm",)) as caches:
-            return await self._install_node_cached(workspace, environment, frozen=frozen, caches=caches, completion=completion)
+            return await self._install_node_cached(workspace, environment, frozen=frozen, caches=caches, completion=completion,
+                **({"prepare_browsers": False} if not prepare_browsers else {}))
 
-    async def _install_node_cached(self, workspace: Path, environment: Environment, *, frozen: bool, caches, completion=None):
+    async def _install_node_cached(self, workspace: Path, environment: Environment, *, frozen: bool, caches, completion=None, prepare_browsers=True):
         with DiagnosticOperation(self.store, self.resources, "node/" + str(workspace)):
             if not (workspace / "package.json").is_file():
                 return
@@ -615,6 +617,8 @@ class EnvironmentManager:
                     except (OSError, ValueError, KeyError, PolicyViolation):
                         browsers_valid = False
                 if installed.get("fingerprint") == identity and installed.get("integrity") == actual and browsers_valid:
+                    if not prepare_browsers:
+                        raise AA2Error("Bounded candidate npm-ci cannot replace its command receipt with an unrelated full installation marker")
                     if not frozen:
                         await self.prepare_generated_types(workspace, environment)
                     return
@@ -623,8 +627,18 @@ class EnvironmentManager:
                                         **({'completion': completion} if completion is not None else {}))
                 if digest([node_dependency_inputs(workspace) + lock_inputs(workspace, lock), lock.read_bytes().hex()]) != locked_inputs:
                     raise AA2Error("Npm installation inputs changed; installed files retained for reconciliation")
+                if not prepare_browsers:
+                    if completion is None:
+                        raise AA2Error("Bounded npm-ci requires its command completion consumer")
+                    completion["node_installation"] = {"kind": "candidate_npm_ci", "workspace": str(workspace),
+                        "fingerprint": identity, "integrity": digest(input_entry(modules, modules, excluded=RUNTIME_CACHES)),
+                        "browser_preparation": "pending"}
+                    return
                 await self.prepare_node_browsers(workspace, environment)
-                write_json(marker, {"fingerprint": identity, "integrity": digest(input_entry(modules, modules, excluded=RUNTIME_CACHES))})
+                installed_result = {"fingerprint": identity, "integrity": digest(input_entry(modules, modules, excluded=RUNTIME_CACHES))}
+                write_json(marker, installed_result)
+                if completion is not None:
+                    completion["node_installation"] = {"marker": str(marker), "record": installed_result}
                 if not frozen:
                     await self.prepare_generated_types(workspace, environment)
 

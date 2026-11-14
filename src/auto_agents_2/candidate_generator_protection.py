@@ -1,5 +1,10 @@
 """Independent protection observation for one completed generator inspection."""
-from .authoring import ProtectionRejected, protection_request, validate_protection_authority
+from .authoring import (
+    ProtectionRejected,
+    protection_context,
+    protection_request,
+    validate_protection_authority,
+)
 from .candidate_workspace import CandidateRef
 from .faults import StateConflict
 from .util import digest
@@ -7,7 +12,9 @@ from .util import digest
 
 def expected_candidate(candidates, rid, key, value, prechecked, record):
     ref = CandidateRef.model_validate(prechecked['ref'])
-    _, precheck, request = protection_request(candidates, ref, value['consumer']['request'])
+    seal = candidates.verify_seal(ref, ref.seal)
+    precheck = candidates.artifacts.json(prechecked['precheck'])
+    request = protection_context(ref, value['consumer']['request'], seal, prechecked['precheck'])
     operation = 'candidate-protection/' + ref.id + '/' + ref.seal['hash']
     if (not precheck['protected_paths'] or record.get('version') != 1
             or record.get('input') != prechecked or record.get('request') != request

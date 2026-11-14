@@ -3696,7 +3696,13 @@ class WorkflowEngine:
                     rethrow(self, rid, failed)
                 from .candidate_generator_protection import protect
                 await protect(self, rid, episode)
-                raise StateConflict('Protected generator inspection still requires its exact environment and acceptance continuation')
+                from .candidate_generator_environment import install
+                try:
+                    await install(self, rid, episode)
+                except EnvironmentCommandError as exc:
+                    raise StateConflict('Generator npm-ci failure is retained for its exact recovery handoff; do not reinstall',
+                        evidence_refs=[episode + '/node-ci-observation']) from exc
+                raise StateConflict('Generator npm-ci completed; browser/environment completion and acceptance still require their own consumers')
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)
         if saved.get('failed_generator_repair'):
