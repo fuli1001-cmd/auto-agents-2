@@ -3709,7 +3709,9 @@ class WorkflowEngine:
                 except BrowserCacheMissing:
                     from .candidate_browser_commands import publish_browser
                     await publish_browser(self, rid, episode)
-                raise StateConflict('Generator browser prerequisite observed; complete environment and acceptance still require their own consumers')
+                from .candidate_generator_completion import complete as complete_environment
+                await complete_environment(self, rid, episode)
+                raise StateConflict('Generator environment prepared; formal task verification and acceptance still require their own consumers')
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)
         if saved.get('failed_generator_repair'):

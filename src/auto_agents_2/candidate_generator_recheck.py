@@ -218,6 +218,9 @@ def before_command(store, argv, work, *, env=None):
     key = data.get('generator_recheck')
     if not key:
         return
+    from .candidate_generator_completion import before_command as before_metadata_command
+    if before_metadata_command(store, argv, work, binding):
+        return
     from .candidate_browser_commands import before_command as before_browser_command
     if before_browser_command(store, argv, work, binding, env or {}):
         return

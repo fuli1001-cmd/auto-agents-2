@@ -204,26 +204,28 @@ async def test_workflow_task_final_and_no_change_reviews_receive_resolution(tmp_
     class Reviewer(CodingAgent):
         reviewed = []
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             for row in context.get('checks', context.get('evidence', [])):
                 assert row['environment_resolution']['kind'] == 'environment_resolution'
                 self.reviewed.append(operation)
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = Reviewer()
     project = tmp_path / 'project'
     project.mkdir()
     workflow = engine(project, agent)
-    ref = workflow.artifacts.put({'version': 1, 'environment_hash': 'test-environment', 'pip_lock': 'fixture==1\n'}, 'environment_resolution')
+    ref = workflow.artifacts.put({'version': 1, 'environment_hash': digest('test-environment'), 'pip_lock': 'fixture==1\n'}, 'environment_resolution')
 
     async def environment(*args, **kwargs):
-        return Environment(Path(sys.prefix), 'test-environment', ref)
+        return Environment(Path(sys.prefix), digest('test-environment'), ref)
 
     workflow._environment = environment
+    workflow.environments.ensure_candidate = environment
     requirements = tmp_path / 'requirements.md'
     requirements.write_text('Add two numbers')
     assert (await workflow.start(str(requirements)))['status'] == 'SUCCEEDED'
-    assert 'develop/task/T1/review' in agent.reviewed and 'final-review' in agent.reviewed
+    assert any(operation.startswith('develop/task/T1/candidate-review/') for operation in agent.reviewed)
+    assert 'final-review' in agent.reviewed
     receipt = workflow.store.get(workflow.store.current()['id'], 'delivery/receipt')
     assert receipt['runtime']['resolution'] == ref
     assert all(row['environment_resolution'] == ref for row in receipt['runtime']['evidence']['checks'])

@@ -71,6 +71,9 @@ def expected_candidate(candidates, rid, key, value, protected, record):
 
 
 def require_execution(candidates, ref, data):
+    from .candidate_generator_completion import require_binding as metadata_binding
+    if metadata_binding(candidates, ref, data):
+        return
     from .candidate_browser_commands import require_binding
     if require_binding(candidates, ref, data):
         return

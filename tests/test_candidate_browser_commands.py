@@ -466,18 +466,19 @@ async def test_production_cache_miss_runs_finite_browser_chain_without_acceptanc
     from test_candidate_generator_recheck import dispatched
     shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
     engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch,
-        successful_recheck=True, browser_package=True, shared_cache_root=shared, browser_native=True)
+        successful_recheck=True, browser_package=True, shared_cache_root=shared, browser_native=True, metadata_runtime=True)
     command = engine.environments._command
     calls = []
     async def observe(argv, work, env, *args, **kwargs):
         calls.append(argv)
         return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
     monkeypatch.setattr(engine.environments, '_command', observe)
-    with pytest.raises(StateConflict, match='complete environment and acceptance still require'):
+    with pytest.raises(StateConflict, match='formal task verification and acceptance still require'):
         await engine._observed_task(rid, plan.tasks[0], base, plan, {})
     data = engine.store.get(rid, engine.authoring.candidates._key(ref.id))
     key = data['generator_recheck']
-    assert len(calls) == 5  # One lock, one ci, then exactly dry-run/install/probe.
+    assert len(calls) == 6  # Lock, ci, dry-run/install/probe, then readonly Python metadata.
+    assert engine.store.get(rid, key + '/environment')['phase'] == 'completed'
     assert engine.store.get(rid, key + '/browser')['phase'] == 'completed'
     assert engine.store.get(rid, key + '/browser-publication')['phase'] == 'published'
     assert engine.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'started'

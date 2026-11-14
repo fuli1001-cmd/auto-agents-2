@@ -13,8 +13,8 @@ from auto_agents_2.candidate_workspace import CandidateRef
 from auto_agents_2.faults import StateConflict
 
 
-async def successful(tmp_path, monkeypatch, *, browser_package=False, shared_cache_root=None, browser_native=False):
-    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True, browser_package=browser_package, shared_cache_root=shared_cache_root, browser_native=browser_native)
+async def successful(tmp_path, monkeypatch, *, browser_package=False, shared_cache_root=None, browser_native=False, metadata_runtime=False):
+    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True, browser_package=browser_package, shared_cache_root=shared_cache_root, browser_native=browser_native, metadata_runtime=metadata_runtime)
     command = engine.environments._command
     async def execute(argv, work, env, *args, **kwargs):
         return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
@@ -129,13 +129,13 @@ async def test_protection_result_cannot_publish_over_changed_episode(tmp_path, m
 
 
 async def test_production_success_recheck_reaches_ci_but_not_final_environment(tmp_path, monkeypatch):
-    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True)
+    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True, metadata_runtime=True)
     environment = engine.store.get(rid, 'candidate-environment/' + original.id)
     command = engine.environments._command
     async def execute(argv, work, env, *args, **kwargs):
         return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
     monkeypatch.setattr(engine.environments, '_command', execute)
-    with pytest.raises(StateConflict, match='Generator browser prerequisite observed'):
+    with pytest.raises(StateConflict, match='Generator environment prepared'):
         await engine._observed_task(rid, plan.tasks[0], base, plan, {})
     data = engine.store.get(rid, engine.authoring.candidates._key(original.id))
     record = engine.store.get(rid, data['generator_recheck'] + '/protection')
@@ -144,6 +144,7 @@ async def test_production_success_recheck_reaches_ci_but_not_final_environment(t
     assert engine.store.get(rid, 'candidate-environment/' + original.id) == environment
     assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
     node = engine.store.get(rid, data['generator_recheck'] + '/node-ci')
+    assert engine.store.get(rid, data['generator_recheck'] + '/environment')['phase'] == 'completed'
     assert node['phase'] == 'completed' and node['material']['record']['browser_preparation'] == 'pending'
     assert data['execution_gate'] == record['receipt'] and not data.get('acceptance')
     with pytest.raises(StateConflict):

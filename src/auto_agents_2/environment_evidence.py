@@ -40,7 +40,7 @@ def read(path):
     return read_regular(path, MAX_RECORD_BYTES).decode("utf-8")
 
 
-async def capture_resolution(manager, workspace, environment):
+async def capture_resolution(manager, workspace, environment, *, completion=None, observation=None, result_observation=None):
     """Capture facts from an existing ready environment; never resolve or install."""
     prefix = environment.prefix
     try:
@@ -66,7 +66,10 @@ async def capture_resolution(manager, workspace, environment):
         with manager.resources.temporary("environment-evidence") as scratch:
             env = environment.variables(scratch)
             raw = await manager._command([str(prefix / "bin/python"), "-I", "-c", PYTHON_METADATA],
-                workspace, env, [scratch], [prefix], timeout=60, machine=True)
+                workspace, env, [scratch], [prefix], timeout=60, machine=True,
+                **({"completion": completion} if completion is not None else {}))
+        if observation is not None:
+            observation(raw, completion)
         python = json.loads(raw)
         if not isinstance(python, dict) or python.pop("prefix", None) != str(prefix):
             raise ValueError("Metadata interpreter identity mismatch")
@@ -101,7 +104,7 @@ async def capture_resolution(manager, workspace, environment):
     if manager.config.load().shared_cache.enabled:
         facts["shared_browsers"] = manager.shared.facts(workspace)
     sanitized = public(facts)
-    return ArtifactStore(manager.root).put({"version": 1,
+    result = ArtifactStore(manager.root).put({"version": 1,
         "environment_hash": environment.fingerprint, "input_fingerprint": ready["fingerprint"],
         "resolution_hash": digest([pip, conda]), "pip_hash": digest(pip), "conda_hash": digest(conda),
         "redacted": sanitized != facts or installation.get("redacted", False),
@@ -111,3 +114,6 @@ async def capture_resolution(manager, workspace, environment):
             "Hashes identify the original private locks; exposed bodies are credential-scrubbed. "
             "These facts are not a compatibility approval.",
         **sanitized}, "environment_resolution")
+    if result_observation is not None:
+        result_observation(result)
+    return result

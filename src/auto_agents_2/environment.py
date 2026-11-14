@@ -336,9 +336,12 @@ class EnvironmentManager:
             write_json(location, {"prefix": str(prefix)})
         return Environment(prefix, self.installed_identity(prefix), candidate_source=source_binding)
 
-    async def with_resolution(self, workspace: Path, environment: Environment) -> Environment:
+    async def with_resolution(self, workspace: Path, environment: Environment, *, completion=None, observation=None, result_observation=None) -> Environment:
         from .environment_evidence import capture_resolution
-        evidence = await capture_resolution(self, workspace, environment)
+        evidence = await capture_resolution(self, workspace, environment,
+            **({"completion": completion} if completion is not None else {}),
+            **({"observation": observation} if observation is not None else {}),
+            **({"result_observation": result_observation} if result_observation is not None else {}))
         return Environment(environment.prefix, environment.fingerprint, evidence, environment.candidate_source)
 
     @staticmethod

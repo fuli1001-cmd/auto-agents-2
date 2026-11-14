@@ -1227,8 +1227,14 @@ Publication intent precedes filesystem effects; an interrupted publication may
 consume an already verified matching object but cannot blindly publish again.
 Alias reservation, writes and final CAS bind the exact published object and
 manifest: a different valid object with the same driver spec is not a substitute.
-Local installation remains explicitly pending. These observations do not publish
-complete environment or task acceptance. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
+Local installation remains explicitly pending. The supported single-root continuation now captures installed environment facts
+through one fixed readonly metadata command on the same source. It keeps the old
+failed `candidate-environment` record and publishes a distinct episode completion.
+Raw native output/cleanup and the exact resolution artifact are retained at their
+producer boundaries; final and replay checks bind both independent observations,
+execution, the complete environment value/final seal, and frozen node/browser/plan
+inputs. This does not accept the task. Additional roots or pending generated type
+source remain explicitly blocked until their own finite continuations exist. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the
 same observation without another command. Existing diagnosis admission atomically
 closes the original recheck permit/cycle and old episode, publishes the new source

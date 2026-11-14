@@ -162,7 +162,7 @@ async def test_production_without_playwright_records_bounded_browser_absence(tmp
     from test_candidate_generator_recheck import dispatched
 
     from auto_agents_2.candidate_generator_browser import prepare
-    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True)
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True, metadata_runtime=True)
     command = engine.environments._command
     calls = []
     async def observe(argv, work, env, *args, **kwargs):
@@ -172,14 +172,16 @@ async def test_production_without_playwright_records_bounded_browser_absence(tmp
     async def forbidden(*args, **kwargs):
         pytest.fail('Absent Playwright must not dispatch any browser/cache command')
     monkeypatch.setattr(engine.environments, 'prepare_node_browsers', forbidden)
-    with pytest.raises(StateConflict, match='complete environment and acceptance still require'):
+    with pytest.raises(StateConflict, match='formal task verification and acceptance still require'):
         await engine._observed_task(rid, plan.tasks[0], base, plan, {})
     data = engine.store.get(rid, engine.authoring.candidates._key(ref.id))
     key = data['generator_recheck']
     receipt = engine.store.get(rid, key + '/browser')
     assert receipt['kind'] == 'browser_not_required'
     assert prepare(engine, rid, key) == receipt
-    assert calls == [['install', '--package-lock-only', '--ignore-scripts'], ['ci']]
+    assert calls[:2] == [['install', '--package-lock-only', '--ignore-scripts'], ['ci']]
+    assert len(calls) == 3 and calls[-1][:2] == ['-I', '-c']
+    assert engine.store.get(rid, key + '/environment')['phase'] == 'completed'
     assert engine.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'started'
     assert engine.store.get(rid, 'develop/task/T1') == saved and not data.get('acceptance')
     assert engine.agent.implementations == 1 and engine.store.get(rid, 'rounds/T1')['round'] == 1

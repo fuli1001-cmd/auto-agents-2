@@ -8,7 +8,7 @@ from auto_agents_2.candidate_generator_recheck import reserve
 from auto_agents_2.faults import StateConflict
 
 
-async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False, browser_package=False, shared_cache_root=None, browser_native=False):
+async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False, browser_package=False, shared_cache_root=None, browser_native=False, metadata_runtime=False):
     case = prepared(tmp_path)
     engine, rid, plan, base, context = case
     if shared_cache_root is not None:
@@ -18,7 +18,7 @@ async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variabl
         body['shared_cache'] = {'enabled': True, 'root': str(shared_cache_root)}
         write_json(engine.config.path, body)
         engine.environments.shared = SharedCache(engine.config)
-    if successful_recheck or variable_exit or browser_package or browser_native:
+    if successful_recheck or variable_exit or browser_package or browser_native or metadata_runtime:
         import json
 
         from auto_agents_2.environment import Environment, EnvironmentManager
@@ -68,8 +68,33 @@ else:
 """)
             node.chmod(0o755)
         npm.write_text(script)
+        if metadata_runtime:
+            import sys
+
+            from auto_agents_2.environment_evidence import PYTHON_METADATA
+            from auto_agents_2.util import digest, write_json
+            python = prefix / 'bin/python'
+            python.unlink()
+            snapshot = {'prefix': str(prefix), 'runtime': {'python': '3.11.18', 'platform': 'linux'}, 'packages': [
+                {'name': 'fixture-package', 'version': '1.0.0', 'requires_python': '>=3.11',
+                 'requires_dist': [], 'provides_extra': []}]}
+            python.write_text(f"#!{sys.executable}\n" + 'import json, os, sys\n' +
+                'EXPECTED=' + repr(PYTHON_METADATA) + '\nSNAPSHOT=' + repr(snapshot) + '\n' +
+                "if sys.argv[1:] == ['-I', '-c', EXPECTED]:\n    print(json.dumps(SNAPSHOT))\n" +
+                "else:\n    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n")
+            python.chmod(0o755)
+            (prefix / 'aa2-pip.lock').write_text('fixture-package==1.0.0\n')
+            (prefix / 'aa2-conda.lock').write_text('@EXPLICIT\nhttps://packages.example.invalid/python-3.11.18-0.conda\n')
+            write_json(prefix / 'conda-meta/python.json', {'name': 'python', 'version': '3.11.18', 'build': '0',
+                'depends': [], 'constrains': []})
         (prefix / 'aa2-ready.json').write_text(json.dumps({
             'fingerprint': 'fixture-node', 'integrity': EnvironmentManager.integrity(prefix)}))
+        if metadata_runtime:
+            ready = json.loads((prefix / 'aa2-ready.json').read_text())
+            ready.update(pip_hash=digest((prefix / 'aa2-pip.lock').read_bytes()),
+                         conda_hash=digest((prefix / 'aa2-conda.lock').read_bytes()))
+            (prefix / 'aa2-ready.json').write_text(json.dumps(ready))
+            monkeypatch.setattr(engine.environments, 'with_resolution', EnvironmentManager.with_resolution.__get__(engine.environments))
         runtime = Environment(prefix, EnvironmentManager.installed_identity(prefix))
         async def ensure(*args):
             return runtime
