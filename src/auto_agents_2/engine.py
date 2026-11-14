@@ -3786,7 +3786,16 @@ class WorkflowEngine:
                 if data["status"] in {"AUTHOR_SEALED", "INITIALIZED"}:
                     candidates.precheck(ref)
                 if candidates.record(ref)["status"] == "PRECHECKED":
-                    await self.authoring.review_protection(ref, saved["request"], recording_binding=recording_binding)
+                    history_key = "candidate-protection-history/" + ref.id + "/" + ref.seal["hash"]
+                    history = self.store.get(rid, history_key)
+                    if history is None:
+                        history = {"candidate": ref.model_dump(),
+                                   "history": SourceHistory(self).collect_task(rid, work, task)}
+                        self.store.checkpoint(rid, history_key, history)
+                    if history["candidate"] != ref.model_dump() or history["history"]["source_hash"] != tree_hash(work):
+                        raise StateConflict("Protection history no longer belongs to the sealed task candidate")
+                    await self.authoring.review_protection(ref, {**saved["request"], "source_history": history["history"]},
+                                                           recording_binding=recording_binding)
                 if recording_binding is not None:
                     retained_review = candidates.record(ref).get("recording_review")
                     if saved.get("recording_review") is not None and saved["recording_review"] != retained_review:

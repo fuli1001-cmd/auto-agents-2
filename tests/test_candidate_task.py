@@ -111,6 +111,43 @@ async def test_protection_rejection_runs_no_formal_environment_or_checks(tmp_pat
     assert len(agent.calls) == 2 and workflow.store.get(rid, "rounds/T3")["round"] == 1
 
 
+@pytest.mark.parametrize("damage", [None, "candidate", "source"])
+async def test_protection_history_restart_keeps_exact_candidate_without_reauthoring(tmp_path, monkeypatch, damage):
+    workflow, rid, base, task, plan, agent, prepared = fixture(tmp_path, monkeypatch)
+    checkpoint = workflow.store.checkpoint
+    retained = []
+    def interrupt(run, key, value):
+        checkpoint(run, key, value)
+        if key.startswith("candidate-protection-history/"):
+            retained.append(key)
+            raise asyncio.CancelledError("history saved before independent protection review")
+    monkeypatch.setattr(workflow.store, "checkpoint", interrupt)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow._task(rid, task, base, plan, {"specification": {}})
+    monkeypatch.setattr(workflow.store, "checkpoint", checkpoint)
+    assert len(retained) == 1 and len(agent.calls) == 1 and not prepared
+    key = retained[0]
+    history = workflow.store.get(rid, key)
+    candidate = history["candidate"]
+    rounds = workflow.store.get(rid, "rounds/T3")
+    if damage == "candidate":
+        history["candidate"]["id"] += "-unrelated"
+    elif damage == "source":
+        history["history"]["source_hash"] = "0" * 64
+    if damage:
+        checkpoint(rid, key, history)
+        with pytest.raises(StateConflict, match="Protection history"):
+            await workflow._task(rid, task, base, plan, {"specification": {}})
+        assert workflow.store.get(rid, key) == history and len(agent.calls) == 1 and not prepared
+        assert not workflow.store.get(rid, "develop/task/T3").get("commit")
+    else:
+        await workflow._task(rid, task, base, plan, {"specification": {}})
+        assert workflow.store.get(rid, key) == history
+        assert workflow.store.get(rid, "develop/task/T3")["candidate"] == candidate
+        assert len(agent.calls) == 3 and prepared == [candidate["source"]]
+    assert workflow.store.get(rid, "rounds/T3") == rounds
+
+
 @pytest.mark.parametrize("protocol", [None, "workspace-files-unknown"])
 async def test_candidate_without_exact_protocol_cannot_fall_back_to_legacy(tmp_path, monkeypatch, protocol):
     workflow, rid, base, task, plan, agent, _ = fixture(tmp_path, monkeypatch)

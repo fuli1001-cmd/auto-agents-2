@@ -957,3 +957,11 @@ candidate and evidence. Publication compares the frozen verification owner and
 research input inside the Store transaction, alongside authority, answers, source
 and budget guards; it cannot replace a concurrent verification or research
 record. A no-plan merge conflict remains blocked without inventing a repair scope.
+
+Task protection review freezes a source-history observation of the actual sealed
+candidate before dispatch. Its candidate reference and source hash must still
+match on restart. The author's input history remains a separate frozen view of
+the original input; it does not acquire the edited candidate's identity. Rejected
+direct edits remain observed source, without execution or acceptance evidence,
+and later diagnosis and review can inspect their exact retained public bytes.
+Historical JSON proposals keep their separate proposal-only interpretation.
