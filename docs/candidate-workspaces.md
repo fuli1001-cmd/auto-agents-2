@@ -1208,9 +1208,16 @@ cleanup and actual dependency material; it never reinstalls. Unknown launches or
 incomplete producer results remain blocked.
 This bounded step does not call Playwright dry-run/install and does not publish a
 full Node-ready marker. Its CI receipt explicitly leaves browser preparation
-pending, including when the installed package exposes a Playwright CLI. Browser
-preparation, complete environment publication and formal acceptance still need
-their separate consumers. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
+pending, including when the installed package exposes a Playwright CLI. Browser preparation now records a source-bound `browser_not_required` receipt
+when the actual CI material has no Playwright CLI. An existing verified shared
+cache may also be bound without a command: its current driver spec, immutable
+object, source-alias/index proof, original CI integrity, module/parent directory
+identities and actual publication descriptors are checked. Only the declared
+browser alias may differ from the original CI material. Alias/file publication
+never overwrites an occupied unrelated postimage, and completed binding reentry
+reuses its original receipt. Cache miss and local installation remain explicitly
+pending until finite command consumers exist. These observations do not publish
+complete environment or task acceptance. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the
 same observation without another command. Existing diagnosis admission atomically
 closes the original recheck permit/cycle and old episode, publishes the new source

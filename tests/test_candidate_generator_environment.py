@@ -156,3 +156,30 @@ async def test_ci_result_publication_requires_original_owner_source_and_material
         modules = Path(next(m['backing'] for m in data['runtime_mounts'] if m['path'] == 'node_modules'))
         assert (modules / 'user.txt').read_text() == 'preserve dependency postimage'
     assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
+
+
+async def test_production_without_playwright_records_bounded_browser_absence(tmp_path, monkeypatch):
+    from test_candidate_generator_recheck import dispatched
+
+    from auto_agents_2.candidate_generator_browser import prepare
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True)
+    command = engine.environments._command
+    calls = []
+    async def observe(argv, work, env, *args, **kwargs):
+        calls.append(argv[1:])
+        return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', observe)
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Absent Playwright must not dispatch any browser/cache command')
+    monkeypatch.setattr(engine.environments, 'prepare_node_browsers', forbidden)
+    with pytest.raises(StateConflict, match='complete environment and acceptance still require'):
+        await engine._observed_task(rid, plan.tasks[0], base, plan, {})
+    data = engine.store.get(rid, engine.authoring.candidates._key(ref.id))
+    key = data['generator_recheck']
+    receipt = engine.store.get(rid, key + '/browser')
+    assert receipt['kind'] == 'browser_not_required'
+    assert prepare(engine, rid, key) == receipt
+    assert calls == [['install', '--package-lock-only', '--ignore-scripts'], ['ci']]
+    assert engine.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'started'
+    assert engine.store.get(rid, 'develop/task/T1') == saved and not data.get('acceptance')
+    assert engine.agent.implementations == 1 and engine.store.get(rid, 'rounds/T1')['round'] == 1

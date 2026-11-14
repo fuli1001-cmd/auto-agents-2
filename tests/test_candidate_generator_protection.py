@@ -13,8 +13,8 @@ from auto_agents_2.candidate_workspace import CandidateRef
 from auto_agents_2.faults import StateConflict
 
 
-async def successful(tmp_path, monkeypatch, *, browser_package=False):
-    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True, browser_package=browser_package)
+async def successful(tmp_path, monkeypatch, *, browser_package=False, shared_cache_root=None):
+    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True, browser_package=browser_package, shared_cache_root=shared_cache_root)
     command = engine.environments._command
     async def execute(argv, work, env, *args, **kwargs):
         return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
@@ -135,7 +135,7 @@ async def test_production_success_recheck_reaches_ci_but_not_final_environment(t
     async def execute(argv, work, env, *args, **kwargs):
         return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
     monkeypatch.setattr(engine.environments, '_command', execute)
-    with pytest.raises(StateConflict, match='Generator npm-ci completed'):
+    with pytest.raises(StateConflict, match='Generator browser prerequisite observed'):
         await engine._observed_task(rid, plan.tasks[0], base, plan, {})
     data = engine.store.get(rid, engine.authoring.candidates._key(original.id))
     record = engine.store.get(rid, data['generator_recheck'] + '/protection')

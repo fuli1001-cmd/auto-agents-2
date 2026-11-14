@@ -8,9 +8,16 @@ from auto_agents_2.candidate_generator_recheck import reserve
 from auto_agents_2.faults import StateConflict
 
 
-async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False, browser_package=False):
+async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False, browser_package=False, shared_cache_root=None):
     case = prepared(tmp_path)
     engine, rid, plan, base, context = case
+    if shared_cache_root is not None:
+        from auto_agents_2.shared_cache import SharedCache
+        from auto_agents_2.util import write_json
+        body = engine.config.load().model_dump(mode='json')
+        body['shared_cache'] = {'enabled': True, 'root': str(shared_cache_root)}
+        write_json(engine.config.path, body)
+        engine.environments.shared = SharedCache(engine.config)
     if successful_recheck or variable_exit or browser_package:
         import json
 
@@ -26,7 +33,10 @@ async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variabl
         if browser_package:
             script = script.replace("    Path('node_modules').mkdir(exist_ok=True)",
                 "    Path('node_modules/playwright').mkdir(parents=True, exist_ok=True)\n"
-                "    Path('node_modules/playwright/cli.js').write_text('throw new Error(\"browser stage must be separate\");')")
+                "    Path('node_modules/playwright/cli.js').write_text('throw new Error(\"browser stage must be separate\");')\n"
+                "    Path('node_modules/playwright-core').mkdir(exist_ok=True)\n"
+                "    Path('node_modules/playwright-core/package.json').write_text(json.dumps({'name':'playwright-core','version':'1.55.1'}))\n"
+                "    Path('node_modules/playwright-core/browsers.json').write_text(json.dumps({'browsers':[{'name':'chromium','revision':'123'}]}))")
         npm.write_text(script)
         (prefix / 'aa2-ready.json').write_text(json.dumps({
             'fingerprint': 'fixture-node', 'integrity': EnvironmentManager.integrity(prefix)}))

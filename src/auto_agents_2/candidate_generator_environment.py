@@ -55,7 +55,12 @@ def expected_candidate(candidates, rid, key, value, protected, record):
         original = {name: item for name, item in record.items() if name not in {'observation', 'material'}}
         original['phase'] = 'reserved'
         completion = observation.get('completion', {})
-        material = node_material(candidates, ref, directory, completion.get('node_installation', {}))
+        browser = candidates.store.get(rid, key + '/browser')
+        if browser and browser.get('kind') == 'shared_browser_cache':
+            from .candidate_generator_browser import validate_cache_transition
+            material = validate_cache_transition(candidates, rid, key, record, browser)
+        else:
+            material = node_material(candidates, ref, directory, completion.get('node_installation', {}))
         if (record.get('observation') != observation or observation.get('input') != digest(original)
                 or completion.get('status') != 'cleaned' or completion.get('returncode') != 0
                 or Path(completion.get('identity', '')).parent != candidates.store.root / 'processes'
