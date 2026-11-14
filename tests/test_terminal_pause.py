@@ -19,8 +19,10 @@ from pathlib import Path
 from auto_agents_2 import cli
 from auto_agents_2.config import ConfigStore
 from auto_agents_2.interaction import choice_spec
+from auto_agents_2.store import Store
 project=Path(sys.argv[1])
 ConfigStore(project).initialize()
+Store(project)
 # These subprocesses replace the business workflow to exercise real terminal
 # input/cleanup. Toolchain prerequisites have their own real engine tests.
 from auto_agents_2.toolchain import ToolchainPreflight

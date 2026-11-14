@@ -830,6 +830,7 @@ async def test_busy_cli_with_new_requirements_does_not_attach_or_change_provider
     project, requirements = fixture(tmp_path)
     config = ConfigStore(project)
     config.initialize()
+    Store(project)  # Match aa2 init's real state-format initialization too.
     before = config.path.read_bytes()
 
     async def busy(*args, **kwargs):

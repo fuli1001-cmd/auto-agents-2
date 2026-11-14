@@ -334,8 +334,8 @@ async def test_actual_engine_returns_missing_producer_to_plan_then_closes_real_c
         planned = 0
         rejected = False
         build = Command(argv=[sys.executable, '-c', 'print("actual build fixture")'])
-        async def invoke(self, stage, ctx, schema, *args, **kwargs):
-            result = await super().invoke(stage, ctx, schema, *args, **kwargs)
+        async def _respond(self, stage, ctx, schema, *args, **kwargs):
+            result = await super()._respond(stage, ctx, schema, *args, **kwargs)
             if stage == 'plan':
                 self.planned += 1
                 result.tasks[0].acceptance.append('Run the declared build successfully before task acceptance')
@@ -343,7 +343,8 @@ async def test_actual_engine_returns_missing_producer_to_plan_then_closes_real_c
                 if self.planned > 1:
                     result.tasks[0].checks.append(self.build)
             if ctx.get('review_kind') == 'plan':
-                actual = PlanResult.model_validate(ctx['plan'])
+                from auto_agents_2.models import parse_plan
+                actual = parse_plan(ctx['plan'])
                 complete = self.build in actual.tasks[0].checks
                 if not complete:
                     self.rejected = True

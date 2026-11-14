@@ -1,17 +1,17 @@
 """A plan amendment and its reviewer share the selected recovery objective and history."""
-from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 import asyncio
 import copy
 
 import pytest
 from evidence_test_fixtures import empty_contract, evidence_review
+from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 from test_decisions import ApprovingAgent
 from test_recovery_contracts import failure
 from test_recovery_policy import ready
 from test_workflow import engine
 
 from auto_agents_2.context_plan import ContextPlanner
-from auto_agents_2.models import Change, ImplementationResult, PlanResult, ReviewResult
+from auto_agents_2.models import Change, ImplementationResult, ReviewResult, parse_plan
 from auto_agents_2.plan_revision import PlanPatch
 from auto_agents_2.recovery import Diagnosis
 from auto_agents_2.workspace import tree_hash
@@ -26,7 +26,7 @@ class HandoffAgent(ApprovingAgent):
         self.assert_stage, self.interrupt, self.reject = assert_stage, interrupt, reject
         self.views = []
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         if schema is Diagnosis:
             return Diagnosis(action="plan_patch", task_ids=["T3"] if context["failure"]["task_id"] else [],
                              reason=REASON, evidence_refs=["source_history", "plan.tasks[2]"])
@@ -48,7 +48,7 @@ class HandoffAgent(ApprovingAgent):
                 else:
                     assert any(p["task_id"] == "T1" for p in manifest["proposals"])
             if schema in (PlanPatch, EvidencePlanPatch):
-                plan = PlanResult.model_validate(context["plan"])
+                plan = parse_plan(context["plan"])
                 task = plan.tasks[2].model_copy(deep=True)
                 task.checks[0].expected_tests = 40
                 return proposal_response(PlanPatch(evidence_contract=empty_contract(context), base_revision=context["base_revision"], failure_ids=[context["failure"]["id"]],
@@ -58,7 +58,7 @@ class HandoffAgent(ApprovingAgent):
                 self.interrupt = False
                 raise asyncio.CancelledError()
             return evidence_review(context, ReviewResult(approved=not self.reject, summary="Independent contract review"))
-        return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
 
 def setup_handoff(tmp_path, agent, *, final=False):
@@ -81,7 +81,7 @@ async def test_author_and_reviewer_receive_objective_and_scoped_history(tmp_path
     agent = HandoffAgent(assert_stage=stage)
     workflow, rid, work, old, record = setup_handoff(tmp_path, agent, final=final)
     await workflow.recovery.resume(rid)
-    plan = PlanResult.model_validate(workflow.store.get(rid, "plan"))
+    plan = parse_plan(workflow.store.get(rid, "plan"))
     assert plan.tasks[2].checks[0].expected_tests == 40
     assert plan.tasks[:2] == old.tasks[:2] and plan.tasks[3] == old.tasks[3]
     assert plan.final_checks == old.final_checks and plan.runtime_probes == old.runtime_probes
