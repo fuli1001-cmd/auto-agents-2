@@ -91,9 +91,20 @@ def require_publication(store, rid, key, publication, obj):
     current = store.get(rid, key + '/browser-publication')
     if current != publication:
         raise StateConflict('Browser alias publication owner changed')
-    if publication is not None and (publication.get('phase') != 'published'
-            or publication.get('object') != obj or publication.get('input', {}).get('manifest') != obj.get('files')):
-        raise StateConflict('Browser alias cannot substitute another object for the exact probed publication')
+    if publication is not None:
+        from .candidate_browser_commands import require_dependencies
+        with store.connect() as db:
+            require_dependencies(store, db, rid, publication)
+        dependencies = publication.get('dependencies', {})
+        probe = dependencies.get(key + '/browser-probe', {})
+        observation = dependencies.get(key + '/browser-probe/observation')
+        inputs = publication.get('input', {})
+        if (publication.get('phase') != 'published' or publication.get('object') != obj
+                or inputs.get('manifest') != obj.get('files') or probe.get('phase') != 'completed'
+                or inputs.get('probe') != digest(probe) or inputs.get('manifest') != probe.get('result', {}).get('manifest')
+                or probe.get('result', {}).get('observation') != observation
+                or inputs.get('candidate') != probe.get('input', {}).get('candidate')):
+            raise StateConflict('Browser alias cannot substitute another object or dependency for the exact probed publication')
 
 
 def validate_cache_transition(candidates, rid, key, node, browser):

@@ -530,3 +530,40 @@ async def test_published_browser_cannot_bind_same_spec_different_object(tmp_path
     assert engine.store.get(rid, key + '/browser-publication') == publication
     assert not alias.exists() and not alias.is_symlink()
     assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
+
+
+@pytest.mark.parametrize('dependency', ['browser-probe', 'browser-probe/observation'])
+async def test_normal_cache_hit_cannot_bypass_changed_published_dependencies(tmp_path, monkeypatch, dependency):
+    import asyncio
+    from copy import deepcopy
+
+    from auto_agents_2 import candidate_generator_browser as browsers
+    from auto_agents_2.candidate_browser_commands import publish_browser
+    shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
+    engine, rid, plan, base, original, saved, key, ref = await successful(
+        tmp_path, monkeypatch, browser_package=True, shared_cache_root=shared, browser_native=True)
+    await protect(engine, rid, key)
+    await install(engine, rid, key)
+    def before_alias(*args):
+        assert engine.store.get(rid, key + '/browser-publication')['phase'] == 'published'
+        raise asyncio.CancelledError('Published cache before normal alias entry')
+    with monkeypatch.context() as patch:
+        patch.setattr(browsers, 'prepare', before_alias)
+        with pytest.raises(asyncio.CancelledError):
+            await publish_browser(engine, rid, key)
+    publication = engine.store.get(rid, key + '/browser-publication')
+    name = key + '/' + dependency
+    changed = deepcopy(engine.store.get(rid, name))
+    changed['concurrent_producer'] = True
+    engine.store.checkpoint(rid, name, changed)
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Normal cache-hit recovery must not rerun any command')
+    monkeypatch.setattr(engine.environments, '_command', forbidden)
+    alias = Path(publication['input']['consumer'])
+    with pytest.raises(StateConflict, match='dependency'):
+        await engine._observed_task(rid, plan.tasks[0], base, plan, {})
+    assert not alias.exists() and not alias.is_symlink()
+    assert engine.store.get(rid, key + '/browser') is None
+    assert engine.store.get(rid, name) == changed
+    assert engine.store.get(rid, key + '/browser-publication') == publication
+    assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
