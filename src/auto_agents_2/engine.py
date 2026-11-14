@@ -1340,23 +1340,8 @@ class WorkflowEngine:
         execution = self.agent.execution_identity(stage) if isinstance(self.agent, ProviderRouter) else None
         invocation_config = self.config.load()
         identity = invocation_identity(stage, context, schema, workspace, invocation_config, source_before, execution)
-        compatible = {identity}
-        if context.get("controller_review_reading") and self.authority.consumes(schema):
-            from .review_authority import InvalidAuthorityReview, valid_basis
-            from .review_authority import validate_review as validate_authority_review
-            from .review_reading import reading_contract
-            basis = context.get("controller_review_basis")
-            if valid_basis(basis) and context["controller_review_reading"] == reading_contract(basis):
-                legacy = {k: v for k, v in context.items() if k != "controller_review_reading"}
-                old_identity = invocation_identity(stage, legacy, schema, workspace,
-                                                  invocation_config, source_before, execution)
-                if saved.get("identity") == old_identity and saved.get("result"):
-                    try:
-                        validate_authority_review(saved["result"], basis)
-                    except InvalidAuthorityReview:
-                        pass  # Unread/invalid old responses need the new disclosed request.
-                    else:
-                        compatible.add(old_identity)
+        compatible = self.authority.invocation_identities(stage, context, schema, workspace,
+            invocation_config, source_before, execution, saved)
         from .prototype_reading import KEY as prototype_reading_key
         from .prototype_reading import reading_contract as prototype_reading_contract
         if (stage == "review" and context.get("review_kind") == "prototype"
@@ -1408,6 +1393,8 @@ class WorkflowEngine:
         await self._storage_boundary(rid, "provider")
         self.store.update(rid, stage=stage)
         try:
+            from .candidate_generator_review import require_dispatch as require_generator_review_dispatch
+            require_generator_review_dispatch(stage, workspace, rid, key)
             result = await self.agent.invoke(stage, context, schema, workspace, rid, key, fresh,
                 **({"access": workspace_access} if workspace_access is not None else {}))
         except ProviderError as exc:
@@ -3713,6 +3700,8 @@ class WorkflowEngine:
                 await complete_environment(self, rid, episode)
                 from .candidate_generator_checks import run as generator_checks
                 await generator_checks(self, rid, episode, task, plan, context)
+                from .candidate_generator_review import review as generator_review
+                await generator_review(self, rid, episode, task, plan, context)
                 raise StateConflict('Generator environment prepared; formal task verification and acceptance still require their own consumers')
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)

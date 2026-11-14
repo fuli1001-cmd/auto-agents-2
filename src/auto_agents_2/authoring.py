@@ -252,7 +252,6 @@ class EngineAuthorAgent:
 
     def require_protection_invocation(self, ref, request, schema, saved):
         from .candidate_workspace import source_identity_scope
-        from .evidence import invocation_identity
         from .providers import ProviderRouter
         from .workspace import tree_hash
         engine = self.engine
@@ -267,10 +266,8 @@ class EngineAuthorAgent:
             source = tree_hash(Path(ref.source))
             config = engine.config.load()
             execution = engine.agent.execution_identity("review") if isinstance(engine.agent, ProviderRouter) else None
-            identities = {invocation_identity("review", context, prepared_schema, Path(ref.source), config, source, execution)}
-            if context.get("controller_review_reading"):
-                identities.add(invocation_identity("review", {k: v for k, v in context.items()
-                    if k != "controller_review_reading"}, prepared_schema, Path(ref.source), config, source, execution))
+            identities = engine.authority.invocation_identities(
+                'review', context, prepared_schema, Path(ref.source), config, source, execution, saved)
             receipt = validate_protection_authority(candidates, ref, request, operation, saved)
             if (saved.get("identity") not in identities
                     or receipt["basis"] != context["controller_review_basis"]

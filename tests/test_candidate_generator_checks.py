@@ -117,3 +117,46 @@ async def test_formal_checks_keep_required_prototype_human_gate(tmp_path, monkey
         await run(engine, rid, key, plan.tasks[0], plan, {'specification': {'frontend': True}})
     assert engine.store.get(rid, key + '/checks') is None
     assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
+
+
+@pytest.mark.parametrize('field', ['execution', 'resolution'])
+async def test_formal_checks_cannot_recapture_replaced_environment_at_await_return(tmp_path, monkeypatch, field):
+    from copy import deepcopy
+
+    from test_candidate_generator_protection import successful
+
+    from auto_agents_2 import candidate_generator_completion as completion
+    from auto_agents_2.candidate_generator_checks import run
+    from auto_agents_2.candidate_generator_environment import install
+    from auto_agents_2.candidate_generator_protection import protect
+    engine, rid, plan, base, original, saved, key, ref = await successful(tmp_path, monkeypatch, metadata_runtime=True)
+    await protect(engine, rid, key)
+    await install(engine, rid, key)
+    await completion.complete(engine, rid, key)
+    producer_names = [key + '/environment-' + name for name in ['raw', 'result', 'observation']]
+    producers = {name: engine.store.get(rid, name) for name in producer_names}
+    complete = completion.complete
+    changed = {}
+    async def replaced(*args, **kwargs):
+        result = await complete(*args, **kwargs)
+        row = deepcopy(engine.store.get(rid, key + '/environment'))
+        if field == 'execution':
+            row['execution']['commands'] = [{'argv': ['unrelated-command']}]
+        else:
+            raw = engine.artifacts.json(row['environment']['resolution'])
+            raw['python']['packages'][0]['version'] = '9.9.9'
+            row['environment']['resolution'] = engine.artifacts.put(raw, 'environment_resolution')
+        engine.store.checkpoint(rid, key + '/environment', row)
+        changed.update(row)
+        return result
+    monkeypatch.setattr(completion, 'complete', replaced)
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Replaced environment must not rerun installation/metadata or launch formal checks')
+    monkeypatch.setattr(engine.environments, '_command', forbidden)
+    monkeypatch.setattr(engine.sandbox, 'spawn', forbidden)
+    with pytest.raises(StateConflict):
+        await run(engine, rid, key, plan.tasks[0], plan)
+    assert engine.store.get(rid, key + '/checks') is None
+    assert engine.store.get(rid, key + '/environment') == changed
+    assert all(engine.store.get(rid, name) == value for name, value in producers.items())
+    assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1

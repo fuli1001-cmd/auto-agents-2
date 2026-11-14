@@ -908,6 +908,8 @@ class ProviderRouter:
                     from .candidate_environment_repair import require_native_call
                     from .candidate_workspace import CandidateWorkspace
                     require_native_call(CandidateWorkspace(self.store, resource_manager), access, operation, required=failed_writer)
+                from .candidate_generator_review import require_dispatch as require_generator_review_dispatch
+                require_generator_review_dispatch(stage, semantic_workspace, run_id, operation)
                 process = await self.sandbox.spawn(argv, workspace, env, [out, *([workspace] if access else [])], reads, overlays,
                                                    hidden=[self.config.project] if access or read_access else [self.config.project, original_workspace],
                                                    readonly_overlays=readonly_overlays,

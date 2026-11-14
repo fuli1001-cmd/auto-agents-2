@@ -28,6 +28,26 @@ def review_candidate(kind, context):
 
 
 class WorkflowAuthority:
+    def invocation_identities(self, stage, context, schema, workspace, config, source, execution, saved):
+        """Current identity plus the one explicitly supported authority-reading encoding."""
+        from .evidence import invocation_identity
+        from .review_authority import valid_basis
+        from .review_reading import reading_contract
+        identities = {invocation_identity(stage, context, schema, workspace, config, source, execution)}
+        basis = context.get('controller_review_basis')
+        if (context.get('controller_review_reading') and self.consumes(schema) and valid_basis(basis)
+                and context['controller_review_reading'] == reading_contract(basis)):
+            legacy = {name: value for name, value in context.items() if name != 'controller_review_reading'}
+            old = invocation_identity(stage, legacy, schema, workspace, config, source, execution)
+            if saved.get('identity') == old and saved.get('result'):
+                try:
+                    validate_review(saved['result'], basis)
+                except InvalidAuthorityReview:
+                    pass
+                else:
+                    identities.add(old)
+        return identities
+
     def __init__(self, engine):
         self.engine, self.store = engine, engine.store
 

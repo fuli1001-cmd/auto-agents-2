@@ -1239,9 +1239,16 @@ the ordinary verifier and checks the full recovery controls, independent environ
 producers, source and execution inputs again before spawning. Completed verifier
 evidence can reconcile an interrupted consumer; unknown execution remains occupied.
 The task consumer, author round and original failure history stay unchanged. Human
-prototype approval and design-review entry checks still apply. Independent task
-review, failure handoff and final acceptance/publication remain separate pending
-gates; completing these checks does not accept the task.
+prototype approval and design-review entry checks still apply. Environment completion
+hands off its fully verified exact postimage, so a changed row at an await boundary
+cannot become a new checks input. Independent implementation review uses the normal
+source history, verification observation and required preview context on that same
+source and frozen runtime. Its authority receipt binds the exact operation, request
+and readonly candidate access. Approval and rejection remain durable observations;
+known responses reconcile without another call, while unknown calls stay blocked.
+Evidence and authority drift prevent observation publication. Failure handoff and
+final acceptance/publication remain separate pending gates; neither these checks
+nor an approved review accepts the task.
 Additional roots or pending generated type
 source remain explicitly blocked until their own finite continuations exist. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the

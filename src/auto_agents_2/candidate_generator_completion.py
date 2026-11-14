@@ -1,4 +1,5 @@
 """Complete one supported same-source environment episode without accepting a task."""
+from contextlib import nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
@@ -162,12 +163,13 @@ async def complete(engine, rid, key):
         _scope.reset(token)
 
 
-def finish(engine, rid, key, inputs):
+def finish(engine, rid, key, inputs, *, receipt_out=None, verify_only_db=None):
     from .candidate_generator_environment import runtime
     from .candidate_generator_recheck import require
     store, candidates = engine.store, engine.authoring.candidates
-    with store.connect() as db:
-        db.execute('BEGIN IMMEDIATE')
+    with (store.connect() if verify_only_db is None else nullcontext(verify_only_db)) as db:
+        if verify_only_db is None:
+            db.execute('BEGIN IMMEDIATE')
         value = store.checkpoint_get_db(db, rid, key)
         require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
         saved = store.checkpoint_get_db(db, rid, key + '/environment')
@@ -208,5 +210,11 @@ def finish(engine, rid, key, inputs):
         completed = {**producer, 'phase': 'completed', 'environment': raw, 'observation': observation, 'final_seal': ref.seal}
         if saved['phase'] == 'completed' and saved != completed:
             raise StateConflict('Completed environment consumer was replaced')
-        store._put(db, rid, key + '/environment', completed)
+        if verify_only_db is not None:
+            if saved != completed:
+                raise StateConflict('Read-only environment verification requires its exact completed postimage')
+        else:
+            store._put(db, rid, key + '/environment', completed)
+        if receipt_out is not None:
+            receipt_out.update(deepcopy(completed))
         return ref, result
