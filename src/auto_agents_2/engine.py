@@ -3667,6 +3667,11 @@ class WorkflowEngine:
         candidates = self.authoring.candidates
         key = "develop/task/" + task.id
         saved = self.store.get(rid, key, {})
+        if saved.get('candidate_environment_failure'):
+            from .candidate_resolution_failure import reenter
+            retained_failure = reenter(self, rid, task, base, plan, saved)
+            if retained_failure is not None:
+                raise RecoveryNeeded(retained_failure)
         if saved.get('candidate_environment_failure') and saved.get('phase') in {'rejected', 'reverify'}:
             if saved['phase'] != 'rejected':
                 raise StateConflict('Failed generator inspection needs its own completed derivation continuation; no installer was started')
@@ -3875,9 +3880,9 @@ class WorkflowEngine:
             try:
                 ref, environment = await self._candidate_environment(ref, rid, plan, saved["request"])
             except DependencyResolutionError as exc:
-                from .candidate_resolution_failure import retain
+                from .candidate_resolution_failure import observe, retain
                 saved, failure = retain(self, rid, task, plan, saved, exc)
-                self._task_progress(rid, task, saved)
+                observe(self, rid, task, saved, failure)
                 raise RecoveryNeeded(failure) from exc
             saved.update(candidate=ref.model_dump(), phase="execution_ready")
             self.store.checkpoint(rid, key, saved)

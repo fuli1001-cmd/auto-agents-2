@@ -57,11 +57,17 @@ class Convergence:
             self.store.checkpoints(rid, {key: state, receipt: result})
             self.store.event(rid, "automation.progress", event)
         else:
-            after = {**budget, "stalled": state.get("stalled", 0)}
+            recognized_resolution = bool(receipt_context and receipt_context.get('recognized_resolution'))
+            after = budget if recognized_resolution else {**budget, "stalled": state.get("stalled", 0)}
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 from .candidate_environment_repair import validate_progress
                 validate_progress(self.store, db, rid, receipt_context, approved)
+                if recognized_resolution:
+                    from .candidate_resolution_failure import (
+                        validate_progress as validate_resolution_progress,
+                    )
+                    validate_resolution_progress(self.store, db, rid, receipt_context, budget, token, approved, phase)
                 if (self.store.checkpoint_get_db(db, rid, key) != prior_checkpoint
                         or self.store.checkpoint_get_db(db, rid, receipt) is not None
                         or self.store.checkpoint_get_db(db, rid, "rounds/" + owner) != budget):

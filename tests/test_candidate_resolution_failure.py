@@ -55,6 +55,111 @@ async def test_recognized_failure_retention_cas_preserves_drift(tmp_path, monkey
     assert engine.agent.implementations == 1 and engine.store.get(rid, 'rounds/T1')['round'] == 1
 
 
+@pytest.mark.parametrize('boundary', ['retained', 'observed'])
+async def test_normal_task_reentry_recovers_retained_failure_without_in_memory_exception(tmp_path, monkeypatch, boundary):
+    from auto_agents_2 import candidate_resolution_failure
+    from auto_agents_2.util import digest
+    engine, rid, plan, base, context = prepared(tmp_path)
+    original = getattr(candidate_resolution_failure, 'retain' if boundary == 'retained' else 'observe')
+    def interrupted(*args, **kwargs):
+        original(*args, **kwargs)
+        raise asyncio.CancelledError('Committed retention/progress, caller lost the in-memory exception')
+    with monkeypatch.context() as patch:
+        patch.setattr(candidate_resolution_failure, 'retain' if boundary == 'retained' else 'observe', interrupted)
+        with pytest.raises(asyncio.CancelledError):
+            await engine._task(rid, plan.tasks[0], base, plan, context)
+    saved = engine.store.get(rid, 'develop/task/T1')
+    binding = saved['candidate_environment_failure']
+    assert engine.store.get(rid, binding['owner'])['phase'] == 'retained'
+    assert engine.store.get(rid, 'recovery/active') is None and not saved.get('recovery_permit')
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Retained failure reentry cannot install, capture or dispatch an author')
+    monkeypatch.setattr(engine.environments, '_command', forbidden)
+    monkeypatch.setattr(engine.authoring, 'generate', forbidden)
+    monkeypatch.setattr(engine.agent, 'invoke', forbidden)
+    def no_retain(*args, **kwargs):
+        pytest.fail('Retained failure must not be captured again')
+    monkeypatch.setattr(candidate_resolution_failure, 'retain', no_retain)
+    for _ in range(2):
+        with pytest.raises(RecoveryNeeded) as recovered:
+            await engine._task(rid, plan.tasks[0], base, plan, context)
+    assert recovered.value.failure.model_dump() == engine.store.get(rid, binding['owner'])['direct_failure']
+    receipt = engine.store.get(rid, 'automation/observations/T1/' + digest(saved['observation_id']))
+    assert receipt['budget_before'] == receipt['budget_after'] == engine.store.get(rid, 'rounds/T1')
+    assert receipt['state']['observations'] == 1
+    engine.recovery.submit(rid, recovered.value.failure)
+    assert engine.store.get(rid, 'recovery/count/' + recovered.value.failure.id) == 1
+    assert engine.agent.implementations == 1 and engine.store.get(rid, 'develop/task/T1') == saved
+
+
+async def test_environment_observation_does_not_overwrite_concurrent_stalled_budget(tmp_path, monkeypatch):
+    from auto_agents_2.recovery import FailureRecord
+    engine, rid, plan, base, context = prepared(tmp_path)
+    observe = engine.convergence.observe
+    changed = []
+    def raced(*args, **kwargs):
+        result = observe(*args, **kwargs)
+        if kwargs.get('receipt_context', {}).get('recognized_resolution'):
+            value = {**engine.store.get(rid, 'rounds/T1'), 'stalled': 17, 'concurrent_budget': True}
+            engine.store.checkpoint(rid, 'rounds/T1', value)
+            changed.append(value)
+        return result
+    monkeypatch.setattr(engine.convergence, 'observe', raced)
+    with pytest.raises(StateConflict):
+        await engine._task(rid, plan.tasks[0], base, plan, context)
+    saved = engine.store.get(rid, 'develop/task/T1')
+    owner = engine.store.get(rid, saved['candidate_environment_failure']['owner'])
+    assert len(changed) == 1 and engine.store.get(rid, 'rounds/T1') == changed[0]
+    with pytest.raises(StateConflict):
+        engine.recovery.submit(rid, FailureRecord.model_validate(owner['direct_failure']))
+    assert engine.store.get(rid, 'rounds/T1') == changed[0] and engine.store.get(rid, 'recovery/active') is None
+
+
+@pytest.mark.parametrize('damage', ['owner_missing', 'direct_marker_missing'])
+async def test_typed_submit_cannot_fall_back_when_owner_is_missing(tmp_path, damage):
+    engine, rid, plan, base, context = prepared(tmp_path)
+    with pytest.raises(RecoveryNeeded) as caught:
+        await engine._task(rid, plan.tasks[0], base, plan, context)
+    failure = caught.value.failure
+    key = failure.evidence['candidate_environment_failure']['owner']
+    owner = engine.store.get(rid, key)
+    replacement = None if damage == 'owner_missing' else {k: v for k, v in owner.items() if k != 'direct_failure'}
+    engine.store.checkpoint(rid, key, replacement)
+    counts = engine.store.task_origin_state(rid)
+    with pytest.raises(StateConflict):
+        engine.recovery.submit(rid, failure)
+    with pytest.raises(StateConflict):
+        await engine._task(rid, plan.tasks[0], base, plan, context)
+    assert engine.store.get(rid, key) == replacement
+    assert engine.store.get(rid, 'recovery/active') is None
+    assert engine.store.get(rid, 'recovery/count/' + failure.id) is None
+    with engine.store.connect() as db:
+        assert not engine.store.checkpoint_rows_db(db, rid, prefix='recovery/failures/' + failure.id)
+    assert engine.store.task_origin_state(rid) == counts and engine.agent.implementations == 1
+
+
+async def test_unknown_admission_submit_uses_its_own_explicit_receipt(tmp_path):
+    from test_unknown_resolution_diagnosis import failed_command
+
+    from auto_agents_2.recovery import FailureRecord
+    engine, rid, plan, base, context, boundary = await failed_command(tmp_path)
+    await engine._wait_prerequisite(rid, boundary)
+    active = engine.store.get(rid, 'recovery/active')
+    failure = FailureRecord.model_validate(active['failure'])
+    binding = failure.evidence['candidate_environment_failure']
+    owner = engine.store.get(rid, binding['owner'])
+    assert failure.evidence['resolution_diagnosis'] and not owner.get('direct_failure')
+    engine.recovery.submit(rid, failure)
+    assert engine.store.get(rid, 'recovery/active') == active
+    assert engine.store.get(rid, 'recovery/count/' + failure.id) == 1
+    engine.store.checkpoint(rid, binding['owner'], None)
+    with pytest.raises(StateConflict):
+        engine.recovery.submit(rid, failure)
+    assert engine.store.get(rid, binding['owner']) is None
+    assert engine.store.get(rid, 'recovery/active') == active
+    assert engine.store.get(rid, 'recovery/count/' + failure.id) == 1
+
+
 @pytest.mark.parametrize('kind', ['source', 'answer', 'budget', 'state', 'consumer'])
 async def test_recognized_failure_submit_rechecks_retained_inputs(tmp_path, kind):
     engine, rid, plan, base, context = prepared(tmp_path)

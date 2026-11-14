@@ -18,6 +18,7 @@ def retain(engine, rid, task, plan, saved, error):
     identity = digest(['recognized_resolution', rid, task.id, saved['candidate'], error.evidence])
     pending = {'identity': identity, 'requirement': {'evidence': error.evidence}}
     binding = diagnosis_binding(engine, rid, pending, plan, task, saved)
+    binding = {**binding, 'admission_kind': 'recognized_resolution'}
     if not state or str(state.get('revision')) != binding['candidate_record']['spec']['revision']:
         raise StateConflict('Recognized resolution failure task revision differs from its authored source')
     failed = {**saved, 'phase': 'rejected', 'source_hash': binding['source_hash'],
@@ -47,15 +48,77 @@ def retain(engine, rid, task, plan, saved, error):
     return failed, failure
 
 
+def observe(engine, rid, task, saved, failure):
+    """No check ran: retain one progress observation without rewriting budgets."""
+    binding = saved['candidate_environment_failure']
+    with engine.store.connect() as db:
+        require_owner(engine.store, db, rid, binding)
+    origin = task.origin_id or task.id
+    result = engine.convergence.observe(rid, origin, saved['observation_id'], approved=False, phase='environment',
+        budget=binding['origin_state']['budgets'][origin], receipt_context={
+            'recognized_resolution': binding, 'consumer': saved, 'failure': failure.model_dump()})
+    with engine.store.connect() as db:
+        require_owner(engine.store, db, rid, binding)
+    return result
+
+
+def validate_progress(store, db, rid, context, budget, token, approved, phase):
+    binding = (context or {}).get('recognized_resolution')
+    if binding is None:
+        return
+    owner = require_owner(store, db, rid, binding)
+    consumer = context.get('consumer', {})
+    origin = binding['candidate_record']['spec']['origin']
+    if (owner.get('phase') != 'retained' or owner.get('direct_failure') != context.get('failure')
+            or owner.get('consumer') != consumer or consumer.get('observation_id') != token
+            or budget != binding['origin_state']['budgets'].get(origin) or approved or phase != 'environment'):
+        raise StateConflict('Recognized resolution progress lost its exact retained owner and unchanged budget')
+
+
+def reenter(engine, rid, task, base, plan, saved):
+    from .recovery import FailureRecord
+    binding = saved.get('candidate_environment_failure')
+    if not binding:
+        return None
+    recognized = (binding.get('admission_kind') == 'recognized_resolution'
+        or binding.get('capture_record', {}).get('input', {}).get('failure', {}).get('classification')
+            in {'declared_resolution', 'solver_crash'})
+    if not recognized:
+        return None
+    owner = engine.store.get(rid, binding['owner'], {})
+    if not isinstance(owner, dict) or not owner.get('direct_failure'):
+        raise StateConflict('Recognized resolution source lost its retained failure owner')
+    if owner['phase'] == 'dispatched' and saved.get('recovery_permit'):
+        return None  # Normal independently authorized repair entry validates it again.
+    with engine.store.connect() as db:
+        require_owner(engine.store, db, rid, binding)
+        if (owner != engine.store.checkpoint_get_db(db, rid, binding['owner']) or owner['phase'] != 'retained'
+                or saved.get('recovery_permit') or saved.get('base') != base
+                or digest(task.model_dump()) != binding['candidate_record']['spec']['contracts']['task']
+                or digest(plan.model_dump()) != binding['candidate_record']['spec']['contracts']['plan']):
+            raise StateConflict('Retained resolution failure cannot reopen another task, plan or recovery action')
+    failure = FailureRecord.model_validate(owner['direct_failure'])
+    observe(engine, rid, task, saved, failure)
+    return failure
+
+
 def submit(engine, rid, failure):
     """The existing submit action atomically attaches this retained source owner."""
     binding = failure.evidence.get('candidate_environment_failure')
     if not binding:
         return False
     store = engine.store
-    owner = store.get(rid, binding['owner'], {})
-    if not owner.get('direct_failure'):
+    if failure.evidence.get('resolution_diagnosis'):
+        from .resolution_diagnosis import _receipt
+        record = _receipt(engine.recovery_policy, rid, failure)
+        if not record or record.get('candidate_source') != binding:
+            raise StateConflict('Unknown resolution admission lost its explicit source receipt')
+        with store.connect() as db:
+            require_owner(store, db, rid, binding)
         return False
+    owner = store.get(rid, binding['owner'], {})
+    if not isinstance(owner, dict) or not owner.get('direct_failure'):
+        raise StateConflict('Recognized resolution submit lost its typed retained owner; legacy fallback is forbidden')
     def stable(raw):
         return {name: value for name, value in raw.items() if name not in {'version', 'observation_id'}}
     if stable(failure.model_dump()) != stable(owner['direct_failure']):

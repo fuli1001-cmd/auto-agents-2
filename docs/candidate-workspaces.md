@@ -1145,3 +1145,10 @@ An interrupted submit rolls back together, and an identical submitted failure
 does not increment the count again. This first-failure path does not silently
 close an already outstanding repair/recheck permit; a repeated failure needs its
 separate terminal handoff before another continuation can be admitted.
+If the caller loses the exception after retention, normal task reentry validates
+the retained owner and rethrows that saved failure for normal submit. It neither
+recaptures the scene nor allocates a writer. Environment-failure progress records
+one atomic observation under the full owner/budget CAS and leaves the budget
+unchanged; it cannot overwrite a concurrent stalled count. A missing recognized
+owner or failure marker is a conflict, never a route into historical submit.
+Unknown-failure admission continues to require its separate persisted receipt.
