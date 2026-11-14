@@ -2,20 +2,18 @@
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from test_candidate_workspace import candidate as candidate_fixture
 from test_candidate_workspace import sealed
 
-from auto_agents_2.authoring import AuthoringService
 from auto_agents_2.candidate_workspace import execution_path, execution_scope
 from auto_agents_2.config import ConfigStore
 from auto_agents_2.environment import Environment, EnvironmentManager
 from auto_agents_2.errors import EnvironmentCommandError, PolicyViolation
 from auto_agents_2.evidence import input_identity, reusable
 from auto_agents_2.faults import StateConflict
-from auto_agents_2.models import Command, ReviewResult
+from auto_agents_2.models import Command
 from auto_agents_2.sandbox import SandboxRunner
 from auto_agents_2.verification import VerificationService
 
@@ -46,15 +44,16 @@ async def test_bare_candidate_path_cannot_bypass_formal_execution_gate(candidate
 
 
 async def protect(service, ref, *, approved=True):
+    from authority_review_fixtures import authority_review, seed_original
+    from test_workflow import CodingAgent, engine
+    class Reviewer(CodingAgent):
+        async def _respond(self, stage, context, *args, **kwargs):
+            assert stage == "review" and context["candidate_seal"] == ref.seal
+            return authority_review(context, approved=approved, summary="Controlled independent protection fixture")
+    workflow = engine(service.store.root.parent, Reviewer())
+    seed_original(workflow, ref.run)
     service.precheck(ref)
-    async def review(stage, context, schema, workspace, rid, operation, fresh, *, access):
-        assert stage == "review" and fresh and access.mode == "read_only"
-        assert context["candidate_seal"] == ref.seal
-        result = ReviewResult(approved=approved, summary="Controlled independent protection fixture")
-        service.store.checkpoint(rid, "invocation/" + operation, {"result": result.model_dump()})
-        return result
-    author = AuthoringService(service.store, service.resources, SimpleNamespace(invoke=review))
-    return await author.review_protection(ref, {"requirements": "Preserve every assertion"})
+    return await workflow.authoring.review_protection(ref, {"requirements": "Preserve every assertion"})
 
 
 async def test_build_and_inputs_use_backing_while_source_remains_same(candidate):

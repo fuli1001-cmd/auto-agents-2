@@ -401,6 +401,13 @@ def validate_completion(candidates, rid, key, command, completed):
                 or receipt.get('candidate') != ref.id or receipt.get('seal') != ref.seal
                 or receipt.get('spec') != digest(expected['spec']) or receipt.get('delta') != seal.delta):
             raise StateConflict('Generator precheck lost its exact source/spec/command receipt')
+    protection = candidates.store.get(rid, key + '/protection')
+    if protection is not None:
+        from .candidate_generator_protection import expected_candidate
+        if precheck is None:
+            raise StateConflict('Generator protection has no completed precheck')
+        value = candidates.store.get(rid, key)
+        observed = expected_candidate(candidates, rid, key, value, observed, protection)
     if candidates.record(ref) != observed or completed.get('candidate_after') != expected:
         raise StateConflict('Generator completion changed spec/writer/source or another candidate field')
     if completed['phase'] == 'failed':

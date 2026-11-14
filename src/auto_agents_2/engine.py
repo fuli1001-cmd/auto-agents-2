@@ -1194,22 +1194,8 @@ class WorkflowEngine:
         if product_replan or owner != "prototype":
             raise Replan(owner, reason)
 
-    async def _invoke(self, stage, context, schema, workspace, rid, key, fresh=False, *, interactive_retry=True,
-                      _incident_acceptance=None, workspace_access=None, _persisted_only=False):
-        from .candidate_environment_failure import require_plan_author_dispatch
-        require_plan_author_dispatch(stage, workspace, rid, workspace_access)
-        from .candidate_final_recovery import access_for
-        final_access = access_for(stage, workspace, rid)
-        if final_access is not None:
-            if workspace_access not in (None, final_access):
-                raise StateConflict("Final recovery read-only invocation binding changed")
-            workspace_access = final_access
-        from .candidate_environment_failure import diagnosis_access
-        failed_access = diagnosis_access(stage, workspace, rid)
-        if failed_access is not None:
-            if workspace_access not in (None, failed_access):
-                raise StateConflict("Failed environment diagnostic read binding changed")
-            workspace_access = failed_access
+    def _prepare_invocation_context(self, stage, context, schema, workspace, rid, key, workspace_access=None):
+        """The same controlled input preparation is used for calls and exact receipt checks."""
         if stage == "provider_research":
             # Refresh only at a new logical call. ProposalRecovery keeps this input frozen.
             context = {**context, "submitted_answers": self.store.submitted_answers(rid),
@@ -1278,6 +1264,25 @@ class WorkflowEngine:
                     context = {**context, "prototype_approval": {
                         name: value for name, value in approval.items() if name != "browser_actions"}}
         context, schema = self.authority.prepare(rid, stage, context, schema, workspace, key)
+        return context, schema
+
+    async def _invoke(self, stage, context, schema, workspace, rid, key, fresh=False, *, interactive_retry=True,
+                      _incident_acceptance=None, workspace_access=None, _persisted_only=False):
+        from .candidate_environment_failure import require_plan_author_dispatch
+        require_plan_author_dispatch(stage, workspace, rid, workspace_access)
+        from .candidate_final_recovery import access_for
+        final_access = access_for(stage, workspace, rid)
+        if final_access is not None:
+            if workspace_access not in (None, final_access):
+                raise StateConflict("Final recovery read-only invocation binding changed")
+            workspace_access = final_access
+        from .candidate_environment_failure import diagnosis_access
+        failed_access = diagnosis_access(stage, workspace, rid)
+        if failed_access is not None:
+            if workspace_access not in (None, failed_access):
+                raise StateConflict("Failed environment diagnostic read binding changed")
+            workspace_access = failed_access
+        context, schema = self._prepare_invocation_context(stage, context, schema, workspace, rid, key, workspace_access)
         from .output_limit_recovery import Incident
         incident = Incident(self.store, rid)
         if incident.active():
@@ -3689,7 +3694,9 @@ class WorkflowEngine:
                 if result['phase'] == 'failed':
                     failed = prepare_failure(self, rid, episode)
                     rethrow(self, rid, failed)
-                raise StateConflict('Completed generator inspection still requires protected environment and acceptance continuation')
+                from .candidate_generator_protection import protect
+                await protect(self, rid, episode)
+                raise StateConflict('Protected generator inspection still requires its exact environment and acceptance continuation')
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)
         if saved.get('failed_generator_repair'):

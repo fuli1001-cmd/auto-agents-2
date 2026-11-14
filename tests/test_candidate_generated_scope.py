@@ -88,16 +88,9 @@ def test_forged_or_incomplete_derivation_never_admits_extra_source_scope(candida
 
 
 async def test_scope_proof_cannot_be_replaced_after_protection_before_execution(candidate):
-    from auto_agents_2.authoring import AuthoringService
-    from auto_agents_2.models import ReviewResult
+    from test_candidate_runtime import protect
     service, ref, _ = generated_plan(candidate)
-    class Reviewer:
-        async def invoke(self, stage, request, schema, workspace, run, operation, fresh=False, *, access):
-            assert stage == 'review' and access.mode == 'read_only' and request['candidate_seal'] == ref.seal
-            result = ReviewResult(approved=True, summary='Controlled protection fixture; no real provider')
-            service.store.checkpoint(run, 'invocation/' + operation, {'result': result.model_dump()})
-            return result
-    await AuthoringService(service.store, service.resources, Reviewer()).review_protection(ref, {})
+    await protect(service, ref)
     record = service.record(ref)
     record['derivation_intents'] = []
     service._save(ref, record)

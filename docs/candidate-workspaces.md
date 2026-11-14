@@ -1193,8 +1193,16 @@ seal remain unchanged. A crash before command-result publication reconciles this
 receipt without another command. Successful output passes the normal complete precheck on that same directory.
 Its precheck receipt and exact PRECHECKED postimage publish under the original
 owner, permit/cycle, full budgets and source guards. Restart consumes that receipt
-without another command or precheck. Protection review, environment completion
-and formal acceptance are still required and remain blocked at this boundary. Unknown nonzero results now return through the production task's normal external
+without another command or precheck. The generated lock then receives the ordinary independent readonly protection
+observation on the original candidate. Cached observations require the exact
+controller-prepared request, operation, candidate seal, readonly protection access
+and current authority basis. The `test_changes` receipt binds `reviewed_changes`
+to the complete candidate changes; another valid approval cannot be transplanted.
+Its request and result are published under the same episode guards; rejection remains durable, an unknown invocation cannot
+repeat, and a completed invocation can reconcile without another model call.
+An approved protection receipt leaves the candidate PRECHECKED. Subsequent
+installation, environment completion and formal acceptance remain blocked until
+their separate episode consumers are connected. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the
 same observation without another command. Existing diagnosis admission atomically
 closes the original recheck permit/cycle and old episode, publishes the new source

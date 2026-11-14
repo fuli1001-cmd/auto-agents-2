@@ -250,6 +250,34 @@ class EngineAuthorAgent:
             return await self.engine._invoke(stage, context, schema, workspace, run_id, operation, fresh,
                                              interactive_retry=False, workspace_access=access)
 
+    def require_protection_invocation(self, ref, request, schema, saved):
+        from .candidate_workspace import source_identity_scope
+        from .evidence import invocation_identity
+        from .providers import ProviderRouter
+        from .workspace import tree_hash
+        engine = self.engine
+        candidates = engine.authoring.candidates
+        data = candidates.record(ref)
+        operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
+        access = WorkspaceAccess(mode="read_only", purpose="protection_review", candidate=ref, input_seal=ref.seal)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            candidates.verify_seal(ref, ref.seal)
+            context, prepared_schema = engine._prepare_invocation_context(
+                "review", request, schema, Path(ref.source), ref.run, operation, access)
+            source = tree_hash(Path(ref.source))
+            config = engine.config.load()
+            execution = engine.agent.execution_identity("review") if isinstance(engine.agent, ProviderRouter) else None
+            identities = {invocation_identity("review", context, prepared_schema, Path(ref.source), config, source, execution)}
+            if context.get("controller_review_reading"):
+                identities.add(invocation_identity("review", {k: v for k, v in context.items()
+                    if k != "controller_review_reading"}, prepared_schema, Path(ref.source), config, source, execution))
+            receipt = validate_protection_authority(candidates, ref, request, operation, saved)
+            if (saved.get("identity") not in identities
+                    or receipt["basis"] != context["controller_review_basis"]
+                    or saved.get("execution_provider", saved.get("provider", config.active_provider)) != config.active_provider):
+                raise StateConflict("Protection invocation differs from its exact prepared request or authority basis")
+        return receipt
+
     async def correct_metadata(self, spec, context, schema, ref, invalid):
         from .candidate_workspace import source_identity_scope
         from .proposal_recovery import ProposalRecovery
@@ -365,42 +393,25 @@ class AuthoringService:
         self.store.checkpoint(spec.run, key, saved)
         return AuthoringOutcome(metadata, ref)
 
-    async def review_protection(self, ref, context, *, recording_binding=None):
-        """Independent read-only source/delta review, before any formal execution."""
+    async def protection_observation(self, ref, request, *, recording_binding=None):
+        """Read-only independent observation; the caller owns gate publication."""
         from .candidate_workspace import source_identity_scope
         from .models import ReviewResult
-        data = self.candidates.record(ref)
-        if data["status"] != "PRECHECKED":
-            raise StateConflict("Protection review requires a complete precheck")
-        seal = self.candidates.verify_seal(ref, ref.seal)
-        precheck = self.candidates.artifacts.json(data["precheck"])
-        if not precheck["protected_paths"] and recording_binding is None:
-            return self.candidates.authorize_execution(ref)
         from .recording_recovery import RecordingReview, require_review
+        data = self.candidates.record(ref)
+        if not isinstance(self.agent, EngineAuthorAgent):
+            raise StateConflict("Protection observation requires the controller authority adapter")
+        if data["status"] != "PRECHECKED" or data.get("protection_request") != digest(request):
+            raise StateConflict("Protection observation lost its exact owned prechecked request")
         schema = RecordingReview if recording_binding is not None else ReviewResult
-        operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
-        request = {**context, "review_kind": "test_changes", "candidate_protocol": "workspace-files-v1",
-                   "candidate_seal": ref.seal, "actual_source": seal.model_dump(),
-                   "candidate_changes": {"protocol": "workspace-files-v1", "seal": ref.seal, "delta": seal.delta},
-                   "precheck": data["precheck"], "controller_execution_boundary":
-                       "The candidate is already edited and sealed. This review authorizes formal execution only. "
-                       "Compare all actual test/config changes with original requirements and historical assertions. "
-                       "Author self-run results cannot establish checks or acceptance."}
-        if recording_binding is not None:
-            request.update(recording_review_binding=recording_binding, recording_review_instruction=
-                "Inspect this exact source delta and all adopted methods. Preserve every assertion, executed test, viewport "
-                "and required PNG/state/download byte. Only recording representation changes may be approved.")
         identity = digest(request)
-        owned = data.get("protection_request")
-        if owned is not None and owned != identity:
-            raise StateConflict("Protection review inputs changed; retain the previous decision")
-        if owned is None:
-            data["protection_request"] = identity
-            self.candidates._save(ref, data)
+        operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
         saved = self.store.get(ref.run, "invocation/" + operation)
         if saved and saved.get("result"):
-            if saved.get("cleanup_record"):
-                self.agent.sandbox.confirm_record(saved["cleanup_record"])
+            self.agent.require_protection_invocation(ref, request, schema, saved)
+            cleanup = saved.get("cleanup_record") or saved.get("provider_receipt", {}).get("cleanup_record")
+            if cleanup:
+                self.agent.sandbox.confirm_record(cleanup)
             response = schema.model_validate(saved["result"])
         else:
             with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
@@ -411,6 +422,7 @@ class AuthoringService:
         saved = self.store.get(ref.run, "invocation/" + operation)
         if not saved or saved.get("result") != response.model_dump():
             raise StateConflict("Independent protection response has no durable transport evidence")
+        self.agent.require_protection_invocation(ref, request, schema, saved)
         review = response.review if recording_binding is not None else response
         rejection = None
         if recording_binding is not None:
@@ -421,6 +433,22 @@ class AuthoringService:
         record = {"version": 1, "candidate": ref.id, "seal": ref.seal, "request": identity,
                   "operation": operation, "invocation": saved, "approved": review.approved and rejection is None}
         receipt = self.candidates.artifacts.put(record, "candidate_protection_review")
+        return receipt, record, response, rejection
+
+    async def review_protection(self, ref, context, *, recording_binding=None):
+        """Independent read-only source/delta review, before any formal execution."""
+        data, precheck, request = protection_request(self.candidates, ref, context, recording_binding=recording_binding)
+        if not precheck["protected_paths"] and recording_binding is None:
+            return self.candidates.authorize_execution(ref)
+        identity = digest(request)
+        owned = data.get("protection_request")
+        if owned is not None and owned != identity:
+            raise StateConflict("Protection review inputs changed; retain the previous decision")
+        if owned is None:
+            data["protection_request"] = identity
+            self.candidates._save(ref, data)
+        receipt, record, response, rejection = await self.protection_observation(
+            ref, request, recording_binding=recording_binding)
         data = self.candidates.record(ref)
         data["protection_observation"] = receipt
         if recording_binding is not None:
@@ -431,6 +459,52 @@ class AuthoringService:
         if not record["approved"]:
             raise ProtectionRejected(rejection or "Independent protection review rejected execution; retain the candidate")
         return self.candidates.authorize_execution(ref)
+
+
+def validate_protection_authority(candidates, ref, request, operation, saved):
+    """Verify the actual test_changes receipt, never another approved review."""
+    from .candidate_workspace import source_identity_scope
+    from .review_authority import candidate_data, source_identity, validate_review
+    from .workspace import tree_hash
+    raw = (saved or {}).get("result", {})
+    review = raw.get("review", raw)
+    receipt = candidates.store.get(ref.run, "authority/reviews/" + digest(review), {})
+    access = WorkspaceAccess(mode="read_only", purpose="protection_review", candidate=ref, input_seal=ref.seal)
+    if (not saved or saved.get("workspace_access") != digest(access.model_dump())
+            or saved.get("candidate_seal") != ref.seal or not saved.get("identity")
+            or receipt.get("operation") != operation or receipt.get("review") != review
+            or receipt.get("review_hash") != digest(review)
+            or receipt.get("reviewed_changes") != request["candidate_changes"]):
+        raise StateConflict("Protection invocation lost its exact operation/source/access/reviewed changes")
+    basis = receipt["basis"]
+    validate_review(review, basis)
+    data = candidates.record(ref)
+    with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+        if (basis.get("scope") != "test_changes" or basis.get("source_hash") != tree_hash(Path(ref.source))
+                or basis.get("candidate_hash") != digest(candidate_data("test_changes", request))
+                or basis.get("source_identity") != source_identity(lambda name: candidates.store.authority_get(ref.run, name))):
+            raise StateConflict("Protection authority basis no longer matches current scope/source/authority")
+    return receipt
+
+
+def protection_request(candidates, ref, context, *, recording_binding=None):
+    data = candidates.record(ref)
+    if data["status"] != "PRECHECKED":
+        raise StateConflict("Protection review requires a complete precheck")
+    seal = candidates.verify_seal(ref, ref.seal)
+    precheck = candidates.artifacts.json(data["precheck"])
+    request = {**context, "review_kind": "test_changes", "candidate_protocol": "workspace-files-v1",
+               "candidate_seal": ref.seal, "actual_source": seal.model_dump(),
+               "candidate_changes": {"protocol": "workspace-files-v1", "seal": ref.seal, "delta": seal.delta},
+               "precheck": data["precheck"], "controller_execution_boundary":
+                   "The candidate is already edited and sealed. This review authorizes formal execution only. "
+                   "Compare all actual test/config changes with original requirements and historical assertions. "
+                   "Author self-run results cannot establish checks or acceptance."}
+    if recording_binding is not None:
+        request.update(recording_review_binding=recording_binding, recording_review_instruction=
+            "Inspect this exact source delta and all adopted methods. Preserve every assertion, executed test, viewport "
+            "and required PNG/state/download byte. Only recording representation changes may be approved.")
+    return data, precheck, request
 
 
 def author_instructions(stage, purpose=None):
