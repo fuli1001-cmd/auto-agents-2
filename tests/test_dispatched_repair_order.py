@@ -1,5 +1,4 @@
 """An authorized downstream repair must precede stale upstream re-verification."""
-from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 import asyncio
 import copy
 import json
@@ -8,6 +7,7 @@ import sys
 import pytest
 from authority_review_fixtures import authority_review
 from evidence_test_fixtures import empty_contract
+from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 from test_workflow import CodingAgent, engine
 
 from auto_agents_2.faults import StateConflict
@@ -107,6 +107,46 @@ async def test_real_patch_repair_runs_before_stale_parent_and_delivers(tmp_path)
         assert all(c['exit_code'] == 0 for c in saved['checks'])
 
 
+def joint_engine(project, agent):
+    from auto_agents_2.sandbox import SandboxRunner
+    workflow = engine(project, agent)
+    workflow.sandbox = SandboxRunner(workflow.store.root)
+    workflow.verifier.sandbox = workflow.sandbox
+    workflow.authoring.agent.sandbox = workflow.sandbox
+    return workflow
+
+
+async def paused_at_joint_repair(tmp_path, monkeypatch):
+    from auto_agents_2 import final_task_repair
+    project = tmp_path / 'project'
+    project.mkdir()
+    agent = RepairOrderAgent()
+    workflow = joint_engine(project, agent)
+    reserve = final_task_repair.reserve_author
+    retained = []
+    def stop_after_reservation(*args, **kwargs):
+        key, record = reserve(*args, **kwargs)
+        if record['input'].get('plan_advance') and record['author']['spec']['task'] == 'C':
+            retained.append((key, copy.deepcopy(record)))
+            raise asyncio.CancelledError('Real plan-advance joint writer reserved, not dispatched')
+        return key, record
+    with monkeypatch.context() as patch:
+        patch.setattr(final_task_repair, 'reserve_author', stop_after_reservation)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(requirements_text='Add two numbers')
+    assert len(retained) == 1 and agent.implementations == ['P', 'C', 'C']
+    key, record = retained[0]
+    rid = workflow.store.current()['id']
+    plan = parse_plan(workflow.store.get(rid, 'plan'))
+    permit = workflow.store.get(rid, record['input']['permit'])
+    assert permit['phase'] == 'started' and permit['outcome']['tasks'] == {}
+    assert workflow.store.get(rid, 'rounds/P')['round'] == 1 and workflow.store.get(rid, 'rounds/C')['round'] == 3
+    assert workflow.store.get(rid, 'task_state/P')['implementation'] == 'accepted'
+    assert workflow.store.get(rid, 'task_state/P')['evidence'] == 'stale'
+    assert workflow.store.get(rid, key + '/candidate') is None
+    return workflow, rid, plan, record['input']['base'], agent, key, record
+
+
 async def paused_at_repair(tmp_path, monkeypatch):
     project = tmp_path / 'project'
     project.mkdir()
@@ -147,53 +187,53 @@ async def paused_at_repair(tmp_path, monkeypatch):
 
 
 async def test_dispatched_repair_resume_retains_budget_history_and_checks(tmp_path, monkeypatch):
-    workflow, rid, plan, base, agent = await paused_at_repair(tmp_path, monkeypatch)
-    old = copy.deepcopy(workflow.store.get(rid, 'develop/task/P'))
-    permit_key = workflow.store.get(rid, 'develop/task/C')['recovery_permit']
+    workflow, rid, plan, base, agent, key, record = await paused_at_joint_repair(tmp_path, monkeypatch)
+    parent = copy.deepcopy(workflow.store.get(rid, 'develop/task/P'))
+    permit_key = record['input']['permit']
     permit = workflow.store.get(rid, permit_key)
-    assert permit['phase'] == 'started' and permit['outcome']['tasks'] == {}
-    selection = dispatched_repair(workflow, rid, plan, set(), base)
-    assert selection and selection[0].id == 'C'
-    assert workflow.store.get(rid, 'develop/task/P') == old  # Input proof is not acceptance.
-    resumed = engine(workflow.project, agent)
+    assert set(record['author']['affected']) == {'P', 'C'} and record['author']['spec']['task'] == 'C'
+    assert workflow.store.get(rid, 'develop/task/P') == parent  # Historical input is not new acceptance.
+    resumed = joint_engine(workflow.project, agent)
     result = await resumed.start()
     assert result['data']['outcome'] == 'DELIVERED'
     assert agent.implementations == ['P', 'C', 'C', 'C']
-    assert resumed.store.get(rid, 'rounds/P')['round'] == 1
-    assert resumed.store.get(rid, 'rounds/C')['round'] == 3
+    assert resumed.store.get(rid, 'rounds/P')['round'] == 1 and resumed.store.get(rid, 'rounds/C')['round'] == 3
     outcome = resumed.store.get(rid, permit_key)
     assert outcome['phase'] == 'completed' and outcome['outcome']['tasks']['C']['status'] == 'verified'
     assert outcome['action'] == permit['action'] and outcome['authority_sources'] == permit['authority_sources']
-    assert all(c['exit_code'] == 0 for c in resumed.store.get(rid, 'develop/task/P')['checks'])
+    assert resumed.store.get(rid, key)['phase'] == 'published'
+    p, c = (resumed.store.get(rid, 'develop/task/' + task) for task in ('P', 'C'))
+    assert p['candidate'] == c['candidate'] and p['commit'] == c['commit']
+    assert p['review']['approved'] and all(check['exit_code'] == 0 for check in p['checks'])
 
 
 async def test_pause_after_repair_integration_does_not_repeat_repair_or_accept_old_parent(tmp_path, monkeypatch):
-    project = tmp_path/'project'
-    project.mkdir()
-    request = tmp_path/'request.md'
-    request.write_text('Add two numbers')
-    agent = RepairOrderAgent()
-    workflow = engine(project, agent)
-    original = workflow.store.event
-
-    def interrupt(rid, kind, data):
-        original(rid, kind, data)
-        if kind == 'task.integrated' and data['task'] == 'C' and agent.patch_calls:
-            assert workflow.store.get(rid, 'develop/done') == ['C']
-            assert workflow.store.get(rid, 'task_state/P')['evidence'] == 'stale'
-            raise asyncio.CancelledError()
-
-    monkeypatch.setattr(workflow.store, 'event', interrupt)
+    workflow, rid, plan, base, agent, key, record = await paused_at_joint_repair(tmp_path, monkeypatch)
+    resumed = joint_engine(workflow.project, agent)
+    before = {name: resumed.store.get(rid, name) for name in ('develop/task/P', 'develop/task/C', 'develop/done')}
+    handoff = resumed.workspaces.handoff_candidate
+    interrupted = False
+    def stop(candidates, ref, work):
+        nonlocal interrupted
+        result = handoff(candidates, ref, work)
+        if not interrupted and candidates.record(ref)['spec']['contracts'].get('final_task_repair') == key:
+            interrupted = True
+            assert candidates.record(ref)['handoff_receipt']['status'] == 'completed'
+            assert {name: resumed.store.get(rid, name) for name in before} == before
+            assert resumed.store.get(rid, 'task_state/P')['evidence'] == 'stale'
+            raise asyncio.CancelledError('Actual Git handoff before atomic joint publication')
+        return result
+    monkeypatch.setattr(resumed.workspaces, 'handoff_candidate', stop)
     with pytest.raises(asyncio.CancelledError):
-        await workflow.start(str(request))
-    rid = workflow.store.current()['id']
+        await resumed.start()
+    assert interrupted
     implementations = list(agent.implementations)
-    resumed = engine(project, agent)
-    result = await resumed.start()
+    final = joint_engine(workflow.project, agent)
+    result = await final.start()
     assert result['data']['outcome'] == 'DELIVERED'
     assert agent.implementations == implementations == ['P', 'C', 'C', 'C']
-    assert resumed.store.get(rid, 'develop/done') == ['C', 'P']
-    assert resumed.store.get(rid, 'task_state/P')['evidence'] == 'valid'
+    assert final.store.get(rid, 'develop/done') == ['C', 'P']
+    assert final.store.get(rid, 'task_state/P')['evidence'] == 'valid'
 
 
 @pytest.mark.parametrize('invalid', ['no_permit', 'proposal', 'reserved', 'completed', 'consumed',
@@ -351,9 +391,9 @@ def test_normal_readiness_waits_for_all_ancestors_after_repair():
 
 
 async def test_failed_prioritized_repair_does_not_clear_parent_or_accept_candidate(tmp_path, monkeypatch):
-    workflow, rid, plan, base, agent = await paused_at_repair(tmp_path, monkeypatch)
+    workflow, rid, plan, base, agent, key, record = await paused_at_joint_repair(tmp_path, monkeypatch)
+    before = {name: workflow.store.get(rid, name) for name in ('develop/task/P', 'develop/task/C', 'develop/done')}
     original = agent._respond
-
     async def failing(stage, context, schema, workspace, run_id, operation, fresh=False):
         if stage == 'recovery_diagnosis' and agent.implementations.count('C') == 3:
             raise asyncio.CancelledError()
@@ -361,20 +401,21 @@ async def test_failed_prioritized_repair_does_not_clear_parent_or_accept_candida
         if stage == 'implement' and context['task']['id'] == 'C':
             result.changes[0].content = 'still_invalid = (\n'
         return result
-
     monkeypatch.setattr(agent, '_respond', failing)
-    resumed = engine(workflow.project, agent)
+    resumed = joint_engine(workflow.project, agent)
     with pytest.raises(asyncio.CancelledError):
         await resumed.start()
-    assert resumed.store.get(rid, 'develop/done') == []
-    assert resumed.store.get(rid, 'task_state/P')['evidence'] == 'failed'
-    child = resumed.store.get(rid, 'develop/task/C')
-    assert child['phase'] == 'rejected' and not child.get('commit')
-    assert any(c['exit_code'] for c in child['checks'])
-    permit = resumed.store.get(rid, child['recovery_permit'])
-    assert permit['outcome']['tasks']['C']['status'] == 'failed'
-    assert resumed.store.get(rid, 'rounds/P')['round'] == 1
-    assert resumed.store.get(rid, 'rounds/C')['round'] == 3
+    assert {name: resumed.store.get(rid, name) for name in before} == before
+    assert resumed.store.get(rid, 'task_state/P')['evidence'] == 'stale'
+    consumer = resumed.store.get(rid, key + '/candidate')
+    assert consumer['phase'] == 'rejected' and not consumer.get('commit')
+    assert any(check['exit_code'] for check in consumer['task_observations']['C']['checks'])
+    permit = resumed.store.get(rid, record['input']['permit'])
+    assert permit['phase'] == 'completed' and permit['outcome']['status'] == 'rejected'
+    assert set(permit['outcome']['tasks']) == {'P', 'C'}
+    assert all(row['status'] == 'not_accepted' for row in permit['outcome']['tasks'].values())
+    assert resumed.store.get(rid, key)['phase'] == 'rejected'
+    assert resumed.store.get(rid, 'rounds/P')['round'] == 1 and resumed.store.get(rid, 'rounds/C')['round'] == 3
 
 
 @pytest.mark.parametrize('corrupt', [None, 'result_commit', 'result_source', 'result_evidence',
@@ -441,43 +482,55 @@ async def test_pause_after_acceptance_before_integration_uses_only_verified_resu
 
 @pytest.mark.parametrize('boundary', ['task', 'state', 'permit', 'cycle', 'consumer'])
 async def test_task_acceptance_and_recovery_result_rollback_together(tmp_path, monkeypatch, boundary):
-    workflow, rid, plan, base, agent = await paused_at_repair(tmp_path, monkeypatch)
-    resumed = engine(workflow.project, agent)
-    permit_key = resumed.store.get(rid, 'develop/task/C')['recovery_permit']
-    before = resumed.store.get(rid, permit_key)
-    target = {'task': 'develop/task/C', 'state': 'task_state/C', 'permit': permit_key,
-              'cycle': 'recovery/cycles/' + before['cycle_id'],
-              'consumer': 'develop/review-evidence/C'}[boundary]
-    original = resumed.store._put
-    accepting = interrupted = False
-    prior_state = None
+    from auto_agents_2.review_evidence import ReviewEvidence
 
-    def fail_write(db, run_id, key, value):
-        nonlocal accepting, interrupted, prior_state
-        if key == 'develop/task/C' and value.get('commit') and agent.patch_calls:
+    workflow, rid, plan, base, agent, owner, record = await paused_at_joint_repair(tmp_path, monkeypatch)
+    resumed = joint_engine(workflow.project, agent)
+    permit_key = record['input']['permit']
+    permit = resumed.store.get(rid, permit_key)
+    cycle_key = 'recovery/cycles/' + permit['cycle_id']
+    target = {'task': 'develop/task/C', 'state': 'task_state/C', 'permit': permit_key,
+              'cycle': cycle_key, 'consumer': 'develop/review-evidence/C'}[boundary]
+    put, complete = resumed.store._put, ReviewEvidence.complete
+    accepting = interrupted = False
+    snapshot, wires = {}, {}
+    def publication(service, run_id, key, checks, **kwargs):
+        nonlocal accepting, snapshot, wires
+        updates = kwargs.get('updates') or {}
+        if updates.get('develop/task/C', {}).get('final_task_repair') == owner:
+            assert updates['develop/task/C']['commit'] == updates['develop/task/P']['commit']
+            names = set(updates) | {'develop/task/P', 'develop/task/C', 'develop/done',
+                'task_state/P', 'task_state/C', 'rounds/P', 'rounds/C', permit_key, cycle_key,
+                owner, owner + '/candidate', 'candidate/readme', 'recovery/active',
+                'develop/review-evidence/P', 'develop/review-evidence/C', 'verify/review-evidence'}
+            with service.store.connect() as db:
+                names.update(service.store.checkpoint_keys_db(db, run_id, prefix='verify/'))
+                present = set(service.store.checkpoint_keys_db(db, run_id))
+                wires = {name: service.store.checkpoint_wire_bytes_db(db, run_id, name) if name in present else None for name in names}
+            snapshot = {name: service.store.get(run_id, name) for name in names}
             accepting = True
-            prior_state = resumed.store.get(rid, 'task_state/C')
-        original(db, run_id, key, value)
+        return complete(service, run_id, key, checks, **kwargs)
+    def fail_write(db, run_id, key, value):
+        nonlocal interrupted
+        put(db, run_id, key, value)
         if accepting and not interrupted and key == target:
             interrupted = True
-            # A persistence failure/process interruption inside this transaction,
-            # not a claim that cooperative cancellation occurs between sync calls.
-            raise asyncio.CancelledError()
-
-    monkeypatch.setattr(resumed.store, '_put', fail_write)
-    with pytest.raises(asyncio.CancelledError):
-        await resumed.start()
-    assert interrupted
-    saved = resumed.store.get(rid, 'develop/task/C')
-    assert not saved.get('commit')
-    assert prior_state['implementation'] == 'in_progress'
-    assert resumed.store.get(rid, 'task_state/C') == prior_state
-    assert resumed.store.get(rid, permit_key) == before
+            raise asyncio.CancelledError('Fault after an actual write inside joint publication transaction')
+    with monkeypatch.context() as patch:
+        patch.setattr(ReviewEvidence, 'complete', publication)
+        patch.setattr(resumed.store, '_put', fail_write)
+        with pytest.raises(asyncio.CancelledError):
+            await resumed.start()
+    assert interrupted and snapshot
+    assert {name: resumed.store.get(rid, name) for name in snapshot} == snapshot
+    with resumed.store.connect() as db:
+        present = set(resumed.store.checkpoint_keys_db(db, rid))
+        assert {name: resumed.store.checkpoint_wire_bytes_db(db, rid, name) if name in present else None for name in wires} == wires
+    assert resumed.store.get(rid, permit_key) == permit
     assert resumed.store.get(rid, 'develop/review-evidence/C')['phase'] == 'pending'
-    assert resumed.store.get(rid, 'develop/done') == []
-    assert resumed.store.get(rid, 'task_state/P')['evidence'] == 'failed'
+    assert resumed.store.get(rid, 'task_state/P')['evidence'] == 'stale'
     implementations = list(agent.implementations)
-    final = engine(workflow.project, agent)
+    final = joint_engine(workflow.project, agent)
     result = await final.start()
     assert result['data']['outcome'] == 'DELIVERED'
     assert agent.implementations == implementations == ['P', 'C', 'C', 'C']
@@ -487,6 +540,7 @@ async def test_task_acceptance_and_recovery_result_rollback_together(tmp_path, m
     assert completed['outcome']['tasks']['C'] == {
         'status': 'verified', 'commit': accepted['commit'],
         'source_hash': accepted['source_hash'], 'evidence': 'develop/task/C'}
+    assert final.store.get(rid, 'develop/task/P')['commit'] == accepted['commit']
     assert completed['outcome_hash'] == digest(completed['outcome'])
     assert final.store.get(rid, 'rounds/C')['round'] == 3
     assert final.store.get(rid, 'develop/done') == ['C', 'P']
