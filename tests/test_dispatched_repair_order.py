@@ -18,7 +18,6 @@ from auto_agents_2.recovery import Diagnosis, RepairTarget
 from auto_agents_2.state_codec import checkpoint_query_db
 from auto_agents_2.task_repair_order import dispatched_repair
 from auto_agents_2.util import digest
-from auto_agents_2.workspace import git
 
 COMPILE = Command(argv=[sys.executable, '-c',
     "from pathlib import Path; [compile(p.read_text(), str(p), 'exec') for p in Path('.').glob('*.py')]"],
@@ -148,42 +147,10 @@ async def paused_at_joint_repair(tmp_path, monkeypatch):
 
 
 async def paused_at_repair(tmp_path, monkeypatch):
-    project = tmp_path / 'project'
-    project.mkdir()
-    request = tmp_path / 'request.md'
-    request.write_text('Add two numbers')
-    agent = RepairOrderAgent()
-    workflow = engine(project, agent)
-    original = workflow._observed_task
-    legacy_pass = False
-
-    def first_old_schedule(engine, rid, plan, done, base):
-        nonlocal legacy_pass
-        if agent.patch_calls and not legacy_pass:
-            # Reproduce the already-persisted failure created by the old scheduler,
-            # using the real task/check/diagnosis path rather than forging its state.
-            legacy_pass = True
-            return None
-        return dispatched_repair(engine, rid, plan, done, base)
-
-    monkeypatch.setattr('auto_agents_2.task_repair_order.dispatched_repair', first_old_schedule)
-
-    async def before_repair(rid, task, base, plan, context):
-        if task.id == 'C' and agent.patch_calls:
-            assert workflow.store.get(rid, 'task_state/P')['evidence'] == 'failed'
-            assert workflow.store.get(rid, 'task_state/P')['implementation'] == 'accepted'
-            raise asyncio.CancelledError()
-        return await original(rid, task, base, plan, context)
-
-    monkeypatch.setattr(workflow, '_observed_task', before_repair)
-    with pytest.raises(asyncio.CancelledError):
-        await workflow.start(str(request))
-    rid = workflow.store.current()['id']
-    assert workflow.store.current()['status'] == 'PAUSED'
-    assert agent.implementations == ['P', 'C', 'C']
-    plan = parse_plan(workflow.store.get(rid, 'plan'))
-    integration = workflow.store.root / 'worktrees' / rid / 'integration'
-    return workflow, rid, plan, git(integration, 'rev-parse', 'HEAD'), agent
+    # Explicit historical inputs and real old controller gates. This fixture is
+    # deliberately separate from the native joint reservation above.
+    from legacy_dispatch_fixtures import paused_legacy_repair
+    return await paused_legacy_repair(tmp_path, monkeypatch)
 
 
 async def test_dispatched_repair_resume_retains_budget_history_and_checks(tmp_path, monkeypatch):
@@ -423,6 +390,8 @@ async def test_failed_prioritized_repair_does_not_clear_parent_or_accept_candida
 async def test_pause_after_acceptance_before_integration_uses_only_verified_result(tmp_path, monkeypatch, corrupt):
     workflow, rid, plan, base, agent = await paused_at_repair(tmp_path, monkeypatch)
     resumed = engine(workflow.project, agent)
+    from legacy_dispatch_fixtures import freeze_next_legacy_repair
+    await freeze_next_legacy_repair(resumed, rid, agent, monkeypatch)
     original = resumed._observed_task
 
     async def after_acceptance(*args):
@@ -472,6 +441,8 @@ async def test_pause_after_acceptance_before_integration_uses_only_verified_resu
         choice = dispatched_repair(resumed, rid, plan, set(), base)
         assert choice[1]['mode'] == 'integrate_verified_result'
         final = engine(workflow.project, agent)
+        from legacy_dispatch_fixtures import freeze_legacy_readme
+        await freeze_legacy_readme(final, rid, agent, monkeypatch)
         result = await final.start()
         assert result['data']['outcome'] == 'DELIVERED'
         assert agent.implementations == ['P', 'C', 'C', 'C']
@@ -551,6 +522,8 @@ async def test_legacy_accepted_commit_without_recovery_result_is_not_execution(t
 
     workflow, rid, plan, base, agent = await paused_at_repair(tmp_path, monkeypatch)
     resumed = engine(workflow.project, agent)
+    from legacy_dispatch_fixtures import freeze_next_legacy_repair
+    await freeze_next_legacy_repair(resumed, rid, agent, monkeypatch)
     permit_key = resumed.store.get(rid, 'develop/task/C')['recovery_permit']
     permit = resumed.store.get(rid, permit_key)
     cycle_key = 'recovery/cycles/' + permit['cycle_id']

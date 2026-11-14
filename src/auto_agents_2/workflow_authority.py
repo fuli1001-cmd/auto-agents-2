@@ -324,7 +324,8 @@ class WorkflowAuthority:
             return reserve(self.engine, rid, task, saved, work)
         key = "develop/task/" + task.id
         state = self.store.get(rid, "task_state/" + task.id, {"version": 1, "revision": 1})
-        retained = {"phase": "reverify", "resume_base": saved["commit"], "previous_evidence": saved,
+        retained = {**{name: saved[name] for name in ("workspace", "source_hash", "revision") if name in saved},
+                    "phase": "reverify", "resume_base": saved["commit"], "previous_evidence": saved,
                     "feedback": {"authority_reassessment": "Retain accepted implementation; obtain a current grounded verdict."}}
         self.store.checkpoints(rid, {"authority/task-history/" + task.id + "/" + digest(saved): saved,
             key: retained, "task_state/" + task.id: {**state, "implementation": "accepted", "evidence": "stale"},

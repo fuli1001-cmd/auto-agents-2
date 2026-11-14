@@ -7,6 +7,57 @@ from .util import digest
 from .workspace import git, tree_hash
 
 
+def record_observation(engine, rid, task, saved, commands, checks, work, environment):
+    """Bind the actual completed inspection, including unsuccessful/unknown evidence."""
+    from .evidence import assess_observation
+    from .review_evidence import consumer_key
+    values = [row.model_dump() for row in checks]
+    consumer = engine.store.get(rid, consumer_key(task), {})
+    if consumer.get("checks") != values or consumer.get("observation") != digest(values):
+        raise StateConflict("Historical inspection observation differs from its completed producer")
+    record = {"version": 1, "inspection": saved["legacy_inspection"], "workspace": str(work),
+        "source_hash": saved["source_hash"], "commands": [row.model_dump() for row in commands], "checks": values,
+        "environment": {"prefix": str(environment.prefix), "fingerprint": environment.fingerprint,
+            "resolution": environment.resolution, "candidate_source": environment.candidate_source},
+        "assessments": [vars(assess_observation(command, result, work, environment, engine.artifacts))
+                        for command, result in zip(commands, checks)]}
+    key = "legacy-inspection-observation/" + digest(record)
+    engine.store.checkpoint(rid, key, record)
+    return key
+
+
+def require_observation(engine, rid, task, saved, work, plan, *, merged=False):
+    from .diagnostics import references
+    from .environment import Environment
+    from .evidence import assess_observation
+    from .models import CheckResult
+    commands = engine._task_commands(rid, task, work, plan)
+    key = saved.get("legacy_inspection_observation", "")
+    record = engine.store.get(rid, key, {})
+    values = saved.get("checks", [])
+    if (not record or key != "legacy-inspection-observation/" + digest(record)
+            or record.get("version") != 1 or record.get("inspection") != saved.get("legacy_inspection")
+            or record.get("workspace") != str(work) or record.get("source_hash") != saved.get("source_hash")
+            or record.get("commands") != [row.model_dump() for row in commands]
+            or record.get("checks") != values or len(commands) != len(values)
+            or len(record.get("assessments", [])) != len(values)
+            or not values or any(not row.get("valid") for row in record["assessments"])
+            or not any(not row.get("passed") for row in record["assessments"])):
+        raise StateConflict("Historical inspection has no complete source-bound failing observation")
+    raw = record["environment"]
+    environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"])
+    if not engine.environments.valid(environment.prefix, environment.fingerprint):
+        raise StateConflict("Historical inspection environment changed; no installation retry is authorized")
+    for ref in references(values):
+        if not engine.artifacts.released(ref):
+            engine.artifacts.bytes(ref)
+    if not merged:
+        assessments = [assess_observation(command, CheckResult.model_validate(value), work, environment, engine.artifacts)
+                       for command, value in zip(commands, values)]
+        if any(not row.valid for row in assessments):
+            raise StateConflict("Historical inspection evidence or execution inputs changed")
+
+
 def repair_admission(engine, rid, task, plan, saved):
     """Recognize only the owned inspection -> conflict -> scoped repair chain."""
     marker = saved.get("legacy_inspection")
@@ -57,7 +108,7 @@ def admit(engine, rid, task, plan, saved, base):
     if not marker and (saved.get("phase") != "reverify" or saved.get("implementation")
                        or saved.get("patch") is not None or saved.get("recovery_permit")):
         return False
-    if saved.get("phase") not in {"reverify", "applied", "tested"}:
+    if saved.get("phase") not in {"reverify", "applied", "tested", "rejected"}:
         return False
     if ("output_protocol" in saved or saved.get("candidate") or saved.get("parent_candidate")
             or saved.get("previous_evidence", {}).get("output_protocol") or saved.get("recovery_permit")):
@@ -99,6 +150,30 @@ def admit(engine, rid, task, plan, saved, base):
             proposal = ImplementationResult.model_validate(saved["implementation"])
             if proposal.changes or proposal.replan_stage or proposal.recovery_request:
                 raise StateConflict("Historical inspection cannot admit a new author proposal")
+        if saved.get("phase") == "rejected":
+            from .task_repair_order import _accepted_input, _history
+            state = store.get(rid, "task_state/" + task.id, {})
+            checks = saved.get("checks", [])
+            consumer = store.get(rid, "develop/review-evidence/" + task.id, {})
+            integration = store.root / "worktrees" / rid / "integration"
+            journal = store.get(rid, f"recovery/task-baselines/{task.id}/" + digest([str(work), base])[:16], {})
+            parents = git(work, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+            merged = (journal.get("phase") == "prepared" and journal.get("workspace") == str(work)
+                and journal.get("base") == base and journal.get("previous_task") == saved
+                and journal.get("source_hash") == saved["source_hash"]
+                and set(parents) == {journal.get("snapshot"), base}
+                and not git(work, "status", "--porcelain", "--untracked-files=all"))
+            if (state.get("implementation") != "accepted" or state.get("evidence") != "failed"
+                    or not checks or not any(row.get("exit_code") not in (None, 0) for row in checks)
+                    or any(row.get("source_hash") != saved["source_hash"] for row in checks)
+                    or consumer.get("phase") != "pending" or consumer.get("checks") != checks
+                    or consumer.get("observation") != digest(checks)
+                    or not integration.is_dir() or git(integration, "rev-parse", "HEAD") != base
+                    or git(integration, "status", "--porcelain", "--untracked-files=all")
+                    or not merged and engine.workspaces.is_ancestor(base, git(work, "rev-parse", "HEAD"))
+                    or not _accepted_input(engine, rid, task, plan, base, _history(store, rid))):
+                raise StateConflict("Rejected historical inspection needs exact failed evidence and an advanced accepted baseline")
+            require_observation(engine, rid, task, saved, work, plan, merged=merged)
     source = tree_hash(work)
     if source != saved["source_hash"]:
         # Only the existing Git-before-checkpoint journal can explain this drift.

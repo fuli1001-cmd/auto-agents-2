@@ -4179,6 +4179,11 @@ class WorkflowEngine:
                 checks = await self._checks(rid, commands, work, environment, task)
                 saved.update(phase="tested", checks=[c.model_dump() for c in checks], source_hash=tree_hash(work))
                 self.store.checkpoint(rid, key, saved)
+            if saved.get("legacy_inspection"):
+                from .legacy_inspection import record_observation
+                saved["legacy_inspection_observation"] = record_observation(
+                    self, rid, task, saved, commands, checks, work, environment)
+                self.store.checkpoint(rid, key, saved)
             self._replan_checks(rid, f"task/{task.origin_id or task.id}", commands, checks, work, environment)
             if not passed(checks):
                 from .task_feedback import failure_input
@@ -4290,7 +4295,7 @@ class WorkflowEngine:
                 await self.environments.install_browser(workspace, cache, scratch)
 
     def _agent_instructions(self, work, plan):
-        atomic_write(work / "AGENTS.md", self._agent_instruction_text(work, plan))
+        atomic_write(work / "AGENTS.md", self._agent_instruction_text(work, plan), 0o644)
 
     def _agent_instruction_text(self, work, plan):
         path = work / "AGENTS.md"

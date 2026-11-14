@@ -65,6 +65,8 @@ async def setup(tmp_path, monkeypatch, *, legacy_document=False, unchanged_docum
     if legacy_document:
         from auto_agents_2.plan_revision import materialize_plan
         materialize_plan(engine.store, rid, work, plan)
+        # This is an existing historical controller file, not today's writer.
+        (work / "docs/aa2/plan.md").chmod(0o600)
         engine.workspaces.checkpoint(work, "refs/aa2/fixture/legacy-plan", "existing controller plan")
     agent.unchanged_document = unchanged_document
     agent.original_document = plan.document

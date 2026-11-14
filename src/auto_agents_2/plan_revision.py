@@ -60,7 +60,7 @@ def materialize_plan(store, rid, work, plan):
     prior = store.get(rid, f"plan_revision/history/{revision - 1}", {}).get("plan", {}).get("document")
     if path.exists() and path.read_text() not in {plan.document, prior}:
         raise AA2Error("Plan document changed outside activation; preserve user edits and reconcile first")
-    atomic_write(path, plan.document)
+    atomic_write(path, plan.document, 0o644)
 
 
 class TimingCorrection(Record):

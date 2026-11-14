@@ -1032,3 +1032,25 @@ Controlled tests forbid replacement candidate creation and private source merges
 for unchanged-base requests, and check actual directory identity, owned
 derivation/restart, retained obligations, historical consumption and terminal
 action races. Baseline-advance initialization remains a separate contract.
+
+Historical task verdict reassessment retains the recorded workspace, source hash
+and revision alongside the original accepted record. A failed historical
+inspection can follow an advanced accepted baseline without another author only
+when its original inspection receipt, accepted implementation proof and complete
+failed observation remain bound. The observation uses the ordinary verification
+assessment and retains its environment identity; a nonzero exit alone does not
+qualify a timeout, incomplete report or changed execution inputs. No environment
+installation is performed to validate this receipt.
+
+If Git completed the dependency merge before the task checkpoint, recovery
+requires the exact prepared journal, original task/source and both expected
+parents. It reconciles that merge rather than repeating it. An unchanged base
+without this proof, missing source, user drift or unknown observation remains
+blocked. Reconstructing a legitimately retired historical workspace is a separate
+unfinished compatibility gate. Fixture resource holds prove only retained-source
+continuation, not retired-source recovery.
+
+Current controller materialization of public plan and agent instructions writes
+0644 files, matching their candidate checkout representation. Existing 0600 plan
+documents still require the dedicated historical preimage receipt; strict Git
+handoff mode and user-change checks remain unchanged.
