@@ -2749,8 +2749,11 @@ class WorkflowEngine:
         observation = self.store.get(rid, "replanning/evidence/task/" + owner) if checked else None
         phase = "checks" if checked else "environment" if saved.get("environment_error") else (
             "candidate" if saved.get("candidate_error") else "proposal")
-        progress = self.convergence.observe(rid, owner, token, observation, approved=approved, phase=phase)
-        self.store.checkpoint(rid, "rounds/" + owner, {**counters, "stalled": progress.get("stalled", 0)})
+        progress = self.convergence.observe(rid, owner, token, observation, approved=approved, phase=phase,
+            **({"budget": counters, **({"receipt_context": {"failure": saved["plan_recheck_failure"],
+                "consumer": saved}} if saved.get("plan_recheck_failure") else {})} if saved.get("plan_recheck") else {}))
+        if not saved.get("plan_recheck"):
+            self.store.checkpoint(rid, "rounds/" + owner, {**counters, "stalled": progress.get("stalled", 0)})
         return progress
 
     def _task_failure(self, rid, task, saved, *, kind=None, step="checks", proposal=None, verification_error=None,
@@ -3663,10 +3666,21 @@ class WorkflowEngine:
         if saved.get("plan_successor"):
             from .plan_task_successor import require
             require(self, rid, task, base, plan, saved)
+        if saved.get("plan_recheck"):
+            from .plan_task_recheck import finish_failure, reconcile_environment, require
+            saved = reconcile_environment(self, rid, task, base, plan, saved)
+            require(self, rid, task, base, plan, saved)
+            failure = finish_failure(self, rid, task, base, plan, saved)
+            if failure is not None:
+                raise RecoveryNeeded(failure)
         if saved.get("output_protocol") == "workspace-files-v1":
             if saved["contracts"] != contracts:
-                from .plan_task_successor import prepare
-                saved = prepare(self, rid, task, base, plan, saved, contracts)
+                if saved.get("phase") == "reverify":
+                    from .plan_task_recheck import prepare
+                    saved = prepare(self, rid, task, base, plan, saved, contracts, context)
+                else:
+                    from .plan_task_successor import prepare
+                    saved = prepare(self, rid, task, base, plan, saved, contracts)
             if saved.get("candidate_recheck") and not saved.get("commit"):
                 from .task_rechecks import require_recheck
                 require_recheck(self, rid, task, saved, base)
@@ -3687,6 +3701,8 @@ class WorkflowEngine:
                     from .task_reaudits import require_completed
                     require_completed(self, rid, task, saved)
                 self.recovery_policy.require_task_outcome(rid, saved, task.id)
+                if saved.get("plan_recheck"):
+                    self._task_progress(rid, task, saved, checked=True, approved=True)
                 return saved["commit"]
         if saved.get("phase") == "rejected":
             if not self.recovery_policy.task_authorized(rid, saved, task):
@@ -3841,12 +3857,17 @@ class WorkflowEngine:
                 self._replan_checks(rid, f"task/{task.origin_id or task.id}", commands, checks, work, environment)
                 if not passed(checks):
                     saved["phase"] = "rejected"
-                    self._task_progress(rid, task, saved, checked=True)
-                    self.store.checkpoints(rid, {key: saved, state_key: {**state, "evidence": "failed"}})
                     from .task_feedback import failure_input
                     failure = check_failure(commands, checks, task=task, evidence_ref=key)
                     failure = failure.model_copy(update={"evidence": {
                         **failure.evidence, **failure_input(self, rid, task, saved)}})
+                    if saved.get("plan_recheck"):
+                        saved["plan_recheck_failure"] = failure.model_dump()
+                        self._task_progress(rid, task, saved, checked=True)
+                        from .plan_task_recheck import finish_failure
+                        raise RecoveryNeeded(finish_failure(self, rid, task, base, plan, self.store.get(rid, key)))
+                    self._task_progress(rid, task, saved, checked=True)
+                    self.store.checkpoints(rid, {key: saved, state_key: {**state, "evidence": "failed"}})
                     self.recovery_policy.task_outcome(rid, saved, task.id, {"status": "failed",
                         "kind": failure.kind, "evidence": key, "observation": digest(failure.evidence)})
                     raise RecoveryNeeded(failure)
@@ -3864,6 +3885,12 @@ class WorkflowEngine:
                 self._task_design_context(rid, work)
                 if not review.approved:
                     saved["phase"] = "rejected"
+                    if saved.get("plan_recheck"):
+                        failure = self._task_failure(rid, task, saved, kind="review", step="review", record_outcome=False)
+                        saved["plan_recheck_failure"] = failure.model_dump()
+                        self._task_progress(rid, task, saved, checked=True)
+                        from .plan_task_recheck import finish_failure
+                        raise RecoveryNeeded(finish_failure(self, rid, task, base, plan, self.store.get(rid, key)))
                     self._task_progress(rid, task, saved, checked=True)
                     ReviewEvidence(self.store).complete(rid, consumer_key(task), saved["checks"], updates={key: saved})
                     raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="review", step="review"))
@@ -3880,21 +3907,31 @@ class WorkflowEngine:
                     self.store.checkpoint(rid, key, saved)
                     acceptance = data["acceptance"]
                 else:
+                    if saved.get("plan_recheck"):
+                        from .plan_task_recheck import require
+                        require(self, rid, task, base, plan, saved)
                     candidates.retain_gate(ref, "formal_checks", [checks_ref], passed=True)
                     candidates.retain_gate(ref, "implementation_review", [review_ref], passed=True)
                     acceptance = candidates.accept(ref, {**change.model_dump(), "output_protocol": "workspace-files-v1"})
                 commit = self.workspaces.accept_candidate(candidates, ref, acceptance, f"aa2: {task.title}")
-        guards, sources = None, None
+        guards, sources, origin_guard, cycle_snapshot = None, None, None, None
         if saved.get("candidate_recheck"):
             from .task_rechecks import publication_guards
             guards, sources = publication_guards(self, rid, task, saved, base)
+        if saved.get("plan_recheck"):
+            from .plan_task_recheck import publication_guards
+            guards, sources, origin_guard = publication_guards(self, rid, task, base, plan, saved)
+            cycle_key = "recovery/cycles/" + guards[saved["recovery_permit"]]["cycle_id"]
+            cycle_snapshot = (cycle_key, self.store.get(rid, cycle_key))
+            guards[cycle_key] = cycle_snapshot[1]
         saved.update(commit=commit, phase="accepted", candidate=ref.model_dump(), workspace=ref.source)
         updates = {key: saved, state_key: {**state, "implementation": "accepted", "evidence": "valid"}}
         updates.update(self.recovery_policy.task_outcome_updates(rid, saved, task.id,
-            {"status": "verified", "commit": commit, "source_hash": saved["source_hash"], "evidence": key}))
+            {"status": "verified", "commit": commit, "source_hash": saved["source_hash"], "evidence": key},
+            **({"cycle_snapshot": cycle_snapshot} if cycle_snapshot is not None else {})))
         ReviewEvidence(self.store).complete(rid, consumer_key(task), saved.get("checks", []), updates=updates,
-            guards=guards, authority_sources=sources,
-            source_candidate=ref.model_dump() if saved.get("candidate_recheck") else None)
+            guards=guards, authority_sources=sources, origin_state=origin_guard,
+            source_candidate=ref.model_dump() if saved.get("candidate_recheck") or saved.get("plan_recheck") else None)
         self._task_progress(rid, task, saved, checked=True, approved=True)
         return commit
 

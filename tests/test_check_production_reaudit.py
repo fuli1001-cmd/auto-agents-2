@@ -1,18 +1,18 @@
 """Real reaudit and recovery consumers must not silently replace adopted closure."""
-from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 import asyncio
 import sys
 from pathlib import Path
 
 import pytest
 from evidence_test_fixtures import empty_contract
+from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 from test_check_production import plan_and_review
 from test_workflow import CodingAgent, engine
 
 from auto_agents_2.check_production import ACTIVE_KEY, REQUIRED_KEY, activation_updates, active_receipt
 from auto_agents_2.environment import Environment
 from auto_agents_2.evidence_admission import admission_context, admission_record, validate_admission_review
-from auto_agents_2.models import CheckProducer, Command, EvidencePlanReview, PlanResult
+from auto_agents_2.models import CheckProducer, Command, EvidencePlanReview, parse_plan
 from auto_agents_2.plan_revision import PlanPatch
 from auto_agents_2.recovery import Diagnosis, RecoveryNeeded
 from auto_agents_2.util import digest
@@ -22,17 +22,22 @@ class ReauditAgent(CodingAgent):
     mode = 'command'
     reason = 'Independently bind this fixture obligation to its actual task check'
     final_files = False
+    generated_scope = None
 
-    async def invoke(self, stage, context, schema, *args, **kwargs):
+    async def _respond(self, stage, context, schema, workspace, *args, **kwargs):
         if schema is Diagnosis:
             return Diagnosis(action='plan_patch', task_ids=[], reason='Revise adopted closure through its owner',
                              evidence_refs=['failure'])
         if schema in (PlanPatch, EvidencePlanPatch):
-            old = PlanResult.model_validate(context['plan'])
+            old = parse_plan(context['plan'])
             return proposal_response(PlanPatch(base_revision=context['base_revision'], failure_ids=[context['failure']['id']],
                              reason='Keep the plan and formally adopt the corrected evidence binding',
-                             document=old.document, evidence_contract=old.evidence_contract), context, schema)
-        result = await super().invoke(stage, context, schema, *args, **kwargs)
+                             document=((workspace / "docs/aa2/plan.md").read_text()
+                                       if getattr(old, "output_protocol", None) == "workspace-files-v1" else old.document),
+                             evidence_contract=old.evidence_contract), context, schema)
+        result = await super()._respond(stage, context, schema, workspace, *args, **kwargs)
+        if stage == 'plan' and self.generated_scope:
+            result.tasks[0].allowed_paths.append(self.generated_scope)
         if getattr(result, 'evidence_assessment', None):
             tasks = {t['id']: t for t in context['plan']['tasks']}
             for row in result.evidence_assessment.check_production.bindings:
@@ -117,12 +122,22 @@ async def test_reaudit_mapping_change_uses_revision_even_without_done_consumers(
 
 
 async def test_accepted_unintegrated_consumer_requires_formal_patch_then_rechecks(tmp_path, monkeypatch):
+    await reaudit_case(tmp_path, monkeypatch)
+
+
+async def reaudit_case(tmp_path, monkeypatch, *, generated_scope=None, confined=False):
     project = tmp_path/'project'
     project.mkdir()
     request = tmp_path/'request.md'
     request.write_text('Implement addition and retain its declared evidence.')
     agent = ReauditAgent()
+    agent.generated_scope = generated_scope
     workflow = engine(project, agent)
+    if confined:
+        from auto_agents_2.sandbox import SandboxRunner
+        workflow.sandbox = SandboxRunner(workflow.store.root)
+        workflow.verifier.sandbox = workflow.sandbox
+        workflow.authoring.agent.sandbox = workflow.sandbox
     # Real command results plus deterministic archived bytes, not a browser claim.
     check = workflow.verifier._check
     async def attach(*args, **kwargs):
@@ -139,7 +154,7 @@ async def test_accepted_unintegrated_consumer_requires_formal_patch_then_recheck
         await workflow.start(str(request))
     monkeypatch.setattr(workflow, '_observed_task', observed)
     rid = workflow.store.current()['id']
-    plan = PlanResult.model_validate(workflow.store.get(rid, 'plan'))
+    plan = parse_plan(workflow.store.get(rid, 'plan'))
     saved = workflow.store.get(rid, 'develop/task/T1')
     assert saved['commit']
     assert workflow.store.get(rid, 'task_state/T1')['implementation'] == 'accepted'
@@ -147,6 +162,7 @@ async def test_accepted_unintegrated_consumer_requires_formal_patch_then_recheck
     assert not workflow.store.get(rid, 'develop/done')
     receipt = workflow.store.get(rid, ACTIVE_KEY)
     rounds = workflow.store.get(rid, 'rounds/T1')
+    progress = workflow.convergence.state(rid, 'T1')
     implementations = sum(stage == 'implement' for stage, _ in agent.calls)
     work = workflow.store.root/'worktrees'/rid/'integration'
     workflow.store.checkpoint(rid, 'authority/accepted/plan', {})
@@ -168,14 +184,25 @@ async def test_accepted_unintegrated_consumer_requires_formal_patch_then_recheck
         activate(*args, **kwargs)
         assert workflow.store.get(rid, 'develop/task/T1')['phase'] == 'reverify'
         assert workflow.store.get(rid, 'task_state/T1')['evidence'] == 'stale'
+        assert workflow.store.get(rid, 'task_state/T1')['implementation'] == 'accepted'
         assert workflow.store.get(rid, 'rounds/T1') == rounds
         activations.append(workflow.store.get(rid, 'plan_revision/current')['revision'])
     monkeypatch.setattr(workflow.store, 'activate_plan_patch', capture_activation)
+    # The normal engine catch submits this genuine reevaluation failure before
+    # recovery. The test called reaudit directly, so keep that same boundary;
+    # a missing authority marker alone cannot bypass the candidate stage receipt.
+    workflow.recovery.submit(rid, error.value.failure)
     # Resume through Engine so the paused run receives its normal lease/status;
     # directly invoking recovery.resume on PAUSED would correctly fail its CAS.
     result = await workflow.start()
     assert result['data']['outcome'] == 'DELIVERED'
     assert activations == [2] and gates and all(row['closed'][0]['attachment_hashes'] for row in gates)
     assert workflow.store.get(rid, 'task_state/T1')['evidence'] == 'valid'
-    assert workflow.store.get(rid, 'rounds/T1') == rounds
+    # A new inspection records progress even though it does not reserve another
+    # implementation round. Its stall observation must not be silently dropped.
+    current_progress = workflow.convergence.state(rid, 'T1')
+    assert current_progress['observations'] == progress['observations'] + 1
+    assert workflow.store.get(rid, 'rounds/T1') == {**rounds, 'stalled': current_progress['stalled']}
     assert sum(stage == 'implement' for stage, _ in agent.calls) == implementations
+
+    return workflow, rid

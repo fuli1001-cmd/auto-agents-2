@@ -311,6 +311,12 @@ class Store:
                 accepted = predecessor in rows.get("develop/done", [])
                 previous = rows.get("develop/task/" + predecessor, {})
                 old = rows.get("task_state/" + task_id, {})
+                # A task can have completed independent acceptance before its
+                # scheduler integration checkpoint. Preserve that existing
+                # state; the subsequent inspection still validates the exact
+                # candidate acceptance and activated contract before execution.
+                accepted = accepted or (previous.get("phase") == "accepted" and bool(previous.get("commit"))
+                    and rows.get("task_state/" + predecessor, {}).get("implementation") == "accepted")
                 state = {"version": 1, "revision": old.get("revision", 1) + 1,
                          "implementation": "needs_repair" if task_id in journal["reopen"] else (
                              "accepted" if accepted else "pending"),

@@ -720,7 +720,7 @@ class RecoveryPolicy:
         if updates:
             self.store.checkpoints(rid, updates)
 
-    def task_outcome_updates(self, rid, saved, task_id, outcome):
+    def task_outcome_updates(self, rid, saved, task_id, outcome, *, cycle_snapshot=None):
         """Build the existing result updates for the consumer's atomic handoff."""
         key = saved.get("recovery_permit")
         if not key:
@@ -734,7 +734,12 @@ class RecoveryPolicy:
         updates = {key: {**permit, "phase": "completed" if complete else "started", "outcome": results,
                          "outcome_hash": digest(results) if complete else ""}}
         cycle_key = "recovery/cycles/" + permit["cycle_id"]
-        cycle = self.store.get(rid, cycle_key)
+        if cycle_snapshot is not None:
+            if cycle_snapshot[0] != cycle_key:
+                raise StateConflict("Task outcome cycle snapshot belongs to another dispatched action")
+            cycle = cycle_snapshot[1]
+        else:
+            cycle = self.store.get(rid, cycle_key)
         if cycle:
             updates[cycle_key] = {**cycle, "phase": "completed" if complete else "verifying", "outcomes": results}
         return updates

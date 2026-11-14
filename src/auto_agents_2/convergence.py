@@ -1,6 +1,7 @@
 """Durable task progress. Model claims and authorization never count as progress."""
 from __future__ import annotations
 
+from .faults import StateConflict
 from .replanning import assess
 from .util import digest
 
@@ -16,12 +17,18 @@ class Convergence:
         legacy = self.store.get(rid, "rounds/" + owner, {})
         return {"stalled": legacy["stalled"]} if legacy.get("stalled") else {}
 
-    def observe(self, rid, owner, token, observation=None, *, approved=False, phase="checks"):
+    def observe(self, rid, owner, token, observation=None, *, approved=False, phase="checks", budget=None, receipt_context=None):
         key = "automation/progress/" + owner
         receipt = f"automation/observations/{owner}/{digest(token)}"
-        if self.store.get(rid, receipt) is not None:
+        existing = self.store.get(rid, receipt)
+        if existing is not None:
+            if budget is not None and (existing.get("budget_after") != budget
+                    or existing.get("state") != self.store.get(rid, key)):
+                raise StateConflict("Inspection progress no longer matches its exact completed budget observation")
             return self.state(rid, owner)
-        prior = self.state(rid, owner)
+        prior_checkpoint = self.store.get(rid, key)
+        prior = (prior_checkpoint if prior_checkpoint is not None else
+                 ({"stalled": budget["stalled"]} if budget.get("stalled") else {})) if budget is not None else self.state(rid, owner)
         valid = bool(observation and observation.get("criteria") and observation.get("comparable", True))
         if valid:
             actual = {"criteria": {**observation.get("progress_criteria", observation["criteria"]), "review/approved": approved}}
@@ -43,9 +50,26 @@ class Convergence:
             decision = {"improved": False, "deferred": True, "phase": phase}
         state["observations"] = prior.get("observations", 0) + 1
         state["last"] = decision
-        self.store.checkpoints(rid, {key: state, receipt: {"token": token, "valid": valid, "decision": decision}})
-        self.store.event(rid, "automation.progress", {"owner": owner, "stalled": state.get("stalled", 0),
-            "missing": state["missing"], "improved": decision.get("improved", False)})
+        result = {"token": token, "valid": valid, "decision": decision}
+        event = {"owner": owner, "stalled": state.get("stalled", 0),
+                 "missing": state["missing"], "improved": decision.get("improved", False)}
+        if budget is None:
+            self.store.checkpoints(rid, {key: state, receipt: result})
+            self.store.event(rid, "automation.progress", event)
+        else:
+            after = {**budget, "stalled": state.get("stalled", 0)}
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if (self.store.checkpoint_get_db(db, rid, key) != prior_checkpoint
+                        or self.store.checkpoint_get_db(db, rid, receipt) is not None
+                        or self.store.checkpoint_get_db(db, rid, "rounds/" + owner) != budget):
+                    raise StateConflict("Inspection progress inputs changed before observation publication")
+                self.store._put(db, rid, key, state)
+                self.store._put(db, rid, receipt, {**result, "state": state,
+                    "budget_before": budget, "budget_after": after, "approved": approved,
+                    "phase": phase, **({"context": receipt_context} if receipt_context is not None else {})})
+                self.store._put(db, rid, "rounds/" + owner, after)
+                self.store._event(db, rid, "automation.progress", event)
         return state
 
     def blocked(self, rid, owner):

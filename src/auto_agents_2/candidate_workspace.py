@@ -723,7 +723,7 @@ class CandidateWorkspace:
             if data["spec"]["contracts"].get("final_plan_transition"):
                 owner = self.store.get(ref.run, data["spec"]["contracts"]["final_task_repair"])
                 require_merge_input(self, ref, data, owner["input"])
-        if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification", "final_task_recheck"}:
+        if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification", "final_task_recheck", "task_plan_recheck"}:
             raise StateConflict("Controller delivery inspection cannot issue an author lease")
         if data["status"] != "PREPARED":
             raise StateConflict("Candidate already dispatched; reconcile it without another writer")
@@ -1031,6 +1031,15 @@ class CandidateWorkspace:
             raise PolicyViolation("Unknown candidate acceptance stage")
         if data["spec"]["stage"] == "implement" and data["spec"]["purpose"] == "delivery_repair":
             required = {"formal_checks", "final_review"}
+        if data["spec"]["purpose"] == "task_plan_recheck":
+            if data["spec"]["stage"] != "implement" or data.get("writer"):
+                raise StateConflict("Plan task inspection cannot accept an author operation")
+            self.require_initialization_observation(ref, data)
+            owner = self.store.get(ref.run, data["spec"]["operation"], {})
+            if (owner.get("spec") != data["spec"] or owner.get("parent") != data.get("parent")
+                    or owner.get("merge", {}).get("receipt") != data.get("initialization")
+                    or owner.get("candidate") != ref.model_copy(update={"seal": data["input_seal"]}).model_dump()):
+                raise StateConflict("Plan task inspection lost its exact controller reservation")
         if data["spec"]["purpose"] in {"final_task_repair", "final_task_recheck"}:
             if data["spec"]["stage"] != "implement":
                 raise StateConflict("Joint final task acceptance requires its implementation owner")

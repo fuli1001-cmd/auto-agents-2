@@ -965,3 +965,36 @@ the original input; it does not acquire the edited candidate's identity. Rejecte
 direct edits remain observed source, without execution or acceptance evidence,
 and later diagnosis and review can inspect their exact retained public bytes.
 Historical JSON proposals keep their separate proposal-only interpretation.
+
+A task accepted before scheduler integration remains an accepted implementation
+when a reviewed plan amendment changes its evidence contract without reopening
+implementation. The task-level continuation binds that original acceptance,
+checks and independent review to the activated plan, completed plan handoff and
+existing followup permit. A private merge initializes a `task_plan_recheck`
+candidate. This purpose cannot issue a writer lease, including before its
+initialization observation. New checks and independent implementation review
+must accept this candidate before its task consumer and permit result advance.
+
+The inspection keeps the implementation round and records a separate stable
+progress observation. Its progress, exact budget postimage and observation are
+committed together; completed replay cannot substitute a different commit,
+check report, review or failed permit outcome. A completed same-plan environment
+receipt and contiguous owned derivation chain can reconcile a consumer's old
+seal without reinstalling or reauthoring. Unfinished or inconsistent outcomes
+remain blocked.
+
+Check failures and independent review refusals retain their exact failure with
+the progress observation. Restart finishes that same failure handoff without
+repeating execution or opening a writer. Task consumer, permit and cycle changes
+share publication guards, including the cycle's frozen original value when it
+was absent. Success publication uses the same cycle snapshot contract. Full
+origin/budget maps, current implementation revision, research inputs and source
+privacy policy remain bound; a new verification owner or concurrent state change
+cannot be replaced by the older observation.
+
+Controlled coverage includes reservation, private merge, initialization,
+acceptance, commit and publication interruptions; completed-consumer tampering;
+environment derivation recovery; failure observation interruptions; and cycle,
+research, origin and implementation-state races. A real bwrap check fixture
+verifies the same source boundary. These synthetic provider fixtures do not
+qualify native providers or close the remaining migration and release gates.
