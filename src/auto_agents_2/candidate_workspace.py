@@ -1391,6 +1391,8 @@ class CandidateWorkspace:
 
     def finish_derivation(self, ref, intent, *, cleanup, runtime_artifacts=()):
         data = self.record(ref)
+        if intent.get('inspection_episode') and data.get('generator_recheck') != intent['inspection_episode']:
+            raise StateConflict('Generator inspection lost its reserved episode marker')
         if data.get("pending_derivation") != intent or intent["input_seal"] != ref.seal:
             raise StateConflict("Generator completion does not match its durable intent")
         if cleanup.get("status") != "cleaned" or not cleanup.get("identity"):
@@ -1428,6 +1430,16 @@ class CandidateWorkspace:
         if data.get("protection_request") is not None:
             data.setdefault("protection_history", []).append({
                 "request": data.pop("protection_request"), "observation": data.pop("protection_observation", None)})
+        if intent.get('inspection_episode'):
+            from .candidate_generator_recheck import commit_completion
+            with self.store.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                command = self.store.checkpoint_get_db(db, ref.run, data['generator_recheck'] + '/command')
+                commit_completion(self, db, ref, command['candidate_ready'], data, receipt=receipt_ref)
+                self.store._put(db, ref.run, self._key(ref.id), data)
+            # This isolated command episode cannot grant formal execution or
+            # acceptance. Its consumer must subsequently run normal precheck.
+            return updated, receipt_ref
         self._save(updated, data)
         self.precheck(updated)  # Same scope/type/mode checks; new protection review if needed.
         return updated, receipt_ref

@@ -8,9 +8,23 @@ from auto_agents_2.candidate_generator_recheck import reserve
 from auto_agents_2.faults import StateConflict
 
 
-async def dispatched(tmp_path, monkeypatch):
+async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False):
     case = prepared(tmp_path)
     engine, rid, plan, base, context = case
+    if successful_recheck:
+        import json
+
+        from auto_agents_2.environment import Environment, EnvironmentManager
+        prefix = engine.store.root / 'environments/fixture-node'
+        npm = prefix / 'bin/npm'
+        npm.write_text(npm.read_text().replace("if json.loads(Path('package.json').read_text())['version'] == '1.0.0':",
+            "if json.loads(Path('package.json').read_text())['version'] == '1.0.0' and not os.environ.get('AA2_SYNTHETIC_RESOLVER_READY'):"))
+        (prefix / 'aa2-ready.json').write_text(json.dumps({
+            'fingerprint': 'fixture-node', 'integrity': EnvironmentManager.integrity(prefix)}))
+        runtime = Environment(prefix, EnvironmentManager.installed_identity(prefix))
+        async def ensure(*args):
+            return runtime
+        monkeypatch.setattr(engine.environments, 'ensure', ensure)
     boundary, original, ref = await fail(case)
     await engine._wait_prerequisite(rid, boundary)
     respond = engine.agent._respond
@@ -286,3 +300,269 @@ async def test_restoration_returns_unexpected_entry_without_following_or_overwri
     else:
         assert path.read_bytes() == b''
     assert engine.agent.implementations == 1 and engine.store.get(rid, 'rounds/T1')['round'] == 1
+
+
+async def test_new_permitted_generator_command_runs_once_on_original_source(tmp_path, monkeypatch):
+    from auto_agents_2 import candidate_generator_recheck as inspection
+    from auto_agents_2.candidate_workspace import current_execution
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch)
+    old = engine.authoring.candidates.record(ref)
+    old_capture = engine.store.get(rid, old['failed_derivation']['key'])
+    counts = engine.store.task_origin_state(rid)
+    command = engine.environments._command
+    calls = []
+    async def once(argv, work, *args, **kwargs):
+        assert current_execution().candidate.id == ref.id and work == Path(ref.source)
+        assert [work.stat().st_dev, work.stat().st_ino] == ref.directory_identity
+        calls.append(list(argv))
+        return await command(argv, work, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', once)
+    key, result = await inspection.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    assert result['phase'] == 'failed' and result['cleanup']['status'] == 'cleaned'
+    assert result['failure']['evidence']['capture_status'] == 'complete'
+    assert result['failure']['evidence']['candidate_failed_generator'] != old['failed_derivation']
+    assert result['intent']['inspection_episode'] == key
+    async def forbidden(*args, **kwargs):
+        pytest.fail('A completed recheck command cannot be repeated')
+    monkeypatch.setattr(engine.environments, '_command', forbidden)
+    assert await inspection.run_generator(engine, rid, plan.tasks[0], base, plan, saved) == (key, result)
+    assert len(calls) == 1 and engine.agent.implementations == 1
+    assert engine.store.task_origin_state(rid) == counts and engine.store.get(rid, 'develop/task/T1') == saved
+    assert engine.store.get(rid, old['failed_derivation']['key']) == old_capture
+    current = engine.authoring.candidates.record(ref)
+    assert current['spec'] == old['spec'] and current['writer'] == old['writer']
+    assert current['author_seal'] == old['author_seal'] and current['ref'] == old['ref']
+    with pytest.raises(StateConflict):
+        engine.authoring.candidates.execution_binding(ref, [])
+
+
+@pytest.mark.parametrize('boundary', ['before_spawn', 'after_command_before_capture'])
+async def test_unknown_new_command_outcome_never_replays(tmp_path, monkeypatch, boundary):
+    import asyncio
+
+    from auto_agents_2 import candidate_environment_failure, candidate_generator_recheck
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch)
+    calls = []
+    spawn = engine.sandbox.spawn
+    async def observed(*args, **kwargs):
+        calls.append(True)
+        if boundary == 'before_spawn':
+            raise asyncio.CancelledError('Launch boundary reserved; no process returned')
+        return await spawn(*args, **kwargs)
+    monkeypatch.setattr(engine.sandbox, 'spawn', observed)
+    if boundary == 'after_command_before_capture':
+        def interrupted(*args, **kwargs):
+            raise asyncio.CancelledError('Command returned and cleaned, but no durable failure capture yet')
+        monkeypatch.setattr(candidate_environment_failure, 'retain_lock_failure', interrupted)
+    with pytest.raises(asyncio.CancelledError):
+        await candidate_generator_recheck.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    key = engine.authoring.candidates.record(ref)['generator_recheck']
+    retained = engine.store.get(rid, key + '/command')
+    assert retained['phase'] == 'launch_reserved'
+    async def forbidden(*args, **kwargs):
+        pytest.fail('An unknown new command outcome must not launch again')
+    monkeypatch.setattr(engine.sandbox, 'spawn', forbidden)
+    with pytest.raises(StateConflict, match='unknown'):
+        await candidate_generator_recheck.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    assert engine.store.get(rid, key + '/command') == retained
+    assert len(calls) == 1 and engine.agent.implementations == 1 and engine.store.get(rid, 'rounds/T1')['round'] == 1
+
+
+@pytest.mark.parametrize('drift', ['placeholder', 'argv', 'owner', 'budget'])
+async def test_new_command_launch_rechecks_exact_operation_and_current_owner(tmp_path, monkeypatch, drift):
+    import json
+
+    from auto_agents_2 import candidate_generator_recheck
+    from auto_agents_2.state_codec import update_wire_db
+    from auto_agents_2.util import atomic_write
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch)
+    command = engine.environments._command
+    changed = {}
+    async def race(argv, work, *args, **kwargs):
+        if drift == 'placeholder':
+            atomic_write(work / 'package-lock.json', b'preserve replaced output', 0o644)
+        elif drift == 'argv':
+            argv = [argv[0], 'ci']
+        else:
+            name = saved['candidate_environment_failure']['owner'] if drift == 'owner' else 'rounds/unrelated'
+            value = {**engine.store.get(rid, name, {}), 'concurrent_before_launch': True}
+            if drift == 'owner':
+                with engine.store.connect() as db:
+                    update_wire_db(db, rid, name, json.dumps(value))
+            else:
+                engine.store.checkpoint(rid, name, value)
+            changed[name] = value
+        return await command(argv, work, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', race)
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Changed command/placeholder/owner/budget must not reach native spawn')
+    monkeypatch.setattr(engine.sandbox, 'spawn', forbidden)
+    with pytest.raises(StateConflict):
+        await candidate_generator_recheck.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    assert all(engine.store.get(rid, name) == value for name, value in changed.items())
+    if drift == 'placeholder':
+        assert (Path(ref.source) / 'package-lock.json').read_bytes() == b'preserve replaced output'
+    assert engine.store.get(rid, 'develop/task/T1') == saved
+    assert engine.agent.implementations == 1 and engine.store.get(rid, 'rounds/T1')['round'] == 1
+
+
+@pytest.mark.parametrize('cut', [None, 'success_completion', 'failure_completion'])
+async def test_completed_command_receipt_reconciles_without_native_replay(tmp_path, monkeypatch, cut):
+    import asyncio
+
+    from auto_agents_2 import candidate_generator_recheck as inspection
+    success = cut != 'failure_completion'
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=success)
+    original = engine.authoring.candidates.record(ref)
+    counts = engine.store.task_origin_state(rid)
+    command = engine.environments._command
+    calls = []
+    async def execute(argv, work, env, *args, **kwargs):
+        calls.append(work)
+        return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', execute)
+    publish = inspection.publish_command
+    def interrupted(*args):
+        raise asyncio.CancelledError('Candidate completion durable; command publication not started')
+    if cut:
+        with monkeypatch.context() as patch:
+            patch.setattr(inspection, 'publish_command', interrupted)
+            with pytest.raises(asyncio.CancelledError):
+                await inspection.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    else:
+        await inspection.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    async def forbidden(*args, **kwargs):
+        pytest.fail('A completed native command cannot run again')
+    monkeypatch.setattr(engine.environments, '_command', forbidden)
+    key, result = await inspection.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    assert result['phase'] == ('succeeded' if success else 'failed')
+    assert result['cleanup']['status'] == 'cleaned' and calls == [Path(ref.source)]
+    assert engine.store.task_origin_state(rid) == counts and engine.agent.implementations == 1
+    assert engine.store.get(rid, 'develop/task/T1') == saved
+    current = engine.store.get(rid, engine.authoring.candidates._key(ref.id))
+    for name in ('spec', 'writer', 'author_seal'):
+        assert current[name] == original[name]
+    if success:
+        assert result['receipt'] in current['derivations']
+        assert (Path(ref.source) / 'package-lock.json').read_text() == '{"lockfileVersion":3,"packages":{}}'
+        assert current['status'] == 'AUTHOR_SEALED' and not current.get('acceptance')
+    assert inspection.publish_command(engine.authoring.candidates, rid, key) == (key, result)
+    assert publish is inspection.publish_command
+
+
+@pytest.mark.parametrize('success', [False, True])
+@pytest.mark.parametrize('drift', ['owner', 'permit', 'cycle', 'budget', 'authority', 'spec', 'writer'])
+async def test_returned_command_cannot_publish_over_changed_inputs(tmp_path, monkeypatch, success, drift):
+    import json
+
+    from auto_agents_2 import candidate_generator_recheck as inspection
+    from auto_agents_2.state_codec import put_wire_db
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=success)
+    command = engine.environments._command
+    async def execute(argv, work, env, *args, **kwargs):
+        return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', execute)
+    put = engine.artifacts.put
+    changed = {}
+    def race(value, kind, *args, **kwargs):
+        result = put(value, kind, *args, **kwargs)
+        if kind == ('candidate_derivation' if success else 'failed_generator_observation') and not changed:
+            candidate = engine.store.get(rid, engine.authoring.candidates._key(ref.id))
+            owner = engine.store.get(rid, candidate['generator_recheck'])
+            name = {'owner': owner['binding']['owner'], 'permit': owner['permit_key'],
+                    'cycle': owner['cycle_key'], 'budget': 'rounds/unrelated', 'authority': 'clarify',
+                    'spec': engine.authoring.candidates._key(ref.id),
+                    'writer': engine.authoring.candidates._key(ref.id)}[drift]
+            current = engine.store.get(rid, name, {})
+            if drift in {'spec', 'writer'}:
+                current[drift]['concurrent_postimage'] = True
+            else:
+                current['concurrent_postimage'] = True
+            with engine.store.connect() as db:
+                put_wire_db(db, rid, name, json.dumps(current))
+            changed[name] = current
+        return result
+    monkeypatch.setattr(engine.artifacts, 'put', race)
+    # CandidateWorkspace has a separate ArtifactStore instance over the same root.
+    monkeypatch.setattr(engine.authoring.candidates.artifacts, 'put', race)
+    with pytest.raises(StateConflict):
+        await inspection.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    assert changed and all(engine.store.get(rid, name) == value for name, value in changed.items())
+    data = engine.store.get(rid, engine.authoring.candidates._key(ref.id))
+    key = data['generator_recheck']
+    assert engine.store.get(rid, key + '/observation')['phase'] == ('succeeded' if success else 'failed')
+    assert engine.store.get(rid, key + '/completion') is None
+    assert engine.store.get(rid, key + '/command')['phase'] == 'launch_reserved'
+    assert data['ref'] == ref.model_dump() and not data.get('acceptance')
+    assert engine.store.get(rid, 'develop/task/T1') == saved
+    assert engine.agent.implementations == 1 and engine.store.get(rid, 'rounds/T1')['round'] == 1
+
+
+@pytest.mark.parametrize('drift', ['permit', 'cycle', 'budget', 'authority', 'spec', 'writer', 'source'])
+async def test_completed_candidate_still_requires_final_publication_cas(tmp_path, monkeypatch, drift):
+    import json
+
+    from auto_agents_2 import candidate_generator_recheck as inspection
+    from auto_agents_2.state_codec import put_wire_db
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=True)
+    command = engine.environments._command
+    async def execute(argv, work, env, *args, **kwargs):
+        return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', execute)
+    publish = inspection.publish_command
+    changed = {}
+    def race(candidates, run, key):
+        record = engine.store.get(rid, key)
+        if drift == 'source':
+            (Path(ref.source) / 'package-lock.json').write_text('preserve concurrent source')
+        else:
+            name = {'permit': record['permit_key'], 'cycle': record['cycle_key'],
+                    'budget': 'rounds/unrelated', 'authority': 'clarify', 'spec': candidates._key(ref.id),
+                    'writer': candidates._key(ref.id)}[drift]
+            value = engine.store.get(rid, name, {})
+            if drift in {'spec', 'writer'}:
+                value[drift]['concurrent_postimage'] = True
+            else:
+                value['concurrent_postimage'] = True
+            with engine.store.connect() as db:
+                put_wire_db(db, rid, name, json.dumps(value))
+            changed[name] = value
+        return publish(candidates, run, key)
+    monkeypatch.setattr(inspection, 'publish_command', race)
+    with pytest.raises(StateConflict):
+        await inspection.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    key = engine.store.get(rid, engine.authoring.candidates._key(ref.id))['generator_recheck']
+    assert engine.store.get(rid, key + '/completion')['phase'] == 'succeeded'
+    assert engine.store.get(rid, key + '/command')['phase'] == 'launch_reserved'
+    assert all(engine.store.get(rid, name) == value for name, value in changed.items())
+    if drift == 'source':
+        assert (Path(ref.source) / 'package-lock.json').read_text() == 'preserve concurrent source'
+    assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
+
+
+@pytest.mark.parametrize('success', [False, True])
+async def test_lost_episode_marker_cannot_fall_back_to_ordinary_publication(tmp_path, monkeypatch, success):
+    import json
+
+    from auto_agents_2 import candidate_generator_recheck as inspection
+    from auto_agents_2.state_codec import put_wire_db
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch, successful_recheck=success)
+    command = engine.environments._command
+    changed = {}
+    async def execute(argv, work, env, *args, **kwargs):
+        try:
+            return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
+        finally:
+            name = engine.authoring.candidates._key(ref.id)
+            value = engine.store.get(rid, name)
+            changed['key'] = value.pop('generator_recheck')
+            changed['candidate'] = value
+            with engine.store.connect() as db:
+                put_wire_db(db, rid, name, json.dumps(value))
+    monkeypatch.setattr(engine.environments, '_command', execute)
+    with pytest.raises(StateConflict, match='episode marker'):
+        await inspection.run_generator(engine, rid, plan.tasks[0], base, plan, saved)
+    assert engine.authoring.candidates.record(ref) == changed['candidate']
+    assert engine.store.get(rid, changed['key'] + '/completion') is None
+    assert engine.store.get(rid, changed['key'] + '/observation')['phase'] == ('succeeded' if success else 'failed')
+    assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1

@@ -1180,8 +1180,20 @@ before NOREPLACE. Unexpected files, links, directories or opening failures use a
 FD-relative no-overwrite return; an occupied original name preserves both entries.
 Reentry accepts only proved original or completed restoration images, never a
 refreshed input. The old failure archive remains independently verified. This
-restoration does not authorize execution: a separate single-command reservation
-and completed result/cleanup handoff are still required and not yet implemented.
+restoration does not itself authorize execution. A separate command episode now
+reserves the exact original argv, cwd, runtime and owned output placeholder under
+the current recheck permit. The final pre-spawn boundary verifies the full owner,
+source and budget state. A launch with unknown result or cleanup cannot replay.
+Actual returned observations are retained separately from permission to publish.
+Failure capture or successful derivation and their exact candidate postimage are
+published with a completion receipt in one transaction, checking authority,
+permit/cycle, full budgets and the frozen candidate preimage. Only the declared
+seal, receipt and invalidated gates may change; spec, cleaned writer and author
+seal remain unchanged. A crash before command-result publication reconciles this
+receipt without another command. Successful output remains AUTHOR_SEALED: normal
+precheck, any protection review, environment completion and formal acceptance are
+still required. The production task consumer and terminal recovery handoff are
+not yet connected; this command primitive does not release those gates.
 
 Historical commit-only successors have a distinct readonly input reservation.
 It requires the exact dispatched dependency-invalidation receipt, unchanged old

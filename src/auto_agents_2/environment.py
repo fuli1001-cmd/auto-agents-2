@@ -366,6 +366,8 @@ class EnvironmentManager:
     async def _command(self, argv, workspace, env, writes, reads=(), timeout=1800, *, conda_manifest=False, npm_resolution=False, machine=False, cache_writes=(), completion=None):
         from .candidate_workspace import require_execution_access
         require_execution_access(workspace, self.root)
+        from .candidate_generator_recheck import before_command
+        before_command(self.store, argv, workspace)
         options = {"cache_writes": list(cache_writes)} if cache_writes else {}
         logs = []
         secrets = [v for k, v in env.items() if SECRET.search(k)] + sensitive_values(workspace, self.config.load().sensitive_paths)

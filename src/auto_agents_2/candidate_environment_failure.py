@@ -21,6 +21,8 @@ def _privacy(store, data):
 def retain_lock_failure(candidates, ref, intent, evidence, cleanup, environment):
     store = candidates.store
     data = candidates.record(ref)
+    if intent.get('inspection_episode') and data.get('generator_recheck') != intent['inspection_episode']:
+        raise StateConflict('Generator inspection lost its reserved episode marker')
     _privacy(store, data)
     source = Path(ref.source)
     outputs = intent.get('outputs', [])
@@ -57,6 +59,9 @@ def retain_lock_failure(candidates, ref, intent, evidence, cleanup, environment)
         if (store.checkpoint_get_db(db, ref.run, key) is not None
                 or store.checkpoint_get_db(db, ref.run, candidates._key(ref.id)) != data):
             raise StateConflict('Generator observation changed before source capture')
+        if intent.get('inspection_episode'):
+            from .candidate_generator_recheck import publication_input
+            publication_input(candidates, db, ref, data)
         store._put(db, ref.run, key, started)
     entries = collect(source, candidates.artifacts, sensitive_paths=data['spec']['sensitive_paths'],
         placeholders=data['placeholders'], expected_root=[*ref.directory_identity, ref.directory_mode])
@@ -79,6 +84,11 @@ def retain_lock_failure(candidates, ref, intent, evidence, cleanup, environment)
                 or _shape(collect(source, sensitive_paths=data['spec']['sensitive_paths'],
                     placeholders=data['placeholders'], expected_root=[*ref.directory_identity, ref.directory_mode])) != _shape(entries)):
             raise StateConflict('Failed generator source changed before observation publication')
+        if intent.get('inspection_episode'):
+            from .candidate_generator_recheck import commit_completion
+            commit_completion(candidates, db, ref, data,
+                {**data, 'failed_derivation': {'key': key, 'receipt': receipt}},
+                marker={'key': key, 'receipt': receipt})
         store._put(db, ref.run, key, completed)
         store._put(db, ref.run, candidates._key(ref.id), {**data, 'failed_derivation': {'key': key, 'receipt': receipt}})
     return {'key': key, 'receipt': receipt}

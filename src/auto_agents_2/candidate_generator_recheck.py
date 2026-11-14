@@ -1,4 +1,6 @@
 """One explicitly permitted inspection episode on the original failed directory."""
+from contextvars import ContextVar
+
 from .candidate_environment_failure import require_diagnosis_source
 from .candidate_workspace import CandidateRef, SourceSeal, _shape, collect
 from .faults import StateConflict
@@ -9,6 +11,7 @@ from .util import digest
 INPUT_FIELDS = ('version', 'binding', 'previous_owner', 'consumer', 'state', 'task', 'plan', 'base',
                 'candidate', 'candidate_record', 'permit_key', 'permit', 'cycle_key', 'cycle',
                 'origin_state', 'output_preimages')
+_command_scope = ContextVar('owned_generator_recheck_command', default=None)
 
 
 def input_hash(value):
@@ -78,8 +81,7 @@ def reserve(engine, rid, task, base, plan, saved):
     return key, value
 
 
-def require(store, db, rid, binding, owner):
-    from .candidate_workspace import CandidateWorkspace
+def _require_controls(store, db, rid, binding, owner):
     if not isinstance(owner, dict):
         raise StateConflict('Generator recheck owner is missing')
     key = owner.get('inspection', '')
@@ -99,8 +101,13 @@ def require(store, db, rid, binding, owner):
             or get('plan') != value.get('plan') or get('recovery/active') is not None
             or source_identity(get) != binding['authority_sources'] or origins != value.get('origin_state')):
         raise StateConflict('Generator recheck lost its frozen task/source/permit/cycle/budget inputs')
-    candidates = CandidateWorkspace(store, None)
-    require_scene(candidates, rid, key, value)
+    return value
+
+
+def require(store, db, rid, binding, owner):
+    from .candidate_workspace import CandidateWorkspace
+    value = _require_controls(store, db, rid, binding, owner)
+    require_scene(CandidateWorkspace(store, None), rid, owner["inspection"], value)
     return value
 
 
@@ -118,7 +125,6 @@ def require_scene(candidates, rid, key, value):
             or value['permit_key'] != value['previous_owner']['permit']
             or value['candidate_record']['spec']['contracts']['task'] != digest(value['task'])
             or value['candidate_record']['spec']['contracts']['plan'] != digest(value['plan'])
-            or candidates.record(ref) != {**value['candidate_record'], 'generator_recheck': key}
             or candidates.store.get(rid, binding['observation']['key']) != binding['capture_record']
             or candidates.store.get(rid, 'candidate-environment/' + ref.id) != binding['environment']):
         raise StateConflict('Generator inspection changed its candidate or original failure/environment history')
@@ -130,6 +136,11 @@ def require_scene(candidates, rid, key, value):
             or any(name in before.entries for name in outputs)
             or value['output_preimages'] != {name: None for name in outputs}):
         raise StateConflict('Generator inspection original archive changed')
+    command = candidates.store.get(rid, key + '/command')
+    if command:
+        return command_scene(candidates, rid, key, value, command, before)
+    if candidates.record(ref) != {**value['candidate_record'], 'generator_recheck': key}:
+        raise StateConflict('Generator inspection candidate changed before its command reservation')
     restoration = candidates.store.get(rid, key + '/restore')
     if restoration:
         return restoration_scene(candidates, rid, key, value, restoration, before, failed)
@@ -141,7 +152,293 @@ def require_scene(candidates, rid, key, value):
 
 
 def require_execution(candidates, ref, data):
-    raise StateConflict('Generator inspection has no single-command execution reservation yet')
+    key = data['generator_recheck']
+    if _command_scope.get() != (str(candidates.store.root), ref.run, key):
+        raise StateConflict('Generator inspection has no single-command execution reservation in this scope')
+    command = candidates.store.get(ref.run, key + '/command', {})
+    if command.get('phase') not in {'preparing', 'reserved', 'launch_reserved'} or data != command.get('candidate_ready'):
+        raise StateConflict('Generator inspection command source or lifecycle changed')
+
+
+def command_scene(candidates, rid, key, value, command, before):
+    from pathlib import Path
+
+    ref = CandidateRef.model_validate(value['candidate'])
+    original = value['binding']['capture_record']['input']
+    intent = {**original['intent'], 'inspection_episode': key}
+    ready = {name: item for name, item in value['candidate_record'].items() if name not in {'pending_derivation', 'failed_derivation'}}
+    ready.update(generator_recheck=key, pending_derivation=intent,
+        derivation_intents=[*ready.get('derivation_intents', []), command.get('intent_ref')])
+    if (command.get('version') != 1 or command.get('input') != input_hash(value)
+            or command.get('intent') != intent or candidates.artifacts.json(command['intent_ref']) != intent
+            or command.get('candidate_ready') != ready or command.get('environment') != original['environment']
+            or command.get('argv') != original['failure']['argv'] or command.get('cwd') != original['failure']['cwd']
+            or command.get('restoration') != candidates.store.get(rid, key + '/restore')
+            or command['restoration'].get('phase') != 'completed'):
+        raise StateConflict('Generator command differs from its one declared recheck operation')
+    completed = candidates.store.get(rid, key + '/completion')
+    if completed is not None:
+        original_command = {name: item for name, item in command.items() if name not in {
+            'cleanup', 'failure', 'candidate', 'candidate_after', 'receipt'}}
+        original_command['phase'] = 'launch_reserved'
+        validate_completion(candidates, rid, key, original_command, completed)
+        return completed['phase']
+    if command['phase'] in {'preparing', 'reserved', 'launch_reserved'}:
+        if candidates.record(ref) != ready:
+            raise StateConflict('Generator command candidate changed')
+        actual = collect(Path(ref.source), sensitive_paths=ready['spec']['sensitive_paths'], placeholders=ready['placeholders'],
+                         expected_root=[*ref.directory_identity, ref.directory_mode])
+        output = next(iter(value['output_preimages']))
+        source = {name: entry for name, entry in actual.items() if name != output}
+        if _shape(source) != _shape(before.entries):
+            raise StateConflict('Generator command source changed beyond its one output')
+        if command['phase'] != 'preparing' and output not in actual:
+            raise StateConflict('Generator command lost its owned output placeholder')
+        return command['phase']
+    raise StateConflict('Generator command result is unknown; never replay it')
+
+
+def before_command(store, argv, work):
+    import os
+    from pathlib import Path
+
+    from .candidate_workspace import CandidateWorkspace, current_execution, generation_outputs
+    from .safe_files import directory_fd
+    binding = current_execution()
+    if binding is None:
+        return
+    candidates = CandidateWorkspace(store, None)
+    data = candidates.record(binding.candidate)
+    key = data.get('generator_recheck')
+    if not key:
+        return
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        value = store.checkpoint_get_db(db, binding.candidate.run, key)
+        require(store, db, binding.candidate.run, value['binding'],
+                store.checkpoint_get_db(db, binding.candidate.run, value['binding']['owner']))
+        command = store.checkpoint_get_db(db, binding.candidate.run, key + '/command')
+        if (_command_scope.get() != (str(store.root), binding.candidate.run, key)
+                or command.get('phase') != 'reserved' or list(argv) != command['argv'] or str(work) != command['cwd']
+                or binding.model_dump() != command['execution']
+                or list(generation_outputs()) != [Path(binding.candidate.source) / name for name in command['intent']['outputs']]):
+            raise StateConflict('Generator recheck may launch only its one exact reserved command')
+        output = Path(binding.candidate.source) / command['intent']['outputs'][0]
+        with directory_fd(output.parent) as parent:
+            if _identity(os.stat(output.name, dir_fd=parent, follow_symlinks=False)) != command['placeholder']:
+                raise StateConflict('Generator owned placeholder changed before native launch')
+        store._put(db, binding.candidate.run, key + '/command', {**command, 'phase': 'launch_reserved'})
+
+
+async def run_generator(engine, rid, task, base, plan, saved):
+    import os
+    from pathlib import Path
+
+    from .candidate_environment_failure import retain_lock_failure
+    from .candidate_workspace import derivation_scope
+    from .environment import Environment
+    from .errors import EnvironmentCommandError
+    from .node_inputs import lock_inputs
+    from .safe_files import directory_fd
+    key, value = reserve(engine, rid, task, base, plan, saved)
+    store, candidates = engine.store, engine.authoring.candidates
+    existing = store.get(rid, key + '/command')
+    if existing is not None:
+        if store.get(rid, key + '/completion') is not None:
+            return publish_command(candidates, rid, key)
+        raise StateConflict('Generator command launch/result is unknown; do not retry')
+    key, restoration = restore_outputs(engine, rid, task, base, plan, saved)
+    ref = CandidateRef.model_validate(value['candidate'])
+    original = value['binding']['capture_record']['input']
+    raw = original['environment']
+    environment = Environment(Path(raw['prefix']), raw['fingerprint'], raw['resolution'], raw['candidate_source'])
+    if not engine.environments.valid(environment.prefix, environment.fingerprint):
+        raise StateConflict('Generator recheck runtime changed before its new command')
+    intent = {**original['intent'], 'inspection_episode': key}
+    intent_ref = candidates.artifacts.put(intent, 'candidate_derivation_intent')
+    ready = {name: item for name, item in value['candidate_record'].items() if name not in {'pending_derivation', 'failed_derivation'}}
+    ready.update(generator_recheck=key, pending_derivation=intent,
+                 derivation_intents=[*ready.get('derivation_intents', []), intent_ref])
+    command = {'version': 1, 'phase': 'preparing', 'input': input_hash(value), 'restoration': restoration,
+        'intent': intent, 'intent_ref': intent_ref, 'candidate_ready': ready, 'environment': raw,
+        'argv': original['failure']['argv'], 'cwd': original['failure']['cwd']}
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+        if store.checkpoint_get_db(db, rid, key + '/command') is not None:
+            raise StateConflict('Generator command already has a reservation')
+        store._put(db, rid, key + '/command', command)
+        store._put(db, rid, candidates._key(ref.id), ready)
+    token = _command_scope.set((str(store.root), rid, key))
+    completion = {}
+    try:
+        binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())
+        output = Path(ref.source) / intent['outputs'][0]
+        with directory_fd(output.parent) as parent:
+            fd = os.open(output.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)
+            try:
+                os.fchmod(fd, 0o644)
+                os.fsync(fd)
+                placeholder = _identity(os.fstat(fd))
+            finally:
+                os.close(fd)
+            os.fsync(parent)
+            with store.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+                if (store.checkpoint_get_db(db, rid, key + '/command') != command
+                        or _identity(os.stat(output.name, dir_fd=parent, follow_symlinks=False)) != placeholder):
+                    raise StateConflict('Generator placeholder changed before command reservation')
+                command = {**command, 'phase': 'reserved', 'execution': binding.model_dump(), 'placeholder': placeholder}
+                store._put(db, rid, key + '/command', command)
+        try:
+            with derivation_scope(binding, candidates, intent), engine.resources.temporary('candidate-recheck-lock') as scratch:
+                await engine.environments._npm_command(command['argv'], Path(command['cwd']), environment.variables(scratch),
+                    [output, scratch], [environment.prefix], environment, completion=completion)
+        except EnvironmentCommandError as exc:
+            if (exc.evidence.get('outcome') != 'nonzero_exit' or exc.evidence.get('capture_status') != 'complete'
+                    or completion.get('status') != 'cleaned'):
+                raise
+            observation = {'phase': 'failed', 'cleanup': completion,
+                'failure': {'code': exc.code, 'message': str(exc), 'evidence': exc.evidence}}
+            retain_command_observation(candidates, rid, key, command, observation)
+            retain_lock_failure(candidates, ref, intent, exc.evidence, completion, environment)
+        else:
+            retain_command_observation(candidates, rid, key, command,
+                                       {'phase': 'succeeded', 'cleanup': completion})
+            lock_inputs(Path(command['cwd']), output)
+            updated, receipt = candidates.finish_derivation(ref, intent, cleanup=completion)
+            # The typed publication below binds this exact receipt, not a new
+            # source observation. Formal precheck/acceptance remain blocked.
+            completed = store.get(rid, key + '/completion')
+            if completed['candidate'] != updated.model_dump() or completed['receipt'] != receipt:
+                raise StateConflict('Generator derivation returned another completion')
+        return publish_command(candidates, rid, key)
+    finally:
+        _command_scope.reset(token)
+
+
+def retain_command_observation(candidates, rid, key, command, observation):
+    """Retain actual command facts even if authority drift prevents publication."""
+    store = candidates.store
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if (store.checkpoint_get_db(db, rid, key + '/command') != {**command, 'phase': 'launch_reserved'}
+                or store.checkpoint_get_db(db, rid, key + '/observation') is not None):
+            raise StateConflict('Command observation producer changed; retain native logs')
+        store._put(db, rid, key + '/observation', observation)
+
+
+def publication_input(candidates, db, ref, before):
+    store, rid = candidates.store, ref.run
+    key = before['generator_recheck']
+    value = store.checkpoint_get_db(db, rid, key)
+    _require_controls(store, db, rid, value['binding'],
+                      store.checkpoint_get_db(db, rid, value['binding']['owner']))
+    command = store.checkpoint_get_db(db, rid, key + '/command')
+    if (command.get('phase') != 'launch_reserved' or command.get('candidate_ready') != before
+            or store.checkpoint_get_db(db, rid, candidates._key(ref.id)) != before
+            or store.checkpoint_get_db(db, rid, key + '/completion') is not None):
+        raise StateConflict('Generator result lost its exact candidate/command preimage')
+    command_scene(candidates, rid, key, value, command,
+                  SourceSeal.model_validate(candidates.artifacts.json(ref.seal)))
+    return key, command, store.checkpoint_get_db(db, rid, key + '/observation')
+
+
+def completed_candidate(candidates, command, completed):
+    """Only the owned capture or derivation can change the frozen candidate."""
+    from copy import deepcopy
+
+    from .candidate_workspace import DerivationReceipt
+    ready = deepcopy(command['candidate_ready'])
+    if completed['phase'] == 'failed':
+        ready['failed_derivation'] = completed['failure']['evidence']['candidate_failed_generator']
+        return ready
+    receipt = DerivationReceipt.model_validate(candidates.artifacts.json(completed['receipt']))
+    original = CandidateRef.model_validate(ready['ref'])
+    updated = original.model_copy(update={'seal': receipt.output_seal})
+    if (receipt.candidate != original.id or receipt.input_seal != original.seal
+            or receipt.intent != command['intent_ref'] or receipt.cleanup != completed['cleanup']
+            or receipt.generator != command['intent']['generator']
+            or receipt.generator_version != command['intent']['generator_version']
+            or receipt.outputs != command['intent']['outputs'] or receipt.runtime_artifacts
+            or completed['candidate'] != updated.model_dump()):
+        raise StateConflict('Generator completion has another derivation receipt')
+    ready.update(ref=updated.model_dump(), seals=[*ready['seals'], receipt.output_seal],
+                 derivations=[*ready['derivations'], completed['receipt']], status='AUTHOR_SEALED')
+    ready.pop('pending_derivation')
+    ready.pop('execution_gate', None)
+    ready.pop('gates', None)
+    if ready.get('protection_request') is not None:
+        ready.setdefault('protection_history', []).append({
+            'request': ready.pop('protection_request'), 'observation': ready.pop('protection_observation', None)})
+    return ready
+
+
+def validate_completion(candidates, rid, key, command, completed):
+    from .candidate_environment_failure import require_failure
+    observation = candidates.store.get(rid, key + '/observation')
+    if (not isinstance(observation, dict) or completed.get('phase') not in {'failed', 'succeeded'}
+            or completed.get('command') != digest({**command, 'phase': 'launch_reserved'})
+            or completed.get('observation') != observation or completed.get('phase') != observation.get('phase')
+            or completed.get('cleanup') != observation.get('cleanup')):
+        raise StateConflict('Generator completion lost its returned command observation')
+    expected = completed_candidate(candidates, command, completed)
+    ref = CandidateRef.model_validate(expected['ref'])
+    if candidates.record(ref) != expected or completed.get('candidate_after') != expected:
+        raise StateConflict('Generator completion changed spec/writer/source or another candidate field')
+    if completed['phase'] == 'failed':
+        marker = expected['failed_derivation']
+        receipt = require_failure(candidates, ref, marker['key'])
+        if (receipt['input']['candidate_record'] != command['candidate_ready']
+                or receipt['input']['failure'] != observation['failure']['evidence']
+                or receipt['input']['cleanup'] != completed['cleanup']):
+            raise StateConflict('Generator failure completion substituted the command observation')
+    else:
+        seal = candidates.verify_seal(ref, ref.seal)
+        old = SourceSeal.model_validate(candidates.artifacts.json(command['candidate_ready']['ref']['seal']))
+        from .candidate_workspace import delta
+        receipt = candidates.artifacts.json(completed['receipt'])
+        if (seal.predecessor != command['intent']['input_seal'] or seal.author_delta != old.author_delta
+                or seal.cleanup != completed['cleanup'] or seal.delta != delta(expected['baseline']['accepted_entries'], seal.entries)
+                or receipt['delta'] != delta(old.entries, seal.entries)):
+            raise StateConflict('Generator seal lost its exact source derivation')
+
+
+def commit_completion(candidates, db, ref, before, after, *, receipt=None, marker=None):
+    key, command, observation = publication_input(candidates, db, ref, before)
+    phase = 'failed' if marker is not None else 'succeeded'
+    if not observation or observation['phase'] != phase:
+        raise StateConflict('Generator completion lacks its durable returned observation')
+    completed = {'phase': phase, 'command': digest(command), 'observation': observation,
+                 'cleanup': observation['cleanup'], 'candidate_after': after}
+    if marker is not None:
+        completed['failure'] = {**observation['failure'], 'evidence': {
+            **observation['failure']['evidence'], 'candidate_failed_generator': marker}}
+    else:
+        completed.update(candidate=after['ref'], receipt=receipt)
+    if after != completed_candidate(candidates, command, completed):
+        raise StateConflict('Generator attempted an unowned candidate postimage')
+    candidates.store._put(db, ref.run, key + '/completion', completed)
+
+
+def publish_command(candidates, rid, key):
+    store = candidates.store
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        value = store.checkpoint_get_db(db, rid, key)
+        require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+        command = store.checkpoint_get_db(db, rid, key + '/command')
+        completed = store.checkpoint_get_db(db, rid, key + '/completion')
+        original = {name: item for name, item in command.items() if name not in {
+            'cleanup', 'failure', 'candidate', 'candidate_after', 'receipt'}}
+        original['phase'] = 'launch_reserved'
+        validate_completion(candidates, rid, key, original, completed)
+        result = {**original, **{name: item for name, item in completed.items() if name not in {'command', 'observation'}}}
+        if command not in (original, result):
+            raise StateConflict('Generator result publication producer changed')
+        store._put(db, rid, key + '/command', result)
+    return key, result
 
 
 def _identity(info):
