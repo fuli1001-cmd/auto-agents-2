@@ -14,17 +14,18 @@ from auto_agents_2.workspace import git
 @pytest.mark.parametrize("status", ["unknown", "satisfied"])
 async def test_missing_internal_coverage_evidence_returns_to_clarification_without_user_input(tmp_path, status):
     class Agent(ApprovingAgent):
-        async def invoke(self, stage, context, *args, **kwargs):
-            result = await super().invoke(stage, context, *args, **kwargs)
+        async def _respond(self, stage, context, *args, **kwargs):
+            result = await super()._respond(stage, context, *args, **kwargs)
             if stage == "clarify":
                 result.coverage[0].status = status
                 result.coverage[0].evidence_paths = ["calc.py"]
                 result.verification = []
             return result
-    workflow, rid = pending_run(tmp_path, Agent())
-    (workflow.project / "calc.py").write_text("def add(a, b): return a + b\n")
-    git(workflow.project, "add", "calc.py")
-    git(workflow.project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "existing behaviour")
+    def initial_source(project):
+        (project / "calc.py").write_text("def add(a, b): return a + b\n")
+        git(project, "add", "calc.py")
+        git(project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "existing behaviour")
+    workflow, rid = pending_run(tmp_path, Agent(), initial_source=initial_source)
     with pytest.raises(Replan) as caught:
         await workflow._execute(rid)
     assert caught.value.stage == "clarify"
@@ -62,10 +63,10 @@ async def test_old_evidence_answer_remains_input_not_an_action_authorization(tmp
 
 async def test_empty_acceptance_is_a_proposal_correction_not_an_internal_error(tmp_path):
     class Agent(CodingAgent):
-        async def invoke(self, stage, *args, **kwargs):
+        async def _respond(self, stage, *args, **kwargs):
             if stage == "clarify":
                 return IntakeResult(summary="incomplete", document="Missing acceptance")
-            return await super().invoke(stage, *args, **kwargs)
+            return await super()._respond(stage, *args, **kwargs)
     workflow, rid = pending_run(tmp_path, Agent())
     with pytest.raises(Replan, match="acceptance criteria"):
         await workflow._execute(rid)
@@ -75,10 +76,10 @@ async def test_empty_acceptance_is_a_proposal_correction_not_an_internal_error(t
 
 async def test_clarification_batch_exhaustion_preserves_feedback_for_recovery(tmp_path):
     class Agent(CodingAgent):
-        async def invoke(self, stage, *args, **kwargs):
+        async def _respond(self, stage, *args, **kwargs):
             if stage == "coverage_review":
                 return authority_review(args[0], approved=False, summary="Preserve the requested acceptance criteria")
-            return await super().invoke(stage, *args, **kwargs)
+            return await super()._respond(stage, *args, **kwargs)
     workflow, rid = pending_run(tmp_path, Agent())
     with pytest.raises(Replan, match="batch ended"):
         await workflow._execute(rid)
@@ -89,13 +90,13 @@ async def test_clarification_batch_exhaustion_preserves_feedback_for_recovery(tm
 async def test_readme_rejection_retries_documentation_without_replanning_accepted_implementation(tmp_path):
     class Agent(CodingAgent):
         documents = 0
-        async def invoke(self, stage, context, *args, **kwargs):
+        async def _respond(self, stage, context, *args, **kwargs):
             if stage == "readme":
                 self.documents += 1
                 if self.documents == 1:
                     return DocumentResult(summary="invalid", document="documentation", files=[
                         Change(path="docs/aa2/design.md", content="unauthorized rewrite")])
-            return await super().invoke(stage, context, *args, **kwargs)
+            return await super()._respond(stage, context, *args, **kwargs)
     agent = Agent()
     project = tmp_path / "project"
     project.mkdir()
@@ -109,6 +110,18 @@ async def test_readme_rejection_retries_documentation_without_replanning_accepte
     assert workflow.store.get(result["id"], "rounds/T1")["round"] == 1
     archived = workflow.store.get(result["id"], "recovery/gate-history/0")["checkpoints"]
     assert "candidate/readme" in archived and "plan" not in archived and "develop/done" not in archived
+    from pathlib import Path
+
+    from auto_agents_2.candidate_workspace import CandidateRef
+    rejected = archived["candidate/readme"]
+    ref = CandidateRef.model_validate(rejected["candidate"])
+    assert rejected["output_protocol"] == "workspace-files-v1" and rejected["phase"] == "rejected"
+    assert "design.md" in rejected["precheck_error"]
+    assert Path(ref.source, "docs/aa2/design.md").read_text() == "unauthorized rewrite"
+    data = workflow.authoring.candidates.record(ref)
+    assert data["cleanup"]["status"] == "cleaned" and not data.get("execution_gate")
+    assert workflow.store.get(result["id"], "candidate-environment/" + ref.id) is None
+    workflow.authoring.candidates.verify_seal(ref, ref.seal)
     assert "unauthorized rewrite" not in (project / "docs/aa2/design.md").read_text()
 
 

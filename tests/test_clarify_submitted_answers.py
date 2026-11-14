@@ -17,7 +17,7 @@ class ReachedCoverage(Exception):
 @pytest.mark.parametrize("answer_key", ["prototype-feedback", "design/0", "clarify/9/0"])
 async def test_replanned_clarify_and_coverage_receive_complete_bound_answers(tmp_path, answer_key):
     class Agent(CodingAgent):
-        async def invoke(self, stage, context, *args, **kwargs):
+        async def _respond(self, stage, context, *args, **kwargs):
             if stage in {"clarify", "coverage_review"}:
                 assert context["submitted_answers"] == expected
                 assert context["submitted_answers"][0]["prompt"] == "Original question"
@@ -27,7 +27,7 @@ async def test_replanned_clarify_and_coverage_receive_complete_bound_answers(tmp
                 source = context["controller_review_basis"]["sources"]["answer:" + original["id"]]
                 assert source["text"] == answer
                 raise ReachedCoverage()
-            return await super().invoke(stage, context, *args, **kwargs)
+            return await super()._respond(stage, context, *args, **kwargs)
 
     workflow, rid = pending_run(tmp_path, Agent())
     answer = "Use the new creation flow.\nKeep the existing verification gates.\n" + "Full detail. " * 1200
@@ -95,12 +95,12 @@ def test_presentation_preserves_full_answer_and_binding_over_inline_limit(tmp_pa
 
 async def test_new_answer_invalidates_cached_clarify_without_resetting_usage(tmp_path):
     class Agent(CodingAgent):
-        async def invoke(self, stage, context, *args, **kwargs):
+        async def _respond(self, stage, context, *args, **kwargs):
             if stage == "clarify":
                 seen.append(copy.deepcopy(context["submitted_answers"]))
             if stage == "coverage_review":
                 raise ReachedCoverage()
-            return await super().invoke(stage, context, *args, **kwargs)
+            return await super()._respond(stage, context, *args, **kwargs)
 
     workflow, rid = pending_run(tmp_path, Agent())
     workflow.store.checkpoint(rid, "proposal-recovery/count/proposal/retained", 3)

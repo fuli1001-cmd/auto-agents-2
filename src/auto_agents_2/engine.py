@@ -3499,7 +3499,9 @@ class WorkflowEngine:
                 raise
             except AA2Error as exc:
                 PlanReviewRecovery(self).route(rid, work, document.model_dump(), review, upstream_context=review_context)
-                raise Replan("plan", str(exc) + "\n" + review.summary) from exc
+                details = "".join(f"\n\n[{finding.severity}] {finding.location}\n{finding.description}"
+                                  f"\n证据：{finding.evidence}\n修复要求：{finding.resolution}" for finding in review.findings)
+                raise Replan("plan", str(exc) + "\n" + review.summary + details) from exc
             authority_updates = self.authority.acceptance(rid, "plan", document.model_dump(), review)
             admission = admission_record(document, review, review_context)
             review_ref = self.artifacts.put(review.model_dump(), "review")

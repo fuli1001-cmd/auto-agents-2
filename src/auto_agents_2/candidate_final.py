@@ -5,6 +5,7 @@ from pathlib import Path
 from . import candidate_exports
 from .candidate_workspace import CandidateRef, CandidateSpec, execution_scope, source_identity_scope
 from .environment import Environment
+from .errors import PolicyViolation
 from .faults import StateConflict
 from .models import DocumentMetadata, ImplementationMetadata
 from .profiles import ProjectProfile
@@ -109,7 +110,6 @@ class CandidateFinal:
                 **({"parent": CandidateRef.model_validate(pending["parent"]),
                     **({"initialization": pending["merge"]} if pending.get("merge") else {})}
                    if pending.get("parent") else {}))
-            self.candidates.document(outcome.candidate_ref, "README.md")
             pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=outcome.metadata.model_dump(), phase="sealed")
             self.store.checkpoint(rid, self.key, pending)
         document = (ImplementationMetadata if pending["spec"]["purpose"] in {"delivery_repair", "final_task_repair", "final_task_recheck"}
@@ -126,7 +126,15 @@ class CandidateFinal:
             return pending, ref, self.environment(rid, pending)
         with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
             if data["status"] in {"AUTHOR_SEALED", "INITIALIZED"}:
-                self.candidates.precheck(ref)
+                try:
+                    self.candidates.precheck(ref)
+                except PolicyViolation as exc:
+                    if pending["spec"]["purpose"] != "documentation":
+                        raise
+                    pending.update(phase="rejected", precheck_error=str(exc))
+                    self.store.checkpoint(rid, self.key, pending)
+                    raise Replan("readme", str(exc)) from exc
+            self.candidates.document(ref, "README.md")
             if not pending.get("environment_completion"):
                 ref = self.static(rid, pending, "agent_instructions", "AGENTS.md",
                                   lambda work: self.engine._agent_instruction_text(work, plan))

@@ -16,13 +16,22 @@ async def stop_before_development(*args):
     raise ReachedDevelopment()
 
 
-def pending_run(tmp_path, agent):
+def pending_run(tmp_path, agent, *, initial_source=None, bind_baseline=True):
     requirements = tmp_path / "requirements.md"
     requirements.write_text("Add two numbers")
     project = tmp_path / "project"
     project.mkdir()
     workflow = engine(project, agent)
-    rid = workflow.store.admit(str(requirements), {})["id"]
+    if initial_source:
+        initial_source(project)
+    rid = workflow.store.admit(str(requirements), {}, original_project=project)["id"]
+    # These scenarios resume an already-admitted historical/staged run. Bind its
+    # real selected baseline before inserting old checkpoints; do not fabricate a
+    # new skill-policy admission or erase one to make the records look old.
+    if bind_baseline:
+        base = workflow.workspaces.committed_baseline(rid, "main")
+        workflow.store.checkpoint(rid, "baseline", base)
+        workflow.store.update(rid, target_branch="main")
     workflow._develop = stop_before_development
     return workflow, rid
 
@@ -30,7 +39,7 @@ def pending_run(tmp_path, agent):
 @pytest.mark.asyncio
 async def test_legacy_failure_feedback_does_not_hide_initial_origin_registration(tmp_path):
     class Agent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "plan":
                 assert context["task_origins"] == {}
                 assert context["task_budgets"] == {}
@@ -43,7 +52,7 @@ async def test_legacy_failure_feedback_does_not_hide_initial_origin_registration
                 assert proof["status"] == "passed" and proof["registration"] == "initial"
                 assert proof["prior_origins"] == {} and context["task_budgets"] == {}
                 assert fresh
-            result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
             if stage == "plan":
                 result.tasks[0].id = "T001"
                 result.tasks.append(result.tasks[0].model_copy(deep=True, update={"id": "T002", "depends_on": ["T001"]}))
@@ -71,7 +80,7 @@ async def test_replan_supplies_full_open_findings_and_current_budget_evidence(tm
     class Agent(CodingAgent):
         reviews = 0
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "plan" or operation == "plan-review":
                 assert context["task_origins"] == {"T1": "T1"}
                 assert context["task_budgets"] == {"T1": counters}
@@ -85,7 +94,7 @@ async def test_replan_supplies_full_open_findings_and_current_budget_evidence(tm
                 if self.reviews == 1:
                     return evidence_review(context, ReviewResult(
                         approved=False, summary="Plan needs correction", findings=[finding]))
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = Agent()
     workflow, rid = pending_run(tmp_path, agent)

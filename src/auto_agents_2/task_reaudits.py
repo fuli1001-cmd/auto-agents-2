@@ -14,11 +14,20 @@ from .util import digest
 from .workspace import git, path_allowed, tree_hash
 
 
+def _contracts(engine, rid, task, plan):
+    result = {"task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
+              "authority": digest(engine.authority.identity(rid))}
+    policy = engine.store.get(rid, "skills/policy")
+    if policy is not None:
+        result["task_skill_policy"] = policy["hash"]
+    return result
+
+
 def reserve(engine, rid, task, saved, integration):
     store, candidates = engine.store, engine.authoring.candidates
     plan = parse_plan(store.get(rid, "plan"))
     sources = engine.authority.identity(rid)
-    contracts = {"task": digest(task.model_dump()), "plan": digest(plan.model_dump()), "authority": digest(sources)}
+    contracts = _contracts(engine, rid, task, plan)
     ref = CandidateRef.model_validate(saved["candidate"])
     data = candidates.execution_state(ref)
     if saved.get("candidate_reaudit_receipt"):
@@ -92,8 +101,7 @@ async def complete(engine, rid, task, saved, base, plan, context):
     environment_record = store.get(rid, "candidate-environment/" + ref.id)
     if (record.get("version") != 1 or record.get("consumer") != saved or record.get("base") != base
             or record.get("candidate_record") != data or record.get("authority_sources") != engine.authority.identity(rid)
-            or record.get("contracts") != {"task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
-                "authority": digest(engine.authority.identity(rid))}
+            or record.get("contracts") != _contracts(engine, rid, task, plan)
             or record.get("state") != store.get(rid, "task_state/" + task.id)
             or record.get("rounds") != store.get(rid, "rounds/" + (task.origin_id or task.id))
             or record.get("environment") != environment_record or not environment_record
@@ -159,9 +167,7 @@ def require_completed(engine, rid, task, saved, *, base=None):
             or record.get("previous", {}).get("candidate") != saved.get("candidate")
             or record.get("previous", {}).get("checks") != saved.get("checks")
             or record.get("contracts") != saved.get("contracts")
-            or record.get("contracts") != {"task": digest(task.model_dump()),
-                "plan": digest(parse_plan(engine.store.get(rid, "plan")).model_dump()),
-                "authority": digest(engine.authority.identity(rid))}
+            or record.get("contracts") != _contracts(engine, rid, task, parse_plan(engine.store.get(rid, "plan")))
             or base is not None and base != record.get("base")
             or not engine.authority.reusable(rid, saved.get("review", {}))):
         raise StateConflict("Completed candidate verdict reassessment lost its exact current evidence")

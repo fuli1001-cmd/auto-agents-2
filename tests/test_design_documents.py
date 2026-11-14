@@ -17,7 +17,7 @@ from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import Change, DocumentResult, Finding
 from auto_agents_2.planning import validate_plan
 from auto_agents_2.recovery import failure_summary
-from auto_agents_2.workspace import apply_prepared, git
+from auto_agents_2.workspace import apply_prepared, git, tree_hash
 
 
 def proposal():
@@ -37,7 +37,7 @@ class DesignAgent(Corrector):
                           "content": "# Existing architecture\nSee design-feature.md"}])
         self.reviews = []
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         if stage == "design" and not context.get("patch_repair"):
             return proposal()
         if context.get("review_kind") == "design":
@@ -50,15 +50,26 @@ class DesignAgent(Corrector):
         if stage == "plan":
             assert self.reviews == ["design/review"]
             assert "docs/aa2/design-feature.md" in context["project"]["inventory"]
-        return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
 
-async def test_design_files_corrected_applied_reviewed_and_visible_before_planning(tmp_path):
+async def test_design_files_corrected_applied_reviewed_and_visible_before_planning(tmp_path, monkeypatch):
     agent = DesignAgent()
-    workflow, rid = pending_run(tmp_path, agent)
-    baseline(workflow.project)
-    git(workflow.project, "add", "docs")
-    git(workflow.project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "architecture")
+    def initial_source(project):
+        baseline(project)
+        git(project, "add", "docs")
+        git(project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "architecture")
+    workflow, rid = pending_run(tmp_path, agent, initial_source=initial_source)
+    async def retained_proposal(run, work, context):
+        # Exact old persisted JSON/patch-repair continuation. A new direct author
+        # must not be made to emit a replacement body to recreate this fixture.
+        workflow.store.checkpoint(run, "candidate/design", {
+            "document": proposal().model_dump(), "proposal_source_hash": tree_hash(work)})
+        raise asyncio.CancelledError("Historical proposal persisted before preparation")
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow, "_candidate_design", retained_proposal)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow._execute(rid)
     with pytest.raises(ReachedDevelopment):
         await workflow._execute(rid)
     pending = workflow.store.get(rid, "candidate/design")
@@ -127,19 +138,19 @@ async def test_saved_design_review_reused_after_interruption(tmp_path, monkeypat
 
 async def test_saved_proposal_does_not_overwrite_edits_before_preparation(tmp_path, monkeypatch):
     workflow, rid = pending_run(tmp_path, CodingAgent())
-    original = DesignDocuments.prepare
-
-    async def interrupt(*args, **kwargs):
-        raise asyncio.CancelledError
-
-    monkeypatch.setattr(DesignDocuments, "prepare", interrupt)
-    with pytest.raises(asyncio.CancelledError):
-        await workflow._execute(rid)
+    async def retained_proposal(run, work, context):
+        workflow.store.checkpoint(run, "candidate/design", {"document": DocumentResult(
+            summary="Retained architecture", document="# Architecture").model_dump(),
+            "proposal_source_hash": tree_hash(work)})
+        raise asyncio.CancelledError("Historical proposal persisted before preparation")
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow, "_candidate_design", retained_proposal)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow._execute(rid)
     pending = workflow.store.get(rid, "candidate/design")
     assert pending["proposal_source_hash"] and "prepared" not in pending
     work = workflow.store.root / "worktrees" / rid / "integration"
     (work / "docs/aa2/design.md").write_text("user architecture edit")
-    monkeypatch.setattr(DesignDocuments, "prepare", original)
     with pytest.raises(StateConflict, match="after proposal generation"):
         await workflow._execute(rid)
     assert (work / "docs/aa2/design.md").read_text() == "user architecture edit"
@@ -159,12 +170,12 @@ async def test_design_cannot_write_other_gate_or_implementation_files(tmp_path, 
 
 async def test_design_review_rejection_blocks_planning_and_retains_candidate(tmp_path):
     class Rejecting(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if context.get("review_kind") == "design":
                 return authority_review(context, approved=False, summary="Missing interface", findings=[Finding(
                     severity="blocking", location="docs/aa2/design.md", description="Undefined data invariant",
                     evidence="No invariant", resolution="Specify the invariant before planning")])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     workflow, rid = pending_run(tmp_path, Rejecting())
     with pytest.raises(Replan, match="Specify the invariant") as exc:

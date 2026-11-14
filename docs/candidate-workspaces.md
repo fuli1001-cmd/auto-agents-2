@@ -931,3 +931,14 @@ persisted initialization, actual final fast-forward before its receipt, complete
 joint publication, and preserved source/answer drift. This closes the supported
 checks-only plan-transition path; author-requested recovery, other remaining
 compatibility paths and the broader release gates are not implied complete.
+
+Verdict-only task reassessment retains the run's frozen skill-policy hash in its
+contract at reservation, completion and later consumption. It cannot treat a
+changed policy as the old accepted source. Initial-plan rejection feedback retains
+the full findings, evidence and required corrections. A completed documentation
+author's candidate/metadata is saved before required-document validation; an actual
+scope rejection is archived through the existing documentation replan path before
+any formal environment or command execution. The rejected files remain in their
+sealed candidate and cannot leak into integration or reset accepted task budgets.
+Historical design/patch-repair tests use genuinely persisted old operations; they
+do not create a new JSON author to emulate the former main flow.

@@ -268,7 +268,7 @@ async def test_controller_review_questions_reach_design_review_without_asking_us
             return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = Agent()
-    workflow, rid = pending_run(tmp_path, agent)
+    workflow, rid = pending_run(tmp_path, agent, bind_baseline=False)
     work = workflow.project
     if historical:
         await reviewed(workflow, rid, work)
@@ -278,6 +278,10 @@ async def test_controller_review_questions_reach_design_review_without_asking_us
         (work / "docs/aa2").mkdir(parents=True)
         (work / "docs/aa2/design.md").write_text("# Current architecture")
     commit(work)
+    # The historical architecture setup precedes this run's selected baseline.
+    # No new skill admission or prior approval is fabricated here.
+    workflow.store.checkpoint(rid, "baseline", workflow.workspaces.committed_baseline(rid, "main"))
+    workflow.store.update(rid, target_branch="main")
     with pytest.raises(ReachedDevelopment):
         await workflow._execute(rid)
     assert agent.refreshes == 1 and agent.reviewed and not workflow.store.pending(rid)

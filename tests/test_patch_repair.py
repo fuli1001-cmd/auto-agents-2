@@ -25,9 +25,9 @@ class Corrector(CodingAgent):
         self.responses = list(responses)
         self.repairs = []
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         if not context.get("patch_repair"):
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
         assert schema is ReplacementCorrection and fresh
         self.repairs.append((stage, context, operation))
         result = self.responses.pop(0)

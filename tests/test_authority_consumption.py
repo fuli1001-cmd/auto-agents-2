@@ -297,7 +297,8 @@ def test_prepared_protected_patch_requires_exact_reviewed_content_and_current_pa
 
 
 @pytest.mark.asyncio
-async def test_completed_task_is_reverified_without_another_implementation_round(tmp_path, monkeypatch):
+@pytest.mark.parametrize("policy_drift", [False, True])
+async def test_completed_task_is_reverified_without_another_implementation_round(tmp_path, monkeypatch, policy_drift):
     import asyncio
     project = tmp_path / "project"
     project.mkdir()
@@ -319,6 +320,21 @@ async def test_completed_task_is_reverified_without_another_implementation_round
     saved["review"].pop("authority")
     workflow.store.checkpoint(rid, "develop/task/T1", saved)
     calls = len(workflow.agent.views)
+    if policy_drift:
+        from auto_agents_2.models import parse_plan
+        policy = workflow.store.get(rid, "skills/policy")
+        assert saved["contracts"]["task_skill_policy"] == policy["hash"]
+        changed = {**policy, "hash": "0" * 64}
+        workflow.store.checkpoint(rid, "skills/policy", changed)
+        task = parse_plan(workflow.store.get(rid, "plan")).tasks[0]
+        with pytest.raises(StateConflict):
+            workflow.authority.retain_task(rid, task, saved,
+                work=workflow.store.root / "worktrees" / rid / "integration")
+        assert workflow.store.get(rid, "develop/task/T1") == saved
+        assert workflow.store.get(rid, "rounds/T1") == counters
+        assert workflow.store.get(rid, "skills/policy") == changed
+        assert len(workflow.agent.views) == calls
+        return
     result = await workflow.start(run_id=rid)
     assert result["status"] == "SUCCEEDED"
     assert workflow.store.get(rid, "rounds/T1") == counters
