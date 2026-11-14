@@ -1083,5 +1083,14 @@ preparation and final input checks, immediately before its single launch; it
 cannot fall back to another provider or repeat an unknown launch. Controlled
 transport tests stop before provider launch or inject terminal bytes solely to
 test rejection, and provide no native qualification or live smoke evidence.
-Authorized repair initialization and full acceptance after this failure remain
-unfinished integration work.
+An existing scoped repair permit can prepare a private input tree from the exact
+pre-generator seal. The original failed directory and partial lock remain intact;
+the new input restores only the reserved output's absent preimage. Preparation
+does not change the shared index, HEAD or refs. Unknown preparation is not
+repeated. Candidate materialization consumes the complete entries and root mode,
+including directory metadata that Git cannot represent, then checks the full
+postimage. Revision and generated paths must match the frozen contract. This
+does not relax the normal precheck rejection of independent empty directories.
+Writer reservation and full acceptance after this failure remain unfinished
+integration work; both task entry and writer issuance block before consuming a
+new round until that explicit handoff exists.

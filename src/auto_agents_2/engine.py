@@ -3662,6 +3662,8 @@ class WorkflowEngine:
         candidates = self.authoring.candidates
         key = "develop/task/" + task.id
         saved = self.store.get(rid, key, {})
+        if saved.get('candidate_environment_failure') and saved.get('phase') in {'rejected', 'reverify'}:
+            raise StateConflict('Failed generator continuation requires its explicit input and author reservation; no new round or installer was started')
         state_key = "task_state/" + task.id
         state = self.store.get(rid, state_key, {"version": 1, "revision": 1,
             "implementation": "pending", "evidence": "absent"})

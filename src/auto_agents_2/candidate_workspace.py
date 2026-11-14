@@ -399,6 +399,48 @@ def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_p
     return entries
 
 
+def materialize_directory_metadata(source, entries, root_contract, root_mode):
+    """Restore verified directory metadata on a newly owned input, using one root fd."""
+    directories = [(canonical(name), row) for name, row in entries.items() if row['kind'] == 'directory']
+    with directory_fd(source) as root:
+        info = os.fstat(root)
+        if [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)] != root_contract:
+            raise StateConflict('Repair input root changed before materialization')
+        @contextmanager
+        def opened(name, create=False):
+            fd = os.dup(root)
+            try:
+                for part in PurePosixPath(name).parts:
+                    if create:
+                        try:
+                            os.mkdir(part, 0o755, dir_fd=fd)
+                        except FileExistsError:
+                            pass
+                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                yield fd
+            finally:
+                os.close(fd)
+        identities = {}
+        for name, _ in sorted(directories, key=lambda row: len(PurePosixPath(row[0]).parts)):
+            with opened(name, create=True) as directory:
+                info = os.fstat(directory)
+                identities[name] = [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)]
+        for name, entry in sorted(directories, key=lambda row: -len(PurePosixPath(row[0]).parts)):
+            with opened(name) as directory:
+                info = os.fstat(directory)
+                if [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)] != identities[name]:
+                    raise StateConflict('Repair input directory changed during materialization')
+                os.fchmod(directory, entry['mode'])
+                os.fsync(directory)
+        os.fchmod(root, root_mode)
+        os.fsync(root)
+        if directory_identity(source) != root_contract[:2]:
+            raise StateConflict('Repair input root was replaced during materialization')
+        root_contract[2] = root_mode
+
+
 class CandidateWorkspace:
     def __init__(self, store, resources):
         self.store, self.resources = store, resources
@@ -443,6 +485,11 @@ class CandidateWorkspace:
 
     def require_initialization(self, spec, commit, parent, initialization):
         """Validate the owned merge before reserving another writer or its budget."""
+        if initialization.get('kind') == 'failed_generator_repair_input':
+            if parent is not None:
+                raise StateConflict('A failed generator input cannot substitute a normal successful parent seal')
+            from .candidate_environment_repair import require_initialization
+            return require_initialization(self, spec, commit, initialization)
         if initialization.get("kind") == "legacy_source_initialization":
             if parent is not None:
                 raise StateConflict("Historical input cannot substitute a new-protocol parent")
@@ -651,8 +698,14 @@ class CandidateWorkspace:
                     target.chmod(entry["mode"])
                 else:
                     raise PolicyViolation("Parent candidate contains unsupported entries; preserve it")
+        if initialization is not None and initialization.get('kind') == 'failed_generator_repair_input':
+            materialize_directory_metadata(source, initialization['entries'], root_contract, initialization['root_mode'])
         initial_entries = collect(source, self.artifacts, sensitive_paths=spec.sensitive_paths, placeholders=[".git"],
                                   expected_root=root_contract)
+        if initialization is not None and initialization.get('kind') == 'failed_generator_repair_input':
+            if _shape(initial_entries) != _shape(initialization['entries']):
+                raise StateConflict('Repair input differs from its complete recorded entries')
+            self.require_initialization(spec, commit, parent, initialization)
         if initialization is not None and initialization.get("kind") == "legacy_source_initialization":
             captured = self.artifacts.json(initialization["observation"])
             expected = initialization["entries"] if initialization.get("version") == 2 else captured["entries"]
@@ -716,6 +769,12 @@ class CandidateWorkspace:
 
     def begin_write(self, ref, *, attempt):
         data = self.record(ref)
+        if data.get('initialization'):
+            initialization = self.artifacts.json(data['initialization'])
+            if initialization.get('kind') == 'failed_generator_repair_input':
+                from .candidate_environment_repair import require_initialization
+                require_initialization(self, CandidateSpec.model_validate(data['spec']), data['baseline']['commit'],
+                    {**initialization, 'receipt': data['initialization']}, writing=True)
         if data.get("inspection_owner"):
             raise StateConflict("A same-source inspection cannot issue a new author lease")
         if data["spec"]["purpose"] == "final_task_repair":
