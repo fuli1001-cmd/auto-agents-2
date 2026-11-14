@@ -1205,8 +1205,11 @@ capture-receipt hashes remain readable through exact old/new fact encodings;
 exclusions merge and deduplicate their operations without rewriting old records.
 Stopped selections and cached diagnosis bases retain that equivalence. A frozen
 same-source handoff can link the previous encoding only when complete source and
-canonical facts still agree. A new receipt or expanded citation list alone cannot
-fund another attempt; changed actual logs, source or contracts remain distinct. Recognized repeated failures and the
+canonical facts still agree. Canonical command facts include exit code, argv,
+cwd, outcome and classification as well as runtime and actual log content;
+historical receipt aliases must match those archived facts. A new receipt or
+expanded citation list alone cannot fund another attempt; changed command
+results, actual logs, source or contracts remain distinct. Recognized repeated failures and the
 successful environment/protection/acceptance continuation remain incomplete.
 
 Historical commit-only successors have a distinct readonly input reservation.

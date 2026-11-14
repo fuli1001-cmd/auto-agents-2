@@ -12,6 +12,7 @@ from .util import digest
 from .workspace import tree_hash
 
 NO_PROGRESS_LIMIT = 2
+COMMAND_FACTS = ("exit_code", "argv", "cwd", "outcome", "classification")
 
 
 class RecoveryProgress:
@@ -47,6 +48,7 @@ class RecoveryProgress:
                 # A new owned command/capture receipt is provenance, not changed
                 # diagnostic text. Source is bound separately in this basis.
                 refs = [ref for ref in refs if ref.get('kind') in LOG_KINDS]
+                facts['installation_command'] = {name: detail.get(name) for name in COMMAND_FACTS}
             facts['installation_diagnostics'] = {
                 'logs': sorted({ref['hash'] for ref in refs}),
                 'runtime_identity': detail.get('runtime_identity'),
@@ -77,7 +79,26 @@ class RecoveryProgress:
             _retained_metadata_wire=metadata, _retained_capture_wire=capture)
             for metadata, capture in ((False, False), (False, True), (True, False), (True, True))))
 
+    def require_typed_command_history(self, context):
+        """Old receipt-keyed aliases are usable only with their exact command facts."""
+        detail = context['failure'].get('evidence', {}).get('environment_failure', {})
+        marker = detail.get('candidate_failed_generator') or detail.get('candidate_failed_installation')
+        if not marker:
+            return
+        try:
+            receipt = self.engine.artifacts.json(marker['receipt'])
+            original = receipt['input']['failure']
+            valid = (receipt.get('kind') in {'failed_generator', 'failed_npm_ci'}
+                and type(original.get('exit_code')) is int
+                and all(name in original and name in detail and original[name] == detail[name] for name in COMMAND_FACTS)
+                and original.get('runtime_identity') == detail.get('runtime_identity'))
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise StateConflict('Historical installation progress lost its archived command facts') from exc
+        if not valid:
+            raise StateConflict('Historical installation progress command facts differ from its capture')
+
     def retained_equivalent_bases(self, rid, context, source_hash, action):
+        self.require_typed_command_history(context)
         variants = self.equivalent_bases(context, source_hash, action)
         canonical = variants[0]
         failure = context['failure']
@@ -111,6 +132,7 @@ class RecoveryProgress:
             if not old_binding or old_binding.get('source_hash') != binding.get('source_hash'):
                 break  # A changed complete source is real new evidence.
             old_context = {**context, 'failure': previous}
+            self.require_typed_command_history(old_context)
             old_variants = self.equivalent_bases(old_context, source_hash, action)
             if old_variants[0] != canonical:
                 break  # Logs, obligations or the applicable materials changed.

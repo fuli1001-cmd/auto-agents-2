@@ -225,13 +225,22 @@ def test_candidate_capture_identity_is_not_new_installation_diagnostic_evidence(
     assert RecoveryProgress.basis(legacy, 'same-source', 'diagnose') != prior
 
 
+def typed_command_history(workflow, marker, *, exit_code=1):
+    detail = {'logs': [{'kind': 'dependency_log', 'hash': 'a' * 64}],
+              'runtime_identity': 'same-runtime', 'npm_debug': {'status': 'captured'},
+              'exit_code': exit_code, 'argv': ['/fixture/npm', 'ci'], 'cwd': '/fixture/source',
+              'outcome': 'nonzero_exit', 'classification': 'unknown'}
+    detail[marker] = {'receipt': workflow.artifacts.put({'version': 1,
+        'kind': 'failed_generator' if marker == 'candidate_failed_generator' else 'failed_npm_ci',
+        'input': {'failure': copy.deepcopy(detail)}}, 'retained_command_fixture')}
+    return detail
+
+
 @pytest.mark.parametrize('marker', ['candidate_failed_generator', 'candidate_failed_installation'])
 def test_existing_typed_capture_ledgers_and_stopped_selections_survive_upgrade(tmp_path, marker):
     workflow, rid, work, plan, failure = ready(tmp_path)
     guard = workflow.recovery_policy.progress
-    detail = {'logs': [{'kind': 'dependency_log', 'hash': 'a' * 64}],
-              marker: {'receipt': {'kind': 'failed_generator_observation', 'hash': 'b' * 64}},
-              'runtime_identity': 'same-runtime', 'npm_debug': {'status': 'captured'}}
+    detail = typed_command_history(workflow, marker)
     failure = failure.model_copy(update={'evidence': {**failure.evidence, 'environment_failure': detail}})
     context, source = guard.inputs(rid, failure, work, plan), tree_hash(work)
     old = guard.basis(context, source, 'diagnose', _retained_capture_wire=True)
@@ -272,12 +281,48 @@ def test_equivalent_progress_ledgers_reject_conflicting_same_operation(tmp_path)
     from auto_agents_2.faults import StateConflict
     workflow, rid, work, plan, failure = ready(tmp_path)
     guard = workflow.recovery_policy.progress
-    failure.evidence['environment_failure'] = {'logs': [{'kind': 'dependency_log', 'hash': 'a' * 64}],
-        'candidate_failed_generator': {'receipt': {'kind': 'failed_generator_observation', 'hash': 'b' * 64}}}
+    failure.evidence['environment_failure'] = typed_command_history(workflow, 'candidate_failed_generator')
     context, source = guard.inputs(rid, failure, work, plan), tree_hash(work)
     old = guard.basis(context, source, 'diagnose', _retained_capture_wire=True)
     current = guard.basis(context, source, 'diagnose')
     guard.record(rid, failure.origin_id, 'diagnose', old, 'same-operation', {'status': 'rejected'})
     guard.record(rid, failure.origin_id, 'diagnose', current, 'same-operation', {'status': 'different-observation'})
     with pytest.raises(StateConflict, match='disagree'):
+        guard.exclusions(rid, failure, work, plan)
+
+
+@pytest.mark.parametrize('field,replacement', [('exit_code', 2), ('argv', ['/fixture/npm', 'install']),
+    ('cwd', '/fixture/other-source'), ('outcome', 'timeout'), ('classification', 'declared_resolution')])
+def test_typed_progress_keeps_actual_command_facts_distinct(tmp_path, field, replacement):
+    workflow, rid, work, plan, failure = ready(tmp_path)
+    guard = workflow.recovery_policy.progress
+    failure.evidence['environment_failure'] = typed_command_history(workflow, 'candidate_failed_generator')
+    context, source = guard.inputs(rid, failure, work, plan), tree_hash(work)
+    basis = guard.basis(context, source, 'diagnose')
+    for operation in ('one', 'two'):
+        guard.record(rid, failure.origin_id, 'diagnose', basis, operation, {'status': 'completed_without_execution'})
+    assert 'diagnose' in guard.exclusions(rid, failure, work, plan)
+    changed = failure.model_copy(deep=True)
+    detail = changed.evidence['environment_failure']
+    detail[field] = replacement
+    # Exact new observation, same stdout/stderr/source. The command fact itself
+    # is different; no old operation may be counted as observing this result.
+    raw = workflow.artifacts.json(detail['candidate_failed_generator']['receipt'])
+    raw['input']['failure'][field] = replacement
+    detail['candidate_failed_generator']['receipt'] = workflow.artifacts.put(raw, 'retained_command_fixture')
+    assert guard.basis(guard.inputs(rid, changed, work, plan), source, 'diagnose') != basis
+    assert 'diagnose' not in guard.exclusions(rid, changed, work, plan)
+
+
+def test_old_capture_alias_rejects_changed_exit_with_original_receipt(tmp_path):
+    from auto_agents_2.faults import StateConflict
+    workflow, rid, work, plan, failure = ready(tmp_path)
+    guard = workflow.recovery_policy.progress
+    failure.evidence['environment_failure'] = typed_command_history(workflow, 'candidate_failed_generator')
+    context, source = guard.inputs(rid, failure, work, plan), tree_hash(work)
+    old = guard.basis(context, source, 'diagnose', _retained_capture_wire=True)
+    for operation in ('one', 'two'):
+        guard.record(rid, failure.origin_id, 'diagnose', old, operation, {'status': 'completed_without_execution'})
+    failure.evidence['environment_failure']['exit_code'] = 2
+    with pytest.raises(StateConflict, match='command facts'):
         guard.exclusions(rid, failure, work, plan)

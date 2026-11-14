@@ -121,3 +121,35 @@ async def test_upgrade_after_historical_first_diagnosis_preserves_progress(tmp_p
     # The shared production case executes real first diagnosis, real dispatched
     # recheck, second command, then requires exhaustion with unchanged counts.
     await test_actual_diagnosis_no_progress_limit_is_not_increased(tmp_path)
+
+
+async def test_actual_exit_change_does_not_merge_previous_same_source_progress(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from auto_agents_2.recovery import FailureRecord
+    from auto_agents_2.workspace import tree_hash
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch, variable_exit=True)
+    permit = engine.store.get(rid, saved['recovery_permit'])
+    previous = FailureRecord.model_validate(permit['authority_failure'])
+    guard = engine.recovery_policy.progress
+    source = tree_hash(Path(ref.source))
+    old_context = guard.inputs(rid, previous, Path(ref.source), plan)
+    old_variants = guard.equivalent_bases(old_context, source, 'diagnose')
+    command = engine.environments._command
+    async def exit_two(argv, work, env, *args, **kwargs):
+        return await command(argv, work, {**env, 'AA2_SYNTHETIC_EXIT': '2'}, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', exit_two)
+    with pytest.raises(HumanIntervention) as caught:
+        await engine._observed_task(rid, plan.tasks[0], base, plan, {})
+    assert caught.value.requirement.evidence['exit_code'] == 2
+    await engine._wait_prerequisite(rid, caught.value)
+    current = FailureRecord.model_validate(engine.store.get(rid, 'recovery/active')['failure'])
+    old, new = previous.evidence['environment_failure'], current.evidence['environment_failure']
+    assert old['exit_code'] == 1 and new['exit_code'] == 2
+    assert [r['hash'] for r in old['logs']] == [r['hash'] for r in new['logs']]
+    assert tree_hash(Path(ref.source)) == source
+    context = guard.inputs(rid, current, Path(ref.source), plan)
+    variants = guard.retained_equivalent_bases(rid, context, source, 'diagnose')
+    assert not set(old_variants) & set(variants)
+    assert engine.agent.implementations == 1 and engine.store.get(rid, 'rounds/T1')['round'] == 1
+    assert engine.store.get(rid, saved['recovery_permit'])['phase'] == 'completed'
