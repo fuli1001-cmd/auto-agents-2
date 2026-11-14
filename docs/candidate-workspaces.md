@@ -1054,3 +1054,17 @@ Current controller materialization of public plan and agent instructions writes
 0644 files, matching their candidate checkout representation. Existing 0600 plan
 documents still require the dedicated historical preimage receipt; strict Git
 handoff mode and user-change checks remain unchanged.
+
+A lock generator's complete nonzero exit and confirmed managed-process cleanup
+can retain a separate failed-source observation. Capture enumerates the actual
+directory, including ignored files, binary bytes and modes, and records changes
+outside the reserved output without attributing them to the generator. Each
+archived file is verified independently of the live directory. Missing or corrupt
+objects cannot be repaired by recapturing current files.
+
+The capture reservation precedes enumeration; an interrupted capture remains
+unknown and cannot rediscover a newer scene. This receipt leaves the original
+candidate reference, successful derivation chain and pending derivation unchanged.
+It grants no execution, installation retry or acceptance. Normal diagnosis and
+authorized repair continuation from this failed observation remain separate
+unfinished integration work.

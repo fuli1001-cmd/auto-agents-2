@@ -127,10 +127,18 @@ class EnvironmentManager:
         # A file mount grants exactly this output, not its parent source directory.
         # An empty placeholder is not a lock or resolver evidence.
         atomic_write(lock, b"", 0o644)
-        with derivation_scope(binding, candidates, intent), self.resources.temporary("candidate-lock") as scratch:
-            await self._npm_command([str(environment.prefix / "bin/npm"), "install", "--package-lock-only", "--ignore-scripts"],
-                work, environment.variables(scratch), [lock, scratch], [environment.prefix],
-                environment, completion=completion)
+        try:
+            with derivation_scope(binding, candidates, intent), self.resources.temporary("candidate-lock") as scratch:
+                await self._npm_command([str(environment.prefix / "bin/npm"), "install", "--package-lock-only", "--ignore-scripts"],
+                    work, environment.variables(scratch), [lock, scratch], [environment.prefix],
+                    environment, completion=completion)
+        except EnvironmentCommandError as exc:
+            if (exc.evidence.get("outcome") == "nonzero_exit" and exc.evidence.get("capture_status") == "complete"
+                    and completion.get("status") == "cleaned"):
+                from .candidate_environment_failure import retain_lock_failure
+                observation = retain_lock_failure(candidates, ref, intent, exc.evidence, completion, environment)
+                exc.evidence = {**exc.evidence, "candidate_failed_generator": observation}
+            raise
         from .node_inputs import lock_inputs
         lock_inputs(work, lock)
         return candidates.finish_derivation(ref, intent, cleanup=completion)
