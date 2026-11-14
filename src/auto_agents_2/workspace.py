@@ -322,19 +322,160 @@ class CandidateGit:
     only the admitted baseline membership. No execution source is copied.
     """
 
-    def __init__(self, project, source, control):
+    def __init__(self, project, source, control, *, readonly=False):
+        from .safe_files import directory_fd
         self.project, self.source, self.control = project, source, control
         self.git_dir = Path(git(project, "rev-parse", "--path-format=absolute", "--git-common-dir"))
         self.index = control / "index"
+        self.readonly = readonly
+        self._directory_identities = {}
+        for path in ((self.git_dir,) if readonly else (self.git_dir, control)):
+            try:
+                with directory_fd(path) as fd:
+                    info = os.fstat(fd)
+                    self._directory_identities[str(path.absolute())] = (info.st_dev, info.st_ino)
+            except OSError as exc:
+                raise StateConflict('Candidate Git directory is missing or linked') from exc
 
     def run(self, *args, raw=None, env=None, git_dir=None, index=None, return_status=False):
+        from contextlib import ExitStack, nullcontext
+
+        from .safe_files import directory_fd
         variables = git_environment(env)
-        variables["GIT_INDEX_FILE"] = str(index or self.index)
-        result = subprocess.run(["git", "--literal-pathspecs", "--git-dir=" + str(git_dir or self.git_dir),
-            "--work-tree=" + str(self.source), "-c", "core.hooksPath=/dev/null",
-            "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.fsmonitor=false",
-            "-c", "core.untrackedCache=false", *args], input=raw, capture_output=True,
-            env=variables, timeout=120)
+        selected_index, selected_git = Path(index or self.index), Path(git_dir or self.git_dir)
+        command_offset = 0
+        while command_offset < len(args) and args[command_offset] == '-c':
+            command_offset += 2
+        command = args[command_offset] if command_offset < len(args) else ''
+        index_write = command in {'read-tree', 'update-index', 'merge-recursive', 'merge-index'}
+        object_write = command in {'write-tree', 'commit-tree', 'merge-recursive', 'merge-index'} or command == 'hash-object' and '-w' in args
+        combined_write = index_write and object_write
+        quarantine = None
+        if self.readonly and (index is not None or git_dir is not None or not args or not (
+                args[0] in {'rev-parse', 'ls-tree', 'rev-list', 'for-each-ref', 'merge-base'}
+                or args[:2] in {('cat-file', 'blob'), ('cat-file', '-t'), ('cat-file', '-p')})):
+            raise StateConflict('Read-only candidate Git observer cannot perform index or object writes')
+        try:
+            with ExitStack() as stack, (nullcontext(None) if self.readonly else directory_fd(selected_index.parent)) as index_fd, directory_fd(selected_git) as git_fd:
+                for path, fd in ((selected_index.parent, index_fd), (selected_git, git_fd)):
+                    if fd is None:
+                        continue
+                    info = os.fstat(fd)
+                    identity = (info.st_dev, info.st_ino)
+                    previous = self._directory_identities.setdefault(str(path.absolute()), identity)
+                    if previous != identity:
+                        raise StateConflict('Candidate Git directory identity changed')
+                for leaf in (() if self.readonly else (selected_index.name, selected_index.name + '.lock')):
+                    try:
+                        info = os.stat(leaf, dir_fd=index_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise StateConflict('Candidate private index or lock is not an unlinked regular file')
+                from .candidate_workspace import provider_scope
+                from .sandbox import SandboxRunner
+                private_index = Path('/tmp/aa2-controller-index')
+                variables['GIT_INDEX_FILE'] = os.devnull if self.readonly else str(private_index / selected_index.name)
+                argv = ["git", "--literal-pathspecs", '--git-dir=' + str(selected_git),
+                    "--work-tree=" + str(self.source), "-c", "core.hooksPath=/dev/null",
+                    "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.fsmonitor=false",
+                    "-c", "core.untrackedCache=false", *args]
+                # Controller Git uses the existing sandbox primitive, not the
+                # candidate's formal-runtime mounts. Its repository root stays
+                # readonly: even a leaf swap cannot create the user's index.lock.
+                with provider_scope():
+                    launch = SandboxRunner(self.project / '.aa2').command(argv, self.source, [],
+                        [self.git_dir, selected_git], discover_git=False)
+                descriptors = [git_fd]
+                mounts = ['--ro-bind', f'/proc/self/fd/{git_fd}', str(selected_git)]
+                source_fd = stack.enter_context(directory_fd(self.source))
+                descriptors.append(source_fd)
+                mounts += ['--bind' if self.source.is_relative_to(self.control) and not self.readonly else '--ro-bind',
+                           f'/proc/self/fd/{source_fd}', str(self.source)]
+                if not self.readonly:
+                    common_fd = git_fd if selected_git == self.git_dir else stack.enter_context(directory_fd(self.git_dir))
+                    common_info = os.fstat(common_fd)
+                    if (common_info.st_dev, common_info.st_ino) != self._directory_identities[str(self.git_dir.absolute())]:
+                        raise StateConflict('Controller common Git directory identity changed')
+                    if combined_write:
+                        from .private_git_objects import ObjectQuarantine
+                        quarantine = stack.enter_context(ObjectQuarantine(self, args, selected_index, common_fd))
+                        if quarantine.replay:
+                            result = quarantine.finish()
+                            if not return_status and result.returncode:
+                                raise StateConflict('Retained controller Git operation failed; no replay')
+                            return (result.returncode, result.stdout) if return_status else result.stdout
+                    def child_directory(parent_fd, names, *, create=False):
+                        current = parent_fd
+                        for name in names:
+                            if create:
+                                try:
+                                    os.mkdir(name, mode=0o700, dir_fd=current)
+                                    os.fsync(current)
+                                except FileExistsError:
+                                    pass
+                            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+                            stack.callback(os.close, child)
+                            current = child
+                        return current
+                    if (os.fstat(index_fd).st_dev, os.fstat(index_fd).st_ino) == (os.fstat(common_fd).st_dev, os.fstat(common_fd).st_ino):
+                        raise StateConflict('Private index cannot use the shared repository directory')
+                    descriptors += [index_fd, common_fd]
+                    mounts += ['--ro-bind', f'/proc/self/fd/{common_fd}', str(self.git_dir)]
+                    if index_write:
+                        mounts += ['--bind', f'/proc/self/fd/{index_fd}', str(private_index)]
+                    else:
+                        # Object-writing commands read an inode-bound index file,
+                        # never the mutable host leaf. Cache updates can only hit
+                        # the namespace-local mountpoint, not shared objects.
+                        try:
+                            input_fd = os.open(selected_index.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=index_fd)
+                        except FileNotFoundError:
+                            variables['GIT_INDEX_FILE'] = '/tmp/aa2-absent-index'
+                        else:
+                            stack.callback(os.close, input_fd)
+                            info = os.fstat(input_fd)
+                            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                                raise StateConflict('Controller index input is not an owned regular file')
+                            descriptors.append(input_fd)
+                            variables['GIT_INDEX_FILE'] = '/tmp/aa2-readonly-index'
+                            mounts += ['--ro-bind', f'/proc/self/fd/{input_fd}', variables['GIT_INDEX_FILE']]
+                    if selected_git != self.git_dir:
+                        # Explicit newly-owned public/worktree metadata only.
+                        mounts += ['--bind', f'/proc/self/fd/{git_fd}', str(selected_git)]
+                    objects = self.git_dir / 'objects'
+                    objects_fd = child_directory(common_fd, ('objects',))
+                    descriptors.append(objects_fd)
+                    mounts += ['--bind' if object_write and not combined_write else '--ro-bind', f'/proc/self/fd/{objects_fd}', str(objects)]
+                    if quarantine is not None:
+                        output_fd = quarantine.objects_fd
+                        info = os.fstat(output_fd)
+                        if [info.st_dev, info.st_ino] != quarantine.record['objects_root']:
+                            raise StateConflict('Private Git quarantine directory changed before dispatch')
+                        descriptors.append(output_fd)
+                        variables['GIT_OBJECT_DIRECTORY'] = '/tmp/aa2-quarantined-objects'
+                        variables['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = str(objects)
+                        mounts += ['--bind', f'/proc/self/fd/{output_fd}', variables['GIT_OBJECT_DIRECTORY']]
+                    if command == 'update-ref' and selected_git == self.git_dir:
+                        target = args[command_offset + 1] if command_offset + 1 < len(args) else ''
+                        if not target.startswith('refs/aa2/') or '..' in target:
+                            raise StateConflict('Controller Git writes only its private ref namespace')
+                        for parts in (('refs', 'aa2'), ('logs', 'refs', 'aa2')):
+                            path = self.git_dir.joinpath(*parts)
+                            fd = child_directory(common_fd, parts, create=True)
+                            descriptors.append(fd)
+                            mounts += ['--bind', f'/proc/self/fd/{fd}', str(path)]
+                position = launch.index('--chdir')
+                launch[position:position] = mounts
+                if quarantine is not None:
+                    quarantine.launched()
+                result = subprocess.run(launch, input=raw, capture_output=True,
+                    env=variables, timeout=120, pass_fds=tuple(descriptors))
+                if quarantine is not None:
+                    quarantine.observed(result)
+                    result = quarantine.finish()
+        except OSError as exc:
+            raise StateConflict('Candidate Git private directory boundary changed') from exc
         if return_status:
             return result.returncode, result.stdout
         if result.returncode:
@@ -407,6 +548,47 @@ class CandidateGit:
             raise StateConflict("Private candidate tree differs from complete expected membership")
         self.require_checkout_bytes(tree, seal)
         return tree
+
+    def require_tree(self, tree, baseline, seal, artifacts):
+        """Verify complete immutable membership without touching any Git index."""
+        import hashlib
+        if len(tree) not in {40, 64} or any(c not in '0123456789abcdef' for c in tree):
+            raise StateConflict('Candidate tree has an invalid object identity')
+        algorithm = hashlib.sha1 if len(tree) == 40 else hashlib.sha256
+        expected = dict(baseline['inherited'])
+        for path, entry in seal.entries.items():
+            if entry['kind'] == 'directory':
+                continue
+            if entry['kind'] != 'file' or entry['mode'] not in {0o644, 0o755}:
+                raise PolicyViolation('Unsafe candidate entry cannot verify a Git tree')
+            raw = artifacts.bytes(entry['object'])
+            if len(raw) != entry['size'] or digest(raw) != entry['hash']:
+                raise StateConflict('Candidate archive changed before tree verification')
+            oid = algorithm(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
+            expected[path] = {'mode': entry['git_mode'], 'kind': 'blob', 'oid': oid}
+        if self.entries(tree) != expected:
+            raise StateConflict('Private tree differs from complete sealed and inherited membership')
+
+    def require_commit(self, intent, commit):
+        """Verify the full fixed controller commit object, not only tree/parents."""
+        import hashlib
+        from datetime import datetime, timezone
+        try:
+            date = datetime.fromisoformat(intent['date'])
+            if date.utcoffset() != timezone.utc.utcoffset(date):
+                raise ValueError('Expected fixed UTC controller date')
+            stamp = str(int(date.timestamp())) + ' +0000'
+        except (ValueError, TypeError, OverflowError, AttributeError):
+            raise StateConflict('Candidate commit lost its fixed controller date') from None
+        raw = ('tree ' + intent['tree'] + '\n' + ''.join('parent ' + parent + '\n' for parent in intent['parents'])
+               + f'author aa2 <aa2@localhost> {stamp}\ncommitter aa2 <aa2@localhost> {stamp}\n\n'
+               + intent['message']).encode()
+        if not isinstance(commit, str) or len(commit) not in {40, 64}:
+            raise StateConflict('Candidate commit object identity is invalid')
+        algorithm = hashlib.sha1 if len(commit) == 40 else hashlib.sha256
+        if (algorithm(b'commit ' + str(len(raw)).encode() + b'\0' + raw).hexdigest() != commit
+                or self.run('cat-file', 'commit', commit) != raw):
+            raise StateConflict('Candidate commit object differs from its fixed intent')
 
     def require_checkout_bytes(self, tree, seal):
         """Never accept raw verified bytes that publication would transform."""
@@ -581,11 +763,16 @@ class WorkspaceManager:
             "incoming": incoming, "snapshot": snapshot["commit"]})
         return {**result, "receipt": receipt}
 
-    def accept_candidate(self, candidates, ref, acceptance, message):
+    def accept_candidate(self, candidates, ref, acceptance, message, *, publication=None, before_commit=None, before_tree=None):
         """Commit an already accepted same-source candidate through a private index."""
         from datetime import datetime, timezone
 
         from .candidate_workspace import AcceptanceReceipt
+        def persist(data):
+            if publication is None:
+                candidates._save(ref, data)
+            else:
+                publication(ref, data)
         data = candidates.record(ref)
         receipt = AcceptanceReceipt.model_validate(candidates.artifacts.json(acceptance))
         if (data.get("acceptance") != acceptance or receipt.candidate != ref.id or receipt.seal != ref.seal
@@ -594,15 +781,22 @@ class WorkspaceManager:
         seal = candidates.verify_seal(ref, ref.seal)
         control = self.root / "candidate-control" / ref.run / ref.id
         controller = CandidateGit(self.project, Path(ref.source), control)
-        tree = controller.build_tree(data["baseline"], seal, candidates.artifacts)
+        if before_tree is not None:
+            before_tree(ref, data, controller)
+        if data.get('commit_intent'):
+            tree = data['commit_intent']['tree']
+            controller.require_tree(tree, data['baseline'], seal, candidates.artifacts)
+            controller.require_checkout_bytes(tree, seal)
+        else:
+            tree = controller.build_tree(data["baseline"], seal, candidates.artifacts)
         if data["spec"]["purpose"] == "reuse_verification" and tree == controller.tree(data["baseline"]["commit"]):
             candidates.require_initialization_observation(ref, data)
             intent = {"version": 1, "kind": "verified_existing_tree", "tree": tree,
                       "commit": data["baseline"]["commit"], "seal": ref.seal, "acceptance": acceptance}
             if data.get("commit_intent") not in (None, intent) or data.get("commit") not in (None, intent["commit"]):
                 raise StateConflict("Existing-tree acceptance changed its exact commit binding")
-            candidates._save(ref, {**data, "commit_intent": intent, "commit": intent["commit"],
-                                  "status": "INTEGRATED" if data["status"] == "INTEGRATED" else "COMMITTED"})
+            persist({**data, "commit_intent": intent, "commit": intent["commit"],
+                     "status": "INTEGRATED" if data["status"] == "INTEGRATED" else "COMMITTED"})
             return intent["commit"]
         parents = [data["baseline"]["commit"]]
         if data["spec"]["purpose"] in {"delivery_recheck", "delivery_repair"} and data.get("initialization"):
@@ -625,15 +819,17 @@ class WorkspaceManager:
                 "parents": parents, "message": message.rstrip("\n") + "\n",
                 "date": datetime.now(timezone.utc).isoformat(), "ref": target, "before": ""}
             data["commit_intent"] = intent
-            candidates._save(ref, data)
+            persist(data)
         if (intent["tree"] != tree or intent["seal"] != ref.seal or intent["acceptance"] != acceptance
                 or intent["parents"] != parents):
             raise StateConflict("Candidate commit intent changed")
+        if before_commit is not None:
+            before_commit(ref, data)
         commit = controller.commit(intent)
         if data.get("commit") and data["commit"] != commit:
             raise StateConflict("Recorded candidate commit differs from its fixed intent")
         data.update(status="INTEGRATED" if data["status"] == "INTEGRATED" else "COMMITTED", commit=commit)
-        candidates._save(ref, data)
+        persist(data)
         return commit
 
     def handoff_candidate(self, candidates, ref, target):

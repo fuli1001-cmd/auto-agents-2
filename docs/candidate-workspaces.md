@@ -1259,10 +1259,28 @@ implementation-review gates, followed by the ordinary candidate acceptance recei
 Both publications recheck the frozen producers and full episode controls in their
 transactions. Only these exact candidate postimages are admitted: spec, writer,
 author seal and reviewed inputs cannot be refreshed. Interrupted gates or acceptance
-reuse the same candidate and receipts without commands or provider calls. Private Git
-commit/integration, successful task/permit publication and subsequent newly authorized
-recovery remain separate continuations. Candidate acceptance alone does not publish
-task success.
+reuse the same candidate and receipts without commands or provider calls. Private
+Git commit now uses the ordinary private index and fixed commit intent, with exact
+episode checks before tree construction, Git execution and receipt publication.
+Completed replay verifies full sealed/inherited tree membership and the complete
+fixed commit object without rebuilding or committing again. The original intent
+has its own immutable producer receipt.
+
+Controller Git runs through the existing read-only sandbox. Held directory FDs
+bind the repository and private index; a replaced index leaf cannot redirect
+writes into the shared index or objects. Index-only commands keep shared objects
+read-only. Object-only commands use a bound read-only index input. A private merge
+needing both writes quarantines new objects, retains the native result and complete
+object manifest, then promotes only verified index-referenced objects through the
+ordinary object writer. Stage and object identities, exact record phases and
+source/index postimages are checked before and after promotion. Unknown outcomes
+never repeat the merge; changed records and user paths remain preserved. Historical
+readonly observers have no index-write capability; verified worktree materialization
+uses a separate owned-index operation.
+
+Ordinary integration, successful task/permit publication and subsequent newly
+authorized recovery remain separate continuations. A privately committed accepted
+candidate alone does not publish task success.
 Additional roots or pending generated type
 source remain explicitly blocked until their own finite continuations exist. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the

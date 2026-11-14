@@ -45,7 +45,8 @@ def expected_candidate(candidates, rid, key, before, *, record=None):
                 or candidates.artifacts.json(acceptance.metadata) != record['metadata']):
             raise StateConflict('Inspection acceptance receipt belongs to another source or metadata')
         result.update(status='ACCEPTED', acceptance=record['receipt'])
-    return result
+    from .candidate_generator_commit import expected_candidate as committed_candidate
+    return committed_candidate(candidates, rid, key, result)
 
 
 def require_acceptance(candidates, ref, data):

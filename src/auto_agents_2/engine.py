@@ -3688,7 +3688,9 @@ class WorkflowEngine:
                 retained_episode = data.get('generator_recheck')
                 if retained_episode and self.store.get(rid, retained_episode + '/acceptance'):
                     accept_inspection(self, rid, retained_episode, task, plan, context)
-                    raise StateConflict('Generator candidate accepted; private Git and task consumer handoff remain pending')
+                    from .candidate_generator_commit import commit as commit_inspection
+                    commit_inspection(self, rid, retained_episode, task, plan, context)
+                    raise StateConflict('Generator private commit retained; task consumer handoff remains pending')
                 from .candidate_generator_handoff import prepare_failure, rethrow
                 from .candidate_generator_recheck import run_generator
                 episode, result = await run_generator(self, rid, task, base, plan, saved)
@@ -3720,7 +3722,9 @@ class WorkflowEngine:
                     from .candidate_generator_failure import finish as finish_inspection_failure
                     raise RecoveryNeeded(finish_inspection_failure(self, rid, episode, task, plan, context))
                 accept_inspection(self, rid, episode, task, plan, context)
-                raise StateConflict('Generator candidate accepted; private Git and task consumer handoff remain pending')
+                from .candidate_generator_commit import commit as commit_inspection
+                commit_inspection(self, rid, episode, task, plan, context)
+                raise StateConflict('Generator private commit retained; task consumer handoff remains pending')
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)
         if saved.get('failed_generator_repair'):

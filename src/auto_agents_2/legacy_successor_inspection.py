@@ -90,7 +90,7 @@ def inputs(engine, rid, task, base, plan, saved):
     if (integration != integration.resolve() or not integration.is_dir()
             or observe_git(integration, 'rev-parse', '--show-toplevel') != str(integration)):
         raise StateConflict('Historical inspection integration is not the exact clean controller baseline')
-    controller = CandidateGit(engine.project, integration, store.root / 'candidate-control' / rid / 'legacy-inspection-observer')
+    controller = CandidateGit(engine.project, integration, store.root / 'candidate-control' / rid / 'legacy-inspection-observer', readonly=True)
     if (Path(observe_git(integration, 'rev-parse', '--path-format=absolute', '--git-common-dir')) != controller.git_dir
             or observe_git(integration, 'rev-parse', 'HEAD') != base
             or observe_git(integration, 'status', '--porcelain', '--untracked-files=all', '--ignored=matching')
@@ -243,7 +243,7 @@ def materialize(engine, rid, task, base, plan, saved):
         # Detached registration does not run checkout filters or hooks. Files
         # below are controller initialization from raw committed blobs.
         observe_git(engine.project, 'worktree', 'add', '--detach', '--no-checkout', str(work), base)
-        controller = CandidateGit(engine.project, work, engine.store.root / 'candidate-control' / rid / 'legacy-inspection-observer')
+        controller = CandidateGit(engine.project, work, engine.store.root / 'candidate-control' / rid / 'legacy-inspection-observer', readonly=True)
         owned_git = Path(observe_git(work, 'rev-parse', '--path-format=absolute', '--git-dir'))
         if (owned_git != owned_git.resolve() or not owned_git.is_relative_to(controller.git_dir / 'worktrees')
                 or observe_git(work, 'rev-parse', '--show-toplevel') != str(work)
@@ -257,7 +257,10 @@ def materialize(engine, rid, task, base, plan, saved):
                 _publish_blob(root_fd, name, controller.blob(entry['oid']), 0o755 if entry['mode'] == '100755' else 0o644)
         # Explicit per-worktree index; a replaced source .git file cannot redirect
         # this controller operation to another repository/index.
-        controller.run('read-tree', base, git_dir=owned_git, index=owned_git / 'index')
+        # The observer remains incapable of writes. This separately verified
+        # per-worktree directory owns the one materialization index operation.
+        writer = CandidateGit(engine.project, work, owned_git)
+        writer.run('read-tree', base, git_dir=owned_git, index=owned_git / 'index')
         existing = building
     else:
         reserved = engine.store.get(rid, key)
