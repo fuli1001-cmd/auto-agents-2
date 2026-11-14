@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 from test_dispatched_repair_order import COMPILE, joint_engine, paused_at_joint_repair, paused_at_repair
-from test_workflow import engine
 
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import ImplementationResult, RecoveryRequest
@@ -58,44 +57,63 @@ async def paused_at_joint_recheck(tmp_path, monkeypatch):
 
 
 async def paused_at_recheck(tmp_path, monkeypatch):
+    from authority_review_fixtures import authority_review
+    from legacy_dispatch_fixtures import freeze_next_legacy_repair
+
     workflow, rid, plan, base, agent = await paused_at_repair(tmp_path, monkeypatch)
+    resumed = joint_engine(workflow.project, agent)
+    await freeze_next_legacy_repair(resumed, rid, agent, monkeypatch)
     original = agent._respond
 
     async def retained(stage, context, schema, workspace, run_id, operation, fresh=False):
-        if stage == 'implement' and context['task']['id'] == 'C':
-            agent.implementations.append('C')
-            assert (workspace/'child.py').read_text() == 'value = 2\n'
-            return ImplementationResult(summary='The retained fix needs fresh checks, no edits',
-                recovery_request=RecoveryRequest(reason='Run the accepted complete compile contract',
-                    suggested_action='recheck', evidence_refs=['verification_contract']))
-        if stage == 'recovery_diagnosis' and context['failure']['kind'] == 'proposal':
-            agent.diagnoses.append(('C', 'proposal'))
+        if context.get('review_kind') == 'implementation' and context['task']['id'] == 'C':
+            assert agent.implementations == ['P', 'C', 'C', 'C']
+            assert (workspace / 'child.py').read_text() == 'value = 2\n'
+            agent.reviews.append(('C', context['source_hash']))
+            return authority_review(context, approved=False,
+                summary='Retained fixed source requires another independent verification observation')
+        if stage == 'recovery_diagnosis' and context['failure']['kind'] == 'review':
+            assert context['failure']['task_id'] == 'C'
+            agent.diagnoses.append(('C', 'review'))
             return Diagnosis(action='recheck', task_ids=['C'], evidence_refs=['failure', 'plan'],
-                reason='Recheck the retained source under its current unchanged checks')
+                reason='Recheck the retained fixed source under its unchanged accepted checks without editing')
         return await original(stage, context, schema, workspace, run_id, operation, fresh)
 
-    monkeypatch.setattr(agent, '_respond', retained)
-    resumed = engine(workflow.project, agent)
     observe = resumed._observed_task
     scheduled = []
-
+    answered = []
+    async def authorize_one_diagnosis(question):
+        # This historical scenario has consumed its prior automatic diagnosis
+        # grant. Use the real persisted question; never reset the budget or seed
+        # an authorization/permit in Store.
+        assert not answered and question['key'].startswith('recovery-cycle/')
+        assert '允许范围：C: child.py' in question['prompt'] and '先执行：diagnose' in question['prompt']
+        assert question['interaction']['options'][0]['value'] == 'continue'
+        answered.append(question['id'])
+        return 'y'
     async def before_recheck(run_id, task, *args):
         saved = resumed.store.get(run_id, 'develop/task/C')
         permit = resumed.store.get(run_id, saved.get('recovery_permit', ''), {})
         if permit.get('action', {}).get('action') == 'recheck':
+            assert task.id == 'C'
             scheduled.append(task.id)
-            raise asyncio.CancelledError()
+            raise asyncio.CancelledError('Real legacy readonly permit dispatched; no inspection yet')
         return await observe(run_id, task, *args)
 
-    monkeypatch.setattr(resumed, '_observed_task', before_recheck)
-    with pytest.raises(asyncio.CancelledError):
-        await resumed.start()
+    with monkeypatch.context() as patch:
+        patch.setattr(agent, '_respond', retained)
+        patch.setattr(resumed, '_observed_task', before_recheck)
+        patch.setattr(resumed, 'question_handler', authorize_one_diagnosis)
+        with pytest.raises(asyncio.CancelledError):
+            await resumed.start()
     saved = resumed.store.get(rid, 'develop/task/C')
     permit = resumed.store.get(rid, saved['recovery_permit'])
     assert saved['phase'] == 'reverify' and not saved.get('patch')
+    assert 'output_protocol' not in saved and 'candidate' not in saved
     assert permit['phase'] == 'started' and permit['outcome']['tasks'] == {}
     assert permit['source_hash'] == saved['source_hash'] == tree_hash(Path(saved['workspace']))
-    assert agent.implementations == ['P', 'C', 'C', 'C']
+    assert agent.implementations == ['P', 'C', 'C', 'C'] and scheduled == ['C']
+    assert len(answered) == 1 and resumed.store.question(answered[0])['answer'] == 'y'
     return resumed, rid, plan, base, agent, scheduled
 
 
