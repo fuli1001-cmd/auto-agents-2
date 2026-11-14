@@ -322,9 +322,11 @@ class SharedCache:
                 return {**record, "hit": True, "requested_spec_key": key, "reuse": reuse}
             return None
 
-    def publish(self, spec, source, consumer, run_id, *, provenance=None):
+    def publish(self, spec, source, consumer, run_id, *, provenance=None, expected_manifest=None):
         self.initialize()
         before = manifest_tree(source)
+        if expected_manifest is not None and before != expected_manifest:
+            raise PolicyViolation("Browser publication differs from its independently retained producer manifest")
         content_hash = digest(before)
         # The requested source has already produced this complete validated tree.
         # Equal full bytes/types/executable bits, plus every non-source identity

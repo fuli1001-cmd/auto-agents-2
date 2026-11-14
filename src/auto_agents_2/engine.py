@@ -3702,8 +3702,13 @@ class WorkflowEngine:
                 except EnvironmentCommandError as exc:
                     raise StateConflict('Generator npm-ci failure is retained for its exact recovery handoff; do not reinstall',
                         evidence_refs=[episode + '/node-ci-observation']) from exc
+                from .candidate_generator_browser import BrowserCacheMissing
                 from .candidate_generator_browser import prepare as prepare_browser
-                prepare_browser(self, rid, episode)
+                try:
+                    prepare_browser(self, rid, episode)
+                except BrowserCacheMissing:
+                    from .candidate_browser_commands import publish_browser
+                    await publish_browser(self, rid, episode)
                 raise StateConflict('Generator browser prerequisite observed; complete environment and acceptance still require their own consumers')
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)

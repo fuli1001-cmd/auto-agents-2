@@ -1222,8 +1222,12 @@ directory identities and original dependencies. Actual stdout/cleanup observatio
 precede parsing and publication; known results reconcile without another command,
 while unknown launches remain occupied. Install/probe material is captured at
 command return and compared at final CAS. Client `.links` normalization has its
-own exact before/after intent. These staged command results still require cache
-publication and binding; local installation remains explicitly pending. These observations do not publish
+own exact before/after intent. The probed manifest is now an explicit input to immutable cache publication.
+Publication intent precedes filesystem effects; an interrupted publication may
+consume an already verified matching object but cannot blindly publish again.
+Alias reservation, writes and final CAS bind the exact published object and
+manifest: a different valid object with the same driver spec is not a substitute.
+Local installation remains explicitly pending. These observations do not publish
 complete environment or task acceptance. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the
 same observation without another command. Existing diagnosis admission atomically

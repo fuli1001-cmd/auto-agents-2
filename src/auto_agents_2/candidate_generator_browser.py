@@ -6,6 +6,10 @@ from .faults import StateConflict
 from .util import digest
 
 
+class BrowserCacheMissing(StateConflict):
+    """A verified absence, not permission to bypass another rejected gate."""
+
+
 def require_not_required(candidates, rid, key, node, receipt):
     ref = CandidateRef.model_validate(node['candidate'])
     directory = Path(node['directory'])
@@ -83,6 +87,15 @@ def lookup_index(cache, spec):
         cache.root / 'index' / ('browser-' + digest(spec) + '.json')).items() if name != 'touched'}
 
 
+def require_publication(store, rid, key, publication, obj):
+    current = store.get(rid, key + '/browser-publication')
+    if current != publication:
+        raise StateConflict('Browser alias publication owner changed')
+    if publication is not None and (publication.get('phase') != 'published'
+            or publication.get('object') != obj or publication.get('input', {}).get('manifest') != obj.get('files')):
+        raise StateConflict('Browser alias cannot substitute another object for the exact probed publication')
+
+
 def validate_cache_transition(candidates, rid, key, node, browser):
     from .browser_cache import driver_identity
     from .candidate_generator_environment import runtime
@@ -104,6 +117,7 @@ def validate_cache_transition(candidates, rid, key, node, browser):
     cache = SharedCache(config)
     record = cache.object(browser['object']['object_id'])
     index = lookup_index(cache, spec)
+    require_publication(candidates.store, rid, key, browser.get('publication'), record)
     if (record != browser.get('object') or not cache.matches(spec, record)
             or index != browser.get('lookup_index') or not cache._index_matches(index, spec, record)
             or browser.get('lookup', {}).get('requested_spec_key') != digest(spec)
@@ -140,22 +154,26 @@ def prepare_cached(engine, rid, key, node):
                            environment.variables(store.root / 'tmp/browser-cache-inspection'))
     # lookup verifies the complete immutable cache object and registers a pending
     # reference. No dry-run, install, probe or provider call occurs on this route.
+    publication = store.get(rid, key + '/browser-publication')
     selected = cache.lookup(spec, alias, rid)
     if selected is None:
-        raise StateConflict('Matching browser cache is absent; finite dry-run/install/probe stages remain pending')
+        raise BrowserCacheMissing('Matching browser cache is absent; finite dry-run/install/probe stages remain pending')
     obj = cache.object(selected['object_id'])
+    require_publication(store, rid, key, publication, obj)
     binding = cache.binding(work, selected)
     path = store.root / 'browser-bindings' / (digest(str(work)) + '.json')
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         value = store.checkpoint_get_db(db, rid, key)
         require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+        require_publication(store, rid, key, publication, obj)
         old = store.checkpoint_get_db(db, rid, key + '/browser')
         expected = {'version': 1, 'kind': 'shared_browser_cache', 'phase': 'binding',
             'candidate': ref.model_dump(), 'ci_receipt': digest(node), 'config': node['config'],
             'alias': str(alias), 'outside_hash': node['material']['integrity'],
             'modules_identity': directory_identity(modules), 'parent_identity': directory_identity(alias.parent),
-            'spec': spec, 'object': obj, 'binding': binding, 'lookup': selected, 'lookup_index': lookup_index(cache, spec)}
+            'spec': spec, 'object': obj, 'binding': binding, 'lookup': selected, 'lookup_index': lookup_index(cache, spec),
+            'publication': publication}
         if old is not None:
             if {**old, 'phase': 'binding'} != expected:
                 raise StateConflict('Browser cache preparation cannot refresh its original selected object')
@@ -171,6 +189,7 @@ def prepare_cached(engine, rid, key, node):
         db.execute('BEGIN IMMEDIATE')
         value = store.checkpoint_get_db(db, rid, key)
         require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+        require_publication(store, rid, key, publication, obj)
         if store.checkpoint_get_db(db, rid, key + '/browser') != expected:
             raise StateConflict('Browser cache binding reservation changed')
         with directory_fd(modules) as module_fd, directory_fd(alias.parent) as parent:

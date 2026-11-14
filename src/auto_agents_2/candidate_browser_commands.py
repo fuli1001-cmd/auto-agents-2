@@ -197,6 +197,26 @@ async def dry_run(engine, rid, key):
             _scope.reset(token)
 
 
+def verified_dry_dependency(store, db, rid, key, dry):
+    producer = {name: item for name, item in dry.items() if name != 'result'}
+    producer['phase'] = 'reserved'
+    expected = {'input': digest(producer), **{name: dry['result'][name]
+        for name in ('cleanup', 'stdout', 'raw_stdout_hash', 'redacted')}}
+    if (dry.get('phase') != 'completed' or store.checkpoint_get_db(db, rid, key + '/browser-dry-run') != dry
+            or store.checkpoint_get_db(db, rid, key + '/browser-dry-run/observation') != expected):
+        raise StateConflict('Browser reservation lost the already verified dry-run/observation pair')
+    return expected
+
+
+def canonical_install_result(store, db, rid, command_key, observation):
+    raw = observation['material']
+    canonical = [row for row in raw if row[0] != '.links' and not row[0].startswith('.links/')]
+    normalization = {'version': 1, 'observation': digest(observation), 'before': raw, 'after': canonical}
+    if store.checkpoint_get_db(db, rid, command_key + '/normalization') != normalization:
+        raise StateConflict('Completed browser install lost its exact normalization producer')
+    return {'observation': observation, 'manifest': canonical, 'probe': 'pending'}
+
+
 async def install_browser(engine, rid, key):
     """One exact installation, consuming its completed dry-run and retained root."""
     from .browser_cache import validate_installation
@@ -212,6 +232,7 @@ async def install_browser(engine, rid, key):
         db.execute('BEGIN IMMEDIATE')
         value = store.checkpoint_get_db(db, rid, key)
         require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+        dry_observation = verified_dry_dependency(store, db, rid, key, dry)
         saved = store.checkpoint_get_db(db, rid, command_key)
         if saved is not None:
             if saved.get('input') != inputs:
@@ -225,7 +246,7 @@ async def install_browser(engine, rid, key):
             saved = {name: dry[name] for name in ('scratch', 'scratch_identity', 'install', 'install_identity', 'hold', 'execution')}
             saved.update(version=1, phase='reserved', input=inputs, output_preimage=[],
                 dependencies={key + '/browser-dry-run': dry, key + '/browser-dry-run/observation':
-                              store.checkpoint_get_db(db, rid, key + '/browser-dry-run/observation')})
+                              dry_observation})
             store._put(db, rid, command_key, saved)
     if not store.get(rid, command_key + '/observation'):
         ref = CandidateRef.model_validate(inputs['candidate'])
@@ -272,7 +293,8 @@ async def install_browser(engine, rid, key):
             raise StateConflict('Browser install lost its exact execution and completed cleanup')
         require_directories(current)
         if current['phase'] == 'completed':
-            if current['result']['observation'] != observation or current['result']['manifest'] != manifest_tree(Path(current['install'])):
+            expected_result = canonical_install_result(store, db, rid, command_key, observation)
+            if current.get('result') != expected_result or expected_result['manifest'] != manifest_tree(Path(current['install'])):
                 raise StateConflict('Completed browser install material or observation changed')
             return current
         raw_manifest = observation['material']
@@ -327,14 +349,26 @@ async def probe_browser(engine, rid, key):
         db.execute('BEGIN IMMEDIATE')
         value = store.checkpoint_get_db(db, rid, key)
         require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+        install_key = key + '/browser-install'
+        install_observation = installed['result']['observation']
+        producer = {name: item for name, item in installed.items() if name != 'result'}
+        producer['phase'] = 'reserved'
+        dry_dependency = installed['dependencies'][key + '/browser-dry-run']
+        dry_observation = verified_dry_dependency(store, db, rid, key, dry_dependency)
+        if (store.checkpoint_get_db(db, rid, install_key) != installed
+                or store.checkpoint_get_db(db, rid, install_key + '/observation') != install_observation
+                or install_observation['input'] != digest(producer)
+                or installed['result'] != canonical_install_result(store, db, rid, install_key, install_observation)):
+            raise StateConflict('Browser probe reservation lost the verified installation producer')
         saved = store.checkpoint_get_db(db, rid, command_key)
         if saved is None:
             saved = {name: installed[name] for name in ('scratch', 'scratch_identity', 'install', 'install_identity', 'hold', 'execution')}
             saved.update(version=1, phase='reserved', input=inputs, output_preimage=installed['result']['manifest'],
                 dependencies={key + '/browser-install': installed, key + '/browser-install/observation':
-                    store.checkpoint_get_db(db, rid, key + '/browser-install/observation'),
-                    key + '/browser-dry-run': store.checkpoint_get_db(db, rid, key + '/browser-dry-run'),
-                    key + '/browser-dry-run/observation': store.checkpoint_get_db(db, rid, key + '/browser-dry-run/observation')})
+                    install_observation,
+                    key + '/browser-install/normalization': store.checkpoint_get_db(db, rid, key + '/browser-install/normalization'),
+                    key + '/browser-dry-run': dry_dependency,
+                    key + '/browser-dry-run/observation': dry_observation})
             store._put(db, rid, command_key, saved)
         elif saved['input'] != inputs or not store.checkpoint_get_db(db, rid, command_key + '/observation'):
             raise StateConflict('Browser probe input changed or outcome is unknown; do not repeat it')
@@ -398,3 +432,85 @@ async def probe_browser(engine, rid, key):
         current = {**current, 'phase': 'completed', 'result': result}
         store._put(db, rid, command_key, current)
         return current
+
+
+async def publish_browser(engine, rid, key):
+    """Publish exactly the probed staged tree; reconcile Git-independent cache IO."""
+    from .candidate_generator_browser import cache_layout, prepare
+    from .candidate_generator_recheck import require
+    from .shared_cache import SharedCache, manifest_tree
+    store, candidates = engine.store, engine.authoring.candidates
+    publication_key = key + '/browser-publication'
+    existing = store.get(rid, publication_key)
+    if existing and existing.get('phase') == 'published':
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            value = store.checkpoint_get_db(db, rid, key)
+            require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+            require_dependencies(store, db, rid, existing)
+            probe = existing['dependencies'][key + '/browser-probe']
+            obj = SharedCache(engine.config).object(existing['object']['object_id'])
+            if (store.checkpoint_get_db(db, rid, publication_key) != existing
+                    or existing['input']['probe'] != digest(probe)
+                    or existing['input']['manifest'] != probe['result']['manifest']
+                    or obj != existing['object'] or obj['files'] != probe['result']['manifest']
+                    or not SharedCache(engine.config).matches(existing['input']['spec'], obj)):
+                raise StateConflict('Published browser consumer lost its exact probe/object proof')
+        return prepare(engine, rid, key)
+    probe = await probe_browser(engine, rid, key)
+    ref = CandidateRef.model_validate(probe['input']['candidate'])
+    node = store.get(rid, key + '/node-ci')
+    _, _, alias = cache_layout(candidates, ref, node)
+    dry = probe['dependencies'][key + '/browser-dry-run']
+    spec = dry['input']['spec']
+    provenance = {'version': 2, 'spec_key': digest(spec),
+        'download_configuration_hash': spec['download_configuration_hash'], 'official_plan': dry['result']['official_plan']}
+    dependencies = {**probe['dependencies'], key + '/browser-probe': probe,
+                    key + '/browser-probe/observation': probe['result']['observation']}
+    inputs = {'probe': digest(probe), 'candidate': ref.model_dump(), 'spec': spec,
+              'provenance': provenance, 'manifest': probe['result']['manifest'], 'consumer': str(alias)}
+    cache = SharedCache(engine.config)
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        value = store.checkpoint_get_db(db, rid, key)
+        require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+        require_dependencies(store, db, rid, {'dependencies': dependencies})
+        previous = store.checkpoint_get_db(db, rid, publication_key)
+        fresh = previous is None
+        if previous:
+            if previous['input'] != inputs or previous['dependencies'] != dependencies:
+                raise StateConflict('Browser publication cannot refresh its original staged material')
+        else:
+            previous = {'version': 1, 'phase': 'publishing', 'input': inputs, 'dependencies': dependencies}
+            store._put(db, rid, publication_key, previous)
+    if previous['phase'] == 'published':
+        obj = cache.object(previous['object']['object_id'])
+        if obj != previous['object'] or obj['files'] != inputs['manifest'] or not cache.matches(spec, obj):
+            raise StateConflict('Published browser object changed')
+    else:
+        selected = cache.lookup(spec, alias, rid)
+        if selected is None:
+            if not fresh:
+                raise StateConflict('Browser cache publication outcome is unknown; preserve staging without republishing')
+            with store.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+                require_dependencies(store, db, rid, previous)
+                if store.checkpoint_get_db(db, rid, publication_key) != previous:
+                    raise StateConflict('Browser publication intent changed')
+                require_directories(probe)
+                selected = cache.publish(spec, Path(probe['install']), alias, rid,
+                    provenance=provenance, expected_manifest=inputs['manifest'])
+        obj = cache.object(selected['object_id'])
+        if obj['files'] != inputs['manifest'] or not cache.matches(spec, obj):
+            raise StateConflict('Browser cache result differs from its exact verified installation')
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+            require_dependencies(store, db, rid, previous)
+            if (store.checkpoint_get_db(db, rid, publication_key) != previous
+                    or manifest_tree(Path(probe['install'])) != inputs['manifest']):
+                raise StateConflict('Browser source/producer changed before cache consumer publication')
+            previous = {**previous, 'phase': 'published', 'object': obj}
+            store._put(db, rid, publication_key, previous)
+    return prepare(engine, rid, key)

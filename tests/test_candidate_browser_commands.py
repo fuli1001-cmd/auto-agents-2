@@ -314,3 +314,219 @@ async def test_browser_install_normalization_interruption_does_not_reinstall(tmp
     result = await install_browser(engine, rid, key)
     assert result['phase'] == 'completed' and result['result']['probe'] == 'pending'
     assert engine.agent.implementations == 1 and engine.store.get(rid, 'develop/task/T1') == saved
+
+
+async def test_completed_install_cannot_adopt_synchronously_replaced_binary_and_manifest(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from auto_agents_2.candidate_browser_commands import install_browser
+    from auto_agents_2.shared_cache import manifest_tree
+    shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
+    engine, rid, plan, base, original, saved, key, ref = await successful(
+        tmp_path, monkeypatch, browser_package=True, shared_cache_root=shared, browser_native=True)
+    await protect(engine, rid, key)
+    await install(engine, rid, key)
+    result = await install_browser(engine, rid, key)
+    changed = deepcopy(result)
+    (Path(result['install']) / 'chromium-123/chrome').write_text('preserve substituted binary')
+    changed['result']['manifest'] = manifest_tree(Path(result['install']))
+    engine.store.checkpoint(rid, key + '/browser-install', changed)
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Changed canonical result cannot authorize reinstall')
+    monkeypatch.setattr(engine.environments, '_command', forbidden)
+    with pytest.raises(StateConflict):
+        await install_browser(engine, rid, key)
+    assert engine.store.get(rid, key + '/browser-install') == changed
+    assert (Path(result['install']) / 'chromium-123/chrome').read_text() == 'preserve substituted binary'
+
+
+@pytest.mark.parametrize('stage', ['install', 'probe'])
+async def test_browser_reservation_does_not_refreeze_changed_observation_after_await(tmp_path, monkeypatch, stage):
+    from copy import deepcopy
+
+    from auto_agents_2 import candidate_browser_commands as commands
+    shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
+    engine, rid, plan, base, original, saved, key, ref = await successful(
+        tmp_path, monkeypatch, browser_package=True, shared_cache_root=shared, browser_native=True)
+    await protect(engine, rid, key)
+    await install(engine, rid, key)
+    dependency = commands.dry_run if stage == 'install' else commands.install_browser
+    name = key + ('/browser-dry-run/observation' if stage == 'install' else '/browser-install/observation')
+    changed = {}
+    async def after_return(*args):
+        result = await dependency(*args)
+        value = deepcopy(engine.store.get(rid, name))
+        value['cleanup']['identity'] = str(engine.store.root / 'processes/concurrent-observation.json')
+        engine.store.checkpoint(rid, name, value)
+        changed.update(value)
+        return result
+    monkeypatch.setattr(commands, 'dry_run' if stage == 'install' else 'install_browser', after_return)
+    target = commands.install_browser if stage == 'install' else commands.probe_browser
+    with pytest.raises(StateConflict, match='verified'):
+        await target(engine, rid, key)
+    assert changed and engine.store.get(rid, name) == changed
+    assert engine.store.get(rid, key + '/browser-' + stage) is None
+    assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+async def test_browser_publication_uses_only_probed_material_and_reconciles_cache(tmp_path, monkeypatch, interrupted):
+    import asyncio
+
+    from auto_agents_2.candidate_browser_commands import publish_browser
+    from auto_agents_2.shared_cache import SharedCache
+    shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
+    engine, rid, plan, base, original, saved, key, ref = await successful(
+        tmp_path, monkeypatch, browser_package=True, shared_cache_root=shared, browser_native=True)
+    await protect(engine, rid, key)
+    await install(engine, rid, key)
+    original_publish = SharedCache.publish
+    calls = []
+    def observed(self, *args, **kwargs):
+        calls.append(True)
+        result = original_publish(self, *args, **kwargs)
+        if interrupted:
+            raise asyncio.CancelledError('Immutable object and index published before consumer checkpoint')
+        return result
+    if interrupted:
+        with monkeypatch.context() as patch:
+            patch.setattr(SharedCache, 'publish', observed)
+            with pytest.raises(asyncio.CancelledError):
+                await publish_browser(engine, rid, key)
+        assert engine.store.get(rid, key + '/browser-publication')['phase'] == 'publishing'
+        def no_publish(*args, **kwargs):
+            pytest.fail('Known published cache material must not be published again')
+        monkeypatch.setattr(SharedCache, 'publish', no_publish)
+        async def no_command(*args, **kwargs):
+            pytest.fail('Completed browser commands cannot repeat after cache publication')
+        monkeypatch.setattr(engine.environments, '_command', no_command)
+    else:
+        monkeypatch.setattr(SharedCache, 'publish', observed)
+    result = await publish_browser(engine, rid, key)
+    assert result['kind'] == 'shared_browser_cache' and result['phase'] == 'completed'
+    published = engine.store.get(rid, key + '/browser-publication')
+    assert published['phase'] == 'published' and published['object']['object_id'] == result['object']['object_id']
+    assert published['object']['files'] == engine.store.get(rid, key + '/browser-probe')['result']['manifest']
+    assert await publish_browser(engine, rid, key) == result
+    assert len(calls) == 1 and engine.store.get(rid, 'develop/task/T1') == saved
+    assert engine.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'started'
+    assert engine.agent.implementations == 1 and not engine.authoring.candidates.record(ref).get('acceptance')
+
+
+@pytest.mark.parametrize('fault', ['manifest', 'unknown_publication', 'dependency'])
+async def test_browser_cache_publication_rejects_unproved_material_or_dependency(tmp_path, monkeypatch, fault):
+    import asyncio
+    from copy import deepcopy
+
+    from auto_agents_2 import candidate_browser_commands as commands
+    from auto_agents_2.errors import AA2Error
+    from auto_agents_2.shared_cache import SharedCache
+    shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
+    engine, rid, plan, base, original, saved, key, ref = await successful(
+        tmp_path, monkeypatch, browser_package=True, shared_cache_root=shared, browser_native=True)
+    await protect(engine, rid, key)
+    await install(engine, rid, key)
+    probe = await commands.probe_browser(engine, rid, key)
+    calls = []
+    publish = SharedCache.publish
+    def interrupted_or_changed(self, spec, source, *args, **kwargs):
+        calls.append(True)
+        if fault == 'unknown_publication':
+            raise asyncio.CancelledError('Publication boundary entered, no returned result')
+        (source / 'chromium-123/chrome').write_text('preserve changed after probe')
+        return publish(self, spec, source, *args, **kwargs)
+    if fault == 'dependency':
+        original_probe = commands.probe_browser
+        async def changed_after_await(*args):
+            result = await original_probe(*args)
+            row = deepcopy(engine.store.get(rid, key + '/browser-probe'))
+            row['result']['concurrent'] = True
+            engine.store.checkpoint(rid, key + '/browser-probe', row)
+            return result
+        monkeypatch.setattr(commands, 'probe_browser', changed_after_await)
+        def forbidden(*args, **kwargs):
+            pytest.fail('Changed probe dependency must not publish cache')
+        monkeypatch.setattr(SharedCache, 'publish', forbidden)
+    else:
+        monkeypatch.setattr(SharedCache, 'publish', interrupted_or_changed)
+    with pytest.raises(asyncio.CancelledError if fault == 'unknown_publication' else AA2Error):
+        await commands.publish_browser(engine, rid, key)
+    assert engine.store.get(rid, key + '/browser') is None
+    if fault == 'unknown_publication':
+        with pytest.raises(StateConflict, match='unknown'):
+            await commands.publish_browser(engine, rid, key)
+        assert calls == [True]
+    if fault == 'manifest':
+        assert (Path(probe['install']) / 'chromium-123/chrome').read_text() == 'preserve changed after probe'
+        assert not list((shared / 'objects').iterdir())
+    assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
+
+
+async def test_production_cache_miss_runs_finite_browser_chain_without_acceptance(tmp_path, monkeypatch):
+    from test_candidate_generator_recheck import dispatched
+    shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
+    engine, rid, plan, base, ref, saved = await dispatched(tmp_path, monkeypatch,
+        successful_recheck=True, browser_package=True, shared_cache_root=shared, browser_native=True)
+    command = engine.environments._command
+    calls = []
+    async def observe(argv, work, env, *args, **kwargs):
+        calls.append(argv)
+        return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', observe)
+    with pytest.raises(StateConflict, match='complete environment and acceptance still require'):
+        await engine._observed_task(rid, plan.tasks[0], base, plan, {})
+    data = engine.store.get(rid, engine.authoring.candidates._key(ref.id))
+    key = data['generator_recheck']
+    assert len(calls) == 5  # One lock, one ci, then exactly dry-run/install/probe.
+    assert engine.store.get(rid, key + '/browser')['phase'] == 'completed'
+    assert engine.store.get(rid, key + '/browser-publication')['phase'] == 'published'
+    assert engine.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'started'
+    assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
+    assert not data.get('acceptance')
+
+
+@pytest.mark.parametrize('reentry', [False, True])
+async def test_published_browser_cannot_bind_same_spec_different_object(tmp_path, monkeypatch, reentry):
+    import asyncio
+
+    from test_shared_cache import browser_source
+
+    from auto_agents_2 import candidate_generator_browser as browsers
+    from auto_agents_2.candidate_browser_commands import publish_browser
+    from auto_agents_2.shared_cache import SharedCache
+    shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
+    engine, rid, plan, base, original, saved, key, ref = await successful(
+        tmp_path, monkeypatch, browser_package=True, shared_cache_root=shared, browser_native=True)
+    await protect(engine, rid, key)
+    await install(engine, rid, key)
+    prepare = browsers.prepare
+    replacement = {}
+    def replace_index(*args):
+        publication = engine.store.get(rid, key + '/browser-publication')
+        assert publication['phase'] == 'published' and engine.store.get(rid, key + '/browser') is None
+        cache = SharedCache(engine.config)
+        payload = browser_source(tmp_path.parent / (tmp_path.name + '-other-valid-payload'), value='different valid object bytes')
+        other = cache.publish(publication['input']['spec'], payload, Path(publication['input']['consumer']), rid,
+                              provenance=publication['input']['provenance'])
+        assert other['object_id'] != publication['object']['object_id']
+        cache.object(other['object_id'])  # Both objects are independently valid immutable cache entries.
+        replacement.update(other)
+        if reentry:
+            raise asyncio.CancelledError('Index advanced after published checkpoint, before alias reservation')
+        return prepare(*args)
+    with monkeypatch.context() as patch:
+        patch.setattr(browsers, 'prepare', replace_index)
+        with pytest.raises(asyncio.CancelledError if reentry else StateConflict):
+            await publish_browser(engine, rid, key)
+    publication = engine.store.get(rid, key + '/browser-publication')
+    alias = Path(publication['input']['consumer'])
+    assert replacement and not alias.exists() and not alias.is_symlink()
+    assert engine.store.get(rid, key + '/browser') is None
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Cache handoff conflict must not rerun any browser command')
+    monkeypatch.setattr(engine.environments, '_command', forbidden)
+    with pytest.raises(StateConflict, match='exact probed publication'):
+        await publish_browser(engine, rid, key)
+    assert engine.store.get(rid, key + '/browser-publication') == publication
+    assert not alias.exists() and not alias.is_symlink()
+    assert engine.store.get(rid, 'develop/task/T1') == saved and engine.agent.implementations == 1
