@@ -3683,6 +3683,12 @@ class WorkflowEngine:
                 raise RecoveryNeeded(retained_failure)
         if saved.get('candidate_environment_failure') and saved.get('phase') in {'rejected', 'reverify'}:
             if saved['phase'] != 'rejected':
+                from .candidate_generator_acceptance import accept as accept_inspection
+                data = self.store.get(rid, candidates._key(saved['candidate']['id']), {})
+                retained_episode = data.get('generator_recheck')
+                if retained_episode and self.store.get(rid, retained_episode + '/acceptance'):
+                    accept_inspection(self, rid, retained_episode, task, plan, context)
+                    raise StateConflict('Generator candidate accepted; private Git and task consumer handoff remain pending')
                 from .candidate_generator_handoff import prepare_failure, rethrow
                 from .candidate_generator_recheck import run_generator
                 episode, result = await run_generator(self, rid, task, base, plan, saved)
@@ -3713,7 +3719,8 @@ class WorkflowEngine:
                 if not inspection_review.approved:
                     from .candidate_generator_failure import finish as finish_inspection_failure
                     raise RecoveryNeeded(finish_inspection_failure(self, rid, episode, task, plan, context))
-                raise StateConflict('Generator environment prepared; formal task verification and acceptance still require their own consumers')
+                accept_inspection(self, rid, episode, task, plan, context)
+                raise StateConflict('Generator candidate accepted; private Git and task consumer handoff remain pending')
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)
         if saved.get('failed_generator_repair'):

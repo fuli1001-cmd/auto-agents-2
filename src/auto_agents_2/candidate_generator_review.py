@@ -77,6 +77,8 @@ def require_invocation(engine, rid, record, access):
     if (not invocation.get('result') or invocation.get('candidate_seal') != access.input_seal
             or invocation.get('workspace_access') != digest(access.model_dump())):
         raise StateConflict('Implementation review lost its exact readonly candidate invocation')
+    if invocation.get('cleanup_record'):
+        engine.sandbox.confirm_record(invocation['cleanup_record'])
     authority = engine.authority.receipt(rid, invocation['result'])
     ref = access.candidate
     request, schema = engine._prepare_invocation_context('review', record['input']['request'], ReviewResult,

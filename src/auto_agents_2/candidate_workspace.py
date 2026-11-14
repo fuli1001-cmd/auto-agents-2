@@ -1070,7 +1070,7 @@ class CandidateWorkspace:
         self._save(ref, data)
         return receipt
 
-    def accept(self, ref, metadata):
+    def accept(self, ref, metadata, *, publication=None):
         data = self.record(ref)
         seal = self.verify_seal(ref, ref.seal)
         if (metadata.get("output_protocol") != PROTOCOL
@@ -1081,8 +1081,11 @@ class CandidateWorkspace:
             entry = seal.entries.get(parsed.path)
             if not entry or parsed.seal != ref.seal or parsed.object != entry.get("object"):
                 raise StateConflict("Accepted document reference does not match the final source seal")
-        if data.get("pending_derivation") or data.get("pending_runtime") or data.get('failed_installation') or data.get('generator_recheck'):
+        if data.get("pending_derivation") or data.get("pending_runtime") or data.get('failed_installation'):
             raise StateConflict("Unfinished controller operations block candidate acceptance")
+        if data.get('generator_recheck'):
+            from .candidate_generator_acceptance import require_acceptance
+            require_acceptance(self, ref, data)
         required = {
             "clarify": {"coverage_review"}, "provider_research": {"research_review"},
             "prototype": {"prototype_review", "human_approval", "browser_checks"},
@@ -1140,7 +1143,10 @@ class CandidateWorkspace:
                 raise StateConflict("Candidate already has a different acceptance receipt")
             return accepted
         data.update(status="ACCEPTED", acceptance=accepted)
-        self._save(ref, data)
+        if publication is None:
+            self._save(ref, data)
+        else:
+            publication(ref, data, accepted)
         return accepted
 
     def authorize_execution(self, ref, *, publication=None):

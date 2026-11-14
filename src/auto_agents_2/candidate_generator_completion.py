@@ -20,8 +20,9 @@ def require_binding(candidates, ref, data):
     _, rid, key = active
     record = candidates.store.get(rid, key + '/environment', {})
     node = candidates.store.get(rid, key + '/node-ci', {})
+    from .candidate_generator_acceptance import expected_candidate
     if (record.get('phase') not in {'reserved', 'launch_reserved', 'completed'} or record['input']['candidate'] != ref.model_dump()
-            or data != node.get('candidate_authorized')):
+            or data != expected_candidate(candidates, rid, key, node.get('candidate_authorized'))):
         raise StateConflict('Environment metadata probe lost its exact candidate scope')
     return True
 

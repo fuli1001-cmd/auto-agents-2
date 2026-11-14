@@ -41,7 +41,8 @@ def validate_completed(engine, rid, key, *, db=None):
             producer_key = 'candidate-verification/' + digest([binding.model_dump(), identity])
             producer = store.checkpoint_get_db(connection, rid, producer_key, {})
             canonical = {'version': 1, 'status': 'completed', 'binding': binding.model_dump(), 'checks': saved.get('checks')}
-            expected = {'version': 1, 'candidate': ref.model_dump(), 'candidate_record': candidates.record(ref),
+            expected = {'version': 1, 'candidate': ref.model_dump(),
+                'candidate_record': verified_environment['input']['node']['candidate_authorized'],
                 'environment': verified_environment, 'commands': [command.model_dump() for command in commands],
                 'operation': operation, 'phase': 'completed', 'execution': binding.model_dump(),
                 'producer': producer_key, 'checks': producer.get('checks'), 'observation': producer}
@@ -81,9 +82,11 @@ def require_binding(candidates, ref, data):
         require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
         record = store.checkpoint_get_db(db, rid, key + '/checks', {})
         environment = store.checkpoint_get_db(db, rid, key + '/environment')
+        from .candidate_generator_acceptance import expected_candidate
         if (record.get('phase') not in {'reserved', 'started', 'completed'}
                 or record.get('environment') != environment or environment.get('phase') != 'completed'
-                or record.get('candidate') != ref.model_dump() or record.get('candidate_record') != data):
+                or record.get('candidate') != ref.model_dump()
+                or expected_candidate(candidates, rid, key, record.get('candidate_record')) != data):
             raise StateConflict('Formal checks lost their exact candidate/environment reservation')
         require_inputs(store, db, rid, key, environment)
         observation = environment['observation']

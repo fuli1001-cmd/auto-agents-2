@@ -430,6 +430,8 @@ def validate_completion(candidates, rid, key, command, completed):
         if protection is None:
             raise StateConflict('Generator node installation has no protection observation')
         observed = node_candidate(candidates, rid, key, value, observed, node)
+    from .candidate_generator_acceptance import expected_candidate as accepted_candidate
+    observed = accepted_candidate(candidates, rid, key, observed)
     if candidates.record(ref) != observed or completed.get('candidate_after') != expected:
         raise StateConflict('Generator completion changed spec/writer/source or another candidate field')
     if completed['phase'] == 'failed':

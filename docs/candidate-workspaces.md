@@ -1254,8 +1254,15 @@ budget postimage is valid on restart; other source, authority, task or budget dr
 still blocks. Completed refusals reproduce the original failure without commands,
 reviews or new author rounds, and require the original reports and archives to
 remain intact. A new task/plan/base cannot borrow that terminal observation.
-Successful acceptance/Git publication and subsequent newly authorized recovery
-remain separate continuations; neither checks nor an approved review accepts the task.
+The successful single-root path now publishes source-bound formal-check and
+implementation-review gates, followed by the ordinary candidate acceptance receipt.
+Both publications recheck the frozen producers and full episode controls in their
+transactions. Only these exact candidate postimages are admitted: spec, writer,
+author seal and reviewed inputs cannot be refreshed. Interrupted gates or acceptance
+reuse the same candidate and receipts without commands or provider calls. Private Git
+commit/integration, successful task/permit publication and subsequent newly authorized
+recovery remain separate continuations. Candidate acceptance alone does not publish
+task success.
 Additional roots or pending generated type
 source remain explicitly blocked until their own finite continuations exist. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the

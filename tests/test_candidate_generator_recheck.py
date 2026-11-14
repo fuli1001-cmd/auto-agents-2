@@ -8,9 +8,14 @@ from auto_agents_2.candidate_generator_recheck import reserve
 from auto_agents_2.faults import StateConflict
 
 
-async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False, browser_package=False, shared_cache_root=None, browser_native=False, metadata_runtime=False, broken_implementation=False):
+async def dispatched(tmp_path, monkeypatch, *, successful_recheck=False, variable_exit=False, browser_package=False, shared_cache_root=None, browser_native=False, metadata_runtime=False, broken_implementation=False, before_acceptance=True):
     case = prepared(tmp_path)
     engine, rid, plan, base, context = case
+    if before_acceptance:
+        from auto_agents_2 import candidate_generator_acceptance
+        def boundary(*args, **kwargs):
+            raise StateConflict('Generator environment prepared; formal task verification and acceptance still require their own consumers')
+        monkeypatch.setattr(candidate_generator_acceptance, 'accept', boundary)
     if broken_implementation:
         original_author_response = engine.agent._respond
         async def broken(stage, *args, **kwargs):
