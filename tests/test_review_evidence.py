@@ -235,9 +235,17 @@ async def test_final_review_receives_current_public_comparisons_and_design_recei
     result = await workflow.start(str(requirements))
     assert result["status"] == "SUCCEEDED" and observed == ["final-review"]
     rid = result["id"]
-    assert workflow.store.get(rid, "candidate/design") is None
+    pending = workflow.store.get(rid, "candidate/design")
+    assert pending["output_protocol"] == "workspace-files-v1" and pending["integrated"]
+    assert pending["metadata"] == workflow.store.get(rid, "design")
+    from auto_agents_2.candidate_workspace import CandidateRef
+    candidate = CandidateRef.model_validate(pending["candidate"])
+    record = workflow.authoring.candidates.record(candidate)
+    assert record["status"] == "INTEGRATED" and record["acceptance"]
+    workflow.authoring.candidates.verify_seal(candidate, candidate.seal)
     receipt = DesignDocuments(workflow).context(rid, project)
-    assert receipt["status"] == "approved" and receipt["origin"] == "design/review-receipt"
+    assert receipt["status"] == "approved" and receipt["origin"] == "candidate/design"
+    assert receipt["review_artifact"] == pending["review_artifact"]
     assert workflow.artifacts.json(receipt["review_artifact"])["approved"]
     assert "design/review-receipt" in workflow.store.get(rid, "delivery/receipt")["evidence"]
 

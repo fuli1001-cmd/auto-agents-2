@@ -4352,7 +4352,8 @@ class WorkflowEngine:
         return self._candidate_checks(plan, work) if plan else (
             parse_intake(self.store.get(rid, "clarify")).verification or self.config.load().verification)
 
-    async def _verify_reused_source(self, rid, work, evidence_run, inherited, plan, approval_context, environment, *, candidate_ref=None):
+    async def _verify_reused_source(self, rid, work, evidence_run, inherited, plan, approval_context, environment, *,
+                                    candidate_ref=None, review_operation="no-change-review", review_context=None):
         # A source-only match cannot establish current environment or evidence identity.
         candidate = None
         if candidate_ref is None:
@@ -4387,7 +4388,7 @@ class WorkflowEngine:
         history = SourceHistory(self)
         source_history = (history.collect_plan(rid, work, plan) if plan is not None
                           else history.collect_protected(rid, work))
-        review = await self._invoke("verify", {**approval_context, "project": self.contexts.build(work),
+        review = await self._invoke("verify", {**(review_context or {}), **approval_context, "project": self.contexts.build(work),
                                     "source_history": source_history,
                                     "preview_contracts": PreviewEvidence(self).contracts(rid, plan),
                                     "verification_contract": self._verification_contract(checks),
@@ -4395,7 +4396,7 @@ class WorkflowEngine:
                                     "specification": self.store.get(rid, "clarify"),
                                     "approved_prototype_visuals": self.store.get(rid, "prototype_approval", {}).get("visuals", []),
                                     "evidence": [c.model_dump() for c in evidence], "implemented_visuals": visuals},
-                                    ReviewResult, work, rid, "no-change-review", fresh=True,
+                                    ReviewResult, work, rid, review_operation, fresh=True,
                                     **({"interactive_retry": False, "workspace_access": self._final_review_access(candidate_ref)}
                                        if candidate_ref is not None else {}))
         if not review.approved:
@@ -4836,7 +4837,7 @@ class WorkflowEngine:
                     from .candidate_final import verification_source
                     with verification_source(self, rid, journal) as (work, environment):
                         if fresh:
-                            commands = self._candidate_checks(plan, work)
+                            commands = self._reuse_commands(rid, work, plan)
                             assessment = reusable(commands, checks, work, environment, self.artifacts)
                             if not assessment.allowed:
                                 raise ValueError(assessment.reason)

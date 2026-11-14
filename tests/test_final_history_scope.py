@@ -30,8 +30,8 @@ async def test_integrated_review_keeps_planned_configuration_history(tmp_path, r
     class Agent(CodingAgent):
         advanced = False
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
-            result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+            result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
             if stage == "plan":
                 result.tasks[0].allowed_paths.extend(CONFIGS)
             if stage == "implement":

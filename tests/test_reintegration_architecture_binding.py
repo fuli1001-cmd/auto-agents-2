@@ -29,7 +29,7 @@ class ArchitectureAdvancingAgent(ApprovingAgent):
         self.reintegrated_contexts = []
         self.incoming_commit = None
 
-    async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+    async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
         if operation.startswith("reintegration-review/"):
             assert fresh
             assert (work / ARCHITECTURE).read_text() == INCOMING
@@ -53,7 +53,7 @@ class ArchitectureAdvancingAgent(ApprovingAgent):
                 # A well-formed, previously approved response, now for the wrong
                 # source and evidence. Production authority validation must reject it.
                 return schema.model_validate(copy.deepcopy(self.original_review))
-        result = await super().invoke(stage, context, schema, work, rid, operation, fresh)
+        result = await super()._respond(stage, context, schema, work, rid, operation, fresh)
         if operation == "final-review" and self.original_review is None:
             assert context["design_review"]["status"] == "approved"
             assert context["design_review"]["documents"][ARCHITECTURE]["hash"] == digest(ORIGINAL.encode())

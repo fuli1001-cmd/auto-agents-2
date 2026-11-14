@@ -90,8 +90,10 @@ class CandidateDelivery:
             raise StateConflict("Candidate runtime repair needs its scoped direct-source continuation; preserve the journal")
         if not journal.get("candidate_binding") or journal["candidate_binding"].get("commit") != journal["candidate"]:
             raise StateConflict("Delivery merge lacks its exact candidate binding")
-        plan = parse_plan(journal["plan"])
-        if plan != parse_plan(self.store.get(rid, "plan")):
+        plan_data = journal["plan"]
+        plan = parse_plan(plan_data) if plan_data is not None else None
+        current_plan = self.store.get(rid, "plan")
+        if plan != (parse_plan(current_plan) if current_plan is not None else None):
             raise StateConflict("Delivery cannot merge across an unreviewed plan change")
         # A changed counter is not a new source or permission to abandon an old
         # observation. The frozen journal below still binds its cumulative count.
@@ -118,6 +120,8 @@ class CandidateDelivery:
             self.store.checkpoint(rid, key, pending)
         if pending["merge"]["conflicts"]:
             self.require_contract_tree(parent, pending["merge"]["conflict_tree"])
+            if plan is None:
+                raise StateConflict("No-plan delivery merge has conflicts; preserve the source without inventing a repair scope")
             return await self.repair_conflict(rid, journal, key, pending, parent, plan)
         new_source = "spec" not in pending
         if new_source:
@@ -134,7 +138,7 @@ class CandidateDelivery:
             spec = CandidateSpec.for_run(self.store, run=rid, operation=key, stage="readme", purpose="delivery_recheck",
                 generation=journal["reintegrations"], allowed_paths=["README.md", "docs", ".env.example"],
                 generated_paths=generated, sensitive_paths=self.engine.config.load().sensitive_paths,
-                contracts={"plan": digest(plan.model_dump()), "authority": digest(pending["authority_sources"]),
+                contracts={"plan": digest(plan.model_dump() if plan else None), "authority": digest(pending["authority_sources"]),
                            "delivery_input": digest(journal), candidate_exports.GENERATOR: candidate_exports.CONTRACT})
             pending.update(spec=spec.model_dump(), base=journal["incoming"], baseline_hash=tree_hash(target),
                 integration=str(target), phase="creating", review_operation=f"reintegration-review/{journal['reintegrations']}")
@@ -158,6 +162,13 @@ class CandidateDelivery:
         ref = self.candidates.derived_ref(CandidateRef.model_validate(pending["candidate"]))
         self.require_inputs(rid, journal, pending)
         self.require_contract_source(parent, ref)
+        if plan is None:
+            from .candidate_reuse import CandidateReuse
+            # A real external baseline has no implementation plan to fabricate.
+            # Keep the merge/inspection owner and run its original coverage
+            # contract on this candidate before independent acceptance.
+            return await CandidateReuse(self.engine, key=key).verify(rid, Path(pending["integration"]),
+                None, {}, self.store.run(rid)["data"].get("coverage_evidence"), {}, pending, deliver=False)
         self.engine._task_design_context(rid, Path(ref.source))
         self.engine._task_approval_context(rid, Path(ref.source), pending["request"])
         return await CandidateFinal(self.engine, key=key).execute(rid, Path(pending["integration"]), plan,

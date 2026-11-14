@@ -58,7 +58,7 @@ async def test_rejected_and_failed_candidates_survive_real_repair_pause_resume_a
         implementations = 0
         interrupted = False
 
-        async def invoke(self, stage, context, schema, workspace, rid, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, rid, operation, fresh=False):
             if "source_history" in context:
                 item = capture(workflow, stage, context, workspace)
                 observations.append((stage, operation, item))
@@ -89,7 +89,7 @@ async def test_rejected_and_failed_candidates_survive_real_repair_pause_resume_a
                 if not self.interrupted:
                     self.interrupted = True
                     raise asyncio.CancelledError()
-            result = await super().invoke(stage, context, schema, workspace, rid, operation, fresh)
+            result = await super()._respond(stage, context, schema, workspace, rid, operation, fresh)
             if stage == "plan":
                 result.tasks[0].allowed_paths = sorted([CONFIG, "calc.py", "tests"])
             if stage == "implement":
@@ -157,7 +157,7 @@ async def test_real_no_plan_reuse_and_reintegration_choose_only_protected_histor
     observed = []
 
     class Agent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, rid, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, rid, operation, fresh=False):
             if stage == "verify":
                 _, manifest, mounted = capture(workflow, stage, context, workspace)
                 observed.append(operation)
@@ -168,7 +168,7 @@ async def test_real_no_plan_reuse_and_reintegration_choose_only_protected_histor
                 if reintegrate and operation == "no-change-review":
                     (project / "user.txt").write_text("concurrent user work\n")
                     commit(project, "Concurrent user work")
-            return await super().invoke(stage, context, schema, workspace, rid, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, rid, operation, fresh)
 
     workflow = engine(project, Agent())
     for name, body in {"calc.py": "def add(a, b):\n    return a + b\n", TEST: ASSERTIONS, CONFIG: CONFIGS[CONFIG]}.items():
@@ -179,6 +179,9 @@ async def test_real_no_plan_reuse_and_reintegration_choose_only_protected_histor
     result = await workflow.start(str(requirements))
     assert result["status"] == "SUCCEEDED" and result["data"]["outcome"] == "NO_CHANGES"
     assert observed == ["no-change-review", *(["reintegration-review/1"] if reintegrate else [])]
+    assert not any(stage in {"plan", "implement", "readme"} for stage, _ in workflow.agent.calls)
+    assert workflow.store.get(result["id"], "plan") is None
+    assert workflow.store.get(result["id"], "verify/candidate")["candidate"]["source"]
     if reintegrate:
         assert (project / "user.txt").read_text() == "concurrent user work\n"
 
@@ -187,7 +190,7 @@ async def test_real_diagnosis_and_frozen_patch_review_share_scope_across_restart
     captured = []
 
     class Agent(HandoffAgent):
-        async def invoke(self, stage, context, schema, workspace, rid, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, rid, operation, fresh=False):
             if "source_history" in context:
                 history, manifest, mounted = capture(self.workflow, stage, context, workspace)
                 captured.append((operation, history, manifest))
@@ -199,7 +202,7 @@ async def test_real_diagnosis_and_frozen_patch_review_share_scope_across_restart
                     progress = self.workflow.recovery_policy.progress.inputs(rid,
                         record, workspace, old)
                     assert progress["source_history"] == history
-            return await super().invoke(stage, context, schema, workspace, rid, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, rid, operation, fresh)
 
     agent = Agent(assert_stage="both", interrupt=True)
     workflow, rid, work, old, record = setup_handoff(tmp_path, agent)

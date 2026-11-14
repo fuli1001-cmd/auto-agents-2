@@ -11,7 +11,6 @@ from auto_agents_2.candidate_workspace import CandidateRef
 from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import Command, Coverage, IntakeMetadata, Requirement
-from auto_agents_2.review_authority import InvalidAuthorityReview
 from auto_agents_2.sandbox import SandboxRunner
 from auto_agents_2.workspace import git
 
@@ -120,7 +119,7 @@ async def test_concurrent_review_changes_cannot_accept_intake(tmp_path, change):
         else:
             (work / "app.py").write_text("third user baseline\n")
     agent.after_review = mutate
-    error = InvalidAuthorityReview if change == "answer" else (StateConflict, PolicyViolation)
+    error = StateConflict if change == "answer" else (StateConflict, PolicyViolation)
     with pytest.raises(error):
         await workflow._candidate_intake_review(rid, metadata, context, 0)
     assert workflow.store.get(rid, "clarify") is None
@@ -128,6 +127,9 @@ async def test_concurrent_review_changes_cannot_accept_intake(tmp_path, change):
     pending = workflow.store.get(rid, "candidate/clarify")
     data = workflow.authoring.candidates.record(CandidateRef.model_validate(pending["candidate"]))
     assert not data.get("acceptance")
+    if change == "answer":
+        assert len(agent.calls) == 2  # Input drift is not a schema-format retry.
+        assert workflow.store.submitted_answers(rid)
     if change == "candidate":
         assert (Path(pending["candidate"]["source"]) / metadata.document_refs[0]["path"]).read_text() == "third user document\n"
     elif change == "baseline":

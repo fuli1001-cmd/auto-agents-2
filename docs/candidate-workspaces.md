@@ -942,3 +942,18 @@ any formal environment or command execution. The rejected files remain in their
 sealed candidate and cannot leak into integration or reset accepted task budgets.
 Historical design/patch-repair tests use genuinely persisted old operations; they
 do not create a new JSON author to emulate the former main flow.
+
+An external baseline can satisfy the request without a prior aa2 plan. Its
+delivery evidence uses the accepted coverage verification contract rather than
+inventing a plan. If the target advances without conflicts, the controller's
+private merge initializes a separate read-only delivery inspection. The existing
+coverage checks and a fresh independent review run on that same candidate, after
+protection and environment preparation. The run remains `NO_CHANGES`, with no
+plan, implementation or documentation author and no implementation round.
+
+Environment completion, acceptance, Git handoff and consumer publication retain
+their distinct recovery boundaries. Completed operations reuse their original
+candidate and evidence. Publication compares the frozen verification owner and
+research input inside the Store transaction, alongside authority, answers, source
+and budget guards; it cannot replace a concurrent verification or research
+record. A no-plan merge conflict remains blocked without inventing a repair scope.
