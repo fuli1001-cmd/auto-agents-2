@@ -14,7 +14,8 @@ from auto_agents_2.recovery import Diagnosis
 from auto_agents_2.util import digest
 
 
-@pytest.mark.parametrize('drift', [None, 'answer', 'permit', 'failed_source', 'native_bytes', 'native_status'])
+@pytest.mark.parametrize('drift', [None, 'answer', 'permit', 'failed_source', 'native_bytes', 'native_status',
+                                  'native_lost_access', 'native_probe'])
 async def test_plan_author_has_own_scope_and_preserves_failed_input(tmp_path, monkeypatch, drift):
     engine, rid, plan, base, context = configured_case(tmp_path)
     seed_requirements(engine, rid, plan)
@@ -74,11 +75,21 @@ async def test_plan_author_has_own_scope_and_preserves_failed_input(tmp_path, mo
             'effort': 'high', 'native_profile': '', 'level': 'fixture', 'prompt_profile': '', 'args': [],
             'environment': {'CODEX_HOME': str(native)}, 'fingerprint': digest('no-launch-plan-fixture')}
         monkeypatch.setattr(router, 'effective', lambda *args: effective)
-        monkeypatch.setattr(router, '_prepare_context', lambda *args: SimpleNamespace(payload={'fixture': 'inline plan'},
-            version='fixture-inline', purpose='plan', selections=[], reference_map={}))
+        prepare_context = router._prepare_context
+        monkeypatch.setattr(router, '_prepare_context', lambda *args: prepare_context(*args) if args[0] == 'material_probe'
+            else SimpleNamespace(payload={'fixture': 'inline plan'},
+                version='fixture-inline', purpose='plan', selections=[], reference_map={}))
+        probe_id = digest('controlled-plan-material-probe')
+        async def material_identity(*args, **kwargs):
+            from auto_agents_2.workspace import file_digest
+            return {'key': probe_id, 'binary': effective['binary'], 'binary_hash': file_digest(Path(effective['binary'])),
+                    'version_hash': digest('synthetic version; no installed qualification')}
+        monkeypatch.setattr(router, '_material_identity', material_identity)
         argv = transport.argv
         def changed_argv(*args, **kwargs):
             result = argv(*args, **kwargs)
+            if drift in {'native_lost_access', 'native_probe'}:
+                return result
             access = kwargs['access']
             if drift == 'native_bytes':
                 target = Path(access.candidate.source) / 'concurrent-plan-input.txt'
@@ -93,10 +104,19 @@ async def test_plan_author_has_own_scope_and_preserves_failed_input(tmp_path, mo
             return result
         monkeypatch.setattr(transport, 'argv', changed_argv)
         async def forbidden_spawn(*args, **kwargs):
+            if drift == 'native_probe':
+                native_changes.append('controlled_probe_launch_boundary')
+                raise asyncio.CancelledError('Controlled probe reached launch boundary; no process/capability produced')
             pytest.fail('Changed writer lifecycle/input after argv preparation must not spawn')
         monkeypatch.setattr(router.sandbox, 'spawn', forbidden_spawn)
         invoke = engine.agent.invoke
         async def route(stage, ctx, schema, work, run, operation, fresh=False, *, access=None):
+            if stage == 'plan' and drift == 'native_lost_access':
+                native_changes.append('ordinary_review_without_access')
+                from auto_agents_2.models import ReviewResult
+                return await router._call(effective, 'review', ctx, ReviewResult, work, run, 'ordinary-review-without-access', True)
+            if stage == 'plan' and drift == 'native_probe':
+                return await router._ensure_material_read(effective, work, run, False)
             target = router.invoke if stage == 'plan' else invoke
             return await target(stage, ctx, schema, work, run, operation, fresh, access=access)
         monkeypatch.setattr(engine.agent, 'invoke', route)
@@ -107,7 +127,7 @@ async def test_plan_author_has_own_scope_and_preserves_failed_input(tmp_path, mo
         sealed.append(result.candidate_ref)
         raise asyncio.CancelledError('Author sealed; plan consumer not yet published')
     monkeypatch.setattr(engine.authoring, 'generate', after_author)
-    with pytest.raises(StateConflict if drift else asyncio.CancelledError):
+    with pytest.raises(StateConflict if drift and drift != 'native_probe' else asyncio.CancelledError):
         await engine.recovery.resume(rid)
     assert engine.store.get(rid, 'rounds/T1')['round'] == 1 and engine.agent.implementations == 1
     assert not engine.store.get(rid, 'develop/task/T1').get('commit')
@@ -115,9 +135,12 @@ async def test_plan_author_has_own_scope_and_preserves_failed_input(tmp_path, mo
         assert not authors and not sealed
         if drift.startswith('native_'):
             assert len(native_changes) == 1
+            if drift in {'native_lost_access', 'native_probe'}:
+                assert engine.store.get(rid, 'material-capability/' + probe_id) is None
+                assert not list((engine.store.root / 'processes').glob('*.json'))
             if drift == 'native_bytes':
                 assert native_changes[0].read_text() == 'preserve concurrent plan input'
-            else:
+            elif drift == 'native_status':
                 key, data = native_changes[0]
                 assert engine.store.get(rid, key) == data
         for key, value in changes.items():

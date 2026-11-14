@@ -226,6 +226,8 @@ class Store:
             validate_activation(self, rid, journal, get)
             from .plan_candidates import validate_candidate_journal
             validate_candidate_journal(self, rid, journal, get)
+            from .failed_environment_plan import validate_activation as validate_failed_activation
+            validate_failed_activation(self, db, rid, journal)
             from .plan_proposals import validate_materialization
             validate_materialization(journal, get, self.root, journal_id)
             if journal["phase"] == "activated":
@@ -365,6 +367,8 @@ class Store:
             if journal.get("output_protocol") == "workspace-files-v1":
                 self._put(db, rid, "plan_revision/pending-handoff", {"journal": key,
                     "candidate": journal["candidate"], "commit": journal["candidate_commit"]})
+            from .failed_environment_plan import record_activation as record_failed_activation
+            record_failed_activation(self, db, rid, journal, key, rows.keys())
             self._event(db, rid, "plan.patch_activated", {"revision": revision + 1, "affected": journal["affected"], "journal": key})
 
     def finish_plan_candidate_handoff(self, rid, pointer, journal, candidate):
@@ -401,6 +405,8 @@ class Store:
             from .final_plan_transition import validate_activation
             validate_activation(self, rid, journal, lambda key:
                 self._submitted_answers(db, rid) if key == "authority/submitted-answers" else get(key))
+            from .failed_environment_plan import validate_activation as validate_failed_activation
+            validate_failed_activation(self, db, rid, journal)
             upstream = {k: v for k, v in sources.items() if k not in {"plan", "plan_revision/current"}}
             upstream["provider_research"] = digest(get("provider_research"))
             self._put(db, rid, "candidate/plan", {"output_protocol": "workspace-files-v1",

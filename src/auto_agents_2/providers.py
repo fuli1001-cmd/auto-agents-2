@@ -609,6 +609,8 @@ class ProviderRouter:
         from .candidate_environment_failure import provider_read_binding
         role = _workspace_access.get()
         selected_access = role[1] if role and role[0] == operation else None
+        from .candidate_environment_failure import require_plan_author_dispatch
+        require_plan_author_dispatch(stage, workspace, run_id, access or selected_access, operation=operation)
         failed_read = provider_read_binding(self.store, stage, workspace, run_id, selected_access)
         read_access = selected_access if failed_read is not None else None
         scope = current_call(self.store, run_id, stage, operation)
@@ -900,9 +902,9 @@ class ProviderRouter:
                             'operation': operation, 'provider': eff['provider'], 'input': input_identity,
                             'access': read_access.model_dump(), 'source': failed_read['observation'],
                             'config_hash': eff['fingerprint']})
+                from .candidate_environment_failure import require_plan_author_dispatch
+                require_plan_author_dispatch(stage, original_workspace, run_id, access or selected_access, operation=operation)
                 if access:
-                    from .candidate_environment_failure import require_plan_author_dispatch
-                    require_plan_author_dispatch(stage, workspace, run_id, access)
                     from .candidate_environment_repair import require_native_call
                     from .candidate_workspace import CandidateWorkspace
                     require_native_call(CandidateWorkspace(self.store, resource_manager), access, operation, required=failed_writer)
@@ -1170,8 +1172,10 @@ class ProviderRouter:
         resources = ResourceManager(self.store, self.config.load().cleanup)
         with resources.temporary("read-challenge") as directory:
             context, expected = await challenge_files(ArtifactStore(self.store.root), directory, image_read)
-            response = await self._call(eff, "material_probe", context, ReadChallengeResult,
-                                        workspace, run_id, "material-probe/" + identity, True)
+            from .candidate_environment_failure import plan_material_probe_scope
+            with plan_material_probe_scope(run_id, workspace, 'material-probe/' + identity):
+                response = await self._call(eff, "material_probe", context, ReadChallengeResult,
+                                            workspace, run_id, "material-probe/" + identity, True)
             proof = confirm_read(response, expected)
             self.store.checkpoint(run_id, key, {**proof, "capability": identity,
                                               "scope": "text and PNG read; not task correctness" if image_read else "text read; not task correctness"})

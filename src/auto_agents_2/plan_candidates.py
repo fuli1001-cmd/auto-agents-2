@@ -198,7 +198,15 @@ class PlanCandidates:
     def snapshot_task(self, rid, task_id, saved):
         ref = CandidateRef.model_validate(saved["candidate"])
         data = self.candidates.record(ref)
-        self.candidates.verify_seal(ref, ref.seal)
+        failed = saved.get('candidate_environment_failure')
+        if failed:
+            from .candidate_environment_failure import require_diagnosis_source, require_owner
+            with self.store.connect() as db:
+                require_owner(self.store, db, rid, failed)
+            if require_diagnosis_source(self.candidates, failed) != ref or failed['task_key'] != 'develop/task/' + task_id:
+                raise StateConflict('Plan snapshot lost its exact retained failed task source')
+        else:
+            self.candidates.verify_seal(ref, ref.seal)
         with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
             source = tree_hash(Path(ref.source))
             if saved.get("source_hash") != source or saved.get("workspace") != ref.source or ref.run != rid:
@@ -206,6 +214,13 @@ class PlanCandidates:
             snapshot = {"output_protocol": "workspace-files-v1", "candidate": ref.model_dump(),
                 "workspace": ref.source, "source_hash": source, "state_hash": digest(saved),
                 "task_id": task_id, "baseline_commit": data["baseline"]["commit"]}
+            if failed:
+                snapshot['failed_environment_source'] = failed
+                active = self.store.get(rid, 'recovery/active')
+                snapshot['failed_environment_owner'] = self.store.get(rid, failed['owner'])
+                snapshot['failed_environment_active'] = active
+                snapshot['failed_environment_permit_key'] = active['permit']
+                snapshot['failed_environment_permit'] = self.store.get(rid, active['permit'])
             return snapshot, self.engine.contexts.build(Path(ref.source))
 
     async def review(self, rid, pending, context, schema, operation):
@@ -220,7 +235,10 @@ class PlanCandidates:
             pending["review_binding"] = binding
             self.store.checkpoint(rid, self.key(pending["spec"]["operation"].removeprefix("recovery/patch/")), pending)
         data = self.candidates.record(ref)
-        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+        from .candidate_environment_failure import plan_review_scope
+        key = self.key(pending['spec']['operation'].removeprefix('recovery/patch/'))
+        with plan_review_scope(self.engine, rid, key, pending), source_identity_scope(
+                ref, data["spec"]["sensitive_paths"], data["placeholders"]):
             result = await self.engine._invoke("review", context, schema, Path(ref.source), rid, operation,
                 fresh=True, interactive_retry=False,
                 workspace_access=WorkspaceAccess(mode="read_only", purpose="plan_review", candidate=ref, input_seal=ref.seal))
@@ -326,7 +344,14 @@ def validate_snapshot(store, rid, snapshot):
     ref = CandidateRef.model_validate(snapshot["candidate"])
     candidates = CandidateWorkspace(store, None)
     data = candidates.record(ref)
-    candidates.verify_seal(ref, ref.seal)
+    if snapshot.get('failed_environment_source'):
+        from .candidate_environment_failure import require_diagnosis_source
+        failed = snapshot['failed_environment_source']
+        if (require_diagnosis_source(candidates, failed) != ref or failed['source_hash'] != snapshot['source_hash']
+                or failed['task_key'] != 'develop/task/' + snapshot['task_id']):
+            raise StateConflict('Retained plan failure snapshot lost its exact non-execution observation')
+    else:
+        candidates.verify_seal(ref, ref.seal)
     with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
         if ref.run != rid or ref.source != snapshot["workspace"] or tree_hash(Path(ref.source)) != snapshot["source_hash"]:
             raise StateConflict("Retained task snapshot no longer matches its exact candidate")
@@ -345,6 +370,10 @@ def finish_handoff(store, rid, work):
             or store.get(rid, "plan_revision/current", {}).get("revision") != journal["base_revision"] + 1):
         raise StateConflict("Plan Git handoff no longer matches its exact activated metadata")
     validate_candidate_journal(store, rid, journal, lambda key: store.get(rid, key))
+    from .failed_environment_plan import validate_activation as validate_failed_activation
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        validate_failed_activation(store, db, rid, journal)
     ref = CandidateRef.model_validate(journal["candidate"])
     candidates = CandidateWorkspace(store, None)
     WorkspaceManager(store.root.parent).handoff_candidate(candidates, ref, work)

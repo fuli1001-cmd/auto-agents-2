@@ -188,9 +188,10 @@ def require_diagnosis_source(candidates, binding):
 
 _diagnostic_source = ContextVar('failed_environment_diagnostic_source', default=None)
 _plan_author_source = ContextVar('failed_environment_plan_author_source', default=None)
+_plan_material_probe = ContextVar('failed_environment_plan_material_probe', default=None)
 
 
-def _require_plan_author(engine, rid, frozen, access=None, *, stage=None, work=None):
+def _require_plan_author(engine, rid, frozen, access=None, *, stage=None, work=None, readonly=False):
     binding, pending, key, permit_key, permit = frozen
     store = engine.store
     with store.connect() as db:
@@ -211,7 +212,16 @@ def _require_plan_author(engine, rid, frozen, access=None, *, stage=None, work=N
         if access is not None:
             ref = access.candidate
             data = engine.authoring.candidates.record(ref) if ref else {}
-            if (stage != 'plan' or not ref or ref.run != rid or str(work) != ref.source
+            if readonly:
+                if (stage != 'review' or access.mode != 'read_only' or access.purpose != 'plan_review' or access.lease
+                        or not ref or ref.model_dump() != pending.get('candidate') or ref.run != rid
+                        or str(work) != ref.source or data.get('ref') != ref.model_dump()
+                        or data.get('spec') != pending['spec'] or access.input_seal != ref.seal
+                        or not pending.get('review_binding')):
+                    raise StateConflict('Failed-source plan review lost its separate sealed readonly candidate')
+                engine.authoring.candidates.execution_state(ref)
+                engine.authoring.candidates.verify_seal(ref, ref.seal)
+            elif (stage != 'plan' or not ref or ref.run != rid or str(work) != ref.source
                     or ref.id == binding['candidate']['id'] or data.get('spec') != pending['spec']
                     or access.mode != 'candidate_write' or not access.lease
                     or data.get('status') != 'WRITING' or data.get('ref') != ref.model_dump()
@@ -219,13 +229,14 @@ def _require_plan_author(engine, rid, frozen, access=None, *, stage=None, work=N
                     or data.get('writer', {}).get('lease') != access.lease
                     or data.get('input_seal') != access.input_seal or ref.seal != access.input_seal):
                 raise StateConflict('Plan author must use its own exact candidate write lease, never failed source access')
-            producer = store.checkpoint_get_db(db, rid,
-                'authoring/' + digest([data['spec']['operation'], data['spec']['generation']]), {})
-            if (producer.get('status') != 'dispatched' or producer.get('access') != access.model_dump()
-                    or producer.get('candidate') != ref.model_dump()
-                    or producer.get('attempt') != data['writer']['attempt']):
-                raise StateConflict('Plan author writer producer changed before dispatch')
-            engine.authoring.candidates.verify_seal(ref, access.input_seal)
+            if not readonly:
+                producer = store.checkpoint_get_db(db, rid,
+                    'authoring/' + digest([data['spec']['operation'], data['spec']['generation']]), {})
+                if (producer.get('status') != 'dispatched' or producer.get('access') != access.model_dump()
+                        or producer.get('candidate') != ref.model_dump()
+                        or producer.get('attempt') != data['writer']['attempt']):
+                    raise StateConflict('Plan author writer producer changed before dispatch')
+                engine.authoring.candidates.verify_seal(ref, access.input_seal)
     from .plan_candidates import PlanCandidates
     PlanCandidates(engine).require_inputs(rid, Path(pending['integration']), pending)
 
@@ -240,7 +251,7 @@ def plan_author_scope(engine, rid, key, pending, permit_key):
     frozen = (binding, pending, key, permit_key, engine.store.get(rid, permit_key, {}))
     _require_plan_author(engine, rid, frozen)
     source_token = _diagnostic_source.set(None)
-    author_token = _plan_author_source.set((engine, rid, frozen))
+    author_token = _plan_author_source.set((engine, rid, frozen, False))
     try:
         yield
         _require_plan_author(engine, rid, frozen)
@@ -249,14 +260,49 @@ def plan_author_scope(engine, rid, key, pending, permit_key):
         _diagnostic_source.reset(source_token)
 
 
-def require_plan_author_dispatch(stage, work, rid, access):
+def require_plan_author_dispatch(stage, work, rid, access, *, operation=None):
     selected = _plan_author_source.get()
     if selected is None:
         return
-    engine, run, frozen = selected
+    engine, run, frozen, readonly = selected
+    if stage == 'material_probe' and _plan_material_probe.get() == (selected, rid, str(work), operation):
+        _require_plan_author(engine, rid, frozen, readonly=readonly)
+        return
     if run != rid or access is None:
         raise StateConflict('Failed-source plan author lost its bound invocation access')
-    _require_plan_author(engine, rid, frozen, access, stage=stage, work=work)
+    _require_plan_author(engine, rid, frozen, access, stage=stage, work=work, readonly=readonly)
+
+
+@contextmanager
+def plan_material_probe_scope(rid, work, operation):
+    selected = _plan_author_source.get()
+    token = _plan_material_probe.set((selected, rid, str(work), operation) if selected else None)
+    try:
+        yield
+    finally:
+        _plan_material_probe.reset(token)
+
+
+@contextmanager
+def plan_review_scope(engine, rid, key, pending):
+    binding = _diagnostic_source.get()
+    if binding is None:
+        yield
+        return
+    from .candidate_workspace import CandidateRef, WorkspaceAccess
+    permit_key = pending['spec']['permits'][0]
+    ref = CandidateRef.model_validate(pending['candidate'])
+    access = WorkspaceAccess(mode='read_only', purpose='plan_review', candidate=ref, input_seal=ref.seal)
+    frozen = (binding, pending, key, permit_key, engine.store.get(rid, permit_key, {}))
+    _require_plan_author(engine, rid, frozen, access, stage='review', work=ref.source, readonly=True)
+    source_token = _diagnostic_source.set(None)
+    role_token = _plan_author_source.set((engine, rid, frozen, True))
+    try:
+        yield
+        _require_plan_author(engine, rid, frozen, access, stage='review', work=ref.source, readonly=True)
+    finally:
+        _plan_author_source.reset(role_token)
+        _diagnostic_source.reset(source_token)
 
 
 @contextmanager
@@ -264,8 +310,10 @@ def diagnosis_scope(engine, rid, binding):
     from .candidate_workspace import source_identity_scope
     candidates = engine.authoring.candidates
     ref = require_diagnosis_source(candidates, binding)
-    if (ref.run != rid or engine.authority.identity(rid) != binding['authority_sources']
-            or engine.store.task_origin_state(rid) != binding['origin_state']):
+    owner = engine.store.get(rid, binding['owner'], {})
+    advanced = owner.get('phase') == 'plan_activated'
+    if (ref.run != rid or not advanced and (engine.authority.identity(rid) != binding['authority_sources']
+            or engine.store.task_origin_state(rid) != binding['origin_state'])):
         raise StateConflict('Failed diagnostic source authority or budgets changed')
     data = candidates.record(ref)
     with engine.store.connect() as db:
@@ -277,7 +325,8 @@ def diagnosis_scope(engine, rid, binding):
             require_diagnosis_source(candidates, binding)
             with engine.store.connect() as db:
                 require_owner(engine.store, db, rid, binding)
-            if (engine.authority.identity(rid) != binding['authority_sources']
+            advanced = engine.store.get(rid, binding['owner'], {}).get('phase') == 'plan_activated'
+            if not advanced and (engine.authority.identity(rid) != binding['authority_sources']
                     or engine.store.task_origin_state(rid) != binding['origin_state']):
                 raise StateConflict('Failed source inputs changed during readonly recovery')
     finally:
@@ -328,6 +377,9 @@ def require_owner(store, db, rid, binding):
         return (store._submitted_answers(db, rid) if name == 'authority/submitted-answers'
                 else store.checkpoint_get_db(db, rid, name))
     owner = get(binding['owner'])
+    if owner and owner.get('phase') == 'plan_activated':
+        from .failed_environment_plan import require_owner as require_plan_owner
+        return require_plan_owner(store, db, rid, binding, owner)
     if owner and owner.get('phase') == 'author_reserved':
         from .candidate_environment_repair import require_author_owner
         require_author_owner(store, db, rid, binding, owner)
@@ -371,6 +423,10 @@ def recovery_transaction_guard(store, db, rid, updates, *, dispatch=False):
     if any(row != binding for row in bindings):
         raise StateConflict('Recovery transaction mixed different failed source owners')
     owner = require_owner(store, db, rid, binding)
+    if owner.get('phase') == 'plan_activated':
+        from .failed_environment_plan import validate_updates
+        validate_updates(store, db, rid, binding, owner, updates, dispatch)
+        return binding, owner
     if owner.get('phase') == 'author_reserved':
         if dispatch or 'recovery/active' in updates:
             raise StateConflict('A reserved repair author cannot reopen its earlier diagnostic dispatcher')
@@ -414,6 +470,9 @@ def publish_recovery_owner(store, db, rid, owned, updates):
     if owned is None:
         return
     binding, owner = owned
+    if owner.get('phase') == 'plan_activated':
+        from .failed_environment_plan import publish_controls
+        return publish_controls(store, db, rid, binding, owner, updates)
     if owner.get('phase') == 'author_reserved':
         return  # The immutable author handoff owns its distinct terminal receipt.
     controls = {**owner.get('controls', {})}

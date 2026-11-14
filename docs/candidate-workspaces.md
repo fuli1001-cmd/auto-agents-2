@@ -1118,9 +1118,24 @@ reservation, started plan permit, original failed source and authority inputs;
 these are rechecked before dispatch. This does not extend the failed task's
 readonly diagnosis access to a plan writer. A sealed author response can be
 reused after interruption, and invalid amendments retain normal rejection and
-correction handling. Full activation from this failed-generator source still
-requires a typed retained-source snapshot and subsequent consumer handoff; the
-ordinary successful-seal snapshot does not admit the failed generator delta.
+correction handling. Plan snapshots now retain the explicit failed-source
+observation separately from the successful candidate seal. Independent plan
+review uses its own sealed readonly candidate; it receives no write capability
+to the failed task source. Ordinary calls with missing access fail before spawn;
+only a controller-owned material probe has the separate preparation exception.
+
+First activation compares the review-frozen failed owner, active responsibility
+and exact PlanPatch permit inside the activation transaction. That transaction
+records only its actual postimages. Both the Git entry and final handoff
+publication recheck those bindings. A completed Git handoff can reconcile without
+another author, while source/owner/permit/budget drift remains blocked.
+Plan-permit completion, the uniquely derived patch-followup reservation and its
+dispatch have separate exact transitions. Dispatch requires all affected task
+consumers, the same followup permit, matching verifying cycle, active retirement
+and completion record in one write set. It cannot expand an author's scope or
+absorb an unrelated cycle. A new author after this plan advance still requires
+its separately bound failed-source baseline initialization; the ordinary
+successful-seal path does not admit the failed generator delta.
 
 A complete nonzero `npm ci` exit with confirmed owned cleanup has a separate
 installation-failure observation. Initial admission is limited to an unchanged
