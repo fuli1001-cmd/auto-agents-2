@@ -11,7 +11,7 @@ VERSION = "1"
 FILES = {"aa2-pip.lock": "requirements.lock", "aa2-conda.lock": "conda-explicit.lock"}
 CONTRACT = digest({"version": VERSION, "generator": GENERATOR, "files": FILES})
 PURPOSES = {("readme", "documentation"), ("readme", "delivery_recheck"), ("implement", "delivery_repair"),
-            ("implement", "final_task_repair")}
+            ("implement", "final_task_repair"), ("implement", "final_task_recheck")}
 
 
 def reserve(engine, ref, environment):

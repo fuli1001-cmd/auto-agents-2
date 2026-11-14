@@ -176,7 +176,10 @@ async def reserve_followup(engine, rid, key):
     if saved:
         handoff = engine.store.get(rid, key + "/handoff")
         _require_followup_inputs(engine, rid, key, record, handoff, expected=saved["postimages"])
-        engine.recovery_policy.validate_consumption(rid, saved["permit"], expected={"repair"})
+        if saved["permit_record"]["action"]["action"] not in {"repair", "recheck"}:
+            raise StateConflict("Unsupported final plan follow-up action")
+        engine.recovery_policy.validate_consumption(rid, saved["permit"],
+            expected={saved["permit_record"]["action"]["action"]})
         return saved
     intent = engine.store.get(rid, key + "/followup-intent")
     handoff = engine.store.get(rid, key + "/handoff") if intent else complete_plan(engine, rid, key)
@@ -199,7 +202,8 @@ async def reserve_followup(engine, rid, key):
     for task_id in supported - {task.id}:
         dependent = next(row for row in plan.tasks if row.id == task_id)
         require_retained_implementation(engine, rid, dependent, record["guards"], handoff["postimages"])
-    decision = RecoveryDecision(failure_id=failure.id, action="repair", task_ids=[task.id],
+    action = "repair" if task.id in journal["reopen"] else "recheck"
+    decision = RecoveryDecision(failure_id=failure.id, action=action, task_ids=[task.id],
         budget_owner=failure.origin_id, budget_owners=[task.origin_id or task.id], evidence_refs=failure.evidence_refs,
         reason="Implement and independently verify the accepted local plan on the retained final source")
     cid = engine.recovery_policy.cycle_id(failure, active)
@@ -223,8 +227,8 @@ async def reserve_followup(engine, rid, key):
     with scope(engine, source):
         choice, issued = await engine.recovery_policy.authorize(rid, failure, active,
             Path(record["snapshot"]["candidate"]["source"]), plan, decision,
-            operation="patch-followup", established=True, candidates={"repair": decision})
-    permit = engine.recovery_policy.validate_consumption(rid, issued, expected={"repair"})
+            operation="patch-followup", established=True, candidates={action: decision})
+    permit = engine.recovery_policy.validate_consumption(rid, issued, expected={action})
     if (issued != permit_key or choice != decision or not permit or permit.get("phase") != "reserved"
             or permit.get("outcome") or permit.get("source_hash") != record["snapshot"]["source_hash"]
             or permit.get("plan_hash") != digest(plan.model_dump())
@@ -333,6 +337,7 @@ async def reserve_joint(engine, rid, key):
         "guards": guards, "authority_sources": handoff["authority_sources"], "origin_state": handoff["origin_state"],
         "integration": record["integration"], "base": handoff["commit"], "baseline_hash": handoff["baseline_hash"],
         "documentation_input": record["guards"]["candidate/readme"], "plan_advance": advance,
+        "inspection": followup["permit_record"]["action"]["action"] == "recheck",
         "initialization": merged["initialization"]}
     with engine.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")

@@ -12,6 +12,7 @@ from .workspace import git, tree_hash
 
 CONTRACT = "final_task_repair"
 PURPOSE = "final_task_repair"
+RECHECK_PURPOSE = "final_task_recheck"
 
 
 def owner(active):
@@ -59,7 +60,7 @@ def require_retained_implementation(engine, rid, task, historical, current):
         raise StateConflict("Joint readonly task source differs from its accepted contract")
 
 
-def input_affected_tasks(engine, rid, plan, writer, frozen):
+def input_affected_tasks(engine, rid, plan, writer, frozen, *, writing=True):
     """Actual M changes and possible writer effects invalidate retained inputs."""
     import re
     from pathlib import PurePosixPath
@@ -101,7 +102,7 @@ def input_affected_tasks(engine, rid, plan, writer, frozen):
         old = engine.workspaces.entries(saved["commit"])
         changed = {name for name in old.keys() | merged.keys() if old.get(name) != merged.get(name)}
         if (global_input or any(path_allowed(name, inputs) for name in changed)
-                or any(overlaps(read, write) for read in inputs for write in writer.allowed_paths)):
+                or writing and any(overlaps(read, write) for read in inputs for write in writer.allowed_paths)):
             result.add(task.id)
     return result
 
@@ -164,18 +165,21 @@ def reserve_author(engine, rid, active, plan):
     if len(frozen["tasks"]) != 1:
         raise StateConflict("Multiple selected final repair writers need explicit serial ownership; retain the named permits")
     task = next(task for task in plan.tasks if task.id == frozen["tasks"][0]["id"])
+    readonly = frozen.get("inspection", False)
     round_key = "rounds/" + (task.origin_id or task.id)
     prior = frozen["guards"][round_key] or {"round": 0, "stalled": 0, "failure": ""}
-    reserved = {**prior, "round": prior["round"] + 1}
+    reserved = dict(prior) if readonly else {**prior, "round": prior["round"] + 1}
     permit_key = frozen["permit"]
     permit = frozen["guards"][permit_key]
+    if permit.get("action", {}).get("action") != ("recheck" if readonly else "repair"):
+        raise StateConflict("Joint execution reservation has the wrong author/inspection permit")
     from .plan_revision import descendants
     affected = descendants(plan, [task.id])
     if frozen.get("plan_advance"):
         # An accepted task with undeclared/global check inputs cannot retain its
         # old evidence across this source/plan advance. Recheck it independently
         # on V; the named writer and its scope/round remain unchanged.
-        affected |= input_affected_tasks(engine, rid, plan, task, frozen)
+        affected |= input_affected_tasks(engine, rid, plan, task, frozen, writing=not readonly)
     affected = sorted(affected)
     historical = (engine.store.get(rid, frozen["plan_advance"]["owner"])["guards"]
                   if frozen.get("plan_advance") else frozen["guards"])
@@ -188,22 +192,23 @@ def reserve_author(engine, rid, active, plan):
         state_key = "task_state/" + task_id
         state = frozen["guards"][state_key] or {"version": 1, "revision": 1}
         states[state_key] = {**state, "revision": state.get("revision", 1) + 1,
-                            "implementation": "needs_repair" if task_id == task.id else "accepted", "evidence": "stale"}
-    spec = CandidateSpec.for_run(engine.store, run=rid, operation=key + "/author/" + task.id,
-        stage="implement", purpose=PURPOSE, generation=reserved["round"], task=task.id,
+                            "implementation": ("pending" if readonly else "needs_repair") if task_id == task.id else "accepted",
+                            "evidence": "stale"}
+    spec = CandidateSpec.for_run(engine.store, run=rid, operation=key + ("/inspection/" if readonly else "/author/") + task.id,
+        stage="implement", purpose=RECHECK_PURPOSE if readonly else PURPOSE, generation=reserved["round"], task=task.id,
         origin=task.origin_id or task.id, revision=str(states["task_state/" + task.id]["revision"]),
         allowed_paths=task.allowed_paths, permits=[permit_key], generated_paths=["AGENTS.md", "README.md"],
         sensitive_paths=engine.config.load().sensitive_paths,
         contracts={CONTRACT: key, "task": digest(task.model_dump()), "plan": digest(plan.model_dump()),
                    **({"final_plan_transition": digest(frozen["plan_advance"])} if frozen.get("plan_advance") else {}),
                    "authority": digest(frozen["authority_sources"]), candidate_exports.GENERATOR: candidate_exports.CONTRACT})
-    postimages = {round_key: reserved, permit_key: permit_after, **states,
+    postimages = {**({round_key: reserved} if not readonly else {}), permit_key: permit_after, **states,
                   "develop/done": sorted(set(frozen["guards"]["develop/done"] or []) - set(affected))}
     origins = deepcopy(frozen["origin_state"])
     origins["budgets"][task.origin_id or task.id] = reserved
     author = {"spec": spec.model_dump(), "parent": parent.model_dump(), "affected": affected,
-              "postimages": postimages, "origin_state": origins}
-    updated = {"version": 1, "phase": "author_reserved", "input": frozen, "author": author}
+              "postimages": postimages, "origin_state": origins, **({"readonly": True} if readonly else {})}
+    updated = {"version": 1, "phase": "inspection_reserved" if readonly else "author_reserved", "input": frozen, "author": author}
     with engine.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         def get(name):
@@ -222,7 +227,9 @@ def require_author(candidates, spec, commit, parent, *, initialization=None):
     key = spec.contracts.get(CONTRACT)
     record = candidates.store.get(spec.run, key, {}) if key else {}
     author, frozen = record.get("author", {}), record.get("input", {})
-    if (record.get("phase") != "author_reserved" or author.get("spec") != spec.model_dump()
+    expected_phase = "inspection_reserved" if author.get("readonly") else "author_reserved"
+    if (record.get("phase") != expected_phase or author.get("spec") != spec.model_dump()
+            or spec.purpose != (RECHECK_PURPOSE if author.get("readonly") else PURPOSE)
             or parent is None or parent.model_dump() != author.get("parent")
             or frozen.get("base") != commit or frozen.get("candidate") != parent.model_dump()):
         raise StateConflict("Final task author has no exact reserved successor source")
@@ -301,14 +308,15 @@ def require_merge_input(candidates, ref, data, frozen):
 
 def inherited_paths(candidates, ref, data, spec):
     """Unchanged unaccepted inheritance is not accepted input or writer scope."""
-    if spec.purpose != PURPOSE:
+    if spec.purpose not in {PURPOSE, RECHECK_PURPOSE}:
         return set()
     key = spec.contracts.get(CONTRACT)
     record = candidates.store.get(ref.run, key, {}) if key else {}
     author, frozen = record.get("author", {}), record.get("input", {})
     if (spec.stage != "implement" or author.get("spec") != spec.model_dump()
             or data.get("parent") != author.get("parent") or frozen.get("candidate") != data.get("parent")
-            or frozen.get("base") != data["baseline"]["commit"] or record.get("phase") != "author_reserved"):
+            or frozen.get("base") != data["baseline"]["commit"]
+            or record.get("phase") != ("inspection_reserved" if author.get("readonly") else "author_reserved")):
         raise StateConflict("Final task repair lacks its exact parent and narrow named-task contract")
     parent = CandidateRef.model_validate(data["parent"])
     previous = candidates.execution_state(parent)
@@ -340,6 +348,10 @@ def require_acceptance(candidates, ref, data):
     record = candidates.store.get(ref.run, key, {}) if key else {}
     pending = candidates.store.get(ref.run, key + "/candidate", {}) if key else {}
     tasks = record.get("author", {}).get("affected", [])
+    if spec.purpose == RECHECK_PURPOSE:
+        if data.get("writer"):
+            raise StateConflict("Joint readonly acceptance cannot contain a writer")
+        candidates.require_initialization_observation(ref, data)
     observations = pending.get("task_observations", {})
     if (not tasks or set(observations) != set(tasks) or pending.get("candidate") != ref.model_dump()
             or pending.get("spec") != spec.model_dump() or not pending.get("final")):
@@ -378,7 +390,11 @@ def accepted_task(engine, rid, task, saved, base, plan):
         expected["task_skill_policy"] = policy["hash"]
     observation = pending.get("task_observations", {}).get(task.id, {})
     state = engine.store.get(rid, "task_state/" + task.id, {})
-    permit = engine.recovery_policy.validate_consumption(rid, saved.get("recovery_permit"), expected={"repair"})
+    readonly = record.get("author", {}).get("readonly", False)
+    if type(readonly) is not bool or data["spec"]["purpose"] != (RECHECK_PURPOSE if readonly else PURPOSE):
+        raise StateConflict("Published joint owner and candidate disagree on author/inspection responsibility")
+    permit = engine.recovery_policy.validate_consumption(rid, saved.get("recovery_permit"),
+                                                        expected={"recheck" if readonly else "repair"})
     outcome = (permit or {}).get("outcome", {}).get("tasks", {}).get(task.id, {})
     if (record.get("phase") != "published" or pending.get("phase") != "published"
             or task.id not in record.get("author", {}).get("affected", [])
@@ -462,7 +478,8 @@ async def resume(engine, rid, active, plan):
                 state = author["postimages"]["task_state/" + task_id]
                 current = {**previous, "previous_evidence": previous, "recovery_permit": frozen["permit"],
                     "feedback": feedback, "revision": state["revision"], "base": frozen["base"],
-                    "phase": "authoring" if task_id == task.id else "reverify", "output_protocol": "workspace-files-v1",
+                    "phase": "authoring" if task_id == task.id and not author.get("readonly") else "reverify",
+                    "output_protocol": "workspace-files-v1",
                     "source_hash": tree_hash(Path(parent.source)), "authority_sources": frozen["authority_sources"],
                     "contracts": {"task": digest(selected.model_dump()), "plan": digest(plan.model_dump()),
                                   "authority": digest(frozen["authority_sources"])}}
@@ -472,13 +489,17 @@ async def resume(engine, rid, active, plan):
                 current.pop("commit", None)
                 current["request"] = engine._candidate_task_request(rid, selected, Path(parent.source), plan,
                     deepcopy(original["request"]), state, feedback, current)
-                if task_id == task.id:
+                if task_id == task.id and not author.get("readonly"):
                     from .task_feedback import author_input
                     current.update(generation=author["spec"]["generation"],
                         observation_id=["implementation", selected.origin_id or selected.id, author["spec"]["generation"]])
                     current["author_input"] = author_input(engine, rid, selected, current, feedback, capture="author_invocation")
                 else:
                     current["observation_id"] = ["recheck", active["failure"]["id"], active["attempt"], task_id]
+                    if task_id == task.id:
+                        current["generation"] = author["spec"]["generation"]
+                        current["inspection_input"] = {"parent": parent.model_dump(),
+                            "initialization": frozen["initialization"]["receipt"], "permit": frozen["permit"]}
                 task_records[task_id] = current
         request = task_records[task.id]["request"]
         pending = {"version": 1, "output_protocol": "workspace-files-v1", "phase": "reserved",
@@ -496,6 +517,47 @@ async def resume(engine, rid, active, plan):
 
     class JointFinal(CandidateFinal):
         checks_gate = "final_checks"
+
+        async def prepare(self, run, integration, current_plan, context):
+            if author.get("readonly"):
+                value = self.store.get(run, self.key)
+                self.require_inputs(run, integration, value)
+                if not value.get("candidate"):
+                    input_key = self.key + "/inspection-input"
+                    intent = {"version": 1, "phase": "creating", "spec": value["spec"],
+                              "base": value["base"], "parent": value["parent"], "merge": value["merge"]}
+                    saved = self.store.get(run, input_key)
+                    if saved is None:
+                        self.store.checkpoint(run, input_key, intent)
+                        initialized = self.candidates.create(CandidateSpec.model_validate(value["spec"]),
+                            value["base"], parent=parent, initialization=value["merge"])
+                    elif saved.get("phase") == "created" and {k: v for k, v in saved.items() if k != "candidate"} == {
+                            **intent, "phase": "created"}:
+                        initialized = CandidateRef.model_validate(saved["candidate"])
+                    elif saved == intent:
+                        with self.store.connect() as db:
+                            matches = [row for name in self.store.checkpoint_keys_db(db, run, prefix="workspace-candidate/")
+                                if (row := self.store.checkpoint_get_db(db, run, name)).get("spec") == value["spec"]
+                                and row.get("status") == "PREPARED" and row.get("parent") == value["parent"]
+                                and row.get("baseline", {}).get("commit") == value["base"]
+                                and row.get("initialization") == value["merge"]["receipt"]]
+                        if len(matches) != 1:
+                            raise StateConflict("Joint inspection initialization is unknown; do not create a replacement")
+                        initialized = CandidateRef.model_validate(matches[0]["ref"])
+                    else:
+                        raise StateConflict("Joint inspection input reservation changed")
+                    self.candidates.verify_seal(initialized, initialized.seal)
+                    require_merge_input(self.candidates, initialized, self.candidates.record(initialized), frozen)
+                    self.store.checkpoint(run, input_key, {**intent, "phase": "created", "candidate": initialized.model_dump()})
+                    original = frozen["documentation_input"]
+                    value.update(candidate=initialized.model_dump(), metadata=deepcopy(original["metadata"]), phase="sealed",
+                                 inspection_input=input_key)
+                    self.store.checkpoint(run, self.key, value)
+                initialized = CandidateRef.model_validate(value["candidate"])
+                if self.candidates.record(initialized)["status"] == "PREPARED":
+                    self.candidates.initialize_recheck(initialized)
+                self.candidates.require_initialization_observation(initialized, self.candidates.record(initialized))
+            return await super().prepare(run, integration, current_plan, context)
 
         def require_inputs(self, run, integration, value):
             child = CandidateRef.model_validate(value["candidate"]) if value.get("candidate") else None
@@ -601,7 +663,7 @@ async def resume(engine, rid, active, plan):
                     proposal = value["metadata"] if task_id == author["spec"]["task"] else old.get("implementation", {})
                     review_context = engine._implementation_review_context(run, task, task_record, current_plan, context,
                         proposal, ref, assessment, environment, record_outcome=False)
-                    review_context["reverification"] = task_id != author["spec"]["task"]
+                    review_context["reverification"] = author.get("readonly", False) or task_id != author["spec"]["task"]
                     observation["verification_observation"] = assessment
                     operation = key + "/implementation-review/" + task_id
                     if observation.get("review_context") is not None and observation["review_context"] != review_context:

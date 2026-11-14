@@ -708,7 +708,7 @@ class WorkflowAuthority:
     def require_failure(self, rid, failure, action, *, transition=None):
         """Advice cannot become repair permission through an unvalidated review."""
         readonly = action in {"diagnose", "recheck", "prototype_recheck", "preview_recheck"}
-        transitioned = action == "repair" and self.valid_transition(rid, failure, transition)
+        transitioned = action in {"repair", "recheck"} and self.valid_transition(rid, failure, transition)
         if transition and not transitioned:
             raise StateConflict("Recovery follow-up lost its reviewed version transition")
         reviews = [failure.evidence.get(name) for name in ("review", "patch_review", "test_review")]

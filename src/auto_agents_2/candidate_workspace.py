@@ -539,7 +539,7 @@ class CandidateWorkspace:
         from .skill_candidates import bind_candidate, policy_for, prepare_anchors, reserve_candidate
         from .workspace import CandidateGit
         skill_policy = policy_for(self, spec)
-        if spec.purpose == "final_task_repair":
+        if spec.purpose in {"final_task_repair", "final_task_recheck"}:
             from .final_task_repair import require_author
             require_author(self, spec, commit, parent, initialization=initialization)
         development = None
@@ -723,7 +723,7 @@ class CandidateWorkspace:
             if data["spec"]["contracts"].get("final_plan_transition"):
                 owner = self.store.get(ref.run, data["spec"]["contracts"]["final_task_repair"])
                 require_merge_input(self, ref, data, owner["input"])
-        if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification"}:
+        if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification", "final_task_recheck"}:
             raise StateConflict("Controller delivery inspection cannot issue an author lease")
         if data["status"] != "PREPARED":
             raise StateConflict("Candidate already dispatched; reconcile it without another writer")
@@ -1031,7 +1031,7 @@ class CandidateWorkspace:
             raise PolicyViolation("Unknown candidate acceptance stage")
         if data["spec"]["stage"] == "implement" and data["spec"]["purpose"] == "delivery_repair":
             required = {"formal_checks", "final_review"}
-        if data["spec"]["purpose"] == "final_task_repair":
+        if data["spec"]["purpose"] in {"final_task_repair", "final_task_recheck"}:
             if data["spec"]["stage"] != "implement":
                 raise StateConflict("Joint final task acceptance requires its implementation owner")
             from .final_task_repair import require_acceptance

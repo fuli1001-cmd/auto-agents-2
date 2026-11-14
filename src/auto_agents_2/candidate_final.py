@@ -112,7 +112,7 @@ class CandidateFinal:
             self.candidates.document(outcome.candidate_ref, "README.md")
             pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=outcome.metadata.model_dump(), phase="sealed")
             self.store.checkpoint(rid, self.key, pending)
-        document = (ImplementationMetadata if pending["spec"]["purpose"] in {"delivery_repair", "final_task_repair"}
+        document = (ImplementationMetadata if pending["spec"]["purpose"] in {"delivery_repair", "final_task_repair", "final_task_recheck"}
                     else DocumentMetadata).model_validate(pending["metadata"])
         if getattr(document, "recovery_request", None):
             raise StateConflict("Delivery author requested recovery; preserve its edited source and proposal for the existing recovery owner")
@@ -239,7 +239,7 @@ class CandidateFinal:
                     final = await self.engine._verify_final(rid, work, plan, context, result, assessment, verification_only,
                         None, candidate_hash, environment, candidate_ref=ref,
                         review_operation=pending.get("review_operation", "final-review"),
-                        **({"defer_task_states": True} if pending["spec"]["purpose"] == "final_task_repair" else {}))
+                        **({"defer_task_states": True} if pending["spec"]["purpose"] in {"final_task_repair", "final_task_recheck"} else {}))
                 except RecoveryNeeded as exc:
                     self.require_inputs(rid, integration, pending)
                     raise RecoveryNeeded(self.failure_observation(rid, pending, ref, exc.failure)) from exc
@@ -291,7 +291,7 @@ class CandidateFinal:
             guards.update(recheck_guards)
             action_updates.update(recheck_updates)
         documentation = pending["metadata"]
-        if pending["spec"]["purpose"] in {"delivery_repair", "final_task_repair"}:
+        if pending["spec"]["purpose"] in {"delivery_repair", "final_task_repair", "final_task_recheck"}:
             # Retain the implementation proposal separately; document consumers
             # receive the original document metadata with its verified new view.
             documentation = DocumentMetadata.model_validate(pending["documentation_base"]).model_copy(

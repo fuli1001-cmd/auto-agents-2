@@ -915,3 +915,19 @@ and Git interruptions, independent plan refusal, and authority/publication races
 This is still an incomplete migration: zero-author joint recheck, remaining
 interruption/compatibility cases, conflicts or multiple selected writers, native
 qualification and resource retirement retain their separate completion gates.
+
+For a supported final-owner amendment that changes only checks and does not reopen
+the selected implementation, followup uses an explicit recheck permit. A new
+`final_task_recheck` candidate has a controller initialization observation and no
+writer. Its lease entry rejects writes even before initialization, and acceptance
+requires the same separate task checks/reviews and final checks/review as joint
+repair. Initialization, completed verification and Git/publication interruptions
+reuse the original candidate and observation; implementation rounds do not advance.
+Published consumers choose exactly the permit action matching the verified joint
+owner and candidate purpose. A mismatched writer/inspection owner remains rejected.
+
+Controlled coverage includes creation before the inspection-input receipt,
+persisted initialization, actual final fast-forward before its receipt, completed
+joint publication, and preserved source/answer drift. This closes the supported
+checks-only plan-transition path; author-requested recovery, other remaining
+compatibility paths and the broader release gates are not implied complete.
