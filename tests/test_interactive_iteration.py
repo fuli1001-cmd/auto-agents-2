@@ -42,16 +42,13 @@ class ClarifyingAgent(CodingAgent):
         self.interrupt = interrupt
         self.inputs = []
 
-    async def invoke(self, stage, context, *args, **kwargs):
+    async def _respond(self, stage, context, *args, **kwargs):
         if stage == "clarify":
             self.inputs.append(context["raw_requirements"])
             count = len(context.get("decisions", []))
-            if count == 1 and self.interrupt:
-                self.interrupt = False
-                raise asyncio.CancelledError()
             if count < 2:
                 return IntakeResult(summary="clarification", document="", questions=[f"澄清问题 {count + 1}"])
-        return await super().invoke(stage, context, *args, **kwargs)
+        return await super()._respond(stage, context, *args, **kwargs)
 
 
 @pytest.mark.parametrize("outcome", ["DELIVERED", "NO_CHANGES"])
@@ -258,6 +255,17 @@ async def test_submitted_text_and_answers_survive_restart(tmp_path, monkeypatch,
         return "answer " + question["prompt"]
 
     workflow.question_handler = answer
+    if not capture_interrupted:
+        generate = workflow.authoring.generate
+        async def before_next_author(spec, base, context, *args, **kwargs):
+            # Pause after the first durable human answer but before dispatching
+            # the next author. This test covers input continuity, not an unknown
+            # writer cleanup outcome (which must remain blocked).
+            if spec.stage == "clarify" and len(context.get("decisions", [])) == 1 and agent.interrupt:
+                agent.interrupt = False
+                raise asyncio.CancelledError()
+            return await generate(spec, base, context, *args, **kwargs)
+        monkeypatch.setattr(workflow.authoring, "generate", before_next_author)
     if capture_interrupted:
         from auto_agents_2 import engine as module
         capture = module.capture
