@@ -8,7 +8,14 @@ from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 from test_workflow import CodingAgent, engine
 
 from auto_agents_2.errors import AA2Error
-from auto_agents_2.models import Command, ImplementationResult, PlanResult, RecoveryRequest, TaskSpec
+from auto_agents_2.models import (
+    Command,
+    ImplementationResult,
+    PlanResult,
+    RecoveryRequest,
+    TaskSpec,
+    parse_plan,
+)
 from auto_agents_2.plan_revision import PlanPatch, apply_patch, materialize_plan
 from auto_agents_2.planning import ready_batch
 from auto_agents_2.recovery import (
@@ -375,22 +382,55 @@ def test_renaming_accepted_task_preserves_implementation_and_exhausted_budget(tm
 
 @pytest.mark.asyncio
 async def test_reverification_never_dispatches_implementation_or_consumes_business_round(tmp_path):
+    from pathlib import Path
+
+    from auto_agents_2.candidate_workspace import CandidateRef, source_identity_scope
+    from auto_agents_2.decisions import DecisionResult
+    from auto_agents_2.recovery import RecoveryDecision
     agent = CodingAgent()
     workflow = engine(tmp_path, agent)
     rid = workflow.store.admit("addition", {})["id"]
     from auto_agents_2.evidence_admission import admission_context
     seed_requirements(workflow, rid, plan())
     context = admission_context(lambda key: workflow.store.get(rid, key))
-    original = await agent.invoke("plan", context, PlanResult, tmp_path, rid, "plan")
+    original = await agent._respond("plan", context, PlanResult, tmp_path, rid, "plan")
+    workflow.store.checkpoint(rid, 'plan', original.model_dump())
     base = workflow.workspaces.committed_baseline(rid, "main")
+    workflow.workspaces.allocate(rid, 'integration', base)
     commit = await workflow._task(rid, original.tasks[0], base, original, {"specification": {}})
     saved = workflow.store.get(rid, "develop/task/T1")
     workflow.store.checkpoint(rid, "rounds/T1", {"round": 4, "stalled": 0, "failure": ""})
-    workflow.store.checkpoint(rid, "develop/task/T1", {"phase": "reverify", "previous_evidence": saved})
+    ref = CandidateRef.model_validate(saved['candidate'])
+    data = workflow.authoring.candidates.record(ref)
+    failure = workflow._task_failure(rid, original.tasks[0], saved, kind='evidence', step='recheck',
+        record_outcome=False, verification_error='Controlled explicit same-source inspection request')
+    respond = agent._respond
+    async def inspection_decision(stage, *args, **kwargs):
+        if stage == 'decision':
+            return DecisionResult(action='approve', selected_action='recheck', evidence_refs=['failure'],
+                reason='Controlled fixture requests independent reinspection', expected_result='Fresh evidence without an author')
+        return await respond(stage, *args, **kwargs)
+    agent._respond = inspection_decision
+    workflow.recovery.submit(rid, failure)
+    active = workflow.store.get(rid, 'recovery/active')
+    decision = RecoveryDecision(failure_id=failure.id, action='recheck', task_ids=['T1'], budget_owner='T1',
+        reason='Inspect retained accepted bytes', evidence_refs=['failure'])
+    with source_identity_scope(ref, data['spec']['sensitive_paths'], data['placeholders']):
+        _, permit = await workflow.recovery_policy.authorize(rid, failure, active, Path(ref.source), original, decision,
+            operation='fixture-independent-reverification', force_decision=True, candidates={'recheck': decision})
+    active.update(permit=permit, decision=decision.model_dump())
+    workflow.store.checkpoints(rid, workflow.recovery_policy.dispatch_updates(rid, active, ['T1']))
+    inspection = {**saved, 'phase': 'reverify', 'previous_evidence': saved, 'recovery_permit': permit,
+        'observation_id': ['recheck', failure.id, active['attempt'], 'T1']}
+    inspection.pop('commit')
+    workflow.store.checkpoint(rid, 'develop/task/T1', inspection)
     before = len([s for s, _ in agent.calls if s == "implement"])
-    await workflow._task(rid, original.tasks[0], commit, original, {"specification": {}})
+    assert await workflow._task(rid, original.tasks[0], base, original, {"specification": {}}) == commit
     assert len([s for s, _ in agent.calls if s == "implement"]) == before
     assert workflow.store.get(rid, "rounds/T1")["round"] == 4
+    checked = workflow.store.get(rid, 'develop/task/T1')
+    assert checked['candidate'] == saved['candidate'] and checked['recheck_receipt']
+    assert workflow.store.get(rid, permit)['outcome']['tasks']['T1']['status'] == 'verified'
 
 
 @pytest.mark.asyncio
@@ -401,7 +441,7 @@ async def test_repair_t3_preserves_t1_t2_and_rechecks_t4_without_implementation(
     class Agent(CodingAgent):
         implementations = []
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "implement":
                 self.implementations.append(context["task"]["id"])
                 return ImplementationResult(summary="repair part3", changes=[Change(path="part3.py", content="value = 3\n")])
@@ -512,11 +552,11 @@ async def test_diagnosis_reservation_survives_interruption_without_double_charge
     class Agent(CodingAgent):
         interrupted = False
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if schema is Diagnosis and not self.interrupted:
                 self.interrupted = True
                 raise asyncio.CancelledError()
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = Agent()
     workflow = engine(tmp_path, agent)
@@ -541,13 +581,13 @@ async def test_invalid_diagnosis_is_returned_for_bounded_correction_without_gene
     class Agent(CodingAgent):
         attempts = 0
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if schema is Diagnosis:
                 self.attempts += 1
                 if self.attempts == 1:
                     return Diagnosis(action="repair", task_ids=["T3"], evidence_refs=["invented"], reason="invalid")
                 assert "validation_error" in context["diagnosis_feedback"]
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = Agent()
     workflow = engine(tmp_path, agent)
@@ -594,13 +634,13 @@ async def test_local_patch_recovers_each_side_effect_boundary(tmp_path, monkeypa
     class Agent(CodingAgent):
         interrupted = False
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if schema in (PlanPatch, EvidencePlanPatch):
-                return proposal_response(patch_for(PlanResult.model_validate(context["plan"]), evidence_contract=empty_contract(context)), context, schema)
+                return proposal_response(patch_for(parse_plan(context["plan"]), evidence_contract=empty_contract(context)), context, schema)
             if boundary == "review" and context.get("review_kind") == "plan_patch" and not self.interrupted:
                 self.interrupted = True
                 raise asyncio.CancelledError()
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = Agent()
     workflow = engine(tmp_path, agent)
@@ -654,5 +694,5 @@ async def test_local_patch_recovers_each_side_effect_boundary(tmp_path, monkeypa
     assert workflow.store.get(rid, "develop/done") == ["T1", "T2"]
     assert (worker / "part3.py").read_text() == "unfinished = True\n"
     assert workflow.store.get(rid, "develop/task/T3")["workspace"] == str(worker)
-    materialize_plan(workflow.store, rid, integration, PlanResult.model_validate(workflow.store.get(rid, "plan")))
+    materialize_plan(workflow.store, rid, integration, parse_plan(workflow.store.get(rid, "plan")))
     assert (integration / "docs/aa2/plan.md").read_text() == "revised"
