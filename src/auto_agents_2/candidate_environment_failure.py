@@ -100,15 +100,33 @@ def require_failure(candidates, ref, key):
             or {k: v for k, v in data.items() if k != 'failed_derivation'} != expected.get('candidate_record')
             or data.get('pending_derivation') != expected.get('intent')):
         raise StateConflict('Failed generator observation lost its original owner and operation')
-    snapshot = SourceSeal.model_validate(candidates.artifacts.json(receipt['source']))
+    receipt, snapshot = failure_archive(candidates, ref, record)
     actual = collect(Path(ref.source), sensitive_paths=data['spec']['sensitive_paths'],
         placeholders=data['placeholders'], expected_root=[*ref.directory_identity, ref.directory_mode])
+    if _shape(snapshot.entries) != _shape(actual):
+        raise StateConflict('Failed generator source or complete delta changed')
+    return receipt
+
+
+def failure_archive(candidates, ref, record):
+    """Validate immutable failure objects; this is not a live execution/source capability."""
+    if record.get('phase') != 'captured':
+        raise StateConflict('Failed generator archive has no completed capture')
+    expected = record['input']
+    original = expected['candidate_record']
+    _privacy(candidates.store, original)
+    receipt = candidates.artifacts.json(record['receipt'])
+    if (receipt.get('kind') != 'failed_generator' or receipt.get('version') != 1
+            or receipt.get('input') != expected or expected.get('candidate') != ref.model_dump()
+            or original.get('ref') != ref.model_dump() or original.get('pending_derivation') != expected.get('intent')):
+        raise StateConflict('Failed generator archive lost its original input identity')
+    snapshot = SourceSeal.model_validate(candidates.artifacts.json(receipt['source']))
     before = SourceSeal.model_validate(candidates.artifacts.json(ref.seal))
     if (snapshot.candidate != ref.id or snapshot.source != ref.source or snapshot.predecessor != ref.seal
             or snapshot.directory_identity != ref.directory_identity or snapshot.root_mode != ref.directory_mode
             or snapshot.origin != 'controller' or snapshot.author_delta != before.author_delta
-            or snapshot.delta != delta(data['baseline']['accepted_entries'], snapshot.entries)
-            or snapshot.cleanup != expected['cleanup'] or _shape(snapshot.entries) != _shape(actual)
+            or snapshot.delta != delta(original['baseline']['accepted_entries'], snapshot.entries)
+            or snapshot.cleanup != expected['cleanup']
             or receipt['delta'] != delta(before.entries, snapshot.entries)):
         raise StateConflict('Failed generator source or complete delta changed')
     for entry in snapshot.entries.values():
@@ -116,7 +134,7 @@ def require_failure(candidates, ref, key):
             raw = candidates.artifacts.bytes(entry['object'])
             if len(raw) != entry['size'] or digest(raw) != entry['hash']:
                 raise StateConflict('Failed generator file archive is corrupt')
-    return receipt
+    return receipt, snapshot
 
 
 def diagnosis_binding(engine, rid, pending, plan, task, saved):
@@ -377,6 +395,10 @@ def require_owner(store, db, rid, binding):
         return (store._submitted_answers(db, rid) if name == 'authority/submitted-answers'
                 else store.checkpoint_get_db(db, rid, name))
     owner = get(binding['owner'])
+    if owner and owner.get('phase') == 'generator_recheck':
+        from .candidate_generator_recheck import require as require_generator_recheck
+        require_generator_recheck(store, db, rid, binding, owner)
+        return owner
     if owner and owner.get('phase') == 'plan_activated':
         from .failed_environment_plan import require_owner as require_plan_owner
         return require_plan_owner(store, db, rid, binding, owner)

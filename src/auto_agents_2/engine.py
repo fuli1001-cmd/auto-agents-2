@@ -3680,6 +3680,8 @@ class WorkflowEngine:
                 raise RecoveryNeeded(retained_failure)
         if saved.get('candidate_environment_failure') and saved.get('phase') in {'rejected', 'reverify'}:
             if saved['phase'] != 'rejected':
+                from .candidate_generator_recheck import reserve
+                reserve(self, rid, task, base, plan, saved)
                 raise StateConflict('Failed generator inspection needs its own completed derivation continuation; no installer was started')
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)

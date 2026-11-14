@@ -1168,6 +1168,21 @@ unchanged; it cannot overwrite a concurrent stalled count. A missing recognized
 owner or failure marker is a conflict, never a route into historical submit.
 Unknown-failure admission continues to require its separate persisted receipt.
 
+An explicitly dispatched generator recheck can reserve a new inspection episode
+on the same candidate directory. The reservation binds its complete immutable
+input body, original source seal/intent, every historical permit/cycle control and
+the current unused recheck permit. Candidate ID, root inode, spec, author seal and
+cleaned writer remain unchanged; no implementation round is reserved.
+For the initially absent declared lock output, restoration moves only the exact
+failed postimage to controller-owned quarantine. Owner, restoration receipt,
+complete source and actual movement descriptors are rechecked in one transaction
+before NOREPLACE. Unexpected files, links, directories or opening failures use an
+FD-relative no-overwrite return; an occupied original name preserves both entries.
+Reentry accepts only proved original or completed restoration images, never a
+refreshed input. The old failure archive remains independently verified. This
+restoration does not authorize execution: a separate single-command reservation
+and completed result/cleanup handoff are still required and not yet implemented.
+
 Historical commit-only successors have a distinct readonly input reservation.
 It requires the exact dispatched dependency-invalidation receipt, unchanged old
 task record, successor observation ID and a real accepted/valid predecessor with
