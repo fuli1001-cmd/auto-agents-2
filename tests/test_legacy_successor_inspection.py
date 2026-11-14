@@ -148,3 +148,123 @@ async def test_reserved_reentry_compares_consumer_and_raw_wire_inside_transactio
         assert engine.store.checkpoint_wire_bytes_db(db, rid, 'develop/task/T4') == changed[0]
     assert engine.store.get(rid, case['key']) == case['record']
     assert engine.store.get(rid, 'rounds/T4')['round'] == 1 and engine.agent.implementations == ['T3']
+
+
+@pytest.mark.parametrize('boundary', [None, 'completed_files', 'partial_files'])
+async def test_historical_source_materialization_preserves_scope_and_unknown_outcomes(tmp_path, monkeypatch, boundary):
+    from pathlib import Path
+
+    from auto_agents_2 import legacy_successor_inspection as inspection
+    case = await retained_case(tmp_path, monkeypatch)
+    engine, rid = case['engine'], case['rid']
+    counts = engine.store.task_origin_state(rid)
+    permit = engine.store.get(rid, case['record']['input']['permit_key'])
+    refs, head = git(engine.project, 'show-ref'), git(engine.project, 'rev-parse', 'HEAD')
+    source_key = case['key'] + '/source'
+    with monkeypatch.context() as patch:
+        if boundary == 'completed_files':
+            verify = inspection.verify_materialization
+            def stop(*args):
+                verify(*args)
+                raise asyncio.CancelledError('Complete source before its completion receipt')
+            patch.setattr(inspection, 'verify_materialization', stop)
+        elif boundary == 'partial_files':
+            publish = inspection._publish_blob
+            def stop(*args):
+                publish(*args)
+                raise asyncio.CancelledError('Only one owned file published; do not repeat copying')
+            patch.setattr(inspection, '_publish_blob', stop)
+        if boundary:
+            with pytest.raises(asyncio.CancelledError):
+                inspection.materialize(engine, rid, case['task'], case['base'], case['plan'], case['saved'])
+        else:
+            inspection.materialize(engine, rid, case['task'], case['base'], case['plan'], case['saved'])
+    def no_copy(*args, **kwargs):
+        pytest.fail('Reentry must reconcile completed source, never replay copying')
+    monkeypatch.setattr(inspection, '_publish_blob', no_copy)
+    if boundary == 'partial_files':
+        original = engine.store.get(rid, source_key)
+        with pytest.raises(StateConflict):
+            inspection.materialize(engine, rid, case['task'], case['base'], case['plan'], case['saved'])
+        assert engine.store.get(rid, source_key) == original
+    else:
+        key, ready = inspection.materialize(engine, rid, case['task'], case['base'], case['plan'], case['saved'])
+        assert key == case['key'] and ready['phase'] == 'ready'
+        work = Path(ready['workspace'])
+        assert (work / 'part3.py').read_text() == 'value = 3\n'
+        assert (work / 'part4.py').read_text() == 'value = 4\n'
+        assert ready['source_hash'] == case['record']['input']['source_hash']
+    assert engine.store.get(rid, 'develop/task/T4') == case['saved']
+    assert engine.store.task_origin_state(rid) == counts
+    assert engine.store.get(rid, case['record']['input']['permit_key']) == permit
+    assert engine.agent.implementations == ['T3']
+    assert git(engine.project, 'show-ref') == refs and git(engine.project, 'rev-parse', 'HEAD') == head
+
+
+@pytest.mark.parametrize('damage', ['integration_substitute', 'replacement_root', 'raw_wire'])
+async def test_materialization_reentry_keeps_original_owner_wire_and_isolated_root(tmp_path, monkeypatch, damage):
+    import json
+    import shutil
+    import stat
+    from pathlib import Path
+
+    from auto_agents_2 import legacy_successor_inspection as inspection
+    from auto_agents_2.candidate_workspace import directory_identity
+    from auto_agents_2.safe_files import read_regular
+    from auto_agents_2.state_codec import update_wire_db
+    from auto_agents_2.util import digest
+    case = await retained_case(tmp_path, monkeypatch)
+    engine, rid = case['engine'], case['rid']
+    key, ready = inspection.materialize(engine, rid, case['task'], case['base'], case['plan'], case['saved'])
+    root_record = engine.store.get(rid, key + '/root')
+    work = Path(ready['workspace'])
+    source = dict(ready)
+    if damage == 'integration_substitute':
+        frozen = case['record']['input']
+        source.update(workspace=frozen['integration'], root=frozen['root'], git_marker=frozen['git_marker'])
+    elif damage == 'replacement_root':
+        retained = work.with_name(work.name + '-retained-user-directory')
+        work.rename(retained)
+        shutil.copytree(retained, work)
+        info = (work / '.git').stat()
+        source.update(root=[*directory_identity(work), stat.S_IMODE(work.stat().st_mode)], git_marker={
+            'identity': [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode), info.st_size],
+            'hash': digest(read_regular(work / '.git', 4096))})
+        with pytest.raises(StateConflict, match='immutable'):
+            engine.store.checkpoint(rid, key + '/root', {**root_record, 'root': source['root']})
+    else:
+        with engine.store.connect() as db:
+            update_wire_db(db, rid, 'develop/task/T4', json.dumps(case['saved'], indent=2))
+    engine.store.checkpoint(rid, key + '/source', source)
+    def forbidden(*args, **kwargs):
+        pytest.fail('Changed owner or source must not trigger re-materialization')
+    monkeypatch.setattr(inspection, '_publish_blob', forbidden)
+    with pytest.raises(StateConflict):
+        inspection.materialize(engine, rid, case['task'], case['base'], case['plan'], case['saved'])
+    assert engine.store.get(rid, key + '/source') == source
+    assert engine.store.get(rid, key + '/root') == root_record
+    assert engine.store.get(rid, key) == case['record']
+    assert (work / 'part4.py').read_text() == 'value = 4\n'
+    assert engine.agent.implementations == ['T3'] and engine.store.get(rid, 'rounds/T4')['round'] == 1
+
+
+async def test_changed_reservation_blocks_creating_before_any_directory_is_written(tmp_path, monkeypatch):
+    from auto_agents_2 import legacy_successor_inspection as inspection
+    case = await retained_case(tmp_path, monkeypatch)
+    engine, rid = case['engine'], case['rid']
+    reserve_input = inspection.reserve
+    changed = []
+    def race(*args, **kwargs):
+        key, record = reserve_input(*args, **kwargs)
+        replacement = {**record, 'concurrent_owner': True}
+        engine.store.checkpoint(rid, key, replacement)
+        changed.append(replacement)
+        return key, record
+    monkeypatch.setattr(inspection, 'reserve', race)
+    with pytest.raises(StateConflict):
+        inspection.materialize(engine, rid, case['task'], case['base'], case['plan'], case['saved'])
+    assert changed and engine.store.get(rid, case['key']) == changed[0]
+    assert engine.store.get(rid, case['key'] + '/source') is None
+    assert not inspection.source_path(engine, rid, case['record']['input']).exists()
+    assert engine.store.get(rid, 'develop/task/T4') == case['saved']
+    assert engine.agent.implementations == ['T3'] and engine.store.get(rid, 'rounds/T4')['round'] == 1

@@ -1165,5 +1165,27 @@ full membership, bytes and canonical Git modes. Hidden index flags, extra empty
 directories and unknown HEAD changes reject admission. Reentry compares current
 consumer/raw wire, task states, permit/cycle, dispatch receipt, predecessor,
 authority and all budgets in one transaction; it cannot refresh a stale input.
-This reservation alone does not reconstruct a workspace, run checks or complete
-the historical successor. That no-author continuation remains unfinished.
+The continuation reconstructs the accepted tree in its uniquely owned detached
+worktree, using raw blobs and no-replace leaf publication. Root identity is fixed
+before population and cannot be replaced by integration or a byte-identical
+directory. Partial/unknown population is retained; only a complete matching
+postimage can reconcile without copying again.
+
+The historical successor now runs the normal environment, verifier, preview and
+independent authority-review consumers without an author response or another
+implementation round. Human prototype approval, design and command contracts
+remain entry gates. The environment, checks and review have distinct durable
+phases; an unknown environment outcome never triggers reinstall. Reports,
+runtime/command inputs, required preview and the exact episode review are checked
+again after review and inside terminal publication. The controller inspection
+descriptor is not interpreted as a historical JSON author response.
+
+Task/state, the successor permit outcome, cycle and terminal receipt publish in
+one transaction. Progress has its own stable observation and exact budget
+before/after proof. Restart before or after publication reuses completed work;
+completed refusal reproduces the same failure. Completed consumption also checks
+the frozen integration filesystem, full origins/budgets, predecessor and dispatch
+receipts, allowing only this inspection's precise consumer/outcome/done
+postimages. A later baseline, multi-writer mapping, changed scope, missing retired
+source or a new repair of this inspection needs its own continuation; none is
+silently admitted by this narrow compatibility path.

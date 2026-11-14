@@ -68,6 +68,9 @@ class Convergence:
                         validate_progress as validate_resolution_progress,
                     )
                     validate_resolution_progress(self.store, db, rid, receipt_context, budget, token, approved, phase)
+                if receipt_context and receipt_context.get('legacy_successor_inspection'):
+                    from .legacy_successor_inspection import validate_progress as validate_successor_progress
+                    validate_successor_progress(self.store, db, rid, receipt_context, budget, token, approved, phase)
                 if (self.store.checkpoint_get_db(db, rid, key) != prior_checkpoint
                         or self.store.checkpoint_get_db(db, rid, receipt) is not None
                         or self.store.checkpoint_get_db(db, rid, "rounds/" + owner) != budget):

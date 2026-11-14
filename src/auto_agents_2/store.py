@@ -141,6 +141,11 @@ class Store:
     def _put(self, db, rid, key, value):
         from .state_codec import _transaction
         _transaction(db, write=True)
+        if key.startswith('legacy-successor-inspection/') and key.endswith('/root'):
+            from .faults import StateConflict
+            previous = self.checkpoint_get_db(db, rid, key)
+            if previous is not None and previous != value:
+                raise StateConflict('Historical inspection reconstruction root is immutable')
         if key == "recovery/output-limit-handoff" or key.startswith("recovery/gate-history/output-limit-handoff/"):
             from .faults import StateConflict
             row = checkpoint_query_db(db, 'SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key=?', (rid, key), wire_index=0).fetchone()

@@ -2949,6 +2949,10 @@ class WorkflowEngine:
         continuation = build_reassessment(self, rid, task, base, plan, saved)
         if continuation is not None:
             return await self._candidate_task(rid, task, base, plan, context, legacy_reassessment=continuation)
+        from .legacy_successor_inspection import eligible as legacy_successor
+        from .legacy_successor_inspection import execute as inspect_legacy_successor
+        if legacy_successor(saved):
+            return await inspect_legacy_successor(self, rid, task, base, plan, context, saved)
         if retained_legacy_inspection(self, rid, task, plan, saved):
             return await self._legacy_task(rid, task, base, plan, context)
         from .legacy_inspection import admit as admit_legacy_inspection
