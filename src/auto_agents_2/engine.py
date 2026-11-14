@@ -3673,6 +3673,9 @@ class WorkflowEngine:
         candidates = self.authoring.candidates
         key = "develop/task/" + task.id
         saved = self.store.get(rid, key, {})
+        if saved.get('generator_recheck_episode') and saved.get('phase') == 'sealed':
+            from .candidate_generator_handoff import rethrow
+            rethrow(self, rid, saved)
         if saved.get('candidate_environment_failure'):
             from .candidate_resolution_failure import reenter
             retained_failure = reenter(self, rid, task, base, plan, saved)
@@ -3680,9 +3683,13 @@ class WorkflowEngine:
                 raise RecoveryNeeded(retained_failure)
         if saved.get('candidate_environment_failure') and saved.get('phase') in {'rejected', 'reverify'}:
             if saved['phase'] != 'rejected':
-                from .candidate_generator_recheck import reserve
-                reserve(self, rid, task, base, plan, saved)
-                raise StateConflict('Failed generator inspection needs its own completed derivation continuation; no installer was started')
+                from .candidate_generator_handoff import prepare_failure, rethrow
+                from .candidate_generator_recheck import run_generator
+                episode, result = await run_generator(self, rid, task, base, plan, saved)
+                if result['phase'] == 'failed':
+                    failed = prepare_failure(self, rid, episode)
+                    rethrow(self, rid, failed)
+                raise StateConflict('Completed generator inspection still requires protected environment and acceptance continuation')
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)
         if saved.get('failed_generator_repair'):

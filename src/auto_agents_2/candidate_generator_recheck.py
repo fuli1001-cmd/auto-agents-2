@@ -91,12 +91,15 @@ def _require_controls(store, db, rid, binding, owner):
     origins = {'origins': get('task_origins') or {}, 'budgets': {
         name.removeprefix('rounds/'): data for name, data in store.checkpoint_rows_db(db, rid, prefix='rounds/')
         if name != 'rounds/delivery'}}
+    from .candidate_generator_handoff import pending_consumer
+    from .candidate_workspace import CandidateWorkspace
+    consumer = pending_consumer(CandidateWorkspace(store, None), rid, key, value) if value else None
     if (value.get('version') != 1 or value.get('phase') != 'reserved' or value.get('binding') != binding
             or key != 'candidate-generator-recheck/' + digest([value.get('permit_key'), binding['observation'], value.get('task', {}).get('id')])
             or owner != {**value.get('previous_owner', {}), 'phase': 'generator_recheck', 'inspection': key,
                          'inspection_input': input_hash(value)}
             or any(get(name) != data for name, data in value.get('previous_owner', {}).get('controls', {}).items())
-            or get(binding['task_key']) != value.get('consumer') or get(binding['state_key']) != value.get('state')
+            or get(binding['task_key']) != consumer or get(binding['state_key']) != value.get('state')
             or get(value.get('permit_key', '')) != value.get('permit') or get(value.get('cycle_key', '')) != value.get('cycle')
             or get('plan') != value.get('plan') or get('recovery/active') is not None
             or source_identity(get) != binding['authority_sources'] or origins != value.get('origin_state')):

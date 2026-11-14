@@ -1192,8 +1192,22 @@ seal, receipt and invalidated gates may change; spec, cleaned writer and author
 seal remain unchanged. A crash before command-result publication reconciles this
 receipt without another command. Successful output remains AUTHOR_SEALED: normal
 precheck, any protection review, environment completion and formal acceptance are
-still required. The production task consumer and terminal recovery handoff are
-not yet connected; this command primitive does not release those gates.
+still required. Unknown nonzero results now return through the production task's normal external
+observation queue. A durable exact failed consumer allows restart to rethrow the
+same observation without another command. Existing diagnosis admission atomically
+closes the original recheck permit/cycle and old episode, publishes the new source
+owner and retains the old terminal controls. Authority, source, consumer and full
+budgets are checked inside that transaction. New capture identities do not count
+as new diagnostic text: the no-progress basis uses actual dependency-log content,
+while source and provenance retain their separate verification. Historical JSON
+failure interpretation remains unchanged. Existing typed progress ledgers using
+capture-receipt hashes remain readable through exact old/new fact encodings;
+exclusions merge and deduplicate their operations without rewriting old records.
+Stopped selections and cached diagnosis bases retain that equivalence. A frozen
+same-source handoff can link the previous encoding only when complete source and
+canonical facts still agree. A new receipt or expanded citation list alone cannot
+fund another attempt; changed actual logs, source or contracts remain distinct. Recognized repeated failures and the
+successful environment/protection/acceptance continuation remain incomplete.
 
 Historical commit-only successors have a distinct readonly input reservation.
 It requires the exact dispatched dependency-invalidation receipt, unchanged old

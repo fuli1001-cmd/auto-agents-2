@@ -200,3 +200,84 @@ async def test_disabled_automation_keeps_human_authorization_for_an_alternative(
     assert workflow.store.get(rid, key)['actor'] == 'human'
     assert not workflow.agent.calls
     assert 'diagnose' not in policy.diagnosis_actions(rid, record, work, plan)
+
+
+def test_candidate_capture_identity_is_not_new_installation_diagnostic_evidence():
+    from copy import deepcopy
+
+    from auto_agents_2.recovery_progress import RecoveryProgress
+    context = {'failure': {'id': 'same-failure', 'evidence': {'environment_failure': {
+        'logs': [{'kind': 'dependency_log', 'hash': 'a' * 64}],
+        'candidate_failed_generator': {'receipt': {'kind': 'failed_generator_observation', 'hash': 'b' * 64}},
+        'runtime_identity': 'same-runtime', 'npm_debug': {'status': 'captured'}}}}}
+    changed = deepcopy(context)
+    changed['failure']['evidence']['environment_failure']['candidate_failed_generator']['receipt']['hash'] = 'c' * 64
+    basis = RecoveryProgress.basis(context, 'same-source', 'diagnose')
+    assert RecoveryProgress.basis(changed, 'same-source', 'diagnose') == basis
+    changed['failure']['evidence']['environment_failure']['logs'][0]['hash'] = 'd' * 64
+    assert RecoveryProgress.basis(changed, 'same-source', 'diagnose') != basis
+    assert RecoveryProgress.basis(context, 'changed-source', 'diagnose') != basis
+    legacy = deepcopy(context)
+    detail = legacy['failure']['evidence']['environment_failure']
+    detail['historical_evidence'] = detail.pop('candidate_failed_generator')
+    prior = RecoveryProgress.basis(legacy, 'same-source', 'diagnose')
+    detail['historical_evidence']['receipt']['hash'] = 'e' * 64
+    assert RecoveryProgress.basis(legacy, 'same-source', 'diagnose') != prior
+
+
+@pytest.mark.parametrize('marker', ['candidate_failed_generator', 'candidate_failed_installation'])
+def test_existing_typed_capture_ledgers_and_stopped_selections_survive_upgrade(tmp_path, marker):
+    workflow, rid, work, plan, failure = ready(tmp_path)
+    guard = workflow.recovery_policy.progress
+    detail = {'logs': [{'kind': 'dependency_log', 'hash': 'a' * 64}],
+              marker: {'receipt': {'kind': 'failed_generator_observation', 'hash': 'b' * 64}},
+              'runtime_identity': 'same-runtime', 'npm_debug': {'status': 'captured'}}
+    failure = failure.model_copy(update={'evidence': {**failure.evidence, 'environment_failure': detail}})
+    context, source = guard.inputs(rid, failure, work, plan), tree_hash(work)
+    old = guard.basis(context, source, 'diagnose', _retained_capture_wire=True)
+    current = guard.basis(context, source, 'diagnose')
+    assert old != current
+    for operation in ('first', 'second'):
+        guard.record(rid, failure.origin_id, 'diagnose', old, operation, {'status': 'completed_without_execution'})
+    old_key = 'recovery/no-progress/diagnose/' + old
+    retained = workflow.store.get(rid, old_key)
+    assert len(guard.exclusions(rid, failure, work, plan)['diagnose']['operations']) == 2
+    # A cached historical basis continues to write its original ledger. Reading
+    # both encodings deduplicates the same operation; it cannot grant another try.
+    workflow.store.checkpoint(rid, 'recovery/diagnosis-progress-basis/cached', old)
+    assert guard.diagnosis_basis(rid, failure, work, plan, 'cached') == old
+    guard.record(rid, failure.origin_id, 'diagnose', current, 'first', retained['operations']['first'])
+    assert len(guard.exclusions(rid, failure, work, plan)['diagnose']['operations']) == 2
+    facts = guard._facts(rid, failure, work, plan)
+    for action in ('diagnose', 'plan_patch'):
+        facts[action] = guard.basis(context, source, action, _retained_capture_wire=True,
+                                   _retained_metadata_wire=True)
+    stop_key = guard._stop_key('retained-cycle', 'retained-selection')
+    stopped = {'facts': facts, 'question_key': 'retained-unasked-question',
+               'excluded_actions': {'diagnose': {}}, 'reason': 'Existing typed facts exhausted'}
+    workflow.store.checkpoint(rid, stop_key, stopped)
+    with pytest.raises(RecoveryPathExhausted):
+        guard.resume_operation(rid, failure, work, plan, 'retained-cycle', 'retained-selection')
+    assert workflow.store.get(rid, old_key) == retained
+    assert workflow.store.get(rid, stop_key) == stopped
+    assert workflow.store.get(rid, 'recovery/diagnosis-progress-basis/cached') == old
+    changed = failure.model_copy(deep=True)
+    changed.evidence['environment_failure']['logs'][0]['hash'] = 'c' * 64
+    assert 'diagnose' not in guard.exclusions(rid, changed, work, plan)
+    assert guard.resume_operation(rid, changed, work, plan, 'retained-cycle', 'retained-selection').startswith('retained-selection/evidence/')
+    assert workflow.store.get(rid, old_key) == retained and workflow.store.get(rid, stop_key) == stopped
+
+
+def test_equivalent_progress_ledgers_reject_conflicting_same_operation(tmp_path):
+    from auto_agents_2.faults import StateConflict
+    workflow, rid, work, plan, failure = ready(tmp_path)
+    guard = workflow.recovery_policy.progress
+    failure.evidence['environment_failure'] = {'logs': [{'kind': 'dependency_log', 'hash': 'a' * 64}],
+        'candidate_failed_generator': {'receipt': {'kind': 'failed_generator_observation', 'hash': 'b' * 64}}}
+    context, source = guard.inputs(rid, failure, work, plan), tree_hash(work)
+    old = guard.basis(context, source, 'diagnose', _retained_capture_wire=True)
+    current = guard.basis(context, source, 'diagnose')
+    guard.record(rid, failure.origin_id, 'diagnose', old, 'same-operation', {'status': 'rejected'})
+    guard.record(rid, failure.origin_id, 'diagnose', current, 'same-operation', {'status': 'different-observation'})
+    with pytest.raises(StateConflict, match='disagree'):
+        guard.exclusions(rid, failure, work, plan)

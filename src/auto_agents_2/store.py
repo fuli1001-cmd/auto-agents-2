@@ -1475,6 +1475,11 @@ class Store:
                         or actual != source["origin_state"]):
                     raise StateConflict("Failed source authority, submitted answers or budgets changed before diagnosis admission")
                 require_diagnosis_source(CandidateWorkspace(self, None), source)
+            from .candidate_generator_handoff import admission_updates
+            terminal = admission_updates(self, db, rid, record, updates)
+            if set(terminal) & set(updates):
+                raise StateConflict('Generator admission cannot replace an unrelated terminal record')
+            updates = {**updates, **terminal}
             for key, value in updates.items():
                 self._put(db, rid, key, value)
             self._put(db, rid, receipt, record)

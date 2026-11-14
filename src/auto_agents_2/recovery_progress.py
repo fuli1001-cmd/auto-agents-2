@@ -30,7 +30,7 @@ class RecoveryProgress:
                 'source_history': source_history}
 
     @staticmethod
-    def basis(context, source_hash, action, *, _retained_metadata_wire=False):
+    def basis(context, source_hash, action, *, _retained_metadata_wire=False, _retained_capture_wire=False):
         failure = context['failure']
         evidence = failure.get('evidence', {})
         # Recommendations, citations, attempt counters and rewording do not change facts.
@@ -40,10 +40,15 @@ class RecoveryProgress:
                                      ('review', 'environment_error', 'candidate_error')}
             facts['checks'] = check_rows(evidence)
         if evidence.get('environment_failure'):
-            from .diagnostics import references
+            from .diagnostics import LOG_KINDS, references
             detail = evidence['environment_failure']
+            refs = list(references(detail))
+            if not _retained_capture_wire and (detail.get('candidate_failed_generator') or detail.get('candidate_failed_installation')):
+                # A new owned command/capture receipt is provenance, not changed
+                # diagnostic text. Source is bound separately in this basis.
+                refs = [ref for ref in refs if ref.get('kind') in LOG_KINDS]
             facts['installation_diagnostics'] = {
-                'logs': sorted({ref['hash'] for ref in references(detail)}),
+                'logs': sorted({ref['hash'] for ref in refs}),
                 'runtime_identity': detail.get('runtime_identity'),
                 'capture_status': detail.get('npm_debug', {}).get('status')}
         materials = {name: context.get(name) for name in
@@ -64,6 +69,54 @@ class RecoveryProgress:
             facts['observations'] = {name: evidence.get(name) for name in ('environment_error', 'candidate_error')}
             facts['checks'] = check_rows(evidence)
         return digest([STAGE_CONTRACT_VERSION, action, source_hash, facts, materials])
+
+    @classmethod
+    def equivalent_bases(cls, context, source_hash, action):
+        """Read historical encodings of these exact facts; never rewrite a ledger."""
+        return list(dict.fromkeys(cls.basis(context, source_hash, action,
+            _retained_metadata_wire=metadata, _retained_capture_wire=capture)
+            for metadata, capture in ((False, False), (False, True), (True, False), (True, True))))
+
+    def retained_equivalent_bases(self, rid, context, source_hash, action):
+        variants = self.equivalent_bases(context, source_hash, action)
+        canonical = variants[0]
+        failure = context['failure']
+        binding = failure.get('evidence', {}).get('candidate_environment_failure')
+        if not binding or not binding.get('candidate_record', {}).get('generator_recheck'):
+            return variants
+        # A completed same-source handoff freezes the previous failure and its
+        # terminal controls. Receipt identity alone cannot erase its old ledger.
+        from .candidate_environment_failure import require_owner
+        with self.store.connect() as db:
+            require_owner(self.store, db, rid, binding)
+        visited = set()
+        while binding and (key := binding.get('candidate_record', {}).get('generator_recheck')):
+            if key in visited:
+                raise StateConflict('Generator progress history contains a repeated handoff')
+            visited.add(key)
+            retained = self.store.get(rid, key, {})
+            handoff = self.store.get(rid, key + '/handoff', {})
+            retained_failure = handoff.get('admission', {}).get('failure', {})
+            # The controller may expand citation paths after admission. Those
+            # presentation references are already excluded by basis(); all
+            # failure facts and the independently validated source stay exact.
+            same_failure = ({name: value for name, value in retained_failure.items() if name != 'evidence_refs'}
+                            == {name: value for name, value in failure.items() if name != 'evidence_refs'})
+            if (handoff.get('input') != digest(retained)
+                    or not same_failure
+                    or handoff.get('command') != digest(self.store.get(rid, key + '/command'))):
+                raise StateConflict('Generator progress lost its frozen previous failure handoff')
+            previous = retained.get('permit', {}).get('authority_failure', {})
+            old_binding = previous.get('evidence', {}).get('candidate_environment_failure')
+            if not old_binding or old_binding.get('source_hash') != binding.get('source_hash'):
+                break  # A changed complete source is real new evidence.
+            old_context = {**context, 'failure': previous}
+            old_variants = self.equivalent_bases(old_context, source_hash, action)
+            if old_variants[0] != canonical:
+                break  # Logs, obligations or the applicable materials changed.
+            variants = list(dict.fromkeys([*variants, *old_variants]))
+            failure, binding = previous, old_binding
+        return variants
 
     def diagnosis_basis(self, rid, failure, work, plan, operation):
         key = 'recovery/diagnosis-progress-basis/' + operation
@@ -187,9 +240,10 @@ class RecoveryProgress:
             raise StateConflict('Approved action material is no longer current; preserve the stopped selection')
         previous = dict(stopped['facts'])
         context = self.inputs(rid, failure, work, plan)
-        retained = self.basis(context, tree_hash(work), 'plan_patch', _retained_metadata_wire=True)
-        if previous.get('plan_patch') == retained:
-            previous['plan_patch'] = facts['plan_patch']
+        source = tree_hash(work)
+        for action in ('diagnose', 'plan_patch'):
+            if previous.get(action) in self.retained_equivalent_bases(rid, context, source, action):
+                previous[action] = facts[action]
         if previous == facts:
             raise RecoveryPathExhausted(stopped['excluded_actions'], stopped['reason'])
         # This prior selection stopped WITHOUT asking/receiving human permission.
@@ -219,22 +273,22 @@ class RecoveryProgress:
         source = tree_hash(work)
         excluded = {}
         for action in ('diagnose', 'plan_patch'):
-            basis = self.basis(context, source, action)
-            key = f'recovery/no-progress/{action}/{basis}'
-            saved = self.store.get(rid, key)
-            references = [key] if saved else []
-            if action == 'plan_patch':
-                historical = self.basis(context, source, action, _retained_metadata_wire=True)
-                old_key = f'recovery/no-progress/{action}/{historical}'
-                old = self.store.get(rid, old_key) if old_key != key else None
-                if old:
-                    operations = dict(saved['operations']) if saved else {}
-                    for operation, result in old['operations'].items():
-                        if operation in operations and operations[operation] != result:
-                            raise StateConflict('Retained plan rejection ledgers disagree; preserve both histories')
-                        operations[operation] = result
-                    saved = {'action': action, 'basis': basis, 'operations': operations}
-                    references.append(old_key)
+            variants = self.retained_equivalent_bases(rid, context, source, action)
+            basis = variants[0]
+            references, operations = [], {}
+            for historical in variants:
+                key = f'recovery/no-progress/{action}/{historical}'
+                old = self.store.get(rid, key)
+                if old is None:
+                    continue
+                if old.get('basis') != historical or old.get('action') != action:
+                    raise StateConflict('Retained recovery progress ledger lost its exact fact encoding')
+                for operation, result in old['operations'].items():
+                    if operation in operations and operations[operation] != result:
+                        raise StateConflict('Retained recovery progress ledgers disagree; preserve both histories')
+                    operations[operation] = result
+                references.append(key)
+            saved = {'action': action, 'basis': basis, 'operations': operations} if references else None
             if saved and len(saved['operations']) >= NO_PROGRESS_LIMIT:
                 excluded[action] = {**saved, 'evidence_ref': references[0],
                     **({'evidence_refs': references} if len(references) > 1 else {}),
