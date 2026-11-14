@@ -29,6 +29,18 @@ def verify_failure_archive(store, db, failure):
             artifacts.bytes(reference)
 
 
+def require_rejected_review(engine, db, rid, key, value, failure, ref):
+    if failure['review'] is None:
+        return
+    from .candidate_generator_review import require_invocation, require_materials
+    access = WorkspaceAccess(mode='read_only', purpose='implementation_review', candidate=ref, input_seal=ref.seal)
+    with inspection_scope(engine, rid, key):
+        require_materials(engine, db, rid, key, failure['review']['input'], TaskSpec.model_validate(value['task']))
+        invocation, authority = require_invocation(engine, rid, failure['review'], access)
+    if invocation != failure['review']['invocation'] or authority != failure['review']['authority']:
+        raise StateConflict('Rejected independent invocation changed before publication or terminal replay')
+
+
 def terminal_record(value, key, failure, progress):
     from .candidate_generator_recheck import input_hash
     task = value['task']['id']
@@ -105,15 +117,7 @@ def publication_updates(store, db, rid, context, progress):
             or failure['review'] is not None and store.checkpoint_get_db(db, rid, key + '/review') != failure['review']):
         raise StateConflict('Inspection refusal changed before terminal publication')
     verify_failure_archive(store, db, failure)
-    if failure['review'] is not None:
-        from .candidate_generator_review import require_invocation, require_materials
-        access = WorkspaceAccess(mode='read_only', purpose='implementation_review', candidate=ref, input_seal=ref.seal)
-        with inspection_scope(engine, rid, key):
-            require_materials(engine, db, rid, key, failure['review']['input'],
-                TaskSpec.model_validate(value['task']))
-            invocation, authority = require_invocation(engine, rid, failure['review'], access)
-        if invocation != failure['review']['invocation'] or authority != failure['review']['authority']:
-            raise StateConflict('Rejected independent invocation changed before terminal publication')
+    require_rejected_review(engine, db, rid, key, value, failure, ref)
     from .candidate_generator_recheck import input_hash
     terminal = terminal_record(value, key, failure, progress)
     terminal['owner']['inspection_input'] = input_hash(value)
@@ -134,7 +138,8 @@ def finish(engine, rid, key, task, plan, context):
         with store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
-            validate_completed(engine, rid, key, db=db)
+            ref, _, _ = validate_completed(engine, rid, key, db=db)
+            require_rejected_review(engine, db, rid, key, value, terminal['failure'], ref)
         return FailureRecord.model_validate(terminal['failure']['failure'])
     failure = retain(engine, rid, key, task, plan, context)
     ref, environment, checked = validate_completed(engine, rid, key)

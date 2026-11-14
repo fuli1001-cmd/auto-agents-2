@@ -160,3 +160,45 @@ async def test_inspection_failure_terminal_cas_preserves_drift_without_partial_p
         assert all(engine.store.get(rid, name) == value for name, value in changed.items())
     assert engine.store.get(rid, 'rounds/T1')['round'] == 1 and engine.agent.implementations == 1
     assert not data.get('acceptance')
+
+
+@pytest.mark.parametrize('drift', ['identity', 'authority'])
+async def test_terminal_review_refusal_rechecks_current_invocation_and_authority(tmp_path, monkeypatch, drift):
+    from authority_review_fixtures import authority_review
+
+    from auto_agents_2.faults import StateConflict
+    from auto_agents_2.util import digest
+    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch,
+        successful_recheck=True, metadata_runtime=True)
+    command = engine.environments._command
+    async def resolver(argv, work, env, *args, **kwargs):
+        return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', resolver)
+    respond = engine.agent._respond
+    async def rejected(stage, context, *args, **kwargs):
+        if stage == 'review' and context.get('review_kind') == 'implementation':
+            return authority_review(context, approved=False, summary='Retain this independently rejected source')
+        return await respond(stage, context, *args, **kwargs)
+    monkeypatch.setattr(engine.agent, '_respond', rejected)
+    with pytest.raises(RecoveryNeeded):
+        await engine._observed_task(rid, plan.tasks[0], base, plan, {})
+    data = engine.store.get(rid, engine.authoring.candidates._key(original.id))
+    key = data['generator_recheck']
+    terminal = engine.store.get(rid, key + '/terminal')
+    review = terminal['failure']['review']
+    counts = engine.store.task_origin_state(rid)
+    name = ('invocation/' + review['input']['operation'] if drift == 'identity'
+            else 'authority/reviews/' + digest(review['review']))
+    changed = engine.store.get(rid, name)
+    changed['identity' if drift == 'identity' else 'operation'] = 'concurrent-replacement'
+    engine.store.checkpoint(rid, name, changed)
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Changed terminal review evidence must not rerun checks or provider')
+    monkeypatch.setattr(engine.sandbox, 'spawn', forbidden)
+    monkeypatch.setattr(engine.agent, 'invoke', forbidden)
+    with pytest.raises(StateConflict):
+        await engine._observed_task(rid, plan.tasks[0], base, plan, {})
+    assert engine.store.get(rid, name) == changed
+    assert engine.store.get(rid, key + '/terminal') == terminal
+    assert engine.store.get(rid, 'develop/task/T1') == terminal['consumer']
+    assert engine.store.task_origin_state(rid) == counts and engine.agent.implementations == 1

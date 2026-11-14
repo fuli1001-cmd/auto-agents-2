@@ -90,6 +90,8 @@ def accept(engine, rid, key, task, plan, context):
         with store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
+            if store.checkpoint_get_db(db, rid, key + '/review') != review:
+                raise StateConflict('Independent review changed before formal gate publication or replay')
             require_materials(engine, db, rid, key, review['input'], task)
             if require_invocation(engine, rid, review, access) != (invocation, authority):
                 raise StateConflict('Independent approval changed before gate publication or replay')

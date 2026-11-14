@@ -137,3 +137,35 @@ async def test_generator_acceptance_cas_never_certifies_changed_inputs(tmp_path,
         with pytest.raises(StateConflict):
             await engine._observed_task(rid, plan.tasks[0], base, plan, {})
     assert engine.agent.implementations == 1 and engine.store.get(rid, 'rounds/T1')['round'] == 1
+
+
+async def test_changed_review_before_gate_transaction_publishes_nothing(tmp_path, monkeypatch):
+    from copy import deepcopy
+    engine, rid, plan, base, original, saved = await dispatched(tmp_path, monkeypatch,
+        successful_recheck=True, metadata_runtime=True, before_acceptance=False)
+    command = engine.environments._command
+    async def resolver(argv, work, env, *args, **kwargs):
+        return await command(argv, work, {**env, 'AA2_SYNTHETIC_RESOLVER_READY': '1'}, *args, **kwargs)
+    monkeypatch.setattr(engine.environments, '_command', resolver)
+    put = engine.artifacts.put
+    captured = {}
+    def replaced(value, kind='document'):
+        artifact = put(value, kind)
+        if kind == 'candidate_formal_checks' and not captured:
+            candidate = engine.store.get(rid, engine.authoring.candidates._key(original.id))
+            key = candidate['generator_recheck']
+            review = deepcopy(engine.store.get(rid, key + '/review'))
+            review['concurrent_revision'] = 'preserve newer review'
+            captured.update(candidate=candidate, key=key, review=review,
+                            counts=engine.store.task_origin_state(rid))
+            engine.store.checkpoint(rid, key + '/review', review)
+        return artifact
+    monkeypatch.setattr(engine.artifacts, 'put', replaced)
+    with pytest.raises(StateConflict, match='review changed before formal gate publication'):
+        await engine._observed_task(rid, plan.tasks[0], base, plan, {})
+    assert captured
+    assert engine.store.get(rid, captured['key'] + '/acceptance') is None
+    assert engine.store.get(rid, captured['key'] + '/review') == captured['review']
+    assert engine.store.get(rid, engine.authoring.candidates._key(original.id)) == captured['candidate']
+    assert engine.store.get(rid, 'develop/task/T1') == saved
+    assert engine.store.task_origin_state(rid) == captured['counts'] and engine.agent.implementations == 1
