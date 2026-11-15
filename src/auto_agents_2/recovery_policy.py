@@ -327,8 +327,15 @@ class RecoveryPolicy:
             guards["prototype"] = self.store.get(rid, "prototype")
         cfg = self.engine.config.load().automation
         tasks = (plan.tasks if plan else [])
-        scoped = [t for t in tasks if not failure.task_id or t.id == failure.task_id
-                  or t.id in suggested.task_ids]
+        if operation == "patch-followup":
+            selected_tasks = set(suggested.task_ids)
+            if (not selected_tasks or len(selected_tasks) != len(suggested.task_ids)
+                    or not selected_tasks <= {task.id for task in tasks}):
+                raise StateConflict("Plan follow-up needs exact explicit accepted task targets")
+            scoped = [task for task in tasks if task.id in selected_tasks]
+        else:
+            scoped = [t for t in tasks if not failure.task_id or t.id == failure.task_id
+                      or t.id in suggested.task_ids]
         paths = failure.evidence.get("allowed_paths", [])
         scope_hash = digest([[t.model_dump() for t in scoped], paths])
         binding = authorization_binding(failure, choices, source, plan_hash, scope_hash)
@@ -573,10 +580,15 @@ class RecoveryPolicy:
             "reason_code": failure.reason_code, "permit": permit_key, "authorized": True})
         return choice, permit_key
 
-    def validate_consumption(self, rid, key, *, expected=None):
+    def validate_consumption(self, rid, key, *, expected=None, db=None):
         if not key:
             return
-        permit = self.store.get(rid, key)
+        def get(name, default=None):
+            if db is not None:
+                return (self.store._submitted_answers(db, rid) if name == "authority/submitted-answers"
+                    else self.store.checkpoint_get_db(db, rid, name, default))
+            return self.store.authority_get(rid, name) if name == "authority/submitted-answers" else self.store.get(rid, name, default)
+        permit = get(key)
         if not permit:
             raise StateConflict("Dispatched action lost its authorization receipt")
         from .resolution_diagnosis import validate_permit
@@ -586,22 +598,23 @@ class RecoveryPolicy:
         action = permit["action"]["action"]
         if expected is not None and action not in expected:
             raise StateConflict("Dispatched action belongs to another responsibility")
-        if self.store.get(rid, "authority/protocol"):
+        if get("authority/protocol"):
             from .recovery import FailureRecord
             raw = permit.get("authority_failure")
             if not raw:
-                cycle = self.store.get(rid, "recovery/cycles/" + permit["cycle_id"], {})
-                raw = self.store.get(rid, f"recovery/failures/{cycle.get('failure_id')}/{cycle.get('observation')}")
+                cycle = get("recovery/cycles/" + permit["cycle_id"], {})
+                raw = get(f"recovery/failures/{cycle.get('failure_id')}/{cycle.get('observation')}")
             if not raw or raw.get("id") != permit["action"]["failure_id"]:
                 raise StateConflict("Reserved action lost its authority observation; reassess before execution")
+            from .review_authority import source_identity
             if (action not in {"diagnose", "recheck", "prototype_recheck", "preview_recheck"}
-                    and permit.get("authority_sources") != self.engine.authority.identity(rid)):
+                    and permit.get("authority_sources") != source_identity(get)):
                 raise StateConflict("Dispatched authority sources changed; reassessment is required before mutation")
             if permit.get("authority_patch"):
                 self.engine.authority.validate_prepared_migration(rid, key, permit, FailureRecord.model_validate(raw))
             else:
                 self.engine.authority.require_failure(rid, FailureRecord.model_validate(raw), action,
-                                                      transition=permit.get("authority_transition"))
+                    transition=permit.get("authority_transition"), **({"db": db} if db is not None else {}))
         return permit
 
     def adopt_prepared_authority(self, rid, active, failure, journal_key):
@@ -722,12 +735,17 @@ class RecoveryPolicy:
         if updates:
             self.store.checkpoints(rid, updates)
 
-    def task_outcome_updates(self, rid, saved, task_id, outcome, *, cycle_snapshot=None):
+    def task_outcome_updates(self, rid, saved, task_id, outcome, *, cycle_snapshot=None, permit_snapshot=None):
         """Build the existing result updates for the consumer's atomic handoff."""
         key = saved.get("recovery_permit")
         if not key:
             return {}
-        permit = self.store.get(rid, key)
+        if permit_snapshot is not None:
+            if permit_snapshot[0] != key:
+                raise StateConflict("Task outcome permit snapshot belongs to another dispatched action")
+            permit = permit_snapshot[1]
+        else:
+            permit = self.store.get(rid, key)
         if not permit or task_id in permit.get("outcome", {}).get("tasks", {}):
             return {}
         results = {**permit.get("outcome", {}), "tasks": {

@@ -17,11 +17,17 @@ class Convergence:
         legacy = self.store.get(rid, "rounds/" + owner, {})
         return {"stalled": legacy["stalled"]} if legacy.get("stalled") else {}
 
-    def observe(self, rid, owner, token, observation=None, *, approved=False, phase="checks", budget=None, receipt_context=None):
+    def observe(self, rid, owner, token, observation=None, *, approved=False, phase="checks", budget=None, receipt_context=None, publication=None, replay=None):
         key = "automation/progress/" + owner
         receipt = f"automation/observations/{owner}/{digest(token)}"
         existing = self.store.get(rid, receipt)
         if existing is not None:
+            if replay is not None:
+                with self.store.connect() as db:
+                    db.execute("BEGIN")
+                    if self.store.checkpoint_get_db(db, rid, receipt) != existing:
+                        raise StateConflict("Completed progress observation changed during consumption")
+                    replay(db, existing)
             if budget is not None and (existing.get("budget_after") != budget
                     or existing.get("state") != self.store.get(rid, key)):
                 raise StateConflict("Inspection progress no longer matches its exact completed budget observation")
@@ -78,7 +84,8 @@ class Convergence:
                         or self.store.checkpoint_get_db(db, rid, "rounds/" + owner) != budget):
                     raise StateConflict("Inspection progress inputs changed before observation publication")
                 progress_receipt = {**result, 'state': state, 'budget_before': budget, 'budget_after': after,
-                    'approved': approved, 'phase': phase, **({'context': receipt_context} if receipt_context is not None else {})}
+                    'approved': approved, 'phase': phase, **({'context': receipt_context} if receipt_context is not None else {}),
+                    **({'observation': observation} if publication is not None else {})}
                 terminal_updates = {}
                 if receipt_context and receipt_context.get('pending_baseline_failure'):
                     from .task_pending_baseline import failure_updates
@@ -92,10 +99,13 @@ class Convergence:
                 if receipt_context and receipt_context.get('generator_inspection_success'):
                     from .candidate_generator_success import publication_updates
                     terminal_updates = publication_updates(self.store, db, rid, receipt_context, progress_receipt)
+                if publication is not None:
+                    owned = publication(db, progress_receipt)
+                    if set(owned) & set(terminal_updates):
+                        raise StateConflict("Progress owner cannot replace another terminal producer")
+                    terminal_updates.update(owned)
                 self.store._put(db, rid, key, state)
-                self.store._put(db, rid, receipt, {**result, "state": state,
-                    "budget_before": budget, "budget_after": after, "approved": approved,
-                    "phase": phase, **({"context": receipt_context} if receipt_context is not None else {})})
+                self.store._put(db, rid, receipt, progress_receipt)
                 self.store._put(db, rid, "rounds/" + owner, after)
                 for name, value in terminal_updates.items():
                     self.store._put(db, rid, name, value)

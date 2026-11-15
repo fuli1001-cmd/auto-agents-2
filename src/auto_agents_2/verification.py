@@ -284,6 +284,8 @@ class VerificationService:
             from .candidate_workspace import CandidateWorkspace
             if current_execution() is not None:
                 before_check(CandidateWorkspace(self.resources.store, self.resources), current_execution())
+            from .delivery_design_reentry import require_task_inspection_dispatch
+            require_task_inspection_dispatch()
             process = await self.sandbox.spawn(argv, cwd, env, outputs,
                 [workspace, environment.prefix, *self.sandbox.execution_reads(workspace)] if environment else [workspace], overlays=overlays)
         except BaseException:

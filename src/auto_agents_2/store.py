@@ -141,12 +141,14 @@ class Store:
     def _put(self, db, rid, key, value):
         from .state_codec import _transaction
         _transaction(db, write=True)
-        if key.startswith('delivery/design-reentry/') and key.endswith((
+        if key.startswith('delivery/design-reentry/') and (any(part in key for part in (
+                "/task-prepared/", "/task-phase/", "/task-terminal/", "/task-progress/")) or key.endswith((
                 '/input', '/design-permission', '/design-start', '/design-git-input', '/design-git-intent',
                 '/design-handoff-input', '/design-publication', '/plan-permission', '/plan-start',
                 '/plan-input', '/plan-writer-input', '/plan-author-result', '/plan-precheck-input', '/plan-protection-input', '/plan-review',
                 '/plan-git-input', '/plan-git-intent', '/plan-activation-input', '/plan-activation', '/plan-handoff-input',
-                '/plan-publication', '/plan-publication-history', '/plan-completion')):
+                '/plan-publication', '/plan-publication-history', '/plan-completion', '/task-transition', '/task-followup',
+                '/task-followup-dispatch'))):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:

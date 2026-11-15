@@ -196,6 +196,16 @@ async def test_plan_inspection_reconciles_only_completed_same_source_environment
             value = await environment(engine, ref, rid, plan, context, **kwargs)
             consumer = engine.store.get(rid, "develop/task/T1")
             assert consumer["candidate"] == retained["input"].model_dump()
+            with engine.store.connect() as db:
+                original_wire = engine.store.checkpoint_wire_bytes_db(db, rid, "develop/task/T1")
+            from auto_agents_2.legacy_report_author import require_task_binding
+            # Typed owner discovery must not weaken generic old-ref reads or
+            # perform the environment consumer's publication on its behalf.
+            with pytest.raises(StateConflict, match="Candidate identity changed"):
+                engine.authoring.candidates.record(retained["input"])
+            assert require_task_binding(engine, rid, consumer) is False
+            with engine.store.connect() as db:
+                assert engine.store.checkpoint_wire_bytes_db(db, rid, "develop/task/T1") == original_wire
             completion = engine.store.get(rid, "candidate-environment/" + ref.id)
             assert completion["status"] == "completed" and completion["final_seal"] == value[0].seal
             if damage == "unknown_environment":

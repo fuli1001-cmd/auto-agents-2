@@ -24,6 +24,7 @@ _design_dispatch = ContextVar("delivery_design_dispatch", default=None)
 _plan_dispatch = ContextVar("delivery_design_plan_dispatch", default=None)
 _plan_review_dispatch = ContextVar("delivery_design_plan_review_dispatch", default=None)
 _plan_activation_dispatch = ContextVar("delivery_design_plan_activation_dispatch", default=None)
+_task_inspection_dispatch = ContextVar("delivery_design_task_inspection_dispatch", default=None)
 KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype", "prototype_approval",
         "design", "candidate/design", "design/review-receipt", "authority/accepted/design",
         "plan", "plan_revision/current", "authority/accepted/plan", "evidence_admission/active",
@@ -934,7 +935,8 @@ class DeliveryDesignReentry:
         snapshots = {}
         for task_id in impact["affected"]:
             saved = self.store.get(rid, "develop/task/" + task_id)
-            if saved and task_id not in self.store.get(rid, "develop/done", []):
+            if saved and (saved.get("output_protocol") == "workspace-files-v1"
+                    or task_id not in self.store.get(rid, "develop/done", [])):
                 snapshot, _ = PlanCandidates(self.engine).snapshot_task(rid, task_id, saved)
                 snapshots[task_id] = snapshot
         journal = {"version": 1, "phase": "prepared", "base_revision": pending["context"]["base_revision"],
@@ -1133,6 +1135,117 @@ class DeliveryDesignReentry:
                 if completed != {"version": 1, "publication": digest(published), "outcome": outcome, "updates": changes}:
                     raise StateConflict("Plan completion lost its exact normal terminal producer")
                 expected.update(changes)
+                followup = self.store.checkpoint_get_db(db, rid, key + "/task-followup")
+                if followup is not None:
+                    pointer = self.store.checkpoint_get_db(db, rid, key + "/task-transition")
+                    mapping = self.require_publication_artifact(pointer)
+                    targets = mapping["controller_impact"]["affected"]
+                    grant = followup.get("afterimages", {}).get(followup.get("permit"), {})
+                    scopes = {task["id"]: task["allowed_paths"] for task in result["journal"]["plan"]["tasks"] if task["id"] in targets}
+                    if (followup.get("version") != 1 or followup.get("input") != pointer
+                            or followup.get("completion") != digest(completed) or followup.get("publication") != digest(published)
+                            or self.store.checkpoint_get_db(db, rid, followup.get("decision", "")) != followup.get("decision_value")
+                            or grant.get("phase") != "reserved" or grant.get("action") != followup.get("action")
+                            or grant.get("action", {}).get("action") != "repair" or grant["action"].get("task_ids") != targets
+                            or grant.get("task_scopes") != scopes
+                            or grant.get("plan_hash") != digest(result["journal"]["plan"])
+                            or grant.get("authority_transition", {}).get("design_transition") != pointer
+                            or grant["authority_transition"].get("before") != mapping["sources"]["design"]
+                            or grant["authority_transition"].get("after") != mapping["sources"]["after"]):
+                        raise StateConflict("Task follow-up lost its exact normal reviewed scope/decision/transition")
+                    expected.update(followup["afterimages"])
+                    expected[followup["decision"]] = followup["decision_value"]
+                    extra.extend([*followup["afterimages"], followup["decision"]])
+                    dispatched = self.store.checkpoint_get_db(db, rid, key + "/task-followup-dispatch")
+                    if dispatched is not None:
+                        updates = self.task_dispatch_updates(result, followup, mapping)
+                        if dispatched != {"version": 1, "authorization": digest(followup), "input": pointer, "updates": updates}:
+                            raise StateConflict("Task dispatch lost its exact normal permit/cycle/consumer afterimages")
+                        expected.update(updates)
+                        extra.extend(updates)
+                        terminal_results, terminal_controls = {}, []
+                        for task_id in targets:
+                            prepared_key = key + "/task-prepared/" + task_id
+                            prepared = self.store.checkpoint_get_db(db, rid, prepared_key)
+                            if prepared is None:
+                                continue
+                            record = self.store.checkpoint_get_db(db, rid, prepared.get("episode", ""))
+                            name = "develop/task/" + task_id
+                            consumer = prepared.get("consumer", {})
+                            if (prepared.get("version") != 1 or prepared.get("dispatch") != digest(dispatched)
+                                    or prepared.get("input") != pointer or prepared.get("before") != updates[name]
+                                    or not record or digest(record) != prepared.get("record_hash")
+                                    or record.get("previous") != updates[name] or record.get("task", {}).get("id") != task_id
+                                    or record.get("permit") != followup["permit"] or record.get("phase") != "initialized"
+                                    or consumer.get("plan_recheck") != prepared["episode"]
+                                    or consumer.get("candidate") != record.get("candidate")
+                                    or consumer.get("phase") != "sealed" or consumer.get("recovery_permit") != followup["permit"]):
+                                raise StateConflict("Task preparation lost its exact normal readonly afterimage")
+                            expected[name] = consumer
+                            for phase in ("environment", "checks", "review"):
+                                phase_key = key + "/task-phase/" + task_id + "/" + phase
+                                produced = self.store.checkpoint_get_db(db, rid, phase_key)
+                                if produced is None:
+                                    continue
+                                if (produced.get("version") != 1 or produced.get("input") != pointer
+                                        or produced.get("episode") != prepared["episode"]
+                                        or produced.get("before") != expected[name] or produced.get("phase") != phase):
+                                    raise StateConflict("Task phase lost its exact controlled preparation chain")
+                                for source, value in produced["rows"].items():
+                                    if self.store.checkpoint_get_db(db, rid, source) != value:
+                                        raise StateConflict("Task phase independent producer changed")
+                                for obj in produced["objects"]:
+                                    self.require_publication_bytes(obj)
+                                expected[name] = produced["consumer"]
+                            terminal = self.store.checkpoint_get_db(db, rid, key + "/task-terminal/" + task_id)
+                            if terminal is not None:
+                                if (terminal.get("version") != 1 or terminal.get("input") != pointer
+                                        or terminal.get("episode") != prepared["episode"] or terminal.get("before") != expected[name]
+                                        or terminal.get("updates", {}).get(name, {}).get("phase") != "accepted"):
+                                    raise StateConflict("Task terminal handoff lost its exact readonly inspection producer")
+                                child = terminal["candidate"]
+                                if self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + child["ref"]["id"]) != child:
+                                    raise StateConflict("Task accepted candidate changed after terminal publication")
+                                from .models import TaskSpec
+                                from .plan_task_recheck import require_completed
+                                try:
+                                    require_completed(self.engine, TaskSpec.model_validate(record["task"]), terminal["updates"][name],
+                                        CandidateRef.model_validate(child["ref"]), child, terminal["updates"][followup["permit"]])
+                                except (OSError, ValueError, KeyError, TypeError) as exc:
+                                    raise StateConflict("Task terminal lost its actual source/initialization/acceptance/gate evidence") from exc
+                                permit_key = followup["permit"]
+                                cycle_key = "recovery/cycles/" + updates[permit_key]["cycle_id"]
+                                terminal_results[task_id] = {"status": "verified", "commit": child["commit"],
+                                    "source_hash": terminal["updates"][name]["source_hash"], "evidence": name}
+                                terminal_controls.append((task_id, {source: terminal["updates"][source]
+                                    for source in (permit_key, cycle_key)}))
+                                expected.update(terminal["updates"])
+                                extra.extend(terminal["updates"])
+                                progress = self.store.checkpoint_get_db(db, rid, key + "/task-progress/" + task_id)
+                                if progress is not None:
+                                    receipt = progress["receipt"]
+                                    owner = child["spec"]["origin"]
+                                    budget_key = "rounds/" + owner
+                                    state_key = "automation/progress/" + owner
+                                    observation_key = "automation/observations/" + owner + "/" + digest(receipt["token"])
+                                    if (progress.get("terminal") != digest(terminal)
+                                            or receipt.get("observation") != self.store.checkpoint_get_db(db, rid,
+                                                key + "/task-phase/" + task_id + "/checks").get("progress_observation")
+                                            or receipt.get("token") != record["observation_id"]
+                                            or receipt.get("approved") is not True or receipt.get("budget_before") != expected[budget_key]
+                                            or receipt.get("budget_after") != {**receipt["budget_before"], "stalled": receipt["state"].get("stalled", 0)}
+                                            or self.store.checkpoint_get_db(db, rid, observation_key) != receipt):
+                                        raise StateConflict("Task progress lost its unique actual observation/budget afterimage")
+                                    expected.update({budget_key: receipt["budget_after"], state_key: receipt["state"], observation_key: receipt})
+                                    extra.extend([budget_key, state_key, observation_key])
+                        if terminal_results:
+                            for task_id, controls in terminal_controls:
+                                subset = controls[followup["permit"]].get("outcome", {}).get("tasks", {})
+                                if (task_id not in subset or any(terminal_results.get(target) != outcome
+                                        for target, outcome in subset.items())
+                                        or controls != shared_task_outcomes(self.engine, rid, updates, followup["permit"], subset)):
+                                    raise StateConflict("Task terminal contains outcomes without their genuine independent terminal producers")
+                            expected.update(shared_task_outcomes(self.engine, rid, updates, followup["permit"], terminal_results))
         return expected, extra
 
     def plan_handoff_intent(self, journal, data):
@@ -1353,6 +1466,174 @@ class DeliveryDesignReentry:
             db.execute("BEGIN IMMEDIATE")
             self.require_current_db(db, rid, key)
         return outcome
+
+    def task_transition_value(self, db, rid, key):
+        """Rebuild the exact mapping from its actual controller producers."""
+        from .models import parse_plan
+        from .plan_revision import implementation_changed
+        from .review_authority import source_identity
+        cursor = self.require_current_db(db, rid, key)
+        original = self.require_publication_artifact(cursor["input"])
+        design = self.require_publication_artifact(cursor["publication"])
+        activation = self.store.checkpoint_get_db(db, rid, key + "/plan-activation")
+        publication = self.store.checkpoint_get_db(db, rid, key + "/plan-publication")
+        completion = self.store.checkpoint_get_db(db, rid, key + "/plan-completion")
+        review_pointer = self.store.checkpoint_get_db(db, rid, key + "/plan-review")
+        review = self.require_publication_artifact(review_pointer)
+        before = source_identity(original["guards"].get)
+        middle = source_identity(design["expected"].get)
+        after = source_identity(activation["after"].get)
+        current = source_identity(lambda name: self.store._submitted_answers(db, rid)
+            if name == "authority/submitted-answers" else self.store.checkpoint_get_db(db, rid, name))
+        if (set(before) != set(middle) or set(middle) != set(after)
+                or any(before[name] != middle[name] for name in before if name != "design")
+                or any(middle[name] != after[name] for name in middle if name not in {"plan", "plan_revision/current"})
+                or design["authority"]["basis"]["source_identity"] != before
+                or review["authority"]["basis"]["source_identity"] != middle or after != current):
+            raise StateConflict("Task continuation lost the exact original/design/plan authority chain")
+        old_plan = parse_plan(activation["journal"]["previous_plan"])
+        new_plan = parse_plan(activation["journal"]["plan"])
+        old = {task.id: task for task in old_plan.tasks}
+        new = {task.id: task for task in new_plan.tasks}
+        impact = review["controller_impact"]
+        tasks = {}
+        history = self.store.checkpoint_get_db(db, rid, "plan_revision/history/" + str(activation["journal"]["base_revision"]))
+        for task_id in sorted(old.keys() | new.keys()):
+            previous, following = old.get(task_id), new.get(task_id)
+            disposition = ("removed" if following is None else "repair" if previous is None or task_id in impact["repair"]
+                else "recheck" if task_id in impact["recheck"] else "retain")
+            tasks[task_id] = {"before": previous.model_dump() if previous else None,
+                "after": following.model_dump() if following else None, "disposition": disposition,
+                "method_contract_unchanged": bool(previous and following and not implementation_changed(previous, following)),
+                "previous_record_hash": digest(history["tasks"].get("develop/task/" + task_id)),
+                "previous_state": history["tasks"].get("task_state/" + task_id)}
+        value = {"version": 1, "input": cursor["input"], "design_publication": cursor["publication"],
+            "plan_activation_input": self.store.checkpoint_get_db(db, rid, key + "/plan-activation-input"),
+            "plan_publication": digest(publication), "plan_completion": digest(completion), "review": review_pointer,
+            "journal": activation["journal_key"], "journal_hash": digest(self.store.checkpoint_get_db(db, rid, activation["journal_key"])),
+            "sources": {"before": before, "design": middle, "after": after}, "tasks": tasks,
+            "controller_impact": impact,
+            "meaning": "Reviewed design/plan mapping only; original task gates, current source proof and task permission remain required."}
+        return value
+
+    def require_task_transition_db(self, db, rid, key):
+        pointer = self.store.checkpoint_get_db(db, rid, key + "/task-transition")
+        value = self.require_publication_artifact(pointer)
+        if value != self.task_transition_value(db, rid, key):
+            raise StateConflict("Task continuation mapping differs from its original reviewed producers")
+        return pointer, value
+
+    async def task_transition(self, rid, key):
+        """Bind the two approved source transitions; this is not task acceptance."""
+        await self.complete_plan(rid, key)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            value = self.task_transition_value(db, rid, key)
+        pointer = self.artifacts.put(value, "delivery_design_task_transition")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self.task_transition_value(db, rid, key) != value
+                    or self.require_publication_artifact(pointer) != value):
+                raise StateConflict("Task transition changed before its source-bound mapping publication")
+            previous = self.store.checkpoint_get_db(db, rid, key + "/task-transition")
+            if previous not in (None, pointer):
+                raise StateConflict("Task transition cannot refresh its original source/contract mapping")
+            self.store._put(db, rid, key + "/task-transition", pointer)
+        return value
+
+    async def authorize_task_followup(self, rid, key):
+        """Normal patch-followup reservation; no task starts or writer leases here."""
+        from .models import parse_plan
+        from .recovery import FailureRecord, RecoveryDecision
+        mapping = await self.task_transition(rid, key)
+        targets = mapping["controller_impact"]["affected"]
+        if not targets:
+            return None
+        existing = self.store.get(rid, key + "/task-followup")
+        if existing is not None:
+            self.require_current(rid, key)
+            self.engine.recovery_policy.validate_consumption(rid, existing["permit"], expected={"repair"})
+            return existing
+        pointer = self.store.get(rid, key + "/task-transition")
+        publication = self.store.get(rid, key + "/plan-publication")
+        completion = self.store.get(rid, key + "/plan-completion")
+        plan = parse_plan(self.store.get(rid, "plan"))
+        permission = self.store.get(rid, key + "/plan-permission")
+        failure = FailureRecord.model_validate(permission["failure"])
+        active = {"attempt": 1, "patch_permit": permission["permit"]}
+        action = RecoveryDecision(failure_id=failure.id, action="repair", task_ids=targets,
+            budget_owner=failure.origin_id, budget_owners=sorted({task.origin_id or task.id for task in plan.tasks if task.id in targets}),
+            evidence_refs=failure.evidence_refs,
+            reason="Implement or reverify only the independently approved plan impact; accepted non-reopened tasks remain read-only inspections")
+        scopes = {task.id: task.allowed_paths for task in plan.tasks if task.id in targets}
+        def publish(db, updates, receipt, receipt_value):
+            actual_pointer, actual_mapping = self.require_task_transition_db(db, rid, key)
+            permits = [(name, value) for name, value in updates.items() if name.startswith("recovery/permits/")]
+            if (actual_pointer != pointer or actual_mapping != mapping
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-publication") != publication
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-completion") != completion
+                    or self.store.checkpoint_get_db(db, rid, key + "/task-followup") is not None
+                    or len(permits) != 1 or permits[0][1]["action"] != action.model_dump()
+                    or permits[0][1]["phase"] != "reserved"
+                    or permits[0][1]["task_scopes"] != scopes
+                    or permits[0][1]["plan_hash"] != digest(plan.model_dump())
+                    or permits[0][1]["authority_transition"].get("design_transition") != pointer):
+                raise StateConflict("Task follow-up changed before its normal authorization transaction")
+            return {key + "/task-followup": {"version": 1, "input": pointer, "publication": digest(publication),
+                "completion": digest(completion), "permit": permits[0][0], "action": action.model_dump(),
+                "decision": receipt, "decision_value": receipt_value, "afterimages": deepcopy(updates)}}
+        await self.engine.recovery_policy.authorize(rid, failure, active,
+            Path(self.store.get(rid, key + "/plan-activation")["journal"]["integration"]), plan, action,
+            operation="patch-followup", established=True, candidates={"repair": action}, publication=publish)
+        self.require_current(rid, key)
+        return self.store.get(rid, key + "/task-followup")
+
+    def task_dispatch_updates(self, activation, followup, mapping):
+        targets = mapping["controller_impact"]["affected"]
+        permit_key = followup["permit"]
+        permit = followup["afterimages"][permit_key]
+        cycle_key = "recovery/cycles/" + permit["cycle_id"]
+        cycle = followup["afterimages"][cycle_key]
+        updates = {permit_key: {**permit, "phase": "started", "outcome": {"expected_tasks": targets, "tasks": {}}},
+                   cycle_key: {**cycle, "phase": "verifying"}}
+        for task_id in targets:
+            name = "develop/task/" + task_id
+            previous = activation["after"][name]
+            updates[name] = {**previous, "recovery_permit": permit_key}
+        return updates
+
+    async def dispatch_task_followup(self, rid, key):
+        """Normal dispatch of exactly the reviewed task obligations, not another author."""
+        followup = await self.authorize_task_followup(rid, key)
+        if followup is None:
+            return None
+        activation = self.store.get(rid, key + "/plan-activation")
+        mapping = self.require_publication_artifact(followup["input"])
+        updates = self.task_dispatch_updates(activation, followup, mapping)
+        result = {"version": 1, "authorization": digest(followup), "input": followup["input"], "updates": updates}
+        existing = self.store.get(rid, key + "/task-followup-dispatch")
+        if existing is not None:
+            self.require_current(rid, key)
+            if existing != result:
+                raise StateConflict("Task dispatch cannot replace its retained scoped obligations")
+            return followup["permit"]
+        targets = mapping["controller_impact"]["affected"]
+        normal = self.engine.recovery_policy.dispatch_updates(rid, {"permit": followup["permit"]}, targets)
+        controls = {name: value for name, value in updates.items() if not name.startswith("develop/task/")}
+        if normal != controls:
+            raise StateConflict("Task dispatch differs from the normal recovery permit/cycle contract")
+        def publish(db, proposed):
+            pointer, current_mapping = self.require_task_transition_db(db, rid, key)
+            if (pointer != followup["input"] or current_mapping != mapping or proposed != updates
+                    or self.store.checkpoint_get_db(db, rid, key + "/task-followup") != followup
+                    or self.store.checkpoint_get_db(db, rid, key + "/task-followup-dispatch") is not None
+                    or any(self.store.checkpoint_get_db(db, rid, name) != followup["afterimages"][name] for name in controls)
+                    or any(self.store.checkpoint_get_db(db, rid, "develop/task/" + task) != activation["after"]["develop/task/" + task] for task in targets)):
+                raise StateConflict("Task scopes or original control records changed before normal dispatch")
+            return {key + "/task-followup-dispatch": result}
+        self.store.checkpoints(rid, updates, publication=publish)
+        self.require_current(rid, key)
+        return followup["permit"]
 
     def require_design_handoff_producer(self, rid, value):
         """Historical design proof remains mandatory after later stage handoffs."""
@@ -2153,12 +2434,346 @@ class DeliveryDesignReentry:
         return ref
 
 
-def current_published_plan_consumer(engine, rid):
+@contextmanager
+def authority_read_snapshot(store, db=None):
+    """Reuse a consumer's transaction; standalone proof reads need no writer lock."""
+    if db is not None:
+        if not db.in_transaction:
+            raise StateConflict("Authority proof requires the caller's active state snapshot")
+        yield db
+        return
+    with store.connect() as current:
+        current.execute("BEGIN")
+        yield current
+
+
+def record_task_preparation(engine, db, rid, task, record, previous, updated):
+    key = record["journal"].get("delivery_design_reentry")
+    if not key:
+        return
+    service = DeliveryDesignReentry(engine)
+    pointer, mapping = service.require_task_transition_db(db, rid, key)
+    dispatch = engine.store.checkpoint_get_db(db, rid, key + "/task-followup-dispatch")
+    name = "develop/task/" + task.id
+    episode = updated["plan_recheck"]
+    producer_key = key + "/task-prepared/" + task.id
+    if (not dispatch or dispatch["input"] != pointer or dispatch["updates"].get(name) != previous
+            or engine.store.checkpoint_get_db(db, rid, name) != previous
+            or engine.store.checkpoint_get_db(db, rid, episode) != record
+            or record.get("phase") != "initialized" or record.get("previous") != previous
+            or record.get("task") != task.model_dump() or record.get("candidate") != updated.get("candidate")
+            or record.get("permit") != previous.get("recovery_permit")
+            or mapping["tasks"][task.id]["disposition"] != "recheck"
+            or updated.get("phase") != "sealed" or engine.store.checkpoint_get_db(db, rid, producer_key) is not None):
+        raise StateConflict("Task preparation cannot publish an unrelated normal inspection consumer")
+    engine.store._put(db, rid, producer_key, {"version": 1, "input": pointer, "dispatch": digest(dispatch),
+        "episode": episode, "record_hash": digest(record), "before": previous, "consumer": updated})
+
+
+def task_current_guard(engine, rid, task, saved, base, plan):
+    if not saved.get("plan_recheck"):
+        return None
+    published = current_published_plan_consumer(engine, rid)
+    if published is None:
+        return None
+    key = published["delivery_design_reentry"]
+    def guard():
+        from .plan_task_recheck import require
+        with authority_read_snapshot(engine.store) as db:
+            DeliveryDesignReentry(engine).require_current_db(db, rid, key)
+            current = engine.store.checkpoint_get_db(db, rid, "develop/task/" + task.id)
+            require(engine, rid, task, base, plan, current, db=db)
+    guard()
+    return guard
+
+
+@contextmanager
+def task_inspection_scope(engine, rid, task, saved, base, plan):
+    guard = task_current_guard(engine, rid, task, saved, base, plan)
+    if guard is None:
+        yield
+        return
+    token = _task_inspection_dispatch.set((engine, rid, task, guard))
+    try:
+        yield
+    finally:
+        _task_inspection_dispatch.reset(token)
+
+
+def require_task_inspection_dispatch(stage=None, work=None, rid=None, operation=None, access=None):
+    selected = _task_inspection_dispatch.get()
+    if selected is None:
+        return
+    engine, run, task, guard = selected
+    guard()
+    if rid is not None and rid != run:
+        raise StateConflict("Task inspection dispatch belongs to another run")
+    if stage == "review":
+        from .candidate_workspace import WorkspaceAccess
+        saved = engine.store.get(run, "develop/task/" + task.id)
+        ref = CandidateRef.model_validate(saved["candidate"])
+        expected = "develop/task/" + task.id + "/candidate-review/" + digest([
+            ref.seal, saved.get("observation_id"), saved.get("recovery_permit")])
+        if (str(work) != ref.source or operation != expected or saved.get("phase") != "tested"
+                or access != WorkspaceAccess(mode="read_only", purpose="implementation_review", candidate=ref, input_seal=ref.seal)):
+            raise StateConflict("Task inspection review lost its exact readonly operation/source/access")
+
+
+def task_phase_record(engine, rid, task, saved, phase):
+    if not saved.get("plan_recheck"):
+        return None
+    pending = current_published_plan_consumer(engine, rid)
+    if pending is None:
+        return None
+    key = pending["delivery_design_reentry"]
+    return engine.store.get(rid, key + "/task-phase/" + task.id + "/" + phase)
+
+
+def task_checks_observation(engine, ref, binding, environment, commands, checks):
+    from .candidate_workspace import execution_scope
+    from .evidence import assess_observation
+    from .replanning import check_criteria
+    with execution_scope(binding, engine.authoring.candidates):
+        source = tree_hash(Path(ref.source))
+        assessments = [assess_observation(command, result, Path(ref.source), environment, engine.artifacts)
+                       for command, result in zip(commands, checks, strict=True)]
+        return {"criteria": check_criteria(commands, checks, source, environment.fingerprint),
+            "progress_criteria": check_criteria(commands, checks, source, environment.fingerprint, process_exit=True),
+            "source_hash": source, "environment_hash": environment.fingerprint,
+            "comparable": all(row.valid for row in assessments)}
+
+
+def publish_task_phase(engine, rid, task, saved, phase, environment, *, commands=None, binding=None, review_key=None, review_context=None, environment_receipt=None):
+    """Persist ordinary consumer progress only with the actual completed producers."""
+    if not saved.get("plan_recheck"):
+        return False
+    pending = current_published_plan_consumer(engine, rid)
+    if pending is None:
+        return False
+    key = pending["delivery_design_reentry"]
+    service = DeliveryDesignReentry(engine)
+    ref = CandidateRef.model_validate(saved["candidate"])
+    record = engine.store.get(rid, saved["plan_recheck"])
+    if record.get("journal", {}).get("delivery_design_reentry") != key:
+        raise StateConflict("Task progress cannot downgrade its immutable published design owner")
+    data = engine.authoring.candidates.record(ref)
+    engine.authoring.candidates.verify_seal(ref, ref.seal)
+    env_key = "candidate-environment/" + ref.id
+    completion = engine.store.get(rid, env_key)
+    expected_environment = {"version": 1, "status": "completed", "final_seal": ref.seal,
+        "plan_hash": digest(record["plan"]), "environment": {"prefix": str(environment.prefix), "fingerprint": environment.fingerprint,
+            "resolution": environment.resolution, "candidate_source": environment.candidate_source},
+        **({"inspection_owner": data["inspection_owner"]} if data.get("inspection_owner") else {})}
+    if (completion != expected_environment or phase == "environment" and completion != environment_receipt
+            or data.get("writer") or data["spec"]["purpose"] != "task_plan_recheck"):
+        raise StateConflict("Task progress lacks its completed same-source readonly environment")
+    rows, objects = {env_key: completion}, []
+    if phase == "environment":
+        if saved["phase"] != "execution_ready":
+            raise StateConflict("Environment progress has an invalid consumer phase")
+    elif phase == "checks":
+        if saved["phase"] != "tested" or commands is None or binding is None:
+            raise StateConflict("Task checks progress lacks its exact execution")
+        operation = engine._verification_operation(rid, commands, Path(ref.source), environment, task)
+        producer_key = "candidate-verification/" + digest([binding.model_dump(), operation])
+        verified = engine.store.get(rid, producer_key)
+        if verified != {"version": 1, "status": "completed", "binding": binding.model_dump(), "checks": saved["checks"]}:
+            raise StateConflict("Task checks consumer differs from its exact independent verifier")
+        rows[producer_key] = verified
+    elif phase == "review":
+        from .candidate_workspace import WorkspaceAccess, source_identity_scope
+        from .providers import ProviderRouter
+        invocation = engine.store.get(rid, "invocation/" + review_key) if review_key else None
+        authority = engine.authority.receipt(rid, saved["review"])
+        if (not invocation or invocation.get("result") != saved["review"]
+                or authority.get("operation") != review_key
+                or service.require_publication_artifact(invocation["artifact"]) != saved["review"]):
+            raise StateConflict("Task review progress lost its actual independent invocation")
+        access = WorkspaceAccess(mode="read_only", purpose="implementation_review", candidate=ref, input_seal=ref.seal)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            request, schema = engine._prepare_invocation_context("review", review_context, ReviewResult,
+                Path(ref.source), rid, review_key, access)
+            config = engine.config.load()
+            execution = engine.agent.execution_identity("review") if isinstance(engine.agent, ProviderRouter) else None
+            identities = engine.authority.invocation_identities("review", request, schema, Path(ref.source), config,
+                tree_hash(Path(ref.source)), execution, invocation)
+        if (invocation.get("identity") not in identities or invocation.get("workspace_access") != digest(access.model_dump())
+                or invocation.get("candidate_seal") != ref.seal or authority.get("basis") != request["controller_review_basis"]
+                or invocation.get("execution_provider", invocation.get("provider", config.active_provider)) != config.active_provider):
+            raise StateConflict("Task review progress changed its exact normalized request/provider/source/access")
+        rows.update({"invocation/" + review_key: invocation, "authority/reviews/" + digest(saved["review"]): authority})
+        objects.append(invocation["artifact"])
+    else:
+        raise StateConflict("Unknown task progress phase")
+    name = "develop/task/" + task.id
+    previous = engine.store.get(rid, name)
+    immutable = {key: value for key, value in previous.items() if key not in {"candidate", "source_hash", "phase", "checks", "review"}}
+    if immutable != {key: value for key, value in saved.items() if key not in {"candidate", "source_hash", "phase", "checks", "review"}}:
+        raise StateConflict("Task phase cannot modify its original contract/request/permission")
+    proof = {"version": 1, "input": engine.store.get(rid, key + "/task-transition"), "episode": saved["plan_recheck"],
+        "phase": phase, "before": previous, "consumer": saved, "rows": rows, "objects": objects}
+    if phase == "checks":
+        from .models import CheckResult
+        proof["progress_observation"] = task_checks_observation(engine, ref, binding, environment, commands,
+            [CheckResult.model_validate(row) for row in saved["checks"]])
+    producer_key = key + "/task-phase/" + task.id + "/" + phase
+    retained = engine.store.get(rid, producer_key)
+    if retained is not None:
+        if (retained["consumer"] != saved or retained["rows"] != rows or retained["objects"] != objects):
+            raise StateConflict("Completed task phase cannot replace its original source/evidence envelope")
+        return True
+    def publish(db, updates):
+        service.require_current_db(db, rid, key)
+        from .models import parse_plan
+        from .plan_task_recheck import require
+        require(engine, rid, task, saved["base"], parse_plan(
+            engine.store.checkpoint_get_db(db, rid, "plan")), saved, db=db)
+        if (updates != {name: saved} or engine.store.checkpoint_get_db(db, rid, name) != previous
+                or engine.store.checkpoint_get_db(db, rid, producer_key) is not None
+                or any(engine.store.checkpoint_get_db(db, rid, source) != value for source, value in rows.items())):
+            raise StateConflict("Task progress changed before controlled consumer publication")
+        for obj in objects:
+            service.require_publication_bytes(obj)
+        return {producer_key: proof}
+    engine.store.checkpoints(rid, {name: saved}, publication=publish)
+    return True
+
+
+def shared_task_outcomes(engine, rid, dispatched, permit_key, outcomes):
+    """Rebuild shared controls once from dispatch and actual terminal outcomes."""
+    permit = dispatched[permit_key]
+    cycle_key = "recovery/cycles/" + permit["cycle_id"]
+    cycle = dispatched[cycle_key]
+    for task_id, outcome in sorted(outcomes.items()):
+        updates = engine.recovery_policy.task_outcome_updates(rid, {"recovery_permit": permit_key}, task_id, outcome,
+            permit_snapshot=(permit_key, permit), cycle_snapshot=(cycle_key, cycle))
+        permit, cycle = updates[permit_key], updates[cycle_key]
+    return {permit_key: permit, cycle_key: cycle}
+
+
+def sibling_progress_origins(engine, rid, task, record, origins, *, db=None):
+    """Only this published owner's verified sibling observations advance budgets."""
+    with authority_read_snapshot(engine.store, db) as db:
+        pending = current_published_plan_consumer(engine, rid, db=db)
+        if pending is None:
+            return origins
+        key = pending["delivery_design_reentry"]
+        if record.get("journal", {}).get("delivery_design_reentry") != key:
+            raise StateConflict("Task inspection cannot borrow another design owner's progress")
+        mapping = DeliveryDesignReentry(engine).require_publication_artifact(
+            engine.store.checkpoint_get_db(db, rid, key + "/task-transition"))
+        tasks = {row["id"]: row for row in record["plan"]["tasks"]}
+        for sibling in mapping["controller_impact"]["affected"]:
+            if sibling == task.id:
+                continue
+            proof = engine.store.checkpoint_get_db(db, rid, key + "/task-progress/" + sibling)
+            if proof is None:
+                continue
+            # current_published_plan_consumer verified this complete producer,
+            # its terminal, actual child evidence and observation in this snapshot.
+            receipt = proof["receipt"]
+            owner = tasks[sibling].get("origin_id") or sibling
+            if origins["budgets"].get(owner) not in (receipt["budget_before"], receipt["budget_after"]):
+                raise StateConflict("Sibling progress cannot replace an unrelated cumulative budget")
+            origins["budgets"][owner] = receipt["budget_after"]
+        return origins
+
+
+def task_terminal_publication(engine, rid, task, saved):
+    if not saved.get("plan_recheck"):
+        return None
+    pending = current_published_plan_consumer(engine, rid)
+    if pending is None:
+        return None
+    key = pending["delivery_design_reentry"]
+    service = DeliveryDesignReentry(engine)
+    before = engine.store.get(rid, "develop/task/" + task.id)
+    ref = CandidateRef.model_validate(saved["candidate"])
+    def publish(db, updates):
+        service.require_current_db(db, rid, key)
+        from .models import parse_plan
+        from .plan_task_recheck import require, require_completed
+        plan = parse_plan(engine.store.checkpoint_get_db(db, rid, "plan"))
+        record, permit = require(engine, rid, task, saved["base"], plan, before, db=db)
+        data = engine.authoring.candidates.execution_state(ref)
+        name = "develop/task/" + task.id
+        state_key = "task_state/" + task.id
+        cycle_key = "recovery/cycles/" + permit["cycle_id"]
+        cycle = engine.store.checkpoint_get_db(db, rid, cycle_key)
+        result = {"status": "verified", "commit": data["commit"], "source_hash": saved["source_hash"], "evidence": name}
+        controls = engine.recovery_policy.task_outcome_updates(rid, saved, task.id, result, cycle_snapshot=(cycle_key, cycle))
+        expected_consumer = {**before, "commit": data["commit"], "phase": "accepted", "candidate": ref.model_dump(), "workspace": ref.source}
+        expected_state = {**record["task_state"], "implementation": "accepted", "evidence": "valid"}
+        if (saved != expected_consumer or updates != {name: expected_consumer, state_key: expected_state, **controls}
+                or engine.store.checkpoint_get_db(db, rid, name) != before
+                or engine.store.checkpoint_get_db(db, rid, key + "/task-terminal/" + task.id) is not None):
+            raise StateConflict("Task terminal cannot replace source, implementation, state or permit outcome")
+        require_completed(engine, task, saved, ref, data, controls[saved["recovery_permit"]])
+        return {key + "/task-terminal/" + task.id: {"version": 1,
+            "input": engine.store.checkpoint_get_db(db, rid, key + "/task-transition"), "episode": saved["plan_recheck"],
+            "before": before, "updates": updates, "candidate": data}}
+    return publish
+
+
+def task_progress_publication(engine, rid, task, consumer):
+    if not consumer.get("plan_recheck"):
+        return None
+    pending = current_published_plan_consumer(engine, rid)
+    if pending is None:
+        return None
+    key = pending["delivery_design_reentry"]
+    service, store = DeliveryDesignReentry(engine), engine.store
+    producer_key = key + "/task-progress/" + task.id
+    evidence_key = "replanning/evidence/task/" + (task.origin_id or task.id)
+    def inputs(db):
+        from .candidate_workspace import ExecutionBinding
+        from .environment import Environment
+        from .models import CheckResult, Command
+        checked = store.checkpoint_get_db(db, rid, key + "/task-phase/" + task.id + "/checks")
+        environment = store.checkpoint_get_db(db, rid, key + "/task-phase/" + task.id + "/environment")
+        if not checked or not environment:
+            raise StateConflict("Task progress lost its original completed check/environment producers")
+        verifier = [row for name, row in checked["rows"].items() if name.startswith("candidate-verification/")]
+        if len(verifier) != 1:
+            raise StateConflict("Task progress has no unique original verifier")
+        binding = ExecutionBinding.model_validate(verifier[0]["binding"])
+        raw = environment["rows"]["candidate-environment/" + binding.candidate.id]["environment"]
+        actual = task_checks_observation(engine, binding.candidate, binding,
+            Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"]),
+            [Command.model_validate(row) for row in binding.commands],
+            [CheckResult.model_validate(row) for row in verifier[0]["checks"]])
+        if (checked.get("progress_observation") != actual
+                or store.checkpoint_get_db(db, rid, evidence_key) != actual):
+            raise StateConflict("Task progress observation differs from the sealed actual command/environment evidence")
+        return actual
+    with authority_read_snapshot(store) as db:
+        observation = inputs(db)
+    def validate(db, progress_receipt):
+        service.require_current_db(db, rid, key)
+        record = store.checkpoint_get_db(db, rid, consumer["plan_recheck"])
+        terminal = store.checkpoint_get_db(db, rid, key + "/task-terminal/" + task.id)
+        if (inputs(db) != observation or progress_receipt.get("observation") != observation
+                or not terminal or terminal["updates"]["develop/task/" + task.id] != consumer
+                or progress_receipt["token"] != record["observation_id"] or progress_receipt["approved"] is not True
+                or progress_receipt["budget_before"] != record["origin_state"]["budgets"][task.origin_id or task.id]):
+            raise StateConflict("Task progress cannot remeasure or refresh an unrelated inspection")
+        return {"version": 1, "terminal": digest(terminal), "receipt": progress_receipt}
+    def publish(db, progress_receipt):
+        proof = validate(db, progress_receipt)
+        if store.checkpoint_get_db(db, rid, producer_key) is not None:
+            raise StateConflict("Task inspection progress already has its immutable producer")
+        return {producer_key: proof}
+    def replay(db, progress_receipt):
+        if store.checkpoint_get_db(db, rid, producer_key) != validate(db, progress_receipt):
+            raise StateConflict("Existing observation has no exact task-owned immutable progress producer")
+    return publish, replay, observation
+
+
+def current_published_plan_consumer(engine, rid, *, db=None):
     """Locate the owner from real document/seal/baseline, never mutable review shape."""
     from .candidate_workspace import AcceptanceReceipt, DocumentRef, SourceSeal
     service = DeliveryDesignReentry(engine)
-    with engine.store.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+    with authority_read_snapshot(engine.store, db) as db:
         plan = engine.store.checkpoint_get_db(db, rid, "plan")
         if plan is None:
             return None

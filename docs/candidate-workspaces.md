@@ -1653,3 +1653,44 @@ validation, original delivery adoption and native provider qualification remain
 incomplete. The typed historical
 plan-mode continuation remains explicitly blocked pending its specific receipt
 handling; ordinary historical plan handoff semantics are unchanged.
+
+
+The design-to-plan task mapping records the original task authority, the newly
+accepted design authority and the activated plan authority separately. It keeps
+original checks and implementation reviews unchanged. A normal patch-followup
+permit retains the full plan identity while restricting task scopes to the
+reviewed affected set; dispatch publishes only the normal permit/cycle and task
+afterimages. This mapping grants no additional writer permission.
+
+Readonly task inspections use the normal plan-recheck candidate, environment,
+formal checks and independent implementation review. Preparation and each
+completed phase publish an immutable producer with the consumer transaction.
+Reentry consumes exact completed producers instead of repeating environment
+preparation, checks or reviews. The full completion contract and actual verifier,
+review invocation, authority and response objects remain mandatory. Task owner
+checks run after storage waits and immediately before environment commands,
+verification commands and independent review dispatch.
+
+Task success, accepted/valid state and the normal permit/cycle outcome publish
+with a terminal producer. Parent consumption also verifies the actual child
+seal, initialization, acceptance and formal/review gates. Progress is derived
+from the sealed checks' actual commands and environment, then compared again in
+the accounting transaction. An existing observation token requires its exact
+immutable task-owned progress producer; it cannot substitute another receipt.
+Shared permit/cycle afterimages are reconstructed from dispatch and all genuine
+task terminals, independently of task completion order. Completed task replay
+admits sibling budget advancement only through this owner's verified sibling
+progress producers, preserving all other budget comparisons and implementation
+rounds.
+
+These are bounded task-inspection contracts. Task source integration and its
+restart handoff, retained-task continuity, repair successors, new final
+validation and adoption into the original delivery journal remain incomplete.
+Offline fixture results do not qualify a native provider or relax human approval.
+
+Typed initialization-owner discovery follows only complete contiguous controller
+derivations before inspecting the current candidate record. It does not replace
+the consumer's old reference or raw wire, and generic old-reference reads remain
+strict. The environment owner alone reconciles that consumer after verifying the
+completed environment, exact plan and final seal; started or mismatched results
+remain blocked without another generator, installation or check.

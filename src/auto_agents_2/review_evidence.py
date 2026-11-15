@@ -46,7 +46,7 @@ class ReviewEvidence:
         return True
 
     def complete(self, rid, key, checks, *, updates=None, guards=None, authority_sources=None, source_candidate=None,
-                 origin_state=None, integration_source=None, question_guards=None):
+                 origin_state=None, integration_source=None, question_guards=None, publication=None):
         """Consume only this observation after its review/issue handoff is durable.
 
         Result updates and release share a transaction. A stale completion cannot
@@ -120,6 +120,11 @@ class ReviewEvidence:
             current = json.loads(row[0]) if row else {}
             if current and current.get("observation") != digest(checks):
                 raise StateConflict("Review consumer observation changed; preserve the replacement evidence")
+            if publication is not None:
+                extra = publication(db, updates or {})
+                if set(extra) & set(updates or {}):
+                    raise StateConflict("Review owner cannot replace normal terminal consumer updates")
+                updates = {**(updates or {}), **extra}
             for name, value in (updates or {}).items():
                 self.store._put(db, rid, name, value)
             if current.get("phase") == "pending":

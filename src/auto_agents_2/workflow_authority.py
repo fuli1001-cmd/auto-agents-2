@@ -640,6 +640,11 @@ class WorkflowAuthority:
         """Only the controller's activated transaction can change a failure's parents."""
         key = f"plan_revision/journal/{failure.id}/{active['attempt']}"
         journal = self.store.get(rid, key, {})
+        from .delivery_design_reentry import current_published_plan_consumer
+        published = current_published_plan_consumer(self.engine, rid)
+        owner = published.get("delivery_design_reentry") if published is not None else None
+        if (owner or journal.get("delivery_design_reentry")) and journal.get("delivery_design_reentry") != owner:
+            raise StateConflict("Plan transition lost its immutable published source owner")
         if journal.get("phase") != "activated" or journal.get("plan") != self.store.get(rid, "plan"):
             raise StateConflict("Plan follow-up lacks the exact activated transaction")
         raw = (journal.get("authority_reassessment") or journal).get("review")
@@ -654,27 +659,62 @@ class WorkflowAuthority:
                     else digest(journal["previous_plan"]) != before["plan"])
                 or self.store.get(rid, "plan_revision/current", {}).get("revision") != journal["base_revision"] + 1):
             raise StateConflict("Plan follow-up has unrelated authority changes")
-        return {"journal": key, "failure_id": failure.id, "before": before, "after": after,
-                "review_hash": digest(raw), "reassessed_after": reassessed_after}
+        result = {"journal": key, "failure_id": failure.id, "before": before, "after": after,
+                  "review_hash": digest(raw), "reassessed_after": reassessed_after}
+        if journal.get("delivery_design_reentry"):
+            from .delivery_design_reentry import DeliveryDesignReentry
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                pointer, mapping = DeliveryDesignReentry(self.engine).require_task_transition_db(
+                    db, rid, journal["delivery_design_reentry"])
+                if (mapping["journal"] != key or mapping["journal_hash"] != digest(journal)
+                        or mapping["sources"]["design"] != before or mapping["sources"]["after"] != after):
+                    raise StateConflict("Plan follow-up lost its exact approved design bridge")
+                result["design_transition"] = pointer
+        return result
 
-    def valid_transition(self, rid, failure, transition):
+    def valid_transition(self, rid, failure, transition, *, db=None):
         if not transition or transition.get("failure_id") != failure.id:
             return False
-        journal = self.store.get(rid, transition.get("journal", ""), {})
+        def get(name, default=None):
+            if db is not None:
+                return (self.store._submitted_answers(db, rid) if name == "authority/submitted-answers"
+                    else self.store.checkpoint_get_db(db, rid, name, default))
+            return self.store.authority_get(rid, name) if name == "authority/submitted-answers" else self.store.get(rid, name, default)
+        journal = get(transition.get("journal", ""), {})
+        from .delivery_design_reentry import authority_read_snapshot, current_published_plan_consumer
+        published = current_published_plan_consumer(self.engine, rid, db=db)
+        owner = published.get("delivery_design_reentry") if published is not None else None
+        if ((owner or journal.get("delivery_design_reentry")) and journal.get("delivery_design_reentry") != owner
+                or not owner and transition.get("design_transition")):
+            raise StateConflict("Retained plan transition cannot downgrade its published design owner")
+        if journal.get("delivery_design_reentry"):
+            from .delivery_design_reentry import DeliveryDesignReentry
+            with authority_read_snapshot(self.store, db) as snapshot:
+                pointer, mapping = DeliveryDesignReentry(self.engine).require_task_transition_db(
+                    snapshot, rid, journal["delivery_design_reentry"])
+                if (transition.get("design_transition") != pointer or mapping["journal"] != transition["journal"]
+                        or mapping["journal_hash"] != digest(journal)
+                        or mapping["sources"]["design"] != transition.get("before")
+                        or mapping["sources"]["after"] != transition.get("after")):
+                    return False
         raw = (journal.get("authority_reassessment") or journal).get("review")
-        if (journal.get("phase") != "activated" or journal.get("plan") != self.store.get(rid, "plan")
-                or transition.get("after") != self.identity(rid) or digest(raw) != transition.get("review_hash")):
+        from .review_authority import source_identity
+        if (journal.get("phase") != "activated" or journal.get("plan") != get("plan")
+                or transition.get("after") != source_identity(get) or digest(raw) != transition.get("review_hash")):
             return False
         proof = self.receipt(rid, raw)
+        if get("authority/reviews/" + digest(raw)) != proof:
+            return False
         before, after = proof["basis"]["source_identity"], transition["after"]
         reassessed_after = journal.get("authority_reassessment", {}).get("phase") == "activated"
-        history = self.store.get(rid, f"plan_revision/history/{journal['base_revision']}", {})
+        history = get(f"plan_revision/history/{journal['base_revision']}", {})
         return (raw.get("approved") and proof["basis"]["scope"] == "plan_patch"
             and proof["basis"]["candidate_hash"] == digest({k: journal[k] for k in ("plan", "patch", "previous_plan")})
             and before == transition.get("before") and reassessed_after == transition.get("reassessed_after", False)
             and (before == after and history.get("plan") == journal["previous_plan"] if reassessed_after
                  else digest(journal["previous_plan"]) == before["plan"])
-            and self.store.get(rid, "plan_revision/current", {}).get("revision") == journal["base_revision"] + 1
+            and get("plan_revision/current", {}).get("revision") == journal["base_revision"] + 1
             and all(before[k] == after[k] for k in before if k not in {"plan", "plan_revision/current"}))
 
     def validate_prepared_migration(self, rid, permit_key, permit, failure):
@@ -726,10 +766,11 @@ class WorkflowAuthority:
             raise StateConflict("Legacy prepared consent lacks submitted-answer binding; retain it for reassessment")
         validate_journal_authority(journal, lambda name: self.store.authority_get(rid, name))
 
-    def require_failure(self, rid, failure, action, *, transition=None):
+    def require_failure(self, rid, failure, action, *, transition=None, db=None):
         """Advice cannot become repair permission through an unvalidated review."""
         readonly = action in {"diagnose", "recheck", "prototype_recheck", "preview_recheck"}
-        transitioned = action in {"repair", "recheck"} and self.valid_transition(rid, failure, transition)
+        transitioned = action in {"repair", "recheck"} and self.valid_transition(rid, failure, transition,
+            **({"db": db} if db is not None else {}))
         if transition and not transitioned:
             raise StateConflict("Recovery follow-up lost its reviewed version transition")
         reviews = [failure.evidence.get(name) for name in ("review", "patch_review", "test_review")]

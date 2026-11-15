@@ -490,7 +490,11 @@ def require_task_binding(engine, rid, saved):
     if saved.get('candidate'):
         from .candidate_workspace import CandidateRef
         ref = CandidateRef.model_validate(saved['candidate'])
-        data = engine.authoring.candidates.record(ref)
+        # Discovery may precede the environment consumer's seal reconciliation.
+        # Follow only its already completed contiguous controller derivations;
+        # the original consumer and its wire remain the environment gate's input.
+        candidates = engine.authoring.candidates
+        data = candidates.record(candidates.derived_ref(ref))
         if data.get('initialization'):
             initialization = {**engine.artifacts.json(data['initialization']), 'receipt': data['initialization']}
     if initialization.get('kind') == 'legacy_report_initialization':

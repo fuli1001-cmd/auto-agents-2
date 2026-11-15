@@ -385,6 +385,8 @@ class EnvironmentManager:
                 self.store.checkpoint(run["id"], "environment/logs/" + identifier("command"),
                                       {"logs": refs, "exit_code": process.returncode})
         try:
+            from .delivery_design_reentry import require_task_inspection_dispatch
+            require_task_inspection_dispatch()
             process = await self.sandbox.spawn(argv, workspace, env, [p for p in writes if p not in cache_writes], list(reads), **options)
         except OSError as exc:
             # The spawn boundary observed an OS failure; no untrusted exception

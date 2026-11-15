@@ -64,6 +64,23 @@ def inputs(engine, rid, task, base, plan, previous, contracts):
         raise StateConflict("Plan task inspection needs an activated non-reopening amendment and unused followup permit")
     old_plan = parse_plan(journal["previous_plan"])
     old_task = next((row for row in old_plan.tasks if row.id == task.id), None)
+    original_sources = transition.get("before")
+    if journal.get("delivery_design_reentry"):
+        from .delivery_design_reentry import DeliveryDesignReentry
+        with engine.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            pointer, mapping = DeliveryDesignReentry(engine).require_task_transition_db(
+                db, rid, journal["delivery_design_reentry"])
+            mapped = mapping["tasks"].get(task.id, {})
+            if (pointer != transition.get("design_transition") or mapping["journal"] != journal_key
+                    or mapping["journal_hash"] != digest(journal)
+                    or mapping["sources"]["design"] != transition.get("before")
+                    or mapping["sources"]["after"] != transition.get("after")
+                    or mapped.get("disposition") != "recheck" or not mapped.get("method_contract_unchanged")
+                    or old_task is None or mapped.get("before") != old_task.model_dump()
+                    or mapped.get("after") != task.model_dump() or mapped.get("previous_record_hash") != digest(old)):
+                raise StateConflict("Plan task inspection lost its exact original-design implementation bridge")
+            original_sources = mapping["sources"]["before"]
     history = engine.store.get(rid, f"plan_revision/history/{journal['base_revision']}", {})
     snapshot = journal.get("snapshots", {}).get(task.id, {})
     parent = CandidateRef.model_validate(previous["candidate"])
@@ -82,7 +99,7 @@ def inputs(engine, rid, task, base, plan, previous, contracts):
             or data["spec"]["allowed_paths"] != task.allowed_paths
             or old["contracts"].get("task") != digest(old_task.model_dump())
             or old["contracts"].get("plan") != digest(old_plan.model_dump())
-            or old.get("authority_sources") != transition.get("before")
+            or old.get("authority_sources") != original_sources
             or previous.get("source_hash") != snapshot.get("source_hash")
             or contracts.get("task_skill_policy") != old["contracts"].get("task_skill_policy")):
         raise StateConflict("Plan task inspection lost its genuine retained implementation or unchanged scope")
@@ -101,10 +118,11 @@ def inputs(engine, rid, task, base, plan, previous, contracts):
     return parent, permit, journal_key, journal
 
 
-def require(engine, rid, task, base, plan, saved):
+def require(engine, rid, task, base, plan, saved, *, db=None):
     key = saved["plan_recheck"]
     record = engine.store.get(rid, key, {})
-    permit = engine.recovery_policy.validate_consumption(rid, saved.get("recovery_permit"), expected={"repair"})
+    permit = engine.recovery_policy.validate_consumption(rid, saved.get("recovery_permit"), expected={"repair"},
+        **({"db": db} if db is not None else {}))
     current = engine.authority.identity(rid)
     origins = deepcopy(record.get("origin_state", {}))
     observation = engine.store.get(rid, "automation/observations/" + (task.origin_id or task.id)
@@ -119,6 +137,9 @@ def require(engine, rid, task, base, plan, saved):
                 or engine.store.get(rid, "automation/progress/" + owner) != observation.get("state")):
             raise StateConflict("Completed plan task progress lost its exact budget postimage")
         origins["budgets"][owner] = after
+    if record.get("journal", {}).get("delivery_design_reentry"):
+        from .delivery_design_reentry import sibling_progress_origins
+        origins = sibling_progress_origins(engine, rid, task, record, origins, db=db)
     if (not record or record.get("contracts") != saved["contracts"] or record.get("plan") != plan.model_dump()
             or record.get("task") != task.model_dump() or record.get("base") != base
             or record.get("authority_sources") != current
@@ -198,6 +219,8 @@ def finish_failure(engine, rid, task, base, plan, saved):
 
 
 def require_completed(engine, task, saved, ref, data, permit):
+    engine.authoring.candidates.verify_seal(ref, ref.seal)
+    engine.authoring.candidates.require_initialization_observation(ref, data)
     data = engine.authoring.candidates.execution_state(ref)
     checks_gate = engine.artifacts.json(data["gates"]["formal_checks"])
     review_gate = engine.artifacts.json(data["gates"]["implementation_review"])
@@ -247,7 +270,7 @@ def reconcile_environment(engine, rid, task, base, plan, saved):
                 or store.checkpoint_get_db(db, rid, env_key) != completion
                 or store.checkpoint_get_db(db, rid, candidates._key(ref.id)) != data):
             raise StateConflict("Plan task environment consumer changed before reconciliation")
-        require(engine, rid, task, base, plan, updated)
+        require(engine, rid, task, base, plan, updated, db=db)
         store._put(db, rid, consumer, updated)
     return updated
 
@@ -350,7 +373,9 @@ def prepare(engine, rid, task, base, plan, saved, contracts, context):
             return store._submitted_answers(db, rid) if name == "authority/submitted-answers" else store.checkpoint_get_db(db, rid, name)
         if any(get(name) != value for name, value in guards.items()) or source_identity(get) != sources:
             raise StateConflict("Plan task inspection inputs changed before consumer publication")
-        require(engine, rid, task, base, plan, updated)
+        require(engine, rid, task, base, plan, updated, db=db)
+        from .delivery_design_reentry import record_task_preparation
+        record_task_preparation(engine, db, rid, task, record, saved, updated)
         store._put(db, rid, "develop/task/" + task.id, updated)
     return updated
 

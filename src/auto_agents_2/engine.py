@@ -888,6 +888,8 @@ class WorkflowEngine:
         self._active_check_batches += 1
         try:
             await self._storage_boundary(rid, "verification", force=True)
+            from .delivery_design_reentry import require_task_inspection_dispatch
+            require_task_inspection_dispatch()
             from .candidate_workspace import current_execution
             binding = current_execution()
             if binding is not None:
@@ -1402,6 +1404,8 @@ class WorkflowEngine:
             require_design_reentry_dispatch(stage, workspace, rid, key, workspace_access)
             from .delivery_design_reentry import require_plan_dispatch as require_design_plan_dispatch
             require_design_plan_dispatch(stage, workspace, rid, key, workspace_access, context=context, schema=schema)
+            from .delivery_design_reentry import require_task_inspection_dispatch
+            require_task_inspection_dispatch(stage, workspace, rid, key, workspace_access)
             result = await self.agent.invoke(stage, context, schema, workspace, rid, key, fresh,
                 **({"access": workspace_access} if workspace_access is not None else {}))
         except ProviderError as exc:
@@ -2792,7 +2796,14 @@ class WorkflowEngine:
             if saved.get("pending_baseline") else {"failure": saved["failed_repair_failure"], "consumer": saved}
             if saved.get("failed_repair_failure") else {"consumer": saved}
             if saved.get("failed_generator_repair") else None)
+        progress_publication, progress_replay = None, None
+        if approved and saved.get("plan_recheck"):
+            from .delivery_design_reentry import task_progress_publication
+            selected = task_progress_publication(self, rid, task, saved)
+            if selected is not None:
+                progress_publication, progress_replay, observation = selected
         progress = self.convergence.observe(rid, owner, token, observation, approved=approved, phase=phase,
+            **({"publication": progress_publication, "replay": progress_replay} if progress_publication is not None else {}),
             **({"budget": counters, **({"receipt_context": {"failure": saved["plan_recheck_failure"],
                 "consumer": saved}} if saved.get("plan_recheck_failure") else
                 {"receipt_context": receipt_context} if receipt_context else {})} if atomic_progress else {}))
@@ -3625,7 +3636,7 @@ class WorkflowEngine:
                 self.store.publish_candidate_stage(rid, "plan", pending, candidates.record(ref), sources, updates)
         return document.model_dump()
 
-    async def _candidate_environment(self, ref, rid, plan, review_context, *, coverage_commands=(), require_current=None):
+    async def _candidate_environment(self, ref, rid, plan, review_context, *, coverage_commands=(), require_current=None, completion_out=None):
         """Prepare dependencies and finite source generators on the authored directory."""
         from .candidate_workspace import execution_scope
         from .environment import Environment
@@ -3652,6 +3663,8 @@ class WorkflowEngine:
             environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"])
             if not self.environments.valid(environment.prefix, environment.fingerprint):
                 raise StateConflict("Prepared candidate environment changed; retain its installation evidence")
+            if completion_out is not None:
+                completion_out["receipt"] = saved
             return ref, environment
         self.store.checkpoint(rid, key, {"version": 1, "status": "started", "input_seal": ref.seal,
                                         "plan_hash": contract_hash,
@@ -3696,11 +3709,14 @@ class WorkflowEngine:
         with execution_scope(binding, candidates):
             environment = await self.environments.with_resolution(work, environment)
         current()
-        self.store.checkpoint(rid, key, {"version": 1, "status": "completed", "final_seal": ref.seal,
+        completion = {"version": 1, "status": "completed", "final_seal": ref.seal,
             "plan_hash": contract_hash, "environment": {"prefix": str(environment.prefix),
                 "fingerprint": environment.fingerprint, "resolution": environment.resolution,
                 "candidate_source": environment.candidate_source},
-            **({"inspection_owner": inspection_owner} if inspection_owner else {})})
+            **({"inspection_owner": inspection_owner} if inspection_owner else {})}
+        self.store.checkpoint(rid, key, completion)
+        if completion_out is not None:
+            completion_out["receipt"] = completion
         return ref, environment
 
     def _candidate_task_request(self, rid, task, work, plan, context, state, feedback, saved):
@@ -4046,24 +4062,45 @@ class WorkflowEngine:
                 raise StateConflict("A new verification request cannot reuse the prior acceptance; preserve its candidate and permit")
             commit = self.workspaces.accept_candidate(candidates, ref, data["acceptance"], f"aa2: {task.title}")
         else:
+            from .delivery_design_reentry import task_current_guard, task_inspection_scope, task_phase_record
+            retained_environment = task_phase_record(self, rid, task, saved, "environment")
             try:
-                ref, environment = await self._candidate_environment(ref, rid, plan, saved["request"])
+                if retained_environment is not None:
+                    from .environment import Environment
+                    raw = retained_environment["rows"]["candidate-environment/" + ref.id]["environment"]
+                    environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"])
+                    if not self.environments.valid(environment.prefix, environment.fingerprint):
+                        raise StateConflict("Completed task environment changed; do not reinstall")
+                else:
+                    environment_receipt = {}
+                    guard = task_current_guard(self, rid, task, saved, base, plan)
+                    with task_inspection_scope(self, rid, task, saved, base, plan):
+                        ref, environment = await self._candidate_environment(ref, rid, plan, saved["request"],
+                            completion_out=environment_receipt, **({"require_current": guard} if guard is not None else {}))
             except DependencyResolutionError as exc:
                 from .candidate_resolution_failure import observe, retain
                 saved, failure = retain(self, rid, task, plan, saved, exc)
                 observe(self, rid, task, saved, failure)
                 raise RecoveryNeeded(failure) from exc
-            saved.update(candidate=ref.model_dump(), phase="execution_ready")
-            self.store.checkpoint(rid, key, saved)
+            from .delivery_design_reentry import publish_task_phase
+            if retained_environment is None:
+                saved.update(candidate=ref.model_dump(), phase="execution_ready")
+                if not publish_task_phase(self, rid, task, saved, "environment", environment, environment_receipt=environment_receipt["receipt"]):
+                    self.store.checkpoint(rid, key, saved)
             commands = self._task_commands(rid, task, work, plan)
             binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
-            with execution_scope(binding, candidates):
+            with execution_scope(binding, candidates), task_inspection_scope(self, rid, task, saved, base, plan):
                 saved["source_hash"] = tree_hash(work)
-                checks = await self._checks(rid, commands, work, environment, task)
-                saved.update(phase="tested", checks=[c.model_dump() for c in checks])
-                self.store.checkpoint(rid, key, saved)
+                retained_checks = task_phase_record(self, rid, task, saved, "checks")
+                if retained_checks is not None:
+                    checks = [CheckResult.model_validate(row) for row in retained_checks["consumer"]["checks"]]
+                else:
+                    checks = await self._checks(rid, commands, work, environment, task)
+                    saved.update(phase="tested", checks=[c.model_dump() for c in checks])
+                    if not publish_task_phase(self, rid, task, saved, "checks", environment, commands=commands, binding=binding):
+                        self.store.checkpoint(rid, key, saved)
                 self._replan_checks(rid, f"task/{task.origin_id or task.id}", commands, checks, work, environment,
-                    **({"defer_task_states": True} if saved.get("pending_baseline") or saved.get("legacy_report_author") else {}))
+                    **({"defer_task_states": True} if saved.get("pending_baseline") or saved.get("legacy_report_author") or saved.get("plan_recheck") else {}))
                 if not passed(checks):
                     saved["phase"] = "rejected"
                     from .task_feedback import failure_input
@@ -4095,14 +4132,19 @@ class WorkflowEngine:
                 review_context = self._implementation_review_context(rid, task, saved, plan, context,
                     change.model_dump(), ref, observation, environment)
                 review_key = key + "/candidate-review/" + digest([ref.seal, saved.get("observation_id"), saved.get("recovery_permit")])
-                review = await self._invoke("review", review_context, ReviewResult, work, rid, review_key,
-                    fresh=True, interactive_retry=False,
-                    workspace_access=WorkspaceAccess(mode="read_only", purpose="implementation_review", candidate=ref, input_seal=ref.seal))
+                retained_review = task_phase_record(self, rid, task, saved, "review")
+                if retained_review is not None:
+                    review = ReviewResult.model_validate(retained_review["consumer"]["review"])
+                else:
+                    review = await self._invoke("review", review_context, ReviewResult, work, rid, review_key,
+                        fresh=True, interactive_retry=False,
+                        workspace_access=WorkspaceAccess(mode="read_only", purpose="implementation_review", candidate=ref, input_seal=ref.seal))
                 if saved.get('legacy_report_author'):
                     from .legacy_report_author import retain_review
                     retain_review(self, rid, saved, ref, review_key, review_context, review)
                 saved["review"] = review.model_dump()
-                self.store.checkpoint(rid, key, saved)
+                if not publish_task_phase(self, rid, task, saved, "review", environment, review_key=review_key, review_context=review_context):
+                    self.store.checkpoint(rid, key, saved)
                 self._require_task_evidence(rid, task, saved, commands, checks, work, environment)
                 self._task_approval_context(rid, work, context)
                 self._task_design_context(rid, work)
@@ -4175,8 +4217,11 @@ class WorkflowEngine:
         updates.update(self.recovery_policy.task_outcome_updates(rid, saved, task.id,
             {"status": "verified", "commit": commit, "source_hash": saved["source_hash"], "evidence": key},
             **({"cycle_snapshot": cycle_snapshot} if cycle_snapshot is not None else {})))
+        from .delivery_design_reentry import task_terminal_publication
+        terminal_publication = task_terminal_publication(self, rid, task, saved)
         ReviewEvidence(self.store).complete(rid, consumer_key(task), saved.get("checks", []), updates=updates,
             guards=guards, authority_sources=sources, origin_state=origin_guard,
+            **({"publication": terminal_publication} if terminal_publication is not None else {}),
             source_candidate=ref.model_dump() if saved.get("candidate_recheck") or saved.get("plan_recheck") else None)
         self._task_progress(rid, task, saved, checked=True, approved=True)
         return commit
