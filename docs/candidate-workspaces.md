@@ -1614,6 +1614,18 @@ afterimage. Source, review objects, private Git intent and current authority are
 checked before publication; completed reentry consumes that producer read-only.
 Offline tests cover pre-transaction answer/budget/evidence drift, interruption
 after the real transaction and an affected retained implementation awaiting
-reverification. The typed Git handoff remains closed until its own exact
-continuation is connected. Task continuity, new final validation, original
-delivery adoption and native provider qualification remain incomplete.
+reverification.
+
+The controlled source handoff uses the ordinary stage FF with a separately frozen
+activation/source/intent/integration-scene producer. Only its exact pending or
+completed source afterimage can explain an advanced integration HEAD. A known
+FF before candidate-receipt persistence is reconciled without another merge;
+completed consumers reject rollback to the original clean parent. Original
+design source, Git input/intent and private-ref proofs remain mandatory even when
+the current checkout is the newer plan commit.
+
+The normal plan consumer publication is not connected yet, so the generic typed
+handoff completion remains closed. Task continuity, new final validation, original
+delivery adoption and native provider qualification remain incomplete. The typed
+historical plan-mode continuation remains explicitly blocked pending its specific
+receipt handling; ordinary historical plan handoff semantics are unchanged.

@@ -1073,20 +1073,158 @@ class DeliveryDesignReentry:
                 or self.store.checkpoint_get_db(db, rid, key + "/plan-activation-input") != result["input"]):
             raise StateConflict("Plan activation lost its immutable completion producer")
         value = self.require_publication_artifact(result["input"])
+        expected, extra = self.plan_activation_expected(db, rid, key, result)
         if (result["journal"] != {**value["journal"], "phase": "activated"}
                 or self.store.checkpoint_get_db(db, rid, result["journal_key"]) != result["journal"]
-                or self._guards(db, rid, result["extra"]) != result["after"]):
+                or self._guards(db, rid, extra) != expected):
             raise StateConflict("Plan activation completion has an unexplained consumer/budget afterimage")
         for pointer in result["objects"]:
-            self.artifacts.bytes(pointer)
+            self.require_publication_bytes(pointer)
         ref = CandidateRef.model_validate(value["journal"]["candidate"])
-        data = self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id)
+        data = result["after"]["workspace-candidate/" + ref.id]
         self.require_plan_activation_git(rid, ref, data, value["git"])
         return value
 
-    def require_handoff_scene(self, rid, value, work):
-        """Admit only this design's exact fixed FF postimage, never new lineage."""
+    def plan_activation_expected(self, db, rid, key, result):
+        expected, extra = deepcopy(result["after"]), list(result["extra"])
+        producer = self.store.checkpoint_get_db(db, rid, key + "/plan-handoff-input")
+        if producer is None:
+            return expected, extra
+        saved = self.require_publication_artifact(producer)
+        ref = CandidateRef.model_validate(result["journal"]["candidate"])
+        name = "workspace-candidate/" + ref.id
+        before = result["after"][name]
+        intent = saved.get("intent")
+        current = self.store.checkpoint_get_db(db, rid, name)
+        pending = {**before, "handoff_intent": intent}
+        completed = {**pending, "status": "INTEGRATED", "handoff_receipt": {**intent, "status": "completed"}}
+        if (saved.get("version") != 1 or saved.get("activation") != digest(result)
+                or saved.get("before") != before or saved.get("journal") != result["journal"]
+                or intent != self.plan_handoff_intent(result["journal"], before)
+                or current not in (before, pending, completed)):
+            raise StateConflict("Plan handoff changed its immutable activation/source/intent")
+        expected[name] = current
+        expected[key + "/plan-handoff-input"] = producer
+        extra.append(key + "/plan-handoff-input")
+        return expected, extra
+
+    def plan_handoff_intent(self, journal, data):
+        from .skill_candidates import verify_anchors
+        ref = CandidateRef.model_validate(data["ref"])
+        seal = self.candidates.verify_seal(ref, ref.seal)
+        anchors = verify_anchors(self.candidates, ref, data)
+        omitted = sorted(name for name in anchors if not any(
+            path.startswith(name + "/") and entry["kind"] != "directory" for path, entry in seal.entries.items()))
+        if data["spec"]["contracts"].get("legacy_plan_document"):
+            raise StateConflict("Design-transition legacy plan mode handoff requires its exact dedicated continuation")
+        intent = {"version": 1, "target": journal["integration"], "before": journal["base_commit"],
+                  "commit": data["commit"], "tree": data["commit_intent"]["tree"],
+                  "seal": ref.seal, "acceptance": data["acceptance"]}
+        if omitted:
+            intent["git_omitted_anchors"] = omitted
+        return intent
+
+    def require_current_integration(self, rid, key, value, work):
+        """Only the frozen design preimage or exact owned plan FF may exist."""
         from .candidate_task_handoff import snapshot
+        pointer = self.store.get(rid, key + "/plan-handoff-input")
+        if pointer is None:
+            return self.require_handoff_scene(rid, value, work)
+        self.require_design_handoff_producer(rid, value)
+        saved = self.require_publication_artifact(pointer)
+        ref = CandidateRef.model_validate(saved["before"]["ref"])
+        current = self.candidates.record(ref)
+        intent = saved["intent"]
+        completed = {**saved["before"], "handoff_intent": intent, "status": "INTEGRATED",
+                     "handoff_receipt": {**intent, "status": "completed"}}
+        if current != completed and git(work, "rev-parse", "HEAD") == intent["before"]:
+            scene = self.require_handoff_scene(rid, value, work)
+            if scene != saved["scene"]:
+                raise StateConflict("Plan handoff changed its exact integration preimage")
+            return scene
+        if current.get("handoff_intent") != intent:
+            raise StateConflict("Plan integration advanced before its durable owned intent")
+        seal = self.candidates.verify_seal(ref, ref.seal)
+        self.engine.workspaces.verify_stage_checkout(work, intent, seal)
+        scene = snapshot(self.engine, work, intent["commit"])
+        if any(scene[name] != saved["scene"][name] for name in ("path", "root", "marker", "marker_hash")):
+            raise StateConflict("Plan handoff replaced the original integration root/Git marker")
+        for name, mode in scene["modes"].items():
+            entry = seal.entries.get(name)
+            if entry is not None:
+                expected = entry["mode"]
+            elif scene["entries"].get(name) == saved["scene"]["entries"].get(name):
+                expected = saved["scene"]["modes"].get(name)
+            else:
+                raise StateConflict("Plan handoff has an unexplained inherited source entry")
+            if mode != expected:
+                raise StateConflict("Plan handoff mode differs from its accepted source")
+        return scene
+
+    async def handoff_plan_candidate(self, rid, key):
+        """Normal stage FF only; task/delivery consumers still require publication."""
+        from .candidate_task_handoff import snapshot
+        producer = self.store.get(rid, key + "/plan-handoff-input")
+        if producer is None:
+            journal = await self.activate_plan(rid, key)
+            activation = self.store.get(rid, key + "/plan-activation")
+            ref = CandidateRef.model_validate(journal["candidate"])
+            before = self.candidates.record(ref)
+            saved = {"version": 1, "activation": digest(activation), "journal": journal, "before": before,
+                     "intent": self.plan_handoff_intent(journal, before),
+                     "scene": snapshot(self.engine, Path(journal["integration"]), journal["base_commit"])}
+            producer = self.artifacts.put(saved, "delivery_design_plan_handoff_input")
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.require_current_db(db, rid, key)
+                if (self.store.checkpoint_get_db(db, rid, key + "/plan-activation") != activation
+                        or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != before
+                        or self.store.checkpoint_get_db(db, rid, key + "/plan-handoff-input") is not None
+                        or self.require_publication_artifact(producer) != saved
+                        or snapshot(self.engine, Path(journal["integration"]), journal["base_commit"]) != saved["scene"]):
+                    raise StateConflict("Plan handoff input changed before its one-time reservation")
+                self.store._put(db, rid, key + "/plan-handoff-input", producer)
+        else:
+            saved = self.require_publication_artifact(producer)
+            ref = CandidateRef.model_validate(saved["before"]["ref"])
+        before, intent = saved["before"], saved["intent"]
+        pending = {**before, "handoff_intent": intent}
+        completed = {**pending, "status": "INTEGRATED", "handoff_receipt": {**intent, "status": "completed"}}
+        def require(db):
+            self.require_current_db(db, rid, key)
+            if (self.store.checkpoint_get_db(db, rid, key + "/plan-handoff-input") != producer
+                    or self.require_publication_artifact(producer) != saved):
+                raise StateConflict("Plan handoff lost its original immutable producer")
+            data = self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id)
+            if data not in (before, pending, completed):
+                raise StateConflict("Plan handoff has an unrelated candidate postimage")
+            return data
+        def publish(actual, after):
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                previous = require(db)
+                if actual != ref or after not in (pending, completed) or previous == completed and after != completed:
+                    raise StateConflict("Plan handoff attempted an unrelated or repeated transition")
+                self.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+        def before_git(actual, data):
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if actual != ref or require(db) != data:
+                    raise StateConflict("Plan handoff owner/source changed before Git")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if require(db) == completed:
+                return ref, intent["commit"]
+        commit = self.engine.workspaces.handoff_candidate(self.candidates, ref, Path(intent["target"]),
+            publication=publish, before_handoff=before_git)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if require(db) != completed:
+                raise StateConflict("Plan handoff lost its exact completed source receipt")
+        return ref, commit
+
+    def require_design_handoff_producer(self, rid, value):
+        """Historical design proof remains mandatory after later stage handoffs."""
         key = PREFIX + digest([value["journal"]["candidate_binding"], value["journal"]["incoming"]])
         producer = self.store.get(rid, key + "/design-handoff-input")
         if not producer:
@@ -1108,6 +1246,13 @@ class DeliveryDesignReentry:
         controller = self.require_handoff_commit(saved, ref)
         seal = self.candidates.verify_seal(ref, ref.seal)
         controller.require_tree(intent["tree"], before["baseline"], seal, self.artifacts)
+        return saved, seal
+
+    def require_handoff_scene(self, rid, value, work):
+        """Admit only this design's exact fixed FF postimage, never new lineage."""
+        from .candidate_task_handoff import snapshot
+        saved, seal = self.require_design_handoff_producer(rid, value)
+        intent = saved["intent"]
         self.engine.workspaces.verify_stage_checkout(work, intent, seal)
         scene = snapshot(self.engine, work, intent["commit"])
         original = value["integration_scene"]
@@ -1366,7 +1511,7 @@ class DeliveryDesignReentry:
                 or self.artifacts.json(result["invocation"]["artifact"]) != result["review"]):
             raise StateConflict("Accepted design stage lost its original independent invocation/authority")
         self.require_publication_gate_chain(db, rid, result["gate_chain"])
-        self.require_handoff_scene(rid, value, Path(data["handoff_receipt"]["target"]))
+        self.require_current_integration(rid, key, value, Path(data["handoff_receipt"]["target"]))
         parent = CandidateRef.model_validate(value["pending"]["parent"])
         original = self.candidates.execution_state(parent)
         merged = CandidateRef.model_validate(value["pending"]["candidate"])
@@ -1406,7 +1551,7 @@ class DeliveryDesignReentry:
             if any(activated["before"].get(name) != value for name, value in expected.items()):
                 raise StateConflict("Plan activation cannot replace its original design/permission preimage")
             self.require_plan_activation_result(db, rid, key, activated)
-            expected, extra = activated["after"], activated["extra"]
+            expected, extra = self.plan_activation_expected(db, rid, key, activated)
         return expected, extra
 
     async def authorize_plan(self, rid, key):
@@ -1773,6 +1918,12 @@ class DeliveryDesignReentry:
             raise StateConflict("Design publication artifact differs from its prepared producer")
         return value
 
+    def require_publication_bytes(self, pointer):
+        try:
+            return self.artifacts.bytes(pointer)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise StateConflict("Retained plan production object is missing or corrupt; no replay is authorized") from exc
+
     def publication_gate_chain(self, rid, key, ref, data, cursor):
         """Freeze the actual old-basis gate chain before changing global design."""
         from .authoring import protection_context
@@ -1916,7 +2067,7 @@ def validate_plan_activation(store, db, rid, journal):
     def references(item):
         if isinstance(item, dict):
             if {"hash", "kind", "bytes"} <= item.keys():
-                service.artifacts.bytes(item)
+                service.require_publication_bytes(item)
                 objects[digest(item)] = item
             else:
                 for child in item.values():
@@ -1958,7 +2109,7 @@ def record_plan_activation(store, db, rid, journal, journal_key):
             or after[journal_key] != {**journal, "phase": "activated"}):
         raise StateConflict("Normal plan activation produced an unrelated authority/budget/source afterimage")
     for pointer in prepared["objects"]:
-        service.artifacts.bytes(pointer)
+        service.require_publication_bytes(pointer)
     ref = CandidateRef.model_validate(prepared["candidate"])
     if store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != prepared["data"]:
         raise StateConflict("Plan source changed during activation")

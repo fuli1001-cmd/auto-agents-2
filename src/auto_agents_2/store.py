@@ -145,7 +145,7 @@ class Store:
                 '/input', '/design-permission', '/design-start', '/design-git-input', '/design-git-intent',
                 '/design-handoff-input', '/design-publication', '/plan-permission', '/plan-start',
                 '/plan-input', '/plan-writer-input', '/plan-author-result', '/plan-precheck-input', '/plan-protection-input', '/plan-review',
-                '/plan-git-input', '/plan-git-intent', '/plan-activation-input', '/plan-activation')):
+                '/plan-git-input', '/plan-git-intent', '/plan-activation-input', '/plan-activation', '/plan-handoff-input')):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:

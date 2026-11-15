@@ -2642,3 +2642,175 @@ async def test_design_plan_activation_retains_actual_pending_task_snapshot_and_b
     monkeypatch.setattr(workflow, "_execute", run_owner)
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(run_id=rid)
+
+
+async def test_design_plan_normal_handoff_uses_actual_commit_without_task_or_delivery_publication(tmp_path, monkeypatch):
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    original_head = git(workflow.project, "rev-parse", "HEAD")
+    original_index = (workflow.project / ".git/index").read_bytes()
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        rounds = workflow.store.task_origin_state(rid)
+        ref, commit = await owner.handoff_plan_candidate(run, key)
+        data = workflow.authoring.candidates.record(ref)
+        integration = Path(value["pending"]["integration"])
+        assert data["status"] == "INTEGRATED" and data["handoff_receipt"]["status"] == "completed"
+        assert git(integration, "rev-parse", "HEAD") == commit
+        before_calls = list(calls)
+        handoff = workflow.workspaces.handoff_candidate
+        def no_ff(*args, **kwargs):
+            pytest.fail("Completed handoff is read-only and must never FF again")
+        monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_ff)
+        assert await owner.handoff_plan_candidate(run, key) == (ref, commit)
+        monkeypatch.setattr(workflow.workspaces, "handoff_candidate", handoff)
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.store.task_origin_state(rid) == rounds
+        assert workflow.store.get(rid, "plan_revision/pending-handoff") is not None
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        assert git(workflow.project, "rev-parse", "HEAD") == original_head
+        assert (workflow.project / ".git/index").read_bytes() == original_index
+        owner.require_current(rid, key)
+        raise asyncio.CancelledError("Actual normal plan FF; consumer publication and task continuity remain")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_plan_handoff_real_ff_before_candidate_save_reconciles_without_second_merge(tmp_path, monkeypatch):
+    import auto_agents_2.workspace as workspace_module
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    put, cuts, results = workflow.store._put, [], []
+    def after_ff(db, run, name, data):
+        if name.startswith("workspace-candidate/") and isinstance(data, dict) and data.get("spec", {}).get("contracts", {}).get("delivery_plan_reentry"):
+            if data.get("status") == "INTEGRATED":
+                assert git(Path(data["handoff_intent"]["target"]), "rev-parse", "HEAD") == data["commit"]
+                cuts.append(data)
+                raise asyncio.CancelledError("Actual plan FF completed before candidate receipt save")
+        return put(db, run, name, data)
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        results.append(await owner.handoff_plan_candidate(run, key))
+        raise asyncio.CancelledError("Exact FF afterimage reconciled; consumers still pending")
+    monkeypatch.setattr(workflow.store, "_put", after_ff)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(cuts) == 1 and not results
+    ref = cuts[0]["ref"]
+    data = workflow.store.get(rid, "workspace-candidate/" + ref["id"])
+    assert data["status"] == "COMMITTED" and data.get("handoff_intent") and not data.get("handoff_receipt")
+    before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+    monkeypatch.setattr(workflow.store, "_put", put)
+    original_git = workspace_module.git
+    def no_repeat_merge(root, *args, **kwargs):
+        if "merge" in args:
+            pytest.fail("Known FF afterimage cannot run another merge")
+        return original_git(root, *args, **kwargs)
+    monkeypatch.setattr(workspace_module, "git", no_repeat_merge)
+    for _ in range(2):
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    assert results[0] == results[1] and results[0][0].model_dump() == ref
+    assert calls == before_calls and len(writes) == len(reviews) == 1
+    assert workflow.store.task_origin_state(rid) == rounds
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+@pytest.mark.parametrize("damage", ["rollback", "handoff_artifact", "git_input", "review_invocation"])
+async def test_completed_plan_handoff_rejects_rollback_and_lost_producers_readonly(tmp_path, monkeypatch, damage):
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        ref, commit = await owner.handoff_plan_candidate(run, key)
+        data = workflow.authoring.candidates.record(ref)
+        intent = data["handoff_intent"]
+        integration = Path(intent["target"])
+        if damage == "rollback":
+            assert git(integration, "rev-parse", intent["before"] + "^{tree}") == intent["tree"]
+            # This fixture's no-op plan preserves files/index. Change only the
+            # owned test branch HEAD, without reset/checkout or overwriting files.
+            git(integration, "update-ref", "HEAD", intent["before"], commit)
+        elif damage == "review_invocation":
+            record = workflow.artifacts.json(workflow.store.get(rid, key + "/plan-review"))
+            name = "invocation/" + record["authority"]["operation"]
+            row = workflow.store.get(rid, name)
+            workflow.store.checkpoint(rid, name, {**row, "provider_receipt": {"replacement": "Preserve newer review producer"}})
+        else:
+            suffix = "/plan-handoff-input" if damage == "handoff_artifact" else "/plan-git-input"
+            pointer = workflow.store.get(rid, key + suffix)
+            path = workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]
+            path.unlink()
+        before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+        head = git(integration, "rev-parse", "HEAD")
+        def no_ff(*args, **kwargs):
+            pytest.fail("Completed handoff damage must refuse read-only, never repeat Git")
+        monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_ff)
+        with pytest.raises(StateConflict):
+            await owner.handoff_plan_candidate(run, key)
+        assert git(integration, "rev-parse", "HEAD") == head
+        assert workflow.authoring.candidates.record(ref) == data
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.store.task_origin_state(rid) == rounds
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        if damage == "review_invocation":
+            assert workflow.store.get(rid, name)["provider_receipt"] == {"replacement": "Preserve newer review producer"}
+        elif damage != "rollback":
+            assert not path.exists()
+        raise asyncio.CancelledError("Completed plan handoff refuses changed/lost original evidence without replay")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("damage", ["design_git_input_missing", "design_git_input_corrupt", "design_private_ref"])
+async def test_completed_plan_handoff_still_requires_original_design_git_chain(tmp_path, monkeypatch, damage):
+    from auto_agents_2.candidate_workspace import CandidateRef
+    from auto_agents_2.workspace import CandidateGit, git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        ref, commit = await owner.handoff_plan_candidate(run, key)
+        data = workflow.authoring.candidates.record(ref)
+        integration = Path(data["handoff_intent"]["target"])
+        assert data["status"] == "INTEGRATED" and git(integration, "rev-parse", "HEAD") == commit
+        if damage == "design_private_ref":
+            original = workflow.store.get(rid, key + "/design-git")
+            source = CandidateRef.model_validate(workflow.artifacts.json(
+                workflow.store.get(rid, key + "/design-handoff-input"))["before"]["ref"])
+            controller = CandidateGit(workflow.project, Path(source.source), workflow.store.root / "candidate-control" / rid / source.id)
+            controller.run("update-ref", original["intent"]["ref"], commit, original["commit"])
+        else:
+            pointer = workflow.store.get(rid, key + "/design-git-input")
+            path = workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]
+            if damage.endswith("missing"):
+                path.unlink()
+            else:
+                path.write_text("Preserve corrupted original design Git input")
+        before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+        def no_ff(*args, **kwargs):
+            pytest.fail("Broken inherited design producer must refuse without any stage FF")
+        monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_ff)
+        with pytest.raises(StateConflict):
+            await owner.handoff_plan_candidate(run, key)
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.authoring.candidates.record(ref) == data
+        assert workflow.store.task_origin_state(rid) == rounds
+        assert git(integration, "rev-parse", "HEAD") == commit
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        if damage == "design_private_ref":
+            assert controller.run("for-each-ref", "--format=%(objectname)", original["intent"]["ref"]).decode().strip() == commit
+        elif damage.endswith("missing"):
+            assert not path.exists()
+        else:
+            assert path.read_text() == "Preserve corrupted original design Git input"
+        raise asyncio.CancelledError("Original design proof remains required after completed plan FF")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
