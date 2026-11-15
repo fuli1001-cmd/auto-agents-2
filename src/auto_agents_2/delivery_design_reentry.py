@@ -23,11 +23,15 @@ _design_dispatch = ContextVar("delivery_design_dispatch", default=None)
 KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype", "prototype_approval",
         "design", "candidate/design", "design/review-receipt", "authority/accepted/design",
         "plan", "plan_revision/current", "authority/accepted/plan", "evidence_admission/active",
-        "develop/done", "task_origins", "verify/candidate", "candidate/readme", "delivery/journal",
+        "develop/done", "task_origins", "readme", "verify/candidate", "candidate/readme", "delivery/journal",
         "recovery/active", "replanning/pending", "control/cancel")
 PREFIXES = ("develop/task/", "task_state/", "rounds/", "budget_grants/", "recovery/budgets/",
             "recovery/count/", "recovery/diagnosis_grants/", "recovery/cycles/", "recovery/permits/",
-            "automation/progress/")
+            "automation/progress/", "verify/", "invocation/readme", "invocation/verify",
+            "provider-result/readme", "provider-result/verify")
+ARCHIVE_KEYS = {"design", "candidate/design", "design/review-receipt", "authority/accepted/design",
+                "readme", "candidate/readme", "verify/candidate"}
+ARCHIVE_PREFIXES = ("invocation/", "provider-result/", "verify/")
 
 
 class DesignSubmission(Record):
@@ -171,11 +175,17 @@ class DeliveryDesignReentry:
         for raw in (pending["parent"], pending["candidate"]):
             extra.append("workspace-candidate/" + raw["id"])
         with self.store.connect() as db:
+            original_keys = [name for name in self.store.checkpoint_keys_db(db, rid)
+                             if name in ARCHIVE_KEYS or name.startswith(ARCHIVE_PREFIXES)]
+            extra.extend(name for name in original_keys if name not in extra)
             guards = self._guards(db, rid, extra)
+            original_wires = {name: self.store.checkpoint_wire_bytes_db(db, rid, name) for name in original_keys}
         if guards[pending_key] != pending or guards["delivery/journal"] != journal:
             raise StateConflict("Design reentry no longer names its original delivery inputs")
         value = {"version": 1, "run": rid, "journal": deepcopy(journal), "pending_key": pending_key,
                  "pending": deepcopy(pending), "guards": guards, "guard_extra": extra}
+        value["original_wires"] = {name: self.artifacts.put(raw, "checkpoint_wire")
+                                   for name, raw in original_wires.items()}
         from .candidate_task_handoff import snapshot
         value["integration_scene"] = snapshot(self.engine, Path(pending["integration"]), pending["base"])
         parent, ref = self._sources(rid, value)
@@ -195,6 +205,7 @@ class DeliveryDesignReentry:
                     or self._guards(db, rid, extra) != guards):
                 raise StateConflict("Design reentry inputs changed before freezing")
             self._sources(rid, value)
+            self.require_original_wires(db, rid, value)
             self.store._put(db, rid, key + "/input", {"version": 1, "input": record["input"]})
             self.store._put(db, rid, key, record)
         return key, record
@@ -217,7 +228,18 @@ class DeliveryDesignReentry:
                 or self._guards(db, rid, extra) != expected):
             raise StateConflict("Frozen design reentry authority, delivery or budget inputs changed")
         self._sources(rid, value)
+        self.require_original_wires(db, rid, value)
         return record
+
+    def require_original_wires(self, db, rid, value, *, replaced=()):
+        """Historical bytes stay authoritative; decoded equality is insufficient."""
+        for name, pointer in value.get("original_wires", {}).items():
+            try:
+                raw = self.artifacts.bytes(pointer)
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                raise StateConflict("Original delivery stage wire archive is missing or corrupt") from exc
+            if name not in replaced and self.store.checkpoint_wire_bytes_db(db, rid, name) != raw:
+                raise StateConflict("Original delivery stage wire changed; preserve the concurrent record")
 
     def expected_state(self, db, rid, key, cursor, value):
         """Derive legal afterimages from independent normal-operation producers."""

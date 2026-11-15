@@ -1507,6 +1507,11 @@ task state and cumulative budgets. Its immutable producer is separate from the
 cursor. All dynamic authority/candidate references are collected in the same
 database snapshot; reentry also checks the complete private integration scene,
 including root/gitfile identity, ordinary modes and directory membership.
+Original design, README, verification and invocation/provider-result checkpoint
+wires are archived before owner calls. Reentry compares their exact bytes as well
+as decoded contracts; JSON representation changes cannot replace historical
+evidence. Newly introduced final-verification records also invalidate the frozen
+publication input instead of being silently overwritten.
 The current `frozen` cursor enables no owner call, approval or delivery adoption.
 The next bounded phase uses the normal design permission and start producers,
 then submits the exact merged documents read-only. Normal protection review and

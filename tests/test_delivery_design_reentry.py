@@ -1144,3 +1144,49 @@ async def test_completed_design_handoff_has_no_new_ff_authority_and_keeps_full_c
     elif damage == "corrupt_git_input":
         assert retained["artifact"].read_text() == "Preserve corrupted original Git input"
     assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+@pytest.mark.parametrize("damage", [None, "wire_only", "readme", "missing_archive", "new_verification"])
+async def test_design_entry_freezes_original_stage_wires_before_publication(tmp_path, monkeypatch, damage):
+    import json
+
+    from auto_agents_2.state_codec import put_wire_db
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    owner = DeliveryDesignReentry(workflow)
+    frozen = workflow.artifacts.json(value["record"]["input"])
+    wires = frozen["original_wires"]
+    assert {"readme", "candidate/readme", "candidate/design", "verify/candidate"} <= wires.keys()
+    assert any(name.startswith("invocation/") for name in wires)
+    with workflow.store.connect() as db:
+        for name, pointer in wires.items():
+            assert workflow.artifacts.bytes(pointer) == workflow.store.checkpoint_wire_bytes_db(db, rid, name)
+    calls = list(agent.calls)
+    if damage == "wire_only":
+        raw = workflow.artifacts.bytes(wires["readme"])
+        changed = json.dumps(json.loads(raw), indent=2)
+        assert changed.encode() != raw
+        with workflow.store.connect() as db:
+            put_wire_db(db, rid, "readme", changed)
+    elif damage == "readme":
+        changed = {**workflow.store.get(rid, "readme"), "summary": "Preserve concurrent documentation consumer"}
+        workflow.store.checkpoint(rid, "readme", changed)
+    elif damage == "missing_archive":
+        pointer = wires["readme"]
+        (workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]).unlink()
+    elif damage == "new_verification":
+        changed = {"concurrent": "new final verifier record"}
+        workflow.store.checkpoint(rid, "verify/concurrent-user-record", changed)
+    if damage:
+        with pytest.raises(StateConflict):
+            owner.require_current(rid, key)
+        if damage == "wire_only":
+            with workflow.store.connect() as db:
+                assert workflow.store.checkpoint_wire_bytes_db(db, rid, "readme") == changed.encode()
+        elif damage == "readme":
+            assert workflow.store.get(rid, "readme") == changed
+        elif damage == "new_verification":
+            assert workflow.store.get(rid, "verify/concurrent-user-record") == changed
+    else:
+        assert owner.require_current(rid, key) == value["record"]
+    assert agent.calls == calls and workflow.store.get(rid, "delivery/journal") == value["journal"]
