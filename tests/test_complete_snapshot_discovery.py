@@ -113,12 +113,11 @@ def test_corrupt_v7_presentation_cannot_be_replaced_by_a_new_render(tmp_path):
 @pytest.mark.parametrize('kind', ['codex', 'antigravity'])
 async def test_v8_native_argv_does_not_resume_retained_v7_conversation(tmp_path, monkeypatch, kind):
     config, store, rid, router, context = fixture_router(tmp_path)
-    monkeypatch.setattr(router, 'execution_identity', lambda stage: 'fixture-execution')
     effective = {'kind': kind, 'provider': 'fixture', 'model': 'fixture-model',
                  'fingerprint': 'fixture-settings', 'binary': sys.executable,
                  'prompt_profile': 'auto', 'level': 'deep'}
     identity = invocation_identity('clarify', context, IntakeResult, tmp_path, config.load(),
-                                   execution='fixture-execution')
+        execution=digest(['selected-provider-v1', effective['provider'], effective['fingerprint']]))
     binding, _ = old_presentation(router, context, tmp_path, rid, identity)
     old_key = '/'.join(['session', 'clarify', 'fixture', VIEW_VERSION, PROMPT_VERSION,
                         'context-v7', effective['fingerprint'], digest(config.load().sensitive_paths)])
