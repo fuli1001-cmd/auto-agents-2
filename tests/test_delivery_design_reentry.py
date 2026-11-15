@@ -3073,3 +3073,114 @@ async def test_completed_plan_publication_rejects_missing_original_objects_witho
     monkeypatch.setattr(workflow, "_execute", run_owner)
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(run_id=rid)
+
+
+async def test_design_plan_completes_original_normal_patch_permit_without_task_authority(tmp_path, monkeypatch):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        rounds = workflow.store.task_origin_state(rid)
+        outcome = await owner.complete_plan(run, key)
+        activation = workflow.store.get(rid, key + "/plan-activation")
+        permission = activation["after"][key + "/plan-permission"]["permit"]
+        permit = workflow.store.get(rid, permission)
+        assert permit["phase"] == "completed" and permit["outcome"] == outcome
+        assert outcome == {"status": "applied", "plan_revision": 2}
+        assert isinstance(outcome["plan_revision"], int)
+        assert permit["outcome_hash"] == digest(outcome)
+        cycle = workflow.store.get(rid, "recovery/cycles/" + permit["cycle_id"])
+        assert cycle["phase"] == "completed" and cycle["outcomes"] == outcome
+        assert workflow.recovery_policy.completed_outcome(rid, permission) == outcome
+        before_calls = list(calls)
+        before_completion = workflow.store.get(rid, key + "/plan-completion")
+        assert await owner.complete_plan(run, key) == outcome
+        assert workflow.store.get(rid, key + "/plan-completion") == before_completion
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.store.task_origin_state(rid) == rounds
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        assert workflow.store.get(rid, key + "/task-followup") is None
+        raise asyncio.CancelledError("Normal PlanPatch terminal result only; no task grant or new implementation")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("field", ["permit", "cycle", "budget"])
+async def test_design_plan_completion_cas_preserves_newer_control_preimages(tmp_path, monkeypatch, field):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    checkpoints, retained = workflow.store.checkpoints, {}
+    def before_complete(run, updates, **kwargs):
+        permission = workflow.store.get(rid, key + "/plan-permission")
+        permit_key = permission["permit"] if permission else ""
+        if permit_key in updates and updates[permit_key].get("phase") == "completed":
+            permit = workflow.store.get(rid, permit_key)
+            cycle_key = "recovery/cycles/" + permit["cycle_id"]
+            retained.update(permit_key=permit_key, permit=permit, cycle_key=cycle_key,
+                cycle=workflow.store.get(rid, cycle_key), calls=list(calls), rounds=workflow.store.task_origin_state(rid))
+            if field == "budget":
+                workflow.store.update(rid, replans=47)
+            else:
+                name = permit_key if field == "permit" else cycle_key
+                replacement = {**workflow.store.get(rid, name), "concurrent": "Preserve newer completion control"}
+                workflow.store.checkpoint(rid, name, replacement)
+                retained.update(name=name, replacement=replacement)
+        return checkpoints(run, updates, **kwargs)
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.complete_plan(run, key)
+    monkeypatch.setattr(workflow.store, "checkpoints", before_complete)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert retained
+    assert workflow.store.get(rid, key + "/plan-completion") is None
+    assert workflow.store.get(rid, key + "/plan-publication") is not None
+    assert workflow.store.get(rid, retained["permit_key"])["phase"] == "started"
+    assert workflow.store.get(rid, retained["cycle_key"]) == (
+        retained["replacement"] if field == "cycle" else retained["cycle"])
+    assert calls == retained["calls"] and len(writes) == len(reviews) == 1
+    assert workflow.store.task_origin_state(rid) == retained["rounds"]
+    if field == "budget":
+        assert workflow.store.run(rid)["data"]["replans"] == 47
+    else:
+        assert workflow.store.get(rid, retained["name"]) == retained["replacement"]
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+async def test_design_plan_completion_after_transaction_restart_preserves_terminal_once(tmp_path, monkeypatch):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    checkpoints, completed, results = workflow.store.checkpoints, [], []
+    def after_complete(run, updates, **kwargs):
+        result = checkpoints(run, updates, **kwargs)
+        permission = workflow.store.get(rid, key + "/plan-permission")
+        if permission and permission["permit"] in updates and updates[permission["permit"]].get("phase") == "completed":
+            completed.append(workflow.store.get(rid, key + "/plan-completion"))
+            raise asyncio.CancelledError("Actual permit/cycle/producer committed before coordinator return")
+        return result
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        results.append(await owner.complete_plan(run, key))
+        raise asyncio.CancelledError("Known normal PlanPatch completion consumed read-only")
+    monkeypatch.setattr(workflow.store, "checkpoints", after_complete)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(completed) == 1 and not results
+    before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+    def no_recompletion(run, updates, **kwargs):
+        permission = workflow.store.get(rid, key + "/plan-permission")
+        if permission and permission["permit"] in updates:
+            pytest.fail("Completed normal action cannot be charged or completed again")
+        return checkpoints(run, updates, **kwargs)
+    monkeypatch.setattr(workflow.store, "checkpoints", no_recompletion)
+    for _ in range(2):
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    assert results == [completed[0]["outcome"], completed[0]["outcome"]]
+    assert workflow.store.get(rid, key + "/plan-completion") == completed[0]
+    assert calls == before_calls and len(writes) == len(reviews) == 1
+    assert workflow.store.task_origin_state(rid) == rounds
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]

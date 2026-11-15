@@ -1642,8 +1642,14 @@ tests cover those refusals, pre-publication drift, lost original objects and the
 real transaction-before-return interruption, plus ordinary activation/handoff
 compatibility.
 
-The PlanPatch permit still needs its normal terminal handoff before task
-continuation. Task continuity, new final validation, original delivery adoption
-and native provider qualification remain incomplete. The typed historical
+The original PlanPatch permit/cycle now completes through the normal checkpoint
+transaction after verified publication. The terminal outcome keeps the ordinary
+integer `plan_revision` contract; full revision records remain in activation
+evidence. An immutable completion producer explains only that action's exact
+terminal afterimage. Permit/cycle/budget drift blocks publication, and a real
+committed terminal transaction resumes without another completion or charge.
+This completes no task action and grants no writer. Task continuity, new final
+validation, original delivery adoption and native provider qualification remain
+incomplete. The typed historical
 plan-mode continuation remains explicitly blocked pending its specific receipt
 handling; ordinary historical plan handoff semantics are unchanged.

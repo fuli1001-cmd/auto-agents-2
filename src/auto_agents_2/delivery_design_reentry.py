@@ -1127,6 +1127,12 @@ class DeliveryDesignReentry:
             expected.update(updates)
             expected[key + "/plan-publication-history"] = history
             extra.extend([*updates, key + "/plan-publication-history"])
+            completed = self.store.checkpoint_get_db(db, rid, key + "/plan-completion")
+            if completed is not None:
+                changes, outcome = self.plan_completion_updates(key, result)
+                if completed != {"version": 1, "publication": digest(published), "outcome": outcome, "updates": changes}:
+                    raise StateConflict("Plan completion lost its exact normal terminal producer")
+                expected.update(changes)
         return expected, extra
 
     def plan_handoff_intent(self, journal, data):
@@ -1303,6 +1309,50 @@ class DeliveryDesignReentry:
             db.execute("BEGIN IMMEDIATE")
             self.require_current_db(db, rid, key)
             return self.store.checkpoint_get_db(db, rid, "plan")
+
+    def plan_completion_updates(self, key, activation):
+        permission = activation["after"][key + "/plan-permission"]
+        permit_key = permission["permit"]
+        permit = activation["after"][permit_key]
+        cycle_key = "recovery/cycles/" + permit["cycle_id"]
+        cycle = activation["after"][cycle_key]
+        if permit["phase"] != "started" or permit["action"]["action"] != "plan_patch":
+            raise StateConflict("Plan completion cannot consume another action or terminal permit")
+        outcome = {"status": "applied", "plan_revision": activation["journal"]["base_revision"] + 1}
+        return {permit_key: {**permit, "phase": "completed", "outcome": outcome, "outcome_hash": digest(outcome)},
+                cycle_key: {**cycle, "phase": "completed", "outcomes": outcome}}, outcome
+
+    async def complete_plan(self, rid, key):
+        """Finish only the original PlanPatch action after its real normal publication."""
+        await self.publish_plan(rid, key)
+        activation = self.store.get(rid, key + "/plan-activation")
+        publication = self.store.get(rid, key + "/plan-publication")
+        updates, outcome = self.plan_completion_updates(key, activation)
+        result = {"version": 1, "publication": digest(publication), "outcome": outcome, "updates": updates}
+        existing = self.store.get(rid, key + "/plan-completion")
+        if existing is not None:
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.require_current_db(db, rid, key)
+                if self.store.checkpoint_get_db(db, rid, key + "/plan-completion") != result:
+                    raise StateConflict("Plan completion cannot replace its retained terminal result")
+            return outcome
+        permit_key = activation["after"][key + "/plan-permission"]["permit"]
+        if self.engine.recovery_policy.completion_updates(rid, permit_key, outcome) != updates:
+            raise StateConflict("Plan completion differs from the normal permit/cycle afterimage")
+        def publish(db, proposed):
+            self.require_current_db(db, rid, key)
+            if (proposed != updates or self.store.checkpoint_get_db(db, rid, key + "/plan-publication") != publication
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-activation") != activation
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-completion") is not None
+                    or any(self.store.checkpoint_get_db(db, rid, name) != activation["after"][name] for name in updates)):
+                raise StateConflict("Plan permit/cycle changed before atomic normal completion")
+            return {key + "/plan-completion": result}
+        self.store.checkpoints(rid, updates, publication=publish)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.require_current_db(db, rid, key)
+        return outcome
 
     def require_design_handoff_producer(self, rid, value):
         """Historical design proof remains mandatory after later stage handoffs."""
