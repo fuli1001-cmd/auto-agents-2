@@ -594,6 +594,8 @@ class Store:
         """Publish related phases, round counters and evidence references atomically."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            from .candidate_delivery_refusal import authorization_transaction_guard
+            authorization_transaction_guard(self, db, rid, values)
             from .candidate_environment_failure import publish_recovery_owner, recovery_transaction_guard
             failed_owner = recovery_transaction_guard(self, db, rid, values)
             from .candidate_environment_repair import validate_terminal_publication
@@ -1091,6 +1093,8 @@ class Store:
             current = self._decision_questions(db, rid, question_keys)
             if current != questions or actor != "human" and any(q["answer"] is not None for q in current):
                 return False
+            from .candidate_delivery_refusal import authorization_transaction_guard
+            authorization_transaction_guard(self, db, rid, updates)
             for key, value in updates.items():
                 self._put(db, rid, key, value)
             publish_recovery_owner(self, db, rid, failed_owner, updates)

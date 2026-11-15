@@ -1,4 +1,5 @@
 """Retain an actual delivery author scope refusal before any formal execution."""
+from contextvars import ContextVar
 from pathlib import Path
 
 from .candidate_workspace import CandidateRef
@@ -6,6 +7,8 @@ from .faults import StateConflict
 from .review_authority import source_identity
 from .util import digest
 from .workspace import path_allowed
+
+_authorization = ContextVar("delivery_scope_authorization", default=None)
 
 
 def require_source(service, rid, pending):
@@ -162,7 +165,11 @@ def require_authorized(service, rid, key, record, repair_key, repair, db):
         raise StateConflict('Delivery scope successor input archive is unavailable') from exc
     permit, feedback = require_successor_permit(engine, rid, record['permit'], value)
     cycle_key = 'recovery/cycles/' + permit['cycle_id']
-    if (store.checkpoint_get_db(db, rid, key) != record
+    issued = store.checkpoint_get_db(db, rid, key + '/issued')
+    if (not issued or record.get('issued') != issued
+            or issued.get('permit') != record['permit'] or permit != {**issued['permit_record'], 'phase': 'started'}
+            or issued.get('cycle_key') != cycle_key or issued.get('cycle') != record.get('cycle')
+            or store.checkpoint_get_db(db, rid, key) != record
             or store.checkpoint_get_db(db, rid, key + '/input') != record['inputs'] or inputs != expected_input
             or record.get('phase') != 'authorized' or record.get('refusal') != repair['scope_refusal']
             or record.get('permit_record') != permit or record.get('feedback') != feedback
@@ -206,17 +213,24 @@ async def authorize_successor(service, rid, repair_key, repair):
         store._put(db, rid, key + '/input', intent)
         store._put(db, rid, key, started_record)
     ref = CandidateRef.model_validate(value['candidate'])
-    with scope(engine, {'candidate': ref.model_dump()}):
-        action = await engine.recovery.delivery_decision(rid, Path(ref.source), feedback,
-            value['pending']['spec']['allowed_paths'], observation=digest([key, repair['scope_refusal']]))
+    token = _authorization.set((service, rid, key, inputs, value))
+    try:
+        with scope(engine, {'candidate': ref.model_dump()}):
+            action = await engine.recovery.delivery_decision(rid, Path(ref.source), feedback,
+                value['pending']['spec']['allowed_paths'], observation=digest([key, repair['scope_refusal']]))
+    finally:
+        _authorization.reset(token)
     if action != 'repair':
         raise StateConflict('Delivery scope refusal needs a new scoped repair; recheck cannot accept its illegal delta')
     permit_key = store.get(rid, 'recovery/delivery-action')
     permit, feedback = require_successor_permit(engine, rid, permit_key, value)
     cycle_key = 'recovery/cycles/' + permit['cycle_id']
     cycle = store.get(rid, cycle_key)
+    issued = store.get(rid, key + '/issued')
+    if not issued or permit != {**issued['permit_record'], 'phase': 'started'} or cycle != issued['cycle']:
+        raise StateConflict('Delivery scope authorization lacks its actual decision transaction producer')
     completed = {**started_record, 'phase': 'authorized', 'refusal': repair['scope_refusal'],
-        'permit': permit_key, 'permit_record': permit, 'cycle_key': cycle_key, 'cycle': cycle, 'feedback': feedback}
+        'permit': permit_key, 'permit_record': permit, 'cycle_key': cycle_key, 'cycle': cycle, 'feedback': feedback, 'issued': issued}
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         def get(name):
@@ -246,3 +260,85 @@ def decision_basis(engine, rid, work, feedback, scopes):
             or repair['spec']['generation'] != repair['reserved_budget']['round']):
         raise StateConflict('Delivery scope decision source, scope or consumed author round changed')
     return {'step': 'delivery_candidate_scope', 'kind': 'proposal', 'attempt': repair['spec']['generation']}
+
+
+def authorization_transaction_guard(store, db, rid, updates):
+    """Bind normal permit issuance/start to this actual retained refusal input."""
+    active = _authorization.get()
+    if active is None:
+        return
+    service, run, key, inputs, value = active
+    if run != rid or service.store.root != store.root:
+        raise StateConflict('Delivery scope authorization crossed its controller/run boundary')
+    engine = service.engine
+    def get(name):
+        return store._submitted_answers(db, rid) if name == 'authority/submitted-answers' else store.checkpoint_get_db(db, rid, name)
+    reservation = get(key)
+    if (not reservation or reservation.get('phase') != 'authorizing'
+            or get(key + '/input') != reservation.get('inputs') or service.artifacts.json(reservation['inputs']) != inputs
+            or get(inputs['repair_key']) != inputs['repair']
+            or source_identity(get) != inputs['authority'] or store.task_origin_state(rid) != inputs['origin_state']
+            or get('rounds/delivery') != inputs['budget']):
+        raise StateConflict('Delivery scope authorization source/answers/budget changed inside publication')
+    # These original terminal facts never become mutable state of the new cycle.
+    original = inputs['repair']
+    outcome = {'status': 'rejected', 'reason_code': 'candidate_scope', 'candidate': value['candidate'], 'evidence': original['scope_refusal']}
+    if (get(value['permit']) != {**value['permit_record'], 'phase': 'completed', 'outcome': outcome, 'outcome_hash': digest(outcome)}
+            or get(value['cycle_key']) != {**value['cycle'], 'phase': 'completed', 'outcomes': outcome}
+            or get(inputs['repair_key'] + '/scope-refusal') != original['scope_refusal']
+            or service.artifacts.json(original['scope_refusal']) != value):
+        raise StateConflict('Delivery scope authorization lost the old immutable terminal observation')
+    from .candidate_final import CandidateFinal
+    reader = CandidateFinal(engine, key=inputs['repair_key'])
+    current = require_source(reader, rid, original)
+    terminal_guards = {**value['guards'],
+        value['permit']: {**value['permit_record'], 'phase': 'completed', 'outcome': outcome, 'outcome_hash': digest(outcome)},
+        value['cycle_key']: {**value['cycle'], 'phase': 'completed', 'outcomes': outcome}}
+    if (current[1] != value['candidate_record'] or current[3] != value['author'] or current[4] != value['parent_record']
+            or any(get(name) != expected for name, expected in terminal_guards.items()
+                   if name != 'recovery/delivery-action')):
+        raise StateConflict('Delivery scope authorization original scene/owner changed')
+    # Integration is read through the old exact baseline; only the action pointer
+    # can advance through the normal permit producer below.
+    integration = Path(original['integration'])
+    from .workspace import git, tree_hash
+    if git(integration, 'rev-parse', 'HEAD') != original['base'] or tree_hash(integration) != original['baseline_hash']:
+        raise StateConflict('Delivery scope authorization integration source changed')
+    issued_key = key + '/issued'
+    issued = get(issued_key)
+    feedback = _successor_feedback(value, original['scope_refusal'])
+    for name, permit in updates.items():
+        if (not name.startswith('recovery/permits/') or not isinstance(permit, dict)
+                or permit.get('owner') != 'delivery' or permit.get('action', {}).get('action') != 'repair'):
+            continue
+        evidence = permit.get('authority_failure', {}).get('evidence', {})
+        failure = permit.get('authority_failure', {})
+        ref = CandidateRef.model_validate(value['candidate'])
+        from .candidate_workspace import source_identity_scope
+        with source_identity_scope(ref, value['candidate_record']['spec']['sensitive_paths'], value['candidate_record']['placeholders']):
+            source = tree_hash(Path(ref.source))
+        if (permit.get('source_hash') != source or permit.get('plan_hash') != digest(None)
+                or failure.get('step') != 'delivery_candidate_scope'
+                or evidence.get('allowed_paths') != original['spec']['allowed_paths']
+                or any(evidence.get(field) != expected for field, expected in feedback.items()) or permit.get('outcome')):
+            raise StateConflict('Delivery scope authorization proposed a different action source/scope')
+        cycle_key = 'recovery/cycles/' + permit['cycle_id']
+        cycle = updates.get(cycle_key, get(cycle_key))
+        if not cycle or cycle.get('id') != permit['cycle_id'] or name not in cycle.get('permits', []):
+            raise StateConflict('Delivery scope permission has no matching normal cycle producer')
+        if issued is None:
+            if permit.get('phase') != 'reserved' or cycle_key not in updates:
+                raise StateConflict('Delivery scope permission cannot appear without its original reservation producer')
+            issued = {'version': 1, 'input': reservation['inputs'], 'permit': name,
+                      'permit_record': permit, 'cycle_key': cycle_key, 'cycle': cycle}
+            store._put(db, rid, issued_key, issued)
+        elif (name != issued['permit'] or permit not in (issued['permit_record'], {**issued['permit_record'], 'phase': 'started'})
+              or cycle != issued['cycle']):
+            raise StateConflict('Delivery scope normal permit producer cannot be replaced')
+    action = updates.get('recovery/delivery-action', get('recovery/delivery-action'))
+    if action != value['permit']:
+        if not issued or action != issued['permit']:
+            raise StateConflict('Delivery scope action pointer has no exact decision transaction producer')
+        permit = updates.get(action, get(action))
+        if permit not in (issued['permit_record'], {**issued['permit_record'], 'phase': 'started'}):
+            raise StateConflict('Delivery scope action pointer lost its issued permit')

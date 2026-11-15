@@ -774,6 +774,10 @@ class CandidateWorkspace:
 
     def begin_write(self, ref, *, attempt):
         data = self.record(ref)
+        if (data['spec'].get('contracts', {}).get('delivery_scope_successor')
+                or self.artifacts.json(ref.baseline).get('contracts', {}).get('delivery_scope_successor')):
+            from .candidate_delivery_successor import begin_writer
+            return begin_writer(self, ref, attempt)
         if data.get('initialization'):
             initialization = self.artifacts.json(data['initialization'])
             if initialization.get('kind') == 'legacy_report_initialization':

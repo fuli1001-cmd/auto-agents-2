@@ -276,15 +276,20 @@ class CandidateDelivery:
                 self.store.checkpoints(rid, {key: pending, repair_key: repair, "rounds/delivery": reserved})
         repair_key = pending["repair"]
         repair = self.store.get(rid, repair_key, {})
+        if repair.get("scope_successor"):
+            from .candidate_delivery_successor import execute
+            return await execute(self, rid, journal, key, pending, repair_key, repair, plan)
         if (repair.get("parent") != parent.model_dump() or repair.get("merge") != merge
                 or repair.get("spec", {}).get("allowed_paths") != scopes
                 or self.store.get(rid, "rounds/delivery") != repair.get("reserved_budget")):
             raise StateConflict("Delivery repair source, scope or cumulative budget changed")
         if repair.get("phase") == "rejected" and repair.get("scope_refusal"):
             from .candidate_delivery_refusal import authorize_successor
-            authorization, _ = await authorize_successor(self, rid, repair_key, repair)
-            raise StateConflict('Delivery scope successor authorized; exact writer handoff remains pending',
-                phase='runtime', evidence_refs=[authorization])
+            authorization, authorized = await authorize_successor(self, rid, repair_key, repair)
+            from .candidate_delivery_successor import reserve
+            successor_key, successor = reserve(self, rid, key, pending, repair_key, repair, authorization, authorized)
+            from .candidate_delivery_successor import execute
+            return await execute(self, rid, journal, key, self.store.get(rid, key), successor_key, successor, plan)
         permit_key = repair["permit"]
         permit = self.engine.recovery_policy.validate_consumption(rid, permit_key, expected={"repair"})
         if repair.get("phase") == "published":

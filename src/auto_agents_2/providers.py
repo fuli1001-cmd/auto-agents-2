@@ -379,7 +379,10 @@ class ProviderRouter:
             "config_hash": effective["fingerprint"], "attempt": data["writer"]["attempt"]}
         failed_repair = bool(data.get('initialization') and candidates.artifacts.json(data['initialization']).get('kind') == 'failed_generator_repair_input')
         report_author = bool(data.get('initialization') and candidates.artifacts.json(data['initialization']).get('kind') == 'legacy_report_initialization')
-        if report_author:
+        if data['spec'].get('contracts', {}).get('delivery_scope_successor'):
+            from .candidate_delivery_successor import reserve_native_call
+            reserve_native_call(candidates, access, operation, key, reservation)
+        elif report_author:
             from .legacy_report_author import reserve_native_call
             reserve_native_call(candidates, access, operation, key, reservation)
         elif failed_repair:
@@ -914,6 +917,10 @@ class ProviderRouter:
                     require_native_call(CandidateWorkspace(self.store, resource_manager), access, operation, required=failed_writer)
                     from .legacy_report_author import require_native_call as require_report_call
                     require_report_call(CandidateWorkspace(self.store, resource_manager), access, operation)
+                    from .candidate_delivery_successor import (
+                        require_native_call as require_scope_successor_call,
+                    )
+                    require_scope_successor_call(CandidateWorkspace(self.store, resource_manager), access, operation)
                 from .candidate_generator_review import require_dispatch as require_generator_review_dispatch
                 require_generator_review_dispatch(stage, semantic_workspace, run_id, operation)
                 process = await self.sandbox.spawn(argv, workspace, env, [out, *([workspace] if access else [])], reads, overlays,

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from authority_review_fixtures import authority_review, seed_original
+from authority_review_fixtures import seed_original
 from jsonschema import ValidationError, validate
 
 from auto_agents_2.artifacts import ArtifactStore
@@ -688,39 +688,35 @@ def test_issue_scope_survives_task_renaming(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_delivery_hard_errors_require_new_decision_without_test_review(tmp_path):
-    from test_workflow import CodingAgent, engine
+async def test_delivery_hard_errors_require_new_decision_without_test_review(tmp_path, monkeypatch):
+    from test_candidate_delivery_refusal import refused
 
-    from auto_agents_2.models import ImplementationResult
-    class RepairAgent(CodingAgent):
-        proposals = 0
-        reviews = 0
-        decisions = 0
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
-            if stage == "decision":
-                from auto_agents_2.decisions import DecisionResult
-                self.decisions += 1
-                return DecisionResult(action="approve", selected_action="repair", evidence_refs=["failure"],
-                    reason="Correct the rejected path within the existing scope", expected_result="A valid scoped candidate")
-            if context.get("review_kind") == "recovery_diagnosis":
-                return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
-            if stage == "implement":
-                self.proposals += 1
-                path = "outside.py" if self.proposals == 1 else "allowed.py"
-                return ImplementationResult(summary="repair", changes=[Change(path=path, content="fixed")])
-            self.reviews += 1
-            return authority_review(context, approved=True, summary="approved")
-    agent = RepairAgent()
-    workflow = engine(tmp_path, agent)
-    (tmp_path / "allowed.py").write_text("old")
-    workflow.workspaces.checkpoint(tmp_path, "refs/aa2/fixture/base", "baseline")
-    rid = workflow.store.admit("fixture", {})["id"]
-    seed_original(workflow, rid)
-    await workflow._delivery_repair(rid, tmp_path, {"failure": "repair"}, ["allowed.py"])
-    assert agent.proposals == 2 and agent.reviews == 1
-    assert agent.decisions == 1
-    assert workflow.store.get(rid, "rounds/delivery")["round"] == 2
-    assert not (tmp_path / "outside.py").exists()
+    from auto_agents_2.candidate_workspace import CandidateRef
+    workflow, rid, (key, refused_candidate), _ = await refused(tmp_path, monkeypatch,
+        stop_after_authorization=False, stop_after_reservation=False)
+    bad = CandidateRef.model_validate(refused_candidate['candidate'])
+    before = workflow.authoring.candidates.record(bad)
+    assert before['status'] == 'AUTHOR_SEALED' and not before.get('precheck') and not before.get('gates')
+    assert workflow.store.get(rid, 'candidate-environment/' + bad.id) is None
+    old_permit = workflow.store.get(rid, refused_candidate['permit'])
+    assert old_permit['phase'] == 'completed' and old_permit['outcome']['reason_code'] == 'candidate_scope'
+    with workflow.store.connect() as db:
+        previous_decisions = {name for name, _ in workflow.store.checkpoint_rows_db(db, rid, prefix='decisions/applied/')}
+    previous_reviews = [stage for stage, _ in workflow.agent.calls].count('verify')
+    assert (await workflow.start())['status'] == 'SUCCEEDED'
+    with workflow.store.connect() as db:
+        decisions = [value for name, value in workflow.store.checkpoint_rows_db(db, rid, prefix='decisions/applied/')
+            if name not in previous_decisions and value['request']['owner'] == 'delivery']
+    assert len(decisions) == 1 and decisions[0]['request']['kind'] == 'recovery_action'
+    assert decisions[0]['result']['selected_action'] == 'repair'
+    assert [stage for stage, _ in workflow.agent.calls].count('verify') == previous_reviews + 1
+    assert workflow.agent.repair_calls == 2 and workflow.store.get(rid, 'rounds/delivery')['round'] == 2
+    assert not (workflow.project / 'outside.py').exists()
+    assert (workflow.project / 'calc.py').read_text().startswith('# runtime corrected')
+    assert workflow.store.get(rid, key) == refused_candidate
+    assert workflow.authoring.candidates.record(bad) == before
+    assert (Path(bad.source) / 'outside.py').read_text() == 'retained illegal delta\n'
+    assert workflow.store.get(rid, refused_candidate['permit']) == old_permit
 
 
 def test_managed_readme_block_preserves_existing_crlf(tmp_path):

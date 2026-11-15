@@ -1428,6 +1428,19 @@ failure. Its cycle binds the actual refused author's generation, preserving both
 histories and cumulative counts. Normal workflow recovery can obtain a separate
 source-bound repair permission through the existing decision service. The completed
 authorization binds its frozen input archive and exact permit/cycle association.
-At this intermediate boundary the successor writer remains blocked until its
-single reservation, dispatch and acceptance continuation are wired. A permission
-receipt alone does not establish that the scope violation is repaired.
+A single successor reservation advances the cumulative delivery round once and
+binds the accepted parent, separate target, original refusal and new permit. The
+entire refused batch stays archived; it contributes no admitted edits to the new
+author's scope. Lease, logical call and final native dispatch verify this same
+reservation, including independent receipt pointers, research and verification
+ownership. The actual authored directory then passes ordinary protection,
+environment preparation, formal checks and independent final review.
+
+Acceptance replay validates actual reports, logs, resolution and runtime inputs,
+the exact final verifier key/envelope, independent authority receipt and immutable
+accepted metadata. A known fast-forward interrupted before its completed receipt
+is reconciled only from the fixed handoff intent and full source/root afterimage;
+Git is not repeated. Final consumer/permit/cycle publication checks the frozen
+inputs in one transaction. Unknown authorization/preparation and unsupported
+subsequent refusal continuations remain blocked with their existing evidence and
+budgets. These source-bound fixture paths do not qualify a live native provider.

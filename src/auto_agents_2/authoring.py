@@ -356,6 +356,9 @@ class AuthoringService:
         else:
             # The transport owns durable launch/result reconciliation. A pending
             # attempt cannot become a new call merely by restarting this service.
+            if spec.contracts.get('delivery_scope_successor'):
+                from .candidate_delivery_successor import reserve_author_call
+                reserve_author_call(self.candidates, access, operation)
             if initialization is not None and initialization.get('kind') == 'legacy_report_initialization':
                 from .legacy_report_author import reserve_author_call
                 reserve_author_call(self.candidates, access, operation)
