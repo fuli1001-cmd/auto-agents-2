@@ -184,6 +184,7 @@ async def test_cli_shutdown_renderer_cannot_replace_primary(tmp_path, monkeypatc
 
 
 async def test_prototype_cancellation_closes_context_before_browser(tmp_path, monkeypatch):
+    from pathlib import Path
     from types import SimpleNamespace
 
     import playwright.async_api
@@ -191,13 +192,25 @@ async def test_prototype_cancellation_closes_context_before_browser(tmp_path, mo
     from auto_agents_2.design import inspect_prototype
     closed = []
     (tmp_path / 'index.html').write_text('<h1>fixture</h1>')
+    page_listeners, context_listeners = {}, {}
     async def cancelled(*args, **kwargs):
+        assert 'download' in page_listeners and 'page' in context_listeners
         raise asyncio.CancelledError()
-    page = SimpleNamespace(on=lambda *a: None, goto=cancelled)
+    def page_on(event, listener):
+        page_listeners[event] = listener
+    def page_remove(event, listener):
+        assert page_listeners.pop(event) == listener
+    page = SimpleNamespace(on=page_on, remove_listener=page_remove, goto=cancelled)
     class Context:
+        def on(self, event, listener):
+            context_listeners[event] = listener
+        def remove_listener(self, event, listener):
+            assert context_listeners.pop(event) == listener
         async def new_page(self):
+            context_listeners['page'](page)
             return page
         async def close(self):
+            assert 'download' not in page_listeners and not context_listeners
             closed.append('context')
     class Browser:
         version = 'fixture-browser-version'
@@ -205,7 +218,9 @@ async def test_prototype_cancellation_closes_context_before_browser(tmp_path, mo
             closed.append('browser')
     async def context(*args):
         return Context()
-    async def launch():
+    async def launch(*, downloads_path):
+        assert Path(downloads_path).is_dir()
+        assert Path(downloads_path).name.startswith('aa2-prototype-download-')
         return Browser()
     class Playwright:
         async def __aenter__(self):

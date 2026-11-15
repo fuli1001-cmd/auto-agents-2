@@ -362,7 +362,8 @@ async def test_provider_stream_rejects_bad_records_before_accepting_later_result
 async def test_provider_preparation_failure_releases_attempt_directory(tmp_path, monkeypatch):
     config, store = configured(tmp_path)
     rid = store.admit("fixture", {})["id"]
-    def failed(*args):
+    def failed(*args, maintenance=True):
+        assert maintenance is False
         raise ProviderError("injected preparation failure")
     monkeypatch.setattr("auto_agents_2.providers.create_view", failed)
     router = ProviderRouter(config, store, SandboxRunner(store.root))

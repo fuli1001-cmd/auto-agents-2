@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from authority_review_fixtures import authority_review, seed_original
+from test_browser import browser_cache as browser_cache_fixture
 from test_recovery_contracts import failure, plan
 from test_runtime import configured
 from test_workflow import CodingAgent, engine
@@ -27,6 +28,7 @@ from auto_agents_2.task_batch import collect_batch
 from auto_agents_2.util import write_json
 from auto_agents_2.workspace import WorkspaceManager, git, tree_hash
 
+browser_cache = browser_cache_fixture
 
 async def test_inherited_environment_invalidates_pending_provider_response(tmp_path, monkeypatch):
     config, store = configured(tmp_path)
@@ -388,10 +390,8 @@ async def test_foreign_preview_listener_receives_no_http_bytes_and_retries_are_b
     assert not list((runner.root / "processes").glob("*.json"))
 
 
-async def test_prototype_context_failure_retains_completed_viewport(tmp_path, monkeypatch):
+async def test_prototype_context_failure_retains_completed_viewport(browser_cache, tmp_path, monkeypatch):
     import auto_agents_2.design as design
-    cache = Path(__file__).resolve().parents[1] / ".cache/browsers"
-    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(cache))
     (tmp_path / "index.html").write_text("<p>fixture</p>")
     original = design.preview_context
     calls = 0
