@@ -11,7 +11,7 @@ from auto_agents_2.builds import output_hashes
 from auto_agents_2.errors import AA2Error
 from auto_agents_2.evidence import CHECKER_VERSION, input_identity, reusable
 from auto_agents_2.models import Command, ImplementationResult, PlanResult, TaskSpec
-from auto_agents_2.recovery import RecoveryNeeded
+from auto_agents_2.recovery import ExecutionContract, RecoveryNeeded
 from auto_agents_2.sandbox import SandboxRunner
 from auto_agents_2.verification import VerificationService, passed
 from auto_agents_2.workspace import git, tree_hash
@@ -104,10 +104,48 @@ async def task_fixture(tmp_path):
         acceptance=["current build is consumed by the backend"], checks=[check])
     plan = PlanResult(summary="verification", document="Verify delivery", tasks=[task],
                       runtime_prepare=[build], final_checks=[check])
+    # A genuinely retained old response needs its matching completed operation,
+    # not just an implementation-shaped value in a mutable consumer slot. No
+    # new JSON author or accepted/reviewed evidence is fabricated here.
+    proposal = ImplementationResult(summary="Retained implementation").model_dump()
+    from auto_agents_2.context_plan import ContextPlanner
+    from auto_agents_2.evidence import invocation_identity
+    from auto_agents_2.issues import IssueLedger
+    from auto_agents_2.source_history import SourceHistory
+    from auto_agents_2.util import digest
+    workflow.store.checkpoints(rid, {"plan": plan.model_dump(), "rounds/T1": {"round": 6},
+        "task_state/T1": {"version": 1, "revision": 1, "implementation": "in_progress", "evidence": "absent"}})
+    commands = workflow._task_commands(rid, task, work, plan)
+    approval = workflow._task_approval_context(rid, work, {"specification": {}})
+    original_context = {**approval, **workflow._task_design_context(rid, work),
+        "task": task.model_dump(), "specification": {}, "design": None, "feedback": {},
+        "unresolved_issues": IssueLedger(workflow.store, workflow.artifacts).unresolved(rid),
+        "project": workflow.contexts.build(work, scopes=task.allowed_paths),
+        "verification_contract": workflow._verification_contract(commands),
+        "source_history": SourceHistory(workflow).collect_task(rid, work, task),
+        "execution_contract": ExecutionContract(plan_revision=1, task_revision=1, task_id=task.id,
+            origin_id=task.origin_id or task.id, allowed_paths=task.allowed_paths,
+            approval=approval, commands=commands).model_dump()}
+    original_context, schema = workflow._prepare_invocation_context(
+        "implement", original_context, ImplementationResult, work, rid, "develop/task/T1")
+    assert schema is ImplementationResult
+    assert [row["argv"] for row in original_context["verification_contract"]["commands"]] == [
+        command.argv for command in commands]
+    assert len(commands) == 2  # The runtime build precedes the task check.
+    assert "controller_authority_scope" in original_context
+    identity = invocation_identity("implement", original_context, schema, work,
+                                   workflow.config.load(), tree_hash(work))
+    view = ContextPlanner(workflow.artifacts).prepare("implement", original_context, work, "develop/task/T1", run_id=rid)
+    presentation = workflow.artifacts.put(view.record(), "prepared_context")
+    workflow.store.checkpoints(rid, {"invocation/develop/task/T1": {
+        "identity": identity, "result": proposal, "artifact": workflow.artifacts.put(proposal, "implement")},
+        "presentation/develop/task/T1/" + identity: {"identity": identity, "artifact": presentation}})
+    assert digest(proposal) == digest(workflow.store.get(rid, "invocation/develop/task/T1")["result"])
+    assert workflow.store.get(rid, "invocation/develop/task/T1").get("workspace_access") is None
     workflow.store.checkpoints(rid, {"plan": plan.model_dump(), "rounds/T1": {"round": 6},
         "task_state/T1": {"version": 1, "revision": 1, "implementation": "in_progress", "evidence": "absent"},
         "develop/task/T1": {"phase": "applied", "workspace": str(work), "source_hash": tree_hash(work),
-            "implementation": ImplementationResult(summary="Retained implementation").model_dump()}})
+            "implementation": proposal}})
     return workflow, rid, work, base, task, plan
 
 

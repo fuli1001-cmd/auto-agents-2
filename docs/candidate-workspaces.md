@@ -1452,3 +1452,11 @@ DocumentRef objects remain authoritative; recovery never inserts a synthetic
 `document` field or writes their bytes into a second execution source. Missing
 approval/proposal and any concurrent source change remain blocked. Historical
 text recovery retains its original document-preimage checks.
+
+Historical applied-task fixtures retain the original no-change JSON response
+alongside its invocation and presentation. Their author input uses the ordinary
+task command preparation (including required builds), scoped project view, source
+history, execution contract and invocation-context normalization. This models an
+already completed historical operation; it grants no new JSON author call, task
+round or upstream approval. Verification drift still preserves the source and
+requires the existing evidence recovery gates.

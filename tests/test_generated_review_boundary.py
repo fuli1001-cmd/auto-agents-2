@@ -150,7 +150,7 @@ async def test_final_and_no_change_review_receive_current_binding_without_author
             super().__init__()
             self.gates = []
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == 'verify':
                 observation = context['verification_observation']
                 assert observation['checks_hash'] == digest(context['evidence'])
@@ -161,7 +161,7 @@ async def test_final_and_no_change_review_receive_current_binding_without_author
                 self.gates.append(operation)
             elif stage == 'implement' or context.get('review_kind') == 'test_changes':
                 assert 'verification_observation' not in context
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     project = tmp_path / 'project'
     project.mkdir()
