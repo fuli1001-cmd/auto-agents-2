@@ -2997,6 +2997,12 @@ class WorkflowEngine:
             return await self._legacy_task(rid, task, base, plan, context)
         if (saved.get("phase") == "rejected" and "output_protocol" not in saved
                 and saved.get("workspace") and not saved.get("candidate")):
+            if not self.recovery_policy.task_authorized(rid, saved, task):
+                if not saved.get("source_hash") or tree_hash(Path(saved["workspace"])) != saved["source_hash"]:
+                    raise StateConflict("Rejected historical source changed; preserve it before a new recovery decision")
+                # A terminal historical permit is evidence, never permission for
+                # the next writer. Obtain a new decision before capturing its input.
+                raise RecoveryNeeded(self._task_failure(rid, task, saved, record_outcome=False))
             from .legacy_source import task_initialization
             initialized = saved.get("baseline_initialization") or task_initialization(self, rid, task, plan, saved, base)
             from .candidate_workspace import CandidateSpec

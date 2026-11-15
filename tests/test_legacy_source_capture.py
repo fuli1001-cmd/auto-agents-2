@@ -51,6 +51,40 @@ async def retained(tmp_path, *, excluded_scope=()):
     return engine, rid, task, plan, old
 
 
+@pytest.mark.parametrize("changed_source", [False, True])
+async def test_terminal_legacy_repair_needs_new_decision_before_capture(tmp_path, monkeypatch, changed_source):
+    from auto_agents_2.faults import StateConflict
+    from auto_agents_2.recovery import RecoveryNeeded
+
+    engine, rid, task, plan, saved = await retained(tmp_path)
+    engine.recovery_policy.task_outcome(rid, saved, task.id, {"status": "failed", "kind": "proposal"})
+    permit = engine.store.get(rid, saved["recovery_permit"])
+    assert permit["phase"] == "completed"
+    work = Path(saved["workspace"])
+    if changed_source:
+        (work / "note.txt").write_text("Concurrent user source must survive\n")
+    with engine.store.connect() as db:
+        before = {key: value for key, value in engine.store.checkpoint_rows_db(db, rid, iterate_all=True)}
+    calls = list(engine.agent.calls)
+    def no_capture(*args, **kwargs):
+        pytest.fail("A terminal permit cannot start a new author input capture")
+    monkeypatch.setattr("auto_agents_2.legacy_source.task_initialization", no_capture)
+    base = git(work, "rev-parse", "HEAD")
+    if changed_source:
+        with pytest.raises(StateConflict, match="historical source changed"):
+            await engine._task(rid, task, base, plan, {"specification": engine.store.get(rid, "clarify")})
+        assert (work / "note.txt").read_text() == "Concurrent user source must survive\n"
+    else:
+        with pytest.raises(RecoveryNeeded) as caught:
+            await engine._task(rid, task, base, plan, {"specification": engine.store.get(rid, "clarify")})
+        assert caught.value.failure.task_id == task.id
+        assert caught.value.failure.evidence_refs == ["develop/task/" + task.id]
+    with engine.store.connect() as db:
+        assert {key: value for key, value in engine.store.checkpoint_rows_db(db, rid, iterate_all=True)} == before
+    assert engine.agent.calls == calls
+    assert not engine.store.get(rid, "develop/task/" + task.id).get("candidate")
+
+
 @pytest.mark.parametrize("damage", [None, "source", "permit", "process", "runtime", "symlink", "protocol", "mode", "record"])
 async def test_legacy_capture_preserves_actual_files_wire_bytes_and_counters(tmp_path, damage):
     engine, rid, task, plan, saved = await retained(tmp_path)

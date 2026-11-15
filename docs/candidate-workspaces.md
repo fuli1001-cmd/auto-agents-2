@@ -1486,3 +1486,17 @@ remains sealed and unaccepted.
 Source-free research still receives its initial independent review. A subsequent
 plan-gap obligation requires a separate research review, including any rejection
 and closure evidence; the initial approval cannot discharge that obligation.
+
+A rejected historical task with no unused repair permission reports its current
+failure before preparing any new author input. A completed historical permit
+remains evidence and cannot authorize the next writer. Source drift blocks this
+handoff; reporting the failure does not rewrite prior outcomes or counters. A
+separate normal decision can grant a new scoped repair, after which the existing
+complete legacy-source capture initializes a direct-edit candidate and all normal
+protection, environment, verification and independent acceptance gates apply.
+
+Output-limit lifecycle fixtures keep admission/failure history distinct from
+runtime evidence. Their constructed original incident and terminal permit inputs
+do not qualify a provider or prove real native failure admission. The runtime
+cases check correction budgets, refusal, actual checks, restart and explicit
+normal-recovery handoff without converting a new candidate into a legacy task.

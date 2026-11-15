@@ -1,20 +1,24 @@
 """Explicit lifecycle handoff preserves rejected work and uses ordinary recovery."""
-import asyncio
 import json
-from pathlib import Path
 
 import pytest
+from test_output_limit_recovery import OP, admit, invoke, setup
 
-from auto_agents_2.errors import AA2Error, BusyProject, RecoveryPathExhausted
+from auto_agents_2.errors import AA2Error, BusyProject
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import ImplementationResult
 from auto_agents_2.output_limit_recovery import (
-    HANDOFF_HISTORY, HANDOFF_KEY, KEY, Incident, authorize_handoff, normal_recovery_handoff,
-    prepare_handoff, raw_hash,
+    HANDOFF_HISTORY,
+    HANDOFF_KEY,
+    KEY,
+    Incident,
+    authorize_handoff,
+    normal_recovery_handoff,
+    prepare_handoff,
+    raw_hash,
 )
 from auto_agents_2.state_codec import checkpoint_query_db, delete_query_db, update_wire_db
 from auto_agents_2.util import digest, file_lock
-from test_output_limit_recovery import OP, admit, invoke, setup
 
 
 def stopped(tmp_path):
@@ -29,7 +33,7 @@ def stopped(tmp_path):
 
 
 def closed_repair(f):
-    """Use the existing typed permission/outcome, as retained by a real failed task."""
+    """Construct a terminal historical input; this does not prove native admission."""
     from auto_agents_2.recovery_policy import ActionPermit
     key, cycle_id = "recovery/permits/fixture-previous", "fixture-previous-cycle"
     outcome = {"expected_tasks": [f.task.id], "tasks": {f.task.id: {"status": "failed", "kind": "checks"}}}
@@ -292,20 +296,26 @@ async def test_completed_native_call_is_archived_and_cannot_be_replayed_as_new_w
     assert f.store.get(f.rid, KEY)["calls"] == old["calls"]
 
 
-async def test_handoff_resumes_through_real_checks_and_ordinary_recovery(tmp_path):
-    from auto_agents_2.decisions import DecisionResult
+async def test_handoff_resumes_through_real_checks_and_ordinary_recovery(tmp_path, monkeypatch):
     from test_output_limit_recovery import approve_runtime_messages
-    from test_output_limit_workflow import IncidentAgent, attach_incident, native_correction_fixture
+    from test_output_limit_workflow import (
+        IncidentAgent,
+        attach_incident,
+        historical_incident_task,
+        native_correction_fixture,
+    )
     from test_workflow import engine
 
+    from auto_agents_2.decisions import DecisionResult
+
     class Agent(IncidentAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
             if stage == "decision":
                 request = context["decision_request"]
                 selected = "diagnose" if "diagnose" in request["scope"]["candidates"] else next(iter(request["scope"]["candidates"]))
                 return DecisionResult(action="approve", reason="fixture evidence-driven recovery", evidence_refs=["failure"],
                                       selected_action=selected, expected_result="repair and verify in the original scope")
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh, access=access)
 
     project = tmp_path / "project"
     project.mkdir()
@@ -316,9 +326,7 @@ async def test_handoff_resumes_through_real_checks_and_ordinary_recovery(tmp_pat
     agent.workflow = workflow
     native_correction_fixture(workflow, agent, tmp_path)
     agent.native = None  # Deterministic transport; actual pytest still executes.
-    with pytest.raises(asyncio.CancelledError):
-        await workflow.start(str(requirements))
-    rid = workflow.store.current(unfinished=True)["id"]
+    rid = await historical_incident_task(workflow, agent, project, monkeypatch)
     attach_incident(workflow, agent, rid)
     async with approve_runtime_messages(workflow.store, rid):
         assert (await workflow.start())["status"] == "PAUSED"
@@ -326,6 +334,7 @@ async def test_handoff_resumes_through_real_checks_and_ordinary_recovery(tmp_pat
     roles = list(agent.incident_roles)
     assert roles == ["correction", "protected_review"]
     from types import SimpleNamespace
+
     from auto_agents_2.models import TaskSpec
     fixture = SimpleNamespace(store=workflow.store, rid=rid,
         task=TaskSpec.model_validate(workflow.store.get(rid, "plan")["tasks"][0]))

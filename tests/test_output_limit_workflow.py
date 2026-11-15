@@ -5,8 +5,8 @@ import sys
 
 import pytest
 from authority_review_fixtures import authority_review
-from test_workflow import CodingAgent, engine
 from test_output_limit_recovery import approve_runtime_messages, double_launch
+from test_workflow import CodingAgent, engine
 
 from auto_agents_2.errors import AA2Error
 from auto_agents_2.models import Change, ImplementationResult, PlanResult, TaskSpec, strict_schema
@@ -29,7 +29,7 @@ class IncidentAgent(CodingAgent, ProviderRouter):
     def execution_identity(self, stage):
         return self.runtime_router.execution_identity(stage) if hasattr(self, "runtime_router") else "fixture-native-input-identity"
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
         if stage == "implement" and self.interrupt:
             self.interrupt = False
             self.original = (context, workspace, operation)
@@ -39,7 +39,7 @@ class IncidentAgent(CodingAgent, ProviderRouter):
             result = await self.native.invoke(stage, context, schema, workspace, run_id, operation, fresh)
             self.incident_roles.append(scope.role)
             return result
-        result = await CodingAgent.invoke(self, stage, context, schema, workspace, run_id, operation, fresh)
+        result = await CodingAgent.invoke(self, stage, context, schema, workspace, run_id, operation, fresh, access=access)
         if not scope:
             return result
         if scope.role == "correction" and self.mode == "bad-anchor":
@@ -101,6 +101,57 @@ for event in [{'type':'thread.started','thread_id':'fixture-native-thread'},
     agent.native = ProviderRouter(workflow.config, workflow.store, workflow.sandbox)
     agent.runtime_router = agent.native
     return binary, counter
+
+
+async def historical_incident_task(workflow, agent, project, monkeypatch):
+    """A failed old task input, before any new candidate or correction dispatch."""
+    from legacy_dispatch_fixtures import admitted_plan
+
+    from auto_agents_2.issues import IssueLedger
+    from auto_agents_2.recovery import ExecutionContract
+    from auto_agents_2.source_history import SourceHistory
+
+    rid = await admitted_plan(workflow, agent, project, monkeypatch)
+    captured = {}
+    async def before_task(run, task, base, plan, context):
+        captured.update(run=run, task=task, base=base, plan=plan, context=context)
+        raise asyncio.CancelledError('Freeze the original historical task before a new writer')
+    with monkeypatch.context() as paused:
+        paused.setattr(workflow, '_task', before_task)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    task, plan, context = captured['task'], captured['plan'], captured['context']
+    assert captured['run'] == rid and task.id == 'T1'
+    work = workflow.workspaces.allocate(rid, task.id + '-p0', captured['base'])
+    workflow.resources.hold(work, 'Original output-limit task source', rid)
+    operation = 'develop/task/' + task.id
+    state = {'version': 1, 'revision': 1, 'implementation': 'in_progress', 'evidence': 'absent'}
+    saved = {'phase': 'implementing', 'workspace': str(work), 'source_hash': tree_hash(work),
+        'revision': 1, 'authority_sources': workflow.authority.identity(rid), 'feedback': {},
+        'observation_id': ['implementation', task.origin_id or task.id, 28]}
+    workflow.store.checkpoints(rid, {operation: saved, 'task_state/' + task.id: state,
+        'rounds/' + (task.origin_id or task.id): {'round': 28, 'stalled': 11}})
+    commands = workflow._task_commands(rid, task, work, plan)
+    approval = workflow._task_approval_context(rid, work, context)
+    original = {**approval, **workflow._task_design_context(rid, work), 'task': task.model_dump(),
+        'specification': context['specification'], 'design': context.get('design'), 'feedback': {},
+        'verification_contract': workflow._verification_contract(commands),
+        'unresolved_issues': IssueLedger(workflow.store, workflow.artifacts).unresolved(rid),
+        'project': workflow.contexts.build(work, scopes=task.allowed_paths),
+        'source_history': SourceHistory(workflow).collect_task(rid, work, task),
+        'execution_contract': ExecutionContract(
+            plan_revision=workflow.store.get(rid, 'plan_revision/current', {}).get('revision', 1),
+            task_revision=1, task_id=task.id, origin_id=task.origin_id or task.id,
+            allowed_paths=task.allowed_paths, approval=approval, commands=commands).model_dump()}
+    original, schema = workflow._prepare_invocation_context(
+        'implement', original, ImplementationResult, work, rid, operation)
+    assert schema is ImplementationResult
+    assert workflow.store.get(rid, 'skills/policy') is None
+    with workflow.store.connect() as db:
+        assert not any(row.get('spec', {}).get('task') == task.id for _, row in
+                       workflow.store.checkpoint_rows_db(db, rid, prefix='workspace-candidate/'))
+    agent.original, agent.interrupt = (original, work, operation), False
+    return rid
 
 
 def attach_incident(workflow, agent, rid, *, prior_comparable=False):
@@ -166,9 +217,7 @@ async def test_incident_task_preserves_checks_reviews_rounds_and_stops_failed_ca
     native = native_correction_fixture(workflow, agent, tmp_path)
     if not mode.startswith("restart-"):
         agent.native, native = None, None
-    with pytest.raises(asyncio.CancelledError):
-        await workflow.start(str(requirements))
-    rid = workflow.store.current(unfinished=True)["id"]
+    rid = await historical_incident_task(workflow, agent, project, monkeypatch)
     if native:
         effective = agent.native.effective("implement", "codex")
         capability = digest([effective["fingerprint"], digest(native[0].read_bytes()), digest("codex-cli 0.165.0\n"),
