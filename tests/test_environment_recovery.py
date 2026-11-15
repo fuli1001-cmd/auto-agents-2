@@ -162,18 +162,33 @@ async def test_infrastructure_failure_keeps_applied_candidate_for_retry(tmp_path
     seed_original(workflow, rid)
     proposal = plan()
     base = workflow.workspaces.committed_baseline(rid, "main")
-    environment = workflow._environment
+    environment = workflow._candidate_environment
 
-    async def unavailable(*args):
+    async def unavailable(ref, run, *args, **kwargs):
+        # This is a known prelaunch infrastructure boundary. An unfinished
+        # environment command would require its own recovery episode instead.
+        assert workflow.store.get(run, "candidate-environment/" + ref.id) is None
         raise AA2Error("CondaHTTPError: channel unavailable")
 
-    workflow._environment = unavailable
+    workflow._candidate_environment = unavailable
     with pytest.raises(AA2Error, match="CondaHTTPError"):
         await workflow._task(rid, proposal.tasks[0], base, proposal, {"specification": {}})
     saved = workflow.store.get(rid, "develop/task/T1")
-    assert saved["phase"] == "applied" and "environment_error" not in saved
-    workflow._environment = environment
+    assert saved["phase"] == "sealed" and "environment_error" not in saved
+    assert saved["output_protocol"] == "workspace-files-v1"
+    from pathlib import Path
+
+    from auto_agents_2.candidate_workspace import CandidateRef
+    ref = CandidateRef.model_validate(saved["candidate"])
+    candidates = workflow.authoring.candidates
+    data = candidates.record(ref)
+    assert data["writer"]["status"] == "cleaned" and data["author_seal"] == ref.seal
+    candidates.verify_seal(ref, ref.seal)
+    assert (Path(ref.source) / "calc.py").read_text() == "def add(a, b):\n    return a + b\n"
+    assert workflow.store.get(rid, "candidate-environment/" + saved["candidate"]["id"]) is None
+    workflow._candidate_environment = environment
     await workflow._task(rid, proposal.tasks[0], base, proposal, {"specification": {}})
+    assert workflow.store.get(rid, "develop/task/T1")["candidate"]["id"] == saved["candidate"]["id"]
     assert sum(stage == "implement" for stage, _ in agent.calls) == 1
     assert workflow.store.get(rid, "rounds/T1")["round"] == 1
 
