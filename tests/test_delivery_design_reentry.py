@@ -3820,3 +3820,530 @@ async def test_design_two_task_inspections_complete_in_reverse_order_without_sha
     monkeypatch.setattr(workflow, "_execute", run_owner)
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("drift", [False, True])
+async def test_completed_design_task_reserves_normal_handoff_intent_before_git(tmp_path, monkeypatch, drift):
+    from auto_agents_2.models import parse_plan
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    put, retained = workflow.artifacts.put, {}
+    def before_reservation(body, kind):
+        ref = put(body, kind)
+        if kind == "candidate_task_handoff_intent":
+            assert body["consumer"]["phase"] == "accepted" and body["commit"] == body["consumer"]["commit"]
+            retained.update(pointer=ref, body=copy.deepcopy(body), calls=list(calls),
+                budget=workflow.store.task_origin_state(rid))
+            if drift:
+                changed = workflow.store.get(rid, "rounds/T1")
+                changed["stalled"] += 7
+                workflow.store.checkpoint(rid, "rounds/T1", changed)
+                retained["changed"] = changed
+        return ref
+    def no_git(*args, **kwargs):
+        pytest.fail("Handoff input reservation must not integrate or publish a task")
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.dispatch_task_followup(run, key)
+        activation = workflow.store.get(rid, key + "/plan-activation")
+        plan = parse_plan(workflow.store.get(rid, "plan"))
+        task = plan.tasks[0]
+        commit = await workflow._task(rid, task, activation["journal"]["candidate_commit"], plan,
+            {"specification": workflow.store.get(rid, "clarify"), "design": workflow.store.get(rid, "design")})
+        work = Path(activation["journal"]["integration"])
+        before = git(work, "rev-parse", "HEAD")
+        done = workflow.store.get(rid, "develop/done")
+        if drift:
+            with pytest.raises(StateConflict):
+                owner.prepare_task_handoff(rid, key, task)
+            assert workflow.store.get(rid, key + "/task-handoff/T1/intent") is None
+            assert workflow.store.get(rid, "rounds/T1") == retained["changed"]
+        else:
+            pointer = owner.prepare_task_handoff(rid, key, task)
+            assert owner.prepare_task_handoff(rid, key, task) == pointer == retained["pointer"]
+            assert retained["body"]["commit"] == commit and retained["body"]["before"]["head"] == before
+            assert workflow.store.task_origin_state(rid) == retained["budget"]
+        assert git(work, "rev-parse", "HEAD") == before
+        assert workflow.store.get(rid, "develop/done") == done
+        assert workflow.store.get(rid, key + "/task-handoff/T1") is None
+        assert calls == retained["calls"] and len(writes) == len(reviews) == 1
+        raise asyncio.CancelledError("Exact ordinary handoff intent only; no Git integration or done publication yet")
+    monkeypatch.setattr(workflow.artifacts, "put", before_reservation)
+    monkeypatch.setattr(workflow.workspaces, "integrate", no_git)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_design_task_ordinary_git_handoff_publishes_done_without_completed_work(tmp_path, monkeypatch):
+    from auto_agents_2.models import parse_plan
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    integrate, merges = workflow.workspaces.integrate, []
+    def actual_merge(work, commit):
+        result = integrate(work, commit)
+        merges.append((str(work), commit, git(work, "rev-parse", "HEAD")))
+        return result
+    async def forbidden(*args, **kwargs):
+        pytest.fail("A completed task handoff must not run another environment/check/review/author")
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.dispatch_task_followup(run, key)
+        activation = workflow.store.get(rid, key + "/plan-activation")
+        plan = parse_plan(workflow.store.get(rid, "plan"))
+        task = plan.tasks[0]
+        commit = await workflow._task(rid, task, activation["journal"]["candidate_commit"], plan,
+            {"specification": workflow.store.get(rid, "clarify"), "design": workflow.store.get(rid, "design")})
+        before_calls, budget = list(calls), workflow.store.task_origin_state(rid)
+        source = workflow.store.get(rid, "develop/task/T1")
+        user_head = git(workflow.project, "rev-parse", "HEAD")
+        monkeypatch.setattr(workflow.workspaces, "integrate", actual_merge)
+        monkeypatch.setattr(workflow, "_candidate_environment", forbidden)
+        monkeypatch.setattr(workflow, "_checks", forbidden)
+        monkeypatch.setattr(workflow.agent, "invoke", forbidden)
+        result = owner.integrate_task(rid, key, task)
+        work = Path(activation["journal"]["integration"])
+        assert len(merges) == 1 and merges[0][1] == commit and result["head"] == merges[0][2]
+        git(work, "merge-base", "--is-ancestor", commit, "HEAD")
+        record = workflow.store.get(rid, key + "/task-handoff/T1")
+        assert record["phase"] == "completed" and record["after"] == result
+        assert workflow.store.get(rid, "develop/done") == ["T1"]
+        owner.require_current(rid, key)
+        assert owner.integrate_task(rid, key, task) == result and len(merges) == 1
+        assert git(workflow.project, "rev-parse", "HEAD") == user_head
+        assert workflow.store.get(rid, "develop/task/T1") == source
+        assert workflow.store.task_origin_state(rid) == budget and calls == before_calls
+        assert len(writes) == len(reviews) == 1
+        raise asyncio.CancelledError("Ordinary task merge and done publication completed once; original delivery still pending")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("cut", ["git_before_store", "committed_return", "user_drift", "unknown_merge"])
+async def test_design_task_handoff_actual_git_database_boundaries(tmp_path, monkeypatch, cut):
+    from auto_agents_2 import candidate_task_handoff
+    from auto_agents_2.models import parse_plan
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    merge, handoff = workflow.workspaces.integrate, candidate_task_handoff.integrate
+    fired, merges, results, frozen = [], [], [], {}
+    def actual_merge(work, commit):
+        result = merge(work, commit)
+        merges.append(git(work, "rev-parse", "HEAD"))
+        if cut in {"git_before_store", "user_drift"} and not fired:
+            fired.append(True)
+            raise asyncio.CancelledError("Real ordinary Git merge succeeded before its Store publication")
+        return result
+    def committed(*args, **kwargs):
+        result = handoff(*args, **kwargs)
+        if cut == "committed_return" and not fired:
+            fired.append(True)
+            raise asyncio.CancelledError("Handoff and done transaction committed before consumer return")
+        return result
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Handoff recovery must consume the accepted task without repeating completed work")
+    async def run_owner(run, **kwargs):
+        if not frozen:
+            await owner.publish_design(run, key)
+            await owner.dispatch_task_followup(run, key)
+            activation = workflow.store.get(rid, key + "/plan-activation")
+            plan = parse_plan(workflow.store.get(rid, "plan"))
+            task = plan.tasks[0]
+            await workflow._task(rid, task, activation["journal"]["candidate_commit"], plan,
+                {"specification": workflow.store.get(rid, "clarify"), "design": workflow.store.get(rid, "design")})
+            owner.prepare_task_handoff(rid, key, task)
+            work = Path(activation["journal"]["integration"])
+            user_index = Path(git(workflow.project, "rev-parse", "--absolute-git-dir")) / "index"
+            frozen.update(task=task, work=work, calls=list(calls), budget=workflow.store.task_origin_state(rid),
+                consumer=workflow.store.get(rid, "develop/task/T1"), index=user_index, index_bytes=user_index.read_bytes(),
+                intent=workflow.store.get(rid, key + "/task-handoff/T1/intent"))
+            monkeypatch.setattr(workflow.workspaces, "integrate", actual_merge)
+            monkeypatch.setattr(candidate_task_handoff, "integrate", committed)
+            monkeypatch.setattr(workflow, "_candidate_environment", forbidden)
+            monkeypatch.setattr(workflow, "_checks", forbidden)
+            monkeypatch.setattr(workflow.agent, "invoke", forbidden)
+            if cut == "unknown_merge":
+                control = Path(git(work, "rev-parse", "--path-format=absolute", "--git-dir"))
+                frozen["marker"] = control / "MERGE_HEAD"
+                frozen["marker"].write_text(frozen["consumer"]["commit"] + "\n")
+        results.append(owner.integrate_task(rid, key, frozen["task"]))
+        raise asyncio.CancelledError("Exact original handoff consumed; original delivery remains pending")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    if cut == "unknown_merge":
+        with pytest.raises(StateConflict, match="unresolved Git operation"):
+            await workflow.start(run_id=rid)
+        assert frozen["marker"].read_text() == frozen["consumer"]["commit"] + "\n"
+        assert not merges and not results
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+        assert len(merges) == 1 and not results
+        record = workflow.store.get(rid, key + "/task-handoff/T1")
+        assert record["phase"] == ("completed" if cut == "committed_return" else "prepared")
+        assert workflow.store.get(rid, "develop/done") == (["T1"] if cut == "committed_return" else [])
+        if cut == "user_drift":
+            path = frozen["work"] / "calc.py"
+            changed = b"Preserve user bytes after actual task merge\n"
+            path.write_bytes(changed)
+            with pytest.raises(StateConflict):
+                await workflow.start(run_id=rid)
+            assert path.read_bytes() == changed and not results
+            assert workflow.store.get(rid, key + "/task-handoff/T1") == record
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await workflow.start(run_id=rid)
+            assert len(results) == 1 and results[0]["head"] == merges[0]
+            assert workflow.store.get(rid, "develop/done") == ["T1"]
+            owner.require_current(rid, key)
+        assert len(merges) == 1
+    assert workflow.store.get(rid, key + "/task-handoff/T1/intent") == frozen["intent"]
+    assert frozen["index"].read_bytes() == frozen["index_bytes"]
+    assert workflow.store.get(rid, "develop/task/T1") == frozen["consumer"]
+    assert workflow.store.task_origin_state(rid) == frozen["budget"]
+    assert calls == frozen["calls"] and len(writes) == len(reviews) == 1
+
+
+@pytest.mark.parametrize("damage", ["missing", "moved", "after_git", "completed", "coherent_input"])
+async def test_design_task_handoff_consumes_original_private_git_proof_without_reconstruction(tmp_path, monkeypatch, damage):
+    from auto_agents_2.candidate_workspace import CandidateRef
+    from auto_agents_2.models import parse_plan
+    from auto_agents_2.workspace import CandidateGit, git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    merge, merges = workflow.workspaces.integrate, []
+    frozen = {}
+    def actual_merge(work, commit):
+        result = merge(work, commit)
+        merges.append(git(work, "rev-parse", "HEAD"))
+        if damage == "after_git":
+            git(workflow.project, "update-ref", "-d", frozen["intent"]["ref"])
+        return result
+    def no_reconstruction(*args, **kwargs):
+        pytest.fail("Private proof loss must not build/commit/accept another Git candidate")
+    async def no_work(*args, **kwargs):
+        pytest.fail("Private Git consumption cannot repeat completed formal/provider work")
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.dispatch_task_followup(run, key)
+        activation = workflow.store.get(rid, key + "/plan-activation")
+        plan = parse_plan(workflow.store.get(rid, "plan"))
+        task = plan.tasks[0]
+        await workflow._task(rid, task, activation["journal"]["candidate_commit"], plan,
+            {"specification": workflow.store.get(rid, "clarify"), "design": workflow.store.get(rid, "design")})
+        consumer = workflow.store.get(rid, "develop/task/T1")
+        ref = CandidateRef.model_validate(consumer["candidate"])
+        data = workflow.authoring.candidates.record(ref)
+        frozen.update(intent=copy.deepcopy(data["commit_intent"]), terminal=workflow.store.get(rid, key + "/task-terminal/T1"))
+        before_calls, budget = list(calls), workflow.store.task_origin_state(rid)
+        index = Path(git(workflow.project, "rev-parse", "--absolute-git-dir")) / "index"
+        index_bytes = index.read_bytes()
+        monkeypatch.setattr(workflow.workspaces, "integrate", actual_merge)
+        monkeypatch.setattr(workflow, "_candidate_environment", no_work)
+        monkeypatch.setattr(workflow, "_checks", no_work)
+        monkeypatch.setattr(workflow.agent, "invoke", no_work)
+        if damage == "completed":
+            owner.integrate_task(rid, key, task)
+            git(workflow.project, "update-ref", "-d", frozen["intent"]["ref"])
+        elif damage == "coherent_input":
+            # Deliberately construct attacker-coherent mutable Git/journal input
+            # in a separate private index; production validation never does this.
+            control = workflow.store.root / "candidate-control/fault-input"
+            control.mkdir()
+            fault = CandidateGit(workflow.project, Path(ref.source), control)
+            blob = fault.run("hash-object", "-w", "--stdin", raw=b"unaccepted controller-only entry\n").decode().strip()
+            fault.run("read-tree", data["commit"])
+            fault.run("update-index", "--add", "--cacheinfo", "100644", blob, "unexpected.txt")
+            tree = fault.run("write-tree").decode().strip()
+            changed = copy.deepcopy(data)
+            changed["baseline"]["inherited"]["unexpected.txt"] = {"mode": "100644", "kind": "blob", "oid": blob}
+            changed["commit_intent"]["tree"] = tree
+            intent = changed["commit_intent"]
+            commit = git(workflow.project, "-c", "user.name=aa2", "-c", "user.email=aa2@localhost", "commit-tree", tree,
+                "-p", intent["parents"][0], input=intent["message"],
+                env={"GIT_AUTHOR_DATE": intent["date"], "GIT_COMMITTER_DATE": intent["date"]})
+            changed["commit"] = commit
+            git(workflow.project, "update-ref", intent["ref"], commit, data["commit"])
+            consumer = {**consumer, "commit": commit}
+            workflow.store.checkpoints(rid, {"workspace-candidate/" + ref.id: changed, "develop/task/T1": consumer})
+            frozen["changed"] = changed
+        elif damage in {"missing", "moved"}:
+            if damage == "missing":
+                git(workflow.project, "update-ref", "-d", frozen["intent"]["ref"])
+            else:
+                git(workflow.project, "update-ref", frozen["intent"]["ref"], frozen["intent"]["parents"][0], data["commit"])
+        done = workflow.store.get(rid, "develop/done")
+        prior = workflow.store.get(rid, key + "/task-handoff/T1")
+        monkeypatch.setattr(workflow.workspaces, "accept_candidate", no_reconstruction)
+        monkeypatch.setattr(CandidateGit, "build_tree", no_reconstruction)
+        monkeypatch.setattr(CandidateGit, "commit", no_reconstruction)
+        with pytest.raises(StateConflict):
+            owner.integrate_task(rid, key, task)
+        record = workflow.store.get(rid, key + "/task-handoff/T1")
+        if damage == "after_git":
+            assert len(merges) == 1 and record["phase"] == "prepared" and workflow.store.get(rid, "develop/done") == []
+        else:
+            assert len(merges) == (1 if damage == "completed" else 0) and record == prior
+            assert workflow.store.get(rid, "develop/done") == done
+        if damage == "coherent_input":
+            assert workflow.authoring.candidates.record(ref) == frozen["changed"]
+            assert workflow.store.get(rid, "develop/task/T1") == consumer
+        assert workflow.store.get(rid, key + "/task-terminal/T1") == frozen["terminal"]
+        assert workflow.store.task_origin_state(rid) == budget and calls == before_calls
+        assert index.read_bytes() == index_bytes and len(writes) == len(reviews) == 1
+        raise asyncio.CancelledError("Original private proof required; no Git/consumer reconstruction or new acceptance")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("boundary", ["normal", "git_before_store", "substitute_checkout"])
+async def test_normal_develop_consumes_design_task_handoff_and_reconciles_before_base_split(tmp_path, monkeypatch, boundary):
+    from auto_agents_2.models import parse_plan
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    merge, merges, frozen, results = workflow.workspaces.integrate, [], {}, []
+    def actual_merge(work, commit):
+        result = merge(work, commit)
+        merges.append(git(work, "rev-parse", "HEAD"))
+        if boundary == "git_before_store" and len(merges) == 1:
+            raise asyncio.CancelledError("Normal develop's real Git merge completed before Store/done")
+        return result
+    async def no_work(*args, **kwargs):
+        pytest.fail("Normal develop must consume completed inspection evidence without formal/provider replay")
+    async def run_owner(run, **kwargs):
+        if not frozen:
+            await owner.publish_design(run, key)
+            await owner.dispatch_task_followup(run, key)
+            activation = workflow.store.get(rid, key + "/plan-activation")
+            plan = parse_plan(workflow.store.get(rid, "plan"))
+            context = {"specification": workflow.store.get(rid, "clarify"), "design": workflow.store.get(rid, "design")}
+            await workflow._task(rid, plan.tasks[0], activation["journal"]["candidate_commit"], plan, context)
+            work = Path(activation["journal"]["integration"])
+            frozen.update(work=work, plan=plan, context=context, base=activation["journal"]["candidate_commit"],
+                consumer=workflow.store.get(rid, "develop/task/T1"), calls=list(calls), budget=workflow.store.task_origin_state(rid))
+            monkeypatch.setattr(workflow, "_candidate_environment", no_work)
+            monkeypatch.setattr(workflow, "_checks", no_work)
+            monkeypatch.setattr(workflow.agent, "invoke", no_work)
+            monkeypatch.setattr(workflow.workspaces, "integrate", actual_merge)
+        work = frozen["work"]
+        if boundary == "substitute_checkout":
+            other = workflow.workspaces.allocate(rid, "same-tree-other-integration", frozen["base"])
+            assert git(other, "rev-parse", "HEAD") == git(work, "rev-parse", "HEAD")
+            with pytest.raises(StateConflict, match="exact plan/integration"):
+                await workflow._develop(rid, other, frozen["plan"], frozen["context"])
+            assert not merges and workflow.store.get(rid, "develop/done") == []
+            assert workflow.store.get(rid, key + "/task-handoff/T1") is None
+        else:
+            await workflow._develop(rid, work, frozen["plan"], frozen["context"])
+            assert workflow.store.get(rid, "develop/done") == ["T1"]
+            assert workflow.store.get(rid, key + "/task-handoff/T1")["phase"] == "completed"
+            owner.require_current(rid, key)
+        results.append(True)
+        raise asyncio.CancelledError("Normal develop handoff boundary reached; final delivery still pending")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    if boundary == "git_before_store":
+        assert len(merges) == 1 and not results
+        assert workflow.store.get(rid, "develop/done") == []
+        assert workflow.store.get(rid, key + "/task-handoff/T1")["phase"] == "prepared"
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    assert results == [True] and len(merges) == (0 if boundary == "substitute_checkout" else 1)
+    assert workflow.store.get(rid, "develop/task/T1") == frozen["consumer"]
+    assert workflow.store.task_origin_state(rid) == frozen["budget"] and calls == frozen["calls"]
+    assert len(writes) == len(reviews) == 1
+
+
+@pytest.mark.parametrize("drift", ["user_bytes", "done", "local_extensions"])
+async def test_normal_develop_tail_consumes_published_done_without_staging_user_state(tmp_path, monkeypatch, drift):
+    import sys
+
+    from auto_agents_2.models import parse_plan
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    integrate_task, frozen = DeliveryDesignReentry.integrate_task, {}
+    def after_integrator(service, run, operation, task):
+        result = integrate_task(service, run, operation, task)
+        if service.store is workflow.store and not frozen.get("fired"):
+            frozen.update(fired=True, scene=result, head=git(frozen["work"], "rev-parse", "HEAD"),
+                done=workflow.store.get(rid, "develop/done"), calls=list(calls))
+            if drift == "user_bytes":
+                frozen["user_path"] = frozen["work"] / "calc.py"
+                frozen["user_path"].write_bytes(b"Preserve bytes changed after accepted integrator return\n")
+            elif drift == "done":
+                frozen["changed_done"] = ["T1", "KEEP-NEWER-DONE"]
+                workflow.store.checkpoint(rid, "develop/done", frozen["changed_done"])
+            else:
+                marker = tmp_path / "UNEXPECTED-DEVELOP-TAIL-EXECUTION"
+                hooks = tmp_path / "tail-hooks"
+                hooks.mkdir()
+                script = f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(marker)!r}).write_text('unexpected execution')\nraise SystemExit(77)\n"
+                for name in ("reference-transaction", "pre-commit", "post-commit", "post-index-change"):
+                    (hooks / name).write_text(script)
+                    (hooks / name).chmod(0o755)
+                monitor = tmp_path / "tail-fsmonitor"
+                monitor.write_text(script)
+                monitor.chmod(0o755)
+                git(workflow.project, "config", "--local", "core.fsmonitor", str(monitor))
+                git(workflow.project, "config", "--local", "core.hooksPath", str(hooks))
+                frozen.update(marker=marker, git_config=(workflow.project / ".git/config").read_bytes())
+        return result
+    def no_checkpoint(*args, **kwargs):
+        pytest.fail("This accepted task tail must never add/diff/commit the current working files")
+    async def no_work(*args, **kwargs):
+        pytest.fail("Completed task tail cannot dispatch formal/provider work")
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.dispatch_task_followup(run, key)
+        activation = workflow.store.get(rid, key + "/plan-activation")
+        plan = parse_plan(workflow.store.get(rid, "plan"))
+        context = {"specification": workflow.store.get(rid, "clarify"), "design": workflow.store.get(rid, "design")}
+        await workflow._task(rid, plan.tasks[0], activation["journal"]["candidate_commit"], plan, context)
+        work = Path(activation["journal"]["integration"])
+        frozen.update(work=work, budget=workflow.store.task_origin_state(rid), consumer=workflow.store.get(rid, "develop/task/T1"))
+        monkeypatch.setattr(DeliveryDesignReentry, "integrate_task", after_integrator)
+        monkeypatch.setattr(workflow.workspaces, "checkpoint", no_checkpoint)
+        monkeypatch.setattr(workflow, "_candidate_environment", no_work)
+        monkeypatch.setattr(workflow, "_checks", no_work)
+        monkeypatch.setattr(workflow.agent, "invoke", no_work)
+        if drift == "local_extensions":
+            await workflow._develop(rid, work, plan, context)
+            anchor = workflow.store.get(rid, key + "/task-integration-anchor")
+            assert anchor["commit"] == frozen["head"]
+            assert git(workflow.project, "for-each-ref", "--format=%(objectname)", anchor["ref"]) == frozen["head"]
+            assert not frozen["marker"].exists()
+            assert (workflow.project / ".git/config").read_bytes() == frozen["git_config"]
+            owner.require_current(rid, key)
+            assert workflow.store.get(rid, "develop/done") == ["T1"]
+        else:
+            with pytest.raises(StateConflict):
+                await workflow._develop(rid, work, plan, context)
+            assert workflow.store.get(rid, key + "/task-integration-anchor/input") is None
+            assert workflow.store.get(rid, key + "/task-integration-anchor") is None
+            if drift == "user_bytes":
+                assert frozen["user_path"].read_bytes() == b"Preserve bytes changed after accepted integrator return\n"
+                assert workflow.store.get(rid, "develop/done") == frozen["done"]
+            else:
+                assert workflow.store.get(rid, "develop/done") == frozen["changed_done"]
+        assert git(work, "rev-parse", "HEAD") == frozen["head"]
+        assert workflow.store.get(rid, "develop/task/T1") == frozen["consumer"]
+        assert workflow.store.task_origin_state(rid) == frozen["budget"] and calls == frozen["calls"]
+        assert len(writes) == len(reviews) == 1
+        raise asyncio.CancelledError("Normal develop tail preserves drift and only anchors verified existing HEAD")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("cut", ["delete_ref", "git_before_store"])
+async def test_normal_develop_anchor_requires_exact_ref_at_publication_and_reconciles_without_write(tmp_path, monkeypatch, cut):
+    from auto_agents_2.models import parse_plan
+    from auto_agents_2.workspace import CandidateGit, git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    native, updates, frozen, results = CandidateGit.run, [], {}, []
+    anchor_prefix = f"refs/aa2/{rid}/design-reentry/"
+    def after_update(controller, *args, **kwargs):
+        selected = args and args[0] == "update-ref" and len(args) > 1 and args[1].startswith(anchor_prefix)
+        if selected and updates:
+            pytest.fail("Known successful anchor update must reconcile without repeating Git")
+        result = native(controller, *args, **kwargs)
+        if selected:
+            updates.append((args[1], args[2]))
+            if cut == "delete_ref":
+                git(workflow.project, "-c", "core.hooksPath=/dev/null", "update-ref", "-d", args[1])
+            else:
+                raise asyncio.CancelledError("Actual constrained anchor update succeeded before completion transaction")
+        return result
+    async def no_work(*args, **kwargs):
+        pytest.fail("Anchor reconciliation cannot replay formal/provider work")
+    async def run_owner(run, **kwargs):
+        if not frozen:
+            await owner.publish_design(run, key)
+            await owner.dispatch_task_followup(run, key)
+            activation = workflow.store.get(rid, key + "/plan-activation")
+            plan = parse_plan(workflow.store.get(rid, "plan"))
+            context = {"specification": workflow.store.get(rid, "clarify"), "design": workflow.store.get(rid, "design")}
+            await workflow._task(rid, plan.tasks[0], activation["journal"]["candidate_commit"], plan, context)
+            scene = owner.integrate_task(rid, key, plan.tasks[0])
+            frozen.update(plan=plan, context=context, scene=scene, calls=list(calls), budget=workflow.store.task_origin_state(rid),
+                consumer=workflow.store.get(rid, "develop/task/T1"))
+            monkeypatch.setattr(CandidateGit, "run", after_update)
+            monkeypatch.setattr(workflow, "_candidate_environment", no_work)
+            monkeypatch.setattr(workflow, "_checks", no_work)
+            monkeypatch.setattr(workflow.agent, "invoke", no_work)
+        await workflow._develop(rid, Path(frozen["scene"]["path"]), frozen["plan"], frozen["context"])
+        results.append(True)
+        raise asyncio.CancelledError("Normal develop reconciled the exact accepted anchor")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict if cut == "delete_ref" else asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(updates) == 1 and not results
+    name = key + "/task-integration-anchor"
+    pointer = workflow.store.get(rid, name + "/input")
+    assert pointer and workflow.store.get(rid, name) is None
+    actual = git(workflow.project, "for-each-ref", "--format=%(objectname)", updates[0][0])
+    if cut == "delete_ref":
+        assert actual == ""
+    else:
+        assert actual == frozen["scene"]["head"]
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+        assert results == [True] and len(updates) == 1
+        assert workflow.store.get(rid, name) == {"version": 1, "input": pointer, "ref": updates[0][0], "commit": updates[0][1]}
+        owner.require_current(rid, key)
+    assert workflow.store.get(rid, name + "/input") == pointer
+    assert workflow.store.get(rid, "develop/done") == ["T1"]
+    assert workflow.store.get(rid, "develop/task/T1") == frozen["consumer"]
+    assert workflow.store.task_origin_state(rid) == frozen["budget"] and calls == frozen["calls"]
+    assert len(writes) == len(reviews) == 1
+
+
+async def test_dispatched_design_plan_recheck_runs_entire_normal_develop_without_another_implementation(tmp_path, monkeypatch):
+    from auto_agents_2.candidate_workspace import CandidateRef, current_execution
+    from auto_agents_2.models import parse_plan
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    checks, observed = workflow._checks, []
+    async def actual_checks(*args, **kwargs):
+        binding = current_execution()
+        if binding is not None and workflow.authoring.candidates.record(binding.candidate)["spec"]["purpose"] == "task_plan_recheck":
+            observed.append(binding.candidate.model_dump())
+        return await checks(*args, **kwargs)
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.dispatch_task_followup(run, key)
+        activation = workflow.store.get(rid, key + "/plan-activation")
+        plan = parse_plan(workflow.store.get(rid, "plan"))
+        task = plan.tasks[0]
+        before = workflow.store.get(rid, "develop/task/T1")
+        assert before["phase"] == "reverify" and not before.get("plan_recheck") and not before.get("commit")
+        budget = workflow.store.task_origin_state(rid)
+        implementations = sum(stage == "implement" for stage, _ in calls)
+        await workflow._develop(rid, Path(activation["journal"]["integration"]), plan,
+            {"specification": workflow.store.get(rid, "clarify"), "design": workflow.store.get(rid, "design")})
+        saved = workflow.store.get(rid, "develop/task/T1")
+        ref = CandidateRef.model_validate(saved["candidate"])
+        assert observed == [ref.model_dump()]
+        assert saved["phase"] == "accepted" and saved["review"]["approved"]
+        assert all(row["exit_code"] == row["process_exit_code"] == 0 for row in saved["checks"])
+        assert not workflow.authoring.candidates.record(ref).get("writer")
+        assert workflow.store.get(rid, "develop/done") == ["T1"]
+        assert workflow.store.get(rid, key + "/task-handoff/T1")["phase"] == "completed"
+        assert workflow.store.get(rid, key + "/task-integration-anchor")["commit"]
+        assert workflow.store.get(rid, "rounds/" + task.origin_id)["round"] == budget["budgets"][task.origin_id]["round"] == 1
+        assert sum(stage == "implement" for stage, _ in calls) == implementations
+        assert len(writes) == len(reviews) == 1
+        owner.require_current(rid, key)
+        raise asyncio.CancelledError("Actual dispatched task recheck/develop/gates/handoff complete; final delivery still pending")
+    monkeypatch.setattr(workflow, "_checks", actual_checks)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)

@@ -1683,9 +1683,9 @@ admits sibling budget advancement only through this owner's verified sibling
 progress producers, preserving all other budget comparisons and implementation
 rounds.
 
-These are bounded task-inspection contracts. Task source integration and its
-restart handoff, retained-task continuity, repair successors, new final
-validation and adoption into the original delivery journal remain incomplete.
+These are bounded task-inspection contracts. Multi-task baseline integration,
+retained-task continuity, repair successors, new final validation and adoption
+into the original delivery journal remain incomplete.
 Offline fixture results do not qualify a native provider or relax human approval.
 
 Typed initialization-owner discovery follows only complete contiguous controller
@@ -1694,3 +1694,33 @@ the consumer's old reference or raw wire, and generic old-reference reads remain
 strict. The environment owner alone reconciles that consumer after verifying the
 completed environment, exact plan and final seal; started or mismatched results
 remain blocked without another generator, installation or check.
+
+
+A completed design-plan inspection now enters the ordinary task Git handoff.
+Its immutable intent retains the original complete integration scene, accepted
+commit and expected membership/modes. The existing merge journal reconciles a
+known Git postimage without reconstructing the preimage from a newer HEAD.
+Before and after Git, consumers revalidate actual checks/review/progress and the
+full private tree, checkout bytes, fixed commit object and exact private ref.
+Missing proof is refused read-only; acceptance or commits are never rebuilt.
+
+Controlled private merges require an owned detached checkout, reject configured
+executable merge/filter extensions, and suppress hooks, fsmonitor, signing,
+automatic maintenance, autostash and rerere for that command only. Persistent Git
+settings and provider skills/plugins are unchanged. A known ended failure with
+its exact complete before-image and no unresolved Git state can retry the same
+fixed intent; its exact authorized after-image is reconciled without another
+merge. Pending merge/index state and other after-images remain blocked.
+
+Normal development reconciles retained handoffs before selecting its current
+base. The strict handoff publishes done atomically; this owner consumes that
+postimage instead of rewriting a stale local set. Its batch tail never stages or
+commits current files. A separate owner-private retention ref anchors only the
+verified existing HEAD through the existing confined Git update path. The empty
+initial ref, immutable intent, exact final ref and completed result are checked
+transactionally, including Git-before-database recovery. Original integration
+refs are retained, and ordinary non-owner development keeps its established path.
+Offline fault tests cover real Git/Store interruptions, user/done drift,
+private-ref/input corruption, local execution-extension suppression and normal
+non-owner compatibility. These are single-task continuation results; they do not
+complete retained/repair/global-final delivery or native provider qualification.

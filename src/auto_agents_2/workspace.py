@@ -28,6 +28,7 @@ PROTECTED_NAMES = {"AGENTS.md", "CLAUDE.md", "GEMINI.md", "conftest.py", "pytest
 
 _git_environment = ContextVar("git_environment", default=None)
 _manifest_observers = ContextVar("manifest_observers", default={})
+_git_read_validation = ContextVar("git_read_validation", default=None)
 
 
 @contextmanager
@@ -351,7 +352,8 @@ class CandidateGit:
         object_write = command in {'write-tree', 'commit-tree', 'merge-recursive', 'merge-index'} or command == 'hash-object' and '-w' in args
         combined_write = index_write and object_write
         quarantine = None
-        if self.readonly and (index is not None or git_dir is not None or not args or not (
+        validation = _git_read_validation.get() == (self, args)
+        if self.readonly and (index is not None or git_dir is not None or not args or not (validation or
                 args[0] in {'rev-parse', 'ls-tree', 'rev-list', 'for-each-ref', 'merge-base'}
                 or args[:2] in {('cat-file', 'blob'), ('cat-file', '-t'), ('cat-file', '-p')})):
             raise StateConflict('Read-only candidate Git observer cannot perform index or object writes')
@@ -375,7 +377,10 @@ class CandidateGit:
                 from .candidate_workspace import provider_scope
                 from .sandbox import SandboxRunner
                 private_index = Path('/tmp/aa2-controller-index')
-                variables['GIT_INDEX_FILE'] = os.devnull if self.readonly else str(private_index / selected_index.name)
+                # Attribute validation reads an empty index. An existing zero-byte
+                # /dev/null is invalid to Git; the namespace-local absent path
+                # cannot address the host's private or shared index.
+                variables['GIT_INDEX_FILE'] = ('/tmp/aa2-absent-index' if validation else os.devnull) if self.readonly else str(private_index / selected_index.name)
                 argv = ["git", "--literal-pathspecs", '--git-dir=' + str(selected_git),
                     "--work-tree=" + str(self.source), "-c", "core.hooksPath=/dev/null",
                     "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.fsmonitor=false",
@@ -587,7 +592,7 @@ class CandidateGit:
             raise StateConflict('Candidate commit object identity is invalid')
         algorithm = hashlib.sha1 if len(commit) == 40 else hashlib.sha256
         if (algorithm(b'commit ' + str(len(raw)).encode() + b'\0' + raw).hexdigest() != commit
-                or self.run('cat-file', 'commit', commit) != raw):
+                or self._validation_read('cat-file', 'commit', commit) != raw):
             raise StateConflict('Candidate commit object differs from its fixed intent')
 
     def require_checkout_bytes(self, tree, seal):
@@ -595,12 +600,22 @@ class CandidateGit:
         for path, entry in seal.entries.items():
             if entry["kind"] != "file":
                 continue
-            attributes = self.run("check-attr", "-z", "filter", "ident", "working-tree-encoding", "--", path).split(b"\0")
+            attributes = self._validation_read("check-attr", "-z", "filter", "ident", "working-tree-encoding", "--", path).split(b"\0")
             if any(attributes[i] not in {b"unspecified", b"unset"} for i in range(2, len(attributes) - 1, 3)):
                 raise PolicyViolation("Candidate checkout requires an unsupported external conversion")
-            converted = self.run("cat-file", "--filters", tree + ":" + path)
+            converted = self._validation_read("cat-file", "--filters", tree + ":" + path)
             if digest(converted) != entry["hash"]:
                 raise StateConflict("Checkout changes candidate bytes; a pre-validation derivation is required")
+
+    def _validation_read(self, *args):
+        """Exact queries for these validators, retaining readonly index/ref mounts."""
+        if not args or not (args[0] == 'check-attr' or args[:2] in {('cat-file', 'commit'), ('cat-file', '--filters')}):
+            raise StateConflict('Unsupported candidate Git validation query')
+        token = _git_read_validation.set((self, args))
+        try:
+            return self.run(*args)
+        finally:
+            _git_read_validation.reset(token)
 
     def commit(self, intent):
         if (not intent["ref"].startswith("refs/aa2/") or ".." in intent["ref"]
@@ -1083,22 +1098,47 @@ class WorkspaceManager:
         return head
 
     def integrate(self, target: Path, commit: str):
+        options = []
+        controlled = target.absolute().is_relative_to(self.root / "worktrees")
+        if controlled:
+            from types import SimpleNamespace
+
+            from .private_merge import validate_configuration
+            from .safe_files import read_regular
+            controller = CandidateGit(self.project, target, self.root / "candidate-control" / "merge-observer", readonly=True)
+            metadata = Path(git(target, "rev-parse", "--path-format=absolute", "--git-dir"))
+            if (target.absolute() != target.resolve() or not metadata.is_relative_to(controller.git_dir / "worktrees")
+                    or Path(read_regular(metadata / "gitdir", 4096).decode().strip()) != target / ".git"
+                    or read_regular(metadata / "HEAD", 4096).decode().strip() != git(target, "rev-parse", "HEAD")):
+                raise StateConflict("Controlled task merge requires its owned detached private checkout")
+            options = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                "-c", "core.untrackedCache=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                "-c", "commit.gpgsign=false", "-c", "merge.gpgsign=false", "-c", "merge.verifySignatures=false",
+                "-c", "merge.autoStash=false", "-c", "rerere.enabled=false", "-c", "merge.renormalize=false",
+                "-c", "submodule.recurse=false"]
+            def read_configuration(*args, return_status=False):
+                if not return_status or args[:2] not in {("config", "--get"), ("config", "--get-regexp")}:
+                    raise StateConflict("Controlled merge configuration adapter supports read queries only")
+                observed = subprocess.run(["git", "--literal-pathspecs", "-C", str(target), *options,
+                    "config", "--includes", *args[1:]], env=git_environment(), capture_output=True, timeout=30)
+                return observed.returncode, observed.stdout
+            validate_configuration(SimpleNamespace(run=read_configuration))
         try:
-            git(target, "merge-base", "--is-ancestor", commit, "HEAD")
+            git(target, *options, "merge-base", "--is-ancestor", commit, "HEAD")
             return
         except AA2Error:
             pass
         try:
-            git(target, "-c", "user.name=aa2", "-c", "user.email=aa2@localhost",
-                "merge", "--no-edit", "--no-ff", commit)
+            git(target, *options, "-c", "user.name=aa2", "-c", "user.email=aa2@localhost",
+                "merge", "--no-edit", "--no-ff", *(["--strategy=ort", "--no-gpg-sign", "--no-verify-signatures"] if controlled else []), commit)
         except AA2Error as exc:
-            conflicts = git(target, "diff", "--name-only", "--diff-filter=U", "-z").strip("\0")
+            conflicts = git(target, *options, "diff", "--name-only", "--diff-filter=U", "-z").strip("\0")
             try:
-                git(target, "rev-parse", "--verify", "MERGE_HEAD")
+                git(target, *options, "rev-parse", "--verify", "MERGE_HEAD")
             except AA2Error:
                 pass
             else:
-                git(target, "merge", "--abort")
+                git(target, *options, "merge", "--abort")
             if conflicts:
                 raise IntegrationConflict("Integration conflict: " + conflicts.replace("\0", ", ")) from exc
             raise

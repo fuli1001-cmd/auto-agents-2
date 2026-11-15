@@ -494,7 +494,12 @@ def require_task_binding(engine, rid, saved):
         # Follow only its already completed contiguous controller derivations;
         # the original consumer and its wire remain the environment gate's input.
         candidates = engine.authoring.candidates
-        data = candidates.record(candidates.derived_ref(ref))
+        current = candidates.store.get(ref.run, candidates._key(ref.id), {})
+        if current.get('ref') is not None and CandidateRef.model_validate(current['ref']) != ref:
+            ref = candidates.derived_ref(ref)
+        # An unchanged reference can describe an independently archived failed
+        # generator scene. Its own owner, not discovery, validates that scene.
+        data = candidates.record(ref)
         if data.get('initialization'):
             initialization = {**engine.artifacts.json(data['initialization']), 'receipt': data['initialization']}
     if initialization.get('kind') == 'legacy_report_initialization':

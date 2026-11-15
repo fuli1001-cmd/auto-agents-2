@@ -35,6 +35,8 @@ def _snapshot(engine, work, head, root):
             or observe_git(work, 'status', '--porcelain', '--untracked-files=all', '--ignored=matching')
             or any(row[0] != 'H' for row in observe_git(work, 'ls-files', '-v', '-z').split('\0') if row)):
         raise StateConflict('Task integration Git ownership, index flags or source changed')
+    if any(os.path.lexists(git_dir / name) for name in ('MERGE_HEAD', 'index.lock')):
+        raise StateConflict('Task integration has an unresolved Git operation; preserve it without replay')
     entries = git.entries(head)
     directories = {parent.as_posix() for name in entries for parent in Path(name).parents if parent != Path('.')}
     modes = {}
@@ -160,11 +162,14 @@ def verify_after(engine, record):
     return actual
 
 
-def integrate(engine, rid, task, consumer, work, before, *, observe_only=False):
-    from .candidate_generator_success import require_completed
+def integrate(engine, rid, task, consumer, work, before, *, observe_only=False, _owner=None):
     store = engine.store
-    key = consumer['generator_inspection_success'] + '/integration'
-    success = store.get(rid, consumer['generator_inspection_success'] + '/success')
+    if _owner is None:
+        from .candidate_generator_success import require_completed
+        key = consumer['generator_inspection_success'] + '/integration'
+        success = store.get(rid, consumer['generator_inspection_success'] + '/success')
+    else:
+        key, success, require_completed = _owner['key'], _owner['success'], _owner['require']
     proposal = None
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -180,12 +185,15 @@ def integrate(engine, rid, task, consumer, work, before, *, observe_only=False):
                         'before': before, 'commit': commit, 'expected_entries': entries,
                         'expected_modes': expected_modes(engine, consumer, before, entries)}
     if proposal is not None:
-        intent = engine.artifacts.put(proposal, 'candidate_task_handoff_intent')
+        reserved = store.get(rid, key + '/intent') if _owner is not None else None
+        if reserved is not None and engine.artifacts.json(reserved) != proposal:
+            raise StateConflict('Task handoff differs from its already frozen normal intent')
+        intent = reserved or engine.artifacts.put(proposal, 'candidate_task_handoff_intent')
         with store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             require_completed(engine, rid, task, consumer, transaction=db)
             if (store.checkpoint_get_db(db, rid, key) is not None
-                    or store.checkpoint_get_db(db, rid, key + '/intent') is not None
+                    or store.checkpoint_get_db(db, rid, key + '/intent') != reserved
                     or snapshot(engine, work, before['head']) != before):
                 raise StateConflict('Task handoff changed before its immutable intent reservation')
             existing = {**proposal, 'phase': 'prepared', 'intent': intent}
@@ -213,7 +221,10 @@ def integrate(engine, rid, task, consumer, work, before, *, observe_only=False):
         if store.checkpoint_get_db(db, rid, key) != existing:
             raise StateConflict('Task handoff journal changed after Git and before publication')
         completed = {**existing, 'phase': 'completed', 'after': after}
+        updates = _owner['publication'](db, existing, completed) if _owner is not None else {}
         store._put(db, rid, key, completed)
+        for name, value in updates.items():
+            store._put(db, rid, name, value)
     return after
 
 

@@ -2665,6 +2665,32 @@ class WorkflowEngine:
 
     async def _develop(self, rid, integration, plan, context):
         cfg = self.config.load()
+        from .delivery_design_reentry import (
+            DeliveryDesignReentry,
+            authority_read_snapshot,
+            current_published_plan_consumer,
+        )
+        published = current_published_plan_consumer(self, rid)
+        design_owner = DeliveryDesignReentry(self) if published is not None else None
+        design_key = published["delivery_design_reentry"] if published is not None else None
+        affected = set()
+        if design_owner is not None:
+            activation = self.store.get(rid, design_key + "/plan-activation")
+            if (integration != Path(activation["journal"]["integration"])
+                    or plan != parse_plan(self.store.get(rid, "plan"))):
+                raise StateConflict('Design-plan development lost its exact plan/integration source')
+            with authority_read_snapshot(self.store) as db:
+                _, mapping = design_owner.require_task_transition_db(db, rid, design_key)
+            affected = set(mapping["controller_impact"]["affected"])
+            # Git may have completed while develop/done was still unpublished.
+            # Reconcile that exact intent before selecting the current base.
+            reconciled = False
+            for task in plan.tasks:
+                if self.store.get(rid, design_key + "/task-handoff/" + task.id) is not None:
+                    design_owner.integrate_task(rid, design_key, task)
+                    reconciled = True
+            if reconciled:
+                design_owner.finish_task_batch(rid, design_key)
         from .task_plan_continuity import retained_record
         for task in plan.tasks:
             saved = self.store.get(rid, "develop/task/" + task.id, {})
@@ -2723,7 +2749,12 @@ class WorkflowEngine:
                             or require_completed(self, rid, task, current) != outcome):
                         raise StateConflict('Inspected task changed while awaiting its batch; do not integrate')
                 try:
-                    if task.id in inspected:
+                    if design_owner is not None and task.id in affected:
+                        current = self.store.get(rid, 'develop/task/' + task.id, {})
+                        if not current.get('plan_recheck') or current.get('commit') != outcome:
+                            raise StateConflict('Design-plan task handoff lacks its exact completed inspection')
+                        design_owner.integrate_task(rid, design_key, task)
+                    elif task.id in inspected:
                         from .candidate_task_handoff import integrate as integrate_inspected
                         integration_image = integrate_inspected(self, rid, task, current, integration, integration_image)
                     else:
@@ -2733,21 +2764,30 @@ class WorkflowEngine:
                         if integration_image is not None:
                             integration_image = integration_snapshot(self, integration, git(integration, 'rev-parse', 'HEAD'))
                 except AA2Error as exc:
-                    if task.id in inspected and isinstance(exc, StateConflict):
+                    if (task.id in inspected or design_owner is not None) and isinstance(exc, StateConflict):
                         raise
                     if incident.active():
                         raise incident.stop("integration_failure_" + type(exc).__name__) from exc
                     raise RecoveryNeeded(FailureRecord.create(kind="integration", component="workspace", origin_id=task.origin_id or task.id,
                         task_id=task.id, step="integration", obligations=task.requirement_ids,
                         evidence_refs=["develop/task/" + task.id], evidence={"error": str(exc), "commit": outcome})) from exc
-                done.add(task.id)
-                self.store.checkpoint(rid, "develop/done", sorted(done))
+                if design_owner is not None:
+                    design_owner.require_current(rid, design_key)
+                    done = set(self.store.get(rid, "develop/done", []))
+                    if task.id not in done:
+                        raise StateConflict('Task handoff did not publish its verified done consumer')
+                else:
+                    done.add(task.id)
+                    self.store.checkpoint(rid, "develop/done", sorted(done))
                 incident.integrated(task.id)
                 self.store.event(rid, "task.integrated", {"task": task.id, "done": len(done), "total": len(plan.tasks)})
                 saved_task = self.store.get(rid, f"develop/task/{task.id}", {})
                 if saved_task.get("workspace") and saved_task.get("recovery_ref"):
                     self.resources.retire_worktree(Path(saved_task["workspace"]), saved_task["recovery_ref"])
-            self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/integration", "aa2: integrated tasks")
+            if design_owner is not None:
+                design_owner.finish_task_batch(rid, design_key)
+            else:
+                self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/integration", "aa2: integrated tasks")
             if failures:
                 raise failures[0]
 

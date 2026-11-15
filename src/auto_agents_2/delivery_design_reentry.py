@@ -1246,7 +1246,158 @@ class DeliveryDesignReentry:
                                         or controls != shared_task_outcomes(self.engine, rid, updates, followup["permit"], subset)):
                                     raise StateConflict("Task terminal contains outcomes without their genuine independent terminal producers")
                             expected.update(shared_task_outcomes(self.engine, rid, updates, followup["permit"], terminal_results))
+                        handoff = self.task_handoff_state(db, rid, key)
+                        if handoff is not None:
+                            operation, record, pointer, _ = handoff
+                            expected.update({operation: record, operation + "/intent": pointer})
+                            extra.extend([operation, operation + "/intent"])
+                            if record["phase"] == "completed":
+                                expected["develop/done"] = sorted(set(expected["develop/done"]) | {operation.rsplit("/", 1)[1]})
+                            for name in (key + "/task-integration-anchor/input", key + "/task-integration-anchor"):
+                                expected[name] = self.store.checkpoint_get_db(db, rid, name)
+                                extra.append(name)
         return expected, extra
+
+    def task_handoff_state(self, db, rid, key):
+        """Validate one ordinary merge episode from its independent fixed intent."""
+        from .candidate_task_handoff import expected_entries, expected_modes, snapshot, verify_after
+        mapping = self.store.checkpoint_get_db(db, rid, key + "/task-transition")
+        if mapping is None:
+            return None
+        targets = self.require_publication_artifact(mapping)["controller_impact"]["affected"]
+        active = [(key + "/task-handoff/" + task, self.store.checkpoint_get_db(db, rid, key + "/task-handoff/" + task))
+                  for task in targets]
+        active = [(operation, record) for operation, record in active if record is not None]
+        if not active:
+            return None
+        if len(active) != 1:
+            raise StateConflict("Serial task handoff chaining requires its additional baseline continuation")
+        operation, record = active[0]
+        pointer = self.store.checkpoint_get_db(db, rid, operation + "/intent")
+        body = self.require_publication_artifact(pointer)
+        task_id = operation.rsplit("/", 1)[1]
+        terminal = self.store.checkpoint_get_db(db, rid, key + "/task-terminal/" + task_id)
+        activation = self.store.checkpoint_get_db(db, rid, key + "/plan-activation")
+        consumer = self.store.checkpoint_get_db(db, rid, "develop/task/" + task_id)
+        work = Path(activation["journal"]["integration"])
+        before = body.get("before", {})
+        if (not terminal or body.get("version") != 1 or body.get("success") != digest(terminal)
+                or body.get("consumer") != terminal["updates"].get("develop/task/" + task_id)
+                or body.get("consumer") != consumer or body.get("commit") != terminal["candidate"]["commit"]
+                or before.get("path") != str(work) or before.get("head") != activation["journal"]["candidate_commit"]
+                or record.get("intent") != pointer or record.get("phase") not in {"prepared", "completed"}
+                or {name: value for name, value in record.items() if name not in {"intent", "phase", "after"}} != body
+                or record["phase"] == "prepared" and "after" in record):
+            raise StateConflict("Task handoff lost its original terminal/source/intent binding")
+        if (body["expected_entries"] != expected_entries(self.engine, work, before, body["commit"], consumer["base"])
+                or body["expected_modes"] != expected_modes(self.engine, consumer, before, body["expected_entries"])):
+            raise StateConflict("Task handoff changed its accepted membership or mode postimage")
+        from .models import TaskSpec
+        episode = self.store.checkpoint_get_db(db, rid, consumer["plan_recheck"])
+        self.require_task_commit(TaskSpec.model_validate(episode["task"]), consumer)
+        if record["phase"] == "prepared" and git(work, "rev-parse", "HEAD") == before["head"]:
+            scene = snapshot(self.engine, work, before["head"])
+            if scene != before:
+                raise StateConflict("Task integration no longer matches its complete frozen preimage")
+        else:
+            scene = verify_after(self.engine, record)
+        self.require_task_anchor(db, rid, key, record, scene)
+        return operation, record, pointer, scene
+
+    def require_task_anchor(self, db, rid, key, handoff, scene):
+        from .workspace import CandidateGit
+        name = key + "/task-integration-anchor"
+        pointer = self.store.checkpoint_get_db(db, rid, name + "/input")
+        completed = self.store.checkpoint_get_db(db, rid, name)
+        if pointer is None:
+            if completed is not None:
+                raise StateConflict("Task integration anchor lost its immutable input")
+            return None
+        body = self.require_publication_artifact(pointer)
+        expected = {"version": 1, "handoff": digest(handoff), "scene": scene,
+            "ref": f"refs/aa2/{rid}/design-reentry/{key.rsplit('/', 1)[1]}/integration",
+            "commit": scene["head"], "before": ""}
+        if handoff["phase"] != "completed" or body != expected:
+            raise StateConflict("Task integration anchor changed its fixed accepted source")
+        reader = CandidateGit(self.engine.project, Path(scene["path"]), self.store.root / "candidate-control/anchor-reader", readonly=True)
+        actual = reader.run("for-each-ref", "--format=%(objectname)", body["ref"]).decode().strip()
+        result = {"version": 1, "input": pointer, "ref": body["ref"], "commit": body["commit"]}
+        if actual not in ({body["commit"]} if completed is not None else {"", body["commit"]}) or completed not in (None, result):
+            raise StateConflict("Task integration anchor has no exact original Git postimage")
+        return body
+
+    def finish_task_batch(self, rid, key):
+        """Retain the accepted HEAD; never stage or commit the current files."""
+        from .workspace import CandidateGit
+        name = key + "/task-integration-anchor"
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.require_current_db(db, rid, key)
+            state = self.task_handoff_state(db, rid, key)
+            if state is None or state[1]["phase"] != "completed":
+                raise StateConflict("Task batch has no completed accepted integration scene")
+            _, handoff, _, scene = state
+            body = {"version": 1, "handoff": digest(handoff), "scene": scene,
+                "ref": f"refs/aa2/{rid}/design-reentry/{key.rsplit('/', 1)[1]}/integration",
+                "commit": scene["head"], "before": ""}
+            pointer = self.store.checkpoint_get_db(db, rid, name + "/input")
+        if pointer is None:
+            pointer = self.artifacts.put(body, "accepted_task_integration_anchor")
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.require_current_db(db, rid, key)
+                if self.task_handoff_state(db, rid, key) != state or self.store.checkpoint_get_db(db, rid, name + "/input") is not None:
+                    raise StateConflict("Task batch source changed before anchor reservation")
+                reader = CandidateGit(self.engine.project, Path(scene["path"]), self.store.root / "candidate-control/anchor-reader", readonly=True)
+                if reader.run("for-each-ref", "--format=%(objectname)", body["ref"]).strip():
+                    raise StateConflict("An unowned task integration anchor already exists")
+                if self.require_publication_artifact(pointer) != body:
+                    raise StateConflict("Task integration anchor artifact changed")
+                self.store._put(db, rid, name + "/input", pointer)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.require_current_db(db, rid, key)
+            if self.require_task_anchor(db, rid, key, handoff, scene) != body:
+                raise StateConflict("Task batch changed its accepted anchor input")
+            ref = CandidateRef.model_validate(handoff["consumer"]["candidate"])
+            controller = CandidateGit(self.engine.project, Path(scene["path"]), self.store.root / "candidate-control" / rid / ref.id)
+            actual = controller.run("for-each-ref", "--format=%(objectname)", body["ref"]).decode().strip()
+            if not actual:
+                controller.run("update-ref", body["ref"], body["commit"], "0" * len(body["commit"]))
+            self.require_current_db(db, rid, key)
+            if self.store.checkpoint_get_db(db, rid, name + "/input") != pointer:
+                raise StateConflict("Task batch anchor producer changed after Git")
+            self.require_task_anchor(db, rid, key, handoff, scene)
+            if controller.run("for-each-ref", "--format=%(objectname)", body["ref"]).decode().strip() != body["commit"]:
+                raise StateConflict("Task integration anchor disappeared before completion publication")
+            result = {"version": 1, "input": pointer, "ref": body["ref"], "commit": body["commit"]}
+            self.store._put(db, rid, name, result)
+        return result
+
+    def require_task_commit(self, task, consumer):
+        """Consume the original complete private commit proof without Git writes."""
+        from .workspace import CandidateGit
+        ref = CandidateRef.model_validate(consumer["candidate"])
+        data = self.candidates.record(ref)
+        baseline = self.require_publication_artifact(ref.baseline)
+        intent = data.get("commit_intent", {})
+        if (data.get("baseline") != baseline or data.get("commit") != consumer.get("commit")
+                or set(intent) != {"version", "seal", "acceptance", "tree", "parents", "message", "date", "ref", "before"}
+                or intent.get("version") != 1 or intent.get("seal") != ref.seal
+                or intent.get("acceptance") != data.get("acceptance")
+                or intent.get("parents") != [baseline["commit"]] or intent.get("before") != ""
+                or intent.get("message") != f"aa2: {task.title}".rstrip("\n") + "\n"
+                or intent.get("ref") != f"refs/aa2/{ref.run}/candidates/{ref.id}"):
+            raise StateConflict("Task handoff lost its original fixed private commit input")
+        controller = CandidateGit(self.engine.project, Path(ref.source),
+            self.store.root / "candidate-control" / ref.run / ref.id, readonly=True)
+        seal = self.candidates.verify_seal(ref, ref.seal)
+        controller.require_tree(intent["tree"], baseline, seal, self.artifacts)
+        controller.require_checkout_bytes(intent["tree"], seal)
+        controller.require_commit(intent, consumer["commit"])
+        if controller.run("for-each-ref", "--format=%(objectname)", intent["ref"]).decode().strip() != consumer["commit"]:
+            raise StateConflict("Task handoff private ref is missing or moved")
+        return consumer["commit"]
 
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors
@@ -1264,13 +1415,19 @@ class DeliveryDesignReentry:
             intent["git_omitted_anchors"] = omitted
         return intent
 
-    def require_current_integration(self, rid, key, value, work):
+    def require_current_integration(self, rid, key, value, work, *, db=None):
         """Only the frozen design preimage or exact owned plan FF may exist."""
         from .candidate_task_handoff import snapshot
         pointer = self.store.get(rid, key + "/plan-handoff-input")
         if pointer is None:
             return self.require_handoff_scene(rid, value, work)
         self.require_design_handoff_producer(rid, value)
+        with authority_read_snapshot(self.store, db) as db:
+            task_handoff = self.task_handoff_state(db, rid, key)
+        if task_handoff is not None:
+            if task_handoff[3]["path"] != str(work):
+                raise StateConflict("Task handoff belongs to another integration directory")
+            return task_handoff[3]
         saved = self.require_publication_artifact(pointer)
         ref = CandidateRef.model_validate(saved["before"]["ref"])
         current = self.candidates.record(ref)
@@ -1300,6 +1457,93 @@ class DeliveryDesignReentry:
             if mode != expected:
                 raise StateConflict("Plan handoff mode differs from its accepted source")
         return scene
+
+    def prepare_task_handoff(self, rid, key, task):
+        """Freeze the existing ordinary task-handoff intent before any Git write."""
+        from .candidate_task_handoff import expected_entries, expected_modes, snapshot
+        from .plan_task_recheck import require_completed
+        name = "develop/task/" + task.id
+        intent_key = key + "/task-handoff/" + task.id + "/intent"
+        def inputs(db):
+            self.require_current_db(db, rid, key)
+            published = current_published_plan_consumer(self.engine, rid, db=db)
+            if not published or published.get("delivery_design_reentry") != key:
+                raise StateConflict("Task handoff requires its actual published design-plan owner")
+            terminal = self.store.checkpoint_get_db(db, rid, key + "/task-terminal/" + task.id)
+            progress = self.store.checkpoint_get_db(db, rid, key + "/task-progress/" + task.id)
+            consumer = self.store.checkpoint_get_db(db, rid, name)
+            if (not terminal or not progress or progress.get("terminal") != digest(terminal)
+                    or terminal["updates"].get(name) != consumer):
+                raise StateConflict("Task handoff lacks its completed terminal and actual progress producer")
+            ref = CandidateRef.model_validate(consumer["candidate"])
+            data = self.candidates.record(ref)
+            permit = self.store.checkpoint_get_db(db, rid, consumer["recovery_permit"])
+            require_completed(self.engine, task, consumer, ref, data, permit)
+            self.require_task_commit(task, consumer)
+            activation = self.store.checkpoint_get_db(db, rid, key + "/plan-activation")
+            work = Path(activation["journal"]["integration"])
+            before = snapshot(self.engine, work, activation["journal"]["candidate_commit"])
+            entries = expected_entries(self.engine, work, before, consumer["commit"], consumer["base"])
+            return {"version": 1, "success": digest(terminal), "consumer": consumer,
+                "before": before, "commit": consumer["commit"], "expected_entries": entries,
+                "expected_modes": expected_modes(self.engine, consumer, before, entries)}
+        with authority_read_snapshot(self.store) as db:
+            value = inputs(db)
+            retained = self.store.checkpoint_get_db(db, rid, intent_key)
+        if retained is not None:
+            if self.require_publication_artifact(retained) != value:
+                raise StateConflict("Task handoff cannot replace its original fixed source/intent")
+            return retained
+        pointer = self.artifacts.put(value, "candidate_task_handoff_intent")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if inputs(db) != value or self.store.checkpoint_get_db(db, rid, intent_key) is not None:
+                raise StateConflict("Task handoff inputs changed before its immutable reservation")
+            if self.require_publication_artifact(pointer) != value:
+                raise StateConflict("Task handoff intent object changed before reservation")
+            self.store._put(db, rid, intent_key, pointer)
+        return pointer
+
+    def integrate_task(self, rid, key, task):
+        """Consume the normal task merge journal and publish done atomically."""
+        from .candidate_task_handoff import integrate
+        from .plan_task_recheck import require_completed
+        operation = key + "/task-handoff/" + task.id
+        pointer = self.store.get(rid, operation + "/intent") or self.prepare_task_handoff(rid, key, task)
+        body = self.require_publication_artifact(pointer)
+        consumer = body["consumer"]
+        terminal = self.store.get(rid, key + "/task-terminal/" + task.id)
+        def require(engine, run, selected, saved, *, transaction):
+            if engine is not self.engine or run != rid or selected != task or saved != consumer:
+                raise StateConflict("Task merge cannot borrow another inspection owner")
+            self.require_current_db(transaction, rid, key)
+            record = self.store.checkpoint_get_db(transaction, rid, consumer["plan_recheck"])
+            if (transaction.execute("SELECT status FROM runs WHERE id=?", (rid,)).fetchone()[0] != "RUNNING"
+                    or record.get("task") != task.model_dump()
+                    or self.store.checkpoint_get_db(transaction, rid, operation + "/intent") != pointer
+                    or self.require_publication_artifact(pointer) != body
+                    or self.store.checkpoint_get_db(transaction, rid, key + "/task-terminal/" + task.id) != terminal
+                    or self.store.checkpoint_get_db(transaction, rid, "develop/task/" + task.id) != consumer):
+                raise StateConflict("Task merge lost its exact running owner/consumer/intent")
+            ref = CandidateRef.model_validate(consumer["candidate"])
+            require_completed(engine, task, consumer, ref, self.candidates.record(ref),
+                self.store.checkpoint_get_db(transaction, rid, consumer["recovery_permit"]))
+            self.require_task_commit(task, consumer)
+            progress = self.store.checkpoint_get_db(transaction, rid, key + "/task-progress/" + task.id)
+            selected_progress = task_progress_publication(engine, rid, task, consumer)
+            if not progress or selected_progress is None:
+                raise StateConflict("Task merge lost its actual completed progress evidence")
+            selected_progress[1](transaction, progress["receipt"])
+            return consumer["commit"]
+        def publication(db, before, after):
+            require(self.engine, rid, task, consumer, transaction=db)
+            if before["phase"] == "completed":
+                return {}
+            if after != {**before, "phase": "completed", "after": after["after"]}:
+                raise StateConflict("Task merge cannot publish an unrelated completion")
+            return {"develop/done": sorted(set(self.store.checkpoint_get_db(db, rid, "develop/done")) | {task.id})}
+        return integrate(self.engine, rid, task, consumer, Path(body["before"]["path"]), body["before"],
+            _owner={"key": operation, "success": terminal, "require": require, "publication": publication})
 
     async def handoff_plan_candidate(self, rid, key):
         """Normal stage FF only; task/delivery consumers still require publication."""
@@ -1923,7 +2167,7 @@ class DeliveryDesignReentry:
                 or self.artifacts.json(result["invocation"]["artifact"]) != result["review"]):
             raise StateConflict("Accepted design stage lost its original independent invocation/authority")
         self.require_publication_gate_chain(db, rid, result["gate_chain"])
-        self.require_current_integration(rid, key, value, Path(data["handoff_receipt"]["target"]))
+        self.require_current_integration(rid, key, value, Path(data["handoff_receipt"]["target"]), db=db)
         parent = CandidateRef.model_validate(value["pending"]["parent"])
         original = self.candidates.execution_state(parent)
         merged = CandidateRef.model_validate(value["pending"]["candidate"])
