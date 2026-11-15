@@ -3485,7 +3485,9 @@ class WorkflowEngine:
         from .check_production import activation_updates
         from .models import PlanMetadata
         candidates, key = self.authoring.candidates, "candidate/plan"
-        pending = self.store.get(rid, key, {})
+        from .delivery_design_reentry import current_published_plan_consumer
+        published_consumer = current_published_plan_consumer(self, rid)
+        pending = published_consumer if published_consumer is not None else self.store.get(rid, key, {})
         sources = self.authority.identity(rid)
         upstream = {k: v for k, v in sources.items() if k not in {"plan", "plan_revision/current"}}
         upstream["provider_research"] = digest(self.store.get(rid, "provider_research"))
@@ -3515,6 +3517,25 @@ class WorkflowEngine:
         data, work = candidates.record(ref), Path(ref.source)
         candidates.verify_seal(ref, ref.seal)
         if pending.get("integrated"):
+            from .candidate_workspace import AcceptanceReceipt
+            try:
+                accepted = AcceptanceReceipt.model_validate(self.artifacts.json(data["acceptance"]))
+                accepted_metadata = self.artifacts.json(accepted.metadata)
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                raise StateConflict("Integrated planner source lost its exact acceptance metadata") from exc
+            if (data["spec"]["stage"] != "plan" or data["spec"]["purpose"] not in {"initial_plan", "plan_amendment"}
+                    or accepted.candidate != ref.id or accepted.seal != ref.seal or accepted.spec_hash != digest(data["spec"])
+                    or accepted_metadata != document.model_dump()):
+                raise StateConflict("Integrated planner metadata belongs to another accepted source")
+            transition = self.artifacts.json(ref.baseline).get("contracts", {}).get("delivery_plan_reentry")
+            if transition or pending.get("delivery_design_reentry"):
+                from .delivery_design_reentry import DeliveryDesignReentry
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if (not transition or pending.get("delivery_design_reentry") != transition
+                            or self.store.checkpoint_get_db(db, rid, transition + "/plan-publication") is None):
+                        raise StateConflict("Integrated design-transition plan lacks its exact completed publication")
+                    DeliveryDesignReentry(self).require_current_db(db, rid, transition)
             if self.store.get(rid, "plan") != document.model_dump() or not self.authority.accepted(rid, "plan", document.model_dump()):
                 raise StateConflict("Accepted plan no longer matches its retained stage receipt")
             materialize_plan(self.store, rid, integration, document)

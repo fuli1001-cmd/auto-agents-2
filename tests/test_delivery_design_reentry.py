@@ -2814,3 +2814,262 @@ async def test_completed_plan_handoff_still_requires_original_design_git_chain(t
     monkeypatch.setattr(workflow, "_execute", run_owner)
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(run_id=rid)
+
+
+async def test_design_plan_publishes_through_normal_handoff_store_and_consumes_as_current_plan(tmp_path, monkeypatch):
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        rounds = workflow.store.task_origin_state(rid)
+        published = await owner.publish_plan(run, key)
+        activation = workflow.store.get(rid, key + "/plan-activation")
+        journal = workflow.store.get(rid, activation["journal_key"])
+        pending = workflow.store.get(rid, "candidate/plan")
+        assert journal["handoff_completed"] and journal["plan"] == published
+        assert workflow.store.get(rid, "plan_revision/pending-handoff") is None
+        assert pending["metadata"] == published and pending["integrated"]
+        assert pending["delivery_design_reentry"] == key
+        assert git(Path(journal["integration"]), "rev-parse", "HEAD") == pending["commit"]
+        assert workflow.store.get(rid, key + "/plan-publication-history")["candidate_plan_wire"] is not None
+        before_calls = list(calls)
+        finish = workflow.store.finish_plan_candidate_handoff
+        def no_republication(*args, **kwargs):
+            pytest.fail("Completed normal plan publication is consumed read-only")
+        monkeypatch.setattr(workflow.store, "finish_plan_candidate_handoff", no_republication)
+        assert await owner.publish_plan(run, key) == published
+        assert await workflow._candidate_plan(rid, Path(journal["integration"]), {}, None) == published
+        monkeypatch.setattr(workflow.store, "finish_plan_candidate_handoff", finish)
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.store.task_origin_state(rid) == rounds
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        assert workflow.store.get(rid, workflow.store.get(rid, key + "/plan-permission")["permit"])["phase"] == "started"
+        raise asyncio.CancelledError("Normal plan consumers published; exact task followup authority still required")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_integrated_design_plan_cannot_replace_source_and_remove_owner_marker(tmp_path, monkeypatch):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.publish_plan(run, key)
+        pending = workflow.store.get(rid, "candidate/plan")
+        design = workflow.store.get(rid, "candidate/design")
+        # This is another real sealed/accepted source, not a fabricated receipt.
+        pending["candidate"] = design["candidate"]
+        pending.pop("delivery_design_reentry")
+        workflow.store.checkpoint(rid, "candidate/plan", pending)
+        before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+        with pytest.raises(StateConflict):
+            await workflow._candidate_plan(rid, Path(value["pending"]["integration"]), {}, None)
+        assert workflow.store.get(rid, "candidate/plan") == pending
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.store.task_origin_state(rid) == rounds
+        raise asyncio.CancelledError("Actual acceptance metadata binds integrated planning to its own source")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("drift", ["consumer", "budget", "answer"])
+async def test_design_plan_publication_refuses_before_store_transaction_drift(tmp_path, monkeypatch, drift):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    finish, retained = workflow.store.finish_plan_candidate_handoff, {}
+    def before_transaction(run, pointer, journal, candidate, **kwargs):
+        retained.update(pointer=pointer, journal=journal, candidate_plan=workflow.store.get(rid, "candidate/plan"),
+                        calls=list(calls), rounds=workflow.store.task_origin_state(rid))
+        if drift == "consumer":
+            replacement = {**retained["candidate_plan"], "concurrent": "Preserve new plan consumer"}
+            workflow.store.checkpoint(rid, "candidate/plan", replacement)
+            retained["replacement"] = replacement
+        elif drift == "budget":
+            workflow.store.update(rid, replans=47)
+        else:
+            question = workflow.store.request(rid, "design/0", "Concurrent publication answer", "fixture-source")
+            workflow.store.answer(question["id"], "Preserve submitted publication requirement")
+            retained["question"] = question["id"]
+        return finish(run, pointer, journal, candidate, **kwargs)
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.publish_plan(run, key)
+    monkeypatch.setattr(workflow.store, "finish_plan_candidate_handoff", before_transaction)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert retained
+    assert workflow.store.get(rid, key + "/plan-publication") is None
+    assert workflow.store.get(rid, key + "/plan-publication-history") is None
+    assert workflow.store.get(rid, "plan_revision/pending-handoff") == retained["pointer"]
+    assert workflow.store.get(rid, retained["pointer"]["journal"]) == retained["journal"]
+    assert workflow.store.get(rid, "candidate/plan") == retained.get("replacement", retained["candidate_plan"])
+    assert calls == retained["calls"] and len(writes) == len(reviews) == 1
+    assert workflow.store.task_origin_state(rid) == retained["rounds"]
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+    if drift == "budget":
+        assert workflow.store.run(rid)["data"]["replans"] == 47
+    elif drift == "answer":
+        assert workflow.store.question(retained["question"])["answer"] == "Preserve submitted publication requirement"
+
+
+@pytest.mark.parametrize("replacement", [None, {}])
+async def test_published_plan_missing_consumer_never_falls_back_to_initial_author(tmp_path, monkeypatch, replacement):
+    from auto_agents_2.workspace import CandidateGit
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.publish_plan(run, key)
+        producer = workflow.store.get(rid, key + "/plan-publication")
+        workflow.store.checkpoint(rid, "candidate/plan", replacement)
+        before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+        def forbidden(*args, **kwargs):
+            pytest.fail("Lost published consumer must fail before checkpoint/Git/author")
+        monkeypatch.setattr(workflow.workspaces, "checkpoint", forbidden)
+        monkeypatch.setattr(workflow.authoring, "generate", forbidden)
+        monkeypatch.setattr(CandidateGit, "run", forbidden)
+        with pytest.raises(StateConflict):
+            await workflow._candidate_plan(rid, Path(value["pending"]["integration"]), {}, None)
+        assert workflow.store.get(rid, "candidate/plan") == replacement
+        assert workflow.store.get(rid, key + "/plan-publication") == producer
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.store.task_origin_state(rid) == rounds
+        raise asyncio.CancelledError("Retained accepted-plan association prevents fallback author")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_published_plan_rejects_completed_candidate_downgrade_without_reconciliation(tmp_path, monkeypatch):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.publish_plan(run, key)
+        saved = workflow.artifacts.json(workflow.store.get(rid, key + "/plan-handoff-input"))
+        before = saved["before"]
+        modified = {**before, "handoff_intent": saved["intent"]}
+        assert modified["status"] == "COMMITTED" and "handoff_receipt" not in modified
+        workflow.store.checkpoint(rid, "workspace-candidate/" + before["ref"]["id"], modified)
+        before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+        def no_ff(*args, **kwargs):
+            pytest.fail("Published candidate cannot return to pending reconciliation")
+        monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_ff)
+        with pytest.raises(StateConflict):
+            await owner.publish_plan(run, key)
+        with pytest.raises(StateConflict):
+            await workflow._candidate_plan(rid, Path(value["pending"]["integration"]), {}, None)
+        assert workflow.store.get(rid, "workspace-candidate/" + before["ref"]["id"]) == modified
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.store.task_origin_state(rid) == rounds
+        raise asyncio.CancelledError("Completed publication requires the exact completed candidate postimage")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("selector", ["review", "protocol"])
+async def test_published_plan_review_field_removal_cannot_hide_immutable_source_owner(tmp_path, monkeypatch, selector):
+    from auto_agents_2.workspace import CandidateGit
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.publish_plan(run, key)
+        marker = workflow.store.get(rid, "authority/accepted/plan")
+        authority = workflow.store.get(rid, marker["review_key"])
+        if selector == "review":
+            authority["review"].pop("design_impact")
+            workflow.store.checkpoint(rid, marker["review_key"], authority)
+        else:
+            plan = workflow.store.get(rid, "plan")
+            plan.pop("output_protocol")
+            workflow.store.checkpoint(rid, "plan", plan)
+        workflow.store.checkpoint(rid, "candidate/plan", None)
+        before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+        def forbidden(*args, **kwargs):
+            pytest.fail("Mutable review shape cannot enable a fallback checkpoint/Git/author")
+        monkeypatch.setattr(workflow.workspaces, "checkpoint", forbidden)
+        monkeypatch.setattr(workflow.authoring, "generate", forbidden)
+        monkeypatch.setattr(CandidateGit, "run", forbidden)
+        with pytest.raises(StateConflict):
+            await workflow._candidate_plan(rid, Path(value["pending"]["integration"]), {}, None)
+        assert workflow.store.get(rid, marker["review_key"]) == authority
+        assert workflow.store.get(rid, "candidate/plan") is None
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.store.task_origin_state(rid) == rounds
+        raise asyncio.CancelledError("Document/baseline owner remains protected despite removed review fields")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_design_plan_publication_transaction_restart_never_republishes_or_ff(tmp_path, monkeypatch):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    finish, completed, results = workflow.store.finish_plan_candidate_handoff, [], []
+    def after_transaction(*args, **kwargs):
+        finish(*args, **kwargs)
+        completed.append(workflow.store.get(rid, "plan"))
+        raise asyncio.CancelledError("Normal plan publication transaction completed before coordinator return")
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        results.append(await owner.publish_plan(run, key))
+        raise asyncio.CancelledError("Normal integrated plan completion consumed read-only")
+    monkeypatch.setattr(workflow.store, "finish_plan_candidate_handoff", after_transaction)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(completed) == 1 and not results
+    assert workflow.store.get(rid, "plan_revision/pending-handoff") is None
+    before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+    def forbidden(*args, **kwargs):
+        pytest.fail("Completed normal publication cannot invoke another publication/FF/author")
+    monkeypatch.setattr(workflow.store, "finish_plan_candidate_handoff", forbidden)
+    monkeypatch.setattr(workflow.workspaces, "handoff_candidate", forbidden)
+    monkeypatch.setattr(workflow.authoring, "generate", forbidden)
+    for _ in range(2):
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    assert results == [completed[0], completed[0]]
+    assert calls == before_calls and len(writes) == len(reviews) == 1
+    assert workflow.store.task_origin_state(rid) == rounds
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+@pytest.mark.parametrize("damage", ["review_artifact", "original_wire"])
+async def test_completed_plan_publication_rejects_missing_original_objects_without_replay(tmp_path, monkeypatch, damage):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.publish_plan(run, key)
+        publication = workflow.store.get(rid, key + "/plan-publication")
+        if damage == "original_wire":
+            pointer = publication["history"]["candidate_plan_wire"]
+        else:
+            pointer = workflow.artifacts.json(workflow.store.get(rid, key + "/plan-review"))["invocation"]["artifact"]
+        path = workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]
+        path.unlink()
+        before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+        def forbidden(*args, **kwargs):
+            pytest.fail("Missing known completed production evidence cannot rerun publication/FF/author")
+        monkeypatch.setattr(workflow.store, "finish_plan_candidate_handoff", forbidden)
+        monkeypatch.setattr(workflow.workspaces, "handoff_candidate", forbidden)
+        monkeypatch.setattr(workflow.authoring, "generate", forbidden)
+        with pytest.raises(StateConflict):
+            await owner.publish_plan(run, key)
+        with pytest.raises(StateConflict):
+            await workflow._candidate_plan(rid, Path(value["pending"]["integration"]), {}, None)
+        assert not path.exists()
+        assert workflow.store.get(rid, key + "/plan-publication") == publication
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.store.task_origin_state(rid) == rounds
+        raise asyncio.CancelledError("Completed publication preserves missing original evidence and blocks reuse")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)

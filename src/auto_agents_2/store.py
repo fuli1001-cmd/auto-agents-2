@@ -145,7 +145,8 @@ class Store:
                 '/input', '/design-permission', '/design-start', '/design-git-input', '/design-git-intent',
                 '/design-handoff-input', '/design-publication', '/plan-permission', '/plan-start',
                 '/plan-input', '/plan-writer-input', '/plan-author-result', '/plan-precheck-input', '/plan-protection-input', '/plan-review',
-                '/plan-git-input', '/plan-git-intent', '/plan-activation-input', '/plan-activation', '/plan-handoff-input')):
+                '/plan-git-input', '/plan-git-intent', '/plan-activation-input', '/plan-activation', '/plan-handoff-input',
+                '/plan-publication', '/plan-publication-history')):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:
@@ -387,11 +388,13 @@ class Store:
             record_plan_activation(self, db, rid, journal, key)
             self._event(db, rid, "plan.patch_activated", {"revision": revision + 1, "affected": journal["affected"], "journal": key})
 
-    def finish_plan_candidate_handoff(self, rid, pointer, journal, candidate):
+    def finish_plan_candidate_handoff(self, rid, pointer, journal, candidate, *, publication=None):
         from .faults import StateConflict
         from .review_authority import source_identity
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if journal.get("delivery_design_reentry") and publication is None:
+                raise StateConflict("Design-transition plan publication requires its exact owner guard")
             def get(key):
                 return checkpoint_get_db(db, rid, key)
             if (get("plan_revision/pending-handoff") != pointer or get(pointer["journal"]) != journal
@@ -425,11 +428,18 @@ class Store:
             validate_failed_activation(self, db, rid, journal)
             upstream = {k: v for k, v in sources.items() if k not in {"plan", "plan_revision/current"}}
             upstream["provider_research"] = digest(get("provider_research"))
-            self._put(db, rid, "candidate/plan", {"output_protocol": "workspace-files-v1",
+            pending_plan = {"output_protocol": "workspace-files-v1",
                 "metadata": journal["plan"], "candidate": journal["candidate"], "commit": journal["candidate_commit"],
-                "integrated": True, "authority_sources": sources, "upstream_sources": upstream})
-            self._put(db, rid, pointer["journal"], {**journal, "handoff_completed": True})
-            self._put(db, rid, "plan_revision/pending-handoff", None)
+                "integrated": True, "authority_sources": sources, "upstream_sources": upstream}
+            if journal.get("delivery_design_reentry"):
+                pending_plan["delivery_design_reentry"] = journal["delivery_design_reentry"]
+            updates = {"candidate/plan": pending_plan, pointer["journal"]: {**journal, "handoff_completed": True},
+                       "plan_revision/pending-handoff": None}
+            extra = publication(db, updates) if publication is not None else {}
+            if set(extra) & set(updates):
+                raise StateConflict("Plan publication callback cannot replace normal consumer updates")
+            for name, value in {**updates, **extra}.items():
+                self._put(db, rid, name, value)
             self._event(db, rid, "plan.candidate_handoff_completed", {"journal": pointer["journal"], "commit": journal["candidate_commit"]})
 
     def _run(self, row):

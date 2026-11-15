@@ -1075,7 +1075,7 @@ class DeliveryDesignReentry:
         value = self.require_publication_artifact(result["input"])
         expected, extra = self.plan_activation_expected(db, rid, key, result)
         if (result["journal"] != {**value["journal"], "phase": "activated"}
-                or self.store.checkpoint_get_db(db, rid, result["journal_key"]) != result["journal"]
+                or self.store.checkpoint_get_db(db, rid, result["journal_key"]) != expected[result["journal_key"]]
                 or self._guards(db, rid, extra) != expected):
             raise StateConflict("Plan activation completion has an unexplained consumer/budget afterimage")
         for pointer in result["objects"]:
@@ -1098,14 +1098,35 @@ class DeliveryDesignReentry:
         current = self.store.checkpoint_get_db(db, rid, name)
         pending = {**before, "handoff_intent": intent}
         completed = {**pending, "status": "INTEGRATED", "handoff_receipt": {**intent, "status": "completed"}}
+        published = self.store.checkpoint_get_db(db, rid, key + "/plan-publication")
         if (saved.get("version") != 1 or saved.get("activation") != digest(result)
                 or saved.get("before") != before or saved.get("journal") != result["journal"]
                 or intent != self.plan_handoff_intent(result["journal"], before)
                 or current not in (before, pending, completed)):
             raise StateConflict("Plan handoff changed its immutable activation/source/intent")
+        if published is not None and current != completed:
+            raise StateConflict("Published plan cannot downgrade its completed handoff source")
         expected[name] = current
         expected[key + "/plan-handoff-input"] = producer
         extra.append(key + "/plan-handoff-input")
+        if "candidate_plan_before" not in saved or "candidate_plan_wire" not in saved:
+            raise StateConflict("Plan handoff lacks its original consumer preimage; do not refresh it")
+        expected["candidate/plan"] = saved["candidate_plan_before"]
+        extra.append("candidate/plan")
+        if published is not None:
+            updates = self.plan_publication_updates(db, rid, key, result)
+            history = {"version": 1, "input": producer, "candidate_plan": saved["candidate_plan_before"],
+                       "candidate_plan_wire": saved["candidate_plan_wire"]}
+            if (published != {"version": 1, "input": producer, "activation": digest(result), "updates": updates, "history": history}
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-publication-history") != history):
+                raise StateConflict("Plan publication lost its exact normal consumer/history producer")
+            if saved["candidate_plan_wire"] is not None:
+                raw = self.require_publication_bytes(saved["candidate_plan_wire"])
+                if json.loads(raw) != saved["candidate_plan_before"]:
+                    raise StateConflict("Original plan consumer wire archive changed")
+            expected.update(updates)
+            expected[key + "/plan-publication-history"] = history
+            extra.extend([*updates, key + "/plan-publication-history"])
         return expected, extra
 
     def plan_handoff_intent(self, journal, data):
@@ -1170,9 +1191,16 @@ class DeliveryDesignReentry:
             activation = self.store.get(rid, key + "/plan-activation")
             ref = CandidateRef.model_validate(journal["candidate"])
             before = self.candidates.record(ref)
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.require_current_db(db, rid, key)
+                old_plan = self.store.checkpoint_get_db(db, rid, "candidate/plan")
+                old_wire = self.store.checkpoint_wire_bytes_db(db, rid, "candidate/plan")
+            old_wire_ref = self.artifacts.put(old_wire, "checkpoint_wire") if old_wire is not None else None
             saved = {"version": 1, "activation": digest(activation), "journal": journal, "before": before,
                      "intent": self.plan_handoff_intent(journal, before),
-                     "scene": snapshot(self.engine, Path(journal["integration"]), journal["base_commit"])}
+                     "scene": snapshot(self.engine, Path(journal["integration"]), journal["base_commit"]),
+                     "candidate_plan_before": old_plan, "candidate_plan_wire": old_wire_ref}
             producer = self.artifacts.put(saved, "delivery_design_plan_handoff_input")
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -1180,6 +1208,8 @@ class DeliveryDesignReentry:
                 if (self.store.checkpoint_get_db(db, rid, key + "/plan-activation") != activation
                         or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != before
                         or self.store.checkpoint_get_db(db, rid, key + "/plan-handoff-input") is not None
+                        or self.store.checkpoint_get_db(db, rid, "candidate/plan") != old_plan
+                        or self.store.checkpoint_wire_bytes_db(db, rid, "candidate/plan") != old_wire
                         or self.require_publication_artifact(producer) != saved
                         or snapshot(self.engine, Path(journal["integration"]), journal["base_commit"]) != saved["scene"]):
                     raise StateConflict("Plan handoff input changed before its one-time reservation")
@@ -1222,6 +1252,57 @@ class DeliveryDesignReentry:
             if require(db) != completed:
                 raise StateConflict("Plan handoff lost its exact completed source receipt")
         return ref, commit
+
+    def plan_publication_updates(self, db, rid, key, activation):
+        journal = activation["journal"]
+        pending = activation["after"][journal["candidate_reservation"]]
+        sources = {**pending["authority_sources"], "plan": digest(journal["plan"]),
+            "plan_revision/current": digest({"version": 1, "revision": journal["base_revision"] + 1})}
+        upstream = {name: value for name, value in sources.items() if name not in {"plan", "plan_revision/current"}}
+        upstream["provider_research"] = digest(activation["after"]["provider_research"])
+        return {"candidate/plan": {"output_protocol": "workspace-files-v1", "metadata": journal["plan"],
+            "candidate": journal["candidate"], "commit": journal["candidate_commit"], "integrated": True,
+            "authority_sources": sources, "upstream_sources": upstream, "delivery_design_reentry": key},
+            activation["journal_key"]: {**journal, "handoff_completed": True}, "plan_revision/pending-handoff": None}
+
+    async def publish_plan(self, rid, key):
+        """Publish the normal integrated-plan consumers; no task permit is granted."""
+        if self.store.get(rid, key + "/plan-publication") is not None:
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.require_current_db(db, rid, key)
+                return self.store.checkpoint_get_db(db, rid, "plan")
+        ref, _ = await self.handoff_plan_candidate(rid, key)
+        activation = self.store.get(rid, key + "/plan-activation")
+        journal = activation["journal"]
+        pointer = {"journal": activation["journal_key"], "candidate": journal["candidate"], "commit": journal["candidate_commit"]}
+        source = self.candidates.record(ref)
+        producer = self.store.get(rid, key + "/plan-handoff-input")
+        saved = self.require_publication_artifact(producer)
+        history = {"version": 1, "input": producer, "candidate_plan": saved["candidate_plan_before"],
+                   "candidate_plan_wire": saved["candidate_plan_wire"]}
+        def publish(db, updates):
+            self.require_current_db(db, rid, key)
+            if (self.store.checkpoint_get_db(db, rid, key + "/plan-activation") != activation
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-handoff-input") != producer
+                    or self.require_publication_artifact(producer) != saved
+                    or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != source
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-publication") is not None
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-publication-history") is not None
+                    or updates != self.plan_publication_updates(db, rid, key, activation)):
+                raise StateConflict("Plan consumer changed before normal handoff publication")
+            if saved["candidate_plan_wire"] is not None:
+                raw = self.require_publication_bytes(saved["candidate_plan_wire"])
+                if (json.loads(raw) != saved["candidate_plan_before"]
+                        or self.store.checkpoint_wire_bytes_db(db, rid, "candidate/plan") != raw):
+                    raise StateConflict("Original plan consumer wire changed before publication")
+            result = {"version": 1, "input": producer, "activation": digest(activation), "updates": updates, "history": history}
+            return {key + "/plan-publication": result, key + "/plan-publication-history": history}
+        self.store.finish_plan_candidate_handoff(rid, pointer, journal, source, publication=publish)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.require_current_db(db, rid, key)
+            return self.store.checkpoint_get_db(db, rid, "plan")
 
     def require_design_handoff_producer(self, rid, value):
         """Historical design proof remains mandatory after later stage handoffs."""
@@ -2020,6 +2101,82 @@ class DeliveryDesignReentry:
             self.store._put(db, rid, owner_key, updated)
         require_design_source(self.candidates, ref, self.candidates.record(ref))
         return ref
+
+
+def current_published_plan_consumer(engine, rid):
+    """Locate the owner from real document/seal/baseline, never mutable review shape."""
+    from .candidate_workspace import AcceptanceReceipt, DocumentRef, SourceSeal
+    service = DeliveryDesignReentry(engine)
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        plan = engine.store.checkpoint_get_db(db, rid, "plan")
+        if plan is None:
+            return None
+        if not isinstance(plan, dict) or plan.get("output_protocol") not in (None, "workspace-files-v1"):
+            raise StateConflict("Current plan has an unknown source protocol; no new author is authorized")
+        if not plan.get("document_refs"):
+            marker = engine.store.checkpoint_get_db(db, rid, "authority/accepted/plan") or {}
+            if plan.get("output_protocol") or marker and marker.get("artifact_hash") != digest(plan):
+                raise StateConflict("Current plan lost its original approved document sources")
+            return None  # Genuine historical JSON has no native document references.
+        owners = set()
+        try:
+            documents = [DocumentRef.model_validate(value) for value in plan["document_refs"]]
+            if not documents:
+                raise ValueError("Native current plan has no real document source")
+            for document in documents:
+                seal = SourceSeal.model_validate(service.require_publication_artifact(document.seal))
+                data = engine.store.checkpoint_get_db(db, rid, "workspace-candidate/" + seal.candidate)
+                ref = CandidateRef.model_validate(data["ref"])
+                baseline = service.require_publication_artifact(ref.baseline)
+                acceptance = AcceptanceReceipt.model_validate(service.require_publication_artifact(data["acceptance"]))
+                entry = seal.entries.get(document.path, {})
+                if (ref.run != rid or ref.id != seal.candidate or ref.source != seal.source
+                        or ref.directory_identity != seal.directory_identity
+                        or data["baseline"] != baseline or data["spec"]["contracts"] != baseline["contracts"]
+                        or data["spec"]["stage"] != "plan" or acceptance.candidate != ref.id
+                        or acceptance.seal != ref.seal or acceptance.spec_hash != digest(data["spec"])
+                        or service.require_publication_artifact(acceptance.metadata) != plan
+                        or entry.get("kind") != "file" or entry.get("object") != document.object):
+                    raise ValueError("Current plan document belongs to another accepted source/baseline")
+                body = service.require_publication_bytes(document.object)
+                if len(body) != entry["size"] or digest(body) != entry["hash"]:
+                    raise ValueError("Current plan document object changed")
+                owners.add(baseline["contracts"].get("delivery_plan_reentry"))
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise StateConflict("Current native plan lost its exact document/source/baseline association") from exc
+        if len(owners) != 1:
+            raise StateConflict("Current plan mixes different source owners")
+        key = owners.pop()
+        marker = engine.store.checkpoint_get_db(db, rid, "authority/accepted/plan") or {}
+        receipt = engine.store.checkpoint_get_db(db, rid, marker.get("review_key", "")) or {}
+        if (marker.get("artifact_hash") != digest(plan) or not receipt.get("review")
+                or marker.get("review_hash") != receipt.get("review_hash")
+                or marker["review_hash"] != digest(receipt["review"])
+                or marker.get("review_key") != "authority/reviews/" + marker["review_hash"]):
+            raise StateConflict("Current native plan lost its exact accepted authority")
+        if key is None:
+            return None
+        if not key.startswith(PREFIX):
+            raise StateConflict("Current plan has an unknown controller source owner")
+        operation = receipt.get("operation", "")
+        if not operation.startswith("recovery/patch-review/"):
+            raise StateConflict("Published design-plan review lost its original operation association")
+        identity = operation.removeprefix("recovery/patch-review/")
+        materialization = engine.store.checkpoint_get_db(db, rid, "recovery/patch-materialization/" + identity) or {}
+        transition = materialization.get("design_transition", {})
+        if materialization.get("version") != 3 or transition.get("reentry") != key:
+            raise StateConflict("Published design plan lost its exact materialization owner")
+        activation = engine.store.checkpoint_get_db(db, rid, key + "/plan-activation") or {}
+        publication = engine.store.checkpoint_get_db(db, rid, key + "/plan-publication") or {}
+        pending = engine.store.checkpoint_get_db(db, rid, "candidate/plan")
+        if (activation.get("journal", {}).get("plan") != plan
+                or activation.get("journal_key") != "plan_revision/journal/" + identity
+                or publication.get("activation") != digest(activation)
+                or not pending or publication.get("updates", {}).get("candidate/plan") != pending):
+            raise StateConflict("Published plan consumer is missing or replaced; no fallback writer is authorized")
+        service.require_current_db(db, rid, key)
+        return pending
 
 
 def validate_plan_activation(store, db, rid, journal):

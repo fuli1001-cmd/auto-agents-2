@@ -1624,8 +1624,26 @@ completed consumers reject rollback to the original clean parent. Original
 design source, Git input/intent and private-ref proofs remain mandatory even when
 the current checkout is the newer plan commit.
 
-The normal plan consumer publication is not connected yet, so the generic typed
-handoff completion remains closed. Task continuity, new final validation, original
-delivery adoption and native provider qualification remain incomplete. The typed
-historical plan-mode continuation remains explicitly blocked pending its specific
-receipt handling; ordinary historical plan handoff semantics are unchanged.
+Plan consumer publication now uses the ordinary Store handoff transaction. Its
+guard compares the exact completed FF, original consumer and raw wire, current
+authority and cumulative budgets before writing the integrated plan, completed
+journal and cleared pending pointer. Immutable publication/history producers
+explain only those normal afterimages. Once publication exists, the candidate
+must retain its completed source postimage; pending reconciliation is no longer
+admissible. A committed publication resumes read-only without another FF, author
+or publication.
+
+The ordinary planner locates a published owner from the real document, source
+seal, candidate acceptance and immutable baseline before any fallback effect. It
+then checks original review hashes/content, materialization, activation,
+publication and the exact consumer. Missing/empty consumers or removed mutable
+review/protocol fields cannot become a fresh initial-plan invocation. Offline
+tests cover those refusals, pre-publication drift, lost original objects and the
+real transaction-before-return interruption, plus ordinary activation/handoff
+compatibility.
+
+The PlanPatch permit still needs its normal terminal handoff before task
+continuation. Task continuity, new final validation, original delivery adoption
+and native provider qualification remain incomplete. The typed historical
+plan-mode continuation remains explicitly blocked pending its specific receipt
+handling; ordinary historical plan handoff semantics are unchanged.
