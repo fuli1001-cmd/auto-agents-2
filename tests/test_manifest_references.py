@@ -5,7 +5,6 @@ from authority_review_fixtures import seed_original
 from test_runtime import configured
 from test_workflow import CodingAgent, engine
 
-from auto_agents_2.engine import STAGES, Replan
 from auto_agents_2.environment import EnvironmentManager
 from auto_agents_2.errors import AA2Error
 from auto_agents_2.models import Command, PlanResult, TaskSpec
@@ -57,15 +56,22 @@ async def test_environment_rejects_inline_selector_without_installing_or_echoing
 
 
 @pytest.mark.asyncio
-async def test_invalid_plan_selector_replans_before_review_and_development(tmp_path):
-    class Agent(CodingAgent):
+async def test_invalid_plan_selector_replans_before_review_and_development(tmp_path, monkeypatch):
+    import asyncio
+    from pathlib import Path
+
+    from test_decisions import ApprovingAgent
+
+    from auto_agents_2.candidate_workspace import CandidateRef
+
+    class Agent(ApprovingAgent):
         corrected = False
         reviews = 0
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if operation == "plan-review":
                 self.reviews += 1
-            result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
             if stage == "plan":
                 if self.corrected:
                     assert "environment_file" in context["feedback"]["reason"]
@@ -74,11 +80,10 @@ async def test_invalid_plan_selector_replans_before_review_and_development(tmp_p
                     result.environment_file = "dependencies:\n  - python=3.12\n"
             return result
 
-    class ReachedDevelopment(Exception):
-        pass
-
+    reached = []
     async def stop(*args):
-        raise ReachedDevelopment()
+        reached.append(True)
+        raise asyncio.CancelledError()
 
     agent = Agent()
     requirements = tmp_path / "requirements.md"
@@ -87,16 +92,33 @@ async def test_invalid_plan_selector_replans_before_review_and_development(tmp_p
     project.mkdir()
     workflow = engine(project, agent)
     workflow._develop = stop
-    rid = workflow.store.admit(str(requirements), {})["id"]
-    with pytest.raises(Replan, match="environment_file") as failure:
-        await workflow._execute(rid)
+    rejected = []
+    controller_replan = workflow._controller_replan
+    def pause_after_rejection(rid, failure):
+        assert failure.stage == "plan" and "environment_file" in failure.reason
+        rejected.append(failure.reason)
+        controller_replan(rid, failure)
+        raise asyncio.CancelledError()
+    with monkeypatch.context() as paused:
+        paused.setattr(workflow, "_controller_replan", pause_after_rejection)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(str(requirements))
+    rid = workflow.store.current(unfinished=True)["id"]
+    assert len(rejected) == 1 and not reached
     assert agent.reviews == 0 and workflow.store.get(rid, "plan") is None
-    workflow.store.prepare_replan(rid, failure.value.stage, failure.value.reason)
-    workflow.store.complete_replan(rid, STAGES[STAGES.index("plan"):], [])
+    retained = workflow.store.get(rid, "candidate/plan")
+    original = CandidateRef.model_validate(retained["candidate"])
+    original_bytes = (Path(original.source) / "docs/aa2/plan.md").read_bytes()
+    assert not workflow.authoring.candidates.record(original).get("acceptance")
     agent.corrected = True
-    with pytest.raises(ReachedDevelopment):
-        await workflow._execute(rid)
-    assert agent.reviews == 1
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert agent.reviews == 1 and reached == [True]
+    assert not any(stage == "implement" for stage, _ in agent.calls)
+    assert workflow.store.get(rid, "candidate/plan")["candidate"]["id"] != original.id
+    workflow.authoring.candidates.verify_seal(original, original.seal)
+    assert (Path(original.source) / "docs/aa2/plan.md").read_bytes() == original_bytes
+    assert not workflow.authoring.candidates.record(original).get("acceptance")
 
 
 @pytest.mark.asyncio

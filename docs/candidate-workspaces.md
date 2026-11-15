@@ -1469,6 +1469,20 @@ and unchanged integration preimage before granting or consuming that permit.
 Gate-reset interruption reconciliation reads the archived candidate binding;
 it neither reviews a substitute directory nor regenerates the plan.
 
+The normal reset consumes an explicit prepared receipt and expected pending
+operation. Inside the Store transaction it checks the exact archive, permit,
+cycle, review invocation, candidate record, authority, answers and task budgets.
+It revalidates the candidate seal and integration source, including the original
+HEAD even when a newer commit has an identical tree. Resampling during preparation
+cannot replace the original permit's source or authority. Changing route markers
+cannot downgrade this operation to an ordinary reset. Git, filesystem observation
+and SQLite remain separate boundaries; no user source is overwritten on refusal.
+
+Malformed initial-plan metadata or executable contracts return to the plan owner
+before task-origin registration and independent plan acceptance. A corrected
+generation follows normal authorization and review; its rejected predecessor
+remains sealed and unaccepted.
+
 Source-free research still receives its initial independent review. A subsequent
 plan-gap obligation requires a separate research review, including any rejection
 and closure evidence; the initial approval cannot discharge that obligation.

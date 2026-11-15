@@ -384,11 +384,8 @@ async def test_checkpoint_only_upstream_change_during_review_cannot_acquire_new_
     assert workflow.store.get(rid, "replanning/pending") is None
 
 
-@pytest.mark.parametrize("change", ["candidate_source", "integration_source", "invocation_identity",
-                                    "invocation_access", "candidate_consumer"])
-async def test_native_plan_gap_reentry_keeps_exact_review_source_before_authorization(tmp_path, monkeypatch, change):
+async def native_plan_gap(tmp_path, monkeypatch):
     import asyncio
-    from pathlib import Path
 
     from test_decisions import ApprovingAgent
     from test_workflow import engine
@@ -419,6 +416,15 @@ async def test_native_plan_gap_reentry_keeps_exact_review_source_before_authoriz
     rid = workflow.store.current(unfinished=True)["id"]
     pending = workflow.store.get(rid, "replanning/pending")
     record = workflow.store.get(rid, PREFIX + digest(pending["reason"]))
+    return workflow, rid, pending, record, agent
+
+
+@pytest.mark.parametrize("change", ["candidate_source", "integration_source", "invocation_identity",
+                                    "invocation_access", "candidate_consumer"])
+async def test_native_plan_gap_reentry_keeps_exact_review_source_before_authorization(tmp_path, monkeypatch, change):
+    from pathlib import Path
+
+    workflow, rid, pending, record, agent = await native_plan_gap(tmp_path, monkeypatch)
     native = record["native_source"]
     source = Path(native["candidate"]["source"])
     integration = Path(native["integration"])
@@ -450,6 +456,109 @@ async def test_native_plan_gap_reentry_keeps_exact_review_source_before_authoriz
         assert changed_path.read_text() == "Preserve this concurrent user change"
     else:
         assert workflow.store.get(rid, key) == changed_row
+
+
+@pytest.mark.parametrize("change", ["candidate_consumer", "invocation", "candidate_record", "candidate_source",
+                                    "integration_source", "permit", "cycle", "new_round", "answer",
+                                    "same_tree_head", "route_downgrade", "prepare_source", "prepare_authority",
+                                    "prepare_research"])
+async def test_native_plan_gap_reset_cas_after_preparation_preserves_drift(tmp_path, monkeypatch, change):
+    from pathlib import Path
+
+    workflow, rid, pending, record, agent = await native_plan_gap(tmp_path, monkeypatch)
+    complete = workflow.store.complete_replan
+    observed = {}
+    if change.startswith("prepare_"):
+        validate = PlanReviewRecovery._completion_permit
+        def change_after_validation(recovery, run, current, work):
+            result = validate(recovery, run, current, work)
+            assert result and not observed.get("prepared_drift")
+            observed["prepared_drift"] = True
+            if change == "prepare_source":
+                file = work / "user.txt"
+                file.write_text("Retain reset-boundary user edit")
+                observed["file"] = file
+            elif change == "prepare_research":
+                value = workflow.store.get(rid, "provider_research")
+                value["summary"] = "Concurrent research metadata"
+                workflow.store.checkpoint(rid, "provider_research", value)
+                observed.update(key="provider_research", value=value)
+            else:
+                q = workflow.store.request(rid, "clarify/concurrent/0", "Changed request", "current-version")
+                workflow.store.answer(q["id"], "Preserve this submitted requirement")
+                observed["question"] = workflow.store.question(q["id"])
+                assert any(row["id"] == q["id"] for row in workflow.store.submitted_answers(rid))
+            return result
+        monkeypatch.setattr(PlanReviewRecovery, "_completion_permit", change_after_validation)
+    def drift_before_reset(run, stages, refs, **kwargs):
+        current = workflow.store.get(rid, "replanning/pending")
+        prepared = workflow.store.get(rid, PREFIX + digest(current["reason"]) + "/completion")
+        assert prepared["reset_binding"] and prepared["permit"] == current["permit"]
+        observed.update(pending=current, permit=workflow.store.get(rid, current["permit"]),
+            origins=workflow.store.task_origin_state(rid), calls=list(agent.calls),
+            replans=workflow.store.run(rid)["data"].get("replans", 0))
+        native = record["native_source"]
+        if change.startswith("prepare_"):
+            assert observed["prepared_drift"]
+        elif change == "same_tree_head":
+            from auto_agents_2.workspace import git
+            work = Path(native["integration"])
+            old_tree = git(work, "rev-parse", "HEAD^{tree}")
+            git(work, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                "commit", "--allow-empty", "-m", "Concurrent same-tree head advance")
+            assert git(work, "rev-parse", "HEAD^{tree}") == old_tree
+            observed["head"] = git(work, "rev-parse", "HEAD")
+        elif change == "route_downgrade":
+            replaced = {**current, "reason": "Ordinary unrelated re-entry"}
+            permit = copy.deepcopy(observed["permit"])
+            permit["authority_failure"]["evidence"].pop("plan_review_recovery")
+            workflow.store.checkpoints(rid, {"replanning/pending": replaced, current["permit"]: permit})
+            observed.update(pending=replaced, key=current["permit"], value=permit)
+        elif change.endswith("source"):
+            file = (Path(native["candidate"]["source"]) / "docs/aa2/plan.md" if change == "candidate_source"
+                    else Path(native["integration"]) / "user.txt")
+            file.write_text("Retain reset-boundary user edit")
+            observed["file"] = file
+        elif change == "answer":
+            q = workflow.store.request(rid, "clarify/concurrent/0", "Changed request", "current-version")
+            workflow.store.answer(q["id"], "Preserve this submitted requirement")
+            observed["question"] = workflow.store.question(q["id"])
+            assert any(row["id"] == q["id"] for row in workflow.store.submitted_answers(rid))
+        else:
+            key = {"candidate_consumer": "candidate/plan", "invocation": "invocation/plan-review",
+                "candidate_record": "workspace-candidate/" + native["candidate"]["id"], "permit": current["permit"],
+                "cycle": "recovery/cycles/" + observed["permit"]["cycle_id"], "new_round": "rounds/concurrent"}[change]
+            value = workflow.store.get(rid, key, {})
+            if change == "invocation":
+                value["identity"] = digest("Replaced after preparation")
+            else:
+                value["concurrent_change"] = "Preserve newer record"
+            workflow.store.checkpoint(rid, key, value)
+            observed.update(key=key, value=value)
+        return complete(run, stages, refs, **kwargs)
+    monkeypatch.setattr(workflow.store, "complete_replan", drift_before_reset)
+    async def refuse_without_answering(run, failure):
+        raise failure
+    monkeypatch.setattr(workflow, "_wait_prerequisite", refuse_without_answering)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert observed
+    assert workflow.store.get(rid, "replanning/pending") == observed["pending"]
+    assert workflow.store.run(rid)["data"].get("replans", 0) == observed["replans"]
+    assert workflow.store.get(rid, f"recovery/gate-history/{observed['replans']}") is None
+    assert workflow.store.get(rid, observed["pending"]["permit"])["phase"] == "started"
+    assert agent.calls == observed["calls"]
+    if change != "new_round":
+        assert workflow.store.task_origin_state(rid) == observed["origins"]
+    if "key" in observed:
+        assert workflow.store.get(rid, observed["key"]) == observed["value"]
+    if "file" in observed:
+        assert observed["file"].read_text() == "Retain reset-boundary user edit"
+    if "question" in observed:
+        assert workflow.store.question(observed["question"]["id"]) == observed["question"]
+    if "head" in observed:
+        from auto_agents_2.workspace import git
+        assert git(Path(record["native_source"]["integration"]), "rev-parse", "HEAD") == observed["head"]
 
 
 @pytest.mark.parametrize("already_granted", [False, True])
@@ -598,7 +707,7 @@ async def test_precommit_interruption_preserves_started_permit_until_real_reset(
 
     workflow, rid, work, candidate, review, _, _ = fixture(tmp_path)
     workflow._controller_replan(rid, routed(workflow, rid, work, candidate, review))
-    def interrupt(*args):
+    def interrupt(*args, **kwargs):
         raise OSError("fixture interruption before gate transaction")
     with monkeypatch.context() as fault:
         fault.setattr(workflow.store, "complete_replan", interrupt)

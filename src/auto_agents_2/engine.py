@@ -682,10 +682,11 @@ class WorkflowEngine:
         # Include already archived refs when recovering an interruption mid-archive.
         archived = self.archive_workers(rid, pending["generation"])
         self.store.supersede_questions(rid, f"replan-stalled/{pending['evaluation']}")
-        PlanReviewRecovery(self).prepare_completion(rid, pending, work, archived)
+        plan_completion = PlanReviewRecovery(self).prepare_completion(rid, pending, work, archived)
         atomic_permit = ResearchAcquisitionRecovery(self).active(rid) if pending["stage"] == "provider_research" else None
         self.store.complete_replan(rid, STAGES[STAGES.index(pending["stage"]):], archived,
-                                   **({"complete_permit": True} if atomic_permit else {}))
+                                   **({"complete_permit": True} if atomic_permit else {}),
+                                   **({"plan_review_completion": plan_completion} if plan_completion is not None else {}))
         self.recovery_policy.complete(rid, pending.get("permit"), {"status": "gate_reset", "stage": pending["stage"]})
 
     def _legacy_recovery(self, rid):
@@ -3507,13 +3508,18 @@ class WorkflowEngine:
                 unmet = {r.id for r in assessment.requirements}
             if verification_only and document.mode != "verification_only":
                 raise Replan("plan", "Satisfied coverage requires a verification-only contract without implementation tasks")
-            validate_plan(document, unmet, coverage_verified=verification_only)
             review_context = dict(pending["request"])
-            review_context["unsupported_evidence_obligations"] = validate_obligations(document, review_context)
-            for task in document.tasks:
-                verification_commands(task.checks, work, document.runtime_prepare)
-            review_context["verification_contract"] = self._verification_contract(verification_commands(
-                [*document.final_checks, *document.runtime_probes], work, document.runtime_prepare, prepare_all=True))
+            try:
+                validate_plan(document, unmet, coverage_verified=verification_only)
+                review_context["unsupported_evidence_obligations"] = validate_obligations(document, review_context)
+                for task in document.tasks:
+                    verification_commands(task.checks, work, document.runtime_prepare)
+                review_context["verification_contract"] = self._verification_contract(verification_commands(
+                    [*document.final_checks, *document.runtime_probes], work, document.runtime_prepare, prepare_all=True))
+            except AA2Error as exc:
+                # Invalid authored metadata returns to its existing owner before
+                # origin registration or independent acceptance, as in legacy planning.
+                raise Replan("plan", str(exc)) from exc
             if not document.runtime_probes:
                 raise Replan("plan", "Declare lightweight runtime probes without user or production data writes")
             if assessment.frontend and document.preview is None:

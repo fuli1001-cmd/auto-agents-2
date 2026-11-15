@@ -1136,18 +1136,23 @@ class Store:
         self._event(db, rid, "replan.assessed", {"stage": stage, **decision})
         return pending
 
-    def complete_replan(self, rid, stages, recovery_refs, *, complete_permit=False):
+    def complete_replan(self, rid, stages, recovery_refs, *, complete_permit=False, plan_review_completion=None):
         """Finish a journalled rollback atomically; crash recovery cannot double count."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = checkpoint_query_db(db, "SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key='replanning/pending'", (rid,), wire_index=0).fetchone()
             if row is None:
+                if plan_review_completion is not None:
+                    from .faults import StateConflict
+                    raise StateConflict("Prepared upstream plan reset lost its pending operation")
                 return
             pending = json.loads(row[0])
             body = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (rid,)).fetchone()[0])
             prior_generation = body.get("replans", 0)
             body["replans"] = pending["generation"] + 1
             records = {r["key"]: json.loads(r["data"]) for r in checkpoint_query_db(db, 'SELECT key,slot_order AS data FROM checkpoint_records WHERE run_id=?', (rid,), wire_index=1)}
+            from .plan_review_recovery import validate_prepared_reset
+            validate_prepared_reset(self, db, rid, pending, records, recovery_refs, plan_review_completion)
             request = pending.get("correction_request")
             if request:
                 from .stage_responsibilities import validate_correction_request

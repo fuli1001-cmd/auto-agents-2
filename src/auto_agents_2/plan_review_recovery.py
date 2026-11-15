@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +19,63 @@ from .workspace import git, tree_hash
 PREFIX = "recovery/plan-review-upstream/"
 REASON = "Upstream plan evidence gap "
 RESEARCH = "recovery/plan-review-research-obligation"
+
+
+def validate_prepared_reset(store, db, rid, pending, records, recovery_refs, expected=None):
+    """The normal gate reset consumes only its prepared plan-review preimage."""
+    permit = records.get(pending.get("permit"), {})
+    bound = permit.get("authority_failure", {}).get("evidence", {}).get("plan_review_recovery", {})
+    reason = pending.get("reason") or ""
+    if expected is None:
+        if reason.startswith(REASON) or bound:
+            raise StateConflict("Upstream plan reset requires its explicit prepared receipt")
+        return
+    key = expected["key"]
+    prepared = records.get(key + "/completion", {})
+    binding = prepared.get("reset_binding")
+    removed = {name: value for name, value in records.items()
+               if PlanReviewRecovery._invalidated(name, pending["stage"])}
+    history = {"version": 1, "pending": pending, "checkpoints": removed, "recovery_refs": recovery_refs}
+    from .review_authority import source_identity
+    def get(name):
+        return store._submitted_answers(db, rid) if name == "authority/submitted-answers" else records.get(name)
+    origins = {"origins": records.get("task_origins", {}), "budgets": {
+        name.removeprefix("rounds/"): value for name, value in records.items()
+        if name.startswith("rounds/") and name != "rounds/delivery"}}
+    route = records.get(key, {})
+    review = records.get(route.get("review_key"), {}).get("review")
+    evidence = {"plan_review_recovery": {"checkpoint": key, **route}, "review": review}
+    native = route.get("native_source")
+    correction = pending.get("correction_source", {})
+    current_authority = source_identity(get)
+    source = tree_hash(Path(binding["workspace"])) if binding else None
+    run_data = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (rid,)).fetchone()[0])
+    if (pending != expected["pending"] or prepared != expected["preparation"]
+            or key != PREFIX + digest(reason) or not binding
+            or prepared.get("run_id") != rid or prepared.get("history_hash") != digest(history)
+            or prepared.get("review_evidence_hash") != digest(evidence)
+            or run_data.get("replans", 0) != pending["generation"]
+            or route.get("candidate_state") != {name: digest(records.get(name)) for name in
+                ("plan", "candidate/plan", "invocation/plan", "provider-result/plan")}
+            or native is not None and (native.get("review_invocation_hash") != digest(records.get("invocation/plan-review"))
+                or native.get("candidate_record_hash") != digest(records.get("workspace-candidate/" + native["candidate"]["id"]))
+                or binding["workspace"] != native["integration"] or source != native["integration_hash"]
+                or git(Path(native["integration"]), "rev-parse", "HEAD") != native["baseline"])
+            or prepared.get("history_key") != f"recovery/gate-history/{pending['generation']}"
+            or prepared.get("permit") != pending.get("permit") or prepared.get("permit_hash") != digest(permit)
+            or permit.get("phase") != "started" or permit.get("outcome") or permit.get("outcome_hash")
+            or any(get(name) != value for name, value in binding["guards"].items())
+            or current_authority != binding["authority_sources"] or current_authority != route.get("authority_sources")
+            or current_authority != permit.get("authority_sources") or origins != binding["origin_state"]
+            or any(digest(get(name)) != identity for name, identity in route.get("bindings", {}).items())
+            or binding["workspace"] != correction.get("workspace")
+            or source != binding["source_hash"] or source != correction.get("hash") or source != permit.get("source_hash")
+            or native is None and source != route.get("source_hash")):
+        raise StateConflict("Prepared upstream plan review changed before gate reset")
+    if binding.get("candidate"):
+        from .candidate_workspace import CandidateRef, CandidateWorkspace
+        ref = CandidateRef.model_validate(binding["candidate"])
+        CandidateWorkspace(store, None).verify_seal(ref, ref.seal)
 
 
 class PlanReviewRecovery:
@@ -66,7 +124,7 @@ class PlanReviewRecovery:
             raise StateConflict("Upstream plan review integration baseline changed")
         return {"candidate": ref.model_dump(), "integration": str(integration),
                 "baseline": pending["base"], "integration_hash": tree_hash(integration),
-                "review_invocation_hash": digest(invocation)}
+                "review_invocation_hash": digest(invocation), "candidate_record_hash": digest(data)}
 
     def inspect(self, rid, work, raw, candidate):
         owner = self.owner(raw)
@@ -263,11 +321,23 @@ class PlanReviewRecovery:
             "review_evidence_hash": digest(evidence),
             "feedback_before": self.store.get(rid, "replan_feedback"), "feedback_after": feedback}
         key = evidence["plan_review_recovery"]["checkpoint"] + "/completion"
+        route = evidence["plan_review_recovery"]
+        names = {route["checkpoint"], route["review_key"], "invocation/plan-review", "issues",
+                 "replanning/pending", "replan_feedback", "recovery/active", pending["permit"],
+                 "recovery/cycles/" + permit["cycle_id"]}
+        native = route.get("native_source")
+        if native:
+            names.add("workspace-candidate/" + native["candidate"]["id"])
+        prepared["reset_binding"] = {"guards": {name: self.store.get(rid, name) for name in sorted(names)},
+            "authority_sources": self.engine.authority.identity(rid), "origin_state": self.store.task_origin_state(rid),
+            "workspace": str(work), "source_hash": tree_hash(work),
+            **({"candidate": native["candidate"]} if native else {})}
         old = self.store.get(rid, key)
         if old is not None and old != prepared:
             raise StateConflict("Prepared upstream re-entry changed before its gate reset")
         if old is None:
             self.store.checkpoint(rid, key, prepared)
+        return deepcopy({"key": route["checkpoint"], "pending": pending, "preparation": prepared})
 
     def reconcile_completion(self, rid):
         """Finish only the receipt of an exactly proven, already committed reset."""
