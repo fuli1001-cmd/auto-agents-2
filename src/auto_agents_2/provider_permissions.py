@@ -21,7 +21,7 @@ from .util import digest
 READ_PURPOSES = {
     'review': {'protection_review', 'prototype_review', 'coverage_review', 'design_review',
                'plan_review', 'implementation_review', 'research_review'},
-    'design': {'design_questions'},
+    'design': {'design_questions', 'architecture_reassessment'},
     'material_probe': {'material_probe'},
     'recovery_diagnosis': {'diagnosis'},
     'decision': {'decision'},

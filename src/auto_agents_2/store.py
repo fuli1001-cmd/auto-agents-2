@@ -141,7 +141,7 @@ class Store:
     def _put(self, db, rid, key, value):
         from .state_codec import _transaction
         _transaction(db, write=True)
-        if key.startswith('delivery/design-reentry/') and key.endswith('/input'):
+        if key.startswith('delivery/design-reentry/') and key.endswith(('/input', '/design-permission', '/design-start')):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:
@@ -595,10 +595,15 @@ class Store:
                 from .faults import StateConflict
                 raise StateConflict("Research replacement needs its original owned independent review receipt")
 
-    def checkpoints(self, rid, values, *, usage=None, event=None):
+    def checkpoints(self, rid, values, *, usage=None, event=None, publication=None):
         """Publish related phases, round counters and evidence references atomically."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if publication is not None:
+                owned = publication(db, values)
+                if any(key in values and values[key] != value for key, value in owned.items()):
+                    raise AA2Error("Owning checkpoint publication cannot replace its producer updates")
+                values = {**values, **owned}
             from .candidate_delivery_refusal import authorization_transaction_guard
             authorization_transaction_guard(self, db, rid, values)
             from .candidate_environment_failure import publish_recovery_owner, recovery_transaction_guard
@@ -1080,7 +1085,7 @@ class Store:
                 (rid, prefix, len(prefix) + 1, prefix + "/"))]
 
     def apply_decision(self, rid, receipt, request, result, actor, guards, updates, questions, question_keys,
-                       *, result_key=None, answers=None, supersede_keys=None):
+                       *, result_key=None, answers=None, supersede_keys=None, publication=None):
         """CAS the state, human answers, grant and audit receipt in one transaction."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1100,11 +1105,17 @@ class Store:
                 return False
             from .candidate_delivery_refusal import authorization_transaction_guard
             authorization_transaction_guard(self, db, rid, updates)
+            receipt_value = {"actor": actor, "request": request, "result": result,
+                "result_key": result_key, "answers": answers or {}, "applied": True}
+            if publication is not None:
+                owned = publication(db, updates, receipt, receipt_value)
+                if any(key in updates and updates[key] != value for key, value in owned.items()):
+                    raise AA2Error("Owning decision publication cannot replace its action updates")
+                updates = {**updates, **owned}
             for key, value in updates.items():
                 self._put(db, rid, key, value)
             publish_recovery_owner(self, db, rid, failed_owner, updates)
-            self._put(db, rid, receipt, {"actor": actor, "request": request, "result": result,
-                "result_key": result_key, "answers": answers or {}, "applied": True})
+            self._put(db, rid, receipt, receipt_value)
             db.execute("UPDATE questions SET superseded=1 WHERE run_id=? AND key LIKE 'incident/%' AND answer IS NULL", (rid,))
             if actor != "human" or supersede_keys is not None:
                 for key in question_keys if supersede_keys is None else supersede_keys:

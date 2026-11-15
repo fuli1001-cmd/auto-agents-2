@@ -1398,6 +1398,8 @@ class WorkflowEngine:
         try:
             from .candidate_generator_review import require_dispatch as require_generator_review_dispatch
             require_generator_review_dispatch(stage, workspace, rid, key)
+            from .delivery_design_reentry import require_dispatch as require_design_reentry_dispatch
+            require_design_reentry_dispatch(stage, workspace, rid, key, workspace_access)
             result = await self.agent.invoke(stage, context, schema, workspace, rid, key, fresh,
                 **({"access": workspace_access} if workspace_access is not None else {}))
         except ProviderError as exc:
@@ -3362,6 +3364,17 @@ class WorkflowEngine:
             self.store.publish_candidate_stage(rid, "provider_research", pending, candidates.record(ref), sources, updates)
             return stage_data
 
+    def _design_review_context(self, ref, document, context):
+        return {**context, "review_kind": "design", "design": document.model_dump(),
+            "design_documents": DesignDocuments(self).manifest(Path(ref.source)),
+            "candidate_seal": ref.seal, "project": self.contexts.build(Path(ref.source))}
+
+    async def _independent_design_review(self, rid, ref, document, context, operation, *, schema=ReviewResult):
+        from .candidate_workspace import WorkspaceAccess
+        return await self._invoke("review", self._design_review_context(ref, document, context), schema,
+            Path(ref.source), rid, operation, fresh=True, interactive_retry=False,
+            workspace_access=WorkspaceAccess(mode="read_only", purpose="design_review", candidate=ref, input_seal=ref.seal))
+
     async def _candidate_design(self, rid, integration, context):
         from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, source_identity_scope
         from .design_documents import DESIGN_SCOPES
@@ -3437,11 +3450,8 @@ class WorkflowEngine:
                 pending.update(source_hash=tree_hash(work), review_documents=DesignDocuments(self).manifest(work),
                     review_specification=digest(self.store.get(rid, "clarify")))
                 self.store.checkpoint(rid, key, pending)
-                review = await self._invoke("review", {**pending["request"], "review_kind": "design",
-                    "design": document.model_dump(), "design_documents": pending["review_documents"],
-                    "candidate_seal": ref.seal, "project": self.contexts.build(work)}, ReviewResult, work, rid,
-                    "design/review/" + ref.seal["hash"], fresh=True, interactive_retry=False,
-                    workspace_access=WorkspaceAccess(mode="read_only", purpose="design_review", candidate=ref, input_seal=ref.seal))
+                review = await self._independent_design_review(rid, ref, document, pending["request"],
+                    "design/review/" + ref.seal["hash"])
                 pending.update(review=review.model_dump(), review_artifact=self.artifacts.put(review.model_dump(), "review"))
                 self.store.checkpoint(rid, key, pending)
             review = ReviewResult.model_validate(pending["review"])

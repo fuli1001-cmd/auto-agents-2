@@ -1508,4 +1508,11 @@ cursor. All dynamic authority/candidate references are collected in the same
 database snapshot; reentry also checks the complete private integration scene,
 including root/gitfile identity, ordinary modes and directory membership.
 The current `frozen` cursor enables no owner call, approval or delivery adoption.
-The design/plan/task/final continuation remains required before activation.
+The next bounded phase uses the normal design permission and start producers,
+then submits the exact merged documents read-only. Normal protection review and
+independent design review bind their unique invocation, complete document set,
+old/new commitments, authority and source access. Candidate acceptance verifies
+those producers again in its transaction, including completed replay. These
+primitives do not publish a new global design approval. Git handoff, stage
+publication, plan impact, task continuity and fresh final delivery remain required
+before activating this production continuation.

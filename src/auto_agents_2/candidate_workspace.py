@@ -774,6 +774,9 @@ class CandidateWorkspace:
 
     def begin_write(self, ref, *, attempt):
         data = self.record(ref)
+        immutable_contracts = self.artifacts.json(ref.baseline).get("contracts", {})
+        if {"delivery_design_reentry", "delivery_design_input"} & immutable_contracts.keys():
+            raise StateConflict("Read-only design initialization cannot issue an author lease")
         if (data['spec'].get('contracts', {}).get('delivery_scope_successor')
                 or self.artifacts.json(ref.baseline).get('contracts', {}).get('delivery_scope_successor')):
             from .candidate_delivery_successor import begin_writer
@@ -795,7 +798,7 @@ class CandidateWorkspace:
             if data["spec"]["contracts"].get("final_plan_transition"):
                 owner = self.store.get(ref.run, data["spec"]["contracts"]["final_task_repair"])
                 require_merge_input(self, ref, data, owner["input"])
-        if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification", "final_task_recheck", "task_plan_recheck", "task_pending_baseline"}:
+        if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification", "final_task_recheck", "task_plan_recheck", "task_pending_baseline", "architecture_reassessment"}:
             raise StateConflict("Controller delivery inspection cannot issue an author lease")
         if data["status"] != "PREPARED":
             raise StateConflict("Candidate already dispatched; reconcile it without another writer")
@@ -914,6 +917,9 @@ class CandidateWorkspace:
             raise StateConflict("Generated source evidence is missing or corrupt") from exc
 
     def _delivery_recheck_paths(self, ref, data, spec):
+        if spec.purpose == "architecture_reassessment":
+            from .delivery_design_reentry import require_design_source
+            return require_design_source(self, ref, data)
         if spec.purpose not in {"delivery_recheck", "delivery_repair"}:
             return set()
         if spec.purpose == "delivery_recheck":
@@ -1056,7 +1062,7 @@ class CandidateWorkspace:
             raise StateConflict("Required candidate document is missing")
         return DocumentRef(path=path, object=entry["object"], seal=ref.seal)
 
-    def retain_gate(self, ref, name, evidence, *, passed):
+    def retain_gate(self, ref, name, evidence, *, passed, publication=None):
         """Retain a controller-validated stage observation, not a model assertion.
 
         Stage producers still own their semantic/authority checks. Every original
@@ -1079,7 +1085,10 @@ class CandidateWorkspace:
             data["gates"] = {**data.get("gates", {}), name: receipt}
         else:
             data.setdefault("gates", {}).pop(name, None)
-        self._save(ref, data)
+        if publication is None:
+            self._save(ref, data)
+        else:
+            publication(ref, data, receipt)
         return receipt
 
     def accept(self, ref, metadata, *, publication=None):

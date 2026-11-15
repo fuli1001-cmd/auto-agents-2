@@ -184,7 +184,7 @@ class RecoveryPolicy:
 
     async def authorize(self, rid, failure, active, work, plan, suggested, *, operation,
                         established=False, correction=False, force_decision=False, candidates=None, controller_owned=False,
-                        diagnosis_assessment=False, prerequisite_resolved=False, supersede_keys=()):
+                        diagnosis_assessment=False, prerequisite_resolved=False, supersede_keys=(), publication=None):
         """Reserve a concrete action and its audit receipt in one CAS transaction."""
         if (not isinstance(suggested, RecoveryDecision) or candidates is not None and
                 any(not isinstance(value, RecoveryDecision) for value in candidates.values())):
@@ -563,7 +563,8 @@ class RecoveryPolicy:
             raise StateConflict("A concurrent human answer superseded the proposed recovery")
         if not self.store.apply_decision(rid, "decisions/applied/" + digest([permit_key, request.model_dump()]),
                 request.model_dump(), result.model_dump(), actor, guards, updates, current, question_keys,
-                result_key=result_key, supersede_keys=[key for key in question_keys if key != own_key]):
+                result_key=result_key, supersede_keys=[key for key in question_keys if key != own_key],
+                **({"publication": publication} if publication is not None else {})):
             raise StateConflict("Recovery authorization changed; preserve the unapplied proposal")
         self.store.event(rid, "recovery.authorized", {"owner": failure.origin_id, "cycle": cid,
             "action": choice.action, "actor": actor, "reason": result.reason})
@@ -613,10 +614,11 @@ class RecoveryPolicy:
         self.engine.authority.validate_prepared_migration(rid, key, migrated, failure)
         self.store.checkpoints(rid, {"authority/permit-history/" + digest(permit): permit, key: migrated})
 
-    def start(self, rid, key):
+    def start(self, rid, key, *, publication=None):
         permit = self.validate_consumption(rid, key)
         if permit and permit["phase"] == "reserved":
-            self.store.checkpoint(rid, key, {**permit, "phase": "started"})
+            self.store.checkpoints(rid, {key: {**permit, "phase": "started"}},
+                                  **({"publication": publication} if publication is not None else {}))
 
     def completed_outcome(self, rid, key, *, action=None):
         """All action consumers use durable results before considering a new call."""

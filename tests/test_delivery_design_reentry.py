@@ -4,18 +4,23 @@ import copy
 from pathlib import Path
 
 import pytest
+from authority_review_fixtures import authority_review
 from test_delivery import commit, fixture
 from test_reintegration_architecture_binding import ARCHITECTURE, ORIGINAL, ArchitectureAdvancingAgent
 from test_workflow import engine
 
 from auto_agents_2.candidate_delivery import CandidateDelivery
-from auto_agents_2.delivery_design_reentry import DeliveryDesignReentry
+from auto_agents_2.delivery_design_reentry import (
+    DeliveryDesignReentry,
+    DesignReassessmentReview,
+    DesignSubmission,
+)
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import ReviewResult
 from auto_agents_2.util import digest
 
 
-async def frozen_merge(tmp_path, monkeypatch, *, preflight=None):
+async def frozen_merge(tmp_path, monkeypatch, *, preflight=None, legacy_admission=False):
     project, request = fixture(tmp_path)
     agent = ArchitectureAdvancingAgent(project, False)
     workflow = engine(project, agent)
@@ -40,7 +45,15 @@ async def frozen_merge(tmp_path, monkeypatch, *, preflight=None):
         raise asyncio.CancelledError("Frozen input only; no design owner is enabled")
     monkeypatch.setattr(CandidateDelivery, "require_contract_source", before_strict_gate)
     with pytest.raises(asyncio.CancelledError):
-        await workflow.start(str(request))
+        if legacy_admission:
+            rid = workflow.store.admit(str(request), workflow.config.load().model_dump(mode="json"),
+                                      original_project=project)["id"]
+            base = workflow.workspaces.committed_baseline(rid, "main")
+            workflow.store.checkpoint(rid, "baseline", base)
+            workflow.store.update(rid, target_branch="main")
+            await workflow.start(run_id=rid)
+        else:
+            await workflow.start(str(request))
     return workflow, agent, observed
 
 
@@ -86,6 +99,339 @@ async def test_design_reentry_freezes_real_merge_once_without_advancing_gates(tm
     assert workflow.store.get(rid, "delivery/receipt") is None
     assert workflow.store.task_origin_state(rid) == rounds and agent.calls == calls
     assert not agent.reintegrated_contexts
+
+
+async def test_reassessment_source_is_closed_exact_merge_without_writer_or_approval(tmp_path, monkeypatch):
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    owner = DeliveryDesignReentry(workflow)
+    calls, rounds = list(agent.calls), workflow.store.task_origin_state(rid)
+    ref = owner.prepare_design_source(rid, key)
+    candidates = workflow.authoring.candidates
+    data = candidates.record(ref)
+    assert data["status"] == "INITIALIZED" and not data.get("writer")
+    assert ref.source != value["pending"]["candidate"]["source"]
+    assert candidates.verify_seal(ref, ref.seal).author_delta == []
+    with pytest.raises(StateConflict, match="author lease"):
+        candidates.begin_write(ref, attempt="forbidden")
+    candidates.precheck(ref)
+    assert owner.prepare_design_source(rid, key) == ref
+    assert not candidates.record(ref).get("acceptance")
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+    assert workflow.store.task_origin_state(rid) == rounds and agent.calls == calls
+
+
+async def test_prepared_readonly_source_cannot_lose_its_type_and_gain_writer(tmp_path, monkeypatch):
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch, legacy_admission=True)
+    assert workflow.store.get(value["rid"], "skills/policy") is None
+    candidates = workflow.authoring.candidates
+    create, captured = candidates.create, {}
+    def stop_after_create(*args, **kwargs):
+        ref = create(*args, **kwargs)
+        captured["ref"] = ref
+        raise asyncio.CancelledError("Prepared source before initialization receipt")
+    monkeypatch.setattr(candidates, "create", stop_after_create)
+    with pytest.raises(asyncio.CancelledError):
+        DeliveryDesignReentry(workflow).prepare_design_source(value["rid"], value["key"])
+    ref = captured["ref"]
+    data = candidates.record(ref)
+    assert data["status"] == "PREPARED" and not data.get("skill_policy_ref")
+    data["spec"].pop("purpose")
+    data["spec"]["contracts"] = {}
+    workflow.store.checkpoint(ref.run, "workspace-candidate/" + ref.id, data)
+    with pytest.raises(StateConflict, match="Read-only design initialization"):
+        candidates.begin_write(ref, attempt="forbidden")
+    assert candidates.record(ref) == data and not data.get("writer")
+
+
+@pytest.mark.parametrize("change", ["cursor", "producer", "candidate", "observation", "source"])
+async def test_design_source_completion_checks_proposed_owner_before_publication(tmp_path, monkeypatch, change):
+    from contextlib import contextmanager
+
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch)
+    owner = DeliveryDesignReentry(workflow)
+    rid, key = value["rid"], value["key"]
+    candidates = workflow.authoring.candidates
+    record, connect = candidates.record, workflow.store.connect
+    state = {}
+    def read(ref):
+        data = record(ref)
+        if data["spec"]["purpose"] == "architecture_reassessment" and data["status"] == "INITIALIZED":
+            state.setdefault("ref", ref)
+            state["armed"] = True
+        return data
+    @contextmanager
+    def before_begin():
+        if state.get("armed") and not state.get("changed"):
+            state["changed"] = True
+            ref = state["ref"]
+            if change == "cursor":
+                row = {**workflow.store.get(rid, key), "concurrent": True}
+                workflow.store.checkpoint(rid, key, row)
+                state.update(name=key, row=row)
+            elif change == "producer":
+                workflow.store.invalidate(rid, [key + "/input"])
+            elif change == "candidate":
+                name = "workspace-candidate/" + ref.id
+                row = workflow.store.get(rid, name)
+                row["concurrent"] = True
+                workflow.store.checkpoint(rid, name, row)
+                state.update(name=name, row=row)
+            elif change == "observation":
+                reference = workflow.store.get(rid, "workspace-candidate/" + ref.id)["initialization_observation"]
+                file = workflow.artifacts.root / reference["hash"][:2] / reference["hash"]
+                file.write_text("Retain corrupt concurrent observation")
+                state["file"] = file
+            else:
+                file = Path(ref.source, ARCHITECTURE)
+                file.write_text("Retain corrupt concurrent observation")
+                state["file"] = file
+        with connect() as db:
+            yield db
+    monkeypatch.setattr(candidates, "record", read)
+    monkeypatch.setattr(workflow.store, "connect", before_begin)
+    with pytest.raises((StateConflict, ValueError)):
+        owner.prepare_design_source(rid, key)
+    assert state.get("changed")
+    assert workflow.store.get(rid, key + "/design-source")["phase"] == "creating"
+    if "row" in state:
+        assert workflow.store.get(rid, state["name"]) == state["row"]
+    if "file" in state:
+        assert state["file"].read_text() == "Retain corrupt concurrent observation"
+    if change == "producer":
+        assert workflow.store.get(rid, key + "/input") is None
+
+
+async def test_design_entry_uses_normal_scoped_rule_permission_once(tmp_path, monkeypatch):
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    owner = DeliveryDesignReentry(workflow)
+    calls, rounds = list(agent.calls), workflow.store.task_origin_state(rid)
+    results = []
+    async def run_owner(run, **kwargs):
+        assert run == rid
+        results.append(await owner.authorize_design(rid, key))
+        raise asyncio.CancelledError("Normal design permission reserved; no owner call yet")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    for _ in range(2):
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    assert results[0] == results[1]
+    permission = workflow.store.get(rid, results[0]["design_permission"])
+    assert permission["action"]["action"] == "design" and permission["actor"] == "rule"
+    assert permission["phase"] == "reserved" and not permission["outcome"]
+    assert workflow.store.task_origin_state(rid) == rounds and agent.calls == calls
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+@pytest.mark.parametrize("damage", [None, "inline", "missing_artifact", "corrupt_artifact", "access", "identity", "provider"])
+async def test_normal_design_role_submits_exact_documents_readonly_and_reuses_response(tmp_path, monkeypatch, damage):
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    owner = DeliveryDesignReentry(workflow)
+    before_design = workflow.store.get(rid, "design")
+    rounds = workflow.store.task_origin_state(rid)
+    responses, sources = [], []
+    invoke, respond = agent.invoke, agent._respond
+    async def checked(stage, context, schema, work, run, operation, fresh=False, *, access=None):
+        if schema is DesignSubmission:
+            assert stage == "design" and access.mode == "read_only" and not access.lease
+            assert access.purpose == "architecture_reassessment" and access.candidate.source == str(work)
+            sources.append(access.candidate.source)
+        return await invoke(stage, context, schema, work, run, operation, fresh, access=access)
+    async def scenario(stage, context, schema, *args, **kwargs):
+        if schema is DesignSubmission:
+            assert context["current_design"]["candidate"]["source"] == sources[-1]
+            assert ARCHITECTURE in context["old_design"]["documents"]
+            responses.append(context["input_hash"])
+            return DesignSubmission(input_hash=context["input_hash"], disposition="submit_existing",
+                                    summary="Submit the exact unchanged interface with its incoming note")
+        return await respond(stage, context, schema, *args, **kwargs)
+    monkeypatch.setattr(agent, "invoke", checked)
+    monkeypatch.setattr(agent, "_respond", scenario)
+    results = []
+    async def run_owner(run, **kwargs):
+        results.append(await owner.submit_design(run, key))
+        raise asyncio.CancelledError("Readonly design response saved; independent review is next")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    if damage:
+        name = "invocation/" + key + "/design-submission"
+        row = workflow.store.get(rid, name)
+        if damage == "inline":
+            row["result"]["summary"] = "Concurrent replacement summary"
+            row["result"]["disposition"] = "requires_revision"
+            row["result"]["revision_paths"] = [ARCHITECTURE]
+            row["result"]["revision_reason"] = "Another response"
+        elif damage in {"missing_artifact", "corrupt_artifact"}:
+            artifact = row["artifact"]
+            file = workflow.artifacts.root / artifact["hash"][:2] / artifact["hash"]
+            if damage == "missing_artifact":
+                file.unlink()
+            else:
+                file.write_text("Preserve corrupted saved response")
+        else:
+            row[{"access": "workspace_access", "identity": "identity", "provider": "execution_provider"}[damage]] = "another"
+        workflow.store.checkpoint(rid, name, row)
+        async def refuse(run, error):
+            raise error
+        monkeypatch.setattr(workflow, "_wait_prerequisite", refuse)
+        with pytest.raises(StateConflict):
+            await workflow.start(run_id=rid)
+        assert workflow.store.get(rid, name) == row
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+        assert results[0] == results[1]
+    assert len(responses) == len(sources) == 1
+    cursor = owner.require_current(rid, key)
+    assert workflow.store.get(rid, cursor["design_permission"])["phase"] == "started"
+    assert workflow.store.get(rid, "design") == before_design
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+    assert workflow.store.task_origin_state(rid) == rounds
+    assert not workflow.authoring.candidates.record(results[0][0]).get("acceptance")
+
+
+async def test_design_storage_await_drift_blocks_before_agent_dispatch(tmp_path, monkeypatch):
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    owner = DeliveryDesignReentry(workflow)
+    boundary, invoke = workflow._storage_boundary, agent.invoke
+    state = {}
+    async def after_await(run, stage, **kwargs):
+        result = await boundary(run, stage, **kwargs)
+        if stage == "provider" and not state:
+            workflow.store.update(rid, replans=47)
+            state["changed"] = True
+        return result
+    async def no_dispatch(*args, **kwargs):
+        if args[2] is DesignSubmission:
+            pytest.fail("Drift after storage await must stop before the actual agent")
+        return await invoke(*args, **kwargs)
+    async def run_owner(run, **kwargs):
+        await owner.submit_design(run, key)
+    async def refuse(run, error):
+        raise error
+    monkeypatch.setattr(workflow, "_storage_boundary", after_await)
+    monkeypatch.setattr(agent, "invoke", no_dispatch)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    monkeypatch.setattr(workflow, "_wait_prerequisite", refuse)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert state and workflow.store.run(rid)["data"]["replans"] == 47
+    assert workflow.store.get(rid, "invocation/" + key + "/design-submission") is None
+
+
+def transition_review(workflow, context, schema):
+    transition = context["delivery_design_transition"]
+    changes = []
+    for row in transition["changes"]:
+        def quote(side):
+            doc = row[side]
+            return workflow.artifacts.bytes(doc["document"]["object"]).decode() if doc else ""
+        changes.append({"change_id": row["id"], "status": "preserved", "previous_quote": quote("before"),
+            "current_quote": quote("after"), "reason": "The add(a,b) interface commitment remains; the added delivery note imposes no new product method."})
+    base = authority_review(context, summary="The interface commitment and complete architecture remain compatible")
+    return schema.model_validate({**base.model_dump(), "transition": {"input_hash": transition["input_hash"],
+        "changes": changes, "previous_choices": [], "all_commitments_reviewed": True, "plan_obligations": []}})
+
+
+@pytest.mark.parametrize("accept", [False, True])
+async def test_transition_is_reviewed_by_normal_independent_design_role_before_acceptance(tmp_path, monkeypatch, accept):
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    owner = DeliveryDesignReentry(workflow)
+    original_design = workflow.store.get(rid, "design")
+    original_acceptance = workflow.store.get(rid, "authority/accepted/design")
+    respond = agent._respond
+    reviewed = []
+    async def scenario(stage, context, schema, *args, **kwargs):
+        if schema is DesignSubmission:
+            return DesignSubmission(input_hash=context["input_hash"], disposition="submit_existing", summary="Retain interface and note")
+        if isinstance(schema, type) and issubclass(schema, DesignReassessmentReview):
+            assert stage == "review" and context["review_kind"] == "design"
+            reviewed.append(context["delivery_design_transition"]["input_hash"])
+            return transition_review(workflow, context, schema)
+        return await respond(stage, context, schema, *args, **kwargs)
+    monkeypatch.setattr(agent, "_respond", scenario)
+    results = []
+    async def run_owner(run, **kwargs):
+        results.append(await owner.accept_design_candidate(run, key) if accept else await owner.review_design(run, key))
+        raise asyncio.CancelledError("Independent review saved; controller acceptance is next")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    for _ in range(2):
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    assert len(reviewed) == 1 and results[0] == results[1]
+    assert results[0][2].approved
+    assert workflow.store.get(rid, "design") == original_design
+    assert workflow.store.get(rid, "authority/accepted/design") == original_acceptance
+    candidate = workflow.authoring.candidates.record(results[0][0])
+    if accept:
+        assert candidate["acceptance"] == results[0][3]
+        receipt = workflow.artifacts.json(candidate["acceptance"])
+        assert workflow.artifacts.json(receipt["metadata"]) == results[0][1].model_dump()
+        assert receipt["gates"]["design_review"] == candidate["gates"]["design_review"]
+    else:
+        assert not candidate.get("acceptance")
+
+
+@pytest.mark.parametrize("authorized", [False, True])
+async def test_cursor_cannot_wash_budget_drift_with_coherent_postimages(tmp_path, monkeypatch, authorized):
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    owner = DeliveryDesignReentry(workflow)
+    if authorized:
+        async def reserve(run, **kwargs):
+            await owner.authorize_design(run, key)
+            raise asyncio.CancelledError("Normal design permission saved")
+        monkeypatch.setattr(workflow, "_execute", reserve)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    cursor = workflow.store.get(rid, key)
+    forged = copy.deepcopy(cursor)
+    original = workflow.artifacts.json(cursor["input"])
+    forged.setdefault("postimages", copy.deepcopy(original["guards"]))["run/replans"] = 47
+    forged.setdefault("guard_extra", original["guard_extra"])
+    workflow.store.update(rid, replans=47)
+    workflow.store.checkpoint(rid, key, forged)
+    calls = list(agent.calls)
+    with pytest.raises(StateConflict):
+        owner.require_current(rid, key)
+    assert workflow.store.get(rid, key) == forged
+    assert workflow.store.run(rid)["data"]["replans"] == 47
+    assert agent.calls == calls
+
+
+async def test_design_permission_input_producer_is_required_inside_issuance_transaction(tmp_path, monkeypatch):
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    owner = DeliveryDesignReentry(workflow)
+    apply = workflow.store.apply_decision
+    calls = list(agent.calls)
+    before_rounds = workflow.store.task_origin_state(rid)
+    with workflow.store.connect() as db:
+        before_permits = dict(workflow.store.checkpoint_rows_db(db, rid, prefix="recovery/permits/"))
+        before_cycles = dict(workflow.store.checkpoint_rows_db(db, rid, prefix="recovery/cycles/"))
+    def delete_before_begin(*args, **kwargs):
+        workflow.store.invalidate(rid, [key + "/input"])
+        return apply(*args, **kwargs)
+    async def issue(run, **kwargs):
+        await owner.authorize_design(run, key)
+    async def refuse(run, boundary):
+        raise boundary
+    monkeypatch.setattr(workflow.store, "apply_decision", delete_before_begin)
+    monkeypatch.setattr(workflow, "_execute", issue)
+    monkeypatch.setattr(workflow, "_wait_prerequisite", refuse)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    with workflow.store.connect() as db:
+        assert dict(workflow.store.checkpoint_rows_db(db, rid, prefix="recovery/permits/")) == before_permits
+        assert dict(workflow.store.checkpoint_rows_db(db, rid, prefix="recovery/cycles/")) == before_cycles
+    assert workflow.store.get(rid, key + "/input") is None
+    assert workflow.store.get(rid, key) == value["record"]
+    assert workflow.store.task_origin_state(rid) == before_rounds and agent.calls == calls
 
 
 @pytest.mark.parametrize("change", ["budget", "answer", "source", "review_artifact", "preimage", "input"])
@@ -208,3 +554,227 @@ async def test_guard_reference_inventory_uses_current_transaction_not_prior_gets
         assert workflow.store.get(rid, name) == expected
     with pytest.raises(StateConflict):
         DeliveryDesignReentry(workflow).require_current(rid, key)
+
+
+@pytest.mark.parametrize("boundary", ["gate", "completed"])
+async def test_design_acceptance_rejects_review_cas_and_completed_metadata_drift(tmp_path, monkeypatch, boundary):
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    owner = DeliveryDesignReentry(workflow)
+    respond = agent._respond
+    calls, changed = [], {}
+    async def scenario(stage, context, schema, *args, **kwargs):
+        if schema is DesignSubmission:
+            calls.append(stage)
+            return DesignSubmission(input_hash=context["input_hash"], disposition="submit_existing", summary="Retain note")
+        if isinstance(schema, type) and issubclass(schema, DesignReassessmentReview):
+            calls.append(stage)
+            return transition_review(workflow, context, schema)
+        return await respond(stage, context, schema, *args, **kwargs)
+    monkeypatch.setattr(agent, "_respond", scenario)
+    retain = workflow.authoring.candidates.retain_gate
+    def before_gate(ref, name, evidence, **kwargs):
+        if name == "design_review" and boundary == "gate":
+            invocation_key = "invocation/" + key + "/design-review"
+            row = workflow.store.get(rid, invocation_key)
+            row["identity"] = "concurrent review identity"
+            workflow.store.checkpoint(rid, invocation_key, row)
+            changed.update(candidate=workflow.authoring.candidates.record(ref), invocation=row, key=invocation_key, ref=ref)
+        return retain(ref, name, evidence, **kwargs)
+    monkeypatch.setattr(workflow.authoring.candidates, "retain_gate", before_gate)
+    async def run_owner(run, **kwargs):
+        if boundary == "completed":
+            ref, metadata, review, acceptance = await owner.accept_design_candidate(run, key)
+            data = workflow.authoring.candidates.record(ref)
+            receipt = workflow.artifacts.json(acceptance)
+            receipt["metadata"] = workflow.artifacts.put({**metadata.model_dump(), "summary": "Different accepted metadata"}, "counterexample")
+            data["acceptance"] = workflow.artifacts.put(receipt, "counterexample")
+            workflow.store.checkpoint(rid, "workspace-candidate/" + ref.id, data)
+            changed.update(candidate=data, ref=ref)
+        await owner.accept_design_candidate(run, key)
+    async def refuse(run, error):
+        raise error
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    monkeypatch.setattr(workflow, "_wait_prerequisite", refuse)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert changed and calls == ["design", "review"]
+    assert workflow.authoring.candidates.record(changed["ref"]) == changed["candidate"]
+    if boundary == "gate":
+        assert workflow.store.get(rid, changed["key"]) == changed["invocation"]
+        assert not changed["candidate"].get("acceptance")
+        assert not changed["candidate"].get("gates", {}).get("design_review")
+    assert workflow.store.get(rid, "design") == workflow.artifacts.json(value["record"]["input"])["guards"]["design"]
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+async def design_owner_fixture(tmp_path, monkeypatch):
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch)
+    respond, calls = agent._respond, []
+    async def scenario(stage, context, schema, *args, **kwargs):
+        calls.append((stage, context.get("review_kind")))
+        if schema is DesignSubmission:
+            return DesignSubmission(input_hash=context["input_hash"], disposition="submit_existing", summary="Retain note")
+        if isinstance(schema, type) and issubclass(schema, DesignReassessmentReview):
+            return transition_review(workflow, context, schema)
+        return await respond(stage, context, schema, *args, **kwargs)
+    async def refuse(run, error):
+        raise error
+    monkeypatch.setattr(agent, "_respond", scenario)
+    monkeypatch.setattr(workflow, "_wait_prerequisite", refuse)
+    return workflow, value, DeliveryDesignReentry(workflow), calls
+
+
+@pytest.mark.parametrize("field", ["identity", "execution_provider", "workspace_access", "candidate_seal"])
+async def test_design_review_corrupt_cached_envelope_refuses_without_redispatch(tmp_path, monkeypatch, field):
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    retained = {}
+    async def run_owner(run, **kwargs):
+        ref, _, _ = await owner.review_design(run, key)
+        name = "invocation/" + key + "/design-review"
+        row = workflow.store.get(rid, name)
+        row[field] = "Preserve a different invocation envelope"
+        workflow.store.checkpoint(rid, name, row)
+        retained.update(ref=ref, row=row, name=name, calls=list(calls))
+        await owner.accept_design_candidate(run, key)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert calls == retained["calls"]
+    assert workflow.store.get(rid, retained["name"]) == retained["row"]
+    assert not workflow.authoring.candidates.record(retained["ref"]).get("acceptance")
+
+
+@pytest.mark.parametrize("completed", [False, True])
+async def test_design_acceptance_revalidates_actual_protection_invocation(tmp_path, monkeypatch, completed):
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    retained = {}
+    accept = workflow.authoring.candidates.accept
+    def replace(ref):
+        name = "invocation/candidate-protection/" + ref.id + "/" + ref.seal["hash"]
+        row = workflow.store.get(rid, name)
+        assert row and row["result"]["approved"]
+        row["identity"] = "Preserve replacement protection identity"
+        workflow.store.checkpoint(rid, name, row)
+        retained.update(ref=ref, row=row, name=name, calls=list(calls))
+    def before_accept(ref, metadata, **kwargs):
+        if not completed:
+            replace(ref)
+        return accept(ref, metadata, **kwargs)
+    monkeypatch.setattr(workflow.authoring.candidates, "accept", before_accept)
+    async def run_owner(run, **kwargs):
+        if completed:
+            ref, _, _, _ = await owner.accept_design_candidate(run, key)
+            replace(ref)
+        await owner.accept_design_candidate(run, key)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert calls == retained["calls"]
+    assert workflow.store.get(rid, retained["name"]) == retained["row"]
+    assert bool(workflow.authoring.candidates.record(retained["ref"]).get("acceptance")) == completed
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+@pytest.mark.parametrize("purpose", ["protection_review", "design_review"])
+async def test_design_reviews_last_storage_await_owner_drift_prevents_dispatch(tmp_path, monkeypatch, purpose):
+    from auto_agents_2.delivery_design_reentry import _design_dispatch
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    boundary = workflow._storage_boundary
+    retained = {}
+    async def after_await(run, stage, **kwargs):
+        result = await boundary(run, stage, **kwargs)
+        binding = _design_dispatch.get()
+        if stage == "provider" and binding is not None and binding[4].purpose == purpose:
+            retained.update(calls=list(calls), operation=binding[5])
+            workflow.store.update(rid, replans=47)
+        return result
+    async def run_owner(run, **kwargs):
+        await owner.accept_design_candidate(run, key)
+    monkeypatch.setattr(workflow, "_storage_boundary", after_await)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert retained and calls == retained["calls"]
+    assert workflow.store.run(rid)["data"]["replans"] == 47
+    assert workflow.store.get(rid, "invocation/" + retained["operation"]) is None
+    assert workflow.store.get(rid, "design") == workflow.artifacts.json(value["record"]["input"])["guards"]["design"]
+
+
+async def test_completed_design_review_access_replacement_cannot_trigger_another_review(tmp_path, monkeypatch):
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    retained = {}
+    async def run_owner(run, **kwargs):
+        ref, _, _, _ = await owner.accept_design_candidate(run, key)
+        name = "invocation/" + key + "/design-review"
+        row = workflow.store.get(rid, name)
+        row["workspace_access"] = "Preserve newer readonly access identity"
+        workflow.store.checkpoint(rid, name, row)
+        retained.update(row=row, name=name, calls=list(calls), candidate=workflow.authoring.candidates.record(ref), ref=ref)
+        await owner.accept_design_candidate(run, key)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert calls == retained["calls"]
+    assert workflow.store.get(rid, retained["name"]) == retained["row"]
+    assert workflow.authoring.candidates.record(retained["ref"]) == retained["candidate"]
+
+
+@pytest.mark.parametrize("purpose", ["protection_review", "design_review"])
+async def test_design_owner_native_transport_last_preparation_drift_has_no_spawn(tmp_path, monkeypatch, purpose):
+    """No native process or qualification; exercise the actual Router final hook."""
+    from types import SimpleNamespace
+
+    from auto_agents_2.providers import ProviderRouter
+    from auto_agents_2.transports import CodexTransport
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch, legacy_admission=True)
+    rid, key = value["rid"], value["key"]
+    owner = DeliveryDesignReentry(workflow)
+    assert workflow.store.get(rid, "skills/policy") is None  # Genuine historical admission, never stripped.
+    native = workflow.store.root / "no-launch-native"
+    native.mkdir()
+    transport = CodexTransport()
+    monkeypatch.setattr(transport, "native_home", lambda _: native)
+    router = ProviderRouter(workflow.config, workflow.store, workflow.sandbox, transports={"codex": transport})
+    effective = {"kind": "codex", "provider": "codex", "binary": "/usr/bin/false", "model": "EXAMPLE_MODEL",
+        "effort": "high", "native_profile": "", "level": "fixture", "prompt_profile": "", "args": [],
+        "environment": {"CODEX_HOME": str(native)}, "fingerprint": digest("no-launch-design-boundary")}
+    monkeypatch.setattr(router, "effective", lambda *args: effective)
+    monkeypatch.setattr(router, "_prepare_context", lambda *args: SimpleNamespace(
+        payload={"fixture": "inlined readonly transport boundary"}, version="fixture-inline", purpose="review",
+        selections=[], reference_map={}))
+    argv, invoke, respond = transport.argv, agent.invoke, agent._respond
+    reached = []
+    def drift(*args, **kwargs):
+        result = argv(*args, **kwargs)
+        workflow.store.update(rid, replans=47)
+        reached.append(True)
+        return result
+    monkeypatch.setattr(transport, "argv", drift)
+    async def no_spawn(*args, **kwargs):
+        pytest.fail("Changed design owner must refuse before any native spawn")
+    monkeypatch.setattr(router.sandbox, "spawn", no_spawn)
+    async def selected(stage, context, schema, work, run, operation, fresh=False, *, access=None):
+        if access and access.purpose == purpose:
+            return await router.invoke(stage, context, schema, work, run, operation, fresh, access=access)
+        return await invoke(stage, context, schema, work, run, operation, fresh, access=access)
+    async def proposal(stage, context, schema, *args, **kwargs):
+        if schema is DesignSubmission:
+            return DesignSubmission(input_hash=context["input_hash"], disposition="submit_existing", summary="Retain note")
+        return await respond(stage, context, schema, *args, **kwargs)
+    async def run_owner(run, **kwargs):
+        await owner.accept_design_candidate(run, key)
+    async def refuse(run, error):
+        raise error
+    monkeypatch.setattr(agent, "invoke", selected)
+    monkeypatch.setattr(agent, "_respond", proposal)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    monkeypatch.setattr(workflow, "_wait_prerequisite", refuse)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert reached == [True] and workflow.store.run(rid)["data"]["replans"] == 47
+    assert not list((workflow.store.root / "processes").glob("*.json"))

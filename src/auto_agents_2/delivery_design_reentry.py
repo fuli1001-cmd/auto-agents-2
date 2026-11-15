@@ -4,16 +4,22 @@ This cursor grants no approval or execution permission. Production dispatch is
 connected only with the complete design/plan/task/final continuation.
 """
 import json
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
+from typing import Literal
+
+from pydantic import model_validator
 
 from .candidate_workspace import CandidateRef, CandidateSpec
 from .design_documents import DESIGN_SCOPES, DesignDocuments
 from .faults import StateConflict
+from .models import DocumentMetadata, Record, ReviewResult, UserQuestion
 from .util import digest
 from .workspace import git, path_allowed, tree_hash
 
 PREFIX = "delivery/design-reentry/"
+_design_dispatch = ContextVar("delivery_design_dispatch", default=None)
 KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype", "prototype_approval",
         "design", "candidate/design", "design/review-receipt", "authority/accepted/design",
         "plan", "plan_revision/current", "authority/accepted/plan", "evidence_admission/active",
@@ -22,6 +28,50 @@ KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype
 PREFIXES = ("develop/task/", "task_state/", "rounds/", "budget_grants/", "recovery/budgets/",
             "recovery/count/", "recovery/diagnosis_grants/", "recovery/cycles/", "recovery/permits/",
             "automation/progress/")
+
+
+class DesignSubmission(Record):
+    version: Literal[1] = 1
+    input_hash: str
+    disposition: Literal["submit_existing", "requires_revision"]
+    summary: str
+    questions: list[str | UserQuestion] = []
+    revision_paths: list[str] = []
+    revision_reason: str = ""
+
+    @model_validator(mode="after")
+    def exact_disposition(self):
+        if self.disposition == "requires_revision" and (not self.revision_paths or not self.revision_reason):
+            raise ValueError("Design revision needs exact paths and a grounded reason")
+        if self.disposition == "submit_existing" and (self.revision_paths or self.revision_reason):
+            raise ValueError("Existing-document submission cannot request simultaneous edits")
+        return self
+
+
+class DesignChangeAssessment(Record):
+    change_id: str
+    status: Literal["preserved", "changed", "unverified"]
+    previous_quote: str = ""
+    current_quote: str = ""
+    reason: str
+
+
+class DesignChoiceAssessment(Record):
+    choice_id: str
+    status: Literal["preserved", "changed", "removed", "unverified"]
+    reason: str
+
+
+class DesignTransitionAssessment(Record):
+    input_hash: str
+    changes: list[DesignChangeAssessment]
+    previous_choices: list[DesignChoiceAssessment]
+    all_commitments_reviewed: bool
+    plan_obligations: list[str]
+
+
+class DesignReassessmentReview(ReviewResult):
+    transition: DesignTransitionAssessment
 
 
 class DeliveryDesignReentry:
@@ -144,15 +194,462 @@ class DeliveryDesignReentry:
     def require_current(self, rid, key):
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            record = self.store.checkpoint_get_db(db, rid, key)
-            if not record or record.get("version") != 1 or record.get("phase") != "frozen":
-                raise StateConflict("Design reentry cursor is missing or cannot consume frozen inputs")
-            if self.store.checkpoint_get_db(db, rid, key + "/input") != {"version": 1, "input": record["input"]}:
-                raise StateConflict("Design reentry lost its immutable input producer")
-            value = self.artifacts.json(record["input"])
-            if (value.get("version") != 1 or value.get("run") != rid
-                    or key != PREFIX + digest([value["journal"]["candidate_binding"], value["journal"]["incoming"]])
+            return self.require_current_db(db, rid, key)
+
+    def require_current_db(self, db, rid, key):
+        record = self.store.checkpoint_get_db(db, rid, key)
+        if not record or record.get("version") != 1 or record.get("phase") not in {"frozen", "design_permission_reserved", "design_pending"}:
+            raise StateConflict("Design reentry cursor is missing or cannot consume frozen inputs")
+        if self.store.checkpoint_get_db(db, rid, key + "/input") != {"version": 1, "input": record["input"]}:
+            raise StateConflict("Design reentry lost its immutable input producer")
+        value = self.artifacts.json(record["input"])
+        expected, extra = self.expected_state(db, rid, key, record, value)
+        if (value.get("version") != 1 or value.get("run") != rid
+                or key != PREFIX + digest([value["journal"]["candidate_binding"], value["journal"]["incoming"]])
+                or self._guards(db, rid, extra) != expected):
+            raise StateConflict("Frozen design reentry authority, delivery or budget inputs changed")
+        self._sources(rid, value)
+        return record
+
+    def expected_state(self, db, rid, key, cursor, value):
+        """Derive legal afterimages from independent normal-operation producers."""
+        expected, extra = deepcopy(value["guards"]), list(value["guard_extra"])
+        if cursor["phase"] == "frozen":
+            if any(name in cursor for name in ("postimages", "guard_extra", "design_permission", "design_decision")):
+                raise StateConflict("Frozen design input cannot acquire caller-supplied postimages")
+            return expected, extra
+        producer = self.store.checkpoint_get_db(db, rid, key + "/design-permission")
+        if (not producer or producer.get("input") != cursor["input"]
+                or producer.get("permit") != cursor.get("design_permission")
+                or producer.get("decision") != cursor.get("design_decision")
+                or self.store.checkpoint_get_db(db, rid, producer["decision"]) != producer["decision_value"]):
+            raise StateConflict("Design permission lost its immutable normal decision producer")
+        expected.update(producer["afterimages"])
+        extra.append(producer["decision"])
+        if cursor["phase"] == "design_pending":
+            started = self.store.checkpoint_get_db(db, rid, key + "/design-start")
+            permit_key = producer["permit"]
+            if (not started or started != {"version": 1, "input": cursor["input"], "permission": digest(producer),
+                    "updates": {permit_key: {**expected[permit_key], "phase": "started"}}}):
+                raise StateConflict("Design owner start lost its exact normal action afterimage")
+            expected.update(started["updates"])
+        if cursor.get("postimages") != expected or cursor.get("guard_extra") != extra:
+            raise StateConflict("Design owner cursor cannot refresh its frozen authority or budgets")
+        return expected, extra
+
+    async def authorize_design(self, rid, key):
+        """Reserve the existing controller-owned design action; no proposal yet."""
+        from .candidate_workspace import source_identity_scope
+        from .models import parse_plan
+        from .recovery import FailureRecord, RecoveryDecision
+
+        cursor = self.require_current(rid, key)
+        if cursor.get("design_permission"):
+            permit = self.engine.recovery_policy.validate_consumption(rid, cursor["design_permission"], expected={"design"})
+            if permit != cursor["postimages"][cursor["design_permission"]]:
+                raise StateConflict("Design permission no longer matches its owning publication")
+            return cursor
+        value = self.artifacts.json(cursor["input"])
+        ref = CandidateRef.model_validate(value["pending"]["candidate"])
+        data = self.candidates.record(ref)
+        problem = FailureRecord.create(kind="contract", component="controller", origin_id="gates", step="upstream",
+            obligations=["accepted_requirements"], evidence_refs=[key + "/input"],
+            evidence={"delivery_design_reentry": key, "input": cursor["input"],
+                      "reason": "The real delivery merge changed the architecture document set; return to its owner."})
+        action = RecoveryDecision(failure_id=problem.id, action="design", budget_owner="gates",
+            reason="Submit the frozen architecture to its normal independent design gate", evidence_refs=problem.evidence_refs)
+        def publish(db, updates, receipt, receipt_value):
+            if (self.store.checkpoint_get_db(db, rid, key) != cursor
+                    or self.store.checkpoint_get_db(db, rid, key + "/input") != {"version": 1, "input": cursor["input"]}
                     or self._guards(db, rid, value["guard_extra"]) != value["guards"]):
-                raise StateConflict("Frozen design reentry authority, delivery or budget inputs changed")
+                raise StateConflict("Design owner input changed before normal action reservation")
             self._sources(rid, value)
-            return record
+            permits = [(name, row) for name, row in updates.items() if name.startswith("recovery/permits/")]
+            if len(permits) != 1 or permits[0][1]["action"] != action.model_dump():
+                raise StateConflict("Design owner reservation belongs to another responsibility")
+            permit_key, permit = permits[0]
+            expected = deepcopy(value["guards"])
+            expected.update({name: deepcopy(row) for name, row in updates.items()
+                             if any(name.startswith(prefix) for prefix in PREFIXES) or name in KEYS})
+            expected[receipt] = deepcopy(receipt_value)
+            producer = {"version": 1, "input": cursor["input"], "permit": permit_key, "decision": receipt,
+                "decision_value": deepcopy(receipt_value),
+                "afterimages": {name: row for name, row in expected.items() if name not in value["guards"]}}
+            if self.store.checkpoint_get_db(db, rid, key + "/design-permission") is not None:
+                raise StateConflict("Design permission already has an immutable producer")
+            updated = {**cursor, "phase": "design_permission_reserved", "design_permission": permit_key,
+                "design_failure": problem.model_dump(), "design_decision": receipt,
+                "guard_extra": [*value["guard_extra"], receipt], "postimages": expected}
+            return {key: updated, key + "/design-permission": producer}
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            await self.engine.recovery_policy.authorize(rid, problem, {"attempt": 1}, Path(ref.source),
+                parse_plan(value["guards"]["plan"]) if value["guards"]["plan"] else None, action,
+                operation=key + "/design-owner", controller_owned=True, candidates={"design": action}, publication=publish)
+        return self.require_current(rid, key)
+
+    async def submit_design(self, rid, key):
+        """The design role submits exact documents readonly; review is separate."""
+        from .candidate_workspace import WorkspaceAccess, source_identity_scope
+
+        initial = self.prepare_design_source(rid, key)
+        if self.candidates.record(initial)["status"] == "INITIALIZED":
+            self.candidates.precheck(initial)
+        cursor = await self.authorize_design(rid, key)
+        value = self.artifacts.json(cursor["input"])
+        ref = self.prepare_design_source(rid, key)
+        data = self.candidates.record(ref)
+        permit_key = cursor["design_permission"]
+        def start(db, updates):
+            if (self.store.checkpoint_get_db(db, rid, key) != cursor
+                    or self.store.checkpoint_get_db(db, rid, key + "/input") != {"version": 1, "input": cursor["input"]}
+                    or self._guards(db, rid, cursor["guard_extra"]) != cursor["postimages"]):
+                raise StateConflict("Design input changed before starting its scoped action")
+            self._sources(rid, value)
+            self.expected_state(db, rid, key, cursor, value)
+            permission = self.store.checkpoint_get_db(db, rid, key + "/design-permission")
+            if updates != {permit_key: {**cursor["postimages"][permit_key], "phase": "started"}}:
+                raise StateConflict("Design owner cannot start another action")
+            expected = {**cursor["postimages"], **deepcopy(updates)}
+            return {key: {**cursor, "phase": "design_pending", "postimages": expected},
+                key + "/design-start": {"version": 1, "input": cursor["input"], "permission": digest(permission),
+                                        "updates": deepcopy(updates)}}
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            self.engine.recovery_policy.start(rid, permit_key, publication=start)
+        cursor = self.require_current(rid, key)
+        if self.candidates.record(ref)["status"] == "PRECHECKED":
+            access = WorkspaceAccess(mode="read_only", purpose="protection_review", candidate=ref, input_seal=ref.seal)
+            operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
+            token = _design_dispatch.set((self, rid, key, ref, access, operation))
+            try:
+                await self.engine.authoring.review_protection(ref, self.protection_context(cursor))
+            finally:
+                _design_dispatch.reset(token)
+            self.require_current(rid, key)
+        documents = {path: {"entry": self.candidates.verify_seal(ref, ref.seal).entries[path],
+                           "document": self.candidates.document(ref, path).model_dump()}
+                     for path in value["proposed_design_bundle"]["documents"]}
+        request = {"delivery_design_input": cursor["input"], "input_hash": cursor["input"]["hash"],
+            "instruction": "Submit the exact current complete architecture documents readonly. "
+                "Their incoming origin is a proposal, not approval. Request specific revisions if necessary; do not edit.",
+            "old_design": value["old_design_bundle"], "current_design": {"candidate": ref.model_dump(), "documents": documents},
+            "specification": value["guards"]["clarify"], "original_input": value["guards"]["capture"],
+            "original_design": value["guards"]["design"],
+            "original_review": value["guards"]["design/review-receipt"],
+            "project": self.engine.contexts.build(Path(ref.source))}
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            operation = key + "/design-submission"
+            access = WorkspaceAccess(mode="read_only", purpose="architecture_reassessment", candidate=ref, input_seal=ref.seal)
+            normalized, schema = self.engine._prepare_invocation_context("design", request, DesignSubmission,
+                Path(ref.source), rid, operation, access)
+            cached = self.submission_receipt(rid, operation, ref, access, normalized, schema)
+            token = _design_dispatch.set((self, rid, key, ref, access, operation))
+            try:
+                result = await self.engine._invoke("design", request, DesignSubmission, Path(ref.source), rid,
+                    operation, interactive_retry=False, workspace_access=access)
+            finally:
+                _design_dispatch.reset(token)
+            saved = self.submission_receipt(rid, operation, ref, access, normalized, schema)
+            if saved is None or saved["result"] != result.model_dump() or cached is not None and saved != cached:
+                raise StateConflict("Design submission changed its exact completed invocation")
+        self.require_current(rid, key)
+        require_design_source(self.candidates, ref, self.candidates.record(ref))
+        if result.input_hash != cursor["input"]["hash"]:
+            raise StateConflict("Design submission describes another frozen input")
+        return ref, result
+
+    def protection_context(self, cursor):
+        frozen = self.artifacts.json(cursor["input"])
+        return {"specification": frozen["guards"]["clarify"], "delivery_design_input": cursor["input"],
+                "scope": "Read-only design submission retains the exact merged source; no writer is permitted."}
+
+    def submission_receipt(self, rid, operation, ref, access, request, schema):
+        saved = self.invocation_receipt(rid, "design", operation, ref, access, request, schema)
+        if saved is not None and schema.model_validate(saved["result"]).input_hash != request["input_hash"]:
+            raise StateConflict("Design submission describes another frozen input")
+        return saved
+
+    def invocation_receipt(self, rid, stage, operation, ref, access, request, schema):
+        """Consume only this operation's fully bound native/structured receipt."""
+        from .providers import ProviderRouter
+        saved = self.store.get(rid, "invocation/" + operation)
+        if saved is None:
+            return None
+        cfg = self.engine.config.load()
+        execution = self.engine.agent.execution_identity(stage) if isinstance(self.engine.agent, ProviderRouter) else None
+        identities = self.engine.authority.invocation_identities(stage, request, schema, Path(ref.source), cfg,
+            tree_hash(Path(ref.source)), execution, saved)
+        try:
+            raw = self.artifacts.json(saved["artifact"])
+            schema.model_validate(raw)
+            valid = (saved.get("identity") in identities and saved.get("result") == raw
+                and saved.get("candidate_seal") == ref.seal and saved.get("workspace_access") == digest(access.model_dump())
+                and saved.get("execution_provider", saved.get("provider", cfg.active_provider)) == cfg.active_provider)
+            if stage == "review":
+                authority = self.engine.authority.receipt(rid, raw)
+                valid = (valid and authority["operation"] == operation
+                         and authority["basis"] == request["controller_review_basis"])
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise StateConflict("Design invocation artifact or authority is missing or corrupt") from exc
+        if not valid:
+            raise StateConflict("Design invocation no longer matches its exact request/source/provider")
+        if saved.get("cleanup_record"):
+            self.engine.sandbox.confirm_record(saved["cleanup_record"])
+        return saved
+
+    def changes(self, value):
+        old, new = value["old_design_bundle"]["documents"], value["proposed_design_bundle"]["documents"]
+        result = []
+        for path in sorted(old.keys() | new.keys()):
+            before, after = old.get(path), new.get(path)
+            def identity(row):
+                return {name: row["entry"].get(name) for name in ("kind", "hash", "mode")} if row else None
+            if identity(before) != identity(after):
+                result.append({"id": digest([path, identity(before), identity(after)]), "path": path,
+                               "before": before, "after": after})
+        return result
+
+    async def review_design(self, rid, key):
+        """Normal independent design review, with additional transition coverage."""
+        from .candidate_workspace import WorkspaceAccess, source_identity_scope
+        ref, proposal = await self.submit_design(rid, key)
+        if proposal.disposition != "submit_existing" or proposal.questions:
+            raise StateConflict("Retained design proposal requires its scoped revision/question continuation")
+        cursor = self.require_current(rid, key)
+        value = self.artifacts.json(cursor["input"])
+        data = self.candidates.record(ref)
+        documents = [self.candidates.document(ref, path).model_dump()
+                     for path in value["proposed_design_bundle"]["documents"]]
+        metadata = DocumentMetadata(output_protocol="workspace-files-v1", summary=proposal.summary, document_refs=documents)
+        catalog = self.changes(value)
+        if not catalog:
+            raise StateConflict("Design owner reentry has no changed architecture input")
+        if "docs/aa2/design.md" not in value["proposed_design_bundle"]["documents"]:
+            raise StateConflict("Design cannot accept a document set missing its entry document")
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            context = {"specification": value["guards"]["clarify"], "design": metadata.model_dump(),
+                "delivery_design_transition": {"input_hash": cursor["input"]["hash"], "changes": catalog,
+                    "previous_design": value["guards"]["design"],
+                    "previous_review": value["guards"]["design/review-receipt"]},
+                "instruction": "Review the COMPLETE architecture and prior commitments, including prose outside "
+                    "technical_choices. Cover every change and old choice. Uncertainty cannot be approved. "
+                    "This review cannot replace user product choices or human prototype approval."}
+            operation = key + "/design-review"
+            access = WorkspaceAccess(mode="read_only", purpose="design_review", candidate=ref, input_seal=ref.seal)
+            request = self.engine._design_review_context(ref, metadata, context)
+            normalized, schema = self.engine._prepare_invocation_context("review", request, DesignReassessmentReview,
+                Path(ref.source), rid, operation, access)
+            cached = self.invocation_receipt(rid, "review", operation, ref, access, normalized, schema)
+            token = _design_dispatch.set((self, rid, key, ref, access, operation))
+            try:
+                raw = await self.engine._independent_design_review(rid, ref, metadata, context,
+                    operation, schema=DesignReassessmentReview)
+            finally:
+                _design_dispatch.reset(token)
+            invocation = self.invocation_receipt(rid, "review", operation, ref, access, normalized, schema)
+            if (invocation is None or invocation["result"] != raw.model_dump()
+                    or cached is not None and invocation != cached):
+                raise StateConflict("Design review changed its exact completed invocation")
+        review = DesignReassessmentReview.model_validate(raw.model_dump())
+        self.require_current(rid, key)
+        require_design_source(self.candidates, ref, self.candidates.record(ref))
+        assessment = review.transition
+        if (assessment.input_hash != cursor["input"]["hash"]
+                or {row.change_id for row in assessment.changes} != {row["id"] for row in catalog}
+                or len(assessment.changes) != len(catalog)):
+            raise StateConflict("Design review lacks exact transition/change coverage")
+        prior = (value["guards"]["design/review-receipt"] or {}).get("review", {}).get("authority", {})
+        prior_choices = prior.get("technical_choices", [])
+        if (len(assessment.previous_choices) != len(prior_choices)
+                or {row.choice_id for row in assessment.previous_choices} != {row["id"] for row in prior_choices}):
+            raise StateConflict("Design review omitted a prior technical choice")
+        by_id = {row["id"]: row for row in catalog}
+        for row in assessment.changes:
+            for side, quote in (("before", row.previous_quote), ("after", row.current_quote)):
+                document = by_id[row.change_id][side]
+                body = self.artifacts.bytes(document["document"]["object"]).decode("utf-8") if document else ""
+                if (document is not None and (not quote or quote not in body)) or (document is None and quote):
+                    raise StateConflict("Design transition quote does not match its exact sealed document")
+        if review.approved and (not assessment.all_commitments_reviewed
+                or any(row.status == "unverified" for row in [*assessment.changes, *assessment.previous_choices])):
+            raise StateConflict("Unresolved design commitments cannot be approved")
+        return ref, metadata, review
+
+    async def accept_design_candidate(self, rid, key):
+        """Accept D normally; global design adoption still waits for Git publication."""
+        ref, metadata, review = await self.review_design(rid, key)
+        if not review.approved:
+            raise StateConflict("Rejected design review remains retained for scoped recovery")
+        cursor = self.require_current(rid, key)
+        operation = key + "/design-review"
+        invocation = self.store.get(rid, "invocation/" + operation)
+        authority = self.engine.authority.receipt(rid, review.model_dump())
+        authority_key = "authority/reviews/" + digest(review.model_dump())
+        if authority["operation"] != operation or authority.get("owned_candidate") != metadata.model_dump():
+            raise StateConflict("Design acceptance lost its exact independent review candidate/operation")
+        def publisher(previous):
+            def publish(current_ref, after, receipt):
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if (self.require_current_db(db, rid, key) != cursor
+                            or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != previous
+                            or self.store.checkpoint_get_db(db, rid, "invocation/" + operation) != invocation
+                            or self.store.checkpoint_get_db(db, rid, authority_key) != authority):
+                        raise StateConflict("Design source or reviewed evidence changed before acceptance")
+                    if self.artifacts.json(invocation["artifact"]) != review.model_dump():
+                        raise StateConflict("Design review artifact changed before acceptance")
+                    require_design_source(self.candidates, current_ref, previous)
+                    self.require_protection_evidence(db, rid, key, current_ref, previous)
+                    self.store._put(db, rid, "workspace-candidate/" + current_ref.id, after)
+            return publish
+        data = self.candidates.record(ref)
+        if not data.get("acceptance"):
+            if not data.get("gates", {}).get("design_review"):
+                self.candidates.retain_gate(ref, "design_review", [invocation["artifact"]], passed=True,
+                    publication=publisher(data))
+                data = self.candidates.record(ref)
+        # The ordinary acceptance validator also reconstructs the exact receipt
+        # on completed replay; the cursor alone cannot certify its metadata/gates.
+        self.candidates.accept(ref, metadata.model_dump(), publication=publisher(data))
+        accepted = self.candidates.record(ref)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self.require_current_db(db, rid, key) != cursor
+                    or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != accepted
+                    or self.store.checkpoint_get_db(db, rid, "invocation/" + operation) != invocation
+                    or self.store.checkpoint_get_db(db, rid, authority_key) != authority):
+                raise StateConflict("Completed design acceptance lost its exact owner or review")
+            self.require_accepted_design(db, rid, key, ref, accepted, metadata, review, invocation)
+        return ref, metadata, review, accepted["acceptance"]
+
+    def require_accepted_design(self, db, rid, key, ref, data, metadata, review, invocation):
+        """Read-only terminal consumer proof; no review or command is repeated."""
+        from .candidate_workspace import AcceptanceReceipt
+        require_design_source(self.candidates, ref, data)
+        receipt = self.artifacts.json(data["acceptance"])
+        expected = AcceptanceReceipt(candidate=ref.id, seal=ref.seal, spec_hash=digest(data["spec"]),
+            metadata=receipt["metadata"], gates=data["gates"], contracts=data["spec"]["contracts"]).model_dump()
+        gate = self.artifacts.json(data["gates"]["design_review"])
+        if (data["status"] not in {"ACCEPTED", "COMMITTED", "INTEGRATED"} or receipt != expected
+                or self.artifacts.json(receipt["metadata"]) != metadata.model_dump()
+                or gate != {"version": 1, "candidate": ref.id, "seal": ref.seal, "kind": "design_review",
+                    "passed": True, "evidence": [invocation["artifact"]], "spec_hash": digest(data["spec"])}
+                or self.artifacts.json(invocation["artifact"]) != review.model_dump()):
+            raise StateConflict("Completed design acceptance differs from its exact review/metadata/gates")
+        self.require_protection_evidence(db, rid, key, ref, data)
+
+    def require_protection_evidence(self, db, rid, key, ref, data):
+        from .authoring import protection_context
+        from .candidate_workspace import source_identity_scope
+        precheck = self.artifacts.json(data["precheck"])
+        if precheck["protected_paths"]:
+            cursor = self.store.checkpoint_get_db(db, rid, key)
+            request = protection_context(ref, self.protection_context(cursor),
+                self.candidates.verify_seal(ref, ref.seal), data["precheck"])
+            operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
+            saved = self.store.checkpoint_get_db(db, rid, "invocation/" + operation)
+            proof = self.artifacts.json(data["gates"]["protection"])
+            if (not saved or data.get("protection_observation") != data["gates"]["protection"]
+                    or data.get("protection_request") != digest(request)
+                    or proof != {"version": 1, "candidate": ref.id, "seal": ref.seal,
+                        "request": digest(request), "operation": operation, "invocation": saved, "approved": True}
+                    or self.artifacts.json(saved["artifact"]) != saved["result"]):
+                raise StateConflict("Completed design acceptance lost its actual protection producer")
+            with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+                authority = self.engine.authoring.agent.require_protection_invocation(ref, request, ReviewResult, saved)
+            if self.store.checkpoint_get_db(db, rid, "authority/reviews/" + digest(saved["result"])) != authority:
+                raise StateConflict("Completed design protection authority changed")
+
+    def prepare_design_source(self, rid, key):
+        """Prepare D from the proven M; no model, writer or design approval."""
+        cursor = self.require_current(rid, key)
+        value = self.artifacts.json(cursor["input"])
+        expected_guards = cursor.get("postimages", value["guards"])
+        guard_extra = cursor.get("guard_extra", value["guard_extra"])
+        owner_key = key + "/design-source"
+        owner = self.store.get(rid, owner_key)
+        fresh = owner is None
+        if fresh:
+            spec = CandidateSpec.for_run(self.store, run=rid, operation=owner_key, stage="design",
+                purpose="architecture_reassessment", generation=value["journal"]["reintegrations"],
+                allowed_paths=DESIGN_SCOPES, sensitive_paths=value["pending"]["spec"]["sensitive_paths"],
+                contracts={"delivery_design_reentry": key, "delivery_design_input": cursor["input"]["hash"]})
+            owner = {"version": 1, "phase": "creating", "input": cursor["input"], "spec": spec.model_dump(),
+                     "parent": value["pending"]["parent"], "merge": value["pending"]["merge"]}
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if (self.store.checkpoint_get_db(db, rid, owner_key) is not None
+                        or self._guards(db, rid, guard_extra) != expected_guards):
+                    raise StateConflict("Design source input changed before initialization reservation")
+                self._sources(rid, value)
+                self.store._put(db, rid, owner_key, owner)
+        if owner.get("phase") == "initialized":
+            ref = CandidateRef.model_validate(owner["candidate"])
+            require_design_source(self.candidates, ref, self.candidates.record(ref))
+            return ref
+        if owner.get("phase") != "creating" or owner.get("input") != cursor["input"]:
+            raise StateConflict("Design source creation has an unknown or changed owner")
+        if fresh:
+            ref = self.candidates.create(CandidateSpec.model_validate(owner["spec"]), value["journal"]["incoming"],
+                parent=CandidateRef.model_validate(owner["parent"]), initialization=owner["merge"])
+        else:
+            from .candidate_delivery import CandidateDelivery
+            ref = CandidateDelivery(self.engine).recover_creation(rid, owner)
+        if self.candidates.record(ref)["status"] == "PREPARED":
+            self.candidates.initialize_recheck(ref)
+        self.require_current(rid, key)
+        updated = {**owner, "phase": "initialized", "candidate": ref.model_dump()}
+        prepared = self.candidates.record(ref)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self.store.checkpoint_get_db(db, rid, owner_key) != owner
+                    or self.store.checkpoint_get_db(db, rid, key) != cursor
+                    or self.store.checkpoint_get_db(db, rid, key + "/input") != {"version": 1, "input": cursor["input"]}
+                    or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != prepared
+                    or self._guards(db, rid, guard_extra) != expected_guards):
+                raise StateConflict("Design source owner changed before completion")
+            self._sources(rid, value)
+            require_design_source(self.candidates, ref, prepared, owner=updated)
+            self.store._put(db, rid, owner_key, updated)
+        require_design_source(self.candidates, ref, self.candidates.record(ref))
+        return ref
+
+
+def require_design_source(candidates, ref, data, *, owner=None):
+    """Only the frozen merge inheritance is exempted; no author writes exist."""
+    from .candidate_workspace import _shape
+    spec = data["spec"]
+    key = spec.get("contracts", {}).get("delivery_design_reentry", "")
+    cursor = candidates.store.get(ref.run, key, {})
+    producer = candidates.store.get(ref.run, key + "/input", {})
+    owner = owner if owner is not None else candidates.store.get(ref.run, key + "/design-source", {})
+    if (cursor.get("version") != 1 or cursor.get("phase") not in {"frozen", "design_permission_reserved", "design_pending"}
+            or producer.get("input") != cursor.get("input")
+            or owner.get("input") != cursor.get("input") or owner.get("spec") != spec
+            or owner.get("phase") != "initialized" or owner.get("candidate") != ref.model_dump()
+            or spec["stage"] != "design" or spec["purpose"] != "architecture_reassessment"
+            or spec["contracts"].get("delivery_design_input") != cursor["input"]["hash"]
+            or data.get("writer") or data.get("parent") != owner["parent"]
+            or data.get("initialization") != owner["merge"]["receipt"]):
+        raise StateConflict("Read-only design source lost its exact frozen initialization owner")
+    candidates.require_initialization_observation(ref, data)
+    frozen = candidates.artifacts.json(cursor["input"])
+    expected = candidates.artifacts.json(frozen["pending"]["candidate"]["seal"])
+    seal = candidates.verify_seal(ref, ref.seal)
+    if seal.author_delta or _shape(seal.entries) != _shape(expected["entries"]):
+        raise StateConflict("Read-only design source differs from the frozen merged files")
+    return {row["path"] for row in seal.delta}
+
+
+def require_dispatch(stage, work, rid, operation, access):
+    selected = _design_dispatch.get()
+    if selected is None:
+        return
+    service, run, key, ref, expected, op = selected
+    expected_stage = "design" if expected.purpose == "architecture_reassessment" else "review"
+    if rid != run or stage != "material_probe" and (stage != expected_stage or operation != op or str(work) != ref.source or access != expected):
+        raise StateConflict("Readonly design dispatch lost its exact operation/source/access")
+    cursor = service.require_current(rid, key)
+    permit = service.engine.recovery_policy.validate_consumption(rid, cursor["design_permission"], expected={"design"})
+    if cursor["phase"] != "design_pending" or permit.get("phase") != "started":
+        raise StateConflict("Readonly design dispatch has no exact started owner permission")
+    require_design_source(service.candidates, ref, service.candidates.record(ref))
