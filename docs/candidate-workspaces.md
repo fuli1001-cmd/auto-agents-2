@@ -1500,3 +1500,12 @@ runtime evidence. Their constructed original incident and terminal permit inputs
 do not qualify a provider or prove real native failure admission. The runtime
 cases check correction budgets, refusal, actual checks, restart and explicit
 normal-recovery handoff without converting a new candidate into a legacy task.
+
+The delivery design-reentry input primitive freezes the original journal,
+accepted source, real merge, old/new complete design objects, authority records,
+task state and cumulative budgets. Its immutable producer is separate from the
+cursor. All dynamic authority/candidate references are collected in the same
+database snapshot; reentry also checks the complete private integration scene,
+including root/gitfile identity, ordinary modes and directory membership.
+The current `frozen` cursor enables no owner call, approval or delivery adoption.
+The design/plan/task/final continuation remains required before activation.

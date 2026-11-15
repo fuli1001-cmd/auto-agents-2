@@ -26,6 +26,14 @@ the existing active-research-correction/interruption/review tests in
 
 ## Architecture change combined with target advance
 
+The earlier expectations below describe the historical final-review-only route.
+The current contract requires a normal design-owner submission, independent
+design acceptance and reviewed PlanPatch impact before fresh final verification
+can restore delivery. The source/acceptance/budget freeze is implemented; owner
+and delivery continuation are being integrated. The original tests retain their
+failure status until that complete route is exercised. Their assertions will
+require current approved design evidence rather than an unverified exception.
+
 `test_reintegration_architecture_binding.py` modifies an existing architecture
 Markdown file on the real target branch when the first final-review response is
 produced, before delivery. Real Git
@@ -33,7 +41,7 @@ merge, command execution, authority validation and delivery consume the new tree
 
 * A fresh final review sees the changed document manifest and new source/basis;
   the old architecture receipt is explicitly unverified. A current independent
-  review can approve the merged state under the existing contract.
+  review could approve the merged state under that historical contract.
 * Replaying the old, otherwise valid final review fails with stale binding. The
   new user commit and isolated candidate remain; nothing is published and the
   accepted task's implementation round is not repeated or cleared.

@@ -141,6 +141,11 @@ class Store:
     def _put(self, db, rid, key, value):
         from .state_codec import _transaction
         _transaction(db, write=True)
+        if key.startswith('delivery/design-reentry/') and key.endswith('/input'):
+            from .faults import StateConflict
+            previous = self.checkpoint_get_db(db, rid, key)
+            if previous is not None and previous != value:
+                raise StateConflict('Delivery design input producer is immutable')
         if key.startswith('legacy-successor-inspection/') and key.endswith('/root'):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
