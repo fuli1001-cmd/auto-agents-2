@@ -1351,3 +1351,31 @@ receipts, allowing only this inspection's precise consumer/outcome/done
 postimages. A later baseline, multi-writer mapping, changed scope, missing retired
 source or a new repair of this inspection needs its own continuation; none is
 silently admitted by this narrow compatibility path.
+
+### Pending tasks after accepted dependency advancement
+
+A cleaned, sealed task whose original protection/execution authorization is complete
+and whose formal environment has not started can continue on an advanced accepted
+dependency baseline without another author or repair permit.
+The controller freezes the original consumer, author journal, candidate seal and
+lifecycle, task/plan/skill contracts, authority, all origins and rounds, and the
+complete clean integration filesystem. This admission is separate from rejected
+candidates, failed installations and independently authorized repair/recheck.
+
+The private snapshot and merge retain the original candidate unchanged. Each
+merge and materialization has a durable reservation; restart adopts only a unique
+completed receipt or known completed candidate. Unknown outcomes and conflicts
+remain blocked. A new initialized candidate has no writer capability and copies
+no validation gates. Protection review, environment, checks and independent task
+review operate on that initialized source. Its consumer and task state publish
+only after exact input and integration checks in the final transaction.
+
+Completed success binds the formal gate evidence, review invocation/authority,
+environment producer and actual source. A real check failure or independent
+review refusal publishes the rejected consumer, failed task evidence and its
+unique progress/budget observation atomically. Reentry returns the original
+failure without repeating commands or review. A subsequent independently
+permitted repair, another baseline advance after this continuation, and recovery
+after integrating this particular task before publishing `develop/done` still
+need their explicit continuation proof; the initial admission does not authorize
+them. This bounded path is not completion of the overall migration.

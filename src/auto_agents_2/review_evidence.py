@@ -57,6 +57,8 @@ class ReviewEvidence:
             db.execute("BEGIN IMMEDIATE")
             from .candidate_environment_repair import validate_terminal_publication
             validate_terminal_publication(self.store, db, rid, updates or {})
+            from .task_pending_baseline import validate_publication
+            validate_publication(self.store, db, rid, updates or {})
             from .legacy_successor_inspection import validate_publication
             validate_publication(self.store, db, rid, updates or {})
             def get(name):

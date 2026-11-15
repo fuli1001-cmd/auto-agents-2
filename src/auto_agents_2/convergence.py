@@ -78,6 +78,9 @@ class Convergence:
                 progress_receipt = {**result, 'state': state, 'budget_before': budget, 'budget_after': after,
                     'approved': approved, 'phase': phase, **({'context': receipt_context} if receipt_context is not None else {})}
                 terminal_updates = {}
+                if receipt_context and receipt_context.get('pending_baseline_failure'):
+                    from .task_pending_baseline import failure_updates
+                    terminal_updates = failure_updates(self.store, db, rid, receipt_context, progress_receipt)
                 if receipt_context and receipt_context.get('generator_inspection'):
                     from .candidate_generator_failure import publication_updates
                     terminal_updates = publication_updates(self.store, db, rid, receipt_context, progress_receipt)

@@ -6,6 +6,7 @@ import pytest
 from test_recovery_policy import ready
 from test_workflow import CodingAgent, engine
 
+from auto_agents_2.candidate_workspace import execution_scope
 from auto_agents_2.errors import DependencyResolutionError, EnvironmentCommandError
 from auto_agents_2.faults import HumanIntervention, StateConflict
 from auto_agents_2.installation_failure import command_failure
@@ -15,13 +16,13 @@ from auto_agents_2.util import digest
 
 
 class ParallelAgent(CodingAgent):
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         if stage == 'implement' and context['task']['id'] == 'T2':
             self.calls.append((stage, fresh))
             return ImplementationResult(summary='independent increment', changes=[
                 Change(path='inc.py', content='def inc(value): return value + 1\n'),
                 Change(path='tests/test_inc.py', content='from inc import inc\ndef test_inc(): assert inc(2) == 3\n')])
-        result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+        result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
         if stage == 'plan':
             first = result.tasks[0]
             first.allowed_paths = ['calc.py', 'tests/test_calc.py']
@@ -44,28 +45,33 @@ async def test_real_engine_two_commands_wait_independently_before_retry(tmp_path
     write_json(workflow.config.path, config)
     request = tmp_path / 'request.md'
     request.write_text('Addition and independent increment')
-    original_environment = workflow._environment
+    original_environment = workflow._candidate_environment
     barrier, calls = asyncio.Event(), []
     failing = True
 
-    async def environment(work, *args, **kwargs):
+    async def environment(ref, *args, **kwargs):
         nonlocal failing
-        task_id = work.name.split('-')[0]
+        from pathlib import Path
+        candidates = workflow.authoring.candidates
+        task_id = candidates.record(ref)['spec']['task']
+        work = Path(ref.source)
         if task_id in {'T1', 'T2'}:
             calls.append(task_id)
-        if failing:
+        if failing and task_id in {'T1', 'T2'}:
             if len(calls) == 2:
                 barrier.set()
             await asyncio.wait_for(barrier.wait(), 10)
             # Actual manager capture and process exit, but no network or install.
-            await workflow.environments._command([sys.executable, '-c',
-                "import sys; print('original unknown ' + sys.argv[1]); sys.exit(41)", task_id], work, {}, [work])
-        return await original_environment(work, *args, **kwargs)
+            binding = candidates.execution_binding(ref, [])
+            with execution_scope(binding, candidates), workflow.resources.temporary('parallel-prerequisite') as scratch:
+                await workflow.environments._command([sys.executable, '-c',
+                    "import sys; print('original unknown ' + sys.argv[1]); sys.exit(41)", task_id], work, {}, [scratch])
+        return await original_environment(ref, *args, **kwargs)
 
     async def pause(question):
         raise asyncio.CancelledError()
 
-    workflow._environment = environment
+    workflow._candidate_environment = environment
     workflow.question_handler = pause
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(str(request))
@@ -82,7 +88,9 @@ async def test_real_engine_two_commands_wait_independently_before_retry(tmp_path
         assert evidence['controller_task']['plan_hash'] == plan_hash
         assert evidence['controller_task']['source_hash'] == workflow.store.get(rid, 'develop/task/' + task)['source_hash']
         assert any('original unknown ' + task in workflow.artifacts.read(ref) for ref in evidence['logs'])
-        assert workflow.store.get(rid, 'develop/task/' + task)['phase'] == 'applied'
+        retained = workflow.store.get(rid, 'develop/task/' + task)
+        assert retained['phase'] == 'sealed' and retained['output_protocol'] == 'workspace-files-v1'
+        assert workflow.store.get(rid, 'candidate-environment/' + retained['candidate']['id']) is None
     question = workflow.store.pending(rid)[0]
     assert 'Task T1:' in question['prompt']
     workflow.store.answer(question['id'], 'y', question['artifact_hash'])
@@ -143,19 +151,23 @@ async def test_successful_sibling_is_integrated_while_failed_task_keeps_its_wait
     write_json(workflow.config.path, config)
     request = tmp_path / 'request.md'
     request.write_text('Addition and independent increment')
-    original_environment = workflow._environment
+    original_environment = workflow._candidate_environment
     failures = []
 
-    async def environment(work, *args):
-        if work.name.startswith('T2-'):
+    async def environment(ref, *args, **kwargs):
+        from pathlib import Path
+        candidates = workflow.authoring.candidates
+        work = Path(ref.source)
+        if candidates.record(ref)['spec']['task'] == 'T2':
             failures.append(True)
-            await workflow.environments._command([sys.executable, '-c', "raise SystemExit(41)"], work, {}, [work])
-        return await original_environment(work, *args)
+            with execution_scope(candidates.execution_binding(ref, []), candidates), workflow.resources.temporary('parallel-prerequisite') as scratch:
+                await workflow.environments._command([sys.executable, '-c', "raise SystemExit(41)"], work, {}, [scratch])
+        return await original_environment(ref, *args, **kwargs)
 
     async def pause(question):
         raise asyncio.CancelledError()
 
-    workflow._environment, workflow.question_handler = environment, pause
+    workflow._candidate_environment, workflow.question_handler = environment, pause
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(str(request))
     rid = workflow.store.current()['id']
@@ -167,7 +179,7 @@ async def test_successful_sibling_is_integrated_while_failed_task_keeps_its_wait
         await workflow.start()
     assert failures == [True] and workflow.store.pending(rid) == [question]
     workflow.store.answer(question['id'], 'y', question['artifact_hash'])
-    workflow._environment = original_environment
+    workflow._candidate_environment = original_environment
     assert (await workflow.start())['status'] == 'SUCCEEDED'
     assert workflow.store.get(rid, 'rounds/T1')['round'] == 1
 

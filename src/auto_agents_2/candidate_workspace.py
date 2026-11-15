@@ -783,7 +783,7 @@ class CandidateWorkspace:
             if data["spec"]["contracts"].get("final_plan_transition"):
                 owner = self.store.get(ref.run, data["spec"]["contracts"]["final_task_repair"])
                 require_merge_input(self, ref, data, owner["input"])
-        if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification", "final_task_recheck", "task_plan_recheck"}:
+        if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification", "final_task_recheck", "task_plan_recheck", "task_pending_baseline"}:
             raise StateConflict("Controller delivery inspection cannot issue an author lease")
         if data["status"] != "PREPARED":
             raise StateConflict("Candidate already dispatched; reconcile it without another writer")
@@ -1097,7 +1097,7 @@ class CandidateWorkspace:
             raise PolicyViolation("Unknown candidate acceptance stage")
         if data["spec"]["stage"] == "implement" and data["spec"]["purpose"] == "delivery_repair":
             required = {"formal_checks", "final_review"}
-        if data["spec"]["purpose"] == "task_plan_recheck":
+        if data["spec"]["purpose"] in {"task_plan_recheck", "task_pending_baseline"}:
             if data["spec"]["stage"] != "implement" or data.get("writer"):
                 raise StateConflict("Plan task inspection cannot accept an author operation")
             self.require_initialization_observation(ref, data)

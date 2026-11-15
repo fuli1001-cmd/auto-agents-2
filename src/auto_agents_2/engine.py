@@ -2779,8 +2779,9 @@ class WorkflowEngine:
         observation = self.store.get(rid, "replanning/evidence/task/" + owner) if checked else None
         phase = "checks" if checked else "environment" if saved.get("environment_error") else (
             "candidate" if saved.get("candidate_error") else "proposal")
-        atomic_progress = saved.get("plan_recheck") or saved.get("failed_generator_repair") and checked
-        receipt_context = ({"failure": saved["failed_repair_failure"], "consumer": saved}
+        atomic_progress = saved.get("plan_recheck") or saved.get("pending_baseline") or saved.get("failed_generator_repair") and checked
+        receipt_context = ({"consumer": saved, "pending_baseline": saved["pending_baseline"]}
+            if saved.get("pending_baseline") else {"failure": saved["failed_repair_failure"], "consumer": saved}
             if saved.get("failed_repair_failure") else {"consumer": saved}
             if saved.get("failed_generator_repair") else None)
         progress = self.convergence.observe(rid, owner, token, observation, approved=approved, phase=phase,
@@ -3787,6 +3788,12 @@ class WorkflowEngine:
         skill_policy = self.store.get(rid, "skills/policy")
         if skill_policy is not None:
             contracts["task_skill_policy"] = skill_policy["hash"]
+        if saved.get("pending_baseline") and not saved.get("commit"):
+            from .task_pending_baseline import finish_failure, require_current
+            failure = finish_failure(self, rid, saved)
+            if failure is not None:
+                raise RecoveryNeeded(failure)
+            require_current(self, rid, saved)
         if saved.get("plan_successor"):
             from .plan_task_successor import require
             require(self, rid, task, base, plan, saved)
@@ -3813,9 +3820,16 @@ class WorkflowEngine:
                 saved = prepare_recheck(self, rid, task, saved, base)
             if saved["base"] != base:
                 from .task_baselines import prepare_candidate_recheck, prepare_candidate_repair
-                saved = (prepare_candidate_recheck(self, rid, task, saved, base, state)
-                         if saved.get("phase") == "reverify" else prepare_candidate_repair(self, rid, task, saved, base))
+                if saved.get("phase") == "sealed" and not saved.get("recovery_permit"):
+                    from .task_pending_baseline import prepare
+                    saved = prepare(self, rid, task, base, plan, saved, contracts, context)
+                else:
+                    saved = (prepare_candidate_recheck(self, rid, task, saved, base, state)
+                             if saved.get("phase") == "reverify" else prepare_candidate_repair(self, rid, task, saved, base))
             if saved.get("commit"):
+                if saved.get("pending_baseline"):
+                    from .task_pending_baseline import require_completed
+                    return require_completed(self, rid, task, saved)
                 ref = CandidateRef.model_validate(saved["candidate"])
                 candidates.verify_seal(ref, ref.seal)
                 if saved.get("candidate_recheck"):
@@ -3981,13 +3995,17 @@ class WorkflowEngine:
                 checks = await self._checks(rid, commands, work, environment, task)
                 saved.update(phase="tested", checks=[c.model_dump() for c in checks])
                 self.store.checkpoint(rid, key, saved)
-                self._replan_checks(rid, f"task/{task.origin_id or task.id}", commands, checks, work, environment)
+                self._replan_checks(rid, f"task/{task.origin_id or task.id}", commands, checks, work, environment,
+                    **({"defer_task_states": True} if saved.get("pending_baseline") else {}))
                 if not passed(checks):
                     saved["phase"] = "rejected"
                     from .task_feedback import failure_input
                     failure = check_failure(commands, checks, task=task, evidence_ref=key)
                     failure = failure.model_copy(update={"evidence": {
                         **failure.evidence, **failure_input(self, rid, task, saved)}})
+                    if saved.get('pending_baseline'):
+                        from .task_pending_baseline import finish_failure
+                        raise RecoveryNeeded(finish_failure(self, rid, self.store.get(rid, key), failure))
                     if saved.get('failed_generator_repair'):
                         saved['failed_repair_failure'] = failure.model_dump()
                         self._task_progress(rid, task, saved, checked=True)
@@ -4017,6 +4035,10 @@ class WorkflowEngine:
                 self._task_design_context(rid, work)
                 if not review.approved:
                     saved["phase"] = "rejected"
+                    if saved.get('pending_baseline'):
+                        failure = self._task_failure(rid, task, saved, kind='review', step='review', record_outcome=False)
+                        from .task_pending_baseline import finish_failure
+                        raise RecoveryNeeded(finish_failure(self, rid, self.store.get(rid, key), failure))
                     if saved.get('failed_generator_repair'):
                         failure = self._task_failure(rid, task, saved, kind='review', step='review', record_outcome=False)
                         saved['failed_repair_failure'] = failure.model_dump()
@@ -4048,6 +4070,9 @@ class WorkflowEngine:
                     if saved.get("plan_recheck"):
                         from .plan_task_recheck import require
                         require(self, rid, task, base, plan, saved)
+                    if saved.get("pending_baseline"):
+                        from .task_pending_baseline import require_current
+                        require_current(self, rid, saved)
                     candidates.retain_gate(ref, "formal_checks", [checks_ref], passed=True)
                     candidates.retain_gate(ref, "implementation_review", [review_ref], passed=True)
                     acceptance = candidates.accept(ref, {**change.model_dump(), "output_protocol": "workspace-files-v1"})
