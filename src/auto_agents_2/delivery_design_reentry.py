@@ -118,10 +118,18 @@ class DeliveryDesignReentry:
         for candidate in (parent, ref):
             self.candidates.verify_seal(candidate, candidate.seal)
         work = Path(value["pending"]["integration"])
-        if (git(work, "rev-parse", "HEAD") != value["pending"]["base"]
-                or tree_hash(work) != value["pending"]["baseline_hash"]):
+        key = PREFIX + digest([journal["candidate_binding"], journal["incoming"]])
+        handoff = self.store.get(rid, key + "/design-handoff-input")
+        completed = False
+        if handoff is not None:
+            frozen_handoff = self.artifacts.json(handoff)
+            child = self.candidates.record(CandidateRef.model_validate(frozen_handoff["before"]["ref"]))
+            completed = child.get("status") == "INTEGRATED" or child.get("handoff_receipt") is not None
+        if completed or git(work, "rev-parse", "HEAD") != value["pending"]["base"]:
+            self.require_handoff_scene(rid, value, work)
+        elif tree_hash(work) != value["pending"]["baseline_hash"]:
             raise StateConflict("Design reentry private integration changed")
-        if value.get("integration_scene") is not None:
+        elif value.get("integration_scene") is not None:
             from .candidate_task_handoff import snapshot
             if snapshot(self.engine, work, pending["base"]) != value["integration_scene"]:
                 raise StateConflict("Design reentry integration identity or complete source changed")
@@ -287,7 +295,7 @@ class DeliveryDesignReentry:
                 operation=key + "/design-owner", controller_owned=True, candidates={"design": action}, publication=publish)
         return self.require_current(rid, key)
 
-    async def submit_design(self, rid, key):
+    async def submit_design(self, rid, key, *, consume_only=False):
         """The design role submits exact documents readonly; review is separate."""
         from .candidate_workspace import WorkspaceAccess, source_identity_scope
 
@@ -342,10 +350,13 @@ class DeliveryDesignReentry:
             normalized, schema = self.engine._prepare_invocation_context("design", request, DesignSubmission,
                 Path(ref.source), rid, operation, access)
             cached = self.submission_receipt(rid, operation, ref, access, normalized, schema)
+            if consume_only and cached is None:
+                raise StateConflict("Completed design submission lost its original invocation")
             token = _design_dispatch.set((self, rid, key, ref, access, operation))
             try:
-                result = await self.engine._invoke("design", request, DesignSubmission, Path(ref.source), rid,
-                    operation, interactive_retry=False, workspace_access=access)
+                result = (schema.model_validate(cached["result"]) if cached is not None else
+                    await self.engine._invoke("design", request, DesignSubmission, Path(ref.source), rid,
+                        operation, interactive_retry=False, workspace_access=access))
             finally:
                 _design_dispatch.reset(token)
             saved = self.submission_receipt(rid, operation, ref, access, normalized, schema)
@@ -419,10 +430,10 @@ class DeliveryDesignReentry:
                 "This review cannot replace user product choices or human prototype approval."}
         return context
 
-    async def review_design(self, rid, key):
+    async def review_design(self, rid, key, *, consume_only=False):
         """Normal independent design review, with additional transition coverage."""
         from .candidate_workspace import WorkspaceAccess, source_identity_scope
-        ref, proposal = await self.submit_design(rid, key)
+        ref, proposal = await self.submit_design(rid, key, consume_only=consume_only)
         if proposal.disposition != "submit_existing" or proposal.questions:
             raise StateConflict("Retained design proposal requires its scoped revision/question continuation")
         cursor = self.require_current(rid, key)
@@ -444,10 +455,13 @@ class DeliveryDesignReentry:
             normalized, schema = self.engine._prepare_invocation_context("review", request, DesignReassessmentReview,
                 Path(ref.source), rid, operation, access)
             cached = self.invocation_receipt(rid, "review", operation, ref, access, normalized, schema)
+            if consume_only and cached is None:
+                raise StateConflict("Completed design review lost its original invocation")
             token = _design_dispatch.set((self, rid, key, ref, access, operation))
             try:
-                raw = await self.engine._independent_design_review(rid, ref, metadata, context,
-                    operation, schema=DesignReassessmentReview)
+                raw = (schema.model_validate(cached["result"]) if cached is not None else
+                    await self.engine._independent_design_review(rid, ref, metadata, context,
+                        operation, schema=DesignReassessmentReview))
             finally:
                 _design_dispatch.reset(token)
             invocation = self.invocation_receipt(rid, "review", operation, ref, access, normalized, schema)
@@ -728,6 +742,174 @@ class DeliveryDesignReentry:
         frozen = self.artifacts.json(self.store.get(rid, key)["input"])
         parent = self.candidates.record(CandidateRef.model_validate(frozen["pending"]["parent"]))
         return [frozen["journal"]["incoming"], parent["commit"]]
+
+    def require_handoff_scene(self, rid, value, work):
+        """Admit only this design's exact fixed FF postimage, never new lineage."""
+        from .candidate_task_handoff import snapshot
+        key = PREFIX + digest([value["journal"]["candidate_binding"], value["journal"]["incoming"]])
+        producer = self.store.get(rid, key + "/design-handoff-input")
+        if not producer:
+            raise StateConflict("Design reentry integration advanced without its owned handoff")
+        saved = self.artifacts.json(producer)
+        before, intent = saved["before"], saved["intent"]
+        ref = CandidateRef.model_validate(before["ref"])
+        current = self.candidates.record(ref)
+        with_intent = {**before, "handoff_intent": intent}
+        completed = {**with_intent, "status": "INTEGRATED", "handoff_receipt": {**intent, "status": "completed"}}
+        if (saved.get("version") != 1 or saved.get("input") != self.store.get(rid, key)["input"]
+                or saved.get("scene") != value["integration_scene"] or current not in (with_intent, completed)
+                or intent != self.design_handoff_intent(value, before)
+                or self.store.get(rid, key + "/design-git") != saved["git"]
+                or self.store.get(rid, key + "/design-git-input") != saved["git_input"]
+                or self.store.get(rid, key + "/design-git-intent") != saved["git_intent"]):
+            raise StateConflict("Design handoff lost its immutable accepted source/intent")
+        require_design_source(self.candidates, ref, current)
+        controller = self.require_handoff_commit(saved, ref)
+        seal = self.candidates.verify_seal(ref, ref.seal)
+        controller.require_tree(intent["tree"], before["baseline"], seal, self.artifacts)
+        self.engine.workspaces.verify_stage_checkout(work, intent, seal)
+        scene = snapshot(self.engine, work, intent["commit"])
+        original = value["integration_scene"]
+        if any(scene[name] != original[name] for name in ("path", "root", "marker", "marker_hash")):
+            raise StateConflict("Design handoff replaced its original integration root/Git marker")
+        for name, mode in scene["modes"].items():
+            entry = seal.entries.get(name)
+            if entry is not None:
+                expected = entry["mode"]
+            elif scene["entries"].get(name) == original["entries"].get(name):
+                expected = original["modes"].get(name)
+            else:
+                raise StateConflict("Design handoff has an unexplained inherited source entry")
+            if mode != expected:
+                raise StateConflict("Design handoff mode differs from its exact accepted source")
+        return scene
+
+    def require_handoff_commit(self, saved, ref):
+        from .candidate_workspace import directory_identity
+        from .workspace import CandidateGit
+        before = saved["before"]
+        try:
+            frozen = self.artifacts.json(saved["git_input"])
+            fixed = self.artifacts.json(saved["git_intent"])
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise StateConflict("Design handoff private Git producer artifact is missing or corrupt") from exc
+        intent, commit = before["commit_intent"], before["commit"]
+        key = before["spec"]["contracts"]["delivery_design_reentry"]
+        invocation = self.store.get(ref.run, "invocation/" + key + "/design-review")
+        authority = self.store.get(ref.run, "authority/reviews/" + digest(frozen["authority"]["review"]))
+        expected = {**frozen["before"], "commit_intent": intent, "commit": commit, "status": "COMMITTED"}
+        if (frozen.get("version") != 1 or frozen.get("input") != saved["input"]
+                or frozen.get("invocation") != invocation or frozen.get("authority") != authority
+                or fixed != {"version": 1, "input": saved["git_input"], "intent": intent} or expected != before
+                or saved["git"] != {"version": 1, "phase": "committed", "input": saved["git_input"],
+                    "intent": intent, "intent_receipt": saved["git_intent"], "commit": commit}):
+            raise StateConflict("Design handoff lost its original accepted Git producer chain")
+        controller = CandidateGit(self.engine.project, Path(ref.source),
+            self.store.root / "candidate-control" / ref.run / ref.id)
+        if (frozen["repository"] != {"path": str(controller.git_dir), "identity": directory_identity(controller.git_dir)}
+                or frozen["control"] != {"path": str(controller.control), "identity": directory_identity(controller.control),
+                                          "index": str(controller.index)}):
+            raise StateConflict("Design handoff private Git repository/control changed")
+        controller.require_commit(intent, commit)
+        controller.require_tree(intent["tree"], before["baseline"], self.candidates.verify_seal(ref, ref.seal), self.artifacts)
+        if controller.run("for-each-ref", "--format=%(objectname)", intent["ref"]).decode().strip() != commit:
+            raise StateConflict("Design handoff private commit ref changed")
+        return controller
+
+    def design_handoff_intent(self, value, data):
+        from .skill_candidates import verify_anchors
+        ref = CandidateRef.model_validate(data["ref"])
+        seal = self.candidates.verify_seal(ref, ref.seal)
+        anchors = verify_anchors(self.candidates, ref, data)
+        omitted = sorted(name for name in anchors if not any(
+            path.startswith(name + "/") and entry["kind"] != "directory" for path, entry in seal.entries.items()))
+        intent = {"version": 1, "target": value["pending"]["integration"], "before": value["journal"]["incoming"],
+            "commit": data["commit"], "tree": data["commit_intent"]["tree"],
+            "seal": data["ref"]["seal"], "acceptance": data["acceptance"]}
+        if omitted:
+            intent["git_omitted_anchors"] = omitted
+        return intent
+
+    async def handoff_design_candidate(self, rid, key):
+        """Use the normal stage FF, retaining global design and delivery consumers."""
+        producer = self.store.get(rid, key + "/design-handoff-input")
+        if producer is None:
+            ref, metadata, review, _, _ = await self.commit_design_candidate(rid, key)
+            cursor = self.require_current(rid, key)
+            value = self.artifacts.json(cursor["input"])
+            before = self.candidates.record(ref)
+            saved = {"version": 1, "input": cursor["input"], "before": before,
+                "intent": self.design_handoff_intent(value, before), "scene": value["integration_scene"],
+                "git": self.store.get(rid, key + "/design-git"),
+                "git_input": self.store.get(rid, key + "/design-git-input"),
+                "git_intent": self.store.get(rid, key + "/design-git-intent")}
+            producer = self.artifacts.put(saved, "delivery_design_handoff_input")
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if (self.require_current_db(db, rid, key) != cursor
+                        or self.store.checkpoint_get_db(db, rid, key + "/design-handoff-input") is not None
+                        or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != before
+                        or any(self.store.checkpoint_get_db(db, rid, key + suffix) != saved[name] for suffix, name in (
+                            ("/design-git", "git"), ("/design-git-input", "git_input"), ("/design-git-intent", "git_intent")))):
+                    raise StateConflict("Design handoff input changed before reservation")
+                invocation = self.require_design_invocation(rid, key, ref, metadata, review, cursor)
+                self.require_accepted_design(db, rid, key, ref, before, metadata, review, invocation)
+                self.require_handoff_commit(saved, ref)
+                self.store._put(db, rid, key + "/design-handoff-input", producer)
+        else:
+            # Reconstruct through the original controller reference producer.
+            # Artifact JSON key sorting is not a new quotation presentation or
+            # permission to reauthor/review a completed operation.
+            ref, metadata, review = await self.review_design(rid, key, consume_only=True)
+            cursor = self.require_current(rid, key)
+            value = self.artifacts.json(cursor["input"])
+            saved = self.artifacts.json(producer)
+            before = saved["before"]
+            if ref.model_dump() != before["ref"]:
+                raise StateConflict("Design handoff cannot replace its original reviewed source")
+        intent = saved["intent"]
+        pending = {**before, "handoff_intent": intent}
+        completed = {**pending, "status": "INTEGRATED", "handoff_receipt": {**intent, "status": "completed"}}
+        def require(db):
+            if (self.require_current_db(db, rid, key) != cursor
+                    or self.store.checkpoint_get_db(db, rid, key + "/design-handoff-input") != producer
+                    or self.artifacts.json(producer) != saved
+                    or any(self.store.checkpoint_get_db(db, rid, key + suffix) != saved[name] for suffix, name in (
+                        ("/design-git", "git"), ("/design-git-input", "git_input"), ("/design-git-intent", "git_intent")))):
+                raise StateConflict("Design handoff owner or fixed producer changed")
+            data = self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id)
+            if data not in (before, pending, completed):
+                raise StateConflict("Design handoff has an unknown candidate afterimage")
+            invocation = self.require_design_invocation(rid, key, ref, metadata, review, cursor)
+            self.require_accepted_design(db, rid, key, ref, data, metadata, review, invocation)
+            self.require_handoff_commit(saved, ref)
+            return data
+        def publish(current_ref, after):
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                previous = require(db)
+                if current_ref != ref or after not in (pending, completed) or previous == completed and after != completed:
+                    raise StateConflict("Design handoff attempted an unrelated stage transition")
+                self.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+        def before_git(current_ref, data):
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if current_ref != ref or require(db) != data:
+                    raise StateConflict("Design handoff inputs changed before Git")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if require(db) == completed:
+                # A completed consumer has no remaining write authority, even
+                # when a user deliberately restores the original clean base.
+                self.require_handoff_scene(rid, value, Path(intent["target"]))
+                return ref, metadata, review, intent["commit"]
+        commit = self.engine.workspaces.handoff_candidate(self.candidates, ref, Path(intent["target"]),
+            publication=publish, before_handoff=before_git)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if require(db) != completed:
+                raise StateConflict("Design handoff lost its exact completed receipt")
+        return ref, metadata, review, commit
 
     def prepare_design_source(self, rid, key):
         """Prepare D from the proven M; no model, writer or design approval."""

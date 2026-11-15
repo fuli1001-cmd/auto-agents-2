@@ -835,10 +835,15 @@ class WorkspaceManager:
         persist(data)
         return commit
 
-    def handoff_candidate(self, candidates, ref, target):
+    def handoff_candidate(self, candidates, ref, target, *, publication=None, before_handoff=None):
         """Journal an exact stage fast-forward; never adopt a third Git postimage."""
         from .safe_files import directory_fd, regular_file
         data = candidates.record(ref)
+        def persist(after):
+            if publication is None:
+                candidates._save(ref, after)
+            else:
+                publication(ref, after)
         seal = candidates.verify_seal(ref, ref.seal)
         from .skill_candidates import verify_anchors
         anchors = verify_anchors(candidates, ref, data)
@@ -865,12 +870,14 @@ class WorkspaceManager:
             if legacy_mode:
                 intent["legacy_plan_mode"] = legacy_mode
             data["handoff_intent"] = intent
-            candidates._save(ref, data)
+            persist(data)
         if (intent["target"] != str(target) or intent["commit"] != commit or intent["seal"] != ref.seal
                 or intent["acceptance"] != data["acceptance"] or intent["before"] != data["baseline"]["commit"]
                 or intent.get("git_omitted_anchors", []) != omitted_anchors
                 or intent.get("legacy_plan_mode") != legacy_mode):
             raise StateConflict("Stage handoff intent changed")
+        if before_handoff is not None:
+            before_handoff(ref, data)
         head = git(target, "rev-parse", "HEAD")
         if head not in {intent["before"], commit} or git(target, "status", "--porcelain", "--untracked-files=all"):
             raise StateConflict("Stage handoff has a third user postimage; preserve the journal")
@@ -904,7 +911,7 @@ class WorkspaceManager:
         finish_mode(target, intent)
         self.verify_stage_checkout(target, intent, seal)
         data.update(status="INTEGRATED", handoff_receipt={**intent, "status": "completed"})
-        candidates._save(ref, data)
+        persist(data)
         return commit
 
     @staticmethod

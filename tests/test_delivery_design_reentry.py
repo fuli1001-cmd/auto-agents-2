@@ -975,3 +975,172 @@ async def test_design_git_before_tree_budget_drift_blocks_private_write(tmp_path
     assert workflow.store.run(rid)["data"]["replans"] == 47
     assert workflow.store.get(rid, key + "/design-git")["phase"] == "reserved"
     assert workflow.store.get(rid, key + "/design-git-intent") is None
+
+
+async def test_design_normal_handoff_preserves_frozen_owner_and_global_approval(tmp_path, monkeypatch):
+    from auto_agents_2.design_documents import DesignDocuments
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    before_rounds = workflow.store.task_origin_state(rid)
+    public = git(workflow.project, "rev-parse", "HEAD")
+    index = (workflow.project / ".git/index").read_bytes()
+    results = []
+    async def run_owner(run, **kwargs):
+        results.append(await owner.handoff_design_candidate(run, key))
+        raise asyncio.CancelledError("Private design FF completed; global publication not performed")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    before_calls = list(calls)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert results[0] == results[1] and calls == before_calls
+    ref, metadata, review, commit = results[0]
+    data = workflow.authoring.candidates.record(ref)
+    integration = Path(value["pending"]["integration"])
+    assert data["status"] == "INTEGRATED" and data["handoff_receipt"]["status"] == "completed"
+    assert git(integration, "rev-parse", "HEAD") == commit
+    assert [Path(ref.source).stat().st_dev, Path(ref.source).stat().st_ino] == ref.directory_identity
+    assert owner.require_current(rid, key)["phase"] == "design_pending"
+    assert DesignDocuments(workflow).context(rid, integration)["status"] == "unverified"
+    assert workflow.store.get(rid, "design") == workflow.artifacts.json(value["record"]["input"])["guards"]["design"]
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+    assert workflow.store.task_origin_state(rid) == before_rounds
+    assert git(workflow.project, "rev-parse", "HEAD") == public
+    assert (workflow.project / ".git/index").read_bytes() == index
+
+
+@pytest.mark.parametrize("damage", [None, "user_edit", "missing_review", "budget"])
+async def test_design_handoff_after_real_ff_reconciles_only_exact_owned_postimage(tmp_path, monkeypatch, damage):
+    import auto_agents_2.workspace as workspace_module
+    from auto_agents_2.candidate_workspace import CandidateRef
+    from auto_agents_2.state_codec import delete_query_db
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    integration = Path(value["pending"]["integration"])
+    actual_git = workspace_module.git
+    merges, results = [], []
+    def interrupt(work, *args):
+        result = actual_git(work, *args)
+        if Path(work) == integration and "merge" in args and "--ff-only" in args:
+            merges.append(args[-1])
+            raise asyncio.CancelledError("Actual FF succeeded, completed receipt not saved")
+        return result
+    async def run_owner(run, **kwargs):
+        results.append(await owner.handoff_design_candidate(run, key))
+        raise asyncio.CancelledError("Private handoff completed")
+    monkeypatch.setattr(workspace_module, "git", interrupt)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(merges) == 1 and not results
+    saved = workflow.artifacts.json(workflow.store.get(rid, key + "/design-handoff-input"))
+    ref = CandidateRef.model_validate(saved["before"]["ref"])
+    data = workflow.authoring.candidates.record(ref)
+    assert data["status"] == "COMMITTED" and data.get("handoff_intent") and not data.get("handoff_receipt")
+    assert actual_git(integration, "rev-parse", "HEAD") == merges[0]
+    before_calls, before_rounds = list(calls), workflow.store.task_origin_state(rid)
+    if damage == "user_edit":
+        (integration / "calc.py").write_text("Preserve concurrent user edit after real FF\n")
+    elif damage == "budget":
+        workflow.store.update(rid, replans=47)
+    elif damage == "missing_review":
+        with workflow.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            delete_query_db(db, "SELECT slot_order FROM checkpoint_records WHERE run_id=? AND key=?",
+                            (rid, "invocation/" + key + "/design-review"))
+    if damage:
+        with pytest.raises(StateConflict):
+            await workflow.start(run_id=rid)
+        assert not results
+        assert workflow.authoring.candidates.record(ref) == data
+        if damage == "user_edit":
+            assert (integration / "calc.py").read_text() == "Preserve concurrent user edit after real FF\n"
+        elif damage == "budget":
+            assert workflow.store.run(rid)["data"]["replans"] == 47
+        else:
+            assert workflow.store.get(rid, "invocation/" + key + "/design-review") is None
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+        assert len(results) == 1 and results[0][0] == ref and results[0][3] == merges[0]
+        assert workflow.authoring.candidates.record(ref)["handoff_receipt"]["status"] == "completed"
+    assert len(merges) == 1 and calls == before_calls
+    assert workflow.store.task_origin_state(rid) == before_rounds
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+async def test_design_handoff_ref_drift_after_reservation_refuses_before_ff(tmp_path, monkeypatch):
+    import auto_agents_2.workspace as workspace_module
+    from auto_agents_2.workspace import CandidateGit
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    handoff = workflow.workspaces.handoff_candidate
+    before_head = workspace_module.git(Path(value["pending"]["integration"]), "rev-parse", "HEAD")
+    changed = {}
+    def before_ff(candidates, ref, target, **kwargs):
+        data = candidates.record(ref)
+        controller = CandidateGit(workflow.project, Path(ref.source), workflow.store.root / "candidate-control" / rid / ref.id)
+        replacement = data["commit_intent"]["parents"][0]
+        controller.run("update-ref", data["commit_intent"]["ref"], replacement, data["commit"])
+        changed.update(controller=controller, ref=data["commit_intent"]["ref"], replacement=replacement)
+        return handoff(candidates, ref, target, **kwargs)
+    async def run_owner(run, **kwargs):
+        await owner.handoff_design_candidate(run, key)
+    monkeypatch.setattr(workflow.workspaces, "handoff_candidate", before_ff)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert changed and changed["controller"].run("for-each-ref", "--format=%(objectname)", changed["ref"]).decode().strip() == changed["replacement"]
+    assert workspace_module.git(Path(value["pending"]["integration"]), "rev-parse", "HEAD") == before_head
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+@pytest.mark.parametrize("damage", ["rollback", "missing_git_input", "corrupt_git_input", "provider_receipt"])
+async def test_completed_design_handoff_has_no_new_ff_authority_and_keeps_full_commit_producers(tmp_path, monkeypatch, damage):
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    retained = {}
+    async def run_owner(run, **kwargs):
+        ref, _, _, commit = await owner.handoff_design_candidate(run, key)
+        integration = Path(value["pending"]["integration"])
+        before = workflow.authoring.candidates.record(ref)
+        retained.update(ref=ref, candidate=before, calls=list(calls), commit=commit, integration=integration)
+        if damage == "rollback":
+            # The user acts only in this isolated fixture, restoring the clean
+            # original incoming postimage. The controller must preserve it.
+            git(integration, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", value["journal"]["incoming"])
+            assert not git(integration, "status", "--porcelain", "--untracked-files=all")
+        elif damage in {"missing_git_input", "corrupt_git_input"}:
+            producer = workflow.store.get(rid, key + "/design-git-input")
+            artifact = workflow.artifacts.root / producer["hash"][:2] / producer["hash"]
+            if damage == "missing_git_input":
+                artifact.unlink()
+            else:
+                artifact.write_text("Preserve corrupted original Git input")
+            retained["artifact"] = artifact
+        else:
+            name = "invocation/" + key + "/design-review"
+            row = workflow.store.get(rid, name)
+            row["provider_receipt"] = {"concurrent": "different non-identity provider receipt"}
+            workflow.store.checkpoint(rid, name, row)
+            retained.update(invocation_key=name, invocation=row)
+        def no_handoff(*args, **kwargs):
+            pytest.fail("A completed handoff cannot authorize another FF")
+        monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_handoff)
+        await owner.handoff_design_candidate(run, key)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert calls == retained["calls"]
+    assert workflow.authoring.candidates.record(retained["ref"]) == retained["candidate"]
+    assert git(retained["integration"], "rev-parse", "HEAD") == (value["journal"]["incoming"] if damage == "rollback" else retained["commit"])
+    if damage == "provider_receipt":
+        assert workflow.store.get(rid, retained["invocation_key"]) == retained["invocation"]
+    elif damage == "missing_git_input":
+        assert not retained["artifact"].exists()
+    elif damage == "corrupt_git_input":
+        assert retained["artifact"].read_text() == "Preserve corrupted original Git input"
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]

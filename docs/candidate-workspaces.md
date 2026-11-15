@@ -1524,3 +1524,13 @@ reentry verifies tree membership, raw commit identity and private ref without
 rebuilding or recommitting. A known Git result before consumer persistence is
 reconciled under the same owner, review and budget CAS. This commit alone does
 not update the global design approval or discharge task/final obligations.
+
+The bounded design handoff uses the normal stage fast-forward with an immutable
+accepted-input receipt and transactional callbacks. Only the exact commit's
+complete checkout at the original integration root/Git marker can explain an
+advanced HEAD. A completed consumer returns read-only and rejects a user rollback
+to the original clean base instead of fast-forwarding again. Reentry validates
+the entire original Git input, independent review invocation and authority,
+including non-identity provider receipt fields. Missing or corrupt evidence is
+retained as a refusal; neither Git nor the model is reissued. Global design
+publication and downstream plan/task/final continuation are still separate gates.
