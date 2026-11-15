@@ -1741,3 +1741,12 @@ path access. Unknown or changed input boundaries retain the scoped recheck gate.
 The bounded native-retain tests and parser compatibility results do not complete
 automatic recovery routing for every such refusal, task repair, fresh final
 acceptance or adoption into the original delivery journal.
+
+The final continuation first freezes a separate immutable input after all current
+tasks are accepted/valid/done. This consumes the actual inspection terminal and
+progress producers, private commits, retained-task proof and current scoped
+inputs, approved design/plan mapping, complete integration scene and original
+owner/budget guards. Publication repeats that verification in its transaction;
+reentry consumes the same artifact. This reservation grants no writer, execution
+or acceptance gate. Final initialization and original-journal adoption remain
+separate downstream obligations.

@@ -1374,6 +1374,89 @@ class DeliveryDesignReentry:
             self.store._put(db, rid, name, result)
         return result
 
+    def final_input(self, db, rid, key):
+        """Read the proven task-complete input; this grants no final gate."""
+        from .candidate_task_handoff import snapshot
+        from .models import parse_plan
+        from .plan_task_recheck import require_completed
+        cursor = self.require_current_db(db, rid, key)
+        mapping_pointer, mapping = self.require_task_transition_db(db, rid, key)
+        plan = parse_plan(self.store.checkpoint_get_db(db, rid, "plan"))
+        targets = {task.id for task in plan.tasks}
+        if set(self.store.checkpoint_get_db(db, rid, "develop/done") or []) != targets:
+            raise StateConflict("Final continuation requires every current task's accepted evidence")
+        activation = self.store.checkpoint_get_db(db, rid, key + "/plan-activation")
+        work = Path(activation["journal"]["integration"])
+        scene = self.require_current_integration(rid, key, self.artifacts.json(cursor["input"]), work, db=db)
+        tasks = {}
+        for task in plan.tasks:
+            saved = self.store.checkpoint_get_db(db, rid, "develop/task/" + task.id)
+            state = self.store.checkpoint_get_db(db, rid, "task_state/" + task.id)
+            if (not saved or saved.get("phase") != "accepted" or not saved.get("commit")
+                    or not state or state.get("implementation") != "accepted" or state.get("evidence") != "valid"):
+                raise StateConflict("Final continuation cannot borrow an unaccepted or stale task")
+            disposition = mapping["tasks"][task.id]["disposition"]
+            if disposition == "retain":
+                from .task_plan_continuity import (
+                    _committed_manifest,
+                    _native_dependency_inputs,
+                    _native_design_evidence,
+                )
+                proof = _native_design_evidence(self.engine, db, rid, task, saved, key, mapping)
+                continuity = self.store.checkpoint_get_db(db, rid, "authority/task-continuity/" + task.id)
+                if (not continuity or continuity.get("design_transition") != mapping_pointer
+                        or continuity.get("accepted_record_hash") != digest(saved)):
+                    raise StateConflict("Final continuation lost its exact retained-task continuity proof")
+                old = _committed_manifest(self.engine.workspaces, saved["commit"])
+                current = _committed_manifest(self.engine.workspaces, scene["head"])
+                scopes = continuity["scopes"]
+                if (old is None or current is None
+                        or not self.engine.workspaces.is_ancestor(saved["commit"], scene["head"])
+                        or any(old.get(path) != current.get(path) for path in old.keys() | current.keys() if path_allowed(path, scopes))
+                        or any(scene["modes"].get(path) != entry["mode"] for path, entry in proof["seal"]["entries"].items()
+                               if path_allowed(path, scopes))
+                        or digest(_native_dependency_inputs(self.engine, work, plan, list(scene["entries"]))) != continuity["dependency_inputs_hash"]):
+                    raise StateConflict("Final continuation changed retained task inputs; require scoped recheck")
+                proof = {"original": proof, "continuity": continuity}
+            elif disposition == "recheck":
+                ref = CandidateRef.model_validate(saved["candidate"])
+                data = self.candidates.record(ref)
+                require_completed(self.engine, task, saved, ref, data,
+                    self.store.checkpoint_get_db(db, rid, saved["recovery_permit"]))
+                self.require_task_commit(task, saved)
+                proof = {"candidate": data, "terminal": self.store.checkpoint_get_db(db, rid, key + "/task-terminal/" + task.id),
+                    "progress": self.store.checkpoint_get_db(db, rid, key + "/task-progress/" + task.id)}
+                if not proof["terminal"] or not proof["progress"]:
+                    raise StateConflict("Final continuation requires the exact completed inspection and progress producers")
+            else:
+                raise StateConflict("Final continuation awaits its narrowly scoped task repair")
+            tasks[task.id] = {"consumer": saved, "state": state, "proof": proof}
+        if snapshot(self.engine, work, scene["head"]) != scene:
+            raise StateConflict("Final continuation input changed during task proof consumption")
+        return {"version": 1, "run": rid, "owner": key, "cursor": cursor,
+            "mapping": mapping_pointer, "plan": plan.model_dump(), "tasks": tasks, "scene": scene,
+            "guards": self._guards(db, rid, ())}
+
+    def reserve_final_input(self, rid, key):
+        """Freeze once after real task completion, before final initialization."""
+        name = key + "/final-input"
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            value = self.final_input(db, rid, key)
+            existing = self.store.checkpoint_get_db(db, rid, name)
+            if existing is not None:
+                if self.require_publication_artifact(existing) != value:
+                    raise StateConflict("Final continuation cannot replace its frozen input")
+                return existing, value
+        pointer = self.artifacts.put(value, "delivery_final_input")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.store.checkpoint_get_db(db, rid, name) is not None or self.final_input(db, rid, key) != value:
+                raise StateConflict("Final continuation input changed before reservation")
+            self.require_publication_artifact(pointer, value)
+            self.store._put(db, rid, name, pointer)
+        return pointer, value
+
     def require_task_commit(self, task, consumer):
         """Consume the original complete private commit proof without Git writes."""
         from .workspace import CandidateGit

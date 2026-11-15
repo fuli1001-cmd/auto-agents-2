@@ -4349,7 +4349,8 @@ async def test_dispatched_design_plan_recheck_runs_entire_normal_develop_without
         await workflow.start(run_id=rid)
 
 
-async def test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(tmp_path, monkeypatch):
+@pytest.mark.parametrize("final_input_drift", [False, True])
+async def test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(tmp_path, monkeypatch, final_input_drift):
     from auto_agents_2.models import parse_plan
     workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch, two_tasks=True)
     rid, key = value["rid"], value["key"]
@@ -4377,6 +4378,29 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
         assert sum(stage == "implement" for stage, _ in calls) == implementations
         assert len(writes) == len(reviews) == 1
         owner.require_current(rid, key)
+        put = workflow.artifacts.put
+        reached = []
+        def before_final_reservation(value, kind, *args, **kwargs):
+            pointer = put(value, kind, *args, **kwargs)
+            if kind == "delivery_final_input" and not reached:
+                reached.append(True)
+                workflow.store.update(rid, replans=47)
+            return pointer
+        before_calls, before_budget = list(calls), workflow.store.task_origin_state(rid)
+        if final_input_drift:
+            monkeypatch.setattr(workflow.artifacts, "put", before_final_reservation)
+            with pytest.raises(StateConflict):
+                owner.reserve_final_input(rid, key)
+            assert reached == [True] and workflow.store.get(rid, key + "/final-input") is None
+            assert workflow.store.run(rid)["data"]["replans"] == 47
+        else:
+            pointer, frozen = owner.reserve_final_input(rid, key)
+            assert owner.reserve_final_input(rid, key) == (pointer, frozen)
+            assert frozen["scene"]["head"] == workflow.store.get(rid, key + "/task-integration-anchor")["commit"]
+            assert frozen["tasks"]["T2"]["consumer"] == retained
+            assert frozen["tasks"]["T1"]["proof"]["candidate"]["acceptance"]
+            assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        assert calls == before_calls and workflow.store.task_origin_state(rid) == before_budget
         raise asyncio.CancelledError("Independent accepted task retained; affected task freshly inspected and integrated")
     monkeypatch.setattr(workflow, "_execute", run_owner)
     with pytest.raises(asyncio.CancelledError):
