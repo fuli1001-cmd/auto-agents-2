@@ -39,19 +39,48 @@ def policy(**updates):
 
 
 @pytest.mark.parametrize('stage,purpose', sorted(AUTHOR_SCHEMAS))
-def test_author_role_requires_the_exact_registered_lease(candidate, stage, purpose):
+async def test_author_role_requires_the_exact_registered_lease(candidate, stage, purpose, tmp_path, monkeypatch):
+    def require_role(service, access, args):
+        assert invocation_role(stage, access, service, **args) == 'author'
+        for changed in ({'lease': 'other'}, {'purpose': 'metadata_correction'}):
+            with pytest.raises(PolicyViolation):
+                invocation_role(stage, access.model_copy(update=changed), service, **args)
+        with pytest.raises(PolicyViolation):
+            invocation_role(stage, access, service, **{**args, 'attempt': 'another-attempt'})
+
+    if purpose == 'final_task_repair':
+        # This purpose needs a real failed-final source and named repair permit;
+        # a generic CandidateSpec is not authority to create its writer.
+        import test_workflow
+        from test_final_task_repair_route import (
+            test_real_final_review_repair_reexecutes_checks_and_waits_for_new_acceptance as exercise,
+        )
+        create, seen = test_workflow.engine, []
+        def configured(*args, **kwargs):
+            workflow = create(*args, **kwargs)
+            invoke = workflow.agent.invoke
+            async def inspect(stage, context, schema, work, run, operation, fresh=False, *, access=None):
+                if access is not None and access.purpose == 'final_task_repair':
+                    service = workflow.authoring.candidates
+                    data = service.record(access.candidate)
+                    require_role(service, access, dict(run=run, operation=operation, attempt=data['writer']['attempt']))
+                    seen.append(access.candidate.id)
+                return await invoke(stage, context, schema, work, run, operation, fresh, access=access)
+            monkeypatch.setattr(workflow.agent, 'invoke', inspect)
+            return workflow
+        monkeypatch.setattr(test_workflow, 'engine', configured)
+        project = tmp_path / 'named-repair'
+        project.mkdir()
+        await exercise(project, monkeypatch, None)
+        assert len(seen) == 1
+        return
     service, first, project = candidate
     spec = CandidateSpec(run=first.run, operation='fixture-author', stage=stage, purpose=purpose,
                          generation=1, allowed_paths=['*'])
     ref = service.create(spec, git(project, 'rev-parse', 'HEAD'))
     access = service.begin_write(ref, attempt='fixture-attempt')
     args = dict(run=ref.run, operation='fixture-author/workspace/1', attempt='fixture-attempt')
-    assert invocation_role(stage, access, service, **args) == 'author'
-    for changed in ({'lease': 'other'}, {'purpose': 'metadata_correction'}):
-        with pytest.raises(PolicyViolation):
-            invocation_role(stage, access.model_copy(update=changed), service, **args)
-    with pytest.raises(PolicyViolation):
-        invocation_role(stage, access, service, **{**args, 'attempt': 'another-attempt'})
+    require_role(service, access, args)
 
 
 @pytest.mark.parametrize('stage,purpose', [(s, p) for s, ps in READ_PURPOSES.items() for p in sorted(ps)])
