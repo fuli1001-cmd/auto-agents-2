@@ -29,10 +29,12 @@ def require_inputs(engine, rid, key, record, db, *, consumer=None, terminal=None
         origin = frozen['task'].get('origin_id') or task_id
         token = ['pending-baseline', key]
         observed = get('automation/observations/' + origin + '/' + digest(token))
+        failed = terminal.get('status') == 'failed'
+        if failed and (observed is None or observed != terminal.get('progress')):
+            raise StateConflict('Pending baseline refusal lost its atomic progress receipt')
         if observed is not None:
             before = origins['budgets'][origin]
             after = {**before, 'stalled': observed.get('state', {}).get('stalled', 0)}
-            failed = terminal.get('status') == 'failed'
             expected_context = ({'pending_baseline_failure': key, 'failure': digest(terminal['input'])} if failed
                                 else {'consumer': terminal['consumer'], 'pending_baseline': key})
             if (observed.get('token') != token or observed.get('budget_before') != before

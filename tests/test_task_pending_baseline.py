@@ -214,8 +214,7 @@ async def test_pending_baseline_conflict_or_unknown_merge_never_retries_writer(t
     assert workflow.store.get(rid, 'rounds/' + task.id)['round'] == 1
 
 
-@pytest.mark.parametrize('kind,cut', [('checks', False), ('review', False), ('review', True)])
-async def test_pending_baseline_real_refusal_is_durable_and_never_rechecks(tmp_path, monkeypatch, kind, cut):
+async def refused_pending(tmp_path, monkeypatch, kind, cut):
     from authority_review_fixtures import authority_review
 
     from auto_agents_2.recovery import RecoveryNeeded
@@ -257,6 +256,12 @@ async def test_pending_baseline_real_refusal_is_durable_and_never_rechecks(tmp_p
     assert workflow.store.get(rid, 'rounds/' + task.id)['round'] == 1
     assert agent.calls == calls and len(prepared) == 1
     assert not current.get('commit') and not current.get('recovery_permit')
+    return workflow, rid, base, task, plan, agent, prepared, current
+
+
+@pytest.mark.parametrize('kind,cut', [('checks', False), ('review', False), ('review', True)])
+async def test_pending_baseline_real_refusal_is_durable_and_never_rechecks(tmp_path, monkeypatch, kind, cut):
+    await refused_pending(tmp_path, monkeypatch, kind, cut)
 
 
 @pytest.mark.parametrize('damage', ['checks', 'review', 'source_hash'])
@@ -323,3 +328,38 @@ async def test_pending_baseline_refuses_unrepresentable_git_metadata_without_los
     assert workflow.authoring.candidates.record(ref) == before
     assert workflow.store.get(rid, 'develop/task/' + task.id) == saved
     assert not prepared and [c[0] for c in agent.calls].count('implement') == 1
+
+
+@pytest.mark.parametrize('damage', ['missing', 'replaced'])
+async def test_pending_baseline_failed_replay_requires_atomic_progress_receipt(tmp_path, monkeypatch, damage):
+    from auto_agents_2.util import digest
+    workflow, rid, base, task, plan, agent, prepared, saved = await refused_pending(tmp_path, monkeypatch, 'review', False)
+    key = 'automation/observations/' + task.id + '/' + digest(['pending-baseline', saved['pending_baseline']])
+    original = workflow.store.get(rid, key)
+    assert original['budget_before'] == original['budget_after']
+    replacement = None if damage == 'missing' else {**original, 'replaced': True}
+    workflow.store.checkpoint(rid, key, replacement)
+    calls, origins = deepcopy(agent.calls), workflow.store.task_origin_state(rid)
+    with pytest.raises(StateConflict, match='atomic progress receipt'):
+        await workflow._task(rid, task, base, plan, {'specification': {}})
+    assert workflow.store.get(rid, key) == replacement
+    assert workflow.store.get(rid, 'develop/task/' + task.id) == saved
+    assert workflow.store.task_origin_state(rid) == origins
+    assert agent.calls == calls and len(prepared) == 1
+
+
+async def test_pending_baseline_success_before_progress_remains_recoverable(tmp_path, monkeypatch):
+    workflow, rid, base, task, plan, saved, agent, prepared = await pending(tmp_path, monkeypatch)
+    progress = workflow._task_progress
+    def cut(run, current_task, consumer, **kwargs):
+        if consumer.get('pending_baseline') and kwargs.get('approved'):
+            raise asyncio.CancelledError('success consumer published before progress')
+        return progress(run, current_task, consumer, **kwargs)
+    monkeypatch.setattr(workflow, '_task_progress', cut)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow._task(rid, task, base, plan, {'specification': {}})
+    monkeypatch.setattr(workflow, '_task_progress', progress)
+    current = workflow.store.get(rid, 'develop/task/' + task.id)
+    calls = deepcopy(agent.calls)
+    assert await workflow._task(rid, task, base, plan, {'specification': {}}) == current['commit']
+    assert agent.calls == calls and len(prepared) == 1
