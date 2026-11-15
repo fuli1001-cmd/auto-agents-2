@@ -333,6 +333,11 @@ class WorkflowAuthority:
             return saved
         if saved.get("review", {}).get("approved") and self.reusable(rid, saved["review"]):
             return saved
+        if saved.get("output_protocol") == "workspace-files-v1":
+            from .task_plan_continuity import retain_native_design
+            continued = retain_native_design(self.engine, rid, task, saved, work)
+            if continued is not None:
+                return continued
         from .task_plan_continuity import retain
         continued = retain(self.engine, rid, task, saved, work)
         if continued is not None:

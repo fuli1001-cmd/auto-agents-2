@@ -16,7 +16,7 @@ from .plan_revision import apply_patch, parse_plan_patch
 from .planning import task_dependencies
 from .review_authority import source_identity, validate_review
 from .util import digest
-from .workspace import git, git_environment, path_allowed, source_manifest, source_manifest_hash
+from .workspace import git, git_environment, path_allowed, source_manifest, source_manifest_hash, tree_hash
 
 REASSESSMENT = {"authority_reassessment": "Retain accepted implementation; obtain a current grounded verdict."}
 
@@ -319,3 +319,302 @@ def _retain(engine, rid, task, saved, work):
             store._event(db, rid, "task.authority_retained", {"task": task.id, "proof": proof_key,
                 "review_hash": record["review_hash"], "restored": restoring})
         return original
+
+
+def _retain_native_design(engine, rid, task, saved, work):
+    """Retain original native evidence only through this reviewed design/plan chain."""
+    if work is None or saved.get("phase") != "accepted" or not saved.get("commit"):
+        return None
+    from pathlib import Path
+
+    from .candidate_task_handoff import snapshot
+    from .candidate_workspace import CandidateRef, SourceSeal
+    from .delivery_design_reentry import DeliveryDesignReentry, current_published_plan_consumer
+    from .skill_origin import observe_git
+    store = engine.store
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        published = current_published_plan_consumer(engine, rid, db=db)
+        if published is None:
+            return None
+        owner = published["delivery_design_reentry"]
+        service = DeliveryDesignReentry(engine)
+        pointer, mapping = service.require_task_transition_db(db, rid, owner)
+        mapped = mapping["tasks"].get(task.id, {})
+        if mapped.get("disposition") != "retain":
+            return None
+        evidence = _native_design_evidence(engine, db, rid, task, saved, owner, mapping)
+        ref = CandidateRef.model_validate(saved["candidate"])
+        seal = SourceSeal.model_validate(evidence["seal"])
+        plan = parse_plan(store.checkpoint_get_db(db, rid, "plan"))
+        tasks = {row.id: row for row in plan.tasks}
+        closure = task_dependencies(task, tasks) | {task.id}
+        scopes = []
+        for tid in closure:
+            entry = mapping["tasks"].get(tid, {})
+            current = tasks[tid]
+            if entry.get("disposition") != "retain" or entry.get("before") != current.model_dump() or entry.get("after") != current.model_dump():
+                raise StateConflict("Retained native task dependency requires its own current proof")
+            scopes.extend(current.allowed_paths)
+            for command in current.checks:
+                if not command.inputs or any(path == "." for path in command.inputs):
+                    raise StateConflict("Unknown native task input scope requires a scoped recheck")
+                scopes.extend(command.inputs)
+        if any(not path.rstrip("/") or "\\" in path or PurePosixPath(path).is_absolute()
+                or PurePosixPath(path).as_posix() != path.rstrip("/") or ".." in PurePosixPath(path).parts for path in scopes):
+            raise StateConflict("Noncanonical native task input scope requires a scoped recheck")
+        source = snapshot(engine, work, observe_git(work, "rev-parse", "HEAD"))
+        old = _committed_manifest(engine.workspaces, saved["commit"])
+        actual = _committed_manifest(engine.workspaces, source["head"])
+        if old is None or actual is None or not engine.workspaces.is_ancestor(saved["commit"], source["head"]):
+            raise StateConflict("Retained native task lost its accepted integration ancestry")
+        from .candidate_workspace import ExecutionBinding, execution_scope
+        old_plan = parse_plan(store.checkpoint_get_db(db, rid, owner + "/plan-activation")["journal"]["previous_plan"])
+        binding = ExecutionBinding.model_validate(evidence["checks"]["binding"])
+        with execution_scope(binding, engine.authoring.candidates):
+            original_dependencies = _native_dependency_inputs(engine, Path(ref.source), old_plan,
+                [path for path, entry in seal.entries.items() if entry["kind"] == "file"])
+        current_dependencies = _native_dependency_inputs(engine, work, plan, list(source["entries"]))
+        if original_dependencies != current_dependencies:
+            raise StateConflict("Retained native task dependency inputs changed; require scoped recheck")
+        selected = {path for path in set(old) | set(actual) if path_allowed(path, scopes)}
+        if any(old.get(path) != actual.get(path) for path in selected):
+            raise StateConflict("Retained native task source/dependency inputs changed; require scoped recheck")
+        for path, entry in seal.entries.items():
+            if path_allowed(path, scopes) and source["modes"].get(path) != entry["mode"]:
+                raise StateConflict("Retained native task scoped mode/membership changed")
+        proof = {"version": 2, "task": task.id, "from": mapping["sources"]["before"], "to": mapping["sources"]["after"],
+            "design_transition": pointer, "accepted_record_hash": digest(saved), "accepted_commit": saved["commit"],
+            "accepted_source_hash": saved["source_hash"], "review_hash": digest(saved["review"]), "candidate": ref.model_dump(),
+            "current_source": source, "scopes": sorted(set(scopes)), "dependency_inputs_hash": digest(original_dependencies),
+            "environment_config_hash": digest(evidence["config"]),
+            "scoped_source_hash": digest({path: actual.get(path) for path in sorted(selected)}),
+            "meaning": "Original scoped acceptance applies through approved design/plan transitions; no new execution or permission."}
+        service.require_current_db(db, rid, owner)
+        service.require_task_transition_db(db, rid, owner)
+        if snapshot(engine, work, source["head"]) != source or store.checkpoint_get_db(db, rid, "develop/task/" + task.id) != saved:
+            raise StateConflict("Retained native task changed before continuity publication")
+        with execution_scope(binding, engine.authoring.candidates):
+            original_after = _native_dependency_inputs(engine, Path(ref.source), old_plan,
+                [path for path, entry in seal.entries.items() if entry["kind"] == "file"])
+        if original_after != original_dependencies or _native_dependency_inputs(engine, work, plan, list(source["entries"])) != current_dependencies:
+            raise StateConflict("Native dependency inputs changed before continuity publication")
+        if _native_design_evidence(engine, db, rid, task, saved, owner, mapping) != evidence:
+            raise StateConflict("Original native task proof changed before continuity publication")
+        store._put(db, rid, "authority/task-continuity/" + task.id, proof)
+    return saved
+
+
+def _native_design_evidence_value(engine, db, rid, task, saved, owner, mapping):
+    from pathlib import Path
+
+    from .candidate_workspace import (
+        AcceptanceReceipt,
+        CandidateRef,
+        ExecutionBinding,
+        SourceSeal,
+        WorkspaceAccess,
+        execution_scope,
+    )
+    from .delivery_design_reentry import DeliveryDesignReentry
+    from .environment import Environment
+    from .evidence import assess_observation
+    from .models import CheckResult, Command, ImplementationMetadata
+    service = DeliveryDesignReentry(engine)
+    store, candidates = engine.store, engine.authoring.candidates
+    mapped = mapping["tasks"].get(task.id, {})
+    ref = CandidateRef.model_validate(saved["candidate"])
+    data = candidates.execution_state(ref)
+    seal = candidates.verify_seal(ref, ref.seal)
+    state = store.checkpoint_get_db(db, rid, "task_state/" + task.id)
+    policy = store.checkpoint_get_db(db, rid, "skills/policy")
+    config = engine.config.load()
+    environment_config = config.environment.model_dump(mode="json")
+    admitted_environment = store.run(rid)["data"].get("config", {}).get("environment")
+    if (store.checkpoint_get_db(db, rid, "develop/task/" + task.id) != saved
+            or digest(saved) != mapped.get("previous_record_hash") or state != mapped.get("previous_state")
+            or state.get("implementation") != "accepted" or state.get("evidence") != "valid"
+            or task.id not in store.checkpoint_get_db(db, rid, "develop/done")
+            or mapped.get("before") != task.model_dump() or mapped.get("after") != task.model_dump()
+            or mapped.get("method_contract_unchanged") is not True
+            or saved.get("authority_sources") != mapping["sources"]["before"]
+            or data["spec"]["contracts"] != saved.get("contracts")
+            or data["spec"]["task"] != task.id or data["spec"]["origin"] != (task.origin_id or task.id)
+            or data["spec"]["allowed_paths"] != task.allowed_paths
+            or data["spec"]["sensitive_paths"] != config.sensitive_paths
+            or saved["contracts"].get("task_skill_policy") != (policy["hash"] if policy else None)
+            or admitted_environment != environment_config):
+        raise StateConflict("Retained native task lost its genuine unchanged implementation/authority mapping")
+    service.require_task_commit(task, saved)
+    formal = service.require_publication_artifact(data["gates"]["formal_checks"])
+    checked = service.require_publication_artifact(formal["evidence"][0])
+    reviewed = service.require_publication_artifact(data["gates"]["implementation_review"])
+    invocation = service.require_publication_artifact(reviewed["evidence"][0])
+    operation = "develop/task/" + task.id + "/candidate-review/" + digest([ref.seal, saved.get("observation_id"), saved.get("recovery_permit")])
+    authority = engine.authority.receipt(rid, saved["review"])
+    acceptance = service.require_publication_artifact(data["acceptance"])
+    metadata = service.require_publication_artifact(acceptance["metadata"])
+    implementation = ImplementationMetadata.model_validate(saved["implementation"]).model_dump()
+    access = WorkspaceAccess(mode="read_only", purpose="implementation_review", candidate=ref, input_seal=ref.seal)
+    if (formal.get("seal") != ref.seal or checked.get("checks") != saved.get("checks")
+            or reviewed.get("seal") != ref.seal or invocation.get("result") != saved.get("review")
+            or invocation.get("candidate_seal") != ref.seal or invocation.get("workspace_access") != digest(access.model_dump())
+            or store.checkpoint_get_db(db, rid, "invocation/" + operation) != invocation
+            or authority.get("operation") != operation or authority["basis"]["source_identity"] != mapping["sources"]["before"]
+            or authority["basis"].get("source_hash") != saved["source_hash"]
+            or authority["basis"].get("observations", {}).get("checks") != digest(saved["checks"])
+            or authority["basis"].get("observations", {}).get("implementation") != digest(implementation)
+            or metadata != {**implementation, "output_protocol": "workspace-files-v1"}
+            or service.require_publication_artifact(invocation["artifact"]) != saved["review"]):
+        raise StateConflict("Retained native task lost its exact original independent review/check gates")
+    binding = ExecutionBinding.model_validate(checked["binding"])
+    completion = store.checkpoint_get_db(db, rid, "candidate-environment/" + ref.id)
+    if (binding.candidate != ref or binding.seal != ref.seal or not completion
+            or completion.get("status") != "completed" or completion.get("final_seal") != ref.seal):
+        raise StateConflict("Retained native task lost its original completed environment binding")
+    activation = store.checkpoint_get_db(db, rid, owner + "/plan-activation")
+    old_plan = parse_plan(activation["journal"]["previous_plan"])
+    raw = completion["environment"]
+    expected_completion = {"version": 1, "status": "completed", "final_seal": ref.seal,
+        "plan_hash": digest(old_plan.model_dump()), "environment": {name: raw[name] for name in
+            ("prefix", "fingerprint", "resolution", "candidate_source")},
+        **({"inspection_owner": data["inspection_owner"]} if data.get("inspection_owner") else {})}
+    if completion != expected_completion or saved["contracts"]["plan"] != digest(old_plan.model_dump()):
+        raise StateConflict("Retained native task completed environment envelope changed")
+    environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"])
+    if not engine.environments.valid(environment.prefix, environment.fingerprint):
+        raise StateConflict("Retained native task environment changed; require scoped recheck")
+    commands = [Command.model_validate(row) for row in binding.commands]
+    checks = [CheckResult.model_validate(row) for row in saved["checks"]]
+    activation = store.checkpoint_get_db(db, rid, owner + "/plan-activation")
+    old_plan = parse_plan(activation["journal"]["previous_plan"])
+    current_plan = parse_plan(store.checkpoint_get_db(db, rid, "plan"))
+    if (binding.gate != data.get("execution_gate") or binding.derivations != data.get("derivations")
+            or binding.mounts != data.get("runtime_mounts")
+            or commands != engine._task_commands(rid, task, Path(ref.source), old_plan)
+            or current_plan.runtime_prepare != old_plan.runtime_prepare
+            or current_plan.environment_file != old_plan.environment_file
+            or current_plan.requirements_file != old_plan.requirements_file
+            or candidates.execution_inputs(ref, binding.mounts) != binding.input_identities
+            or binding.environment != environment.execution_binding()):
+        raise StateConflict("Retained native task execution/environment inputs changed")
+    with execution_scope(binding, candidates):
+        operation_id = engine._verification_operation(rid, commands, Path(ref.source), environment, task)
+        producer = "candidate-verification/" + digest([binding.model_dump(), operation_id])
+        if store.checkpoint_get_db(db, rid, producer) != {"version": 1, "status": "completed", "binding": binding.model_dump(), "checks": saved["checks"]}:
+            raise StateConflict("Retained native task lost its exact original verifier producer")
+        if tree_hash(Path(ref.source)) != saved["source_hash"] or any(
+                not assess_observation(command, result, Path(ref.source), environment, engine.artifacts).valid
+                for command, result in zip(commands, checks, strict=True)):
+            raise StateConflict("Retained native task original execution evidence changed")
+    protection = _native_protection_proof(engine, db, ref, data, seal, saved, mapping)
+    receipt = AcceptanceReceipt.model_validate(acceptance)
+    if (receipt.contracts != saved["contracts"] or receipt.gates != data["gates"]
+            or receipt.spec_hash != digest(data["spec"]) or receipt.candidate != ref.id or receipt.seal != ref.seal):
+        raise StateConflict("Retained native task acceptance changed original contracts/source/gates")
+    author = SourceSeal.model_validate(service.require_publication_artifact(data["author_seal"]))
+    writer, cleanup = data.get("writer", {}), data.get("cleanup", {})
+    if (writer.get("status") != "cleaned" or cleanup.get("version") != 1
+            or cleanup.get("attempt") != writer.get("attempt") or cleanup.get("lease") != writer.get("lease")
+            or cleanup.get("status") != "cleaned" or not cleanup.get("supervisor") or author.cleanup != cleanup
+            or store.checkpoint_get_db(db, rid, "candidate-cleanup/" + writer["attempt"]) != cleanup):
+        raise StateConflict("Retained native task lost its actual writer cleanup")
+    return {"candidate": data, "state": state, "policy": policy, "config": environment_config,
+        "environment": completion, "authority": authority, "invocation": invocation,
+        "checks": checked, "acceptance": acceptance, "seal": seal.model_dump(), "verifier": producer, "protection": protection}
+
+
+def _native_protection_proof(engine, db, ref, data, seal, saved, mapping):
+    from pathlib import Path
+
+    from .authoring import protection_context
+    from .candidate_workspace import WorkspaceAccess
+    from .delivery_design_reentry import DeliveryDesignReentry
+    from .review_authority import candidate_data
+    from .workspace import protected_change_path
+    service, store = DeliveryDesignReentry(engine), engine.store
+    precheck = service.require_publication_artifact(data["precheck"])
+    required = {row["path"] for row in seal.delta if any(
+        entry and entry["kind"] != "directory" for entry in (row["before"], row["after"])) and (
+        protected_change_path(row["path"]) or Path(row["path"]).name in {".gitignore", ".gitattributes"})}
+    if (precheck.get("version") != 1 or precheck.get("candidate") != ref.id or precheck.get("seal") != ref.seal
+            or precheck.get("spec") != digest(data["spec"]) or precheck.get("delta") != seal.delta
+            or not required <= set(precheck.get("protected_paths", []))):
+        raise StateConflict("Retained native task protection precheck changed its original source/classification")
+    candidates = engine.authoring.candidates
+    candidates._require_generated_scope(ref, data, seal)
+    execution = service.require_publication_artifact(data["execution_gate"])
+    pointer = data["gates"].get("protection")
+    if required or precheck["protected_paths"] or pointer:
+        protected = service.require_publication_artifact(pointer)
+        context = saved["request"]
+        history = store.checkpoint_get_db(db, ref.run, "candidate-protection-history/" + ref.id + "/" + ref.seal["hash"])
+        if ref.seal == data.get("author_seal"):
+            if (not history or history.get("candidate") != ref.model_dump()
+                    or history.get("history", {}).get("source_hash") != saved["source_hash"]):
+                raise StateConflict("Retained native task lost its original protection source history")
+            context = {**context, "source_history": history["history"]}
+        elif history is not None:
+            raise StateConflict("Generated protection source cannot borrow an unrelated history producer")
+        request = protection_context(ref, context, seal, data["precheck"])
+        operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
+        invocation = protected.get("invocation", {})
+        raw = invocation.get("result", {})
+        review = raw.get("review", raw)
+        authority = engine.authority.receipt(ref.run, review)
+        access = WorkspaceAccess(mode="read_only", purpose="protection_review", candidate=ref, input_seal=ref.seal)
+        if (protected.get("version") != 1 or protected.get("candidate") != ref.id or protected.get("seal") != ref.seal
+                or protected.get("approved") is not True or protected.get("operation") != operation
+                or protected.get("request") != digest(request) or data.get("protection_request") != digest(request)
+                or store.checkpoint_get_db(db, ref.run, "invocation/" + operation) != invocation
+                or invocation.get("candidate_seal") != ref.seal or not invocation.get("identity")
+                or invocation.get("workspace_access") != digest(access.model_dump())
+                or service.require_publication_artifact(invocation.get("artifact")) != raw
+                or authority.get("operation") != operation or authority.get("reviewed_changes") != request["candidate_changes"]
+                or authority["basis"].get("scope") != "test_changes"
+                or authority["basis"].get("source_identity") != mapping["sources"]["before"]
+                or authority["basis"].get("source_hash") != saved["source_hash"]
+                or authority["basis"].get("candidate_hash") != digest(candidate_data("test_changes", request))
+                or history is not None and authority["basis"].get("observations", {}).get("source_history") != digest(history["history"])
+                or data["execution_gate"] != pointer or execution != protected):
+            raise StateConflict("Retained native task lost its original protection invocation/authority/execution proof")
+        return {"precheck": precheck, "protection": protected, "authority": authority, "execution": execution, "history": history}
+    if execution != {"version": 1, "candidate": ref.id, "seal": ref.seal,
+            "kind": "no_protected_delta", "precheck": data["precheck"]}:
+        raise StateConflict("Retained native task no-protection execution binding changed")
+    return {"precheck": precheck, "execution": execution}
+
+
+def _native_dependency_inputs(engine, work, plan, source_paths):
+    """The installer's read-only resolver, with complete controller enumeration."""
+    from dataclasses import asdict
+
+    from .environment import dependency_source_inputs, node_dependency_inputs
+    from .node_inputs import lock_inputs
+    config = engine.config.load()
+    # Controller input identities use the installer's existing limits. They are
+    # not model materials; node_dependency_inputs returns .npmrc hashes only.
+    conda, document, controller, pip = dependency_source_inputs(work, config.environment,
+        plan.environment_file, plan.requirements_file, protected=config.sensitive_paths)
+    node = node_dependency_inputs(work, source_paths=source_paths)
+    locks = []
+    for path in sorted(source_paths):
+        if PurePosixPath(path).name == "package-lock.json":
+            lock = work / path
+            locks.append((path, digest(lock.read_bytes()), lock_inputs(lock.parent, lock)))
+    return {"conda": (conda.relative_to(work).as_posix(), digest(conda.read_bytes())) if conda else None,
+        "conda_document": document, "controller_dependencies": controller, "pip": asdict(pip), "node": node, "locks": locks}
+
+
+def _native_design_evidence(engine, db, rid, task, saved, owner, mapping):
+    try:
+        return _native_design_evidence_value(engine, db, rid, task, saved, owner, mapping)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise StateConflict("Original native task proof is missing/corrupt; preserve its scoped recheck boundary") from exc
+
+
+def retain_native_design(engine, rid, task, saved, work):
+    try:
+        return _retain_native_design(engine, rid, task, saved, work)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise StateConflict("Native task continuity evidence is missing/corrupt; preserve the original task and scoped recheck boundary") from exc

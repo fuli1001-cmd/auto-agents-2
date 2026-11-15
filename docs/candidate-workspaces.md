@@ -1723,4 +1723,21 @@ refs are retained, and ordinary non-owner development keeps its established path
 Offline fault tests cover real Git/Store interruptions, user/done drift,
 private-ref/input corruption, local execution-extension suppression and normal
 non-owner compatibility. These are single-task continuation results; they do not
-complete retained/repair/global-final delivery or native provider qualification.
+complete repair/global-final delivery or native provider qualification.
+
+An unchanged native task can retain its original acceptance through the reviewed
+design/plan mapping. This adds a continuity proof without rewriting its original
+contracts, authority, commit, checks, review, task state or implementation budget.
+The proof consumes the original complete environment envelope, verifier producer,
+actual reports/logs, independent review, precheck/protection chain, execution
+binding, acceptance and writer cleanup. The same transaction rereads the captured
+evidence and current integration scene before publishing that proof; missing or
+changed evidence is refused without reexecution.
+
+Input comparison uses the existing environment resolvers, including selected
+Conda/pip manifests, recursive local dependencies, Node lock inputs and .npmrc
+identities. It does not expose those bodies as model materials or extend external
+path access. Unknown or changed input boundaries retain the scoped recheck gate.
+The bounded native-retain tests and parser compatibility results do not complete
+automatic recovery routing for every such refusal, task repair, fresh final
+acceptance or adoption into the original delivery journal.

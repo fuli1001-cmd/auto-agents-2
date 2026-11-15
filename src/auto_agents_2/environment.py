@@ -74,8 +74,9 @@ class Environment:
         return env
 
 
-def node_dependency_inputs(workspace):
-    manifests = sorted(p for p in files(workspace) if p.name in {"package.json", ".npmrc"})
+def node_dependency_inputs(workspace, *, source_paths=None):
+    selected = files(workspace) if source_paths is None else (workspace / name for name in source_paths)
+    manifests = sorted(p for p in selected if p.name in {"package.json", ".npmrc"})
     dependency_inputs = [(p.relative_to(workspace).as_posix(), digest(p.read_bytes())) for p in manifests]
     for manifest in manifests:
         if manifest.name != "package.json":
@@ -105,6 +106,43 @@ def conda_toolchain_dependencies(dependencies, python_version):
     return [spec for name, spec in (("python", f"python={python_version}"), ("pip", "pip"))
             if name not in names]
 
+
+
+def dependency_source_inputs(workspace, cfg, environment_file="", requirements_file="", *, protected=()):
+    """Read the exact manifest/local-input selection used by environment preparation."""
+    conda_name, pip_name = environment_file or cfg.environment_file, requirements_file or cfg.requirements_file
+    manifest_reference(conda_name, "environment_file")
+    manifest_reference(pip_name, "requirements_file")
+    conda_file = workspace / conda_name if conda_name else None
+    if conda_file is None and (workspace / "environment.yml").exists():
+        conda_file = workspace / "environment.yml"
+    if conda_file and (not conda_file.resolve().is_relative_to(workspace.resolve()) or not conda_file.is_file()):
+        raise AA2Error("environment_file must refer to an existing file inside the execution workspace")
+    conda_document, extra_pip, controller_dependencies = None, [], []
+    if conda_file:
+        try:
+            conda_document = yaml.safe_load(conda_file.read_text())
+            if not isinstance(conda_document, dict):
+                raise ValueError("Expected a mapping")
+            dependencies = conda_document.get("dependencies", [])
+            if not isinstance(dependencies, list):
+                raise ValueError("Expected a dependency list")
+            for dependency in dependencies:
+                if isinstance(dependency, dict):
+                    if set(dependency) != {"pip"} or not isinstance(dependency["pip"], list):
+                        raise ValueError("Unsupported Conda dependency section")
+                    extra_pip.extend(dependency["pip"])
+                elif not isinstance(dependency, str):
+                    raise ValueError("Invalid Conda dependency")
+            if not all(isinstance(line, str) for line in extra_pip):
+                raise ValueError("Invalid pip entries")
+            conda_document["dependencies"] = [d for d in dependencies if isinstance(d, str)]
+            controller_dependencies = conda_toolchain_dependencies(conda_document["dependencies"], cfg.python_version)
+            conda_document["dependencies"].extend(controller_dependencies)
+        except (ValueError, AttributeError, yaml.YAMLError) as exc:
+            raise AA2Error("Invalid Conda environment document") from exc
+    inputs = pip_inputs(workspace, pip_name, extra_pip, protected=protected)
+    return conda_file, conda_document, controller_dependencies, inputs
 
 class EnvironmentManager:
     async def generate_candidate_lock(self, binding, environment, directory="."):
@@ -248,38 +286,8 @@ class EnvironmentManager:
         require_execution_access(workspace, self.root)
         candidate = current_execution()
         cfg = self.config.load().environment
-        conda_name, pip_name = environment_file or cfg.environment_file, requirements_file or cfg.requirements_file
-        manifest_reference(conda_name, "environment_file")
-        manifest_reference(pip_name, "requirements_file")
-        conda_file = workspace / conda_name if conda_name else None
-        if conda_file is None and (workspace / "environment.yml").exists():
-            conda_file = workspace / "environment.yml"
-        if conda_file and (not conda_file.resolve().is_relative_to(workspace.resolve()) or not conda_file.is_file()):
-            raise AA2Error("environment_file must refer to an existing file inside the execution workspace")
-        conda_document, extra_pip, controller_dependencies = None, [], []
-        if conda_file:
-            try:
-                conda_document = yaml.safe_load(conda_file.read_text())
-                if not isinstance(conda_document, dict):
-                    raise ValueError("Expected a mapping")
-                dependencies = conda_document.get("dependencies", [])
-                if not isinstance(dependencies, list):
-                    raise ValueError("Expected a dependency list")
-                for dependency in dependencies:
-                    if isinstance(dependency, dict):
-                        if set(dependency) != {"pip"} or not isinstance(dependency["pip"], list):
-                            raise ValueError("Unsupported Conda dependency section")
-                        extra_pip.extend(dependency["pip"])
-                    elif not isinstance(dependency, str):
-                        raise ValueError("Invalid Conda dependency")
-                if not all(isinstance(line, str) for line in extra_pip):
-                    raise ValueError("Invalid pip entries")
-                conda_document["dependencies"] = [d for d in dependencies if isinstance(d, str)]
-                controller_dependencies = conda_toolchain_dependencies(conda_document["dependencies"], cfg.python_version)
-                conda_document["dependencies"].extend(controller_dependencies)
-            except (ValueError, AttributeError, yaml.YAMLError) as exc:
-                raise AA2Error("Invalid Conda environment document") from exc
-        inputs = pip_inputs(workspace, pip_name, extra_pip, protected=self.config.load().sensitive_paths)
+        conda_file, conda_document, controller_dependencies, inputs = dependency_source_inputs(
+            workspace, cfg, environment_file, requirements_file, protected=self.config.load().sensitive_paths)
         local = inputs.local
         source_binding = ({"version": 1, "source": str(workspace), "seal": candidate.seal,
             "local": local, "editable": any(line.startswith("-e ") and "{AA2_SOURCE}" in line

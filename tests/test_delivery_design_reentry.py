@@ -4347,3 +4347,107 @@ async def test_dispatched_design_plan_recheck_runs_entire_normal_develop_without
     monkeypatch.setattr(workflow, "_execute", run_owner)
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(run_id=rid)
+
+
+async def test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(tmp_path, monkeypatch):
+    from auto_agents_2.models import parse_plan
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch, two_tasks=True)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.dispatch_task_followup(run, key)
+        activation = workflow.store.get(rid, key + "/plan-activation")
+        plan = parse_plan(workflow.store.get(rid, "plan"))
+        retained = workflow.store.get(rid, "develop/task/T2")
+        assert retained["phase"] == "accepted" and retained["commit"]
+        mapping = workflow.artifacts.json(workflow.store.get(rid, key + "/task-transition"))
+        assert mapping["controller_impact"]["recheck"] == ["T1"]
+        assert mapping["controller_impact"]["retain"] == ["T2"]
+        budget = workflow.store.task_origin_state(rid)
+        implementations = sum(stage == "implement" for stage, _ in calls)
+        await workflow._develop(rid, Path(activation["journal"]["integration"]), plan,
+            {"specification": workflow.store.get(rid, "clarify"), "design": workflow.store.get(rid, "design")})
+        after = workflow.store.get(rid, "develop/task/T2")
+        assert all(after[name] == retained[name] for name in ("commit", "checks", "review", "authority_sources", "source_hash"))
+        assert workflow.store.get(rid, "develop/done") == ["T1", "T2"]
+        assert workflow.store.get(rid, key + "/task-prepared/T2") is None
+        assert workflow.store.get(rid, key + "/task-phase/T2/checks") is None
+        assert workflow.store.get(rid, "rounds/T2") == budget["budgets"]["T2"]
+        assert workflow.store.get(rid, "rounds/T1")["round"] == budget["budgets"]["T1"]["round"] == 1
+        assert sum(stage == "implement" for stage, _ in calls) == implementations
+        assert len(writes) == len(reviews) == 1
+        owner.require_current(rid, key)
+        raise asyncio.CancelledError("Independent accepted task retained; affected task freshly inspected and integrated")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("damage", ["environment_envelope", "protection_artifact", "final_window_archive"])
+async def test_native_retained_task_consumes_original_proof_at_capture_and_final_publication(tmp_path, monkeypatch, damage):
+    from auto_agents_2 import task_plan_continuity
+    from auto_agents_2.candidate_workspace import CandidateRef
+    from auto_agents_2.models import parse_plan
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch, two_tasks=True)
+    rid, key = value["rid"], value["key"]
+    evidence, manifest = task_plan_continuity._native_design_evidence, task_plan_continuity._committed_manifest
+    frozen = {}
+    def captured(*args, **kwargs):
+        result = evidence(*args, **kwargs)
+        if args[3].id == "T2":
+            frozen["captured"] = True
+        return result
+    def final_loss(manager, commit):
+        result = manifest(manager, commit)
+        if frozen.get("captured") and not frozen.get("deleted") and commit == frozen["saved"]["commit"]:
+            frozen["path"].unlink()
+            frozen["deleted"] = True
+        return result
+    async def no_dispatch(*args, **kwargs):
+        pytest.fail("Missing original retention evidence cannot dispatch an author/check/review/installer")
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.dispatch_task_followup(run, key)
+        activation = workflow.store.get(rid, key + "/plan-activation")
+        plan = parse_plan(workflow.store.get(rid, "plan"))
+        saved = workflow.store.get(rid, "develop/task/T2")
+        ref = CandidateRef.model_validate(saved["candidate"])
+        data = workflow.authoring.candidates.record(ref)
+        frozen.update(saved=saved, calls=list(calls), budget=workflow.store.task_origin_state(rid),
+            done=workflow.store.get(rid, "develop/done"), state=workflow.store.get(rid, "task_state/T2"))
+        if damage == "environment_envelope":
+            name = "candidate-environment/" + ref.id
+            changed = workflow.store.get(rid, name)
+            changed["plan_hash"] = "Preserve substituted original environment contract"
+            workflow.store.checkpoint(rid, name, changed)
+            frozen.update(name=name, changed=changed)
+        else:
+            artifact = data["gates"]["protection"] if damage == "protection_artifact" else data["acceptance"]
+            frozen["path"] = workflow.artifacts.root / artifact["hash"][:2] / artifact["hash"]
+            if damage == "protection_artifact":
+                frozen["path"].unlink()
+            else:
+                monkeypatch.setattr(task_plan_continuity, "_native_design_evidence", captured)
+                monkeypatch.setattr(task_plan_continuity, "_committed_manifest", final_loss)
+        monkeypatch.setattr(workflow.agent, "invoke", no_dispatch)
+        monkeypatch.setattr(workflow, "_checks", no_dispatch)
+        monkeypatch.setattr(workflow, "_candidate_environment", no_dispatch)
+        with pytest.raises(StateConflict):
+            await workflow._develop(rid, Path(activation["journal"]["integration"]), plan,
+                {"specification": workflow.store.get(rid, "clarify"), "design": workflow.store.get(rid, "design")})
+        assert workflow.store.get(rid, "authority/task-continuity/T2") is None
+        assert workflow.store.get(rid, "develop/task/T2") == saved
+        assert workflow.store.get(rid, "task_state/T2") == frozen["state"]
+        assert workflow.store.get(rid, "develop/done") == frozen["done"]
+        assert workflow.store.task_origin_state(rid) == frozen["budget"] and calls == frozen["calls"]
+        if damage == "environment_envelope":
+            assert workflow.store.get(rid, frozen["name"]) == frozen["changed"]
+        else:
+            assert not frozen["path"].exists()
+            if damage == "final_window_archive":
+                assert frozen.get("captured") and frozen.get("deleted")
+        assert len(writes) == len(reviews) == 1
+        raise asyncio.CancelledError("Original proof loss refused without new continuity, permission or task mutation")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
