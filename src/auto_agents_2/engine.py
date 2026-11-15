@@ -756,6 +756,8 @@ class WorkflowEngine:
                 checks = await self._run_checks(rid, task.checks, work, environment)
                 activity.finish("verified" if passed(checks) else "unpassed")
             record["checks"] = [row.model_dump() for row in checks]
+            record["environment"] = {"prefix": str(environment.prefix), "fingerprint": environment.fingerprint,
+                "resolution": environment.resolution, "candidate_source": environment.candidate_source}
             self.store.checkpoint(rid, recovery_key, record)
             self._replan_checks(rid, f"task/{task.origin_id or task.id}", task.checks, checks, work, environment)
             if not reusable(task.checks, checks, work, environment, self.artifacts).allowed or tree_hash(work) != source:

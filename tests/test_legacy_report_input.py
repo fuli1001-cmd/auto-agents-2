@@ -170,3 +170,67 @@ async def test_report_author_reserves_old_round_without_writer_dispatch(tmp_path
     assert not workflow.agent.calls
     assert (work / 'calc.py').exists()
     assert workflow.store.get(rid, 'rounds/T1')['round'] == 2
+
+
+@pytest.mark.parametrize('damage', ['report', 'log', 'resolution', 'unknown_exit'])
+@pytest.mark.parametrize('captured', [False, True])
+async def test_report_admission_revalidates_actual_observation_without_execution(tmp_path, monkeypatch, damage, captured):
+    workflow, rid, plan, base, work, _ = await blocked_workflow(tmp_path)
+    assert await workflow._refresh_legacy_task_checks(rid)
+    task = plan.tasks[0]
+    saved = workflow.store.get(rid, 'develop/task/' + task.id)
+    recovery_key = 'candidate/verification-recovery/T1/p0'
+    recovered = workflow.store.get(rid, recovery_key)
+    if captured:
+        prepare_input(workflow, rid, task, base, plan, saved)
+    if damage == 'unknown_exit':
+        recovered['checks'][0]['process_exit_code'] = None
+    elif damage == 'resolution':
+        ref = workflow.artifacts.put({'version': 1, 'environment_hash': 'different'}, 'environment_resolution')
+        recovered['checks'][0]['environment_resolution'] = ref
+    else:
+        check = recovered['checks'][0]
+        ref = check['report'] if damage == 'report' else check['logs'][0]
+        path = workflow.artifacts.root / ref['hash'][:2] / ref['hash']
+        path.write_bytes(b'corrupted actual evidence')
+    if damage in {'unknown_exit', 'resolution'}:
+        workflow.store.checkpoint(rid, recovery_key, recovered)
+        saved['feedback']['checks'] = recovered['checks']
+        workflow.store.checkpoint(rid, 'develop/task/T1', saved)
+    before = workflow.store.task_origin_state(rid)
+    async def forbidden(*args, **kwargs):
+        raise AssertionError('invalid observation must not rerun commands/environment')
+    monkeypatch.setattr(workflow, '_environment', forbidden)
+    monkeypatch.setattr(workflow, '_run_checks', forbidden)
+    with pytest.raises(StateConflict, match='evidence'):
+        prepare_input(workflow, rid, task, base, plan, saved)
+    assert workflow.store.get(rid, 'develop/task/T1') == saved
+    assert workflow.store.task_origin_state(rid) == before and not workflow.agent.calls
+
+
+@pytest.mark.parametrize('damage', ['mode', 'empty'])
+async def test_report_capture_cannot_certify_coherent_replacement_scene(tmp_path, monkeypatch, damage):
+    from auto_agents_2.legacy_report_reassessment import scene
+    from auto_agents_2.workspace import tree_hash
+    workflow, rid, plan, base, work, _ = await blocked_workflow(tmp_path)
+    assert await workflow._refresh_legacy_task_checks(rid)
+    task = plan.tasks[0]
+    saved = workflow.store.get(rid, 'develop/task/T1')
+    key, record = prepare_input(workflow, rid, task, base, plan, saved)
+    source_hash = tree_hash(work)
+    if damage == 'mode':
+        (work / 'calc.py').chmod(0o600)
+    else:
+        (work / 'new-empty/nested').mkdir(parents=True)
+    assert tree_hash(work) == source_hash
+    replacement = workflow.artifacts.put(scene(workflow, work, base, archive=True), 'legacy_report_source')
+    changed = {**record, 'capture': replacement}
+    workflow.store.checkpoint(rid, key, changed)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('captured consumer replacement must not recapture')
+    monkeypatch.setattr('auto_agents_2.legacy_report_reassessment.scene', forbidden)
+    with pytest.raises(StateConflict, match='immutable producer'):
+        prepare_input(workflow, rid, task, base, plan, saved)
+    assert workflow.store.get(rid, key) == changed
+    assert workflow.store.get(rid, key + '/capture-producer') == record['capture_producer']
+    assert not workflow.agent.calls

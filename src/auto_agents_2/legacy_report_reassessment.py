@@ -17,6 +17,23 @@ from .verification import passed
 from .workspace import GENERATED_DIRECTORIES, tree_hash
 
 
+def require_evidence(engine, work, task, recovered):
+    """Read existing reports and runtime evidence; never prepare an environment."""
+    from .environment import Environment
+    from .evidence import reusable
+    from .models import TaskSpec
+    raw = recovered.get('environment')
+    if not isinstance(raw, dict) or set(raw) != {'prefix', 'fingerprint', 'resolution', 'candidate_source'}:
+        raise StateConflict('Historical report recovery lacks its exact completed environment evidence')
+    environment = Environment(Path(raw['prefix']), raw['fingerprint'], raw['resolution'], raw['candidate_source'])
+    task = TaskSpec.model_validate(task)
+    checks = [CheckResult.model_validate(row) for row in recovered.get('checks', [])]
+    decision = reusable(task.checks, checks, work, environment, engine.artifacts)
+    if not decision.allowed:
+        raise StateConflict('Historical report recovery evidence is not currently reusable: ' + decision.reason)
+    return environment
+
+
 def scene(engine, work, base, *, expected=None, archive=False):
     if work != work.resolve() or not work.is_relative_to(engine.store.root / 'worktrees'):
         raise StateConflict('Historical report source is not its owned worktree')
@@ -73,9 +90,16 @@ def require(engine, rid, key, record, db):
         if store.checkpoint_wire_bytes_db(db, rid, name) != raw:
             raise StateConflict('Historical report original checkpoint bytes changed')
     work = Path(inputs['workspace'])
+    require_evidence(engine, work, inputs['task'], inputs['guards'][inputs['recovery']])
     if tree_hash(work) != inputs['source_hash']:
         raise StateConflict('Historical report source no longer matches its completed checks')
     if record['phase'] == 'captured':
+        producer_ref = get(key + '/capture-producer')
+        if producer_ref is None or record.get('capture_producer') != producer_ref:
+            raise StateConflict('Historical report capture lost its independent producer')
+        producer = engine.artifacts.json(producer_ref)
+        if producer != {'version': 1, 'input': record['intent'], 'capture': record['capture']}:
+            raise StateConflict('Historical report capture differs from its immutable producer')
         captured = engine.artifacts.json(record['capture'])
         scene(engine, work, inputs['base'], expected=captured)
         for entry in captured['entries'].values():
@@ -116,6 +140,7 @@ def prepare_input(engine, rid, task, base, plan, saved):
     source = tree_hash(work)
     if any(c.source_hash != source for c in checks):
         raise StateConflict('Historical report checks do not describe the retained source')
+    require_evidence(engine, work, task, recovered)
     key = 'legacy-report-input/' + digest([recovery_key, digest(recovered), base])
     record = store.get(rid, key)
     if record is not None:
@@ -151,11 +176,15 @@ def prepare_input(engine, rid, task, base, plan, saved):
         require(engine, rid, key, record, db)
     captured = scene(engine, work, base, archive=True)
     capture = engine.artifacts.put(captured, 'legacy_report_source')
-    completed = {**record, 'phase': 'captured', 'capture': capture}
+    producer = engine.artifacts.put({'version': 1, 'input': intent, 'capture': capture}, 'legacy_report_capture_producer')
+    completed = {**record, 'phase': 'captured', 'capture': capture, 'capture_producer': producer}
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         require(engine, rid, key, record, db)
         scene(engine, work, base, expected=captured)
+        if store.checkpoint_get_db(db, rid, key + '/capture-producer') is not None:
+            raise StateConflict('Historical report capture producer already exists; preserve its outcome')
+        store._put(db, rid, key + '/capture-producer', producer)
         store._put(db, rid, key, completed)
     return key, completed
 

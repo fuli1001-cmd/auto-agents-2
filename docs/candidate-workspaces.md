@@ -1393,3 +1393,11 @@ native author request, retaining the old JSON as history. At this intermediate
 boundary, writer dispatch remains blocked until the exact author lease and
 consumer handoff are wired; the original report-recovery production cases are
 not yet claimed resolved.
+
+Report-recovery admission revalidates the actual current report, logs, resolution,
+execution inputs and completed process outcome through the shared readonly reuse
+policy. The recovered environment descriptor is retained by the checker producer;
+missing historical environment evidence blocks continuation rather than preparing
+or guessing an environment. Capture completion publishes a separate immutable
+producer bound to the original input intent and archived scene. Consumer capture
+replacement, even with unchanged legacy source hash, cannot redefine that scene.
