@@ -1555,3 +1555,17 @@ against that publication. Its real decision and start producers explain only
 their exact ledger afterimages; they neither reopen the completed design permit
 nor grant a task writer. Plan authoring, impact review and activation still need
 their remaining integration.
+
+The bounded design-plan proposal path now uses `DesignPlanMetadata` and explicit
+v3 materialization. It covers every frozen old task/global contract with exact
+preimage hashes while keeping the ordinary v1/v2 schema and interpretation.
+The normal plan author edits its own candidate, with one candidate/attempt/lease
+reserved atomically against the published design and started permission. Both
+dispatch hooks compare the complete prepared-to-dispatched producer and actual
+normalized request/schema. Proposal/materialization publication rechecks the full
+owner, source, authority, protection and cumulative budget state transactionally;
+returned native evidence remains retained when publication is refused. Cached
+consumption also requires the exact real author-derived sealed candidate.
+Independent impact review, controller impact closure, activation and task/final
+continuation remain required. Typed metadata-correction and completed-environment
+reconciliation still need their specific continuation coverage and fail closed.

@@ -1541,3 +1541,233 @@ async def test_normal_plan_start_is_atomic_and_reuses_only_its_permission(tmp_pa
     monkeypatch.setattr(workflow, "_execute", run_owner)
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(run_id=rid)
+
+
+async def design_plan_author_fixture(tmp_path, monkeypatch):
+    from auto_agents_2.plan_proposals import DesignPlanMetadata
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid = value["rid"]
+    invoke = workflow.agent.invoke
+    writes = []
+    async def actual_plan(stage, context, schema, work, run, operation, fresh=False, *, access=None):
+        if schema is DesignPlanMetadata:
+            assert stage == "plan" and access.mode == "candidate_write" and access.lease
+            assert access.candidate.source == str(work)
+            transition = context["delivery_design_transition"]
+            document = work / "docs/aa2/plan.md"
+            before = document.read_bytes()
+            document.write_bytes(before)  # Real author write; no fake legacy proposal/apply.
+            writer = workflow.authoring.candidates.record(access.candidate)["writer"]
+            workflow.store.checkpoint(rid, "candidate-cleanup/" + writer["attempt"], {
+                "version": 1, "status": "cleaned", "attempt": writer["attempt"],
+                "supervisor": "controlled-design-plan-author", "lease": access.lease})
+            writes.append((access, work, before))
+            return DesignPlanMetadata(proposal_version=1, base_plan_hash=transition["plan_hash"],
+                base_revision=transition["base_revision"], failure_ids=[context["failure"]["id"]],
+                reason="Preserve unchanged task methods after the independently approved architecture note",
+                evidence_update={"mode": "amend", "base_contract_hash": context["plan_proposal_base"]["evidence_hash"], "changes": []},
+                design_impact={"input_hash": transition["binding"], **{name: [
+                    {**row, "disposition": "retain", "reason": "No implementation method or obligation removed"}
+                    for row in transition[name]] for name in ("tasks", "globals")}})
+        return await invoke(stage, context, schema, work, run, operation, fresh, access=access)
+    monkeypatch.setattr(workflow.agent, "invoke", actual_plan)
+    return workflow, value, owner, calls, writes
+
+
+@pytest.mark.parametrize("damage", [None, "author_impact", "proposal_artifact", "transition_context"])
+async def test_design_plan_author_edits_real_candidate_and_materializes_complete_impact(tmp_path, monkeypatch, damage):
+    from auto_agents_2.errors import AA2Error
+    from auto_agents_2.models import parse_plan
+    from auto_agents_2.plan_proposals import validate_materialization
+    from auto_agents_2.plan_revision import apply_patch
+    from auto_agents_2.workspace import git
+    workflow, value, owner, calls, writes = await design_plan_author_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    results = []
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        before_plan = workflow.store.get(rid, "plan")
+        before_rounds = workflow.store.task_origin_state(rid)
+        source = Path(value["pending"]["integration"])
+        head = git(source, "rev-parse", "HEAD")
+        result = await owner.prepare_plan_proposal(run, key)
+        results.append(result)
+        proposal, ref, pending, patch, receipt = result
+        data = workflow.authoring.candidates.record(ref)
+        assert len(writes) == 1 and writes[0][0].candidate.id == ref.id and writes[0][1] == Path(ref.source)
+        assert (Path(ref.source) / "docs/aa2/plan.md").read_bytes() == writes[0][2]
+        assert data["writer"]["status"] == "cleaned" and not workflow.authoring.candidates.verify_seal(ref, ref.seal).author_delta
+        assert receipt["version"] == 3 and receipt["design_impact_hash"] == digest(proposal.design_impact.model_dump())
+        assert workflow.artifacts.json(receipt["proposal"])["design_impact"] == proposal.design_impact.model_dump()
+        assert "design_impact" not in patch.model_dump() and "document" not in proposal.model_dump()
+        assert workflow.store.get(rid, "plan") == before_plan and workflow.store.task_origin_state(rid) == before_rounds
+        assert git(source, "rev-parse", "HEAD") == head and not data.get("acceptance")
+        previous = parse_plan(before_plan)
+        candidate, _, _ = apply_patch(previous, patch, proposal.base_revision, set(proposal.failure_ids),
+                                      workflow.store.get(rid, "task_origins", {}), coverage_verified=True)
+        identity = pending["spec"]["operation"].removeprefix("recovery/patch/")
+        journal = {"proposal_materialization": receipt, "source_hash": pending["source_hash"],
+            "base_revision": proposal.base_revision, "previous_plan": before_plan,
+            "patch": patch.model_dump(), "plan": candidate.model_dump(),
+            "materialized_candidate": workflow.artifacts.put(candidate.model_dump(), "unaccepted_plan_review_input"),
+            "output_protocol": "workspace-files-v1", "candidate": ref.model_dump()}
+        validate_materialization(journal, lambda name: workflow.store.get(rid, name), workflow.store.root, identity)
+        if damage:
+            if damage == "author_impact":
+                name = "invocation/" + receipt["author_operation"]
+                row = workflow.store.get(rid, name)
+                row["result"]["design_impact"]["tasks"][0]["reason"] = "Preserve substituted whole author metadata"
+                workflow.store.checkpoint(rid, name, row)
+            elif damage == "proposal_artifact":
+                pointer = receipt["proposal"]
+                (workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]).write_text("{}")
+            else:
+                name = "recovery/patch-context/" + identity
+                row = workflow.store.get(rid, name)
+                row["delivery_design_transition"]["globals"][0]["before_hash"] = "different-old-obligation"
+                workflow.store.checkpoint(rid, name, row)
+            with pytest.raises(AA2Error):
+                validate_materialization(journal, lambda name: workflow.store.get(rid, name), workflow.store.root, identity)
+        assert not data.get("acceptance") and workflow.store.get(rid, "plan") == before_plan
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        raise asyncio.CancelledError("Actual plan proposal/materialization retained; independent impact review next")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(results) == len(writes) == 1
+
+
+@pytest.mark.parametrize("field", ["identity", "provider"])
+async def test_cached_design_plan_native_receipt_cannot_change_request_or_provider(tmp_path, monkeypatch, field):
+    workflow, value, owner, calls, writes = await design_plan_author_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    changed = {}
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        _, ref, pending, _, receipt = await owner.prepare_plan_proposal(run, key)
+        name = "invocation/" + receipt["author_operation"]
+        row = workflow.store.get(rid, name)
+        row["identity" if field == "identity" else "execution_provider"] = "Preserve unrelated native receipt"
+        workflow.store.checkpoint(rid, name, row)
+        changed.update(row=row, name=name)
+        before_calls = list(calls)
+        with pytest.raises(StateConflict):
+            await owner.prepare_plan_proposal(run, key)
+        assert len(writes) == 1 and calls == before_calls
+        assert workflow.store.get(rid, name) == row
+        assert not workflow.authoring.candidates.record(ref).get("acceptance")
+        assert workflow.store.get(rid, "candidate/plan-amendment/" + pending["spec"]["operation"].removeprefix("recovery/patch/")) == pending
+        raise asyncio.CancelledError("Changed cached author refused without replay")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert changed
+
+
+@pytest.mark.parametrize("field", ["replans", "protection"])
+async def test_design_plan_return_drift_preserves_raw_result_without_proposal_publication(tmp_path, monkeypatch, field):
+    from auto_agents_2.plan_candidates import PlanCandidates
+    workflow, value, owner, calls, writes = await design_plan_author_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    generate = workflow.authoring.generate
+    changed = {}
+    async def after_author(spec, *args, **kwargs):
+        result = await generate(spec, *args, **kwargs)
+        if spec.contracts.get("delivery_plan_reentry"):
+            if field == "replans":
+                workflow.store.update(rid, replans=47)
+            else:
+                ref = workflow.store.get(rid, "candidate/design")["candidate"]
+                data = workflow.store.get(rid, "workspace-candidate/" + ref["id"])
+                pointer = data["gates"]["protection"]
+                path = workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]
+                path.unlink()
+                changed["path"] = path
+            changed.update(spec=spec, candidate=result.candidate_ref)
+        return result
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        monkeypatch.setattr(workflow.authoring, "generate", after_author)
+        with pytest.raises(StateConflict):
+            await owner.prepare_plan_proposal(run, key)
+        spec = changed["spec"]
+        identity = spec.operation.removeprefix("recovery/patch/")
+        pending = workflow.store.get(rid, PlanCandidates.key(identity))
+        assert pending["phase"] == "reserved" and not pending.get("proposal")
+        assert workflow.store.get(rid, key + "/plan-author-result") is None
+        assert workflow.store.get(rid, "recovery/patch-materialization/" + identity) is None
+        author = workflow.store.get(rid, "authoring/" + digest([spec.operation, spec.generation]))
+        invocation = workflow.store.get(rid, "invocation/" + spec.operation + "/workspace/" + str(spec.generation))
+        assert author["status"] == "sealed" and invocation["result"] == author["metadata"] and len(writes) == 1
+        assert workflow.authoring.candidates.record(changed["candidate"])["writer"]["status"] == "cleaned"
+        if field == "replans":
+            assert workflow.store.run(rid)["data"]["replans"] == 47
+        else:
+            assert not changed["path"].exists()
+        raise asyncio.CancelledError("Returned native evidence retained; stale publication refused")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("field", ["request", "context"])
+async def test_design_plan_dispatched_producer_replacement_has_zero_author_calls(tmp_path, monkeypatch, field):
+    workflow, value, owner, calls, writes = await design_plan_author_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    checkpoint = workflow.store.checkpoint
+    changed = {}
+    def replace(run, name, row):
+        result = checkpoint(run, name, row)
+        if (name.startswith("authoring/") and row.get("status") == "dispatched"
+                and row.get("context", {}).get("delivery_design_transition") and not changed):
+            replacement = copy.deepcopy(row)
+            if field == "request":
+                replacement["request"] = "another-author-request"
+            else:
+                replacement["context"]["instruction"] = "Preserve replaced author context"
+            checkpoint(run, name, replacement)
+            changed.update(name=name, row=replacement)
+        return result
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        monkeypatch.setattr(workflow.store, "checkpoint", replace)
+        with pytest.raises(StateConflict):
+            await owner.prepare_plan_proposal(run, key)
+        assert not writes and changed and workflow.store.get(rid, changed["name"]) == changed["row"]
+        assert workflow.store.get(rid, key + "/plan-author-result") is None
+        raise asyncio.CancelledError("Replaced dispatched producer refused before author invocation")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_cached_design_plan_replacement_after_proposal_before_materialization_is_preserved(tmp_path, monkeypatch):
+    from auto_agents_2.plan_candidates import PlanCandidates
+    workflow, value, owner, calls, writes = await design_plan_author_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    materialize = PlanCandidates.materialization
+    observed = {}
+    def interrupt(service, run, identity, pending, *args, **kwargs):
+        observed.update(identity=identity, pending=pending)
+        raise asyncio.CancelledError("Real sealed proposal published; materialization not started")
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.prepare_plan_proposal(run, key)
+    monkeypatch.setattr(PlanCandidates, "materialization", interrupt)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    name = PlanCandidates.key(observed["identity"])
+    before = workflow.store.get(rid, name)
+    assert before["phase"] == "sealed" and before.get("proposal")
+    changed = {**before, "candidate": workflow.store.get(rid, "candidate/design")["candidate"]}
+    assert changed["candidate"] != before["candidate"]
+    workflow.store.checkpoint(rid, name, changed)
+    before_calls, before_rounds = list(calls), workflow.store.task_origin_state(rid)
+    monkeypatch.setattr(PlanCandidates, "materialization", materialize)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert workflow.store.get(rid, name) == changed
+    assert workflow.store.get(rid, "recovery/patch-materialization/" + observed["identity"]) is None
+    assert len(writes) == 1 and calls == before_calls and workflow.store.task_origin_state(rid) == before_rounds
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]

@@ -1400,6 +1400,8 @@ class WorkflowEngine:
             require_generator_review_dispatch(stage, workspace, rid, key)
             from .delivery_design_reentry import require_dispatch as require_design_reentry_dispatch
             require_design_reentry_dispatch(stage, workspace, rid, key, workspace_access)
+            from .delivery_design_reentry import require_plan_dispatch as require_design_plan_dispatch
+            require_design_plan_dispatch(stage, workspace, rid, key, workspace_access, context=context, schema=schema)
             result = await self.agent.invoke(stage, context, schema, workspace, rid, key, fresh,
                 **({"access": workspace_access} if workspace_access is not None else {}))
         except ProviderError as exc:

@@ -925,6 +925,9 @@ class ProviderRouter:
                 require_generator_review_dispatch(stage, semantic_workspace, run_id, operation)
                 from .delivery_design_reentry import require_dispatch as require_design_reentry_dispatch
                 require_design_reentry_dispatch(stage, semantic_workspace, run_id, operation, selected_access)
+                from .delivery_design_reentry import require_plan_dispatch as require_design_plan_dispatch
+                require_design_plan_dispatch(stage, semantic_workspace, run_id, operation, selected_access,
+                                             context=semantic_context, schema=schema)
                 process = await self.sandbox.spawn(argv, workspace, env, [out, *([workspace] if access else [])], reads, overlays,
                                                    hidden=[self.config.project] if access or read_access else [self.config.project, original_workspace],
                                                    readonly_overlays=readonly_overlays,

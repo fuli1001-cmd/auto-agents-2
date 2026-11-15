@@ -14,7 +14,7 @@ from .util import digest
 PROTOCOL_KEY = "controller_plan_proposal"
 
 
-def protocol(output_protocol=None):
+def protocol(output_protocol=None, *, design_impact=False):
     body = {"version": 1, "author_schema": "EvidencePlanPatch",
         "materializer": "evidence-delta-v1",
         "base": "Exact accepted plan and evidence contract hashes, revision and current source/catalog",
@@ -26,13 +26,20 @@ def protocol(output_protocol=None):
             document="Edit docs/aa2/plan.md in the candidate; the controller binds its sealed file reference")
     elif output_protocol is not None:
         raise AA2Error("Unknown plan author protocol")
+    if design_impact:
+        if output_protocol != "workspace-files-v1":
+            raise AA2Error("Design impact requires a directly edited metadata plan")
+        body.update(version=3, author_schema="DesignPlanMetadata", materializer="design-impact-evidence-v1",
+                    design_impact="Exactly cover the frozen old task/global catalog; this is a proposal, not acceptance")
     return {**body, "hash": digest(body)}
 
 
 def current_protocol(value):
     if not isinstance(value, dict) or value.get("output_protocol") not in {None, "workspace-files-v1"}:
         return False
-    return value == protocol(value.get("output_protocol"))
+    if value.get("version") == 3 and value.get("output_protocol") != "workspace-files-v1":
+        return False
+    return value == protocol(value.get("output_protocol"), design_impact=value.get("version") == 3)
 
 
 def decision_protocol(snapshot, *, already_bound):
@@ -85,6 +92,59 @@ class EvidencePlanMetadata(PlanAmendmentMetadata):
     evidence_update: PreserveEvidence | AmendEvidence
 
 
+class DesignImpactRow(Record):
+    id: str = Field(min_length=1)
+    before_hash: str = Field(min_length=1)
+    disposition: Literal["retain", "recheck", "repair"]
+    reason: str = Field(min_length=1)
+    task_ids: list[str] = []
+
+
+class DesignPlanImpact(Record):
+    version: Literal[1] = 1
+    input_hash: str = Field(min_length=1)
+    tasks: list[DesignImpactRow]
+    globals: list[DesignImpactRow]
+
+
+class DesignPlanMetadata(EvidencePlanMetadata):
+    design_impact: DesignPlanImpact
+
+
+def metadata_schema(spec):
+    contracts = spec.contracts if hasattr(spec, "contracts") else spec.get("contracts", {})
+    return DesignPlanMetadata if contracts.get("delivery_plan_reentry") else EvidencePlanMetadata
+
+
+def design_impact_catalog(plan):
+    """All old tasks and structured global obligations, never model-selected IDs."""
+    body = plan.model_dump()
+    tasks = [{"id": task.id, "before_hash": digest(task.model_dump())} for task in plan.tasks]
+    omitted = {"tasks", "document", "document_refs", "summary", "output_protocol", "verified_sources"}
+    globals_ = [{"id": "global:" + name, "before_hash": digest(value)}
+                for name, value in sorted(body.items()) if name not in omitted]
+    if plan.evidence_contract:
+        globals_.extend({"id": "evidence:" + row.id, "before_hash": digest(row.model_dump())}
+                        for row in plan.evidence_contract.obligations)
+    return {"tasks": tasks, "globals": globals_}
+
+
+def validate_design_impact(proposal, context):
+    transition = context.get("delivery_design_transition")
+    if (not isinstance(transition, dict) or transition.get("version") != 1
+            or transition.get("binding") != digest({k: v for k, v in transition.items() if k != "binding"})
+            or context[PROTOCOL_KEY] != protocol("workspace-files-v1", design_impact=True)
+            or proposal.design_impact.input_hash != transition["binding"]):
+        raise AA2Error("Design impact lost its exact controller transition/catalog binding")
+    for name in ("tasks", "globals"):
+        rows = getattr(proposal.design_impact, name)
+        expected = {row["id"]: row for row in transition[name]}
+        if (len(expected) != len(transition[name]) or len(rows) != len(expected)
+                or {row.id for row in rows} != set(expected)
+                or any(row.before_hash != expected[row.id]["before_hash"] for row in rows)):
+            raise AA2Error("Design impact must cover each exact old " + name + " contract once")
+
+
 def materialize(proposal, previous, context):
     """Build a complete UNAPPROVED patch. Never repair an explicit wrong value."""
     from .evidence_admission import current_catalog, current_requirement_source
@@ -93,6 +153,10 @@ def materialize(proposal, previous, context):
     metadata = isinstance(proposal, EvidencePlanMetadata)
     if metadata != (context[PROTOCOL_KEY].get("output_protocol") == "workspace-files-v1"):
         raise AA2Error("Plan author schema differs from its frozen output protocol")
+    if isinstance(proposal, DesignPlanMetadata):
+        validate_design_impact(proposal, context)
+    elif context[PROTOCOL_KEY].get("version") == 3:
+        raise AA2Error("Design plan transition requires its complete structured impact proposal")
     catalog, source = (context.get(k) for k in
                       ("controller_evidence_capabilities", "evidence_requirement_source"))
     if not current_catalog(catalog) or not current_requirement_source(source):
@@ -133,7 +197,7 @@ def materialize(proposal, previous, context):
                     del rows[identity]
         contract = EvidenceContract(catalog_hash=catalog["hash"], source_binding=source["hash"],
                                     obligations=list(rows.values()))
-    values = proposal.model_dump(exclude={"proposal_version", "base_plan_hash", "evidence_update"})
+    values = proposal.model_dump(exclude={"proposal_version", "base_plan_hash", "evidence_update", "design_impact"})
     if metadata:
         return PlanPatchMetadata(**{**values, "output_protocol": "workspace-files-v1"}, evidence_contract=contract)
     return PlanPatch(**values, evidence_contract=contract)
@@ -153,6 +217,13 @@ def record_materialization(artifacts, operation, source_hash, previous, proposal
         body.update(version=2, candidate=candidate.model_dump(), authoring_hash=digest(authoring),
                     author_operation=operation + "/workspace/" + str(generation),
                     wire_proposal=invocation["artifact"])
+        if isinstance(proposal, DesignPlanMetadata):
+            validate_design_impact(proposal, context)
+            result = artifacts.store.get(candidate.run, context["delivery_design_transition"]["reentry"] + "/plan-author-result")
+            if not result:
+                raise AA2Error("Design plan materialization needs its exact immutable native result")
+            body.update(version=3, design_transition=context["delivery_design_transition"],
+                        design_impact_hash=digest(proposal.design_impact.model_dump()), author_result=result)
     return {**body, "binding": digest(body)}
 
 
@@ -185,16 +256,19 @@ def validate_materialization(journal, get, root, identity):
             raise AA2Error("Missing or corrupt materialization artifact") from exc
     required_keys = {"version", "operation", "source_hash", "protocol", "base_revision",
                      "context", "previous", "proposal", "patch", "binding"}
-    metadata = isinstance(record, dict) and record.get("version") == 2
+    metadata = isinstance(record, dict) and record.get("version") in {2, 3}
+    design = isinstance(record, dict) and record.get("version") == 3
     if metadata:
         required_keys |= {"candidate", "authoring_hash", "author_operation", "wire_proposal"}
+    if design:
+        required_keys |= {"design_transition", "design_impact_hash", "author_result"}
     if (not isinstance(record, dict) or set(record) != required_keys
             or not isinstance(record["context"], dict)
             or set(record["context"]) != {"controller_evidence_capabilities", "evidence_requirement_source"}
             or any(not isinstance(record[k], dict) for k in ("previous", "proposal", "patch"))):
         raise AA2Error("Malformed plan materialization record")
     body = {k: v for k, v in record.items() if k != "binding"}
-    if (record.get("version") not in {1, 2} or record.get("binding") != digest(body)
+    if (record.get("version") not in {1, 2, 3} or record.get("binding") != digest(body)
             or not current_protocol(record.get("protocol")) or frozen.get(PROTOCOL_KEY) != record["protocol"]
             or record.get("operation") != operation or record.get("source_hash") != journal.get("source_hash")
             or record.get("base_revision") != journal.get("base_revision")):
@@ -224,7 +298,18 @@ def validate_materialization(journal, get, root, identity):
         if (service.derived_ref(original_ref) != ref
                 or author.get("request") != digest([spec, data["baseline"]["commit"], author["context"], data.get("parent")])):
             raise AA2Error("Metadata materialization changed its author inputs or derivation chain")
-        expected = EvidencePlanMetadata.model_validate(wire).model_copy(update={
+        schema = metadata_schema(spec)
+        if design != (schema is DesignPlanMetadata):
+            raise AA2Error("Plan materialization changed its controller-selected metadata schema")
+        if design:
+            owner_key = spec["contracts"]["delivery_plan_reentry"]
+            proof = read(record["author_result"])
+            if (get(owner_key + "/plan-author-result") != record["author_result"]
+                    or proof.get("version") != 1 or proof.get("author") != author
+                    or proof.get("invocation") != invocation or proof.get("owner", {}).get("spec") != spec
+                    or proof.get("input") != get(owner_key + "/plan-input")):
+                raise AA2Error("Plan materialization lost its exact validated native request/provider/result")
+        expected = schema.model_validate(wire).model_copy(update={
             "output_protocol": "workspace-files-v1",
             "document_refs": [service.document(ref, "docs/aa2/plan.md").model_dump()]})
         if expected.model_dump() != raw:
@@ -236,7 +321,12 @@ def validate_materialization(journal, get, root, identity):
     if record["context"] != {k: frozen.get(k) for k in record["context"]}:
         raise AA2Error("Materialization source context changed")
     context = {**record["context"], PROTOCOL_KEY: record["protocol"], "base_revision": record["base_revision"]}
-    schema = EvidencePlanMetadata if metadata else EvidencePlanPatch
+    if design:
+        if (record["design_transition"] != frozen.get("delivery_design_transition")
+                or record["design_impact_hash"] != digest(raw.get("design_impact"))):
+            raise AA2Error("Plan materialization lost its frozen complete design impact")
+        context["delivery_design_transition"] = record["design_transition"]
+    schema = DesignPlanMetadata if design else EvidencePlanMetadata if metadata else EvidencePlanPatch
     rebuilt = materialize(schema.model_validate(raw), parse_plan(previous_data), context)
     if rebuilt.model_dump() != patch_data or patch_data != journal.get("patch"):
         raise AA2Error("Materialization differs from the reviewed complete patch")
@@ -249,7 +339,7 @@ def instructions(context):
     if not current_protocol(context.get(PROTOCOL_KEY)) or context.get("plan_patch") is not True:
         return ""
     metadata = context[PROTOCOL_KEY].get("output_protocol") == "workspace-files-v1"
-    schema = "EvidencePlanMetadata" if metadata else "EvidencePlanPatch"
+    schema = context[PROTOCOL_KEY]["author_schema"] if metadata else "EvidencePlanPatch"
     document = ("Edit the full resulting plan at docs/aa2/plan.md in the supplied candidate; return no file body."
                 if metadata else "Keep all other normal PlanPatch fields, including complete changed TaskSpecs and the full resulting document.")
     return ("\nSource-bound plan evidence proposal: return " + schema + " with proposal_version=1, "

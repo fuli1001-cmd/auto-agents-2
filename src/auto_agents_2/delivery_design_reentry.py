@@ -4,6 +4,7 @@ This cursor grants no approval or execution permission. Production dispatch is
 connected only with the complete design/plan/task/final continuation.
 """
 import json
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
@@ -20,6 +21,7 @@ from .workspace import git, path_allowed, tree_hash
 
 PREFIX = "delivery/design-reentry/"
 _design_dispatch = ContextVar("delivery_design_dispatch", default=None)
+_plan_dispatch = ContextVar("delivery_design_plan_dispatch", default=None)
 KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype", "prototype_approval",
         "design", "candidate/design", "design/review-receipt", "authority/accepted/design",
         "plan", "plan_revision/current", "authority/accepted/plan", "evidence_admission/active",
@@ -1143,6 +1145,84 @@ class DeliveryDesignReentry:
         self.require_current(rid, key)
         return self.store.get(rid, owner["permit"])
 
+    def plan_input(self, rid, key):
+        from .models import parse_plan
+        from .plan_proposals import design_impact_catalog
+        cursor = self.require_current(rid, key)
+        owner = self.store.get(rid, key + "/plan-permission")
+        permit = self.engine.recovery_policy.validate_consumption(rid, owner["permit"], expected={"plan_patch"}) if owner else None
+        if not permit or permit["phase"] != "started" or self.store.get(rid, key + "/plan-start") is None:
+            raise StateConflict("Plan input requires its exact normally started plan permission")
+        result = self.require_publication_artifact(cursor["publication"])
+        plan = parse_plan(result["expected"]["plan"])
+        ref = CandidateRef.model_validate(result["candidate"])
+        target = self.artifacts.json(result["handoff"])["intent"]["target"]
+        body = {"version": 1, "reentry": key, "publication": cursor["publication"], "permit": owner["permit"],
+            "integration": target, "commit": self.candidates.record(ref)["commit"], "source_hash": tree_hash(Path(target)),
+            "plan_hash": digest(plan.model_dump()),
+            "base_revision": (result["expected"].get("plan_revision/current") or {}).get("revision", 1),
+            **design_impact_catalog(plan)}
+        value = {**body, "binding": digest(body)}
+        previous = self.store.get(rid, key + "/plan-input")
+        if previous is not None:
+            if self.artifacts.json(previous) != value:
+                raise StateConflict("Plan input cannot refresh its original publication/source/catalog")
+            return value
+        pointer = self.artifacts.put(value, "delivery_design_plan_input")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self.require_current_db(db, rid, key) != cursor
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-input") is not None):
+                raise StateConflict("Plan input changed before its one-time reservation")
+            self.store._put(db, rid, key + "/plan-input", pointer)
+        return value
+
+    async def prepare_plan_proposal(self, rid, key):
+        from .evidence_admission import admission_context
+        from .models import parse_plan
+        from .plan_candidates import PlanCandidates
+        from .plan_proposals import PROTOCOL_KEY, materialize, protocol
+        await self.start_plan(rid, key)
+        transition = self.plan_input(rid, key)
+        owner = self.store.get(rid, key + "/plan-permission")
+        plan = parse_plan(self.store.get(rid, "plan"))
+        publication = self.require_publication_artifact(self.store.get(rid, key)["publication"])
+        original = self.artifacts.json(publication["input"])
+        retained = {name: value for name, value in original["guards"].items()
+                    if name.startswith(("develop/task/", "task_state/")) or name == "develop/done"}
+        history = self.artifacts.put(retained, "design_plan_task_history")
+        context = {**admission_context(lambda name: self.store.get(rid, name),
+            shared_browsers=self.engine.config.load().shared_cache.enabled),
+            PROTOCOL_KEY: protocol("workspace-files-v1", design_impact=True), "plan_patch": True,
+            "plan": plan.model_dump(), "base_revision": transition["base_revision"],
+            "plan_proposal_base": {"plan_hash": digest(plan.model_dump()),
+                "evidence_hash": digest(plan.evidence_contract.model_dump() if plan.evidence_contract else None)},
+            "specification": self.store.get(rid, "clarify"), "design": self.store.get(rid, "design"),
+            "design_review": DesignDocuments(self.engine).context(rid, Path(transition["integration"])),
+            "previous_design": original["guards"]["design"], "previous_design_review": original["guards"]["design/review-receipt"],
+            "accepted_task_history": history, "delivery_design_transition": transition,
+            "failure": owner["failure"],
+            "recovery_decision": self.store.get(rid, owner["permit"])["action"],
+            "instruction": "Edit only the resulting plan document. Preserve all source/user/prototype gates. "
+                "Propose retain/recheck/repair for EVERY old task and global obligation using the exact catalog. "
+                "Uncertainty needs recheck; an impact claim never accepts code or grants a task writer."}
+        identity = owner["failure"]["id"] + "/1"
+        context_key = "recovery/patch-context/" + identity
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.require_current_db(db, rid, key)
+            previous = self.store.checkpoint_get_db(db, rid, context_key)
+            if previous is not None and previous != context:
+                raise StateConflict("Design plan author cannot refresh its frozen normal patch context")
+            if previous is None:
+                self.store._put(db, rid, context_key, context)
+        plans = PlanCandidates(self.engine)
+        proposal, ref, pending = await plans.author(rid, identity, Path(transition["integration"]), context,
+                                                  permit=owner["permit"])
+        patch = materialize(proposal, plan, context)
+        receipt = plans.materialization(rid, identity, pending, plan, proposal, patch, context, transition["source_hash"])
+        return proposal, ref, pending, patch, receipt
+
     def require_publication_artifact(self, pointer, expected=None):
         try:
             value = self.artifacts.json(pointer)
@@ -1289,3 +1369,207 @@ def require_dispatch(stage, work, rid, operation, access):
     if cursor["phase"] != "design_pending" or permit.get("phase") != "started":
         raise StateConflict("Readonly design dispatch has no exact started owner permission")
     require_design_source(service.candidates, ref, service.candidates.record(ref))
+
+
+def _require_plan_pending(db, engine, rid, pending):
+    transition = pending["context"]["delivery_design_transition"]
+    key = transition["reentry"]
+    service = DeliveryDesignReentry(engine)
+    service.require_current_db(db, rid, key)
+    pointer = engine.store.checkpoint_get_db(db, rid, key + "/plan-input")
+    spec = pending["spec"]
+    operation = spec["operation"]
+    reservation = "candidate/plan-amendment/" + operation.removeprefix("recovery/patch/")
+    if (engine.artifacts.json(pointer) != transition
+            or engine.store.checkpoint_get_db(db, rid, reservation) != pending
+            or spec["stage"] != "plan" or spec["purpose"] != "plan_amendment"
+            or spec["contracts"].get("delivery_plan_reentry") != key
+            or spec["contracts"].get("delivery_plan_input") != transition["binding"]
+            or spec["permits"] != [transition["permit"]] or spec["allowed_paths"] != ["docs/aa2/plan.md"]
+            or pending["base_commit"] != transition["commit"] or pending["integration"] != transition["integration"]
+            or pending["source_hash"] != transition["source_hash"]):
+        raise StateConflict("Plan writer lost its exact publication, permission, reservation or source")
+    return key, pointer
+
+
+@contextmanager
+def plan_author_scope(engine, rid, pending):
+    if (not pending["spec"]["contracts"].get("delivery_plan_reentry")
+            and pending["context"].get("controller_plan_proposal", {}).get("version") != 3):
+        yield
+        return
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        _require_plan_pending(db, engine, rid, pending)
+    token = _plan_dispatch.set((engine, rid, deepcopy(pending)))
+    try:
+        yield
+    finally:
+        _plan_dispatch.reset(token)
+
+
+def begin_plan_writer(candidates, ref, attempt):
+    from .candidate_workspace import WorkspaceAccess
+    from .util import identifier
+    selected = _plan_dispatch.get()
+    if selected is None or selected[1] != ref.run:
+        raise StateConflict("Design plan writer requires its exact normal source scope")
+    engine, rid, pending = selected
+    before = candidates.record(ref)
+    if (before["status"] != "PREPARED" or before.get("writer") or before["spec"] != pending["spec"]
+            or before.get("input_seal") != ref.seal or before["baseline"]["commit"] != pending["base_commit"]):
+        raise StateConflict("Design plan cannot reserve another or changed writer")
+    candidates.verify_seal(ref, ref.seal)
+    lease = identifier("lease")
+    after = {**before, "status": "WRITING", "writer": {"lease": lease, "attempt": attempt, "status": "reserved"}}
+    with candidates.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        key, pointer = _require_plan_pending(db, engine, rid, pending)
+        journal = candidates.store.checkpoint_get_db(db, rid,
+            "authoring/" + digest([pending["spec"]["operation"], pending["spec"]["generation"]]))
+        if (candidates.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != before
+                or not journal or journal.get("status") != "prepared" or journal.get("attempt") != attempt
+                or journal.get("candidate") != ref.model_dump() or candidates.store.checkpoint_get_db(db, rid, key + "/plan-writer-input") is not None):
+            raise StateConflict("Design plan already has another candidate/attempt/lease or producer")
+        candidates.verify_seal(ref, ref.seal)
+        candidates.store._put(db, rid, key + "/plan-writer-input", {"version": 1, "input": pointer,
+            "candidate": ref.model_dump(), "spec": before["spec"], "attempt": attempt, "lease": lease, "producer": journal})
+        candidates.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+    return WorkspaceAccess(mode="candidate_write", purpose="plan_amendment", candidate=ref, lease=lease, input_seal=ref.seal)
+
+
+def require_plan_dispatch(stage, work, rid, operation, access, *, context=None, schema=None):
+    selected = _plan_dispatch.get()
+    if selected is None:
+        if stage == "plan" and access and access.candidate:
+            # An immutable typed candidate cannot silently become ordinary plan
+            # authoring by losing a mutable marker or the orchestration scope.
+            from .candidate_workspace import CandidateWorkspace
+            from .store import Store
+            reader = CandidateWorkspace(Store(Path(access.candidate.source).parents[4], readonly=True), None)
+            if reader.artifacts.json(access.candidate.baseline).get("contracts", {}).get("delivery_plan_reentry"):
+                raise StateConflict("Design plan dispatch lost its controller scope")
+        return
+    engine, run, pending = selected
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        key, pointer = _require_plan_pending(db, engine, run, pending)
+        if rid != run:
+            raise StateConflict("Design plan material/author dispatch belongs to another run")
+        if stage == "material_probe":
+            return
+        if (rid != run or stage != "plan" or not access or access.mode != "candidate_write"
+                or operation != pending["spec"]["operation"] + "/workspace/" + str(pending["spec"]["generation"])):
+            raise StateConflict("Design plan dispatch lost its exact role/operation/write access")
+        ref = access.candidate
+        data = engine.authoring.candidates.record(ref)
+        owner = engine.store.checkpoint_get_db(db, run, key + "/plan-writer-input") or {}
+        journal = engine.store.checkpoint_get_db(db, run,
+            "authoring/" + digest([pending["spec"]["operation"], pending["spec"]["generation"]])) or {}
+        if (str(work) != ref.source or ref.run != run or owner.get("input") != pointer
+                or owner.get("candidate") != ref.model_dump() or owner.get("lease") != access.lease
+                or data.get("status") != "WRITING" or data.get("spec") != pending["spec"]
+                or data.get("input_seal") != access.input_seal or access.input_seal != ref.seal
+                or data.get("writer") != {"lease": access.lease, "attempt": owner.get("attempt"), "status": "reserved"}
+                or journal != {**owner.get("producer", {}), "status": "dispatched", "access": access.model_dump()}
+                or owner["producer"].get("request") != digest([data["spec"], data["baseline"]["commit"],
+                    owner["producer"]["context"], data.get("parent")])):
+            raise StateConflict("Design plan writer/producer/lease changed before native dispatch")
+        engine.authoring.candidates.verify_seal(ref, access.input_seal)
+        if context is not None or schema is not None:
+            from .candidate_workspace import source_identity_scope
+            from .plan_proposals import metadata_schema
+            with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+                request, expected_schema = engine._prepare_invocation_context("plan", owner["producer"]["context"],
+                    metadata_schema(data["spec"]), Path(ref.source), run, operation, access)
+            if context != request or schema is None or schema.model_json_schema() != expected_schema.model_json_schema():
+                raise StateConflict("Design plan dispatch request/schema differs from its original prepared producer")
+
+
+def require_plan_author_receipts(db, engine, rid, pending, *, proposal=None):
+    """Exact typed native receipt, including cached author consumption."""
+    from .candidate_workspace import WorkspaceAccess, source_identity_scope
+    from .plan_proposals import metadata_schema
+    from .providers import ProviderRouter
+    key, pointer = _require_plan_pending(db, engine, rid, pending)
+    owner = engine.store.checkpoint_get_db(db, rid, key + "/plan-writer-input") or {}
+    spec = pending["spec"]
+    operation = spec["operation"] + "/workspace/" + str(spec["generation"])
+    original = CandidateRef.model_validate(owner.get("candidate", {}))
+    access = WorkspaceAccess(mode="candidate_write", purpose="plan_amendment", candidate=original,
+                             input_seal=original.seal, lease=owner.get("lease"))
+    author = engine.store.checkpoint_get_db(db, rid, "authoring/" + digest([spec["operation"], spec["generation"]]))
+    invocation = engine.store.checkpoint_get_db(db, rid, "invocation/" + operation)
+    if not author or not invocation or not invocation.get("result"):
+        raise StateConflict("Design plan has no exact completed author/invocation evidence")
+    authored = CandidateRef.model_validate(author.get("candidate", {}))
+    current = engine.authoring.candidates.derived_ref(authored)
+    data = engine.authoring.candidates.record(current)
+    if pending.get("candidate") is not None and (
+            pending.get("phase") != "sealed" or pending["candidate"] != current.model_dump()):
+        raise StateConflict("Cached design plan candidate is not the exact sealed author-derived source")
+    if (owner.get("input") != pointer or owner.get("spec") != spec
+            or authored.model_copy(update={"seal": original.seal}) != original
+            or data.get("spec") != spec or data.get("author_seal") != authored.seal
+            or data.get("writer") != {"lease": owner["lease"], "attempt": owner["attempt"], "status": "cleaned"}
+            or author != {**owner["producer"], "access": access.model_dump(), "status": "sealed",
+                          "metadata": invocation["result"], "candidate": authored.model_dump()}
+            or invocation.get("workspace_access") != digest(access.model_dump())
+            or engine.artifacts.json(invocation.get("artifact", {})) != invocation["result"]):
+        raise StateConflict("Design plan author producer, cleanup, request or artifact changed")
+    schema = metadata_schema(spec)
+    with source_identity_scope(original, spec["sensitive_paths"], data["placeholders"]):
+        request, prepared_schema = engine._prepare_invocation_context("plan", owner["producer"]["context"], schema,
+            Path(original.source), rid, operation, access)
+        config = engine.config.load()
+        execution = engine.agent.execution_identity("plan") if isinstance(engine.agent, ProviderRouter) else None
+        identities = engine.authority.invocation_identities("plan", request, prepared_schema, Path(original.source),
+            config, digest(access.input_seal), execution, invocation)
+        if (invocation.get("identity") not in identities
+                or invocation.get("execution_provider", invocation.get("provider", config.active_provider)) != config.active_provider
+                or owner["producer"].get("request") != digest([spec, data["baseline"]["commit"],
+                    owner["producer"]["context"], data.get("parent")])):
+            raise StateConflict("Design plan invocation differs from the exact normalized request/schema/provider")
+    metadata = schema.model_validate(invocation["result"]).model_copy(update={"output_protocol": "workspace-files-v1",
+        "document_refs": [engine.authoring.candidates.document(current, "docs/aa2/plan.md").model_dump()]})
+    if proposal is not None and proposal != metadata.model_dump():
+        raise StateConflict("Design plan proposal differs from its complete native author metadata")
+    snapshot = {"version": 1, "input": pointer, "owner": owner, "author": author, "invocation": invocation}
+    retained = engine.store.checkpoint_get_db(db, rid, key + "/plan-author-result")
+    if retained is not None and engine.artifacts.json(retained) != snapshot:
+        raise StateConflict("Design plan author differs from its original immutable result")
+    return snapshot
+
+
+def publish_plan_proposal(engine, rid, previous, updated):
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        snapshot = require_plan_author_receipts(db, engine, rid, previous, proposal=updated["proposal"])
+    pointer = engine.artifacts.put(snapshot, "delivery_design_plan_author_result")
+    key = previous["spec"]["contracts"]["delivery_plan_reentry"]
+    reservation = "candidate/plan-amendment/" + previous["spec"]["operation"].removeprefix("recovery/patch/")
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if (require_plan_author_receipts(db, engine, rid, previous, proposal=updated["proposal"]) != snapshot
+                or engine.artifacts.json(pointer) != snapshot
+                or updated != {**previous, "candidate": snapshot["author"]["candidate"],
+                               "proposal": updated["proposal"], "phase": "sealed"}):
+            raise StateConflict("Design plan evidence changed before typed proposal publication")
+        existing = engine.store.checkpoint_get_db(db, rid, key + "/plan-author-result")
+        if existing not in (None, pointer):
+            raise StateConflict("Design plan already has another native result producer")
+        engine.store._put(db, rid, key + "/plan-author-result", pointer)
+        engine.store._put(db, rid, reservation, updated)
+
+
+def plan_materialization_publication(engine, rid, pending, proposal, key, previous):
+    """Guard normal materializer output with this exact author's frozen result."""
+    def publish(db, updates):
+        snapshot = require_plan_author_receipts(db, engine, rid, pending, proposal=proposal.model_dump())
+        owner_key = pending["spec"]["contracts"]["delivery_plan_reentry"]
+        pointer = engine.store.checkpoint_get_db(db, rid, owner_key + "/plan-author-result")
+        if (not pointer or engine.artifacts.json(pointer) != snapshot
+                or engine.store.checkpoint_get_db(db, rid, key) != previous):
+            raise StateConflict("Design plan materialization lost its exact source/author/previous receipt")
+        return {}
+    return publish

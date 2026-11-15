@@ -143,7 +143,8 @@ class Store:
         _transaction(db, write=True)
         if key.startswith('delivery/design-reentry/') and key.endswith((
                 '/input', '/design-permission', '/design-start', '/design-git-input', '/design-git-intent',
-                '/design-handoff-input', '/design-publication', '/plan-permission', '/plan-start')):
+                '/design-handoff-input', '/design-publication', '/plan-permission', '/plan-start',
+                '/plan-input', '/plan-writer-input', '/plan-author-result')):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:

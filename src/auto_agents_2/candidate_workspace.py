@@ -775,6 +775,9 @@ class CandidateWorkspace:
     def begin_write(self, ref, *, attempt):
         data = self.record(ref)
         immutable_contracts = self.artifacts.json(ref.baseline).get("contracts", {})
+        if immutable_contracts.get("delivery_plan_reentry"):
+            from .delivery_design_reentry import begin_plan_writer
+            return begin_plan_writer(self, ref, attempt)
         if {"delivery_design_reentry", "delivery_design_input"} & immutable_contracts.keys():
             raise StateConflict("Read-only design initialization cannot issue an author lease")
         if (data['spec'].get('contracts', {}).get('delivery_scope_successor')

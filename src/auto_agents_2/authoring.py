@@ -297,6 +297,16 @@ class AuthoringService:
 
     async def generate(self, spec: CandidateSpec, commit: str, context: dict, *, parent=None, initialization=None):
         schema = AUTHOR_SCHEMAS.get((spec.stage, spec.purpose))
+        design_plan = (spec.contracts.get("delivery_plan_reentry")
+                       or context.get("controller_plan_proposal", {}).get("version") == 3)
+        if design_plan:
+            transition = context.get("delivery_design_transition") or {}
+            if ((spec.stage, spec.purpose) != ("plan", "plan_amendment")
+                    or spec.contracts.get("delivery_plan_reentry") != transition.get("reentry")
+                    or spec.contracts.get("delivery_plan_input") != transition.get("binding")):
+                raise StateConflict("Design plan metadata cannot lose its typed source contracts")
+            from .plan_proposals import metadata_schema
+            schema = metadata_schema(spec)
         if schema is None:
             raise StateConflict("Unknown author stage/purpose; no write capability was issued")
         context = author_context(spec, context)

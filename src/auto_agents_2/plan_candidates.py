@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, source_identity_scope
 from .faults import StateConflict
-from .plan_proposals import EvidencePlanMetadata
+from .plan_proposals import metadata_schema
 from .util import digest
 from .workspace import git, tree_hash
 
@@ -88,6 +88,12 @@ class PlanCandidates:
         operation = "recovery/patch/" + identity
         key = "recovery/patch-materialization/" + identity
         receipts = self.author_receipts(rid, pending)
+        typed = bool(pending["spec"]["contracts"].get("delivery_plan_reentry"))
+        if typed:
+            from .delivery_design_reentry import require_plan_author_receipts
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                require_plan_author_receipts(db, self.engine, rid, pending, proposal=proposal.model_dump())
         current = record_materialization(self.engine.artifacts, operation, source_hash,
             previous, proposal, patch, context, **receipts)
         saved = self.store.get(rid, key)
@@ -95,7 +101,7 @@ class PlanCandidates:
             if not pending.get("environment_transition") or saved.get("version") != 2:
                 raise StateConflict("Frozen plan materialization changed")
             old_ref = CandidateRef.model_validate(saved["candidate"])
-            old = EvidencePlanMetadata.model_validate(self.engine.artifacts.json(saved["proposal"]))
+            old = metadata_schema(pending["spec"]).model_validate(self.engine.artifacts.json(saved["proposal"]))
             if (self.candidates.derived_ref(old_ref) != receipts["candidate"]
                     or old.model_dump(exclude={"document_refs"}) != proposal.model_dump(exclude={"document_refs"})
                     or len(old.document_refs) != 1 or old.document_refs[0].get("seal") != old_ref.seal
@@ -108,13 +114,34 @@ class PlanCandidates:
             with self.store.connect() as db:
                 old_wire = self.store.checkpoint_wire_bytes_db(db, rid, key)
             history = {"record": saved, "wire": self.engine.artifacts.put(old_wire, "plan_materialization_history")}
-            self.store.checkpoints(rid, {key: current,
-                "recovery/patch-materialization-history/" + identity + "/" + digest(saved): history})
+            values = {key: current, "recovery/patch-materialization-history/" + identity + "/" + digest(saved): history}
+            if typed:
+                from .delivery_design_reentry import plan_materialization_publication
+                self.store.checkpoints(rid, values, publication=plan_materialization_publication(
+                    self.engine, rid, pending, proposal, key, saved))
+            else:
+                self.store.checkpoints(rid, values)
         elif saved is None:
-            self.store.checkpoint(rid, key, current)
+            if typed:
+                from .delivery_design_reentry import plan_materialization_publication
+                self.store.checkpoints(rid, {key: current}, publication=plan_materialization_publication(
+                    self.engine, rid, pending, proposal, key, None))
+            else:
+                self.store.checkpoint(rid, key, current)
+        if typed:
+            from .delivery_design_reentry import plan_materialization_publication
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                plan_materialization_publication(self.engine, rid, pending, proposal, key, current)(db, {})
         return current
 
     async def author(self, rid, identity, integration, context, *, permit=None):
+        transition = context.get("delivery_design_transition")
+        if transition is not None:
+            from .delivery_design_reentry import DeliveryDesignReentry
+            service = DeliveryDesignReentry(self.engine)
+            if service.plan_input(rid, transition["reentry"]) != transition or transition["permit"] != permit:
+                raise StateConflict("Plan author lost its exact accepted design transition")
         key = self.key(identity)
         pending = self.store.get(rid, key)
         if pending is None:
@@ -134,6 +161,8 @@ class PlanCandidates:
                 generated_paths=generated,
                 permits=[permit] if permit else [],
                 contracts={"base_plan": digest(self.store.get(rid, "plan")),
+                           **({"delivery_plan_reentry": transition["reentry"], "delivery_plan_input": transition["binding"]}
+                              if transition else {}),
                            **({"legacy_plan_document": digest(legacy_document)} if legacy_document else {}),
                            "authority": digest(self.engine.authority.identity(rid))})
             pending = {"version": 1, "output_protocol": "workspace-files-v1", "phase": "reserved",
@@ -149,29 +178,46 @@ class PlanCandidates:
                 or pending.get("context") != context or pending["spec"]["permits"] != ([permit] if permit else [])):
             raise StateConflict("Plan author reservation differs from its frozen request or permit")
         if pending.get("candidate"):
+            if transition:
+                from .delivery_design_reentry import require_plan_author_receipts
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    require_plan_author_receipts(db, self.engine, rid, pending, proposal=pending.get("proposal"))
             current = self.candidates.derived_ref(CandidateRef.model_validate(pending["candidate"]))
             pending = self.environment_outcome(rid, pending, current)
         self.require_inputs(rid, integration, pending)
         if not pending.get("proposal"):
             from .candidate_environment_failure import plan_author_scope
-            with plan_author_scope(self.engine, rid, key, pending, permit):
+            from .delivery_design_reentry import plan_author_scope as design_plan_author_scope
+            with (plan_author_scope(self.engine, rid, key, pending, permit),
+                  design_plan_author_scope(self.engine, rid, pending)):
                 outcome = await self.engine.authoring.generate(CandidateSpec.model_validate(pending["spec"]),
                                                                pending["base_commit"], pending["context"])
             ref = outcome.candidate_ref
             proposal = outcome.metadata.model_copy(update={"output_protocol": "workspace-files-v1",
                 "document_refs": [self.candidates.document(ref, "docs/aa2/plan.md").model_dump()]})
-            pending.update(candidate=ref.model_dump(), proposal=proposal.model_dump(), phase="sealed")
-            self.require_inputs(rid, integration, pending)
-            self.store.checkpoint(rid, key, pending)
+            updated = {**pending, "candidate": ref.model_dump(), "proposal": proposal.model_dump(), "phase": "sealed"}
+            self.require_inputs(rid, integration, updated)
+            if transition:
+                from .delivery_design_reentry import publish_plan_proposal
+                publish_plan_proposal(self.engine, rid, pending, updated)
+            else:
+                self.store.checkpoint(rid, key, updated)
+            pending = updated
         ref = CandidateRef.model_validate(pending["candidate"])
         data = self.candidates.record(ref)
+        if transition:
+            from .delivery_design_reentry import require_plan_author_receipts
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                require_plan_author_receipts(db, self.engine, rid, pending, proposal=pending["proposal"])
         with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
             if data["status"] == "AUTHOR_SEALED":
                 self.candidates.precheck(ref)
             if self.candidates.record(ref)["status"] == "PRECHECKED":
                 await self.engine.authoring.review_protection(ref, pending["context"])
         self.require_inputs(rid, integration, pending)
-        return EvidencePlanMetadata.model_validate(pending["proposal"]), ref, pending
+        return metadata_schema(pending["spec"]).model_validate(pending["proposal"]), ref, pending
 
     def author_receipts(self, rid, pending):
         spec = pending["spec"]
