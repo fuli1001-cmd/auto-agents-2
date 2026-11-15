@@ -1033,9 +1033,10 @@ class DeliveryDesignReentry:
                 or self.store.checkpoint_get_db(db, rid, key + "/input") != {"version": 1, "input": cursor["input"]}):
             raise StateConflict("Accepted design stage lost its independent publication producer")
         result = self.require_publication_artifact(producer)
+        expected, extra = self.published_expected(db, rid, key, cursor, result)
         if (result.get("version") != 1 or result.get("input") != cursor["input"]
                 or cursor != {**result["before"], "phase": "design_accepted", "publication": producer}
-                or self._guards(db, rid, result["extra"]) != result["expected"]):
+                or self._guards(db, rid, extra) != expected):
             raise StateConflict("Accepted design stage has an unexplained authority/budget afterimage")
         value = self.artifacts.json(cursor["input"])
         self.require_original_wires(db, rid, value, replaced=result["updates"])
@@ -1057,6 +1058,90 @@ class DeliveryDesignReentry:
                 or self.artifacts.json(self.artifacts.json(data["acceptance"])["metadata"]) != result["metadata"]):
             raise StateConflict("Accepted design stage changed original delivery acceptance or design metadata")
         return result
+
+    def published_expected(self, db, rid, key, cursor, result):
+        """Only a real normal plan permission may extend the design afterimage."""
+        expected, extra = deepcopy(result["expected"]), list(result["extra"])
+        owner = self.store.checkpoint_get_db(db, rid, key + "/plan-permission")
+        if owner is None:
+            return expected, extra
+        from .models import parse_plan
+        from .review_authority import source_identity
+        permit = owner.get("afterimages", {}).get(owner.get("permit"), {})
+        if (owner.get("version") != 1 or owner.get("publication") != cursor["publication"]
+                or self.store.checkpoint_get_db(db, rid, owner.get("decision", "")) != owner.get("decision_value")
+                or permit.get("phase") != "reserved" or permit.get("action", {}).get("action") != "plan_patch"
+                or permit.get("plan_hash") != digest(parse_plan(expected["plan"]).model_dump())
+                or permit.get("authority_sources") != source_identity(expected.get)):
+            raise StateConflict("Plan permission lost its exact published design/normal decision producer")
+        expected.update(owner["afterimages"])
+        expected[owner["decision"]] = owner["decision_value"]
+        extra.append(owner["decision"])
+        started = self.store.checkpoint_get_db(db, rid, key + "/plan-start")
+        if started is not None:
+            changes = {owner["permit"]: {**permit, "phase": "started"}}
+            if started != {"version": 1, "permission": digest(owner), "updates": changes}:
+                raise StateConflict("Plan start lost its exact normal permission afterimage")
+            expected.update(changes)
+        return expected, extra
+
+    async def authorize_plan(self, rid, key):
+        """Normal bounded plan_patch authority, before any plan writer or change."""
+        from .candidate_workspace import source_identity_scope
+        from .models import parse_plan
+        from .recovery import FailureRecord, RecoveryDecision
+        cursor = self.require_current(rid, key)
+        if cursor["phase"] != "design_accepted":
+            raise StateConflict("Plan impact requires the newly published complete design approval")
+        existing = self.store.get(rid, key + "/plan-permission")
+        if existing is not None:
+            self.engine.recovery_policy.validate_consumption(rid, existing["permit"], expected={"plan_patch"})
+            return existing
+        result = self.require_publication_artifact(cursor["publication"])
+        plan = parse_plan(result["expected"]["plan"]) if result["expected"].get("plan") else None
+        if plan is None:
+            raise StateConflict("No-plan design continuation requires the independent coverage route, not a fabricated plan")
+        ref = CandidateRef.model_validate(result["candidate"])
+        data = self.candidates.record(ref)
+        problem = FailureRecord.create(kind="contract", component="controller", origin_id="gates", step="upstream",
+            obligations=["accepted_requirements"], evidence_refs=[key + "/design-publication"],
+            evidence={"delivery_design_reentry": key, "publication": cursor["publication"],
+                "reason": "The newly accepted design requires normal plan impact review before reusing task or final acceptance."})
+        action = RecoveryDecision(failure_id=problem.id, action="plan_patch", budget_owner="gates",
+            reason="Review the full plan impact and task continuity against the newly accepted design",
+            evidence_refs=problem.evidence_refs)
+        def publish(db, updates, receipt, receipt_value):
+            if (self.require_current_db(db, rid, key) != cursor
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-permission") is not None):
+                raise StateConflict("Plan impact input changed before its normal permission")
+            permits = [(name, row) for name, row in updates.items() if name.startswith("recovery/permits/")]
+            if len(permits) != 1 or permits[0][1]["action"] != action.model_dump():
+                raise StateConflict("Plan impact cannot reserve another action or task writer")
+            permit_key, _ = permits[0]
+            owner = {"version": 1, "publication": cursor["publication"], "permit": permit_key,
+                "decision": receipt, "decision_value": deepcopy(receipt_value), "failure": problem.model_dump(),
+                "afterimages": {name: deepcopy(row) for name, row in updates.items()
+                                if name in KEYS or any(name.startswith(prefix) for prefix in PREFIXES)}}
+            return {key + "/plan-permission": owner}
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            await self.engine.recovery_policy.authorize(rid, problem, {"attempt": 1}, Path(ref.source), plan, action,
+                operation=key + "/plan-owner", established=True, controller_owned=True,
+                candidates={"plan_patch": action}, publication=publish)
+        self.require_current(rid, key)
+        return self.store.get(rid, key + "/plan-permission")
+
+    async def start_plan(self, rid, key):
+        owner = await self.authorize_plan(rid, key)
+        def publish(db, updates):
+            self.require_current_db(db, rid, key)
+            if (self.store.checkpoint_get_db(db, rid, key + "/plan-permission") != owner
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-start") is not None
+                    or updates != {owner["permit"]: {**owner["afterimages"][owner["permit"]], "phase": "started"}}):
+                raise StateConflict("Plan owner cannot start another or replaced permission")
+            return {key + "/plan-start": {"version": 1, "permission": digest(owner), "updates": deepcopy(updates)}}
+        self.engine.recovery_policy.start(rid, owner["permit"], publication=publish)
+        self.require_current(rid, key)
+        return self.store.get(rid, owner["permit"])
 
     def require_publication_artifact(self, pointer, expected=None):
         try:

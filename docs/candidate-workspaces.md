@@ -1550,3 +1550,8 @@ basis, plus the current cursor in the same transaction; they do not regenerate a
 historical protection request against the newly published design. Native design
 context requires completed stage publication. This bounded publication path does
 not activate the unfinished plan/task/final delivery continuation.
+The subsequent normal `plan_patch` permission/start is independently recorded
+against that publication. Its real decision and start producers explain only
+their exact ledger afterimages; they neither reopen the completed design permit
+nor grant a task writer. Plan authoring, impact review and activation still need
+their remaining integration.

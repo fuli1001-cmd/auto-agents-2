@@ -1463,3 +1463,81 @@ async def test_published_design_cursor_revocation_between_read_and_begin_is_not_
     monkeypatch.setattr(workflow, "_execute", run_owner)
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("drift", [False, True])
+async def test_published_design_reserves_only_normal_plan_patch_authority(tmp_path, monkeypatch, drift):
+    from auto_agents_2.design_documents import DesignDocuments
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    results = []
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        before_calls = list(calls)
+        before_plan = workflow.store.get(rid, "plan")
+        before_rounds = workflow.store.task_origin_state(rid)
+        if drift:
+            apply = workflow.store.apply_decision
+            def before_grant(*args, **kwargs):
+                workflow.store.update(rid, replans=47)
+                return apply(*args, **kwargs)
+            monkeypatch.setattr(workflow.store, "apply_decision", before_grant)
+            with pytest.raises(StateConflict):
+                await owner.authorize_plan(run, key)
+            assert workflow.store.run(rid)["data"]["replans"] == 47
+            assert workflow.store.get(rid, key + "/plan-permission") is None
+        else:
+            first = await owner.authorize_plan(run, key)
+            second = await owner.authorize_plan(run, key)
+            assert first == second
+            permit = workflow.store.get(rid, first["permit"])
+            assert permit["phase"] == "reserved" and permit["action"]["action"] == "plan_patch"
+            assert permit["plan_hash"] == digest(before_plan)
+            cursor = owner.require_current(rid, key)
+            assert cursor["phase"] == "design_accepted"
+            assert workflow.store.get(rid, cursor["design_permission"])["phase"] == "completed"
+            assert DesignDocuments(workflow).context(rid, Path(value["pending"]["integration"]))["status"] == "approved"
+            results.append(first)
+        assert calls == before_calls
+        assert workflow.store.get(rid, "plan") == before_plan
+        assert workflow.store.task_origin_state(rid) == before_rounds
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        with workflow.store.connect() as db:
+            assert not workflow.store.checkpoint_keys_db(db, rid, prefix="candidate/plan-amendment/")
+        raise asyncio.CancelledError("Only normal plan permission observed, no plan author yet")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert bool(results) != drift
+
+
+@pytest.mark.parametrize("drift", [False, True])
+async def test_normal_plan_start_is_atomic_and_reuses_only_its_permission(tmp_path, monkeypatch, drift):
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        permission = await owner.authorize_plan(run, key)
+        before_calls = list(calls)
+        checkpoints = workflow.store.checkpoints
+        def before_start(run, updates, **kwargs):
+            if permission["permit"] in updates and updates[permission["permit"]].get("phase") == "started":
+                workflow.store.update(rid, replans=47)
+            return checkpoints(run, updates, **kwargs)
+        if drift:
+            monkeypatch.setattr(workflow.store, "checkpoints", before_start)
+            with pytest.raises(StateConflict):
+                await owner.start_plan(run, key)
+            assert workflow.store.get(rid, permission["permit"])["phase"] == "reserved"
+            assert workflow.store.get(rid, key + "/plan-start") is None
+            assert workflow.store.run(rid)["data"]["replans"] == 47
+        else:
+            first = await owner.start_plan(run, key)
+            assert await owner.start_plan(run, key) == first and first["phase"] == "started"
+            assert first["action"]["action"] == "plan_patch"
+            assert owner.require_current(rid, key)["phase"] == "design_accepted"
+        assert calls == before_calls and workflow.store.get(rid, "delivery/journal") == value["journal"]
+        raise asyncio.CancelledError("Only exact normal plan start; no writer yet")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
