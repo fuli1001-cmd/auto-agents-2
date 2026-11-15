@@ -61,7 +61,8 @@ def expected_candidate(candidates, rid, key, before, *, record=None, intent_rece
             raise StateConflict('Inspection private commit has an unknown Git postimage')
         result.update(status='COMMITTED', commit=commit)
         git.require_commit(intent, commit)
-    return result
+    from .candidate_generator_success import expected_candidate as successful_candidate
+    return successful_candidate(candidates, rid, key, result)
 
 
 def require_inputs(engine, db, rid, key, acceptance, task, plan, context):

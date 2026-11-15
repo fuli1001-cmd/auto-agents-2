@@ -88,6 +88,11 @@ def _require_controls(store, db, rid, binding, owner):
     value = store.checkpoint_get_db(db, rid, key, {})
     from .candidate_generator_failure import terminal_preimages
     preimages, owner = terminal_preimages(store, db, rid, key, value, owner)
+    from .candidate_generator_success import control_preimages
+    successful, owner = control_preimages(store, db, rid, key, value, owner)
+    if preimages and successful:
+        raise StateConflict('Inspection cannot own both failure and success terminal outcomes')
+    preimages = {**preimages, **successful}
     def get(name):
         if name in preimages:
             return preimages[name]

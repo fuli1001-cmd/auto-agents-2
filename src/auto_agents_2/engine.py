@@ -2687,15 +2687,43 @@ class WorkflowEngine:
                     "task": task.id, "title": task.title,
                     "index": positions[task.id], "total": len(plan.tasks),
                 })
+            inspected = {}
+            for task in batch:
+                retained = self.store.get(rid, 'develop/task/' + task.id, {})
+                permit = self.store.get(rid, retained.get('recovery_permit', ''), {})
+                if (retained.get('generator_inspection_success') or retained.get('candidate_environment_failure')
+                        and retained.get('phase') == 'reverify' and permit.get('action', {}).get('action') == 'recheck'):
+                    inspected[task.id] = retained.get('candidate', {}).get('id')
+            integration_image = None
+            if inspected:
+                from .candidate_task_handoff import snapshot as integration_snapshot
+                integration_image = integration_snapshot(self, integration, base)
             outcomes = await collect_batch([self._observed_task(rid, task, base, plan, context) for task in batch])
             failures = []
             for task, outcome in zip(batch, outcomes):
                 if isinstance(outcome, BaseException):
                     failures.append(outcome)
                     continue
+                if task.id in inspected:
+                    from .candidate_generator_success import require_completed
+                    current = self.store.get(rid, 'develop/task/' + task.id, {})
+                    if (not current.get('generator_inspection_success')
+                            or current.get('candidate', {}).get('id') != inspected[task.id]
+                            or require_completed(self, rid, task, current) != outcome):
+                        raise StateConflict('Inspected task changed while awaiting its batch; do not integrate')
                 try:
-                    self.workspaces.integrate(integration, outcome)
+                    if task.id in inspected:
+                        from .candidate_task_handoff import integrate as integrate_inspected
+                        integration_image = integrate_inspected(self, rid, task, current, integration, integration_image)
+                    else:
+                        if integration_image is not None and integration_snapshot(self, integration, integration_image['head']) != integration_image:
+                            raise StateConflict('Integration source changed during its controlled batch')
+                        self.workspaces.integrate(integration, outcome)
+                        if integration_image is not None:
+                            integration_image = integration_snapshot(self, integration, git(integration, 'rev-parse', 'HEAD'))
                 except AA2Error as exc:
+                    if task.id in inspected and isinstance(exc, StateConflict):
+                        raise
                     if incident.active():
                         raise incident.stop("integration_failure_" + type(exc).__name__) from exc
                     raise RecoveryNeeded(FailureRecord.create(kind="integration", component="workspace", origin_id=task.origin_id or task.id,
@@ -2925,6 +2953,11 @@ class WorkflowEngine:
                 raise RecoveryNeeded(reassessment)
         if saved.get("final_task_repair"):
             from .final_task_repair import accepted_task
+            accepted = accepted_task(self, rid, task, saved, base, plan)
+            if accepted is not None:
+                return accepted
+        if saved.get('generator_inspection_success'):
+            from .candidate_task_handoff import accepted_task
             accepted = accepted_task(self, rid, task, saved, base, plan)
             if accepted is not None:
                 return accepted
@@ -3690,7 +3723,8 @@ class WorkflowEngine:
                     accept_inspection(self, rid, retained_episode, task, plan, context)
                     from .candidate_generator_commit import commit as commit_inspection
                     commit_inspection(self, rid, retained_episode, task, plan, context)
-                    raise StateConflict('Generator private commit retained; task consumer handoff remains pending')
+                    from .candidate_generator_success import finish as finish_inspection
+                    return finish_inspection(self, rid, retained_episode, task, plan, context)
                 from .candidate_generator_handoff import prepare_failure, rethrow
                 from .candidate_generator_recheck import run_generator
                 episode, result = await run_generator(self, rid, task, base, plan, saved)
@@ -3724,7 +3758,8 @@ class WorkflowEngine:
                 accept_inspection(self, rid, episode, task, plan, context)
                 from .candidate_generator_commit import commit as commit_inspection
                 commit_inspection(self, rid, episode, task, plan, context)
-                raise StateConflict('Generator private commit retained; task consumer handoff remains pending')
+                from .candidate_generator_success import finish as finish_inspection
+                return finish_inspection(self, rid, episode, task, plan, context)
             from .candidate_environment_repair import reserve_author
             saved = reserve_author(self, rid, task, base, plan, saved, context)
         if saved.get('failed_generator_repair'):
@@ -3788,6 +3823,9 @@ class WorkflowEngine:
                     require_completed(self, rid, task, saved)
                 elif saved.get("candidate_reaudit_receipt"):
                     from .task_reaudits import require_completed
+                    require_completed(self, rid, task, saved)
+                elif candidates.record(ref).get('generator_inspection_completed'):
+                    from .candidate_generator_success import require_completed
                     require_completed(self, rid, task, saved)
                 self.recovery_policy.require_task_outcome(rid, saved, task.id)
                 if saved.get("plan_recheck"):

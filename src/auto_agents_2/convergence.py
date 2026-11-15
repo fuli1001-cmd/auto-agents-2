@@ -81,6 +81,9 @@ class Convergence:
                 if receipt_context and receipt_context.get('generator_inspection'):
                     from .candidate_generator_failure import publication_updates
                     terminal_updates = publication_updates(self.store, db, rid, receipt_context, progress_receipt)
+                if receipt_context and receipt_context.get('generator_inspection_success'):
+                    from .candidate_generator_success import publication_updates
+                    terminal_updates = publication_updates(self.store, db, rid, receipt_context, progress_receipt)
                 self.store._put(db, rid, key, state)
                 self.store._put(db, rid, receipt, {**result, "state": state,
                     "budget_before": budget, "budget_after": after, "approved": approved,

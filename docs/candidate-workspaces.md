@@ -1278,9 +1278,22 @@ never repeat the merge; changed records and user paths remain preserved. Histori
 readonly observers have no index-write capability; verified worktree materialization
 uses a separate owned-index operation.
 
-Ordinary integration, successful task/permit publication and subsequent newly
-authorized recovery remain separate continuations. A privately committed accepted
-candidate alone does not publish task success.
+Successful task/state, the original permit/cycle result and its unique progress
+observation now publish atomically after the private commit. The ordinary task
+checkpoint contract, author round, request and source identity are preserved.
+Completed consumption checks the exact known success postimage and revalidates
+environment/check producers, independent invocation/authority and progress/budget
+receipts without execution. The batch scheduler rereads those facts immediately
+before its existing merge order consumes the commit.
+
+The ordinary merge has a separately sealed handoff intent containing the retained
+integration image and expected file membership/modes. Filesystem observations use
+held directory/file descriptors and verify the pathname still names that root and
+Git marker. After Git, the controller rechecks full success evidence and the original
+journal before recording completion. Git-success/SQLite-interruption recovery
+recognizes only the clean controlled postimage, without rewriting the task base,
+repeating merge or reopening an author. Subsequent newly authorized recovery,
+broader lifecycle completion and release qualification remain independent gates.
 Additional roots or pending generated type
 source remain explicitly blocked until their own finite continuations exist. Execution outside the owned step remains blocked. Unknown nonzero results now return through the production task's normal external
 observation queue. A durable exact failed consumer allows restart to rethrow the
