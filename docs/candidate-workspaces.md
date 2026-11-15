@@ -1516,3 +1516,11 @@ those producers again in its transaction, including completed replay. These
 primitives do not publish a new global design approval. Git handoff, stage
 publication, plan impact, task continuity and fresh final delivery remain required
 before activating this production continuation.
+
+The design candidate's private commit uses the ordinary private index and fixed
+controller intent. Independent input and intent producers bind its complete
+accepted source and the real incoming/accepted-delivery parents. Completed
+reentry verifies tree membership, raw commit identity and private ref without
+rebuilding or recommitting. A known Git result before consumer persistence is
+reconciled under the same owner, review and budget CAS. This commit alone does
+not update the global design approval or discharge task/final obligations.

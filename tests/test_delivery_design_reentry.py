@@ -846,3 +846,132 @@ async def test_prechecked_protection_response_requires_its_artifact_before_reuse
     assert workflow.authoring.candidates.record(retained["ref"]) == candidate
     assert workflow.store.get(rid, retained["name"]) == retained["row"]
     assert not retained["artifact"].exists() if damage == "missing" else retained["artifact"].read_text() == "Preserve corrupted protection bytes"
+
+
+@pytest.mark.parametrize("cut", [None, "intent", "after_git"])
+async def test_design_private_commit_retains_real_parents_and_reconciles_without_reexecution(tmp_path, monkeypatch, cut):
+    from auto_agents_2.candidate_workspace import CandidateRef
+    from auto_agents_2.workspace import CandidateGit, git
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    original_head = git(workflow.project, "rev-parse", "HEAD")
+    original_index = (workflow.project / ".git/index").read_bytes()
+    original_rounds = workflow.store.task_origin_state(rid)
+    commit_method, accept_method = CandidateGit.commit, workflow.workspaces.accept_candidate
+    completed_git, results = [], []
+    if cut == "intent":
+        def after_intent(*args, **kwargs):
+            before = kwargs["before_commit"]
+            def interrupt(*args):
+                before(*args)
+                raise asyncio.CancelledError("Fixed intent saved; Git not yet called")
+            return accept_method(*args, **{**kwargs, "before_commit": interrupt})
+        monkeypatch.setattr(workflow.workspaces, "accept_candidate", after_intent)
+    elif cut == "after_git":
+        def after_git(controller, intent):
+            commit = commit_method(controller, intent)
+            completed_git.append(commit)
+            raise asyncio.CancelledError("Real private ref updated; Store not yet completed")
+        monkeypatch.setattr(CandidateGit, "commit", after_git)
+    async def run_owner(run, **kwargs):
+        results.append(await owner.commit_design_candidate(run, key))
+        raise asyncio.CancelledError("Private commit complete; no global design publication")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    before_resume = list(calls)
+    if cut:
+        record = workflow.store.get(rid, key + "/design-git")
+        assert record["phase"] == "intent"
+        monkeypatch.setattr(workflow.workspaces, "accept_candidate", accept_method)
+        monkeypatch.setattr(CandidateGit, "commit", commit_method)
+        if cut == "after_git":
+            def forbidden(*args, **kwargs):
+                pytest.fail("Known completed Git must reconcile without another write")
+            monkeypatch.setattr(CandidateGit, "commit", forbidden)
+            monkeypatch.setattr(CandidateGit, "build_tree", forbidden)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    assert len(results) == 1 and calls == before_resume
+    ref, metadata, review, acceptance, commit = results[0]
+    frozen = workflow.artifacts.json(value["record"]["input"])
+    parent = workflow.authoring.candidates.record(CandidateRef.model_validate(frozen["pending"]["parent"]))
+    assert git(workflow.project, "rev-list", "--parents", "-n", "1", commit).split()[1:] == [frozen["journal"]["incoming"], parent["commit"]]
+    record = workflow.store.get(rid, key + "/design-git")
+    assert record["phase"] == "committed" and record["commit"] == commit
+    if completed_git:
+        assert completed_git == [commit]
+    def no_git_write(*args, **kwargs):
+        pytest.fail("Completed replay must only verify Git objects and receipt")
+    monkeypatch.setattr(CandidateGit, "commit", no_git_write)
+    monkeypatch.setattr(CandidateGit, "build_tree", no_git_write)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert results[1] == results[0] and calls == before_resume
+    assert workflow.store.task_origin_state(rid) == original_rounds
+    assert git(workflow.project, "rev-parse", "HEAD") == original_head
+    assert (workflow.project / ".git/index").read_bytes() == original_index
+    assert workflow.store.get(rid, "design") == frozen["guards"]["design"]
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+    assert workflow.authoring.candidates.record(ref)["acceptance"] == acceptance
+
+
+@pytest.mark.parametrize("field", ["tree", "message", "date"])
+async def test_design_commit_rejects_coherent_replacement_of_mutable_git_records(tmp_path, monkeypatch, field):
+    from auto_agents_2.workspace import CandidateGit
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    retained = {}
+    async def run_owner(run, **kwargs):
+        ref, _, _, _, commit = await owner.commit_design_candidate(run, key)
+        data = workflow.authoring.candidates.record(ref)
+        record = workflow.store.get(rid, key + "/design-git")
+        intent = copy.deepcopy(record["intent"])
+        controller = CandidateGit(workflow.project, Path(ref.source), workflow.store.root / "candidate-control" / rid / ref.id)
+        if field == "tree":
+            intent["tree"] = controller.tree(intent["parents"][0])
+        elif field == "message":
+            intent["message"] = "Preserve a different coherent commit message\n"
+        else:
+            intent["date"] = "2001-01-01T00:00:00+00:00"
+        substitute = controller.commit({**intent, "ref": f"refs/aa2/{rid}/coherent-counterexample", "before": ""})
+        controller.run("update-ref", intent["ref"], substitute, commit)
+        data.update(commit_intent=intent, commit=substitute)
+        record.update(intent=intent, commit=substitute)
+        workflow.store.checkpoint(rid, "workspace-candidate/" + ref.id, data)
+        workflow.store.checkpoint(rid, key + "/design-git", record)
+        retained.update(ref=ref, data=data, record=record, calls=list(calls), commit=substitute, controller=controller)
+        def forbidden(*args, **kwargs):
+            pytest.fail("Coherent evidence replacement must refuse without Git writes")
+        monkeypatch.setattr(CandidateGit, "commit", forbidden)
+        monkeypatch.setattr(CandidateGit, "build_tree", forbidden)
+        await owner.commit_design_candidate(run, key)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert calls == retained["calls"]
+    assert workflow.store.get(rid, key + "/design-git") == retained["record"]
+    assert workflow.authoring.candidates.record(retained["ref"]) == retained["data"]
+    assert retained["controller"].run("for-each-ref", "--format=%(objectname)", retained["record"]["intent"]["ref"]).decode().strip() == retained["commit"]
+
+
+async def test_design_git_before_tree_budget_drift_blocks_private_write(tmp_path, monkeypatch):
+    from auto_agents_2.workspace import CandidateGit
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    accept = workflow.workspaces.accept_candidate
+    def before_tree(*args, **kwargs):
+        workflow.store.update(rid, replans=47)
+        return accept(*args, **kwargs)
+    def no_tree(*args, **kwargs):
+        pytest.fail("Drift before private-index build must stop before the first write")
+    async def run_owner(run, **kwargs):
+        await owner.commit_design_candidate(run, key)
+    monkeypatch.setattr(workflow.workspaces, "accept_candidate", before_tree)
+    monkeypatch.setattr(CandidateGit, "build_tree", no_tree)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert workflow.store.run(rid)["data"]["replans"] == 47
+    assert workflow.store.get(rid, key + "/design-git")["phase"] == "reserved"
+    assert workflow.store.get(rid, key + "/design-git-intent") is None

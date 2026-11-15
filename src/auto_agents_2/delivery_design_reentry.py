@@ -587,6 +587,148 @@ class DeliveryDesignReentry:
             if self.store.checkpoint_get_db(db, rid, "authority/reviews/" + digest(saved["result"])) != authority:
                 raise StateConflict("Completed design protection authority changed")
 
+    async def commit_design_candidate(self, rid, key):
+        """Ordinary private-index Git acceptance, without global design adoption."""
+        from .candidate_workspace import directory_identity
+        from .workspace import CandidateGit
+        ref, metadata, review, acceptance = await self.accept_design_candidate(rid, key)
+        cursor = self.require_current(rid, key)
+        operation = key + "/design-review"
+        invocation = self.require_design_invocation(rid, key, ref, metadata, review, cursor)
+        authority = self.engine.authority.receipt(rid, review.model_dump())
+        git_key = key + "/design-git"
+        controller = CandidateGit(self.engine.project, Path(ref.source),
+            self.store.root / "candidate-control" / rid / ref.id)
+        message = "aa2: accepted delivery architecture"
+        repository = {"path": str(controller.git_dir), "identity": directory_identity(controller.git_dir)}
+        control = {"path": str(controller.control), "identity": directory_identity(controller.control),
+                   "index": str(controller.index)}
+        def require_inputs(db):
+            if (self.require_current_db(db, rid, key) != cursor
+                    or self.store.checkpoint_get_db(db, rid, "invocation/" + operation) != invocation
+                    or self.store.checkpoint_get_db(db, rid, "authority/reviews/" + digest(review.model_dump())) != authority
+                    or repository["identity"] != directory_identity(controller.git_dir)
+                    or control["identity"] != directory_identity(controller.control)):
+                raise StateConflict("Design private commit lost its exact owner/repository/review")
+            data = self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id)
+            self.require_accepted_design(db, rid, key, ref, data, metadata, review, invocation)
+            return data
+        original = self.store.get(rid, git_key)
+        if original is None:
+            before = self.candidates.record(ref)
+            if before["status"] != "ACCEPTED" or before.get("commit_intent") or before.get("commit"):
+                raise StateConflict("Design commit cannot invent a journal for an existing Git result")
+            frozen = {"version": 1, "input": cursor["input"], "before": before,
+                "repository": repository, "control": control, "message": message,
+                "invocation": invocation, "authority": authority}
+            input_ref = self.artifacts.put(frozen, "delivery_design_git_input")
+        else:
+            input_ref = self.store.get(rid, key + "/design-git-input")
+            frozen = self.artifacts.json(input_ref)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            before = require_inputs(db)
+            if self.store.checkpoint_get_db(db, rid, git_key) != original:
+                raise StateConflict("Design Git reservation changed before publication")
+            if original is None:
+                if before != frozen["before"]:
+                    raise StateConflict("Design Git input changed after artifact capture")
+                if self.store.checkpoint_get_db(db, rid, key + "/design-git-input") is not None:
+                    raise StateConflict("Design commit lost its original reserved journal")
+                record = {"version": 1, "phase": "reserved", "input": input_ref}
+                self.store._put(db, rid, key + "/design-git-input", input_ref)
+                self.store._put(db, rid, git_key, record)
+        def expected(db, journal):
+            if (journal.get("input") != input_ref or self.store.checkpoint_get_db(db, rid, key + "/design-git-input") != input_ref
+                    or self.artifacts.json(input_ref) != frozen or frozen.get("input") != cursor["input"]
+                    or frozen.get("repository") != repository or frozen.get("control") != control
+                    or frozen.get("message") != message or frozen.get("invocation") != invocation
+                    or frozen.get("authority") != authority):
+                raise StateConflict("Design Git journal changed its immutable accepted input")
+            data = deepcopy(frozen["before"])
+            if journal == {"version": 1, "phase": "reserved", "input": input_ref}:
+                return data
+            if journal.get("phase") not in {"intent", "committed"}:
+                raise StateConflict("Design Git outcome is unknown; preserve it without replay")
+            producer = self.store.checkpoint_get_db(db, rid, key + "/design-git-intent")
+            intent = journal.get("intent")
+            if (journal.get("intent_receipt") != producer or self.artifacts.json(producer) != {
+                    "version": 1, "input": input_ref, "intent": intent}
+                    or set(intent) != {"version", "seal", "acceptance", "tree", "parents", "message", "date", "ref", "before"}
+                    or intent["version"] != 1 or intent["seal"] != ref.seal or intent["acceptance"] != acceptance
+                    or intent["parents"] != self.design_commit_parents(rid, key, ref, data)
+                    or intent["message"] != message + "\n" or intent["before"] != ""
+                    or intent["ref"] != f"refs/aa2/{rid}/candidates/{ref.id}"):
+                raise StateConflict("Design Git fixed intent lost its exact source/parents/producer")
+            shape = {"version": 1, "phase": journal["phase"], "input": input_ref,
+                     "intent": intent, "intent_receipt": producer}
+            data["commit_intent"] = intent
+            controller.require_tree(intent["tree"], data["baseline"], self.candidates.verify_seal(ref, ref.seal), self.artifacts)
+            controller.require_checkout_bytes(intent["tree"], self.candidates.verify_seal(ref, ref.seal))
+            if journal["phase"] == "committed":
+                commit = journal.get("commit")
+                shape["commit"] = commit
+                controller.require_commit(intent, commit)
+                if controller.run("for-each-ref", "--format=%(objectname)", intent["ref"]).decode().strip() != commit:
+                    raise StateConflict("Design private ref differs from its completed commit")
+                data.update(status="COMMITTED", commit=commit)
+            if journal != shape:
+                raise StateConflict("Design Git journal has an unrelated postimage")
+            return data
+        def publish(current_ref, after):
+            original = self.store.get(rid, git_key)
+            receipt = (self.artifacts.put({"version": 1, "input": input_ref, "intent": after.get("commit_intent")},
+                       "candidate_commit_intent") if original["phase"] == "reserved" else None)
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if (current_ref != ref or self.store.checkpoint_get_db(db, rid, git_key) != original
+                        or require_inputs(db) != expected(db, original)):
+                    raise StateConflict("Design Git candidate or journal changed before publication")
+                if original["phase"] == "reserved":
+                    intent = after.get("commit_intent")
+                    if self.store.checkpoint_get_db(db, rid, key + "/design-git-intent") is not None:
+                        raise StateConflict("Design Git already has a fixed intent")
+                    self.store._put(db, rid, key + "/design-git-intent", receipt)
+                    updated = {**original, "phase": "intent", "intent": intent, "intent_receipt": receipt}
+                elif original["phase"] == "intent":
+                    updated = {**original, "phase": "committed", "commit": after.get("commit")}
+                else:
+                    raise StateConflict("Completed design Git publication cannot be replaced")
+                if after != expected(db, updated):
+                    raise StateConflict("Design Git attempted an unrelated candidate afterimage")
+                self.store._put(db, rid, git_key, updated)
+                self.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+        def before_git(current_ref, data, *args):
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                journal = self.store.checkpoint_get_db(db, rid, git_key)
+                if current_ref != ref or require_inputs(db) != data or data != expected(db, journal):
+                    raise StateConflict("Design source or intent changed before private Git")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            record = self.store.checkpoint_get_db(db, rid, git_key)
+            data = require_inputs(db)
+            if data != expected(db, record):
+                raise StateConflict("Design Git candidate changed from its owned journal")
+            if record["phase"] == "committed":
+                return ref, metadata, review, acceptance, record["commit"]
+        if record["phase"] == "intent":
+            # A known ref/object proves Git finished before Store publication.
+            commit = controller.run("for-each-ref", "--format=%(objectname)", record["intent"]["ref"]).decode().strip()
+            if commit:
+                controller.require_commit(record["intent"], commit)
+                publish(ref, {**data, "status": "COMMITTED", "commit": commit})
+                return ref, metadata, review, acceptance, commit
+        commit = self.engine.workspaces.accept_candidate(self.candidates, ref, acceptance, message,
+            publication=publish, before_tree=before_git, before_commit=before_git)
+        return ref, metadata, review, acceptance, commit
+
+    def design_commit_parents(self, rid, key, ref, data):
+        require_design_source(self.candidates, ref, data)
+        frozen = self.artifacts.json(self.store.get(rid, key)["input"])
+        parent = self.candidates.record(CandidateRef.model_validate(frozen["pending"]["parent"]))
+        return [frozen["journal"]["incoming"], parent["commit"]]
+
     def prepare_design_source(self, rid, key):
         """Prepare D from the proven M; no model, writer or design approval."""
         cursor = self.require_current(rid, key)

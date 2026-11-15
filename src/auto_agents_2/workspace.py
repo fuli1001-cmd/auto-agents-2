@@ -799,7 +799,10 @@ class WorkspaceManager:
                      "status": "INTEGRATED" if data["status"] == "INTEGRATED" else "COMMITTED"})
             return intent["commit"]
         parents = [data["baseline"]["commit"]]
-        if data["spec"]["purpose"] in {"delivery_recheck", "delivery_repair"} and data.get("initialization"):
+        if data["spec"]["purpose"] in {"delivery_recheck", "delivery_repair", "architecture_reassessment"} and data.get("initialization"):
+            if data["spec"]["purpose"] == "architecture_reassessment":
+                from .delivery_design_reentry import require_design_source
+                require_design_source(candidates, ref, data)
             from .candidate_workspace import CandidateRef, CandidateSpec
             initialization = candidates.artifacts.json(data["initialization"])
             candidates.require_initialization(CandidateSpec.model_validate(data["spec"]), parents[0],
