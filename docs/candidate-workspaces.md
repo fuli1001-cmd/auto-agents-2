@@ -1379,3 +1379,17 @@ permitted repair, another baseline advance after this continuation, and recovery
 after integrating this particular task before publishing `develop/done` still
 need their explicit continuation proof; the initial admission does not authorize
 them. This bounded path is not completion of the overall migration.
+
+Historical report recollection has a separate input contract from build
+prerequisite reassessment. Its completed `verification-recovery` record, original
+checkpoint bytes, check command identities and actual uncommitted worktree are
+frozen together. The capture binds full entries, root and Git-marker identity,
+authority, task state and all cumulative task budgets. Missing archives, external
+changes or unknown capture/build outcomes cannot trigger fresh discovery.
+Private Git initialization retains that source without making it an accepted
+baseline; directory metadata is materialized and checked against the full
+capture. A reserved old implementation round can be mapped atomically to a
+native author request, retaining the old JSON as history. At this intermediate
+boundary, writer dispatch remains blocked until the exact author lease and
+consumer handoff are wired; the original report-recovery production cases are
+not yet claimed resolved.

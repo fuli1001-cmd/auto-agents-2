@@ -485,6 +485,11 @@ class CandidateWorkspace:
 
     def require_initialization(self, spec, commit, parent, initialization):
         """Validate the owned merge before reserving another writer or its budget."""
+        if initialization.get('kind') == 'legacy_report_initialization':
+            if parent is not None:
+                raise StateConflict('Historical report initialization cannot substitute a candidate parent')
+            from .legacy_report_reassessment import require_initialization
+            return require_initialization(self, spec, commit, initialization)
         if initialization.get('kind') == 'failed_generator_repair_input':
             if parent is not None:
                 raise StateConflict('A failed generator input cannot substitute a normal successful parent seal')
@@ -698,11 +703,11 @@ class CandidateWorkspace:
                     target.chmod(entry["mode"])
                 else:
                     raise PolicyViolation("Parent candidate contains unsupported entries; preserve it")
-        if initialization is not None and initialization.get('kind') == 'failed_generator_repair_input':
+        if initialization is not None and initialization.get('kind') in {'failed_generator_repair_input', 'legacy_report_initialization'}:
             materialize_directory_metadata(source, initialization['entries'], root_contract, initialization['root_mode'])
         initial_entries = collect(source, self.artifacts, sensitive_paths=spec.sensitive_paths, placeholders=[".git"],
                                   expected_root=root_contract)
-        if initialization is not None and initialization.get('kind') == 'failed_generator_repair_input':
+        if initialization is not None and initialization.get('kind') in {'failed_generator_repair_input', 'legacy_report_initialization'}:
             if _shape(initial_entries) != _shape(initialization['entries']):
                 raise StateConflict('Repair input differs from its complete recorded entries')
             self.require_initialization(spec, commit, parent, initialization)
@@ -771,6 +776,8 @@ class CandidateWorkspace:
         data = self.record(ref)
         if data.get('initialization'):
             initialization = self.artifacts.json(data['initialization'])
+            if initialization.get('kind') == 'legacy_report_initialization':
+                raise StateConflict('Historical report input needs its exact reserved author handoff before a writer lease')
             if initialization.get('kind') == 'failed_generator_repair_input':
                 from .candidate_environment_repair import begin_writer
                 return begin_writer(self, ref, attempt)
