@@ -1389,10 +1389,22 @@ changes or unknown capture/build outcomes cannot trigger fresh discovery.
 Private Git initialization retains that source without making it an accepted
 baseline; directory metadata is materialized and checked against the full
 capture. A reserved old implementation round can be mapped atomically to a
-native author request, retaining the old JSON as history. At this intermediate
-boundary, writer dispatch remains blocked until the exact author lease and
-consumer handoff are wired; the original report-recovery production cases are
-not yet claimed resolved.
+native author request, retaining the old JSON as history. The author reservation
+owns one candidate, attempt and lease. Logical/native reservations and the final
+spawn boundary revalidate that owner, prepared journal, source and full budgets.
+Completed author responses resume through the ordinary protection, environment,
+formal checks and independent review on the same candidate directory.
+
+Report-recovery task success publishes only the exact sealed gate evidence,
+independently validated review invocation and authority, environment producer and
+actual verifier key/envelope. A crash before progress measurement reconciles the
+fixed success observation exactly once without another author, command or round.
+Real checks failure and independent review refusal have an atomic rejected
+consumer, task state and progress/budget observation. Their immutable failure
+archive is checked again inside that transaction. Unknown operations, replaced
+producers and missing archives remain blocked. A subsequent independently issued
+repair permit or integration-baseline advance needs its own continuation proof;
+this bridge does not reopen the old operation.
 
 Report-recovery admission revalidates the actual current report, logs, resolution,
 execution inputs and completed process outcome through the shared readonly reuse

@@ -165,8 +165,7 @@ async def test_report_author_reserves_old_round_without_writer_dispatch(tmp_path
             reserve(workflow, rid, task, base, plan, saved, {'specification': {}})
     else:
         assert reserve(workflow, rid, task, base, plan, saved, {'specification': {}}) == author
-        with pytest.raises(StateConflict, match='reserved author handoff'):
-            await workflow._task(rid, task, base, plan, {'specification': {}})
+        assert workflow.store.get(rid, author['legacy_report_author'])['consumer'] == author
     assert not workflow.agent.calls
     assert (work / 'calc.py').exists()
     assert workflow.store.get(rid, 'rounds/T1')['round'] == 2
@@ -233,4 +232,25 @@ async def test_report_capture_cannot_certify_coherent_replacement_scene(tmp_path
         prepare_input(workflow, rid, task, base, plan, saved)
     assert workflow.store.get(rid, key) == changed
     assert workflow.store.get(rid, key + '/capture-producer') == record['capture_producer']
+    assert not workflow.agent.calls
+
+
+async def test_report_scene_rejects_same_head_root_swap_after_collection(tmp_path, monkeypatch):
+    import shutil
+
+    import auto_agents_2.legacy_report_reassessment as report
+    workflow, rid, plan, base, work, _ = await blocked_workflow(tmp_path)
+    assert await workflow._refresh_legacy_task_checks(rid)
+    collect = report.collect
+    retained = work.with_name(work.name + '-retained')
+    def changed(*args, **kwargs):
+        result = collect(*args, **kwargs)
+        work.rename(retained)
+        shutil.copytree(retained, work)
+        return result
+    monkeypatch.setattr(report, 'collect', changed)
+    with pytest.raises(StateConflict, match='root/marker/HEAD'):
+        report.scene(workflow, work, base)
+    assert retained.is_dir() and work.is_dir()
+    assert (work / 'calc.py').read_bytes() == (retained / 'calc.py').read_bytes()
     assert not workflow.agent.calls

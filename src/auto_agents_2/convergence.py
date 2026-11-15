@@ -61,6 +61,8 @@ class Convergence:
             after = budget if recognized_resolution else {**budget, "stalled": state.get("stalled", 0)}
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
+                from .legacy_report_author import validate_progress as validate_report_progress
+                validate_report_progress(self.store, db, rid, receipt_context, approved)
                 from .candidate_environment_repair import validate_progress
                 validate_progress(self.store, db, rid, receipt_context, approved)
                 if recognized_resolution:
@@ -81,6 +83,9 @@ class Convergence:
                 if receipt_context and receipt_context.get('pending_baseline_failure'):
                     from .task_pending_baseline import failure_updates
                     terminal_updates = failure_updates(self.store, db, rid, receipt_context, progress_receipt)
+                if receipt_context and receipt_context.get('legacy_report_failure'):
+                    from .legacy_report_failure import publication_updates as report_failure_updates
+                    terminal_updates = report_failure_updates(self.store, db, rid, receipt_context, progress_receipt)
                 if receipt_context and receipt_context.get('generator_inspection'):
                     from .candidate_generator_failure import publication_updates
                     terminal_updates = publication_updates(self.store, db, rid, receipt_context, progress_receipt)

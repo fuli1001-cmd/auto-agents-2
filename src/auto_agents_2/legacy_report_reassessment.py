@@ -63,8 +63,12 @@ def scene(engine, work, base, *, expected=None, archive=False):
               'common': str(common), 'gitdir': str(gitdir), 'entries': entries}
     if expected is not None and {**result, 'entries': _shape(entries)} != {**expected, 'entries': _shape(expected['entries'])}:
         raise StateConflict('Historical report complete source changed')
-    if observe_git(work, 'rev-parse', 'HEAD') != base:
-        raise StateConflict('Historical report HEAD changed during capture')
+    after_marker = marker.lstat()
+    if (observe_git(work, 'rev-parse', 'HEAD') != base
+            or [*directory_identity(work), stat.S_IMODE(work.stat().st_mode)] != root
+            or [after_marker.st_dev, after_marker.st_ino, stat.S_IMODE(after_marker.st_mode), after_marker.st_size] != binding['identity']
+            or digest(read_regular(marker, 4096)) != binding['hash']):
+        raise StateConflict('Historical report root/marker/HEAD changed during capture')
     return result
 
 
@@ -73,11 +77,11 @@ def require(engine, rid, key, record, db):
     def get(name):
         return store._submitted_answers(db, rid) if name == 'authority/submitted-answers' else store.checkpoint_get_db(db, rid, name)
     inputs = engine.artifacts.json(record['intent'])
-    from .legacy_report_author import controlled_preimages
+    from .legacy_report_author import controlled_preimages, origin_state
     replacements = controlled_preimages(engine, rid, key, record, db)
     if (get(key) != record or get(key + '/intent') != record['intent'] or record['inputs'] != inputs
             or any((replacements[name] if name in replacements else get(name)) != value for name, value in inputs['guards'].items())
-            or source_identity(get) != inputs['authority'] or store.task_origin_state(rid) != inputs['origins']
+            or source_identity(get) != inputs['authority'] or store.task_origin_state(rid) != origin_state(engine, rid, record, db)
             or engine.config.load().sensitive_paths != inputs['sensitive_paths']):
         raise StateConflict('Historical report continuation inputs or cumulative budgets changed')
     for name, wire in inputs['wires'].items():
@@ -263,7 +267,7 @@ def require_initialization(candidates, spec, base, initialization):
     contracts = {'task': digest(task), 'plan': digest(inputs.get('plan')), 'authority': digest(inputs.get('authority'))}
     if policy := inputs.get('guards', {}).get('skills/policy'):
         contracts['task_skill_policy'] = policy['hash']
-    generated = [path for path in task.get('allowed_paths', []) if path.endswith('package-lock.json')]
+    generated = [path for path in task.get('allowed_paths', []) if path.endswith(('package-lock.json', 'next-env.d.ts'))]
     if (initialization.get('version') != 1 or initialization.get('run') != spec.run
             or initialization.get('incoming') != base or inputs.get('base') != base
             or initialization.get('kind') != 'legacy_report_initialization' or owned.get('phase') != 'completed'

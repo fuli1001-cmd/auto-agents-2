@@ -12,14 +12,14 @@ from auto_agents_2.workspace import apply_prepared, prepare_changes, tree_hash
 
 async def blocked_workflow(tmp_path, *, failing=False, checker_version="verification-v2"):
     class Agent(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == "implement":
                 assert context["feedback"]["checks"][0]["tests"] == 1
                 assert context["feedback"]["checks"][0]["process_exit_code"] == 0
                 assert context["feedback"]["controller_recheck"]["previous_request"]["replan_reason"] == "recheck report"
                 self.calls.append((stage, fresh))
                 return ImplementationResult(summary="Existing implementation now has actual evidence", changes=[])
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     workflow = engine(tmp_path, Agent())
     rid = workflow.store.admit("addition", {})["id"]

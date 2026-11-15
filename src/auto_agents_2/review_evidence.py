@@ -59,6 +59,8 @@ class ReviewEvidence:
             validate_terminal_publication(self.store, db, rid, updates or {})
             from .task_pending_baseline import validate_publication
             validate_publication(self.store, db, rid, updates or {})
+            from .legacy_report_author import validate_publication as validate_report_publication
+            validate_report_publication(self.store, db, rid, updates or {})
             from .legacy_successor_inspection import validate_publication
             validate_publication(self.store, db, rid, updates or {})
             def get(name):

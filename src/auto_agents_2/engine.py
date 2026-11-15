@@ -2781,8 +2781,9 @@ class WorkflowEngine:
         observation = self.store.get(rid, "replanning/evidence/task/" + owner) if checked else None
         phase = "checks" if checked else "environment" if saved.get("environment_error") else (
             "candidate" if saved.get("candidate_error") else "proposal")
-        atomic_progress = saved.get("plan_recheck") or saved.get("pending_baseline") or saved.get("failed_generator_repair") and checked
-        receipt_context = ({"consumer": saved, "pending_baseline": saved["pending_baseline"]}
+        atomic_progress = saved.get("legacy_report_author") or saved.get("plan_recheck") or saved.get("pending_baseline") or saved.get("failed_generator_repair") and checked
+        receipt_context = ({"consumer": saved, "legacy_report_author": saved["legacy_report_author"]}
+            if saved.get("legacy_report_author") else {"consumer": saved, "pending_baseline": saved["pending_baseline"]}
             if saved.get("pending_baseline") else {"failure": saved["failed_repair_failure"], "consumer": saved}
             if saved.get("failed_repair_failure") else {"consumer": saved}
             if saved.get("failed_generator_repair") else None)
@@ -2976,6 +2977,11 @@ class WorkflowEngine:
         continuation = approval_reassessment(self, rid, task, base, plan, saved)
         if continuation is not None:
             return await self._candidate_task(rid, task, base, plan, context, legacy_reassessment=continuation)
+        if (not saved.get("output_protocol") and saved.get("feedback", {}).get("controller_recheck")
+                and "verification_contract" not in saved["feedback"]["controller_recheck"]):
+            from .legacy_report_author import reserve
+            reserve(self, rid, task, base, plan, saved, context)
+            return await self._candidate_task(rid, task, base, plan, context)
         continuation = build_reassessment(self, rid, task, base, plan, saved)
         if continuation is not None:
             return await self._candidate_task(rid, task, base, plan, context, legacy_reassessment=continuation)
@@ -3701,6 +3707,14 @@ class WorkflowEngine:
         candidates = self.authoring.candidates
         key = "develop/task/" + task.id
         saved = self.store.get(rid, key, {})
+        from .legacy_report_author import require_task_binding
+        if require_task_binding(self, rid, saved):
+            from .legacy_report_failure import finish as report_failure
+            failure = report_failure(self, rid, saved)
+            if failure is not None:
+                raise RecoveryNeeded(failure)
+            from .legacy_report_author import require_consumer
+            require_consumer(self, rid, saved)
         if saved.get('generator_inspection_failure'):
             from .candidate_generator_failure import finish as finish_inspection_failure
             inspection_key = saved['generator_inspection_failure']
@@ -3829,6 +3843,9 @@ class WorkflowEngine:
                     saved = (prepare_candidate_recheck(self, rid, task, saved, base, state)
                              if saved.get("phase") == "reverify" else prepare_candidate_repair(self, rid, task, saved, base))
             if saved.get("commit"):
+                if saved.get('legacy_report_author'):
+                    from .legacy_report_author import require_completed
+                    return require_completed(self, rid, task, plan, saved)
                 if saved.get("pending_baseline"):
                     from .task_pending_baseline import require_completed
                     return require_completed(self, rid, task, saved)
@@ -3998,13 +4015,16 @@ class WorkflowEngine:
                 saved.update(phase="tested", checks=[c.model_dump() for c in checks])
                 self.store.checkpoint(rid, key, saved)
                 self._replan_checks(rid, f"task/{task.origin_id or task.id}", commands, checks, work, environment,
-                    **({"defer_task_states": True} if saved.get("pending_baseline") else {}))
+                    **({"defer_task_states": True} if saved.get("pending_baseline") or saved.get("legacy_report_author") else {}))
                 if not passed(checks):
                     saved["phase"] = "rejected"
                     from .task_feedback import failure_input
                     failure = check_failure(commands, checks, task=task, evidence_ref=key)
                     failure = failure.model_copy(update={"evidence": {
                         **failure.evidence, **failure_input(self, rid, task, saved)}})
+                    if saved.get('legacy_report_author'):
+                        from .legacy_report_failure import finish as finish_report_failure
+                        raise RecoveryNeeded(finish_report_failure(self, rid, self.store.get(rid, key), failure))
                     if saved.get('pending_baseline'):
                         from .task_pending_baseline import finish_failure
                         raise RecoveryNeeded(finish_failure(self, rid, self.store.get(rid, key), failure))
@@ -4030,12 +4050,19 @@ class WorkflowEngine:
                 review = await self._invoke("review", review_context, ReviewResult, work, rid, review_key,
                     fresh=True, interactive_retry=False,
                     workspace_access=WorkspaceAccess(mode="read_only", purpose="implementation_review", candidate=ref, input_seal=ref.seal))
+                if saved.get('legacy_report_author'):
+                    from .legacy_report_author import retain_review
+                    retain_review(self, rid, saved, ref, review_key, review_context, review)
                 saved["review"] = review.model_dump()
                 self.store.checkpoint(rid, key, saved)
                 self._require_task_evidence(rid, task, saved, commands, checks, work, environment)
                 self._task_approval_context(rid, work, context)
                 self._task_design_context(rid, work)
                 if not review.approved:
+                    if saved.get('legacy_report_author'):
+                        failure = self._task_failure(rid, task, saved, kind='review', step='review', record_outcome=False)
+                        from .legacy_report_failure import finish as finish_report_failure
+                        raise RecoveryNeeded(finish_report_failure(self, rid, self.store.get(rid, key), failure))
                     saved["phase"] = "rejected"
                     if saved.get('pending_baseline'):
                         failure = self._task_failure(rid, task, saved, kind='review', step='review', record_outcome=False)
@@ -4075,6 +4102,9 @@ class WorkflowEngine:
                     if saved.get("pending_baseline"):
                         from .task_pending_baseline import require_current
                         require_current(self, rid, saved)
+                    if saved.get('legacy_report_author'):
+                        from .legacy_report_author import require_consumer
+                        require_consumer(self, rid, saved)
                     candidates.retain_gate(ref, "formal_checks", [checks_ref], passed=True)
                     candidates.retain_gate(ref, "implementation_review", [review_ref], passed=True)
                     acceptance = candidates.accept(ref, {**change.model_dump(), "output_protocol": "workspace-files-v1"})
@@ -4090,6 +4120,9 @@ class WorkflowEngine:
             cycle_snapshot = (cycle_key, self.store.get(rid, cycle_key))
             guards[cycle_key] = cycle_snapshot[1]
         saved.update(commit=commit, phase="accepted", candidate=ref.model_dump(), workspace=ref.source)
+        if saved.get('legacy_report_author'):
+            from .legacy_report_author import complete_success
+            return complete_success(self, rid, task, plan, saved, state)
         updates = {key: saved, state_key: {**state, "implementation": "accepted", "evidence": "valid"}}
         updates.update(self.recovery_policy.task_outcome_updates(rid, saved, task.id,
             {"status": "verified", "commit": commit, "source_hash": saved["source_hash"], "evidence": key},

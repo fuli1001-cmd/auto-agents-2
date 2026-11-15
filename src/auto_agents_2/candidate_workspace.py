@@ -777,7 +777,8 @@ class CandidateWorkspace:
         if data.get('initialization'):
             initialization = self.artifacts.json(data['initialization'])
             if initialization.get('kind') == 'legacy_report_initialization':
-                raise StateConflict('Historical report input needs its exact reserved author handoff before a writer lease')
+                from .legacy_report_author import begin_writer
+                return begin_writer(self, ref, attempt)
             if initialization.get('kind') == 'failed_generator_repair_input':
                 from .candidate_environment_repair import begin_writer
                 return begin_writer(self, ref, attempt)
@@ -1080,6 +1081,9 @@ class CandidateWorkspace:
     def accept(self, ref, metadata, *, publication=None):
         data = self.record(ref)
         seal = self.verify_seal(ref, ref.seal)
+        if data.get('initialization') and self.artifacts.json(data['initialization']).get('kind') == 'legacy_report_initialization':
+            from .legacy_report_author import require_candidate_acceptance
+            require_candidate_acceptance(self, ref, data)
         if (metadata.get("output_protocol") != PROTOCOL
                 or {"document", "files", "changes", "content", "old_text"} & metadata.keys()):
             raise PolicyViolation("Candidate acceptance requires metadata and source references, not file bodies")
