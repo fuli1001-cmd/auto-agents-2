@@ -1569,3 +1569,14 @@ consumption also requires the exact real author-derived sealed candidate.
 Independent impact review, controller impact closure, activation and task/final
 continuation remain required. Typed metadata-correction and completed-environment
 reconciliation still need their specific continuation coverage and fail closed.
+
+The independent design-plan review uses the normal admission, timing and contract
+gates on the actual authored candidate, with a complete task/global impact
+assessment. Its verified invocation and authority pass unchanged to the consumer.
+Dispatch, return and publication revalidate actual materialization objects; a
+completed review never reissues a missing response. Rejected verdicts retain
+their admission reason and produce no accepted controller impact. Approved input
+unions structural, check-production, reviewed semantic and actual input/scope
+changes, then closes both dependency graphs. Noncanonical/unknown inputs require
+recheck; descendant inspection does not grant repair. Plan acceptance, activation
+and explicit design-to-plan task continuity remain separate unfinished gates.

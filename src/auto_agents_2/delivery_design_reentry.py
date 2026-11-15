@@ -22,6 +22,7 @@ from .workspace import git, path_allowed, tree_hash
 PREFIX = "delivery/design-reentry/"
 _design_dispatch = ContextVar("delivery_design_dispatch", default=None)
 _plan_dispatch = ContextVar("delivery_design_plan_dispatch", default=None)
+_plan_review_dispatch = ContextVar("delivery_design_plan_review_dispatch", default=None)
 KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype", "prototype_approval",
         "design", "candidate/design", "design/review-receipt", "authority/accepted/design",
         "plan", "plan_revision/current", "authority/accepted/plan", "evidence_admission/active",
@@ -1223,6 +1224,91 @@ class DeliveryDesignReentry:
         receipt = plans.materialization(rid, identity, pending, plan, proposal, patch, context, transition["source_hash"])
         return proposal, ref, pending, patch, receipt
 
+    async def review_plan_proposal(self, rid, key):
+        from .contract_corrections import validate_contract_review
+        from .errors import AA2Error
+        from .evidence_admission import validate_admission_review, validate_obligations
+        from .models import parse_plan
+        from .plan_candidates import PlanCandidates
+        from .plan_proposals import DesignPlanReview, design_impact_sets, validate_design_impact
+        from .plan_revision import (
+            EvidencePatchReview,
+            apply_patch,
+            validate_timing_review,
+        )
+        proposal, ref, pending, patch, materialization = await self.prepare_plan_proposal(rid, key)
+        previous = parse_plan(self.store.get(rid, "plan"))
+        context = pending["context"]
+        if previous.mode == "verification_only":
+            raise StateConflict("Verification-only design impact requires its existing source-bound coverage execution")
+        candidate, affected, reopen = apply_patch(previous, patch, proposal.base_revision, set(proposal.failure_ids),
+            self.store.get(rid, "task_origins", {}), coverage_verified=False)
+        artifact = self.artifacts.put(candidate.model_dump(), "materialized_plan_candidate")
+        review_context = {**context, "review_kind": "plan_patch", "previous_plan": previous.model_dump(),
+            "plan": candidate.model_dump(), "patch": patch.model_dump(),
+            "plan_patch_proposal": proposal.model_dump(), "plan_patch_materialization": materialization,
+            "plan_materialized_candidate": artifact, "unsupported_evidence_obligations": validate_obligations(candidate, context),
+            "evidence_candidate_hash": digest(candidate.model_dump()),
+            "affected": sorted(affected), "reopen": sorted(reopen), "project": self.engine.contexts.build(Path(ref.source)),
+            "proposed_design_impact_hash": digest(proposal.design_impact.model_dump()),
+            "instruction": "Independently review the COMPLETE materialized plan and EVERY old task/global obligation. "
+                "Return a complete design_impact table; the author's table is only a proposal. "
+                "Use recheck for uncertainty; do not infer repair or erase implementation/rounds. "
+                "Preserve user requirements, new accepted design choices and independent/human prototype gates."}
+        identity = pending["spec"]["operation"].removeprefix("recovery/patch/")
+        review, invocation, authority = await PlanCandidates(self.engine).review(
+            rid, pending, review_context, DesignPlanReview, "recovery/patch-review/" + identity)
+        normalized = self.engine.authority.context(rid, review, review_context)
+        # The normal admission contract has no design-impact fields. Keep its
+        # exact view while retaining the FULL review in invocation/authority and
+        # the separately checked impact result below.
+        admission_view = EvidencePatchReview.model_validate(review.model_dump(exclude={
+            "design_impact", "proposed_impact_hash"}))
+        admission_error = None
+        try:
+            validate_admission_review(candidate, admission_view, normalized)
+            validate_timing_review(patch, review, normalized)
+            validate_contract_review(patch, review, normalized)
+        except AA2Error as exc:
+            admission_error = str(exc)  # Real rejected assessment, never an approval override.
+        validate_design_impact(review, context)
+        if review.proposed_impact_hash != digest(proposal.design_impact.model_dump()):
+            raise StateConflict("Plan impact review lost the exact complete author proposal")
+        from .candidate_workspace import delta
+        from .check_production import additional_affected
+        value = self.artifacts.json(self.store.get(rid, key)["input"])
+        parent = CandidateRef.model_validate(value["pending"]["parent"])
+        changed = delta(self.candidates.verify_seal(parent, parent.seal).entries,
+                        self.candidates.verify_seal(ref, ref.seal).entries)
+        production = additional_affected(previous, candidate, context.get("accepted_check_production"),
+                                         review.evidence_assessment.check_production)
+        obligations = (design_impact_sets(previous, candidate, review, structural=affected, reopen=reopen,
+            production=production, changed_paths=[row["path"] for row in changed])
+            if review.approved and admission_error is None else None)
+        invocation_key = "invocation/recovery/patch-review/" + identity
+        record = {"version": 1, "input": self.store.get(rid, key + "/plan-input"), "candidate": ref.model_dump(),
+            "materialization": materialization, "plan": candidate.model_dump(), "patch": patch.model_dump(),
+            "review": review.model_dump(), "invocation": invocation, "authority": authority,
+            "structural_affected": sorted(affected), "structural_reopen": sorted(reopen),
+            "controller_impact": obligations, "actual_delta": changed,
+            "context": normalized, "admission_error": admission_error,
+            "phase": "reviewed" if review.approved and admission_error is None else "rejected"}
+        pointer = self.artifacts.put(record, "delivery_design_plan_review")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            require_plan_review_materials(db, self.engine, rid, pending, normalized)
+            self.require_publication_artifact(invocation["artifact"], review.model_dump())
+            if (self.store.checkpoint_get_db(db, rid, "recovery/patch-materialization/" + identity) != materialization
+                    or self.store.checkpoint_get_db(db, rid, invocation_key) != invocation
+                    or self.store.checkpoint_get_db(db, rid, "authority/reviews/" + digest(review.model_dump())) != authority
+                    or self.artifacts.json(pointer) != record):
+                raise StateConflict("Plan impact review input/evidence changed before readonly publication")
+            existing = self.store.checkpoint_get_db(db, rid, key + "/plan-review")
+            if existing not in (None, pointer):
+                raise StateConflict("Plan impact already has another retained review outcome")
+            self.store._put(db, rid, key + "/plan-review", pointer)
+        return record
+
     def require_publication_artifact(self, pointer, expected=None):
         try:
             value = self.artifacts.json(pointer)
@@ -1439,6 +1525,10 @@ def begin_plan_writer(candidates, ref, attempt):
 
 
 def require_plan_dispatch(stage, work, rid, operation, access, *, context=None, schema=None):
+    review = _plan_review_dispatch.get()
+    if review is not None:
+        _require_plan_review_dispatch(review, stage, work, rid, operation, access, context, schema)
+        return
     selected = _plan_dispatch.get()
     if selected is None:
         if stage == "plan" and access and access.candidate:
@@ -1573,3 +1663,121 @@ def plan_materialization_publication(engine, rid, pending, proposal, key, previo
             raise StateConflict("Design plan materialization lost its exact source/author/previous receipt")
         return {}
     return publish
+
+
+def publish_plan_review_binding(engine, rid, previous, updated, context):
+    key = "candidate/plan-amendment/" + previous["spec"]["operation"].removeprefix("recovery/patch/")
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        require_plan_review_materials(db, engine, rid, previous, context)
+        if updated != {**previous, "review_binding": updated["review_binding"]}:
+            raise StateConflict("Design plan review binding attempted an unrelated source update")
+        engine.store._put(db, rid, key, updated)
+
+
+def _plan_review_receipt(engine, rid, pending, request, schema, operation, access):
+    from .providers import ProviderRouter
+    ref = access.candidate
+    saved = engine.store.get(rid, "invocation/" + operation)
+    completed = engine.store.get(rid, pending["spec"]["contracts"]["delivery_plan_reentry"] + "/plan-review")
+    if saved is None:
+        if completed is not None:
+            raise StateConflict("Completed plan review lost its exact invocation; no redispatch is authorized")
+        return None
+    config = engine.config.load()
+    execution = engine.agent.execution_identity("review") if isinstance(engine.agent, ProviderRouter) else None
+    identities = engine.authority.invocation_identities("review", request, schema, Path(ref.source), config,
+                                                       tree_hash(Path(ref.source)), execution, saved)
+    try:
+        result = engine.artifacts.json(saved["artifact"])
+        schema.model_validate(result)
+        authority = engine.authority.receipt(rid, result)
+        valid = (saved.get("result") == result and saved.get("identity") in identities
+            and saved.get("workspace_access") == digest(access.model_dump()) and saved.get("candidate_seal") == ref.seal
+            and saved.get("execution_provider", saved.get("provider", config.active_provider)) == config.active_provider
+            and authority["operation"] == operation and authority["basis"] == request["controller_review_basis"])
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict("Design plan independent review evidence is missing or corrupt") from exc
+    if not valid:
+        raise StateConflict("Design plan independent review changed its exact prepared request/provider/source")
+    if completed is not None:
+        try:
+            original = engine.artifacts.json(completed)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise StateConflict("Completed plan review result is missing or corrupt") from exc
+        if (original.get("invocation") != saved or original.get("authority") != authority
+                or original.get("candidate") != ref.model_dump()
+                or original.get("materialization") != request["plan_patch_materialization"]):
+            raise StateConflict("Completed plan review cannot acquire another invocation or materialization")
+    if saved.get("cleanup_record"):
+        engine.sandbox.confirm_record(saved["cleanup_record"])
+    return saved, authority
+
+
+def _require_plan_review_dispatch(selected, stage, work, rid, operation, access, context, schema):
+    engine, run, pending, request, expected_schema, op, expected_access = selected
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        require_plan_review_materials(db, engine, run, pending, request)
+        if rid != run:
+            raise StateConflict("Design plan review/probe belongs to another run")
+        if stage == "material_probe":
+            return
+        ref = expected_access.candidate
+        if (stage != "review" or str(work) != ref.source or operation != op or access != expected_access
+                or context != request or schema is None or schema.model_json_schema() != expected_schema.model_json_schema()):
+            raise StateConflict("Design plan review lost its exact readonly candidate/request/schema")
+        engine.authoring.candidates.execution_state(ref)
+        engine.authoring.candidates.verify_seal(ref, ref.seal)
+
+
+async def call_design_plan_review(engine, rid, pending, context, schema, operation):
+    from .candidate_workspace import WorkspaceAccess, source_identity_scope
+    ref = CandidateRef.model_validate(pending["candidate"])
+    data = engine.authoring.candidates.record(ref)
+    access = WorkspaceAccess(mode="read_only", purpose="plan_review", candidate=ref, input_seal=ref.seal)
+    with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+        request, prepared_schema = engine._prepare_invocation_context("review", context, schema, Path(ref.source), rid, operation, access)
+        with engine.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            require_plan_review_materials(db, engine, rid, pending, request)
+        cached = _plan_review_receipt(engine, rid, pending, request, prepared_schema, operation, access)
+        token = _plan_review_dispatch.set((engine, rid, deepcopy(pending), request, prepared_schema, operation, access))
+        try:
+            result = (prepared_schema.model_validate(cached[0]["result"]) if cached is not None else
+                      await engine._invoke("review", context, schema, Path(ref.source), rid, operation, fresh=True,
+                                           interactive_retry=False, workspace_access=access))
+        finally:
+            _plan_review_dispatch.reset(token)
+        receipt = _plan_review_receipt(engine, rid, pending, request, prepared_schema, operation, access)
+        if not receipt or receipt[0]["result"] != result.model_dump() or cached is not None and receipt != cached:
+            raise StateConflict("Design plan review result changed from its exact invocation")
+        saved, authority = receipt
+        with engine.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            require_plan_review_materials(db, engine, rid, pending, request)
+            if (engine.store.checkpoint_get_db(db, rid, "invocation/" + operation) != saved
+                    or engine.store.checkpoint_get_db(db, rid, "authority/reviews/" + digest(result.model_dump())) != authority):
+                raise StateConflict("Design plan review changed before readonly consumption")
+        return result, saved, authority
+
+
+def require_plan_review_materials(db, engine, rid, pending, context):
+    """Recompute the actual unaccepted materialization, never run a command."""
+    from .errors import AA2Error
+    from .plan_proposals import validate_materialization
+    require_plan_author_receipts(db, engine, rid, pending, proposal=pending["proposal"])
+    identity = pending["spec"]["operation"].removeprefix("recovery/patch/")
+    record = context.get("plan_patch_materialization")
+    if (engine.store.checkpoint_get_db(db, rid, "recovery/patch-materialization/" + identity) != record
+            or context.get("plan_patch_proposal") != pending["proposal"]):
+        raise StateConflict("Plan independent review lost its actual author/materialization consumer")
+    journal = {"proposal_materialization": record, "source_hash": pending["source_hash"],
+        "base_revision": context["base_revision"], "previous_plan": context["previous_plan"],
+        "patch": context["patch"], "plan": context["plan"], "materialized_candidate": context["plan_materialized_candidate"],
+        "output_protocol": "workspace-files-v1", "candidate": pending["candidate"]}
+    try:
+        validate_materialization(journal, lambda name: engine.store.checkpoint_get_db(db, rid, name),
+                                 engine.store.root, identity)
+    except (AA2Error, KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict("Plan review materialization or candidate artifact is unavailable or changed") from exc

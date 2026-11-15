@@ -1771,3 +1771,242 @@ async def test_cached_design_plan_replacement_after_proposal_before_materializat
     assert workflow.store.get(rid, "recovery/patch-materialization/" + observed["identity"]) is None
     assert len(writes) == 1 and calls == before_calls and workflow.store.task_origin_state(rid) == before_rounds
     assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+async def design_plan_review_fixture(tmp_path, monkeypatch, *, approved=True):
+    from evidence_test_fixtures import evidence_review
+
+    from auto_agents_2.plan_proposals import DesignPlanReview
+    workflow, value, owner, calls, writes = await design_plan_author_fixture(tmp_path, monkeypatch)
+    invoke = workflow.agent.invoke
+    reviews = []
+    async def independent(stage, context, schema, work, run, operation, fresh=False, *, access=None):
+        if isinstance(schema, type) and issubclass(schema, DesignPlanReview):
+            assert stage == "review" and access.mode == "read_only" and access.purpose == "plan_review"
+            assert len(writes) == 1 and Path(work) == writes[0][1]
+            assert context["design_review"]["status"] == "approved"
+            assert context["plan"]["tasks"] == context["previous_plan"]["tasks"]
+            assert context["plan_patch_proposal"]["design_impact"]["input_hash"] == context["delivery_design_transition"]["binding"]
+            assert context["plan_patch_materialization"]["version"] == 3
+            assert context["plan_materialized_candidate"]
+            table = {"input_hash": context["delivery_design_transition"]["binding"], **{
+                name: [{**row, "disposition": "retain", "reason": "Independently inspected unchanged structured task/obligation and approved interface note"}
+                       for row in context["delivery_design_transition"][name]] for name in ("tasks", "globals")}}
+            verdict = None if approved else authority_review(context, approved=False,
+                summary="Controlled independent rejection: retained goal requires correction")
+            base = evidence_review(context, review=verdict)
+            reviews.append(operation)
+            return schema.model_validate({**base.model_dump(), "design_impact": table,
+                                          "proposed_impact_hash": context["proposed_design_impact_hash"]})
+        return await invoke(stage, context, schema, work, run, operation, fresh, access=access)
+    monkeypatch.setattr(workflow.agent, "invoke", independent)
+    return workflow, value, owner, calls, writes, reviews
+
+
+async def test_design_plan_impact_uses_normal_independent_review_without_activation(tmp_path, monkeypatch):
+    from auto_agents_2.candidate_workspace import CandidateRef
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    results = []
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        before_plan = workflow.store.get(rid, "plan")
+        before_rounds = workflow.store.task_origin_state(rid)
+        record = await owner.review_plan_proposal(run, key)
+        results.append(record)
+        assert record["phase"] == "reviewed" and record["review"]["approved"]
+        assert workflow.store.get(rid, "plan") == before_plan
+        assert workflow.store.task_origin_state(rid) == before_rounds
+        assert not workflow.authoring.candidates.record(CandidateRef.model_validate(record["candidate"])).get("acceptance")
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        raise asyncio.CancelledError("Independent complete impact review retained; controller union and activation next")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(reviews) == len(results) == len(writes) == 1
+
+
+@pytest.mark.parametrize("field", ["identity", "provider", "artifact"])
+async def test_independent_design_plan_review_cache_is_exact_and_never_reissued(tmp_path, monkeypatch, field):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        result = await owner.review_plan_proposal(run, key)
+        op = result["authority"]["operation"]
+        name = "invocation/" + op
+        row = workflow.store.get(rid, name)
+        if field == "artifact":
+            pointer = row["artifact"]
+            path = workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]
+            path.unlink()
+        else:
+            row["identity" if field == "identity" else "execution_provider"] = "different-independent-review"
+            workflow.store.checkpoint(rid, name, row)
+        before_calls, before_reviews = list(calls), list(reviews)
+        with pytest.raises(StateConflict):
+            await owner.review_plan_proposal(run, key)
+        assert calls == before_calls and reviews == before_reviews and len(writes) == 1
+        assert workflow.store.get(rid, name) == row
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        assert workflow.store.get(rid, "plan") == workflow.artifacts.json(value["record"]["input"])["guards"]["plan"]
+        raise asyncio.CancelledError("Corrupt independent review cache refused without reissue")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_independent_design_plan_review_last_await_budget_drift_has_zero_review_calls(tmp_path, monkeypatch):
+    from auto_agents_2.delivery_design_reentry import _plan_review_dispatch
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    boundary = workflow._storage_boundary
+    reached = []
+    async def after_await(run, stage, **kwargs):
+        result = await boundary(run, stage, **kwargs)
+        if stage == "provider" and _plan_review_dispatch.get() is not None:
+            reached.append(True)
+            workflow.store.update(rid, replans=47)
+        return result
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        monkeypatch.setattr(workflow, "_storage_boundary", after_await)
+        with pytest.raises(StateConflict):
+            await owner.review_plan_proposal(run, key)
+        assert reached == [True] and not reviews and len(writes) == 1
+        assert workflow.store.get(rid, key + "/plan-review") is None
+        assert workflow.store.run(rid)["data"]["replans"] == 47
+        raise asyncio.CancelledError("Stale independent review blocked before model")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("damage", ["identity", "missing_artifact", "corrupt_artifact"])
+async def test_plan_impact_review_return_preserves_original_verified_invocation(tmp_path, monkeypatch, damage):
+    from auto_agents_2.plan_candidates import PlanCandidates
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    invoke = PlanCandidates.review
+    changed = {}
+    async def after_review(service, *args, **kwargs):
+        result = await invoke(service, *args, **kwargs)
+        name = "invocation/" + result[2]["operation"]
+        row = workflow.store.get(rid, name)
+        if damage == "identity":
+            row["identity"] = "Preserve return-boundary replacement"
+            workflow.store.checkpoint(rid, name, row)
+        else:
+            pointer = row["artifact"]
+            path = workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]
+            if damage == "missing_artifact":
+                path.unlink()
+            else:
+                path.write_text("Preserve damaged returned independent review")
+            changed["path"] = path
+        changed.update(name=name, row=row)
+        return result
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        with pytest.raises(StateConflict):
+            await owner.review_plan_proposal(run, key)
+        assert workflow.store.get(rid, key + "/plan-review") is None
+        assert workflow.store.get(rid, changed["name"]) == changed["row"]
+        assert len(reviews) == len(writes) == 1
+        if damage == "missing_artifact":
+            assert not changed["path"].exists()
+        elif damage == "corrupt_artifact":
+            assert changed["path"].read_text() == "Preserve damaged returned independent review"
+        raise asyncio.CancelledError("Original verified invocation retained; replacement refused")
+    monkeypatch.setattr(PlanCandidates, "review", after_review)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_completed_plan_impact_review_missing_invocation_never_reissues(tmp_path, monkeypatch):
+    from auto_agents_2.state_codec import delete_query_db
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        result = await owner.review_plan_proposal(run, key)
+        name = "invocation/" + result["authority"]["operation"]
+        with workflow.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            delete_query_db(db, "SELECT slot_order FROM checkpoint_records WHERE run_id=? AND key=?", (rid, name))
+        before_calls = list(calls)
+        with pytest.raises(StateConflict):
+            await owner.review_plan_proposal(run, key)
+        assert workflow.store.get(rid, name) is None and calls == before_calls
+        assert len(reviews) == len(writes) == 1
+        raise asyncio.CancelledError("Missing completed review refused without model replay")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("damage", ["row", "artifact"])
+async def test_plan_impact_review_last_await_checks_actual_materialization_evidence(tmp_path, monkeypatch, damage):
+    from auto_agents_2.delivery_design_reentry import _plan_review_dispatch
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    boundary = workflow._storage_boundary
+    changed = {}
+    async def after_await(run, stage, **kwargs):
+        result = await boundary(run, stage, **kwargs)
+        selected = _plan_review_dispatch.get()
+        if stage == "provider" and selected is not None and not changed:
+            pending, request = selected[2], selected[3]
+            identity = pending["spec"]["operation"].removeprefix("recovery/patch/")
+            if damage == "row":
+                name = "recovery/patch-materialization/" + identity
+                row = workflow.store.get(rid, name)
+                row["binding"] = "Preserve changed materialization"
+                workflow.store.checkpoint(rid, name, row)
+                changed.update(name=name, row=row)
+            else:
+                pointer = request["plan_materialized_candidate"]
+                path = workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]
+                path.write_text("Preserve corrupt actual materialized candidate")
+                changed["path"] = path
+        return result
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        monkeypatch.setattr(workflow, "_storage_boundary", after_await)
+        with pytest.raises(StateConflict):
+            await owner.review_plan_proposal(run, key)
+        assert changed and not reviews and len(writes) == 1
+        assert workflow.store.get(rid, key + "/plan-review") is None
+        if damage == "row":
+            assert workflow.store.get(rid, changed["name"]) == changed["row"]
+        else:
+            assert changed["path"].read_text() == "Preserve corrupt actual materialized candidate"
+        raise asyncio.CancelledError("Changed actual review materials blocked before model")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_rejected_design_plan_impact_is_durable_and_does_not_select_accepted_obligations(tmp_path, monkeypatch):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch, approved=False)
+    rid, key = value["rid"], value["key"]
+    results = []
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        before_plan = workflow.store.get(rid, "plan")
+        before_rounds = workflow.store.task_origin_state(rid)
+        result = await owner.review_plan_proposal(run, key)
+        results.append(result)
+        assert result["phase"] == "rejected" and not result["review"]["approved"]
+        assert result["controller_impact"] is None
+        assert workflow.store.get(rid, "plan") == before_plan and workflow.store.task_origin_state(rid) == before_rounds
+        before_calls = list(calls)
+        again = await owner.review_plan_proposal(run, key)
+        assert again == result and calls == before_calls and len(reviews) == len(writes) == 1
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        raise asyncio.CancelledError("Independent rejection retained with no activation or task writer")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(results) == 1

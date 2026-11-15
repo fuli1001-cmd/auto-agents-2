@@ -278,8 +278,16 @@ class PlanCandidates:
         if pending.get("review_binding") not in (None, binding):
             raise StateConflict("Plan review no longer matches its reserved candidate view")
         if not pending.get("review_binding"):
-            pending["review_binding"] = binding
-            self.store.checkpoint(rid, self.key(pending["spec"]["operation"].removeprefix("recovery/patch/")), pending)
+            updated = {**pending, "review_binding": binding}
+            if pending["spec"]["contracts"].get("delivery_plan_reentry"):
+                from .delivery_design_reentry import publish_plan_review_binding
+                publish_plan_review_binding(self.engine, rid, pending, updated, context)
+            else:
+                self.store.checkpoint(rid, self.key(pending["spec"]["operation"].removeprefix("recovery/patch/")), updated)
+            pending.update(updated)
+        if pending["spec"]["contracts"].get("delivery_plan_reentry"):
+            from .delivery_design_reentry import call_design_plan_review
+            return await call_design_plan_review(self.engine, rid, pending, context, schema, operation)
         data = self.candidates.record(ref)
         from .candidate_environment_failure import plan_review_scope
         key = self.key(pending['spec']['operation'].removeprefix('recovery/patch/'))

@@ -2,13 +2,20 @@
 from __future__ import annotations
 
 import json
+from pathlib import PurePosixPath
 from typing import Literal
 
 from pydantic import Field
 
 from .errors import AA2Error
 from .models import EvidenceContract, EvidenceObligation, Record, parse_plan
-from .plan_revision import PlanAmendment, PlanAmendmentMetadata, PlanPatch, PlanPatchMetadata
+from .plan_revision import (
+    EvidencePatchReview,
+    PlanAmendment,
+    PlanAmendmentMetadata,
+    PlanPatch,
+    PlanPatchMetadata,
+)
 from .util import digest
 
 PROTOCOL_KEY = "controller_plan_proposal"
@@ -111,6 +118,11 @@ class DesignPlanMetadata(EvidencePlanMetadata):
     design_impact: DesignPlanImpact
 
 
+class DesignPlanReview(EvidencePatchReview):
+    proposed_impact_hash: str = Field(min_length=1)
+    design_impact: DesignPlanImpact
+
+
 def metadata_schema(spec):
     contracts = spec.contracts if hasattr(spec, "contracts") else spec.get("contracts", {})
     return DesignPlanMetadata if contracts.get("delivery_plan_reentry") else EvidencePlanMetadata
@@ -143,6 +155,59 @@ def validate_design_impact(proposal, context):
                 or {row.id for row in rows} != set(expected)
                 or any(row.before_hash != expected[row.id]["before_hash"] for row in rows)):
             raise AA2Error("Design impact must cover each exact old " + name + " contract once")
+
+
+def design_impact_sets(previous, candidate, review, *, structural=(), reopen=(), production=(), changed_paths=()):
+    """Conservative controller obligations; no permission or semantic approval."""
+    from .plan_revision import descendants
+    from .workspace import path_allowed
+    if not review.approved:
+        raise AA2Error("Rejected impact review cannot select accepted task continuity")
+    old = {task.id: task for task in previous.tasks}
+    new = {task.id: task for task in candidate.tasks}
+    if {row.id for row in review.design_impact.tasks} != set(old):
+        raise AA2Error("Reviewed impact omitted an old task")
+    seeds, repair = set(structural) | set(production), set(reopen) | (set(new) - set(old))
+    unresolved = []
+    for row in review.design_impact.tasks:
+        targets = {row.id, *row.task_ids}
+        if not targets <= (set(old) | set(new)):
+            raise AA2Error("Reviewed impact names an unknown task target")
+        if row.disposition != "retain":
+            seeds |= targets
+        if row.disposition == "repair":
+            repair |= targets & set(new)
+    for row in review.design_impact.globals:
+        targets = set(row.task_ids)
+        if not targets <= set(new):
+            raise AA2Error("Global impact cannot invent task responsibility")
+        if row.disposition != "retain":
+            seeds |= targets or set(new)
+        if row.disposition == "repair":
+            if targets:
+                repair |= targets
+            else:
+                unresolved.append(row.id)  # A global claim cannot grant a broad writer.
+    changed = set(changed_paths)
+    for task_id, task in {**old, **new}.items():
+        if not changed:
+            continue
+        commands = [*old[task_id].checks, *new[task_id].checks] if task_id in old and task_id in new else task.checks
+        inputs = [path for command in commands for path in command.inputs]
+        scopes = [*inputs, *task.allowed_paths]
+        noncanonical = any(not path.rstrip("/") or "\\" in path or PurePosixPath(path).is_absolute()
+            or PurePosixPath(path).as_posix() in {".", ""}
+            or PurePosixPath(path).as_posix() != path.rstrip("/") or ".." in PurePosixPath(path).parts
+            for path in scopes)
+        # Missing input declarations prove neither isolation nor unaffectedness.
+        if (noncanonical or any(not command.inputs for command in commands) or not commands
+                or any(path_allowed(name, scopes) for name in changed)):
+            seeds.add(task_id)
+    seeds |= repair
+    affected = (descendants(previous, seeds) | descendants(candidate, seeds)) & set(new)
+    return {"affected": sorted(affected), "repair": sorted(repair & set(new)),
+            "recheck": sorted(affected - repair), "retain": sorted((set(old) & set(new)) - affected),
+            "unassigned_repair_obligations": sorted(unresolved)}
 
 
 def materialize(proposal, previous, context):
