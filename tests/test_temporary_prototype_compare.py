@@ -2,7 +2,6 @@
 import asyncio
 import copy
 import sys
-from pathlib import Path
 
 import pytest
 from authority_review_fixtures import authority_review
@@ -103,17 +102,31 @@ def test_agy_selection_does_not_bypass_native_oauth_denial(tmp_path, monkeypatch
     token.parent.mkdir(parents=True)
     token.write_text("EXAMPLE_NOT_A_CREDENTIAL")
     monkeypatch.setenv("HOME", str(home))
-    original = Path.is_file
-    def denied(path):
-        if path == token:
+    import os
+
+    from auto_agents_2 import safe_files, transports
+    original = safe_files.regular_exists
+    metadata, reads = [], []
+    expected = token.parent.stat()
+    def denied(parent, name):
+        current = os.fstat(parent)
+        if name == token.name and (current.st_dev, current.st_ino) == (expected.st_dev, expected.st_ino):
+            metadata.append(name)
             raise PolicyViolation("EXAMPLE denied OAuth input metadata")
-        return original(path)
-    monkeypatch.setattr(Path, "is_file", denied)
+        return original(parent, name)
+    read = transports.native_input_bytes
+    def observed_read(path, **kwargs):
+        reads.append(path)
+        assert path != token, 'denied native input must not be opened for content'
+        return read(path, **kwargs)
+    monkeypatch.setattr(safe_files, "regular_exists", denied)
+    monkeypatch.setattr(transports, "native_input_bytes", observed_read)
     cfg = StageConfig(tmp_path, "agy", agy, digest(ConfigStore(tmp_path).load().model_dump(mode="json")))
     workflow = engine(tmp_path, ApprovingAgent())
     router = ProviderRouter(cfg, workflow.store, workflow.sandbox)
     with cfg.at("prototype"), pytest.raises(PolicyViolation, match="denied OAuth"):
         router.effective("prototype", "agy")
+    assert metadata == [token.name] and token not in reads
 
 
 @pytest.mark.parametrize("damage", [None, "review", "image", "actions"])
