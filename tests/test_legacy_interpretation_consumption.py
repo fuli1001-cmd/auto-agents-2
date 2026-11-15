@@ -13,7 +13,7 @@ from test_decisions import ApprovingAgent
 from test_delivery import fixture
 from test_workflow import engine
 
-from auto_agents_2.models import DocumentResult
+from auto_agents_2.models import Coverage, DocumentResult, IntakeResult, Requirement
 
 METHOD = "Use a pure local function for addition."
 
@@ -27,10 +27,10 @@ class LegacyInterpretationAgent(ApprovingAgent):
         self.design_bases = []
         self.research_seen = []
 
-    async def invoke(self, stage, context, schema, work, rid, operation, fresh=False):
+    async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
         if stage == "clarify":
             self.authors[stage] += 1
-            result = await super().invoke(stage, context, schema, work, rid, operation, fresh)
+            result = await super()._respond(stage, context, schema, work, rid, operation, fresh)
             result.document += "\nSuggested implementation: " + METHOD
             return result
         if stage == "provider_research":
@@ -53,7 +53,7 @@ class LegacyInterpretationAgent(ApprovingAgent):
                 "reason": "Preserve the addition goal; selection still needs actual checks.",
             }]
             return result
-        return await super().invoke(stage, context, schema, work, rid, operation, fresh)
+        return await super()._respond(stage, context, schema, work, rid, operation, fresh)
 
 
 @pytest.mark.parametrize("misattribute", [False, True], ids=["derived-choice", "false-user-method"])
@@ -62,30 +62,47 @@ async def test_ordinary_legacy_caches_are_consumed_with_current_source_authority
     request.write_text("Add two numbers.")
     agent = LegacyInterpretationAgent(misattribute)
     workflow = engine(project, agent)
-    with pytest.raises(asyncio.CancelledError):
-        await workflow.start(str(request))
-    rid = workflow.store.current()["id"]
-    capture = workflow.store.get(rid, "capture")
-
-    # A pre-authority cache has these valid IntakeResult/DocumentResult fields.
-    # The omitted fields have defaults in both 8ffedaa and the current schema;
-    # missing a new acceptance marker alone does not make a legacy cache invalid.
-    current_spec = workflow.store.get(rid, "clarify")
-    specification = {key: current_spec[key] for key in ("summary", "document", "requirements", "coverage")}
-    current_research = workflow.store.get(rid, "provider_research")
-    research = {key: current_research[key] for key in ("summary", "document", "sources")}
+    # Admit actual historical inputs before any native candidate/policy exists;
+    # never strip a new-protocol result or discard its author journal.
+    rid = workflow.store.admit(str(request), workflow.config.load().model_dump(mode="json"),
+                              original_project=project)["id"]
+    base = workflow.workspaces.committed_baseline(rid, "main")
+    workflow.store.checkpoint(rid, "baseline", base)
+    workflow.store.update(rid, target_branch="main")
+    work = workflow.workspaces.allocate(rid, "integration", base)
+    prior_spec = IntakeResult(summary="addition", document="Add two numbers.\nSuggested implementation: " + METHOD,
+        requirements=[Requirement(id="R1", description="addition", acceptance=["sum"])],
+        coverage=[Coverage(requirement_id="R1", status="changed", rationale="New requirement")]).model_dump()
+    prior_research = DocumentResult(summary="No external provider", document="Suggestion: " + METHOD).model_dump()
+    specification = {key: prior_spec[key] for key in ("summary", "document", "requirements", "coverage")}
+    research = {key: prior_research[key] for key in ("summary", "document", "sources")}
     assert research["sources"] == []
     workflow.store.checkpoints(rid, {
         "clarify": specification, "provider_research": research,
-        "authority/accepted/clarify": None, "authority/accepted/provider_research": None,
+        "invocation/clarify": {"result": prior_spec, "artifact": workflow.artifacts.put(prior_spec, "clarify")},
+        "invocation/provider_research": {"result": prior_research,
+            "artifact": workflow.artifacts.put(prior_research, "provider_research")},
     })
+    report = work / "docs/aa2/provider_research.md"
+    report.parent.mkdir(parents=True)
+    report.write_text(prior_research["document"])
+    assert workflow.store.get(rid, "skills/policy") is None
+    assert workflow.store.get(rid, "authority/accepted/clarify") is None
+    assert workflow.store.get(rid, "authority/accepted/provider_research") is None
+    async def pause_before_design(*args):
+        raise asyncio.CancelledError()
+    workflow._candidate_design = pause_before_design
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    capture = workflow.store.get(rid, "capture")
     assert workflow.store.get(rid, "authority/correction") is None
     authors = dict(agent.authors)
     agent.stop_before_design = False
 
     resumed = engine(project, agent)
     result = await resumed.start(run_id=rid)
-    assert agent.authors == authors == {"clarify": 1, "provider_research": 1}
+    # One retained response per stage, zero current author calls on either start.
+    assert agent.authors == authors == {"clarify": 0, "provider_research": 0}
     assert agent.research_seen == [research]
     assert resumed.store.get(rid, "clarify") == specification
     assert resumed.store.get(rid, "provider_research") == research
