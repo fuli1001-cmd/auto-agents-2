@@ -151,7 +151,13 @@ class RecoveryController:
             policy_identity(self.store.root)])
         recheck_key = "recovery/delivery-rechecks/" + recheck_identity
         already_rechecked = bool(self.store.get(rid, recheck_key))
-        failure = FailureRecord.create(kind=kind, component="delivery", origin_id="delivery", step="delivery",
+        scope_refusal = None
+        if feedback.get("candidate_scope_refusal"):
+            from .candidate_delivery_refusal import decision_basis
+            scope_refusal = decision_basis(self.engine, rid, work, feedback, scopes)
+            kind = scope_refusal["kind"]
+        failure = FailureRecord.create(kind=kind, component="delivery", origin_id="delivery",
+            step=scope_refusal["step"] if scope_refusal else "delivery",
             phase="runtime" if published else "reintegration", observation_id=observation,
             obligations=sorted(scopes), evidence_refs=[evidence_ref], evidence={**feedback, "allowed_paths": scopes})
         count_key = "recovery/budgets/diagnosis/delivery"
@@ -269,7 +275,7 @@ class RecoveryController:
             active_key = "recovery/published-delivery-policy/" + observation
             active = self.store.get(rid, active_key)
             if active is None:
-                attempt = journal.get("runtime_budget_used")
+                attempt = scope_refusal["attempt"] if scope_refusal else journal.get("runtime_budget_used")
                 if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
                     raise StateConflict("Published repair lost its consumed runtime attempt")
                 active = {"attempt": attempt, "failure": failure.model_dump()}

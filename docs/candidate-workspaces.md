@@ -1413,3 +1413,21 @@ missing historical environment evidence blocks continuation rather than preparin
 or guessing an environment. Capture completion publishes a separate immutable
 producer bound to the original input intent and archived scene. Consumer capture
 replacement, even with unchanged legacy source hash, cannot redefine that scene.
+
+### Delivery author scope refusal
+
+A cleaned delivery-repair author that writes outside its accepted scope is
+retained with its complete seal and author journal. The controller publishes the
+rejected operation and the original repair permit/cycle outcome in one transaction,
+before protection review or formal execution. Reading that refusal checks its
+original source, accepted parent, authority, delivery budget and independent
+archive; it cannot restart the old writer.
+
+A subsequent scope refusal is a distinct observed stage from the preceding runtime
+failure. Its cycle binds the actual refused author's generation, preserving both
+histories and cumulative counts. Normal workflow recovery can obtain a separate
+source-bound repair permission through the existing decision service. The completed
+authorization binds its frozen input archive and exact permit/cycle association.
+At this intermediate boundary the successor writer remains blocked until its
+single reservation, dispatch and acceptance continuation are wired. A permission
+receipt alone does not establish that the scope violation is repaired.

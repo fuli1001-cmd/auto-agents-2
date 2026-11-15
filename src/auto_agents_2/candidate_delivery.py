@@ -280,6 +280,11 @@ class CandidateDelivery:
                 or repair.get("spec", {}).get("allowed_paths") != scopes
                 or self.store.get(rid, "rounds/delivery") != repair.get("reserved_budget")):
             raise StateConflict("Delivery repair source, scope or cumulative budget changed")
+        if repair.get("phase") == "rejected" and repair.get("scope_refusal"):
+            from .candidate_delivery_refusal import authorize_successor
+            authorization, _ = await authorize_successor(self, rid, repair_key, repair)
+            raise StateConflict('Delivery scope successor authorized; exact writer handoff remains pending',
+                phase='runtime', evidence_refs=[authorization])
         permit_key = repair["permit"]
         permit = self.engine.recovery_policy.validate_consumption(rid, permit_key, expected={"repair"})
         if repair.get("phase") == "published":

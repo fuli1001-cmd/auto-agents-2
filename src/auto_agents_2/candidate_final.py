@@ -129,6 +129,11 @@ class CandidateFinal:
                 try:
                     self.candidates.precheck(ref)
                 except PolicyViolation as exc:
+                    if pending["spec"]["purpose"] == "delivery_repair":
+                        from .candidate_delivery_refusal import retain
+                        retain(self, rid, integration, pending, exc)
+                        raise StateConflict('Delivery candidate scope refused; retained source requires a new independent decision',
+                            phase='runtime', evidence_refs=[self.key + '/scope-refusal']) from exc
                     if pending["spec"]["purpose"] != "documentation":
                         raise
                     pending.update(phase="rejected", precheck_error=str(exc))
