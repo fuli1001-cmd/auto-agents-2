@@ -30,6 +30,22 @@ from .planning import validate_plan
 from .util import atomic_write, digest
 
 
+def require_original_patch_approval(journal):
+    """A retained operation cannot borrow or regenerate its original approval."""
+    from .faults import StateConflict
+    try:
+        original = journal['review']
+        review_type = (EvidencePatchReview if 'evidence_assessment' in original else
+                       ContractPlanReview if 'contract_reviews' in original else
+                       TimingPlanReview if 'timing_reviews' in original else ReviewResult)
+        if not review_type.model_validate(original).approved:
+            raise ValueError('A prepared or activated patch must retain its original approval')
+        parse_plan_patch(journal['patch'])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise StateConflict('Retained plan patch has missing or invalid original review or proposal; '
+                            'preserve the journal for reconciliation') from exc
+
+
 def materialize_plan(store, rid, work, plan):
     path = work / "docs/aa2/plan.md"
     if getattr(plan, "output_protocol", None) == "workspace-files-v1":

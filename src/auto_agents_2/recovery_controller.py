@@ -29,7 +29,6 @@ from .plan_revision import (
     apply_patch,
     descendants,
     materialize_plan,
-    parse_plan_patch,
     timing_review_binding,
     validate_timing_references,
     validate_timing_review,
@@ -428,13 +427,34 @@ class RecoveryController:
             journal = self.store.get(rid, f"plan_revision/journal/{failure.id}/{active['attempt']}", {})
             document = work / "docs/aa2/plan.md"
             owned = False
-            if (active.get("decision", {}).get("action") == "plan_patch" and journal.get("phase") == "activated"
-                    and document.is_file() and not document.is_symlink()
-                    and document.read_text() == journal["plan"]["document"]):
-                preimages = ([journal["document_preimage"]] if "document_preimage" in journal else
-                    [{"path": "docs/aa2/plan.md", "before": before, "mode": 0o644}
-                     for before in (digest(journal["previous_plan"]["document"]), None)])
-                owned = any(prepared_before_hash(work, [item]) == active["evidence_source_hash"] for item in preimages)
+            if active.get("decision", {}).get("action") == "plan_patch" and journal.get("phase") == "activated":
+                from .plan_revision import require_original_patch_approval
+                require_original_patch_approval(journal)
+                if journal.get("output_protocol") == "workspace-files-v1":
+                    from .plan_candidates import validate_integrated_source
+                    if (journal.get("source_hash") == active["evidence_source_hash"]
+                            and journal.get("integration") == str(work)):
+                        # Native author output already crossed the exact Git
+                        # handoff. Prove that full postimage instead of rendering
+                        # or inserting a JSON document into the old source.
+                        with self.store.connect() as db:
+                            db.execute("BEGIN IMMEDIATE")
+                            if (self.store.checkpoint_get_db(db, rid, f"plan_revision/journal/{failure.id}/{active['attempt']}") != journal
+                                    or self.store.checkpoint_get_db(db, rid, "recovery/active") != active):
+                                raise StateConflict("Recovery evidence source changed before plan handoff reconciliation")
+                            try:
+                                validate_integrated_source(self.store, rid, journal, work)
+                            except StateConflict as exc:
+                                raise StateConflict("Recovery evidence source changed; preserve the candidate before reassessing the decision") from exc
+                            owned = True
+                elif journal.get("plan", {}).get("output_protocol"):
+                    raise StateConflict("Metadata plan recovery lacks its exact native activation journal")
+                elif (document.is_file() and not document.is_symlink()
+                        and document.read_text() == journal["plan"]["document"]):
+                    preimages = ([journal["document_preimage"]] if "document_preimage" in journal else
+                        [{"path": "docs/aa2/plan.md", "before": before, "mode": 0o644}
+                         for before in (digest(journal["previous_plan"]["document"]), None)])
+                    owned = any(prepared_before_hash(work, [item]) == active["evidence_source_hash"] for item in preimages)
             if not owned:
                 raise StateConflict("Recovery evidence source changed; preserve the candidate before reassessing the decision")
         # A legacy plan hold constrains a plan action, not diagnosis or scoped repair.
@@ -924,20 +944,8 @@ class RecoveryController:
         if recording and not recording_proof:
             raise StateConflict('Recording PlanPatch requires its restricted permit')
         if journal:
-            from .contract_corrections import ContractPlanReview
-            from .models import ReviewResult
-            from .plan_revision import EvidencePatchReview, TimingPlanReview
-            try:
-                original = journal["review"]
-                review_type = (EvidencePatchReview if "evidence_assessment" in original else
-                               ContractPlanReview if "contract_reviews" in original else
-                               TimingPlanReview if "timing_reviews" in original else ReviewResult)
-                if not review_type.model_validate(original).approved:
-                    raise ValueError("A prepared or activated patch must retain its original approval")
-                parse_plan_patch(journal["patch"])
-            except (KeyError, TypeError, ValueError) as exc:
-                raise StateConflict("Retained plan patch has missing or invalid original review or proposal; "
-                                    "preserve the journal for reconciliation") from exc
+            from .plan_revision import require_original_patch_approval
+            require_original_patch_approval(journal)
             validate_candidate_journal(self.store, rid, journal, lambda key: self.store.get(rid, key))
             if defer_activation:
                 if journal["phase"] != "prepared":

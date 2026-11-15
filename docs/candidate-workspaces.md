@@ -1444,3 +1444,11 @@ Git is not repeated. Final consumer/permit/cycle publication checks the frozen
 inputs in one transaction. Unknown authorization/preparation and unsupported
 subsequent refusal continuations remain blocked with their existing evidence and
 budgets. These source-bound fixture paths do not qualify a live native provider.
+
+Activated plan recovery distinguishes native metadata from historical JSON text.
+Native reentry requires the original approved review/proposal, the exact original
+source hash, and the completed private-Git handoff's full filesystem postimage.
+DocumentRef objects remain authoritative; recovery never inserts a synthetic
+`document` field or writes their bytes into a second execution source. Missing
+approval/proposal and any concurrent source change remain blocked. Historical
+text recovery retains its original document-preimage checks.

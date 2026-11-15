@@ -287,7 +287,10 @@ async def test_resume_after_plan_materialization_accepts_only_the_owned_document
     key = f"plan_revision/journal/{record.id}/{active['attempt']}"
     journal = store.get(rid, key)
     assert journal["phase"] == "activated" and journal["review"]["authority"]
-    assert (work / "docs/aa2/plan.md").read_text() == journal["plan"]["document"]
+    assert journal['output_protocol'] == 'workspace-files-v1' and journal['handoff_completed']
+    document = workflow.authority.document_text(journal['plan']['document_refs'][0])
+    assert (work / "docs/aa2/plan.md").read_text() == document
+    assert 'document' not in journal['plan']
     calls = (len(agent.calls), len(agent.views))
     budget = store.get(rid, "recovery/budgets/diagnosis/T3")
     if user_change:
