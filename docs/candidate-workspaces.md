@@ -1460,3 +1460,15 @@ history, execution contract and invocation-context normalization. This models an
 already completed historical operation; it grants no new JSON author call, task
 round or upstream approval. Verification drift still preserves the source and
 requires the existing evidence recovery gates.
+
+An initial-plan review that identifies an upstream research gap retains two
+different source bindings. Its independent review belongs to the sealed plan
+candidate, while the upstream correction permit belongs to the accepted
+integration baseline. Recovery verifies the original candidate, review invocation
+and unchanged integration preimage before granting or consuming that permit.
+Gate-reset interruption reconciliation reads the archived candidate binding;
+it neither reviews a substitute directory nor regenerates the plan.
+
+Source-free research still receives its initial independent review. A subsequent
+plan-gap obligation requires a separate research review, including any rejection
+and closure evidence; the initial approval cannot discharge that obligation.

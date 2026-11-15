@@ -273,10 +273,11 @@ async def test_engine_routes_research_gap_and_reviews_source_free_research_befor
         plans = 0
         research_calls = 0
         research_reviews = 0
+        initial_research_reviews = 0
         cache_interrupted = False
         resumed_permit = None
 
-        async def invoke(self, stage, context, schema, *args, **kwargs):
+        async def _respond(self, stage, context, schema, *args, **kwargs):
             if self.resumed_permit:
                 # Receipt reconciliation must precede even the first new call.
                 assert workflow.store.get(rid, self.resumed_permit)["phase"] == "completed"
@@ -289,6 +290,12 @@ async def test_engine_routes_research_gap_and_reviews_source_free_research_befor
                     assert self.research_reviews == 1 + int(reject_first_research_review) + int(restore_unreviewed_cache)
                     raise asyncio.CancelledError()
             if context.get("review_kind") == "research":
+                if args[2] == "research-review":
+                    # Native research now always has an initial independent
+                    # review. The recovery obligation still needs its own new
+                    # review, rejection/closure and interruption accounting.
+                    self.initial_research_reviews += 1
+                    return await super()._respond(stage, context, schema, *args, **kwargs)
                 self.research_reviews += 1
                 assert context["research"]["sources"] == []
                 if restore_unreviewed_cache and not self.cache_interrupted:
@@ -303,7 +310,7 @@ async def test_engine_routes_research_gap_and_reviews_source_free_research_befor
                 criterion = base.authority["findings"][0]["criterion_id"]
                 next(row for row in base.authority["coverage"] if row["criterion_id"] == criterion)["status"] = "unverified"
                 return schema.model_validate(evidence_review(context, base).model_dump())
-            return await super().invoke(stage, context, schema, *args, **kwargs)
+            return await super()._respond(stage, context, schema, *args, **kwargs)
 
     requirements = tmp_path / "requirements.txt"
     requirements.write_text("Implement addition")
@@ -343,6 +350,7 @@ async def test_engine_routes_research_gap_and_reviews_source_free_research_befor
     assert workflow.store.get(rid, "plan") is None
     assert workflow.store.get(rid, "authority/accepted/provider_research")
     assert agent.research_calls == 2 + int(reject_first_research_review)
+    assert agent.initial_research_reviews == 1
     assert agent.research_reviews == 1 + int(reject_first_research_review) + int(restore_unreviewed_cache)
     assert not PlanReviewRecovery(workflow).requires_research_review(rid)
     if committed_history:
@@ -374,6 +382,74 @@ async def test_checkpoint_only_upstream_change_during_review_cannot_acquire_new_
     with pytest.raises(StateConflict, match="inputs changed"):
         routed(workflow, rid, work, candidate, review)
     assert workflow.store.get(rid, "replanning/pending") is None
+
+
+@pytest.mark.parametrize("change", ["candidate_source", "integration_source", "invocation_identity",
+                                    "invocation_access", "candidate_consumer"])
+async def test_native_plan_gap_reentry_keeps_exact_review_source_before_authorization(tmp_path, monkeypatch, change):
+    import asyncio
+    from pathlib import Path
+
+    from test_decisions import ApprovingAgent
+    from test_workflow import engine
+
+    class Agent(ApprovingAgent):
+        async def _respond(self, stage, context, schema, *args, **kwargs):
+            if context.get("review_kind") == "plan":
+                base = authority_review(context, approved=False, summary="Research evidence is missing")
+                base.authority["findings"][0].update(kind="evidence_gap", owner="provider_research")
+                criterion = base.authority["findings"][0]["criterion_id"]
+                next(row for row in base.authority["coverage"] if row["criterion_id"] == criterion)["status"] = "unverified"
+                return schema.model_validate(evidence_review(context, base).model_dump())
+            return await super()._respond(stage, context, schema, *args, **kwargs)
+
+    project = tmp_path / "project"
+    project.mkdir()
+    requirements = tmp_path / "requirements.md"
+    requirements.write_text("Implement addition")
+    agent = Agent()
+    workflow = engine(project, agent)
+    grant = workflow._grant_replan
+    async def pause_before_grant(*args):
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(workflow, "_grant_replan", pause_before_grant)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(str(requirements))
+    monkeypatch.setattr(workflow, "_grant_replan", grant)
+    rid = workflow.store.current(unfinished=True)["id"]
+    pending = workflow.store.get(rid, "replanning/pending")
+    record = workflow.store.get(rid, PREFIX + digest(pending["reason"]))
+    native = record["native_source"]
+    source = Path(native["candidate"]["source"])
+    integration = Path(native["integration"])
+    assert source != integration
+    assert workflow.store.get(rid, "plan") is None
+    calls, origins = list(agent.calls), workflow.store.task_origin_state(rid)
+    changed_path, changed_row = None, None
+    if change.endswith("source"):
+        changed_path = source / "docs/aa2/plan.md" if change == "candidate_source" else integration / "user.txt"
+        changed_path.write_text("Preserve this concurrent user change")
+    else:
+        key = "candidate/plan" if change == "candidate_consumer" else "invocation/plan-review"
+        changed_row = workflow.store.get(rid, key)
+        if change == "candidate_consumer":
+            changed_row["metadata"]["summary"] = "Concurrent consumer replacement"
+        elif change == "invocation_identity":
+            changed_row["identity"] = digest("Another logical invocation")
+        else:
+            changed_row["workspace_access"] = digest("Another source access")
+        workflow.store.checkpoint(rid, key, changed_row)
+    with pytest.raises(StateConflict):
+        await workflow._grant_replan(rid, pending)
+    assert agent.calls == calls
+    assert workflow.store.task_origin_state(rid) == origins
+    assert workflow.store.get(rid, "replanning/pending") == pending
+    assert workflow.store.get(rid, "recovery/active") is None
+    assert workflow.store.get(rid, "plan") is None
+    if changed_path:
+        assert changed_path.read_text() == "Preserve this concurrent user change"
+    else:
+        assert workflow.store.get(rid, key) == changed_row
 
 
 @pytest.mark.parametrize("already_granted", [False, True])

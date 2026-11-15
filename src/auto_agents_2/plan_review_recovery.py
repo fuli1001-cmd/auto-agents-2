@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 from .check_production import validate_review as validate_production_review
@@ -12,7 +13,7 @@ from .models import EvidencePlanReview, parse_plan
 from .stage_responsibilities import GATES, validate_correction_request
 from .state_codec import checkpoint_query_db
 from .util import digest
-from .workspace import tree_hash
+from .workspace import git, tree_hash
 
 PREFIX = "recovery/plan-review-upstream/"
 REASON = "Upstream plan evidence gap "
@@ -42,6 +43,30 @@ class PlanReviewRecovery:
     def candidate_state(self, rid):
         return {name: digest(self.store.get(rid, name))
                 for name in ("plan", "candidate/plan", "invocation/plan", "provider-result/plan")}
+
+    def native_source(self, rid, work, candidate):
+        """Bind the actual initial-plan review source, separately from its baseline."""
+        pending = self.store.get(rid, "candidate/plan", {})
+        if pending.get("output_protocol") != "workspace-files-v1":
+            return None
+        from .candidate_workspace import CandidateRef, WorkspaceAccess
+        ref = CandidateRef.model_validate(pending["candidate"])
+        data = self.engine.authoring.candidates.record(ref)
+        invocation = self.store.get(rid, "invocation/plan-review", {})
+        access = WorkspaceAccess(mode="read_only", purpose="plan_review", candidate=ref, input_seal=ref.seal)
+        if (Path(ref.source) != work or ref.run != rid or pending.get("metadata") != candidate
+                or data["spec"] != pending["spec"] or data["spec"]["operation"] != "plan"
+                or data["spec"]["stage"] != "plan" or data["spec"]["purpose"] != "initial_plan"
+                or invocation.get("candidate_seal") != ref.seal
+                or invocation.get("workspace_access") != digest(access.model_dump())):
+            raise StateConflict("Upstream plan review lost its exact native candidate binding")
+        self.engine.authoring.candidates.verify_seal(ref, ref.seal)
+        integration = self.store.root / "worktrees" / rid / "integration"
+        if git(integration, "rev-parse", "HEAD") != pending["base"]:
+            raise StateConflict("Upstream plan review integration baseline changed")
+        return {"candidate": ref.model_dump(), "integration": str(integration),
+                "baseline": pending["base"], "integration_hash": tree_hash(integration),
+                "review_invocation_hash": digest(invocation)}
 
     def inspect(self, rid, work, raw, candidate):
         owner = self.owner(raw)
@@ -92,9 +117,11 @@ class PlanReviewRecovery:
                       if issue.get("scope") == "plan-review" and issue.get("status") in {"open", "stale"}}
         if set(issues) != unresolved:
             raise StateConflict("Other unresolved plan findings prevent a single-owner recovery")
+        native = self.native_source(rid, work, candidate)
         return {"owner": owner, "review_key": "authority/reviews/" + digest(raw),
                 "review_hash": digest(raw), "candidate_hash": digest(candidate), "source_hash": source,
-                "authority_sources": identity, "bindings": self.bindings(rid), "issues": sorted(issues)}
+                "authority_sources": identity, "bindings": self.bindings(rid), "issues": sorted(issues),
+                **({"native_source": native} if native is not None else {})}
 
     def prior_reentry(self, rid, work, history_key):
         generation = self.store.run(rid)["data"].get("replans", 0)
@@ -291,7 +318,8 @@ class PlanReviewRecovery:
             run=lambda run_id: {**run, "data": {**run["data"], "replans": generation}},
             authority_get=lambda run_id, name: self.store.authority_get(run_id, name)
                 if name == "authority/submitted-answers" else get(run_id, name))
-        reader = SimpleNamespace(store=view, config=self.engine.config, artifacts=self.engine.artifacts)
+        reader = SimpleNamespace(store=view, config=self.engine.config, artifacts=self.engine.artifacts,
+                                 authoring=self.engine.authoring)
         reader.authority = WorkflowAuthority(reader)
         reader.recovery_policy = RecoveryPolicy(reader)
         checked = PlanReviewRecovery(reader)._completion_permit(rid, pending, work)
@@ -327,7 +355,7 @@ class PlanReviewRecovery:
                 or request.get("action") != "provider_research" or request.get("owner") != "provider_research"
                 or request.get("permit_hash") != _permit_identity(permit)
                 or permit.get("action", {}).get("action") != "provider_research"
-                or permit.get("source_hash") != record["source_hash"]
+                or permit.get("source_hash") != record.get("native_source", {}).get("integration_hash", record["source_hash"])
                 or permit.get("phase") != "completed"
                 or permit.get("outcome") != {"status": "gate_reset", "stage": "provider_research"}
                 or permit.get("outcome_hash") != digest(permit["outcome"])):
@@ -397,7 +425,18 @@ class PlanReviewRecovery:
         candidate = proof.get("owned_candidate")
         if record.get("history_key") and self.prior_reentry(rid, work, record["history_key"]) != candidate:
             raise StateConflict("Legacy plan recovery changed its archived candidate")
-        checked = self.inspect(rid, work, proof.get("review", {}), candidate)
+        native = record.get("native_source")
+        if native is not None:
+            from .candidate_workspace import CandidateRef, source_identity_scope
+            ref = CandidateRef.model_validate(native["candidate"])
+            if (str(work) != native["integration"] or git(work, "rev-parse", "HEAD") != native["baseline"]
+                    or tree_hash(work) != native["integration_hash"]):
+                raise StateConflict("Upstream plan review integration preimage changed")
+            data = self.engine.authoring.candidates.record(ref)
+            with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+                checked = self.inspect(rid, Path(ref.source), proof.get("review", {}), candidate)
+        else:
+            checked = self.inspect(rid, work, proof.get("review", {}), candidate)
         if checked is None or any(record.get(name) != value for name, value in checked.items()):
             raise StateConflict("Upstream plan recovery review or source evidence changed")
         return {"plan_review_recovery": {"checkpoint": key, **record}, "review": proof["review"]}
