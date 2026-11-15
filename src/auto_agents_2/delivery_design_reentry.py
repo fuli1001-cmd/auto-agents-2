@@ -408,6 +408,17 @@ class DeliveryDesignReentry:
                                "before": before, "after": after})
         return result
 
+    def design_review_context(self, cursor, ref, metadata):
+        value = self.artifacts.json(cursor["input"])
+        context = {"specification": value["guards"]["clarify"], "design": metadata.model_dump(),
+            "delivery_design_transition": {"input_hash": cursor["input"]["hash"], "changes": self.changes(value),
+                "previous_design": value["guards"]["design"],
+                "previous_review": value["guards"]["design/review-receipt"]},
+            "instruction": "Review the COMPLETE architecture and prior commitments, including prose outside "
+                "technical_choices. Cover every change and old choice. Uncertainty cannot be approved. "
+                "This review cannot replace user product choices or human prototype approval."}
+        return context
+
     async def review_design(self, rid, key):
         """Normal independent design review, with additional transition coverage."""
         from .candidate_workspace import WorkspaceAccess, source_identity_scope
@@ -426,13 +437,7 @@ class DeliveryDesignReentry:
         if "docs/aa2/design.md" not in value["proposed_design_bundle"]["documents"]:
             raise StateConflict("Design cannot accept a document set missing its entry document")
         with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
-            context = {"specification": value["guards"]["clarify"], "design": metadata.model_dump(),
-                "delivery_design_transition": {"input_hash": cursor["input"]["hash"], "changes": catalog,
-                    "previous_design": value["guards"]["design"],
-                    "previous_review": value["guards"]["design/review-receipt"]},
-                "instruction": "Review the COMPLETE architecture and prior commitments, including prose outside "
-                    "technical_choices. Cover every change and old choice. Uncertainty cannot be approved. "
-                    "This review cannot replace user product choices or human prototype approval."}
+            context = self.design_review_context(cursor, ref, metadata)
             operation = key + "/design-review"
             access = WorkspaceAccess(mode="read_only", purpose="design_review", candidate=ref, input_seal=ref.seal)
             request = self.engine._design_review_context(ref, metadata, context)
@@ -481,7 +486,7 @@ class DeliveryDesignReentry:
             raise StateConflict("Rejected design review remains retained for scoped recovery")
         cursor = self.require_current(rid, key)
         operation = key + "/design-review"
-        invocation = self.store.get(rid, "invocation/" + operation)
+        invocation = self.require_design_invocation(rid, key, ref, metadata, review, cursor)
         authority = self.engine.authority.receipt(rid, review.model_dump())
         authority_key = "authority/reviews/" + digest(review.model_dump())
         if authority["operation"] != operation or authority.get("owned_candidate") != metadata.model_dump():
@@ -499,6 +504,7 @@ class DeliveryDesignReentry:
                         raise StateConflict("Design review artifact changed before acceptance")
                     require_design_source(self.candidates, current_ref, previous)
                     self.require_protection_evidence(db, rid, key, current_ref, previous)
+                    self.require_design_gate(db, rid, key, current_ref, after, metadata, review, invocation)
                     self.store._put(db, rid, "workspace-candidate/" + current_ref.id, after)
             return publish
         data = self.candidates.record(ref)
@@ -528,14 +534,36 @@ class DeliveryDesignReentry:
         receipt = self.artifacts.json(data["acceptance"])
         expected = AcceptanceReceipt(candidate=ref.id, seal=ref.seal, spec_hash=digest(data["spec"]),
             metadata=receipt["metadata"], gates=data["gates"], contracts=data["spec"]["contracts"]).model_dump()
-        gate = self.artifacts.json(data["gates"]["design_review"])
         if (data["status"] not in {"ACCEPTED", "COMMITTED", "INTEGRATED"} or receipt != expected
-                or self.artifacts.json(receipt["metadata"]) != metadata.model_dump()
-                or gate != {"version": 1, "candidate": ref.id, "seal": ref.seal, "kind": "design_review",
-                    "passed": True, "evidence": [invocation["artifact"]], "spec_hash": digest(data["spec"])}
-                or self.artifacts.json(invocation["artifact"]) != review.model_dump()):
-            raise StateConflict("Completed design acceptance differs from its exact review/metadata/gates")
+                or self.artifacts.json(receipt["metadata"]) != metadata.model_dump()):
+            raise StateConflict("Completed design acceptance differs from its exact metadata/gates")
+        self.require_design_gate(db, rid, key, ref, data, metadata, review, invocation)
         self.require_protection_evidence(db, rid, key, ref, data)
+
+    def require_design_invocation(self, rid, key, ref, metadata, review, cursor):
+        from .candidate_workspace import WorkspaceAccess, source_identity_scope
+        data = self.candidates.record(ref)
+        operation = key + "/design-review"
+        access = WorkspaceAccess(mode="read_only", purpose="design_review", candidate=ref, input_seal=ref.seal)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            context = self.design_review_context(cursor, ref, metadata)
+            request = self.engine._design_review_context(ref, metadata, context)
+            prepared, schema = self.engine._prepare_invocation_context("review", request, DesignReassessmentReview,
+                Path(ref.source), rid, operation, access)
+            invocation = self.invocation_receipt(rid, "review", operation, ref, access, prepared, schema)
+        if not invocation or invocation["result"] != review.model_dump():
+            raise StateConflict("Design acceptance lost the fully verified independent invocation")
+        return invocation
+
+    def require_design_gate(self, db, rid, key, ref, data, metadata, review, invocation):
+        cursor = self.store.checkpoint_get_db(db, rid, key)
+        if (self.require_design_invocation(rid, key, ref, metadata, review, cursor) != invocation
+                or self.store.checkpoint_get_db(db, rid, "invocation/" + key + "/design-review") != invocation):
+            raise StateConflict("Design review invocation changed before gate consumption")
+        gate = self.artifacts.json(data["gates"]["design_review"])
+        if gate != {"version": 1, "candidate": ref.id, "seal": ref.seal, "kind": "design_review",
+                    "passed": True, "evidence": [invocation["artifact"]], "spec_hash": digest(data["spec"])}:
+            raise StateConflict("Design gate does not bind this exact independent review evidence")
 
     def require_protection_evidence(self, db, rid, key, ref, data):
         from .authoring import protection_context

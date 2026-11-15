@@ -778,3 +778,71 @@ async def test_design_owner_native_transport_last_preparation_drift_has_no_spawn
         await workflow.start(run_id=rid)
     assert reached == [True] and workflow.store.run(rid)["data"]["replans"] == 47
     assert not list((workflow.store.root / "processes").glob("*.json"))
+
+
+@pytest.mark.parametrize("field", ["gate", "identity", "execution_provider", "workspace_access", "candidate_seal"])
+async def test_design_review_return_boundary_cannot_publish_unverified_afterimage(tmp_path, monkeypatch, field):
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    review = owner.review_design
+    retained = {}
+    async def after_review(*args):
+        result = await review(*args)
+        ref = result[0]
+        if field == "gate":
+            workflow.authoring.candidates.retain_gate(ref, "design_review", [workflow.artifacts.put(
+                {"approved": True, "summary": "Another observation"}, "counterexample")], passed=True)
+        else:
+            name = "invocation/" + key + "/design-review"
+            row = workflow.store.get(rid, name)
+            row[field] = "Preserve a post-review invocation replacement"
+            workflow.store.checkpoint(rid, name, row)
+            retained.update(name=name, row=row)
+        retained.update(candidate=workflow.authoring.candidates.record(ref), ref=ref, calls=list(calls))
+        return result
+    async def run_owner(run, **kwargs):
+        await owner.accept_design_candidate(run, key)
+    monkeypatch.setattr(owner, "review_design", after_review)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert calls == retained["calls"]
+    assert workflow.authoring.candidates.record(retained["ref"]) == retained["candidate"]
+    assert not retained["candidate"].get("acceptance")
+    if "name" in retained:
+        assert workflow.store.get(rid, retained["name"]) == retained["row"]
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+async def test_prechecked_protection_response_requires_its_artifact_before_reuse(tmp_path, monkeypatch, damage):
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    observation = workflow.authoring.protection_observation
+    retained = {}
+    async def interrupt(ref, request, **kwargs):
+        await observation(ref, request, **kwargs)
+        name = "invocation/candidate-protection/" + ref.id + "/" + ref.seal["hash"]
+        row = workflow.store.get(rid, name)
+        artifact = row["artifact"]
+        path = workflow.artifacts.root / artifact["hash"][:2] / artifact["hash"]
+        if damage == "missing":
+            path.unlink()
+        else:
+            path.write_text("Preserve corrupted protection bytes")
+        retained.update(ref=ref, name=name, row=row, calls=list(calls), artifact=path)
+        raise asyncio.CancelledError("Protection response durable; gate not published")
+    async def run_owner(run, **kwargs):
+        await owner.submit_design(run, key)
+    monkeypatch.setattr(workflow.authoring, "protection_observation", interrupt)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    candidate = workflow.authoring.candidates.record(retained["ref"])
+    assert candidate["status"] == "PRECHECKED" and not candidate.get("gates", {}).get("protection")
+    monkeypatch.setattr(workflow.authoring, "protection_observation", observation)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert calls == retained["calls"] and ("design", None) not in calls
+    assert workflow.authoring.candidates.record(retained["ref"]) == candidate
+    assert workflow.store.get(rid, retained["name"]) == retained["row"]
+    assert not retained["artifact"].exists() if damage == "missing" else retained["artifact"].read_text() == "Preserve corrupted protection bytes"

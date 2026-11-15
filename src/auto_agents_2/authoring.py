@@ -257,6 +257,13 @@ class EngineAuthorAgent:
         engine = self.engine
         candidates = engine.authoring.candidates
         data = candidates.record(ref)
+        if candidates.artifacts.json(ref.baseline).get("contracts", {}).get("delivery_design_reentry"):
+            try:
+                raw = candidates.artifacts.json(saved["artifact"])
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                raise StateConflict("Retained design protection artifact is missing or corrupt") from exc
+            if raw != saved.get("result"):
+                raise StateConflict("Retained design protection artifact differs from its response")
         operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
         access = WorkspaceAccess(mode="read_only", purpose="protection_review", candidate=ref, input_seal=ref.seal)
         with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
