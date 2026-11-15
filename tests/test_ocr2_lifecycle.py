@@ -1,6 +1,4 @@
 """Interrupted handoff, recovery and ownership regressions from OCR round two."""
-from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
-
 import asyncio
 import json
 import sqlite3
@@ -13,6 +11,7 @@ import pytest
 import test_recovery_contracts as contracts
 from authority_review_fixtures import authority_review, seed_original
 from evidence_test_fixtures import empty_contract, seed_requirements
+from plan_proposal_fixtures import EvidencePlanPatch, proposal_response
 from test_runtime import configured
 from test_workflow import CodingAgent, engine
 
@@ -29,6 +28,7 @@ from auto_agents_2.models import (
     PreviewSpec,
     ReviewResult,
     TaskSpec,
+    parse_plan,
 )
 from auto_agents_2.plan_revision import PlanPatch
 from auto_agents_2.providers import ProviderRouter
@@ -206,16 +206,16 @@ def test_plan_and_research_mutation_preserve_input_objects():
 @pytest.mark.parametrize("change", ["source", "head"])
 async def test_plan_patch_rejects_whole_operation_baseline_drift(tmp_path, monkeypatch, stage, change):
     class Agent(CodingAgent):
-        async def invoke(self, actual, context, schema, workspace, *args, **kw):
+        async def _respond(self, actual, context, schema, workspace, *args, **kw):
             if actual == stage:
                 if change == "source":
-                    (workspace / "concurrent.txt").write_text("user change")
+                    (work / "concurrent.txt").write_text("user change")
                 else:
-                    git(workspace, "-c", "user.name=fixture", "-c", "user.email=fixture@localhost",
+                    git(work, "-c", "user.name=fixture", "-c", "user.email=fixture@localhost",
                         "commit", "--allow-empty", "-qm", "concurrent commit")
             if schema in (PlanPatch, EvidencePlanPatch):
-                return proposal_response(contracts.patch_for(PlanResult.model_validate(context["plan"]), evidence_contract=empty_contract(context)), context, schema)
-            return await super().invoke(actual, context, schema, workspace, *args, **kw)
+                return proposal_response(contracts.patch_for(parse_plan(context["plan"]), evidence_contract=empty_contract(context)), context, schema)
+            return await super()._respond(actual, context, schema, workspace, *args, **kw)
     workflow = engine(tmp_path, Agent())
     rid = workflow.store.admit("fixture", {})["id"]
     base = workflow.workspaces.committed_baseline(rid, "main")
