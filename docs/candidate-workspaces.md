@@ -1518,9 +1518,9 @@ then submits the exact merged documents read-only. Normal protection review and
 independent design review bind their unique invocation, complete document set,
 old/new commitments, authority and source access. Candidate acceptance verifies
 those producers again in its transaction, including completed replay. These
-primitives do not publish a new global design approval. Git handoff, stage
-publication, plan impact, task continuity and fresh final delivery remain required
-before activating this production continuation.
+primitives require the separate Git handoff and stage-publication gates below.
+Plan activation, task continuity and fresh final delivery remain required before
+activating the complete production continuation.
 
 The design candidate's private commit uses the ordinary private index and fixed
 controller intent. Independent input and intent producers bind its complete
@@ -1553,8 +1553,8 @@ not activate the unfinished plan/task/final delivery continuation.
 The subsequent normal `plan_patch` permission/start is independently recorded
 against that publication. Its real decision and start producers explain only
 their exact ledger afterimages; they neither reopen the completed design permit
-nor grant a task writer. Plan authoring, impact review and activation still need
-their remaining integration.
+nor grant a task writer. The bounded authoring and impact-review paths below
+consume these producers; plan activation remains a separate gate.
 
 The bounded design-plan proposal path now uses `DesignPlanMetadata` and explicit
 v3 materialization. It covers every frozen old task/global contract with exact
@@ -1566,8 +1566,7 @@ normalized request/schema. Proposal/materialization publication rechecks the ful
 owner, source, authority, protection and cumulative budget state transactionally;
 returned native evidence remains retained when publication is refused. Cached
 consumption also requires the exact real author-derived sealed candidate.
-Independent impact review, controller impact closure, activation and task/final
-continuation remain required. Typed metadata-correction and completed-environment
+Typed metadata-correction and completed-environment
 reconciliation still need their specific continuation coverage and fail closed.
 
 The independent design-plan review uses the normal admission, timing and contract
@@ -1578,5 +1577,25 @@ completed review never reissues a missing response. Rejected verdicts retain
 their admission reason and produce no accepted controller impact. Approved input
 unions structural, check-production, reviewed semantic and actual input/scope
 changes, then closes both dependency graphs. Noncanonical/unknown inputs require
-recheck; descendant inspection does not grant repair. Plan acceptance, activation
-and explicit design-to-plan task continuity remain separate unfinished gates.
+recheck; descendant inspection does not grant repair. Plan activation and explicit
+design-to-plan task continuity remain separate unfinished gates.
+
+Plan acceptance now uses the actual reviewed candidate and the normal candidate
+gate/acceptance contracts. An independent immutable producer binds the original
+precheck and its protection classification in the same transaction. A required
+protection review retains its exact request, invocation, authority and response
+object. Reentry validates that chain before selecting a protection branch,
+consuming a response, dispatching a review or authorizing execution. Missing
+evidence cannot become a new review call. The execution publication, completed
+acceptance and private Git path validate the same original producers; changing
+the mutable precheck cannot remove a protection obligation.
+
+The private plan commit uses the existing private index and fixed Git intent,
+with the complete immutable baseline and original plan-input commit as anchors.
+Completed consumption checks the actual plan-review gate, source membership,
+raw commit and private ref. A known commit/ref before database publication is
+reconciled read-only. Offline fault tests cover that interruption, coherent
+tree/message/date replacement, protected-response loss and precheck downgrades,
+while preserving the shared HEAD/index and cumulative task budgets. These gates
+do not activate the global plan, discharge task continuity or qualify a native
+provider; the complete design-to-plan-to-final delivery path remains unfinished.

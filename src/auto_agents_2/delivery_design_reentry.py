@@ -607,22 +607,22 @@ class DeliveryDesignReentry:
                     "passed": True, "evidence": [invocation["artifact"]], "spec_hash": digest(data["spec"])}:
             raise StateConflict("Design gate does not bind this exact independent review evidence")
 
-    def require_protection_evidence(self, db, rid, key, ref, data):
+    def require_protection_evidence(self, db, rid, key, ref, data, *, context=None):
         from .authoring import protection_context
         from .candidate_workspace import source_identity_scope
         precheck = self.artifacts.json(data["precheck"])
         if precheck["protected_paths"]:
             cursor = self.store.checkpoint_get_db(db, rid, key)
-            request = protection_context(ref, self.protection_context(cursor),
+            request = protection_context(ref, self.protection_context(cursor) if context is None else context,
                 self.candidates.verify_seal(ref, ref.seal), data["precheck"])
             operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
             saved = self.store.checkpoint_get_db(db, rid, "invocation/" + operation)
-            proof = self.artifacts.json(data["gates"]["protection"])
+            proof = self.require_publication_artifact(data["gates"]["protection"])
             if (not saved or data.get("protection_observation") != data["gates"]["protection"]
                     or data.get("protection_request") != digest(request)
                     or proof != {"version": 1, "candidate": ref.id, "seal": ref.seal,
                         "request": digest(request), "operation": operation, "invocation": saved, "approved": True}
-                    or self.artifacts.json(saved["artifact"]) != saved["result"]):
+                    or self.require_publication_artifact(saved["artifact"]) != saved["result"]):
                 raise StateConflict("Completed design acceptance lost its actual protection producer")
             with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
                 authority = self.engine.authoring.agent.require_protection_invocation(ref, request, ReviewResult, saved)
@@ -770,6 +770,143 @@ class DeliveryDesignReentry:
         frozen = self.artifacts.json(self.store.get(rid, key)["input"])
         parent = self.candidates.record(CandidateRef.model_validate(frozen["pending"]["parent"]))
         return [frozen["journal"]["incoming"], parent["commit"]]
+
+    async def commit_plan_candidate(self, rid, key):
+        """Ordinary private-index Git acceptance, without global plan activation."""
+        from .candidate_workspace import directory_identity
+        from .workspace import CandidateGit
+        ref, metadata, acceptance, approved = await self.accept_plan_metadata(rid, key)
+        review = approved["review"]
+        cursor = self.require_current(rid, key)
+        operation = approved["authority"]["operation"]
+        invocation = approved["invocation"]
+        authority = approved["authority"]
+        git_key = key + "/plan-git"
+        controller = CandidateGit(self.engine.project, Path(ref.source),
+            self.store.root / "candidate-control" / rid / ref.id)
+        message = "aa2: accepted design-impact plan amendment"
+        repository = {"path": str(controller.git_dir), "identity": directory_identity(controller.git_dir)}
+        control = {"path": str(controller.control), "identity": directory_identity(controller.control),
+                   "index": str(controller.index)}
+        def require_inputs(db):
+            if (self.require_current_db(db, rid, key) != cursor
+                    or self.store.checkpoint_get_db(db, rid, "invocation/" + operation) != invocation
+                    or self.store.checkpoint_get_db(db, rid, "authority/reviews/" + digest(review)) != authority
+                    or repository["identity"] != directory_identity(controller.git_dir)
+                    or control["identity"] != directory_identity(controller.control)):
+                raise StateConflict("Plan private commit lost its exact owner/repository/review")
+            data = self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id)
+            self.require_plan_acceptance(db, rid, key, ref, data, approved)
+            return data
+        original = self.store.get(rid, git_key)
+        if original is None:
+            before = self.candidates.record(ref)
+            if before["status"] != "ACCEPTED" or before.get("commit_intent") or before.get("commit"):
+                raise StateConflict("Plan commit cannot invent a journal for an existing Git result")
+            frozen = {"version": 1, "input": cursor["input"], "before": before,
+                "repository": repository, "control": control, "message": message,
+                "invocation": invocation, "authority": authority}
+            input_ref = self.artifacts.put(frozen, "delivery_design_plan_git_input")
+        else:
+            input_ref = self.store.get(rid, key + "/plan-git-input")
+            frozen = self.artifacts.json(input_ref)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            before = require_inputs(db)
+            if self.store.checkpoint_get_db(db, rid, git_key) != original:
+                raise StateConflict("Plan Git reservation changed before publication")
+            if original is None:
+                if before != frozen["before"]:
+                    raise StateConflict("Plan Git input changed after artifact capture")
+                if self.store.checkpoint_get_db(db, rid, key + "/plan-git-input") is not None:
+                    raise StateConflict("Plan commit lost its original reserved journal")
+                record = {"version": 1, "phase": "reserved", "input": input_ref}
+                self.store._put(db, rid, key + "/plan-git-input", input_ref)
+                self.store._put(db, rid, git_key, record)
+        def expected(db, journal):
+            if (journal.get("input") != input_ref or self.store.checkpoint_get_db(db, rid, key + "/plan-git-input") != input_ref
+                    or self.artifacts.json(input_ref) != frozen or frozen.get("input") != cursor["input"]
+                    or frozen.get("repository") != repository or frozen.get("control") != control
+                    or frozen.get("message") != message or frozen.get("invocation") != invocation
+                    or frozen.get("authority") != authority):
+                raise StateConflict("Plan Git journal changed its immutable accepted input")
+            data = deepcopy(frozen["before"])
+            if journal == {"version": 1, "phase": "reserved", "input": input_ref}:
+                return data
+            if journal.get("phase") not in {"intent", "committed"}:
+                raise StateConflict("Plan Git outcome is unknown; preserve it without replay")
+            producer = self.store.checkpoint_get_db(db, rid, key + "/plan-git-intent")
+            intent = journal.get("intent")
+            if (journal.get("intent_receipt") != producer or self.artifacts.json(producer) != {
+                    "version": 1, "input": input_ref, "intent": intent}
+                    or set(intent) != {"version", "seal", "acceptance", "tree", "parents", "message", "date", "ref", "before"}
+                    or intent["version"] != 1 or intent["seal"] != ref.seal or intent["acceptance"] != acceptance
+                    or intent["parents"] != [data["baseline"]["commit"]]
+                    or intent["message"] != message + "\n" or intent["before"] != ""
+                    or intent["ref"] != f"refs/aa2/{rid}/candidates/{ref.id}"):
+                raise StateConflict("Plan Git fixed intent lost its exact source/parents/producer")
+            shape = {"version": 1, "phase": journal["phase"], "input": input_ref,
+                     "intent": intent, "intent_receipt": producer}
+            data["commit_intent"] = intent
+            controller.require_tree(intent["tree"], data["baseline"], self.candidates.verify_seal(ref, ref.seal), self.artifacts)
+            controller.require_checkout_bytes(intent["tree"], self.candidates.verify_seal(ref, ref.seal))
+            if journal["phase"] == "committed":
+                commit = journal.get("commit")
+                shape["commit"] = commit
+                controller.require_commit(intent, commit)
+                if controller.run("for-each-ref", "--format=%(objectname)", intent["ref"]).decode().strip() != commit:
+                    raise StateConflict("Plan private ref differs from its completed commit")
+                data.update(status="COMMITTED", commit=commit)
+            if journal != shape:
+                raise StateConflict("Plan Git journal has an unrelated postimage")
+            return data
+        def publish(current_ref, after):
+            original = self.store.get(rid, git_key)
+            receipt = (self.artifacts.put({"version": 1, "input": input_ref, "intent": after.get("commit_intent")},
+                       "candidate_commit_intent") if original["phase"] == "reserved" else None)
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if (current_ref != ref or self.store.checkpoint_get_db(db, rid, git_key) != original
+                        or require_inputs(db) != expected(db, original)):
+                    raise StateConflict("Plan Git candidate or journal changed before publication")
+                if original["phase"] == "reserved":
+                    intent = after.get("commit_intent")
+                    if self.store.checkpoint_get_db(db, rid, key + "/plan-git-intent") is not None:
+                        raise StateConflict("Plan Git already has a fixed intent")
+                    self.store._put(db, rid, key + "/plan-git-intent", receipt)
+                    updated = {**original, "phase": "intent", "intent": intent, "intent_receipt": receipt}
+                elif original["phase"] == "intent":
+                    updated = {**original, "phase": "committed", "commit": after.get("commit")}
+                else:
+                    raise StateConflict("Completed design Git publication cannot be replaced")
+                if after != expected(db, updated):
+                    raise StateConflict("Plan Git attempted an unrelated candidate afterimage")
+                self.store._put(db, rid, git_key, updated)
+                self.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+        def before_git(current_ref, data, *args):
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                journal = self.store.checkpoint_get_db(db, rid, git_key)
+                if current_ref != ref or require_inputs(db) != data or data != expected(db, journal):
+                    raise StateConflict("Plan source or intent changed before private Git")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            record = self.store.checkpoint_get_db(db, rid, git_key)
+            data = require_inputs(db)
+            if data != expected(db, record):
+                raise StateConflict("Plan Git candidate changed from its owned journal")
+            if record["phase"] == "committed":
+                return ref, metadata, acceptance, record["commit"], review
+        if record["phase"] == "intent":
+            # A known ref/object proves Git finished before Store publication.
+            commit = controller.run("for-each-ref", "--format=%(objectname)", record["intent"]["ref"]).decode().strip()
+            if commit:
+                controller.require_commit(record["intent"], commit)
+                publish(ref, {**data, "status": "COMMITTED", "commit": commit})
+                return ref, metadata, acceptance, commit, review
+        commit = self.engine.workspaces.accept_candidate(self.candidates, ref, acceptance, message,
+            publication=publish, before_tree=before_git, before_commit=before_git)
+        return ref, metadata, acceptance, commit, review
 
     def require_handoff_scene(self, rid, value, work):
         """Admit only this design's exact fixed FF postimage, never new lineage."""
@@ -1309,6 +1446,140 @@ class DeliveryDesignReentry:
             self.store._put(db, rid, key + "/plan-review", pointer)
         return record
 
+    def require_plan_review(self, db, rid, key, record):
+        """Consume an approved independent review without accepting a proposal."""
+        from .plan_candidates import PlanCandidates
+        from .plan_proposals import DesignPlanReview, validate_design_impact
+        pointer = self.store.checkpoint_get_db(db, rid, key + "/plan-review")
+        if not pointer or self.artifacts.json(pointer) != record or record.get("phase") != "reviewed":
+            raise StateConflict("Plan acceptance requires its exact approved review consumer")
+        review = DesignPlanReview.model_validate(record["review"])
+        if not review.approved or record.get("admission_error") or record.get("controller_impact") is None:
+            raise StateConflict("Rejected or unresolved plan review cannot advance acceptance")
+        if record["controller_impact"]["unassigned_repair_obligations"]:
+            raise StateConflict("Global repair obligations need exact task/owner resolution before activation")
+        operation = record["authority"]["operation"]
+        identity = operation.removeprefix("recovery/patch-review/")
+        pending = self.store.checkpoint_get_db(db, rid, PlanCandidates.key(identity))
+        require_plan_review_materials(db, self.engine, rid, pending, record["context"])
+        self.require_publication_artifact(record["invocation"]["artifact"], record["review"])
+        if (self.store.checkpoint_get_db(db, rid, "invocation/" + operation) != record["invocation"]
+                or self.store.checkpoint_get_db(db, rid, "authority/reviews/" + digest(record["review"])) != record["authority"]):
+            raise StateConflict("Plan acceptance review invocation/authority changed")
+        validate_design_impact(review, pending["context"])
+        ref = CandidateRef.model_validate(record["candidate"])
+        if pending["candidate"] != ref.model_dump():
+            raise StateConflict("Plan acceptance changed the actual reviewed candidate")
+        return ref, pending
+
+    async def accept_plan_metadata(self, rid, key):
+        """Normal source-bound plan gate and acceptance; no activation yet."""
+        from .candidate_workspace import AcceptanceReceipt, source_identity_scope
+        from .models import parse_plan
+        record = await self.review_plan_proposal(rid, key)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            ref, pending = self.require_plan_review(db, rid, key, record)
+        plan = parse_plan(record["plan"])
+        data = self.candidates.record(ref)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            self.engine.authority.acceptance(rid, "plan", plan.model_dump(), record["review"])
+        def publish(previous):
+            def persist(current_ref, after, receipt):
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    actual, _ = self.require_plan_review(db, rid, key, record)
+                    if (actual != current_ref or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != previous):
+                        raise StateConflict("Plan source changed before normal gate/acceptance publication")
+                    gate = self.artifacts.json(after["gates"]["plan_review"])
+                    if gate != {"version": 1, "candidate": ref.id, "seal": ref.seal, "kind": "plan_review",
+                                "passed": True, "evidence": [record["invocation"]["artifact"]], "spec_hash": digest(after["spec"])}:
+                        raise StateConflict("Plan gate must bind this exact independent full impact review")
+                    self.require_plan_gates(db, rid, key, current_ref, after, record)
+                    self.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+            return persist
+        if not data.get("acceptance") and not data.get("gates", {}).get("plan_review"):
+            self.candidates.retain_gate(ref, "plan_review", [record["invocation"]["artifact"]], passed=True,
+                                        publication=publish(data))
+            data = self.candidates.record(ref)
+        acceptance = self.candidates.accept(ref, plan.model_dump(), publication=publish(data))
+        current = self.candidates.record(ref)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.require_plan_review(db, rid, key, record)
+            if self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != current:
+                raise StateConflict("Accepted plan candidate changed before consumer return")
+            self.require_plan_acceptance(db, rid, key, ref, current, record)
+            receipt = AcceptanceReceipt.model_validate(self.artifacts.json(acceptance))
+            if (receipt.candidate != ref.id or receipt.seal != ref.seal or receipt.spec_hash != digest(current["spec"])
+                    or receipt.gates != current["gates"] or receipt.contracts != current["spec"]["contracts"]
+                    or self.artifacts.json(receipt.metadata) != record["plan"]):
+                raise StateConflict("Plan acceptance changed its exact metadata/source/gates")
+        return ref, plan, acceptance, record
+
+    def require_plan_gates(self, db, rid, key, ref, data, record):
+        """Consume the original baseline and actual review producers, never new claims."""
+        _, pending = self.require_plan_review(db, rid, key, record)
+        self.require_plan_precheck(db, rid, key, ref, data, pending)
+        gate = self.require_publication_artifact(data["gates"]["plan_review"])
+        if gate != {"version": 1, "candidate": ref.id, "seal": ref.seal, "kind": "plan_review",
+                    "passed": True, "evidence": [record["invocation"]["artifact"]], "spec_hash": digest(data["spec"])}:
+            raise StateConflict("Plan gate lost its original independent review evidence")
+        self.require_plan_protection(db, rid, key, ref, data, pending)
+
+    def require_plan_precheck(self, db, rid, key, ref, data, pending):
+        """Original classification is required before choosing a protection branch."""
+        baseline = self.require_publication_artifact(ref.baseline)
+        transition = self.require_publication_artifact(
+            self.store.checkpoint_get_db(db, rid, key + "/plan-input"))
+        if (data.get("baseline") != baseline or baseline.get("commit") != transition["commit"]
+                or pending["base_commit"] != transition["commit"]):
+            raise StateConflict("Plan baseline differs from its immutable original input")
+        precheck = self.require_publication_artifact(
+            self.store.checkpoint_get_db(db, rid, key + "/plan-precheck-input"))
+        if (precheck.get("candidate") != ref.model_dump() or precheck.get("input") != transition["binding"]
+                or precheck.get("precheck") != data.get("precheck")
+                or self.require_publication_artifact(data["precheck"]) != precheck.get("result")):
+            raise StateConflict("Plan precheck differs from its original controller producer")
+        return precheck["result"]
+
+    def require_plan_protection(self, db, rid, key, ref, data, pending):
+        precheck = self.require_plan_precheck(db, rid, key, ref, data, pending)
+        self.require_protection_evidence(db, rid, key, ref, data, context=pending["context"])
+        pointer = self.store.checkpoint_get_db(db, rid, key + "/plan-protection-input")
+        if precheck["protected_paths"] or pointer is not None:
+            chain = self.require_publication_artifact(pointer)
+            proof = self.artifacts.json(data["gates"]["protection"])
+            if (chain.get("candidate") != ref.model_dump() or chain.get("proof") != proof
+                    or chain.get("precheck") != data["precheck"]
+                    or self.store.checkpoint_get_db(db, rid, "invocation/" + proof["operation"]) != chain["invocation"]
+                    or self.store.checkpoint_get_db(db, rid, "authority/reviews/" + digest(proof["invocation"]["result"])) != chain["authority"]):
+                raise StateConflict("Plan protection differs from its immutable actual producer")
+
+    def require_plan_acceptance(self, db, rid, key, ref, data, record):
+        from .candidate_workspace import AcceptanceReceipt
+        actual, _ = self.require_plan_review(db, rid, key, record)
+        if actual != ref or data.get("status") not in {"ACCEPTED", "COMMITTED", "INTEGRATED"}:
+            raise StateConflict("Plan commit requires its exact reviewed accepted candidate")
+        self.require_plan_gates(db, rid, key, ref, data, record)
+        receipt = AcceptanceReceipt.model_validate(self.artifacts.json(data["acceptance"]))
+        gate = self.artifacts.json(data["gates"]["plan_review"])
+        if (receipt.candidate != ref.id or receipt.seal != ref.seal or receipt.spec_hash != digest(data["spec"])
+                or receipt.gates != data["gates"] or receipt.contracts != data["spec"]["contracts"]
+                or self.artifacts.json(receipt.metadata) != record["plan"]
+                or gate != {"version": 1, "candidate": ref.id, "seal": ref.seal, "kind": "plan_review", "passed": True,
+                            "evidence": [record["invocation"]["artifact"]], "spec_hash": digest(data["spec"])}):
+            raise StateConflict("Plan acceptance lost its complete metadata or exact review gate")
+        precheck = self.artifacts.json(data["precheck"])
+        if precheck["seal"] != ref.seal:
+            raise StateConflict("Plan acceptance precheck belongs to another source")
+        for pointer in data["gates"].values():
+            value = self.artifacts.json(pointer)
+            if value.get("seal") != ref.seal:
+                raise StateConflict("Plan acceptance gate changed its sealed source")
+            for child in value.get("evidence", []):
+                self.artifacts.bytes(child)
+
     def require_publication_artifact(self, pointer, expected=None):
         try:
             value = self.artifacts.json(pointer)
@@ -1531,7 +1802,7 @@ def require_plan_dispatch(stage, work, rid, operation, access, *, context=None, 
         return
     selected = _plan_dispatch.get()
     if selected is None:
-        if stage == "plan" and access and access.candidate:
+        if access and access.candidate and (stage == "plan" or stage == "review" and access.purpose == "protection_review"):
             # An immutable typed candidate cannot silently become ordinary plan
             # authoring by losing a mutable marker or the orchestration scope.
             from .candidate_workspace import CandidateWorkspace
@@ -1547,6 +1818,28 @@ def require_plan_dispatch(stage, work, rid, operation, access, *, context=None, 
         if rid != run:
             raise StateConflict("Design plan material/author dispatch belongs to another run")
         if stage == "material_probe":
+            return
+        if stage == "review" and access and access.purpose == "protection_review":
+            from .authoring import protection_context
+            from .candidate_workspace import WorkspaceAccess, source_identity_scope
+            ref = CandidateRef.model_validate(pending["candidate"])
+            data = engine.authoring.candidates.record(ref)
+            service = DeliveryDesignReentry(engine)
+            require_plan_author_receipts(db, engine, run, pending, proposal=pending["proposal"])
+            service.require_plan_precheck(db, run, key, ref, data, pending)
+            if engine.store.checkpoint_get_db(db, run, key + "/plan-protection-input") is not None:
+                service.require_plan_protection(db, run, key, ref, data, pending)
+            op = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
+            expected_access = WorkspaceAccess(mode="read_only", purpose="protection_review", candidate=ref, input_seal=ref.seal)
+            request = protection_context(ref, pending["context"], engine.authoring.candidates.verify_seal(ref, ref.seal), data["precheck"])
+            if (str(work) != ref.source or operation != op or access != expected_access
+                    or data["status"] != "PRECHECKED" or data.get("protection_request") != digest(request)):
+                raise StateConflict("Plan protection dispatch lost its exact readonly operation/precheck/source")
+            with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+                prepared, expected_schema = engine._prepare_invocation_context(
+                    "review", request, ReviewResult, Path(ref.source), run, op, expected_access)
+            if context != prepared or schema is None or schema.model_json_schema() != expected_schema.model_json_schema():
+                raise StateConflict("Plan protection dispatch changed its exact normalized request/schema")
             return
         if (rid != run or stage != "plan" or not access or access.mode != "candidate_write"
                 or operation != pending["spec"]["operation"] + "/workspace/" + str(pending["spec"]["generation"])):
@@ -1663,6 +1956,117 @@ def plan_materialization_publication(engine, rid, pending, proposal, key, previo
             raise StateConflict("Design plan materialization lost its exact source/author/previous receipt")
         return {}
     return publish
+
+
+@contextmanager
+def plan_protection_scope(authoring, ref):
+    baseline = authoring.candidates.artifacts.json(ref.baseline)
+    if not baseline.get("contracts", {}).get("delivery_plan_reentry"):
+        yield
+        return
+    engine = authoring.agent.engine
+    operation = authoring.candidates.record(ref)["spec"]["operation"]
+    pending = engine.store.get(ref.run, "candidate/plan-amendment/" + operation.removeprefix("recovery/patch/"))
+    with plan_author_scope(engine, ref.run, pending):
+        yield
+
+
+def plan_execution_publication(authoring, ref):
+    """Check before branch selection and again in the execution authorization CAS."""
+    baseline = authoring.candidates.artifacts.json(ref.baseline)
+    key = baseline.get("contracts", {}).get("delivery_plan_reentry")
+    if not key:
+        return None
+    engine = authoring.agent.engine
+    service = DeliveryDesignReentry(engine)
+    def current(db):
+        data = engine.store.checkpoint_get_db(db, ref.run, "workspace-candidate/" + ref.id)
+        operation = data["spec"]["operation"]
+        pending = engine.store.checkpoint_get_db(db, ref.run,
+            "candidate/plan-amendment/" + operation.removeprefix("recovery/patch/"))
+        actual, _ = _require_plan_pending(db, engine, ref.run, pending)
+        if actual != key:
+            raise StateConflict("Plan protection changed its immutable source owner")
+        require_plan_author_receipts(db, engine, ref.run, pending, proposal=pending["proposal"])
+        service.require_plan_precheck(db, ref.run, key, ref, data, pending)
+        if engine.store.checkpoint_get_db(db, ref.run, key + "/plan-protection-input") is not None:
+            service.require_plan_protection(db, ref.run, key, ref, data, pending)
+        return data, pending
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        before, _ = current(db)
+    def publish(actual, after, receipt):
+        with engine.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous, pending = current(db)
+            service.require_plan_protection(db, ref.run, key, ref, previous, pending)
+            protected = service.artifacts.json(previous["precheck"])["protected_paths"]
+            if (actual != ref or previous != before
+                    or after != {**before, "status": "EXECUTION_AUTHORIZED", "execution_gate": receipt}
+                    or protected and receipt != before["gates"]["protection"]
+                    or not protected and service.require_publication_artifact(receipt) != {
+                        "version": 1, "candidate": ref.id, "seal": ref.seal,
+                        "kind": "no_protected_delta", "precheck": before["precheck"]}):
+                raise StateConflict("Plan execution authorization changed its exact protected preimage")
+            engine.store._put(db, ref.run, "workspace-candidate/" + ref.id, after)
+    return publish
+
+
+def plan_precheck_publication(engine, rid, pending, before):
+    """Freeze the controller's original protection classification atomically."""
+    def publish(ref, after, receipt):
+        service = DeliveryDesignReentry(engine)
+        result = service.require_publication_artifact(receipt)
+        record = {"version": 1, "candidate": ref.model_dump(),
+                  "input": pending["context"]["delivery_design_transition"]["binding"],
+                  "precheck": receipt, "result": result}
+        pointer = engine.artifacts.put(record, "delivery_design_plan_precheck")
+        with engine.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            key, _ = _require_plan_pending(db, engine, rid, pending)
+            require_plan_author_receipts(db, engine, rid, pending, proposal=pending["proposal"])
+            if (engine.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != before
+                    or after != {**before, "status": "PRECHECKED", "precheck": receipt}
+                    or result.get("candidate") != ref.id or result.get("seal") != ref.seal
+                    or result.get("spec") != digest(before["spec"])
+                    or service.require_publication_artifact(pointer) != record
+                    or service.require_publication_artifact(receipt) != result
+                    or engine.store.checkpoint_get_db(db, rid, key + "/plan-precheck-input") is not None):
+                raise StateConflict("Plan precheck changed before its original producer publication")
+            engine.store._put(db, rid, key + "/plan-precheck-input", pointer)
+            engine.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+    return publish
+
+
+def publish_plan_protection(authoring, ref, previous, updated, request):
+    """Archive the actual protection producer in the transaction publishing its gate."""
+    engine = authoring.agent.engine
+    service = DeliveryDesignReentry(engine)
+    key = previous["spec"]["contracts"]["delivery_plan_reentry"]
+    operation = previous["spec"]["operation"]
+    reservation = "candidate/plan-amendment/" + operation.removeprefix("recovery/patch/")
+    proof = service.require_publication_artifact(updated["protection_observation"])
+    saved = engine.store.get(ref.run, "invocation/" + proof["operation"])
+    authority = authoring.agent.require_protection_invocation(ref, request, ReviewResult, saved)
+    snapshot = {"version": 1, "candidate": ref.model_dump(), "precheck": previous["precheck"],
+                "request": request, "proof": proof, "invocation": saved, "authority": authority}
+    pointer = engine.artifacts.put(snapshot, "delivery_design_plan_protection")
+    with engine.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        pending = engine.store.checkpoint_get_db(db, ref.run, reservation)
+        require_plan_author_receipts(db, engine, ref.run, pending, proposal=pending["proposal"])
+        if (engine.store.checkpoint_get_db(db, ref.run, "workspace-candidate/" + ref.id) != previous
+                or engine.store.checkpoint_get_db(db, ref.run, "invocation/" + proof["operation"]) != saved
+                or engine.store.checkpoint_get_db(db, ref.run, "authority/reviews/" + digest(saved["result"])) != authority
+                or proof["invocation"] != saved or proof["request"] != digest(request)
+                or service.require_publication_artifact(saved["artifact"]) != saved["result"]
+                or service.require_publication_artifact(pointer) != snapshot):
+            raise StateConflict("Plan protection producer changed before gate publication")
+        existing = engine.store.checkpoint_get_db(db, ref.run, key + "/plan-protection-input")
+        if existing not in (None, pointer):
+            raise StateConflict("Plan protection cannot replace its original producer")
+        engine.store._put(db, ref.run, key + "/plan-protection-input", pointer)
+        engine.store._put(db, ref.run, "workspace-candidate/" + ref.id, updated)
 
 
 def publish_plan_review_binding(engine, rid, previous, updated, context):

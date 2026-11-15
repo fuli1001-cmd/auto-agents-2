@@ -1543,9 +1543,14 @@ async def test_normal_plan_start_is_atomic_and_reuses_only_its_permission(tmp_pa
         await workflow.start(run_id=rid)
 
 
-async def design_plan_author_fixture(tmp_path, monkeypatch):
+async def design_plan_author_fixture(tmp_path, monkeypatch, *, protected=False):
     from auto_agents_2.plan_proposals import DesignPlanMetadata
     workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    if protected:
+        from auto_agents_2 import workspace
+        original = workspace.protected_change_path
+        monkeypatch.setattr(workspace, "protected_change_path",
+            lambda path: path == "docs/aa2/plan.md" or original(path))
     rid = value["rid"]
     invoke = workflow.agent.invoke
     writes = []
@@ -1556,7 +1561,7 @@ async def design_plan_author_fixture(tmp_path, monkeypatch):
             transition = context["delivery_design_transition"]
             document = work / "docs/aa2/plan.md"
             before = document.read_bytes()
-            document.write_bytes(before)  # Real author write; no fake legacy proposal/apply.
+            document.write_bytes(before + (b"\n<!-- reviewed plan note -->\n" if protected else b""))
             writer = workflow.authoring.candidates.record(access.candidate)["writer"]
             workflow.store.checkpoint(rid, "candidate-cleanup/" + writer["attempt"], {
                 "version": 1, "status": "cleaned", "attempt": writer["attempt"],
@@ -1773,11 +1778,11 @@ async def test_cached_design_plan_replacement_after_proposal_before_materializat
     assert workflow.store.get(rid, "delivery/journal") == value["journal"]
 
 
-async def design_plan_review_fixture(tmp_path, monkeypatch, *, approved=True):
+async def design_plan_review_fixture(tmp_path, monkeypatch, *, approved=True, protected=False):
     from evidence_test_fixtures import evidence_review
 
     from auto_agents_2.plan_proposals import DesignPlanReview
-    workflow, value, owner, calls, writes = await design_plan_author_fixture(tmp_path, monkeypatch)
+    workflow, value, owner, calls, writes = await design_plan_author_fixture(tmp_path, monkeypatch, protected=protected)
     invoke = workflow.agent.invoke
     reviews = []
     async def independent(stage, context, schema, work, run, operation, fresh=False, *, access=None):
@@ -2010,3 +2015,445 @@ async def test_rejected_design_plan_impact_is_durable_and_does_not_select_accept
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(run_id=rid)
     assert len(results) == 1
+
+
+async def test_design_plan_accepts_actual_reviewed_candidate_before_activation(tmp_path, monkeypatch):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    results = []
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        before_plan = workflow.store.get(rid, "plan")
+        before_rounds = workflow.store.task_origin_state(rid)
+        first = await owner.accept_plan_metadata(run, key)
+        results.append(first)
+        assert await owner.accept_plan_metadata(run, key) == first
+        ref, candidate, acceptance, record = first
+        data = workflow.authoring.candidates.record(ref)
+        assert data["status"] == "ACCEPTED" and data["acceptance"] == acceptance
+        assert Path(ref.source) == writes[0][1] and record["candidate"] == ref.model_dump()
+        receipt = workflow.artifacts.json(acceptance)
+        assert workflow.artifacts.json(receipt["metadata"]) == candidate.model_dump() == record["plan"]
+        assert workflow.store.get(rid, "plan") == before_plan
+        assert workflow.store.task_origin_state(rid) == before_rounds
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        assert len(reviews) == len(writes) == 1
+        raise asyncio.CancelledError("Actual same-source plan accepted; Git and activation remain")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(results) == 1
+
+
+async def test_design_impact_plan_commits_privately_without_global_activation_or_reexecution(tmp_path, monkeypatch):
+    from auto_agents_2.workspace import CandidateGit, git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        before_plan = workflow.store.get(rid, "plan")
+        before_rounds = workflow.store.task_origin_state(rid)
+        integration = Path(value["pending"]["integration"])
+        head = git(integration, "rev-parse", "HEAD")
+        first = await owner.commit_plan_candidate(run, key)
+        ref, candidate, acceptance, commit, review = first
+        assert git(workflow.project, "rev-list", "--parents", "-n", "1", commit).split()[1:] == [head]
+        assert workflow.authoring.candidates.record(ref)["commit"] == commit
+        assert workflow.store.get(rid, key + "/plan-git")["phase"] == "committed"
+        before_calls = list(calls)
+        def no_git_write(*args, **kwargs):
+            pytest.fail("Completed plan private commit must only reconcile read-only")
+        monkeypatch.setattr(CandidateGit, "build_tree", no_git_write)
+        monkeypatch.setattr(CandidateGit, "commit", no_git_write)
+        assert await owner.commit_plan_candidate(run, key) == first
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.store.get(rid, "plan") == before_plan and workflow.store.task_origin_state(rid) == before_rounds
+        assert git(integration, "rev-parse", "HEAD") == head
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        raise asyncio.CancelledError("Actual private plan commit retained; activation CAS next")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+@pytest.mark.parametrize("damage", ["invocation", "authority", "artifact", "precheck_downgrade"])
+async def test_accepted_plan_revalidates_real_protection_chain_before_git(tmp_path, monkeypatch, damage):
+    from auto_agents_2.workspace import CandidateGit, git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch, protected=True)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        ref, _, _, _ = await owner.accept_plan_metadata(run, key)
+        data = workflow.authoring.candidates.record(ref)
+        proof = workflow.artifacts.json(data["gates"]["protection"])
+        name = "invocation/" + proof["operation"]
+        invocation = workflow.store.get(rid, name)
+        if damage == "authority":
+            name = "authority/reviews/" + digest(invocation["result"])
+        row = workflow.store.get(rid, name)
+        if damage == "precheck_downgrade":
+            precheck = workflow.artifacts.json(data["precheck"])
+            assert precheck["protected_paths"]
+            precheck["protected_paths"] = []
+            data["precheck"] = workflow.artifacts.put(precheck, "candidate_precheck")
+            workflow.store.checkpoint(rid, "workspace-candidate/" + ref.id, data)
+            workflow.store.checkpoint(rid, name, None)
+        elif damage == "artifact":
+            artifact = invocation["artifact"]
+            path = workflow.artifacts.root / artifact["hash"][:2] / artifact["hash"]
+            path.write_text("Preserve corrupt original protection response")
+        else:
+            workflow.store.checkpoint(rid, name, {**row, "replacement": "Preserve newer protection producer"})
+            if damage == "invocation":
+                workflow.store.checkpoint(rid, name, {**row, "identity": "different actual protection invocation"})
+        before_calls = list(calls)
+        head = git(workflow.project, "rev-parse", "HEAD")
+        index = Path(git(workflow.project, "rev-parse", "--git-path", "index"))
+        if not index.is_absolute():
+            index = workflow.project / index
+        before_index = index.read_bytes()
+        def no_tree(*args, **kwargs):
+            pytest.fail("Invalid original protection producer must refuse before Git tree construction")
+        monkeypatch.setattr(CandidateGit, "build_tree", no_tree)
+        with pytest.raises(StateConflict):
+            await owner.commit_plan_candidate(run, key)
+        assert workflow.store.get(rid, key + "/plan-git") is None
+        assert workflow.store.get(rid, key + "/plan-git-input") is None
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.authoring.candidates.record(ref) == data
+        assert git(workflow.project, "rev-parse", "HEAD") == head and index.read_bytes() == before_index
+        if damage == "artifact":
+            assert path.read_text() == "Preserve corrupt original protection response"
+        else:
+            assert workflow.store.get(rid, name) != row
+        raise asyncio.CancelledError("Accepted protection corruption refused read-only before any private Git")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_completed_plan_acceptance_rejects_coherent_review_gate_replacement(tmp_path, monkeypatch):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        ref, _, _, _ = await owner.accept_plan_metadata(run, key)
+        data = workflow.authoring.candidates.record(ref)
+        gate = workflow.artifacts.json(data["gates"]["plan_review"])
+        gate["evidence"] = [workflow.artifacts.put({"approved": True, "other": "not this review"}, "other_review")]
+        data["gates"]["plan_review"] = workflow.artifacts.put(gate, "candidate_gate")
+        receipt = workflow.artifacts.json(data["acceptance"])
+        receipt["gates"] = data["gates"]
+        data["acceptance"] = workflow.artifacts.put(receipt, "candidate_acceptance")
+        workflow.store.checkpoint(rid, "workspace-candidate/" + ref.id, data)
+        before_calls = list(calls)
+        with pytest.raises(StateConflict):
+            await owner.accept_plan_metadata(run, key)
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.authoring.candidates.record(ref) == data
+        raise asyncio.CancelledError("Coherent replacement cannot substitute the actual independent review")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_plan_git_rejects_changed_inherited_baseline_before_first_input(tmp_path, monkeypatch):
+    from auto_agents_2.workspace import CandidateGit, git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        ref, _, _, _ = await owner.accept_plan_metadata(run, key)
+        data = workflow.authoring.candidates.record(ref)
+        data["baseline"]["inherited"]["hidden-extra.bin"] = {"kind": "file", "hash": "different hidden baseline"}
+        workflow.store.checkpoint(rid, "workspace-candidate/" + ref.id, data)
+        before_calls = list(calls)
+        head = git(workflow.project, "rev-parse", "HEAD")
+        index = Path(git(workflow.project, "rev-parse", "--git-path", "index"))
+        if not index.is_absolute():
+            index = workflow.project / index
+        before_index = index.read_bytes()
+        def no_tree(*args, **kwargs):
+            pytest.fail("Changed baseline must refuse before building a tree")
+        monkeypatch.setattr(CandidateGit, "build_tree", no_tree)
+        with pytest.raises(StateConflict):
+            await owner.commit_plan_candidate(run, key)
+        assert calls == before_calls and len(writes) == len(reviews) == 1
+        assert workflow.authoring.candidates.record(ref) == data
+        for suffix in ("/plan-git", "/plan-git-input", "/plan-git-intent"):
+            assert workflow.store.get(rid, key + suffix) is None
+        assert git(workflow.project, "rev-parse", "HEAD") == head and index.read_bytes() == before_index
+        assert not git(workflow.project, "for-each-ref", "--format=%(objectname)", f"refs/aa2/{rid}/candidates/{ref.id}")
+        raise asyncio.CancelledError("Mutable inherited baseline cannot be adopted as immutable Git input")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_plan_private_git_completed_before_database_reconciles_without_reexecution(tmp_path, monkeypatch):
+    from auto_agents_2.workspace import CandidateGit, git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    original_commit, committed, results = CandidateGit.commit, [], []
+    head = git(workflow.project, "rev-parse", "HEAD")
+    index = (workflow.project / ".git/index").read_bytes()
+    rounds = workflow.store.task_origin_state(rid)
+    def after_git(controller, intent):
+        commit = original_commit(controller, intent)
+        committed.append(commit)
+        raise asyncio.CancelledError("Actual plan commit/ref completed before Store publication")
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        if not committed:
+            monkeypatch.setattr(CandidateGit, "commit", after_git)
+        results.append(await owner.commit_plan_candidate(run, key))
+        raise asyncio.CancelledError("Reconciled private plan commit; global activation still pending")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(committed) == 1 and not results
+    assert workflow.store.get(rid, key + "/plan-git")["phase"] == "intent"
+    before_calls = list(calls)
+    def no_git_write(*args, **kwargs):
+        pytest.fail("Known completed plan Git must not rebuild or recommit")
+    monkeypatch.setattr(CandidateGit, "build_tree", no_git_write)
+    monkeypatch.setattr(CandidateGit, "commit", no_git_write)
+    for _ in range(2):
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    assert results[0] == results[1] and results[0][3] == committed[0]
+    assert workflow.store.get(rid, key + "/plan-git")["phase"] == "committed"
+    assert calls == before_calls and len(writes) == len(reviews) == 1
+    assert workflow.store.task_origin_state(rid) == rounds
+    assert git(workflow.project, "rev-parse", "HEAD") == head
+    assert (workflow.project / ".git/index").read_bytes() == index
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+@pytest.mark.parametrize("field", ["tree", "message", "date"])
+async def test_plan_private_commit_rejects_coherent_mutable_record_replacement(tmp_path, monkeypatch, field):
+    from auto_agents_2.workspace import CandidateGit, git
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    retained = {}
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        ref, _, _, commit, _ = await owner.commit_plan_candidate(run, key)
+        data = workflow.authoring.candidates.record(ref)
+        journal = workflow.store.get(rid, key + "/plan-git")
+        intent = copy.deepcopy(journal["intent"])
+        controller = CandidateGit(workflow.project, Path(ref.source), workflow.store.root / "candidate-control" / rid / ref.id)
+        head = git(workflow.project, "rev-parse", "HEAD")
+        index = (workflow.project / ".git/index").read_bytes()
+        if field == "tree":
+            intent["tree"] = controller.tree(value["journal"]["candidate"])
+            assert intent["tree"] != journal["intent"]["tree"]
+        elif field == "message":
+            intent["message"] = "Preserve different actual plan commit message\n"
+        else:
+            intent["date"] = "2001-01-01T00:00:00+00:00"
+        substitute = controller.commit({**intent, "ref": f"refs/aa2/{rid}/plan-coherent-counterexample", "before": ""})
+        controller.run("update-ref", intent["ref"], substitute, commit)
+        data.update(commit_intent=intent, commit=substitute)
+        journal.update(intent=intent, commit=substitute)
+        workflow.store.checkpoint(rid, "workspace-candidate/" + ref.id, data)
+        workflow.store.checkpoint(rid, key + "/plan-git", journal)
+        retained.update(ref=ref, data=data, journal=journal, calls=list(calls), controller=controller, commit=substitute)
+        def no_git_write(*args, **kwargs):
+            pytest.fail("Coherent plan evidence replacement must refuse without Git writes")
+        monkeypatch.setattr(CandidateGit, "build_tree", no_git_write)
+        monkeypatch.setattr(CandidateGit, "commit", no_git_write)
+        with pytest.raises(StateConflict):
+            await owner.commit_plan_candidate(run, key)
+        assert workflow.authoring.candidates.record(ref) == data
+        assert workflow.store.get(rid, key + "/plan-git") == journal
+        assert controller.run("for-each-ref", "--format=%(objectname)", intent["ref"]).decode().strip() == substitute
+        assert git(workflow.project, "rev-parse", "HEAD") == head
+        assert (workflow.project / ".git/index").read_bytes() == index
+        assert calls == retained["calls"] and len(writes) == len(reviews) == 1
+        raise asyncio.CancelledError("Coherent wrong plan object remains retained but unconsumable")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert retained
+
+
+async def test_prechecked_plan_downgrade_refuses_before_protection_or_authorization(tmp_path, monkeypatch):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch, protected=True)
+    rid, key = value["rid"], value["key"]
+    candidates = workflow.authoring.candidates
+    precheck, retained = candidates.precheck, {}
+    def after_precheck(ref, **kwargs):
+        result = precheck(ref, **kwargs)
+        if candidates.record(ref)["spec"]["contracts"].get("delivery_plan_reentry"):
+            retained.update(ref=ref)
+            raise asyncio.CancelledError("Real original precheck published before protection selection")
+        return result
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.review_plan_proposal(run, key)
+    monkeypatch.setattr(candidates, "precheck", after_precheck)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    ref = retained["ref"]
+    data = candidates.record(ref)
+    assert data["status"] == "PRECHECKED" and not data.get("execution_gate")
+    preimage = workflow.artifacts.json(data["precheck"])
+    assert preimage["protected_paths"]
+    preimage["protected_paths"] = []
+    data["precheck"] = workflow.artifacts.put(preimage, "candidate_precheck")
+    workflow.store.checkpoint(rid, "workspace-candidate/" + ref.id, data)
+    before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+    def no_authorization(actual, *args, **kwargs):
+        if actual.id == ref.id:
+            pytest.fail("Downgraded original precheck must fail before execution authorization")
+        return authorize(actual, *args, **kwargs)
+    authorize = candidates.authorize_execution
+    monkeypatch.setattr(candidates, "authorize_execution", no_authorization)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert candidates.record(ref) == data
+    assert calls == before_calls and len(writes) == 1 and not reviews
+    assert workflow.store.task_origin_state(rid) == rounds
+    assert workflow.store.get(rid, key + "/plan-review") is None
+    assert workflow.store.get(rid, key + "/plan-protection-input") is None
+
+
+async def test_plan_execution_authorization_cas_rejects_changed_original_precheck(tmp_path, monkeypatch):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    candidates = workflow.authoring.candidates
+    authorize, retained = candidates.authorize_execution, {}
+    def replace_before_publication(ref, **kwargs):
+        if candidates.record(ref)["spec"]["contracts"].get("delivery_plan_reentry"):
+            publication = kwargs["publication"]
+            assert publication is not None
+            def drift(actual, after, receipt):
+                data = candidates.record(ref)
+                changed = workflow.artifacts.json(data["precheck"])
+                assert changed["protected_paths"] == []
+                changed["protected_paths"] = ["docs/aa2/plan.md"]
+                data["precheck"] = workflow.artifacts.put(changed, "candidate_precheck")
+                workflow.store.checkpoint(rid, "workspace-candidate/" + ref.id, data)
+                retained.update(ref=ref, data=data, calls=list(calls), rounds=workflow.store.task_origin_state(rid))
+                return publication(actual, after, receipt)
+            kwargs["publication"] = drift
+        return authorize(ref, **kwargs)
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.review_plan_proposal(run, key)
+    monkeypatch.setattr(candidates, "authorize_execution", replace_before_publication)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert candidates.record(retained["ref"]) == retained["data"]
+    assert retained["data"]["status"] == "PRECHECKED" and not retained["data"].get("execution_gate")
+    assert calls == retained["calls"] and len(writes) == 1 and not reviews
+    assert workflow.store.task_origin_state(rid) == retained["rounds"]
+    assert workflow.store.get(rid, key + "/plan-review") is None
+
+
+@pytest.mark.parametrize("boundary", ["storage_await", "native_prespawn"])
+async def test_plan_protection_dispatch_rechecks_owner_after_last_await(tmp_path, monkeypatch, boundary):
+    from auto_agents_2.candidate_workspace import CandidateRef
+    from auto_agents_2.delivery_design_reentry import require_plan_dispatch
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch, protected=True)
+    rid, key = value["rid"], value["key"]
+    storage, invoke, retained = workflow._storage_boundary, workflow.agent.invoke, {}
+    def typed_protection():
+        producer = workflow.store.get(rid, key + "/plan-writer-input")
+        if producer:
+            data = workflow.store.get(rid, "workspace-candidate/" + producer["candidate"]["id"])
+            if data.get("protection_request") and data["status"] == "PRECHECKED":
+                ref = CandidateRef.model_validate(data["ref"])
+                workflow.authoring.candidates.verify_seal(ref, ref.seal)
+                return ref
+        return None
+    def drift(ref):
+        retained.update(ref=ref, calls=list(calls), rounds=workflow.store.task_origin_state(rid))
+        workflow.store.update(rid, replans=47)
+    async def last_storage(run, purpose, **kwargs):
+        await storage(run, purpose, **kwargs)
+        if boundary == "storage_await" and purpose == "provider":
+            ref = typed_protection()
+            if ref is not None:
+                drift(ref)
+    async def native_hook(stage, context, schema, work, run, operation, fresh=False, *, access=None):
+        ref = typed_protection()
+        if boundary == "native_prespawn" and ref is not None and operation.startswith("candidate-protection/"):
+            assert access.mode == "read_only" and access.purpose == "protection_review" and access.candidate == ref
+            drift(ref)
+            require_plan_dispatch(stage, work, run, operation, access, context=context, schema=schema)
+            pytest.fail("Late owner drift must refuse before the native spawn boundary")
+        return await invoke(stage, context, schema, work, run, operation, fresh, access=access)
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.review_plan_proposal(run, key)
+    monkeypatch.setattr(workflow, "_storage_boundary", last_storage)
+    monkeypatch.setattr(workflow.agent, "invoke", native_hook)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict) as caught:
+        await workflow.start(run_id=rid)
+    assert retained, str(caught.value)
+    assert calls == retained["calls"] and len(writes) == 1 and not reviews
+    ref = retained["ref"]
+    assert workflow.authoring.candidates.record(ref)["status"] == "PRECHECKED"
+    assert not workflow.authoring.candidates.record(ref).get("execution_gate")
+    assert workflow.store.get(rid, "invocation/candidate-protection/" + ref.id + "/" + ref.seal["hash"]) is None
+    assert workflow.store.run(rid)["data"]["replans"] == 47
+    assert workflow.store.task_origin_state(rid) == retained["rounds"]
+    assert workflow.store.get(rid, key + "/plan-review") is None
+
+
+@pytest.mark.parametrize("damage", ["invocation_missing", "artifact_missing"])
+async def test_plan_protection_gate_before_authorization_never_reissues_lost_response(tmp_path, monkeypatch, damage):
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch, protected=True)
+    rid, key = value["rid"], value["key"]
+    candidates = workflow.authoring.candidates
+    authorize, retained = candidates.authorize_execution, {}
+    def after_gate(ref, **kwargs):
+        data = candidates.record(ref)
+        if data["spec"]["contracts"].get("delivery_plan_reentry"):
+            assert workflow.store.get(rid, key + "/plan-protection-input")
+            assert data["gates"]["protection"] == data["protection_observation"]
+            retained.update(ref=ref, data=data)
+            raise asyncio.CancelledError("Actual protection gate persisted before execution authorization")
+        return authorize(ref, **kwargs)
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        await owner.review_plan_proposal(run, key)
+    monkeypatch.setattr(candidates, "authorize_execution", after_gate)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    ref, data = retained["ref"], retained["data"]
+    assert data["status"] == "PRECHECKED" and not data.get("execution_gate")
+    proof = workflow.artifacts.json(data["gates"]["protection"])
+    name = "invocation/" + proof["operation"]
+    saved = workflow.store.get(rid, name)
+    if damage == "invocation_missing":
+        workflow.store.checkpoint(rid, name, None)
+    else:
+        artifact = saved["artifact"]
+        path = workflow.artifacts.root / artifact["hash"][:2] / artifact["hash"]
+        path.unlink()
+    before_calls, rounds = list(calls), workflow.store.task_origin_state(rid)
+    invoke = workflow.agent.invoke
+    async def no_repeat(stage, context, schema, work, run, operation, *args, **kwargs):
+        if operation == proof["operation"]:
+            pytest.fail("Completed actual protection producer must never be reissued")
+        return await invoke(stage, context, schema, work, run, operation, *args, **kwargs)
+    monkeypatch.setattr(workflow.agent, "invoke", no_repeat)
+    monkeypatch.setattr(candidates, "authorize_execution", authorize)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    assert candidates.record(ref) == data
+    assert calls == before_calls and len(writes) == 1 and not reviews
+    assert workflow.store.task_origin_state(rid) == rounds
+    assert workflow.store.get(rid, key + "/plan-review") is None
+    assert workflow.store.get(rid, key + "/plan-git") is None
+    if damage == "invocation_missing":
+        assert workflow.store.get(rid, name) is None
+    else:
+        assert not path.exists()

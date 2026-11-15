@@ -144,7 +144,8 @@ class Store:
         if key.startswith('delivery/design-reentry/') and key.endswith((
                 '/input', '/design-permission', '/design-start', '/design-git-input', '/design-git-intent',
                 '/design-handoff-input', '/design-publication', '/plan-permission', '/plan-start',
-                '/plan-input', '/plan-writer-input', '/plan-author-result', '/plan-review')):
+                '/plan-input', '/plan-writer-input', '/plan-author-result', '/plan-precheck-input', '/plan-protection-input', '/plan-review',
+                '/plan-git-input', '/plan-git-intent')):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:

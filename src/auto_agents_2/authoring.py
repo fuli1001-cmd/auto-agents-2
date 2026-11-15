@@ -1,6 +1,7 @@
 """Direct author dispatch and retained results; acceptance belongs to stage gates."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -415,6 +416,8 @@ class AuthoringService:
 
     async def protection_observation(self, ref, request, *, recording_binding=None):
         """Read-only independent observation; the caller owns gate publication."""
+        from .delivery_design_reentry import plan_execution_publication
+        plan_execution_publication(self, ref)
         from .candidate_workspace import source_identity_scope
         from .models import ReviewResult
         from .recording_recovery import RecordingReview, require_review
@@ -434,7 +437,9 @@ class AuthoringService:
                 self.agent.sandbox.confirm_record(cleanup)
             response = schema.model_validate(saved["result"])
         else:
-            with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            from .delivery_design_reentry import plan_protection_scope
+            with (source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]),
+                  plan_protection_scope(self, ref)):
                 response = await self.agent.invoke("review", request, schema, Path(ref.source), ref.run,
                     operation, fresh=True, access=WorkspaceAccess(mode="read_only", purpose="protection_review",
                                                                   candidate=ref, input_seal=ref.seal))
@@ -457,9 +462,11 @@ class AuthoringService:
 
     async def review_protection(self, ref, context, *, recording_binding=None):
         """Independent read-only source/delta review, before any formal execution."""
+        from .delivery_design_reentry import plan_execution_publication
+        publication = plan_execution_publication(self, ref)
         data, precheck, request = protection_request(self.candidates, ref, context, recording_binding=recording_binding)
         if not precheck["protected_paths"] and recording_binding is None:
-            return self.candidates.authorize_execution(ref)
+            return self.candidates.authorize_execution(ref, publication=publication)
         identity = digest(request)
         owned = data.get("protection_request")
         if owned is not None and owned != identity:
@@ -470,15 +477,20 @@ class AuthoringService:
         receipt, record, response, rejection = await self.protection_observation(
             ref, request, recording_binding=recording_binding)
         data = self.candidates.record(ref)
+        previous = deepcopy(data)
         data["protection_observation"] = receipt
         if recording_binding is not None:
             data["recording_review"] = response.model_dump()
         if record["approved"]:
             data["gates"] = {**data.get("gates", {}), "protection": receipt}
-        self.candidates._save(ref, data)
+        if data["spec"]["contracts"].get("delivery_plan_reentry"):
+            from .delivery_design_reentry import publish_plan_protection
+            publish_plan_protection(self, ref, previous, data, request)
+        else:
+            self.candidates._save(ref, data)
         if not record["approved"]:
             raise ProtectionRejected(rejection or "Independent protection review rejected execution; retain the candidate")
-        return self.candidates.authorize_execution(ref)
+        return self.candidates.authorize_execution(ref, publication=plan_execution_publication(self, ref))
 
 
 def validate_protection_authority(candidates, ref, request, operation, saved):

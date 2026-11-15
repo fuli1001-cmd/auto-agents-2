@@ -213,7 +213,11 @@ class PlanCandidates:
                 require_plan_author_receipts(db, self.engine, rid, pending, proposal=pending["proposal"])
         with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
             if data["status"] == "AUTHOR_SEALED":
-                self.candidates.precheck(ref)
+                if transition:
+                    from .delivery_design_reentry import plan_precheck_publication
+                    self.candidates.precheck(ref, publication=plan_precheck_publication(self.engine, rid, pending, data))
+                else:
+                    self.candidates.precheck(ref)
             if self.candidates.record(ref)["status"] == "PRECHECKED":
                 await self.engine.authoring.review_protection(ref, pending["context"])
         self.require_inputs(rid, integration, pending)
