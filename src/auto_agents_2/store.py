@@ -143,7 +143,7 @@ class Store:
         _transaction(db, write=True)
         if key.startswith('delivery/design-reentry/') and key.endswith((
                 '/input', '/design-permission', '/design-start', '/design-git-input', '/design-git-intent',
-                '/design-handoff-input')):
+                '/design-handoff-input', '/design-publication')):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:
@@ -1258,12 +1258,17 @@ class Store:
             if updates:
                 self._event(db, rid, "contract.baseline_migrated", {"binding": updates[ACTIVE]})
 
-    def publish_candidate_stage(self, rid, owner, pending, candidate, sources, updates):
+    def publish_candidate_stage(self, rid, owner, pending, candidate, sources, updates, *, publication=None):
         """Publish a journaled stage under its exact pending/source/answer CAS."""
         from .faults import StateConflict
         from .review_authority import source_identity, validate_review
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if publication is not None:
+                owned = publication(db, updates)
+                if any(key in updates and updates[key] != value for key, value in owned.items()):
+                    raise AA2Error("Stage continuation cannot replace its normal producer updates")
+                updates = {**updates, **owned}
             def get(key):
                 if key == "authority/submitted-answers":
                     return self._submitted_answers(db, rid)

@@ -1539,3 +1539,14 @@ the entire original Git input, independent review invocation and authority,
 including non-identity provider receipt fields. Missing or corrupt evidence is
 retained as a refusal; neither Git nor the model is reissued. Global design
 publication and downstream plan/task/final continuation are still separate gates.
+
+Design publication uses the ordinary stage CAS. The new approved document set,
+original checkpoint/wire history, exact design permit/cycle completion and one
+stage-return count share its transaction. Tasks and the original delivery journal
+are preserved for the required plan-impact phase. A prepared publication object
+must exist and match before any write. Completed consumers verify its full gate
+objects and original invocation/authority rows against the frozen old review
+basis, plus the current cursor in the same transaction; they do not regenerate a
+historical protection request against the newly published design. Native design
+context requires completed stage publication. This bounded publication path does
+not activate the unfinished plan/task/final delivery continuation.

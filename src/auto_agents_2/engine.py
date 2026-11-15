@@ -3417,6 +3417,9 @@ class WorkflowEngine:
         data = candidates.record(ref)
         work = Path(ref.source)
         if pending.get("integrated"):
+            if pending.get("delivery_design_reentry"):
+                from .delivery_design_reentry import DeliveryDesignReentry
+                DeliveryDesignReentry(self).require_current(rid, pending["delivery_design_reentry"])
             candidates.verify_seal(ref, ref.seal)
             if (self.store.get(rid, "design") != document.model_dump()
                     or not self.authority.accepted(rid, "design", document.model_dump())

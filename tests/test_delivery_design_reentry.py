@@ -1190,3 +1190,276 @@ async def test_design_entry_freezes_original_stage_wires_before_publication(tmp_
     else:
         assert owner.require_current(rid, key) == value["record"]
     assert agent.calls == calls and workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+async def test_design_stage_publication_accepts_new_design_archives_old_wires_and_counts_once(tmp_path, monkeypatch):
+    from auto_agents_2.design_documents import DesignDocuments
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    before_rounds = workflow.store.task_origin_state(rid)
+    before_replans = workflow.store.run(rid)["data"].get("replans", 0)
+    before_plan = workflow.store.get(rid, "plan")
+    before_implement = [stage for stage, _ in workflow.agent.calls].count("implement")
+    results = []
+    async def run_owner(run, **kwargs):
+        results.append(await owner.publish_design(run, key))
+        raise asyncio.CancelledError("New design published; mandatory plan impact is next")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    for _ in range(2):
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    assert results[0] == results[1] == workflow.store.get(rid, "design")
+    cursor = owner.require_current(rid, key)
+    assert cursor["phase"] == "design_accepted"
+    with workflow.store.connect() as db:
+        result = owner.require_published_design_db(db, rid, key, cursor)
+    pending = workflow.store.get(rid, "candidate/design")
+    context = DesignDocuments(workflow).context(rid, Path(value["pending"]["integration"]))
+    assert context["status"] == "approved" and context["operation"] == key + "/design-review"
+    assert context["independent_review"] == result["review"]
+    assert workflow.authority.accepted(rid, "design", results[0])
+    assert pending["integrated"] and pending["delivery_design_reentry"] == key
+    frozen = workflow.artifacts.json(value["record"]["input"])
+    history = workflow.store.get(rid, result["history"])
+    assert history["raw_wires"] == frozen["original_wires"]
+    for name, pointer in history["raw_wires"].items():
+        import json
+        assert json.loads(workflow.artifacts.bytes(pointer)) == history["checkpoints"][name]
+    permit = workflow.store.get(rid, cursor["design_permission"])
+    cycle = workflow.store.get(rid, "recovery/cycles/" + permit["cycle_id"])
+    assert permit["phase"] == cycle["phase"] == "completed"
+    assert permit["outcome"]["status"] == "verified" and cycle["outcomes"] == permit["outcome"]
+    assert workflow.store.run(rid)["data"]["replans"] == before_replans + 1
+    assert workflow.store.task_origin_state(rid) == before_rounds
+    assert [stage for stage, _ in workflow.agent.calls].count("implement") == before_implement == 1
+    assert workflow.store.get(rid, "plan") == before_plan
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+    assert calls.count(("design", None)) == calls.count(("review", "design")) == 1
+
+
+@pytest.mark.parametrize("cut", ["before", "middle", "after"])
+async def test_design_stage_publication_interruption_preserves_atomic_history_permit_and_counter(tmp_path, monkeypatch, cut):
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    publish, put = workflow.store.publish_candidate_stage, workflow.store._put
+    before_replans = workflow.store.run(rid)["data"].get("replans", 0)
+    results, interrupted = [], []
+    def boundary(*args, **kwargs):
+        if cut == "before" and not interrupted:
+            interrupted.append(True)
+            raise asyncio.CancelledError("Before actual stage transaction")
+        result = publish(*args, **kwargs)
+        if cut == "after" and not interrupted:
+            interrupted.append(True)
+            raise asyncio.CancelledError("Normal stage transaction committed; consumer not returned")
+        return result
+    def middle(db, run, name, row):
+        put(db, run, name, row)
+        if (cut == "middle" and not interrupted and name == "candidate/design"
+                and row.get("delivery_design_reentry") == key):
+            interrupted.append(True)
+            raise asyncio.CancelledError("Between real normal stage puts")
+    async def run_owner(run, **kwargs):
+        results.append(await owner.publish_design(run, key))
+        raise asyncio.CancelledError("Design stage completed; plan impact remains")
+    monkeypatch.setattr(workflow.store, "publish_candidate_stage", boundary)
+    monkeypatch.setattr(workflow.store, "_put", middle)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert interrupted and not results
+    before_calls = list(calls)
+    cursor = workflow.store.get(rid, key)
+    permit = workflow.store.get(rid, cursor["design_permission"])
+    if cut == "after":
+        assert cursor["phase"] == "design_accepted" and permit["phase"] == "completed"
+        assert workflow.store.run(rid)["data"]["replans"] == before_replans + 1
+    else:
+        assert cursor["phase"] == "design_pending" and permit["phase"] == "started"
+        frozen = workflow.artifacts.json(value["record"]["input"])
+        assert workflow.store.get(rid, "design") == frozen["guards"]["design"]
+        assert workflow.store.get(rid, "candidate/design") == frozen["guards"]["candidate/design"]
+        assert workflow.store.get(rid, key + "/design-publication") is None
+        assert workflow.store.get(rid, "recovery/gate-history/delivery-design-" + cursor["input"]["hash"]) is None
+        assert workflow.store.run(rid)["data"].get("replans", 0) == before_replans
+    monkeypatch.setattr(workflow.store, "publish_candidate_stage", publish)
+    monkeypatch.setattr(workflow.store, "_put", put)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert results == [workflow.store.get(rid, "design")] and calls == before_calls
+    assert workflow.store.run(rid)["data"]["replans"] == before_replans + 1
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+
+
+@pytest.mark.parametrize("field", ["answer", "cycle", "budget", "source"])
+async def test_design_stage_final_cas_refuses_prepared_publication_input_drift(tmp_path, monkeypatch, field):
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    publish = workflow.store.publish_candidate_stage
+    retained = {}
+    def before_transaction(*args, **kwargs):
+        cursor = workflow.store.get(rid, key)
+        if field == "answer":
+            question = workflow.store.request(rid, "design/0", "Concurrent fixture requirement", "fixture-source")
+            workflow.store.answer(question["id"], "Preserve new externally submitted requirement")
+            assert any(item["id"] == question["id"] for item in workflow.store.submitted_answers(rid))
+            retained.update(question=question["id"])
+        elif field == "cycle":
+            permit = workflow.store.get(rid, cursor["design_permission"])
+            name = "recovery/cycles/" + permit["cycle_id"]
+            row = workflow.store.get(rid, name)
+            row["concurrent"] = "Preserve changed cycle"
+            workflow.store.checkpoint(rid, name, row)
+            retained.update(name=name, row=row)
+        elif field == "budget":
+            workflow.store.update(rid, replans=47)
+        else:
+            path = Path(value["pending"]["integration"]) / "calc.py"
+            path.write_text("Preserve post-handoff source modification\n")
+            retained["path"] = path
+        retained.update(cursor=cursor, calls=list(calls))
+        return publish(*args, **kwargs)
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+    monkeypatch.setattr(workflow.store, "publish_candidate_stage", before_transaction)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    frozen = workflow.artifacts.json(value["record"]["input"])
+    assert workflow.store.get(rid, "design") == frozen["guards"]["design"]
+    assert workflow.store.get(rid, "candidate/design") == frozen["guards"]["candidate/design"]
+    assert workflow.store.get(rid, "design/review-receipt") == frozen["guards"]["design/review-receipt"]
+    assert workflow.store.get(rid, key + "/design-publication") is None
+    assert workflow.store.get(rid, "recovery/gate-history/delivery-design-" + value["record"]["input"]["hash"]) is None
+    assert workflow.store.get(rid, retained["cursor"]["design_permission"])["phase"] == "started"
+    assert workflow.store.get(rid, "delivery/journal") == value["journal"] and calls == retained["calls"]
+    if field == "answer":
+        assert workflow.store.question(retained["question"])["answer"] == "Preserve new externally submitted requirement"
+    elif field == "cycle":
+        assert workflow.store.get(rid, retained["name"]) == retained["row"]
+    elif field == "budget":
+        assert workflow.store.run(rid)["data"]["replans"] == 47
+    else:
+        assert retained["path"].read_text() == "Preserve post-handoff source modification\n"
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+async def test_design_publication_artifact_must_exist_before_any_consumer_or_counter_write(tmp_path, monkeypatch, damage):
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    put = workflow.artifacts.put
+    retained = {}
+    def corrupt(value, kind="document"):
+        pointer = put(value, kind)
+        if kind == "delivery_design_publication":
+            path = workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]
+            if damage == "missing":
+                path.unlink()
+            else:
+                path.write_text("Preserve corrupted prepared publication")
+            retained.update(path=path, calls=list(calls))
+        return pointer
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+    monkeypatch.setattr(workflow.artifacts, "put", corrupt)
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(StateConflict):
+        await workflow.start(run_id=rid)
+    frozen = workflow.artifacts.json(value["record"]["input"])
+    for name in ("design", "candidate/design", "design/review-receipt", "authority/accepted/design"):
+        assert workflow.store.get(rid, name) == frozen["guards"][name]
+    cursor = workflow.store.get(rid, key)
+    assert cursor["phase"] == "design_pending" and workflow.store.get(rid, key + "/design-publication") is None
+    permit = workflow.store.get(rid, cursor["design_permission"])
+    assert permit["phase"] == "started" and workflow.store.get(rid, "recovery/cycles/" + permit["cycle_id"])["phase"] != "completed"
+    assert workflow.store.get(rid, "recovery/gate-history/delivery-design-" + cursor["input"]["hash"]) is None
+    assert workflow.store.run(rid)["data"].get("replans", 0) == frozen["guards"]["run/replans"]
+    assert calls == retained["calls"] and workflow.store.get(rid, "delivery/journal") == value["journal"]
+    if damage == "missing":
+        assert not retained["path"].exists()
+    else:
+        assert retained["path"].read_text() == "Preserve corrupted prepared publication"
+
+
+@pytest.mark.parametrize("damage", ["design_gate_missing", "protection_gate_corrupt", "protection_invocation", "protection_authority"])
+async def test_published_design_consumers_require_actual_original_gate_chains(tmp_path, monkeypatch, damage):
+    from auto_agents_2.candidate_workspace import CandidateRef
+    from auto_agents_2.design_documents import DesignDocuments
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    retained = {}
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        ref = CandidateRef.model_validate(workflow.store.get(rid, "candidate/design")["candidate"])
+        data = workflow.authoring.candidates.record(ref)
+        proof = workflow.artifacts.json(data["gates"]["protection"])
+        if damage in {"design_gate_missing", "protection_gate_corrupt"}:
+            pointer = data["gates"]["design_review" if damage == "design_gate_missing" else "protection"]
+            path = workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]
+            if damage == "design_gate_missing":
+                path.unlink()
+            else:
+                path.write_text("Preserve damaged published protection gate")
+            retained["path"] = path
+        else:
+            name = ("invocation/" + proof["operation"] if damage == "protection_invocation" else
+                    "authority/reviews/" + digest(proof["invocation"]["result"]))
+            row = workflow.store.get(rid, name)
+            if damage == "protection_invocation":
+                row["provider_receipt"] = {"concurrent": "different actual protection producer"}
+            else:
+                row["concurrent"] = "different protection authority receipt"
+            workflow.store.checkpoint(rid, name, row)
+            retained.update(name=name, row=row)
+        before_calls = list(calls)
+        budget = workflow.store.task_origin_state(rid)
+        replans = workflow.store.run(rid)["data"]["replans"]
+        def no_handoff(*args, **kwargs):
+            pytest.fail("Completed design evidence damage cannot rerun Git")
+        monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_handoff)
+        with pytest.raises(StateConflict):
+            await owner.publish_design(run, key)
+        with pytest.raises(StateConflict):
+            DesignDocuments(workflow).context(rid, Path(value["pending"]["integration"]))
+        assert calls == before_calls and workflow.store.task_origin_state(rid) == budget
+        assert workflow.store.run(rid)["data"]["replans"] == replans
+        assert workflow.authoring.candidates.record(ref) == data
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        if "name" in retained:
+            assert workflow.store.get(rid, retained["name"]) == retained["row"]
+        elif damage == "design_gate_missing":
+            assert not retained["path"].exists()
+        else:
+            assert retained["path"].read_text() == "Preserve damaged published protection gate"
+        raise asyncio.CancelledError("Completed evidence damage preserved and refused read-only")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+
+
+async def test_published_design_cursor_revocation_between_read_and_begin_is_not_consumed(tmp_path, monkeypatch):
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    get = workflow.store.get
+    changed = {}
+    def revoke(run, name, *args, **kwargs):
+        current = get(run, name, *args, **kwargs)
+        if name == key and current and current.get("phase") == "design_accepted" and not changed:
+            replacement = {**current, "phase": "revoked", "reason": "Preserve external owner revocation"}
+            changed.update(cursor=replacement)
+            workflow.store.checkpoint(rid, key, replacement)
+        return current
+    async def run_owner(run, **kwargs):
+        await owner.publish_design(run, key)
+        before_calls = list(calls)
+        replans = workflow.store.run(rid)["data"]["replans"]
+        monkeypatch.setattr(workflow.store, "get", revoke)
+        with pytest.raises(StateConflict):
+            await owner.publish_design(run, key)
+        assert get(rid, key) == changed["cursor"] and calls == before_calls
+        assert workflow.store.run(rid)["data"]["replans"] == replans
+        assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+        raise asyncio.CancelledError("Revoked owner was not consumed")
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)

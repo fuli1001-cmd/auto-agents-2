@@ -217,6 +217,9 @@ class DeliveryDesignReentry:
 
     def require_current_db(self, db, rid, key):
         record = self.store.checkpoint_get_db(db, rid, key)
+        if record and record.get("phase") == "design_accepted":
+            self.require_published_design_db(db, rid, key, record)
+            return record
         if not record or record.get("version") != 1 or record.get("phase") not in {"frozen", "design_permission_reserved", "design_pending"}:
             raise StateConflict("Design reentry cursor is missing or cannot consume frozen inputs")
         if self.store.checkpoint_get_db(db, rid, key + "/input") != {"version": 1, "input": record["input"]}:
@@ -933,6 +936,180 @@ class DeliveryDesignReentry:
                 raise StateConflict("Design handoff lost its exact completed receipt")
         return ref, metadata, review, commit
 
+    async def publish_design(self, rid, key):
+        """Normal design stage CAS; retain tasks/final history for plan impact."""
+        from .candidate_workspace import source_identity_scope
+        current = self.store.get(rid, key, {})
+        if current.get("phase") == "design_accepted":
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                return self.require_published_design_db(db, rid, key, current)["metadata"]
+        ref, metadata, review, commit = await self.handoff_design_candidate(rid, key)
+        cursor = self.require_current(rid, key)
+        value = self.artifacts.json(cursor["input"])
+        wires = value.get("original_wires", {})
+        if not {"candidate/design", "design", "readme", "candidate/readme", "verify/candidate"} <= wires.keys():
+            raise StateConflict("Retained design input lacks original stage wires; preserve it without recapture")
+        data = self.candidates.record(ref)
+        invocation = self.require_design_invocation(rid, key, ref, metadata, review, cursor)
+        authority = self.engine.authority.receipt(rid, review.model_dump())
+        sources = self.engine.authority.identity(rid)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            authority_updates = self.engine.authority.acceptance(rid, "design", metadata.model_dump(), review)
+        permit_key = cursor["design_permission"]
+        permit = cursor["postimages"][permit_key]
+        cycle_key = "recovery/cycles/" + permit["cycle_id"]
+        cycle = cursor["postimages"][cycle_key]
+        outcome = {"status": "verified", "stage": "design", "candidate": ref.model_dump(),
+                   "acceptance": data["acceptance"], "commit": commit, "metadata": digest(metadata.model_dump())}
+        completed = {permit_key: {**permit, "phase": "completed", "outcome": outcome, "outcome_hash": digest(outcome)},
+                     cycle_key: {**cycle, "phase": "completed", "outcomes": outcome}}
+        if self.engine.recovery_policy.completion_updates(rid, permit_key, outcome) != completed:
+            raise StateConflict("Design publication cannot complete a different permit/cycle")
+        history_key = "recovery/gate-history/delivery-design-" + cursor["input"]["hash"]
+        history = {"version": 1, "pending": {"stage": "design", "generation": value["guards"]["run/replans"],
+            "reason": "Reassess architecture after delivery target advancement", "permit": permit_key,
+            "controller_owned": True, "delivery_design_reentry": key},
+            "checkpoints": {name: json.loads(self.artifacts.bytes(pointer)) for name, pointer in wires.items()},
+            "raw_wires": wires, "recovery_refs": [cursor["input"], self.store.get(rid, key + "/design-handoff-input")]}
+        manifest = DesignDocuments(self.engine).manifest(Path(ref.source))
+        pending = {"output_protocol": "workspace-files-v1", "spec": data["spec"], "base": data["baseline"]["commit"],
+            "candidate": ref.model_dump(), "metadata": metadata.model_dump(), "authority_sources": sources,
+            "upstream_sources": {**{name: item for name, item in sources.items() if name not in {
+                "design", "plan", "plan_revision/current"}}, "provider_research": digest(value["guards"]["provider_research"])},
+            "request": self.design_review_context(cursor, ref, metadata), "source_hash": tree_hash(Path(ref.source)),
+            "review_documents": manifest, "review_specification": digest(value["guards"]["clarify"]),
+            "review": review.model_dump(), "review_artifact": invocation["artifact"], "commit": commit,
+            "integrated": True, "delivery_design_reentry": key}
+        updates = {"design": metadata.model_dump(), "candidate/design": pending,
+            "design/review-receipt": {name: pending[name] for name in (
+                "source_hash", "review_documents", "review_specification", "review", "review_artifact")},
+            history_key: history, **authority_updates, **completed}
+        expected = {**cursor["postimages"], **updates,
+                    "workspace-candidate/" + ref.id: data, "authority/reviews/" + digest(review.model_dump()): authority,
+                    "run/replans": value["guards"]["run/replans"] + 1}
+        extra = [*cursor["guard_extra"], *(name for name in expected if name not in {
+            "run/replans", "authority/submitted-answers"})]
+        result = {"version": 1, "input": cursor["input"], "before": cursor, "candidate": ref.model_dump(),
+            "metadata": metadata.model_dump(), "review": review.model_dump(), "invocation": invocation,
+            "authority": authority, "updates": updates, "expected": expected, "extra": extra,
+            "handoff": self.store.get(rid, key + "/design-handoff-input"), "history": history_key}
+        result["gate_chain"] = self.publication_gate_chain(rid, key, ref, data, cursor)
+        result_ref = self.artifacts.put(result, "delivery_design_publication")
+        after = {**cursor, "phase": "design_accepted", "publication": result_ref}
+        def publish(db, proposed):
+            self.require_publication_artifact(result_ref, result)
+            if (proposed != updates or self.require_current_db(db, rid, key) != cursor
+                    or self.store.checkpoint_get_db(db, rid, key + "/design-publication") is not None
+                    or self.store.checkpoint_get_db(db, rid, history_key) is not None
+                    or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != data
+                    or self.store.checkpoint_get_db(db, rid, "invocation/" + key + "/design-review") != invocation
+                    or self.store.checkpoint_get_db(db, rid, "authority/reviews/" + digest(review.model_dump())) != authority):
+                raise StateConflict("Design stage changed before atomic publication/history/permit completion")
+            self.require_original_wires(db, rid, value)
+            self.require_accepted_design(db, rid, key, ref, data, metadata, review, invocation)
+            self.require_publication_gate_chain(db, rid, result["gate_chain"])
+            self.require_handoff_scene(rid, value, Path(data["handoff_receipt"]["target"]))
+            row = db.execute("SELECT status,data FROM runs WHERE id=?", (rid,)).fetchone()
+            body = json.loads(row[1])
+            if row[0] != "RUNNING" or body.get("replans", 0) != value["guards"]["run/replans"]:
+                raise StateConflict("Design stage return lost its current run/cumulative counter")
+            body["replans"] = expected["run/replans"]
+            db.execute("UPDATE runs SET data=? WHERE id=?", (json.dumps(body, ensure_ascii=True), rid))
+            return {key: after, key + "/design-publication": result_ref}
+        # The ordinary slot is still the real old global preimage. Its successor
+        # is published with the new accepted candidate in this same stage CAS.
+        self.store.publish_candidate_stage(rid, "design", value["guards"]["candidate/design"], data, sources,
+                                           updates, publication=publish)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            return self.require_published_design_db(db, rid, key, after)["metadata"]
+
+    def require_published_design_db(self, db, rid, key, cursor):
+        """Validate this known stage afterimage without borrowing old authority."""
+        producer = self.store.checkpoint_get_db(db, rid, key + "/design-publication")
+        if (self.store.checkpoint_get_db(db, rid, key) != cursor
+                or cursor.get("phase") != "design_accepted" or cursor.get("publication") != producer
+                or self.store.checkpoint_get_db(db, rid, key + "/input") != {"version": 1, "input": cursor["input"]}):
+            raise StateConflict("Accepted design stage lost its independent publication producer")
+        result = self.require_publication_artifact(producer)
+        if (result.get("version") != 1 or result.get("input") != cursor["input"]
+                or cursor != {**result["before"], "phase": "design_accepted", "publication": producer}
+                or self._guards(db, rid, result["extra"]) != result["expected"]):
+            raise StateConflict("Accepted design stage has an unexplained authority/budget afterimage")
+        value = self.artifacts.json(cursor["input"])
+        self.require_original_wires(db, rid, value, replaced=result["updates"])
+        ref = CandidateRef.model_validate(result["candidate"])
+        data = self.candidates.record(ref)
+        if (self.store.checkpoint_get_db(db, rid, key + "/design-handoff-input") != result["handoff"]
+                or self.store.checkpoint_get_db(db, rid, "invocation/" + key + "/design-review") != result["invocation"]
+                or self.engine.authority.receipt(rid, result["review"]) != result["authority"]
+                or self.artifacts.json(result["invocation"]["artifact"]) != result["review"]):
+            raise StateConflict("Accepted design stage lost its original independent invocation/authority")
+        self.require_publication_gate_chain(db, rid, result["gate_chain"])
+        self.require_handoff_scene(rid, value, Path(data["handoff_receipt"]["target"]))
+        parent = CandidateRef.model_validate(value["pending"]["parent"])
+        original = self.candidates.execution_state(parent)
+        merged = CandidateRef.model_validate(value["pending"]["candidate"])
+        self.candidates.verify_seal(merged, merged.seal)
+        if (original["commit"] != value["journal"]["candidate"]
+                or original["acceptance"] != value["journal"]["candidate_binding"]["acceptance"]
+                or self.artifacts.json(self.artifacts.json(data["acceptance"])["metadata"]) != result["metadata"]):
+            raise StateConflict("Accepted design stage changed original delivery acceptance or design metadata")
+        return result
+
+    def require_publication_artifact(self, pointer, expected=None):
+        try:
+            value = self.artifacts.json(pointer)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise StateConflict("Design publication artifact is missing or corrupt; preserve its original outcome") from exc
+        if expected is not None and value != expected:
+            raise StateConflict("Design publication artifact differs from its prepared producer")
+        return value
+
+    def publication_gate_chain(self, rid, key, ref, data, cursor):
+        """Freeze the actual old-basis gate chain before changing global design."""
+        from .authoring import protection_context
+        chain = {"version": 1, "objects": {}, "rows": {}, "authorities": {}, "protection_request": None}
+        def artifact(pointer):
+            chain["objects"][digest(pointer)] = {"reference": pointer, "value": self.artifacts.json(pointer)}
+        for pointer in [data["precheck"], data["acceptance"], *data["gates"].values(), data["execution_gate"]]:
+            artifact(pointer)
+        artifact(self.artifacts.json(data["acceptance"])["metadata"])
+        operations = [key + "/design-review"]
+        if data["gates"].get("protection"):
+            proof = self.artifacts.json(data["gates"]["protection"])
+            operations.append(proof["operation"])
+            chain["protection_request"] = protection_context(ref, self.protection_context(cursor),
+                self.candidates.verify_seal(ref, ref.seal), data["precheck"])
+        for operation in operations:
+            row = self.store.get(rid, "invocation/" + operation)
+            chain["rows"]["invocation/" + operation] = row
+            authority = self.engine.authority.receipt(rid, row["result"])
+            name = "authority/reviews/" + digest(row["result"])
+            chain["rows"][name] = authority
+            chain["authorities"][name] = authority
+            artifact(row["artifact"])
+        return chain
+
+    def require_publication_gate_chain(self, db, rid, chain):
+        """Validate historical producers, never rebind them to new global design."""
+        from .review_authority import validate_review
+        if chain.get("version") != 1:
+            raise StateConflict("Unknown design publication gate chain")
+        for item in chain["objects"].values():
+            if self.require_publication_artifact(item["reference"]) != item["value"]:
+                raise StateConflict("Published design gate content changed")
+        for name, before in chain["rows"].items():
+            if self.store.checkpoint_get_db(db, rid, name) != before:
+                raise StateConflict("Published design gate invocation or authority changed")
+            if name.startswith("invocation/") and before.get("cleanup_record"):
+                self.engine.sandbox.confirm_record(before["cleanup_record"])
+        for receipt in chain["authorities"].values():
+            validate_review(receipt["review"], receipt["basis"])
+            if not receipt["review"]["approved"]:
+                raise StateConflict("A rejected historical gate cannot approve design publication")
+
     def prepare_design_source(self, rid, key):
         """Prepare D from the proven M; no model, writer or design approval."""
         cursor = self.require_current(rid, key)
@@ -996,7 +1173,7 @@ def require_design_source(candidates, ref, data, *, owner=None):
     cursor = candidates.store.get(ref.run, key, {})
     producer = candidates.store.get(ref.run, key + "/input", {})
     owner = owner if owner is not None else candidates.store.get(ref.run, key + "/design-source", {})
-    if (cursor.get("version") != 1 or cursor.get("phase") not in {"frozen", "design_permission_reserved", "design_pending"}
+    if (cursor.get("version") != 1 or cursor.get("phase") not in {"frozen", "design_permission_reserved", "design_pending", "design_accepted"}
             or producer.get("input") != cursor.get("input")
             or owner.get("input") != cursor.get("input") or owner.get("spec") != spec
             or owner.get("phase") != "initialized" or owner.get("candidate") != ref.model_dump()

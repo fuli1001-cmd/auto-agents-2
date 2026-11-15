@@ -122,13 +122,19 @@ class DesignDocuments:
                 if len(raw) != ref.get("bytes"):
                     continue
                 raw_review = json.loads(raw)
-                review = ReviewResult.model_validate(raw_review)
+                if pending.get("spec", {}).get("purpose") == "architecture_reassessment":
+                    from .delivery_design_reentry import DesignReassessmentReview
+                    review = DesignReassessmentReview.model_validate(raw_review)
+                else:
+                    review = ReviewResult.model_validate(raw_review)
             except (OSError, ValueError):
                 continue
             if (raw_review != pending["review"] or not pending.get("review_artifact")
                     and invocation.get("result") != raw_review):
                 continue
-            records.append({"origin": origin, "operation": "design/review", "documents": binding,
+            operation = (pending["delivery_design_reentry"] + "/design-review"
+                         if pending.get("delivery_design_reentry") else "design/review")
+            records.append({"origin": origin, "operation": operation, "documents": binding,
                 "reviewed_source_hash": pending["source_hash"], "independent_review": review.model_dump(),
                 "review_artifact": ref,
                 "specification_hash": pending.get("review_specification"),
@@ -141,6 +147,14 @@ class DesignDocuments:
         spec = digest(self.engine.store.get(rid, "clarify"))
         pending = self.engine.store.get(rid, "candidate/design", {})
         current = evidence["records"][0] if evidence["records"] else None
+        if pending.get("output_protocol") == "workspace-files-v1":
+            document = self.engine.store.get(rid, "design")
+            if (not pending.get("integrated") or pending.get("metadata") != document
+                    or not self.engine.authority.accepted(rid, "design", document)):
+                return {**evidence, "status": "unverified"}
+            if pending.get("delivery_design_reentry"):
+                from .delivery_design_reentry import DeliveryDesignReentry
+                DeliveryDesignReentry(self.engine).require_current(rid, pending["delivery_design_reentry"])
         if (not current or current["origin"] not in {"candidate/design", "design/review-receipt"}
                 or current["specification_hash"] != spec
                 or pending.get("review") and current["origin"] != "candidate/design"):
