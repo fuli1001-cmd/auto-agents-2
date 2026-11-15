@@ -423,6 +423,8 @@ def finish_handoff(store, rid, work):
     if not pointer:
         return
     journal = store.get(rid, pointer["journal"], {})
+    if journal.get("delivery_design_reentry"):
+        raise StateConflict("Design-transition plan handoff requires its exact controller continuation")
     if (journal.get("output_protocol") != "workspace-files-v1" or journal.get("phase") != "activated"
             or journal.get("integration") != str(work) or journal.get("plan") != store.get(rid, "plan")
             or store.get(rid, "plan_revision/current", {}).get("revision") != journal["base_revision"] + 1):

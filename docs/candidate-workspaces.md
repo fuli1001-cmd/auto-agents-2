@@ -1519,8 +1519,8 @@ independent design review bind their unique invocation, complete document set,
 old/new commitments, authority and source access. Candidate acceptance verifies
 those producers again in its transaction, including completed replay. These
 primitives require the separate Git handoff and stage-publication gates below.
-Plan activation, task continuity and fresh final delivery remain required before
-activating the complete production continuation.
+Controlled plan handoff, task continuity and fresh final delivery remain required
+before enabling the complete production continuation.
 
 The design candidate's private commit uses the ordinary private index and fixed
 controller intent. Independent input and intent producers bind its complete
@@ -1554,7 +1554,7 @@ The subsequent normal `plan_patch` permission/start is independently recorded
 against that publication. Its real decision and start producers explain only
 their exact ledger afterimages; they neither reopen the completed design permit
 nor grant a task writer. The bounded authoring and impact-review paths below
-consume these producers; plan activation remains a separate gate.
+consume these producers; activation uses the separate normal Store CAS below.
 
 The bounded design-plan proposal path now uses `DesignPlanMetadata` and explicit
 v3 materialization. It covers every frozen old task/global contract with exact
@@ -1577,8 +1577,8 @@ completed review never reissues a missing response. Rejected verdicts retain
 their admission reason and produce no accepted controller impact. Approved input
 unions structural, check-production, reviewed semantic and actual input/scope
 changes, then closes both dependency graphs. Noncanonical/unknown inputs require
-recheck; descendant inspection does not grant repair. Plan activation and explicit
-design-to-plan task continuity remain separate unfinished gates.
+recheck; descendant inspection does not grant repair. Explicit design-to-plan task
+continuity remains a separate unfinished gate.
 
 Plan acceptance now uses the actual reviewed candidate and the normal candidate
 gate/acceptance contracts. An independent immutable producer binds the original
@@ -1597,5 +1597,23 @@ raw commit and private ref. A known commit/ref before database publication is
 reconciled read-only. Offline fault tests cover that interruption, coherent
 tree/message/date replacement, protected-response loss and precheck downgrades,
 while preserving the shared HEAD/index and cumulative task budgets. These gates
-do not activate the global plan, discharge task continuity or qualify a native
-provider; the complete design-to-plan-to-final delivery path remains unfinished.
+do not themselves activate the global plan, discharge task continuity or qualify
+a native provider.
+
+The bounded activation path builds the standard journal from the actual accepted
+plan, original materialization and complete independent review. It retains the
+full review while passing only its established admission fields to the ordinary
+validator. The verified controller impact augments the normal invalidation set;
+ordinary and historical journals retain their existing schemas. The normal
+Store transaction updates the plan/revision and affected task states, preserving
+origins, cumulative rounds and genuine implementation evidence. A retained task
+snapshot stores the snapshot itself, separately from its presentation context.
+
+An immutable completion producer records only the normal transaction's controlled
+afterimage. Source, review objects, private Git intent and current authority are
+checked before publication; completed reentry consumes that producer read-only.
+Offline tests cover pre-transaction answer/budget/evidence drift, interruption
+after the real transaction and an affected retained implementation awaiting
+reverification. The typed Git handoff remains closed until its own exact
+continuation is connected. Task continuity, new final validation, original
+delivery adoption and native provider qualification remain incomplete.

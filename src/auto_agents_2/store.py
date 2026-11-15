@@ -145,7 +145,7 @@ class Store:
                 '/input', '/design-permission', '/design-start', '/design-git-input', '/design-git-intent',
                 '/design-handoff-input', '/design-publication', '/plan-permission', '/plan-start',
                 '/plan-input', '/plan-writer-input', '/plan-author-result', '/plan-precheck-input', '/plan-protection-input', '/plan-review',
-                '/plan-git-input', '/plan-git-intent')):
+                '/plan-git-input', '/plan-git-intent', '/plan-activation-input', '/plan-activation')):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:
@@ -231,6 +231,8 @@ class Store:
             key = "plan_revision/journal/" + journal_id
             get(key)
             journal = rows[key]
+            from .delivery_design_reentry import validate_plan_activation
+            design_impact = validate_plan_activation(self, db, rid, journal)
             from .final_plan_transition import validate_activation
             validate_activation(self, rid, journal, get)
             from .plan_candidates import validate_candidate_journal
@@ -274,8 +276,11 @@ class Store:
             )
             if requires_admission(journal):
                 from .config import ConfigStore
+                admission_options = {"shared_browsers": ConfigStore(self.root.parent).load().shared_cache.enabled}
+                if design_impact is not None:
+                    admission_options["design_impact"] = design_impact
                 validate_admission_journal(journal, get,
-                    shared_browsers=ConfigStore(self.root.parent).load().shared_cache.enabled)
+                    **admission_options)
             # History retains every old task/development slot, including evidence
             # outside the affected set. Freeze these and the fixed activation
             # inputs BEFORE any writes: later decisions must still see old done,
@@ -378,6 +383,8 @@ class Store:
                     "candidate": journal["candidate"], "commit": journal["candidate_commit"]})
             from .failed_environment_plan import record_activation as record_failed_activation
             record_failed_activation(self, db, rid, journal, key, rows.keys())
+            from .delivery_design_reentry import record_plan_activation
+            record_plan_activation(self, db, rid, journal, key)
             self._event(db, rid, "plan.patch_activated", {"revision": revision + 1, "affected": journal["affected"], "journal": key})
 
     def finish_plan_candidate_handoff(self, rid, pointer, journal, candidate):

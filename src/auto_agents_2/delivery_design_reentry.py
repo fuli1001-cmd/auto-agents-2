@@ -23,6 +23,7 @@ PREFIX = "delivery/design-reentry/"
 _design_dispatch = ContextVar("delivery_design_dispatch", default=None)
 _plan_dispatch = ContextVar("delivery_design_plan_dispatch", default=None)
 _plan_review_dispatch = ContextVar("delivery_design_plan_review_dispatch", default=None)
+_plan_activation_dispatch = ContextVar("delivery_design_plan_activation_dispatch", default=None)
 KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype", "prototype_approval",
         "design", "candidate/design", "design/review-receipt", "authority/accepted/design",
         "plan", "plan_revision/current", "authority/accepted/plan", "evidence_admission/active",
@@ -908,6 +909,181 @@ class DeliveryDesignReentry:
             publication=publish, before_tree=before_git, before_commit=before_git)
         return ref, metadata, acceptance, commit, review
 
+    async def prepare_plan_activation(self, rid, key):
+        """Prepare the real normal journal; this receipt alone cannot activate it."""
+        from .evidence_admission import admission_record
+        from .models import parse_plan
+        from .plan_candidates import PlanCandidates
+        from .plan_proposals import DesignPlanReview
+        from .safe_files import read_regular
+        ref, plan, acceptance, commit, _ = await self.commit_plan_candidate(rid, key)
+        pointer = self.store.get(rid, key + "/plan-review")
+        record = self.require_publication_artifact(pointer)
+        review = DesignPlanReview.model_validate(record["review"])
+        identity = record["authority"]["operation"].removeprefix("recovery/patch-review/")
+        reservation = PlanCandidates.key(identity)
+        pending = self.store.get(rid, reservation)
+        previous = parse_plan(record["context"]["previous_plan"])
+        from .plan_revision import parse_plan_patch
+        patch = parse_plan_patch(record["patch"])
+        if patch.timing_corrections or patch.contract_corrections or previous.mode == "verification_only":
+            raise StateConflict("Design-plan correction/coverage activation requires its exact existing specialized proof")
+        impact = record["controller_impact"]
+        work = Path(pending["integration"])
+        document = work / "docs/aa2/plan.md"
+        snapshots = {}
+        for task_id in impact["affected"]:
+            saved = self.store.get(rid, "develop/task/" + task_id)
+            if saved and task_id not in self.store.get(rid, "develop/done", []):
+                snapshot, _ = PlanCandidates(self.engine).snapshot_task(rid, task_id, saved)
+                snapshots[task_id] = snapshot
+        journal = {"version": 1, "phase": "prepared", "base_revision": pending["context"]["base_revision"],
+            "previous_plan": previous.model_dump(), "plan": plan.model_dump(), "patch": record["patch"],
+            "review": record["review"], "affected": impact["affected"], "reopen": impact["repair"],
+            "reason": patch.reason, "snapshots": snapshots,
+            "source_hash": pending["source_hash"], "base_commit": pending["base_commit"],
+            "document_preimage": {"path": "docs/aa2/plan.md", "before": digest(read_regular(document, 4 * 1024 * 1024)),
+                                  "mode": document.stat().st_mode & 0o7777},
+            "proposal_materialization": record["materialization"],
+            "materialized_candidate": record["context"]["plan_materialized_candidate"],
+            "evidence_admission": admission_record(plan, review, record["context"], previous=previous, patch=patch,
+                affected=impact["affected"], reopen=impact["repair"]),
+            "output_protocol": "workspace-files-v1", "candidate": ref.model_dump(),
+            "candidate_source_hash": PlanCandidates(self.engine).source_hash(pending),
+            "candidate_commit": commit, "candidate_acceptance": acceptance,
+            "candidate_reservation": reservation, "integration": str(work),
+            "delivery_design_reentry": key, "delivery_design_plan_review": pointer}
+        value = {"version": 1, "journal_id": identity, "journal": journal, "review": pointer,
+                 "input": self.store.get(rid, key + "/plan-input"), "controller_impact": impact,
+                 "git": self.store.get(rid, key + "/plan-git")}
+        result = self.artifacts.put(value, "delivery_design_plan_activation_input")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.require_plan_acceptance(db, rid, key, ref, self.candidates.record(ref), record)
+            if (self.store.checkpoint_get_db(db, rid, key + "/plan-review") != pointer
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-input") != value["input"]
+                    or self.store.checkpoint_get_db(db, rid, key + "/plan-git") != value["git"]
+                    or self.require_publication_artifact(result) != value):
+                raise StateConflict("Design-plan activation input changed before reservation")
+            def get(name, default=None):
+                return (self.store._submitted_answers(db, rid) if name == "authority/submitted-answers"
+                    else self.store.checkpoint_get_db(db, rid, name, default))
+            self.validate_plan_activation_journal(rid, value, get)
+            existing = self.store.checkpoint_get_db(db, rid, key + "/plan-activation-input")
+            if existing not in (None, result):
+                raise StateConflict("Design-plan activation cannot refresh its original journal")
+            self.store._put(db, rid, key + "/plan-activation-input", result)
+        return value
+
+    def validate_plan_activation_journal(self, rid, value, get):
+        from .contract_corrections import validate_contract_journal
+        from .evidence_admission import validate_admission_journal
+        from .plan_candidates import validate_candidate_journal
+        from .plan_proposals import validate_materialization
+        from .plan_revision import require_original_patch_approval, validate_timing_journal
+        from .review_authority import validate_journal_authority
+        journal = value["journal"]
+        require_original_patch_approval(journal)
+        validate_candidate_journal(self.store, rid, journal, get)
+        validate_materialization(journal, get, self.store.root, value["journal_id"])
+        validate_timing_journal(journal)
+        validate_contract_journal(journal, get)
+        validate_journal_authority(journal, get)
+        validate_admission_journal(journal, get, shared_browsers=self.engine.config.load().shared_cache.enabled,
+                                   design_impact=value["controller_impact"])
+
+    async def activate_plan(self, rid, key):
+        """Run the ordinary activation CAS, retaining its exact controlled afterimage."""
+        existing = self.store.get(rid, key + "/plan-activation")
+        if existing is not None:
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.require_current_db(db, rid, key)
+                self.require_plan_activation_result(db, rid, key, existing)
+                return existing["journal"]
+        value = await self.prepare_plan_activation(rid, key)
+        pointer = self.store.get(rid, key + "/plan-activation-input")
+        journal_key = "plan_revision/journal/" + value["journal_id"]
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.require_plan_activation_input(db, rid, key, pointer, value)
+            previous = self.store.checkpoint_get_db(db, rid, journal_key)
+            if previous not in (None, value["journal"]):
+                raise StateConflict("Plan activation journal already has another retained operation")
+            self.store._put(db, rid, journal_key, value["journal"])
+        scope = {"service": self, "run": rid, "key": key, "input": pointer, "value": value}
+        token = _plan_activation_dispatch.set(scope)
+        try:
+            self.store.activate_plan_patch(rid, value["journal_id"])
+        finally:
+            _plan_activation_dispatch.reset(token)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.require_current_db(db, rid, key)
+            result = self.store.checkpoint_get_db(db, rid, key + "/plan-activation")
+            self.require_plan_activation_result(db, rid, key, result)
+            return result["journal"]
+
+    def require_plan_activation_input(self, db, rid, key, pointer, value):
+        if (self.store.checkpoint_get_db(db, rid, key + "/plan-activation-input") != pointer
+                or self.require_publication_artifact(pointer) != value
+                or value["journal"]["delivery_design_reentry"] != key
+                or self.store.checkpoint_get_db(db, rid, key + "/plan-review") != value["review"]
+                or self.store.checkpoint_get_db(db, rid, key + "/plan-input") != value["input"]
+                or self.store.checkpoint_get_db(db, rid, key + "/plan-git") != value["git"]):
+            raise StateConflict("Plan activation lost its exact independent prepared input")
+        record = self.require_publication_artifact(value["review"])
+        ref = CandidateRef.model_validate(value["journal"]["candidate"])
+        data = self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id)
+        self.require_plan_acceptance(db, rid, key, ref, data, record)
+        if (value["controller_impact"] != record["controller_impact"]
+                or data.get("commit") != value["journal"]["candidate_commit"]
+                or value["journal"]["review"] != record["review"]
+                or value["journal"]["plan"] != record["plan"]):
+            raise StateConflict("Plan activation cannot replace its independent review/commit/impact")
+        self.require_plan_activation_git(rid, ref, data, value["git"])
+        return ref, data, record
+
+    def require_plan_activation_git(self, rid, ref, data, journal):
+        from .candidate_workspace import directory_identity
+        from .workspace import CandidateGit
+        controller = CandidateGit(self.engine.project, Path(ref.source), self.store.root / "candidate-control" / rid / ref.id)
+        key = data["spec"]["contracts"]["delivery_plan_reentry"]
+        pointer = self.store.get(rid, key + "/plan-git-input")
+        original = self.require_publication_artifact(pointer)
+        intent = journal["intent"]
+        if (journal.get("phase") != "committed" or journal.get("input") != pointer
+                or journal.get("commit") != data.get("commit") or data.get("commit_intent") != intent
+                or original["repository"] != {"path": str(controller.git_dir), "identity": directory_identity(controller.git_dir)}
+                or original["control"] != {"path": str(controller.control), "identity": directory_identity(controller.control), "index": str(controller.index)}
+                or self.store.get(rid, key + "/plan-git-intent") != journal["intent_receipt"]
+                or self.require_publication_artifact(journal["intent_receipt"]) != {"version": 1, "input": pointer, "intent": intent}
+                or {**original["before"], "status": "COMMITTED", "commit": data["commit"], "commit_intent": intent} != data):
+            raise StateConflict("Plan activation lost its exact fixed Git input/intent/source")
+        seal = self.candidates.verify_seal(ref, ref.seal)
+        controller.require_tree(intent["tree"], data["baseline"], seal, self.artifacts)
+        controller.require_checkout_bytes(intent["tree"], seal)
+        controller.require_commit(intent, data["commit"])
+        if controller.run("for-each-ref", "--format=%(objectname)", intent["ref"]).decode().strip() != data["commit"]:
+            raise StateConflict("Plan activation private ref changed")
+
+    def require_plan_activation_result(self, db, rid, key, result):
+        if (not result or result.get("version") != 1
+                or self.store.checkpoint_get_db(db, rid, key + "/plan-activation") != result
+                or self.store.checkpoint_get_db(db, rid, key + "/plan-activation-input") != result["input"]):
+            raise StateConflict("Plan activation lost its immutable completion producer")
+        value = self.require_publication_artifact(result["input"])
+        if (result["journal"] != {**value["journal"], "phase": "activated"}
+                or self.store.checkpoint_get_db(db, rid, result["journal_key"]) != result["journal"]
+                or self._guards(db, rid, result["extra"]) != result["after"]):
+            raise StateConflict("Plan activation completion has an unexplained consumer/budget afterimage")
+        for pointer in result["objects"]:
+            self.artifacts.bytes(pointer)
+        ref = CandidateRef.model_validate(value["journal"]["candidate"])
+        data = self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id)
+        self.require_plan_activation_git(rid, ref, data, value["git"])
+        return value
+
     def require_handoff_scene(self, rid, value, work):
         """Admit only this design's exact fixed FF postimage, never new lineage."""
         from .candidate_task_handoff import snapshot
@@ -1179,7 +1355,9 @@ class DeliveryDesignReentry:
                 or self._guards(db, rid, extra) != expected):
             raise StateConflict("Accepted design stage has an unexplained authority/budget afterimage")
         value = self.artifacts.json(cursor["input"])
-        self.require_original_wires(db, rid, value, replaced=result["updates"])
+        activated = self.store.checkpoint_get_db(db, rid, key + "/plan-activation")
+        replaced = set(result["updates"]) | (set(activated["changed"]) if activated is not None else set())
+        self.require_original_wires(db, rid, value, replaced=replaced)
         ref = CandidateRef.model_validate(result["candidate"])
         data = self.candidates.record(ref)
         if (self.store.checkpoint_get_db(db, rid, key + "/design-handoff-input") != result["handoff"]
@@ -1223,6 +1401,12 @@ class DeliveryDesignReentry:
             if started != {"version": 1, "permission": digest(owner), "updates": changes}:
                 raise StateConflict("Plan start lost its exact normal permission afterimage")
             expected.update(changes)
+        activated = self.store.checkpoint_get_db(db, rid, key + "/plan-activation")
+        if activated is not None:
+            if any(activated["before"].get(name) != value for name, value in expected.items()):
+                raise StateConflict("Plan activation cannot replace its original design/permission preimage")
+            self.require_plan_activation_result(db, rid, key, activated)
+            expected, extra = activated["after"], activated["extra"]
         return expected, extra
 
     async def authorize_plan(self, rid, key):
@@ -1685,6 +1869,107 @@ class DeliveryDesignReentry:
             self.store._put(db, rid, owner_key, updated)
         require_design_source(self.candidates, ref, self.candidates.record(ref))
         return ref
+
+
+def validate_plan_activation(store, db, rid, journal):
+    """Only this verified owner may enter the ordinary activation transaction."""
+    key = journal.get("delivery_design_reentry")
+    if not key:
+        return None
+    scope = _plan_activation_dispatch.get()
+    if scope is None or scope["run"] != rid or scope["key"] != key or scope["service"].store is not store:
+        raise StateConflict("Design-plan activation requires its exact retained controller owner")
+    service, value = scope["service"], scope["value"]
+    if journal["phase"] == "activated":
+        service.require_current_db(db, rid, key)
+        service.require_plan_activation_result(db, rid, key, store.checkpoint_get_db(db, rid, key + "/plan-activation"))
+        return value["controller_impact"]
+    if journal != value["journal"]:
+        raise StateConflict("Design-plan activation journal changed before the normal CAS")
+    ref, data, record = service.require_plan_activation_input(db, rid, key, scope["input"], value)
+    cursor = service.require_current_db(db, rid, key)
+    publication = service.require_publication_artifact(cursor["publication"])
+    _, extra = service.published_expected(db, rid, key, cursor, publication)
+    from .check_production import activation_updates
+    extra = [*extra, *activation_updates(journal["evidence_admission"])]
+    pending = store.checkpoint_get_db(db, rid, journal["candidate_reservation"])
+    operation = pending["spec"]["operation"]
+    extra = sorted(set(extra) | {journal["candidate_reservation"], "workspace-candidate/" + ref.id,
+        "plan_revision/journal/" + value["journal_id"], "plan_revision/pending-handoff",
+        "plan_revision/history/" + str(journal["base_revision"]),
+        "authoring/" + digest([operation, pending["spec"]["generation"]]),
+        "invocation/" + operation + "/workspace/" + str(pending["spec"]["generation"]),
+        "invocation/" + record["authority"]["operation"], "authority/reviews/" + digest(record["review"]),
+        "recovery/patch-materialization/" + value["journal_id"],
+        "recovery/patch-context/" + value["journal_id"],
+        "candidate-cleanup/" + data["writer"]["attempt"],
+        *(key + suffix for suffix in ("/plan-input", "/plan-permission", "/plan-start", "/plan-writer-input",
+            "/plan-author-result", "/plan-precheck-input", "/plan-protection-input", "/plan-review",
+            "/plan-git", "/plan-git-input", "/plan-git-intent", "/plan-activation-input")),
+        *(prefix + task["id"] for task in journal["plan"]["tasks"] for prefix in ("develop/task/", "task_state/"))})
+    protected = store.checkpoint_get_db(db, rid, key + "/plan-protection-input")
+    if protected:
+        chain = service.require_publication_artifact(protected)
+        extra.extend(("invocation/" + chain["proof"]["operation"], "authority/reviews/" + digest(chain["invocation"]["result"])))
+    before = service._guards(db, rid, extra)
+    objects = {}
+    def references(item):
+        if isinstance(item, dict):
+            if {"hash", "kind", "bytes"} <= item.keys():
+                service.artifacts.bytes(item)
+                objects[digest(item)] = item
+            else:
+                for child in item.values():
+                    references(child)
+        elif isinstance(item, list):
+            for child in item:
+                references(child)
+    references([value, record, data, before])
+    receipt = service.artifacts.json(data["acceptance"])
+    references(receipt)
+    scope["prepared"] = {"before": before, "extra": sorted(set(extra)), "objects": list(objects.values()),
+                         "candidate": ref.model_dump(), "data": data}
+    return value["controller_impact"]
+
+
+def record_plan_activation(store, db, rid, journal, journal_key):
+    if not journal.get("delivery_design_reentry"):
+        return
+    scope = _plan_activation_dispatch.get()
+    if scope is None or scope["run"] != rid or scope["key"] != journal["delivery_design_reentry"] or "prepared" not in scope:
+        raise StateConflict("Plan activation lost its validated transaction owner")
+    service, value, prepared = scope["service"], scope["value"], scope["prepared"]
+    before = prepared["before"]
+    after = service._guards(db, rid, prepared["extra"])
+    changed = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
+    from .check_production import activation_updates
+    allowed = {"plan", "task_origins", "develop/done", "plan_revision/current", "authority/accepted/plan",
+        "readme", "candidate/readme", "verify/candidate", "plan_revision/pending-handoff", journal_key,
+        "plan_revision/history/" + str(journal["base_revision"]),
+        *activation_updates(journal["evidence_admission"]),
+        *(prefix + task for task in journal["affected"] for prefix in ("develop/task/", "task_state/"))}
+    allowed |= {name for name in changed if name.startswith("verify/") and after.get(name) is None}
+    origins = {**before.get("task_origins", {}), **{task["id"]: task["origin_id"] for task in journal["plan"]["tasks"]}}
+    done = sorted((set(before.get("develop/done") or []) - set(journal["affected"])) & {task["id"] for task in journal["plan"]["tasks"]})
+    if (not changed <= allowed or after["task_origins"] != origins or after["develop/done"] != done
+            or after["plan"] != journal["plan"] or after["plan_revision/current"] != {"version": 1, "revision": journal["base_revision"] + 1}
+            or after["authority/accepted/plan"] != {"version": 1, "artifact_hash": digest(journal["plan"]),
+                "review_hash": digest(journal["review"]), "review_key": "authority/reviews/" + digest(journal["review"]) }
+            or after[journal_key] != {**journal, "phase": "activated"}):
+        raise StateConflict("Normal plan activation produced an unrelated authority/budget/source afterimage")
+    for pointer in prepared["objects"]:
+        service.artifacts.bytes(pointer)
+    ref = CandidateRef.model_validate(prepared["candidate"])
+    if store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != prepared["data"]:
+        raise StateConflict("Plan source changed during activation")
+    service.require_plan_activation_git(rid, ref, prepared["data"], value["git"])
+    cursor = store.checkpoint_get_db(db, rid, scope["key"])
+    original = service.artifacts.json(cursor["input"])
+    service.require_handoff_scene(rid, original, Path(journal["integration"]))
+    result = {"version": 1, "input": scope["input"], "journal_key": journal_key,
+              "journal": {**journal, "phase": "activated"}, "before": before, "after": after,
+              "extra": prepared["extra"], "changed": sorted(changed), "objects": prepared["objects"]}
+    store._put(db, rid, scope["key"] + "/plan-activation", result)
 
 
 def require_design_source(candidates, ref, data, *, owner=None):

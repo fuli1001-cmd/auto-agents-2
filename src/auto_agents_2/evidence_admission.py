@@ -230,7 +230,7 @@ def requires_admission(journal):
             or any("evidence_contract" in journal.get(key, {}) for key in ("plan", "previous_plan", "patch")))
 
 
-def validate_admission_journal(journal, get, *, shared_browsers=False):
+def validate_admission_journal(journal, get, *, shared_browsers=False, design_impact=None):
     candidate_data, patch_data = journal["plan"], journal["patch"]
     record = journal.get("evidence_admission")
     if not requires_admission(journal):
@@ -270,10 +270,24 @@ def validate_admission_journal(journal, get, *, shared_browsers=False):
     candidate, affected, reopen = apply_patch(previous, patch, journal["base_revision"], set(patch.failure_ids),
         {t.id: t.origin_id for t in previous.tasks}, coverage_verified=coverage_verified,
         source_correction=plan_source_correction(get, previous), recording_scope=journal_scope(journal, get))
-    review = EvidencePatchReview.model_validate(journal["review"])
-    validate_admission_review(candidate, review, {**context, "previous_plan": previous.model_dump(),
+    if journal.get("delivery_design_reentry"):
+        from .plan_proposals import DesignPlanReview
+        if design_impact is None or design_impact.get("unassigned_repair_obligations"):
+            raise AA2Error("Design-plan admission requires its verified complete controller impact")
+        review = DesignPlanReview.model_validate(journal["review"])
+        admission_view = EvidencePatchReview.model_validate(review.model_dump(exclude={
+            "design_impact", "proposed_impact_hash"}))
+    else:
+        if design_impact is not None:
+            raise AA2Error("Ordinary plan admission cannot borrow design-transition impact")
+        review = EvidencePatchReview.model_validate(journal["review"])
+        admission_view = review
+    validate_admission_review(candidate, admission_view, {**context, "previous_plan": previous.model_dump(),
         "patch": patch.model_dump()}, allow_user_blocker=False)
     affected |= journal_affected(previous, candidate, journal)
+    if design_impact is not None:
+        affected |= set(design_impact["affected"])
+        reopen |= set(design_impact["repair"])
     expected = admission_record(candidate, review, context, previous=previous, patch=patch,
                                 affected=affected, reopen=reopen, coverage=coverage)
     if (record != expected or candidate.model_dump() != candidate_data

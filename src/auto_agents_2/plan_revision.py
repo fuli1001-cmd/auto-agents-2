@@ -35,7 +35,11 @@ def require_original_patch_approval(journal):
     from .faults import StateConflict
     try:
         original = journal['review']
-        review_type = (EvidencePatchReview if 'evidence_assessment' in original else
+        if journal.get('delivery_design_reentry'):
+            from .plan_proposals import DesignPlanReview
+            review_type = DesignPlanReview
+        else:
+            review_type = (EvidencePatchReview if 'evidence_assessment' in original else
                        ContractPlanReview if 'contract_reviews' in original else
                        TimingPlanReview if 'timing_reviews' in original else ReviewResult)
         if not review_type.model_validate(original).approved:
