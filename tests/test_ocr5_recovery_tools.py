@@ -80,10 +80,15 @@ async def test_verification_only_resume_renews_coverage_with_pending_flag(tmp_pa
     interrupted = []
     def interrupt(self, path, ref, message, **kwargs):
         result = checkpoint(self, path, ref, message, **kwargs)
-        if ref.endswith('/design') and not interrupted:
+        parts = ref.split('/')
+        if len(parts) == 4 and parts[:2] == ['refs', 'aa2'] and parts[-1] == 'design' and not interrupted:
             interrupted.append(True)
             store = Store(self.project)
             rid = store.current()['id']
+            assert parts[2] == rid
+            assert store.get(rid, 'plan')['mode'] == 'verification_only'
+            assert store.get(rid, 'authority/accepted/plan')
+            assert store.get(rid, 'design/review-receipt')['review']['approved']
             store.checkpoint(rid, 'recovery/implementation_pending', True)
             raise asyncio.CancelledError()
         return result

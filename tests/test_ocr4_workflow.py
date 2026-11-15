@@ -38,7 +38,7 @@ async def test_first_satisfied_frontend_gets_contracts_and_approval_without_impl
     (project / 'tests').mkdir()
     (project / 'tests/test_calc.py').write_text('from calc import add\ndef test_sum():\n    assert add(2, 3) == 5\n')
     class ExistingFrontend(CodingAgent):
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             if stage == 'prototype':
                 self.calls.append((stage, fresh))
                 return DocumentResult(summary='Existing screen contract', document='Prototype',
@@ -54,7 +54,7 @@ async def test_first_satisfied_frontend_gets_contracts_and_approval_without_impl
                     runtime_probes=[Command(argv=[sys.executable, '-c', 'from calc import add; assert add(2,3)==5'])],
                     preview=PreviewSpec(command=Command(argv=[sys.executable, '-m', 'http.server', '{port}'])))
             assert stage != 'implement', 'Satisfied behaviour must not be reimplemented'
-            result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            result = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
             if stage == 'clarify':
                 result.frontend, result.ui_changes = True, False
             return result
@@ -100,7 +100,9 @@ async def test_first_satisfied_frontend_gets_contracts_and_approval_without_impl
     assert retained[0]['body_sha256'] == digest(design_body)
     assert workflow.artifacts.read(retained[0]['retrieval']['artifact']) == design_body
     assert workflow.artifacts.bytes(retained[0]['retrieval']['raw']) == design_body.encode()
-    assert 'visual_brief' not in workflow.store.get(result['id'], 'clarify')
+    clarified = workflow.store.get(result['id'], 'clarify')
+    assert clarified['output_protocol'] == 'workspace-files-v1'
+    assert clarified['visual_brief'] is None
 
 
 def test_empty_plan_requires_mode_and_verified_coverage():
