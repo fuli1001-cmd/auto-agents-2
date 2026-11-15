@@ -95,7 +95,7 @@ async def test_real_engine_pause_resume_final_and_nochange_receive_captured_scop
             self.paused = False
             self.seen = []
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
+        async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
             prepared = ContextPlanner(workflow.artifacts).prepare(stage, context, workspace, run_id=run_id)
             if stage in {'plan', 'implement', 'verify'} or stage == 'review' and context.get('review_kind') in {'plan', 'implementation'}:
                 prompt, _ = PromptCompiler().compile(stage, prepared.payload)
@@ -105,14 +105,16 @@ async def test_real_engine_pause_resume_final_and_nochange_receive_captured_scop
                 assert facts['capture_scope'] == resolution_capture_scope()
                 assert facts['environment_hash'] == row['environment_hash']
                 self.seen.append(operation)
-            if operation == 'develop/task/T1/review' and not self.paused:
+            if stage == 'review' and context.get('review_kind') == 'implementation' and not self.paused:
                 self.paused = True
                 raise asyncio.CancelledError()
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
 
     agent = Reviewer()
     workflow = engine(tmp_path, agent)
     workflow.environments = manager
+    workflow.delivery.environments = manager
+    assert workflow.delivery.environments is workflow.environments
     # Restore the actual Engine environment entrypoints. Only Conda installation
     # and its interpreter probe use the existing offline installed-prefix fixture;
     # no test injects a prebuilt environment_resolution artifact into the caller.
@@ -130,7 +132,8 @@ async def test_real_engine_pause_resume_final_and_nochange_receive_captured_scop
     result = await workflow.start()
     assert result['status'] == 'SUCCEEDED'
     assert workflow.store.get(rid, 'rounds/T1')['round'] == rounds
-    assert 'develop/task/T1/review' in agent.seen and 'final-review' in agent.seen
+    assert any(key.startswith('develop/task/T1/candidate-review/') for key in agent.seen)
+    assert 'final-review' in agent.seen
     receipt = workflow.store.get(rid, 'delivery/receipt')
     assert workflow.artifacts.json(receipt['runtime']['resolution'])['capture_scope'] == resolution_capture_scope()
     agent.seen.clear()
