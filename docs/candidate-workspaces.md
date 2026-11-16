@@ -1900,6 +1900,20 @@ failure and publication-time budget drift leave the pending observation and
 newer state intact. No model, command, artifact recreation or FF is needed for
 the proven restart.
 
+Journal adoption now has a separate immutable input reservation. It binds the
+verified result, original owner producer, complete original unpublished journal,
+global consumer preimages, existing final action/cycle and all task budgets.
+Its only proposed journal image preserves the original incoming and cumulative
+delivery fields, uses the actual verified result and sets `old` to that incoming.
+Reservation leaves the journal and global final slots unchanged.
+
+A once-only start fixes the input bytes before artifact production. Interrupted
+never-registered deterministic data can finish; registered data is read-only.
+The start, bytes, complete owner/evidence and consumer beforeimage are checked
+again inside publication. A changed final observation counter refuses both the
+first publication and later resampling, preserving the newer counter and original
+start. Actual adoption and final progress/action settlement remain pending.
+
 These are bounded backend preparation/check/review/private-acceptance results,
 including offline faults and default-path compatibility tests. The frontend
 browser continuation, review-refusal recovery, global final publication/progress

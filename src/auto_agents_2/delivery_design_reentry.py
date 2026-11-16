@@ -2805,6 +2805,89 @@ class DeliveryDesignReentry:
         with authority_read_snapshot(self.store) as db:
             return self.require_final_verified(db, rid, key)
 
+    def final_adoption_input(self, db, rid, key):
+        """Freeze the original journal and complete terminal-consumer beforeimage."""
+        verified = self.require_final_verified(db, rid, key)
+        cursor = self.store.checkpoint_get_db(db, rid, key)
+        producer = self.store.checkpoint_get_db(db, rid, key + "/input")
+        if not cursor or producer != {"version": 1, "input": cursor.get("input")}:
+            raise StateConflict("Final adoption lost its original immutable owner input producer")
+        original = self.require_publication_artifact(cursor["input"])
+        journal = self.store.checkpoint_get_db(db, rid, "delivery/journal")
+        if (journal != original["journal"] or journal.get("phase") != "reintegrating"
+                or not journal.get("incoming") or journal.get("publication_started")):
+            raise StateConflict("Final adoption requires its exact original unpublished delivery journal")
+        names = {"delivery/journal", "candidate/readme", "readme", "verify/identity", "verify/checks",
+            "verify/review", "verify/review_identity", "verify/visuals", "verify/candidate", "verify/checkout_policy",
+            "verify/review-evidence", "automation/final-round", "automation/progress/final", "rounds/final",
+            "replanning/evidence/final-checks", "recovery/final-action"}
+        action = self.store.checkpoint_get_db(db, rid, "recovery/final-action")
+        if action:
+            permit = self.store.checkpoint_get_db(db, rid, action)
+            if not isinstance(permit, dict) or not permit.get("cycle_id"):
+                raise StateConflict("Final adoption lost its existing action/cycle proof")
+            names.update((action, "recovery/cycles/" + permit["cycle_id"]))
+        before = {name: self.store.checkpoint_get_db(db, rid, name) for name in sorted(names)}
+        origins = {"origins": self.store.checkpoint_get_db(db, rid, "task_origins") or {},
+            "budgets": {name.removeprefix("rounds/"): value for name, value in
+                self.store.checkpoint_rows_db(db, rid, prefix="rounds/") if name != "rounds/delivery"}}
+        return {"version": 1, "run": rid, "owner": key,
+            "verified": self.store.checkpoint_get_db(db, rid, key + "/final-verified"),
+            "original": cursor["input"], "original_producer": producer,
+            "before": before, "origin_state": origins,
+            "journal_after": {**journal, **verified["result"], "old": journal["incoming"], "phase": "ready"}}
+
+    def require_final_adoption_input(self, db, rid, key, pointer):
+        value = self.require_publication_artifact(pointer)
+        started = self.store.checkpoint_get_db(db, rid, key + "/final-adoption/start")
+        if started is not None and started != {"version": 1, "input": pointer, "value": value}:
+            raise StateConflict("Final adoption lost its original once-only input start")
+        if value != self.final_adoption_input(db, rid, key):
+            raise StateConflict("Final adoption input lost its original result/journal/consumer/budget binding")
+        return value
+
+    async def reserve_final_adoption(self, rid, key):
+        """Reserve the final journal CAS without publishing any terminal slots."""
+        name = key + "/final-adoption/input"
+        pointer = self.store.get(rid, name)
+        if pointer is not None:
+            with authority_read_snapshot(self.store) as db:
+                return pointer, self.require_final_adoption_input(db, rid, key, pointer)
+        if self.store.get(rid, key + "/final-verified") is None:
+            await self.publish_final_verified(rid, key)
+        with authority_read_snapshot(self.store) as db:
+            started = self.store.checkpoint_get_db(db, rid, key + "/final-adoption/start")
+            value = self.final_adoption_input(db, rid, key)
+            pointer = self.artifacts.reference(value, "delivery_final_adoption_input")
+            expected_start = {"version": 1, "input": pointer, "value": value}
+            if started is not None and started != expected_start:
+                raise StateConflict("Started final adoption cannot refresh its frozen beforeimage")
+        if started is None:
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if (self.store.checkpoint_get_db(db, rid, key + "/final-adoption/start") is not None
+                        or self.store.checkpoint_get_db(db, rid, name) is not None
+                        or self.final_adoption_input(db, rid, key) != value):
+                    raise StateConflict("Final adoption changed before its one-time start")
+                self.store._put(db, rid, key + "/final-adoption/start", expected_start)
+        with authority_read_snapshot(self.store) as db:
+            if self.store.checkpoint_get_db(db, rid, key + "/final-adoption/start") != expected_start:
+                raise StateConflict("Final adoption start changed before record production")
+            registered = data_registered(db, rid, pointer)
+            if registered:
+                require_registered_data(self.store, self.artifacts, db, rid, pointer, value)
+        if not registered and self.artifacts.put(value, "delivery_final_adoption_input") != pointer:
+            raise StateConflict("Final adoption input changed its fixed output identity")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self.store.checkpoint_get_db(db, rid, name) is not None
+                    or self.store.checkpoint_get_db(db, rid, key + "/final-adoption/start") != expected_start):
+                raise StateConflict("Final adoption input already has another producer")
+            require_registered_data(self.store, self.artifacts, db, rid, pointer, value)
+            self.require_final_adoption_input(db, rid, key, pointer)
+            self.store._put(db, rid, name, pointer)
+        return pointer, value
+
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors
         ref = CandidateRef.model_validate(data["ref"])
