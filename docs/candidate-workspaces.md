@@ -1851,9 +1851,23 @@ authority and budget transaction guards. Reentry consumes the original reservati
 and refuses changed control identity or a missing half; it does not build a tree,
 create a commit or change the shared index, HEAD or refs.
 
+The private commit now uses the ordinary private-index Git API, with full owner
+guards before tree construction, before commit and in each candidate/journal
+publication transaction. The immutable intent fixes the source, acceptance,
+complete tree, parents, controller message/date and exact private ref. Read-only
+consumption validates all sealed and inherited membership, checkout bytes and
+the complete raw commit object. Preparation recognizes only these exact owned
+intent/committed postimages.
+
+An existing exact private ref/object can reconcile Git-success-before-Store
+publication without tree construction or another commit. Completed replay remains
+read-only, and lost or changed input/intent/ref/tree/commit proof refuses rather
+than rebuilding. This step changes neither the project nor integration HEAD;
+ordinary integration handoff remains a separate guarded boundary.
+
 These are bounded backend preparation/check/review/private-acceptance results,
 including offline faults and default-path compatibility tests. The frontend
-browser continuation, review-refusal recovery, fixed private Git commit/handoff
+browser continuation, review-refusal recovery, integration handoff
 and adoption into the original delivery journal remain downstream obligations.
 Automatic continuation is not enabled by these results alone; native provider
 qualification and human approval requirements remain.

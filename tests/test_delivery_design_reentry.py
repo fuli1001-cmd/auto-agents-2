@@ -5050,7 +5050,7 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                 assert candidates.record(current) == after and workflow.store.task_origin_state(rid) == before_budget
                                 assert len(final_reviews) == len(check_sources) == len(environments) == 1
                                 assert workflow.store.get(rid, "delivery/journal") == value["journal"]
-                                if "_acceptance_git_input" in final_input_drift:
+                                if "_acceptance_git_" in final_input_drift:
                                     from auto_agents_2.workspace import CandidateGit, git
                                     git_dir = Path(git(workflow.project, "rev-parse", "--path-format=absolute", "--git-common-dir"))
                                     shared_index = (git_dir / "index").read_bytes()
@@ -5059,9 +5059,11 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                     assert git(workflow.project, "for-each-ref", "--format=%(objectname)", private_ref) == ""
                                     def no_git_write(*args, **kwargs):
                                         pytest.fail("Final Git input reservation must not build a tree, commit or accept Git")
-                                    monkeypatch.setattr(CandidateGit, "build_tree", no_git_write)
-                                    monkeypatch.setattr(CandidateGit, "commit", no_git_write)
-                                    monkeypatch.setattr(workflow.workspaces, "accept_candidate", no_git_write)
+                                    committing = "_git_commit" in final_input_drift
+                                    if not committing:
+                                        monkeypatch.setattr(CandidateGit, "build_tree", no_git_write)
+                                        monkeypatch.setattr(CandidateGit, "commit", no_git_write)
+                                        monkeypatch.setattr(workflow.workspaces, "accept_candidate", no_git_write)
                                     pointer, git_input = await owner.reserve_final_git(rid, key)
                                     assert git_input["before"] == after and git_input["acceptance"] == accepted
                                     assert git_input["control"]["index"] == str(workflow.store.root / "candidate-control" / rid / current.id / "index")
@@ -5071,7 +5073,78 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                         return put(value, kind, *args, **kwargs)
                                     monkeypatch.setattr(workflow.artifacts, "put", no_new_git_input)
                                     assert await owner.reserve_final_git(rid, key) == (pointer, git_input)
-                                    if final_input_drift.endswith("_git_input_control"):
+                                    expected_ref, expected_candidate = "", after
+                                    if committing:
+                                        integration = Path(workflow.store.get(rid, key + "/plan-activation")["journal"]["integration"])
+                                        integration_head = git(integration, "rev-parse", "HEAD")
+                                        if final_input_drift.endswith("_git_commit_after_git"):
+                                            git_accept = workflow.workspaces.accept_candidate
+                                            git_cut = []
+                                            def after_real_private_git(service, ref, acceptance, message, **kwargs):
+                                                publication = kwargs["publication"]
+                                                def before_store(candidate, source):
+                                                    if source["status"] == "COMMITTED" and not git_cut:
+                                                        assert git(workflow.project, "for-each-ref", "--format=%(objectname)", private_ref) == source["commit"]
+                                                        git_cut.append(source["commit"])
+                                                        raise asyncio.CancelledError("Real private Git/ref completed before Store commit publication")
+                                                    return publication(candidate, source)
+                                                return git_accept(service, ref, acceptance, message, **{**kwargs, "publication": before_store})
+                                            monkeypatch.setattr(workflow.workspaces, "accept_candidate", after_real_private_git)
+                                            with pytest.raises(asyncio.CancelledError):
+                                                await owner.commit_final_candidate(rid, key)
+                                            assert len(git_cut) == 1
+                                            assert workflow.store.get(rid, key + "/final-git")["phase"] == "intent"
+                                            assert candidates.record(current)["status"] == "ACCEPTED"
+                                            monkeypatch.setattr(CandidateGit, "build_tree", no_git_write)
+                                            monkeypatch.setattr(CandidateGit, "commit", no_git_write)
+                                            monkeypatch.setattr(workflow.workspaces, "accept_candidate", no_git_write)
+                                        elif final_input_drift.endswith("_git_commit_before_tree"):
+                                            git_accept = workflow.workspaces.accept_candidate
+                                            tree_race = []
+                                            def changed_before_first_git(service, ref, acceptance, message, **kwargs):
+                                                before_tree = kwargs["before_tree"]
+                                                def drift_before_tree(candidate, source, *args):
+                                                    workflow.store.update(rid, replans=47)
+                                                    tree_race.append(True)
+                                                    return before_tree(candidate, source, *args)
+                                                return git_accept(service, ref, acceptance, message,
+                                                    **{**kwargs, "before_tree": drift_before_tree})
+                                            monkeypatch.setattr(workflow.workspaces, "accept_candidate", changed_before_first_git)
+                                            monkeypatch.setattr(CandidateGit, "build_tree", no_git_write)
+                                            monkeypatch.setattr(CandidateGit, "commit", no_git_write)
+                                            with pytest.raises(StateConflict):
+                                                await owner.commit_final_candidate(rid, key)
+                                            assert tree_race == [True] and workflow.store.run(rid)["data"]["replans"] == 47
+                                            assert candidates.record(current) == after
+                                            assert workflow.store.get(rid, key + "/final-git")["phase"] == "reserved"
+                                            assert workflow.store.get(rid, key + "/final-git-intent") is None
+                                            assert (git_dir / "index").read_bytes() == shared_index
+                                            assert git(workflow.project, "rev-parse", "HEAD") == public_head
+                                            assert git(integration, "rev-parse", "HEAD") == integration_head
+                                            assert git(workflow.project, "for-each-ref", "--format=%(objectname)", private_ref) == ""
+                                            assert workflow.store.task_origin_state(rid) == before_budget
+                                            raise asyncio.CancelledError("Actual before-tree budget drift refused without Git write or source replacement")
+                                        committed_ref, commit = await owner.commit_final_candidate(rid, key)
+                                        assert committed_ref == current
+                                        expected_ref, expected_candidate = commit, candidates.record(current)
+                                        assert expected_candidate["status"] == "COMMITTED" and expected_candidate["commit"] == commit
+                                        intent = expected_candidate["commit_intent"]
+                                        assert intent["seal"] == current.seal and intent["acceptance"] == accepted["acceptance"]
+                                        assert intent["parents"] == [after["baseline"]["commit"]]
+                                        controller = CandidateGit(workflow.project, Path(current.source),
+                                            workflow.store.root / "candidate-control" / rid / current.id, readonly=True)
+                                        controller.require_tree(intent["tree"], after["baseline"], candidates.verify_seal(current, current.seal), workflow.artifacts)
+                                        controller.require_checkout_bytes(intent["tree"], candidates.verify_seal(current, current.seal))
+                                        controller.require_commit(intent, commit)
+                                        assert workflow.artifacts.json(workflow.store.get(rid, key + "/final-git-intent")) == {
+                                            "version": 1, "input": pointer, "intent": intent}
+                                        assert workflow.store.get(rid, key + "/final-git")["phase"] == "committed"
+                                        assert git(integration, "rev-parse", "HEAD") == integration_head
+                                        monkeypatch.setattr(CandidateGit, "build_tree", no_git_write)
+                                        monkeypatch.setattr(CandidateGit, "commit", no_git_write)
+                                        monkeypatch.setattr(workflow.workspaces, "accept_candidate", no_git_write)
+                                        assert await owner.commit_final_candidate(rid, key) == (current, commit)
+                                    elif final_input_drift.endswith("_git_input_control"):
                                         control = Path(git_input["control"]["path"])
                                         retained = control.with_name(control.name + "-retained-original-control")
                                         control.rename(retained)
@@ -5082,8 +5155,8 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                         assert workflow.store.get(rid, key + "/final-git-input") == pointer
                                     assert (git_dir / "index").read_bytes() == shared_index
                                     assert git(workflow.project, "rev-parse", "HEAD") == public_head
-                                    assert git(workflow.project, "for-each-ref", "--format=%(objectname)", private_ref) == ""
-                                    assert candidates.record(current) == after and workflow.store.task_origin_state(rid) == before_budget
+                                    assert git(workflow.project, "for-each-ref", "--format=%(objectname)", private_ref) == expected_ref
+                                    assert candidates.record(current) == expected_candidate and workflow.store.task_origin_state(rid) == before_budget
                     if final_input_drift.endswith("_static_reserved"):
                         assert workflow.store.get(rid, native_key) == reserved_journal
                         completed = workflow.store.get(rid, key + "/final-preparation/static/agent_instructions/completed")
@@ -5252,6 +5325,21 @@ async def test_final_private_git_input_binds_original_accepted_source_without_gi
     suffix = "git_input" if boundary == "normal" else "git_input_control"
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_" + suffix)
+
+
+async def test_final_private_commit_uses_original_fixed_intent_and_readonly_completed_replay(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_commit")
+
+
+async def test_final_private_git_completed_before_store_reconciles_without_repeating_git(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_commit_after_git")
+
+
+async def test_final_private_commit_before_tree_rechecks_full_owner_without_git_writes(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_commit_before_tree")
 
 
 @pytest.mark.parametrize("boundary", ["gate_cut", "budget"])

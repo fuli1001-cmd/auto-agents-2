@@ -2183,6 +2183,7 @@ class DeliveryDesignReentry:
                     or self.require_publication_artifact(metadata) != value["metadata"]):
                 raise StateConflict("Final acceptance receipt changed its original metadata/contracts/gates")
             expected.update(status="ACCEPTED", acceptance=completed["acceptance"])
+            expected = self.final_git_projection(db, rid, key, expected)
         if self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != expected:
             raise StateConflict("Final candidate changed outside its exact gate/acceptance postimages")
         return ref, value, expected, completed
@@ -2281,22 +2282,135 @@ class DeliveryDesignReentry:
         value = self.require_publication_artifact(pointer, proposed)
         acceptance_input = self.store.checkpoint_get_db(db, rid, key + "/final-acceptance/input")
         ref, _, before, accepted = self.final_acceptance_state(db, rid, key, acceptance_input)
-        if accepted is None or before["status"] != "ACCEPTED" or before.get("commit_intent") or before.get("commit"):
+        if accepted is None:
             raise StateConflict("Final Git reservation requires its original accepted, uncommitted source")
         controller = CandidateGit(self.engine.project, Path(ref.source),
             self.store.root / "candidate-control" / rid / ref.id)
         expected = {"version": 1, "run": rid, "owner": key, "acceptance_input": acceptance_input,
-            "acceptance": accepted, "before": before,
+            "acceptance": accepted, "before": before if proposed is not None else value["before"],
             "repository": {"path": str(controller.git_dir), "identity": directory_identity(controller.git_dir)},
             "control": {"path": str(controller.control), "identity": directory_identity(controller.control),
                         "index": str(controller.index)},
             "message": "aa2: verified delivery after design continuation"}
         if value != expected:
             raise StateConflict("Final Git input changed its accepted source/repository/control/owner")
-        if proposed is None and (self.store.checkpoint_get_db(db, rid, name + "-input") != pointer
-                or self.store.checkpoint_get_db(db, rid, name) != {"version": 1, "phase": "reserved", "input": pointer}):
-            raise StateConflict("Final Git reservation lost its exact independent input/journal")
+        if proposed is not None:
+            if before["status"] != "ACCEPTED" or before.get("commit_intent") or before.get("commit"):
+                raise StateConflict("Final Git cannot freeze an input after an unknown earlier write")
+        elif self.store.checkpoint_get_db(db, rid, name + "-input") != pointer:
+            raise StateConflict("Final Git reservation lost its exact independent input")
         return value
+
+    def final_git_projection(self, db, rid, key, accepted, *, proposed=None, intent_receipt=None):
+        """Read only the exact fixed Git postimage; never create tree/commit/ref."""
+        from .candidate_workspace import directory_identity
+        from .workspace import CandidateGit
+        name = key + "/final-git"
+        pointer = self.store.checkpoint_get_db(db, rid, name + "-input")
+        actual = self.store.checkpoint_get_db(db, rid, name)
+        if pointer is None and actual is None and proposed is None:
+            return accepted
+        value = self.require_publication_artifact(pointer)
+        ref = CandidateRef.model_validate(accepted["ref"])
+        controller = CandidateGit(self.engine.project, Path(ref.source),
+            self.store.root / "candidate-control" / rid / ref.id, readonly=True)
+        if (value.get("version") != 1 or value.get("run") != rid or value.get("owner") != key
+                or value.get("before") != accepted
+                or value.get("acceptance_input") != self.store.checkpoint_get_db(db, rid, key + "/final-acceptance/input")
+                or value.get("acceptance") != self.store.checkpoint_get_db(db, rid, key + "/final-acceptance")
+                or value.get("repository") != {"path": str(controller.git_dir), "identity": directory_identity(controller.git_dir)}
+                or value.get("control") != {"path": str(controller.control), "identity": directory_identity(controller.control), "index": str(controller.index)}
+                or value.get("message") != "aa2: verified delivery after design continuation"):
+            raise StateConflict("Final Git projection lost its original accepted input/repository/control")
+        journal = proposed if proposed is not None else actual
+        if journal == {"version": 1, "phase": "reserved", "input": pointer}:
+            return accepted
+        if not isinstance(journal, dict) or journal.get("phase") not in {"intent", "committed"}:
+            raise StateConflict("Final Git outcome is missing/unknown; preserve without replay")
+        producer = intent_receipt or self.store.checkpoint_get_db(db, rid, name + "-intent")
+        intent = journal.get("intent")
+        if (self.require_publication_artifact(producer) != {"version": 1, "input": pointer, "intent": intent}
+                or journal.get("intent_receipt") != producer
+                or not isinstance(intent, dict)
+                or set(intent) != {"version", "seal", "acceptance", "tree", "parents", "message", "date", "ref", "before"}
+                or intent["version"] != 1 or intent["seal"] != ref.seal or intent["acceptance"] != accepted["acceptance"]
+                or intent["parents"] != [accepted["baseline"]["commit"]] or intent["message"] != value["message"] + "\n"
+                or intent["before"] != "" or intent["ref"] != f"refs/aa2/{rid}/candidates/{ref.id}"):
+            raise StateConflict("Final Git fixed intent changed its source, parents, message or producer")
+        seal = self.candidates.verify_seal(ref, ref.seal)
+        controller.require_tree(intent["tree"], accepted["baseline"], seal, self.artifacts)
+        controller.require_checkout_bytes(intent["tree"], seal)
+        result = deepcopy(accepted)
+        result["commit_intent"] = intent
+        shape = {"version": 1, "phase": journal["phase"], "input": pointer,
+            "intent": intent, "intent_receipt": producer}
+        current_ref = controller.run("for-each-ref", "--format=%(objectname)", intent["ref"]).decode().strip()
+        if current_ref:
+            controller.require_commit(intent, current_ref)
+        if journal["phase"] == "committed":
+            commit = journal.get("commit")
+            controller.require_commit(intent, commit)
+            if current_ref != commit:
+                raise StateConflict("Completed final Git private ref is missing or changed")
+            shape["commit"] = commit
+            result.update(status="COMMITTED", commit=commit)
+        if journal != shape:
+            raise StateConflict("Final Git journal contains an unrelated postimage")
+        return result
+
+    async def commit_final_candidate(self, rid, key):
+        """Ordinary fixed-intent private Git commit, without integration handoff."""
+        from .workspace import CandidateGit
+        pointer, value = await self.reserve_final_git(rid, key)
+        ref, name = CandidateRef.model_validate(value["before"]["ref"]), key + "/final-git"
+        controller = CandidateGit(self.engine.project, Path(ref.source),
+            self.store.root / "candidate-control" / rid / ref.id)
+        def require_inputs(db):
+            if self.require_final_git_input(db, rid, key, pointer) != value:
+                raise StateConflict("Final private commit changed its frozen input")
+            return self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id)
+        def publish(current_ref, after):
+            original = self.store.get(rid, name)
+            receipt = (self.artifacts.put({"version": 1, "input": pointer, "intent": after.get("commit_intent")},
+                "candidate_commit_intent") if original["phase"] == "reserved" else None)
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                before = require_inputs(db)
+                if current_ref != ref or self.store.checkpoint_get_db(db, rid, name) != original:
+                    raise StateConflict("Final Git journal changed before candidate publication")
+                if original["phase"] == "reserved":
+                    if self.store.checkpoint_get_db(db, rid, name + "-intent") is not None:
+                        raise StateConflict("Final Git already has another fixed intent")
+                    updated = {**original, "phase": "intent", "intent": after.get("commit_intent"), "intent_receipt": receipt}
+                elif original["phase"] == "intent":
+                    updated = {**original, "phase": "committed", "commit": after.get("commit")}
+                else:
+                    raise StateConflict("Completed final Git is consumed read-only")
+                expected = self.final_git_projection(db, rid, key, value["before"], proposed=updated, intent_receipt=receipt)
+                if after != expected or before != self.final_git_projection(db, rid, key, value["before"]):
+                    raise StateConflict("Final private Git attempted an unrelated source afterimage")
+                if receipt is not None:
+                    self.store._put(db, rid, name + "-intent", receipt)
+                self.store._put(db, rid, name, updated)
+                self.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+        def before_git(current_ref, data, *args):
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if current_ref != ref or require_inputs(db) != data:
+                    raise StateConflict("Final source or fixed intent changed before private Git")
+        with authority_read_snapshot(self.store) as db:
+            data = require_inputs(db)
+            journal = self.store.checkpoint_get_db(db, rid, name)
+        if journal["phase"] == "committed":
+            return ref, journal["commit"]
+        if journal["phase"] == "intent":
+            commit = controller.run("for-each-ref", "--format=%(objectname)", journal["intent"]["ref"]).decode().strip()
+            if commit:
+                publish(ref, {**data, "status": "COMMITTED", "commit": commit})
+                return ref, commit
+        commit = self.engine.workspaces.accept_candidate(self.candidates, ref, data["acceptance"], value["message"],
+            publication=publish, before_tree=before_git, before_commit=before_git)
+        return ref, commit
 
     async def reserve_final_git(self, rid, key):
         """Freeze the next private Git operation; do not build a tree or commit."""
