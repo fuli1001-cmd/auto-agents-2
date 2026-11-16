@@ -1747,6 +1747,35 @@ tasks are accepted/valid/done. This consumes the actual inspection terminal and
 progress producers, private commits, retained-task proof and current scoped
 inputs, approved design/plan mapping, complete integration scene and original
 owner/budget guards. Publication repeats that verification in its transaction;
-reentry consumes the same artifact. This reservation grants no writer, execution
-or acceptance gate. Final initialization and original-journal adoption remain
-separate downstream obligations.
+reentry consumes the same artifact. Native continuity is reconstructed from the
+approved mapping and complete task/dependency contracts; a mutable proof cannot
+select its own scope or source. Rechecked tasks also consume their actual
+report/log/resolution evidence and exact sealed progress observation.
+
+Final initialization materializes one fresh controller candidate from that proven
+integration HEAD. Its complete public/inherited tree, bytes, root and modes are
+checked against the frozen scene. Only exact controller skill-anchor directory
+additions backed by their original receipt, identity, policy and absent preimage
+are admitted. No arbitrary empty directory or author delta is exempted. The
+immutable baseline contract forbids issuing a writer lease even if mutable
+purpose/marker fields are removed.
+
+Creation-before-consumer recovery adopts the one complete retained candidate;
+unknown or ambiguous creation remains blocked. Initialization publishes the
+candidate, consumer and immutable producer atomically after reading the original
+observation bytes. Completed preparation consumes that exact candidate/consumer
+postimage, rather than repairing a downgraded status or replacing missing proof.
+Later legitimate phases must supply their own precise producers.
+
+Started controller record production fixes deterministic output identities. An
+unfinished, unregistered record step can continue from the same frozen input;
+already registered outputs are consumed read-only. A committed prepared producer
+also proves production completed, so lost registrations or files cannot authorize
+reproduction. Exact registered bytes and owner/kind are checked again at final
+publication. These record recoveries do not repeat candidate creation or external
+execution, and do not advance implementation budgets.
+
+This initializes a source only. Formal final environment preparation, checks,
+independent review, acceptance, Git handoff and adoption into the original delivery
+journal remain separate downstream obligations; the automatic continuation is
+not enabled by these initialization results.

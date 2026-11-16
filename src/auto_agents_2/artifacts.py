@@ -19,6 +19,15 @@ class ArtifactStore:
         from .store import Store
         self.store = Store(root.parent, readonly=readonly)
 
+    @staticmethod
+    def reference(value: str | bytes | dict | list, kind: str = "document") -> dict:
+        """Describe deterministic data bytes without publishing or registering them."""
+        if kind in LOG_KINDS:
+            raise ValueError("A diagnostic reference requires its real producer lease")
+        text = value if isinstance(value, (str, bytes)) else json.dumps(value, ensure_ascii=True, sort_keys=True)
+        raw = text if isinstance(text, bytes) else text.encode()
+        return {"hash": digest(raw), "kind": kind, "bytes": len(raw)}
+
     def put(self, value: str | bytes | dict | list, kind: str = "document") -> dict:
         text = value if isinstance(value, (str, bytes)) else json.dumps(value, ensure_ascii=True, sort_keys=True)
         sha = digest(text)

@@ -546,6 +546,10 @@ class CandidateWorkspace:
     def require_initialization_observation(self, ref, data):
         observation = self.artifacts.json(data.get("initialization_observation", {}))
         initial_ref = ref.model_copy(update={"seal": data["input_seal"]})
+        if observation.get("kind") == "controller_delivery_continuation":
+            from .delivery_design_reentry import require_final_source
+            require_final_source(self, ref, data)
+            return observation
         if observation.get("kind") == "controller_baseline_inspection":
             owner = self.store.get(ref.run, observation.get("owner", ""), {})
             if (observation.get("version") != 1 or observation.get("candidate") != initial_ref.model_dump()
@@ -591,6 +595,9 @@ class CandidateWorkspace:
         from .skill_candidates import bind_candidate, policy_for, prepare_anchors, reserve_candidate
         from .workspace import CandidateGit
         skill_policy = policy_for(self, spec)
+        if spec.purpose == "delivery_continuation" or spec.contracts.get("delivery_final_reentry"):
+            from .delivery_design_reentry import require_final_creation
+            require_final_creation(self, spec, commit, parent, initialization)
         if spec.purpose in {"final_task_repair", "final_task_recheck"}:
             from .final_task_repair import require_author
             require_author(self, spec, commit, parent, initialization=initialization)
@@ -775,6 +782,8 @@ class CandidateWorkspace:
     def begin_write(self, ref, *, attempt):
         data = self.record(ref)
         immutable_contracts = self.artifacts.json(ref.baseline).get("contracts", {})
+        if immutable_contracts.get("delivery_final_reentry"):
+            raise StateConflict("Read-only final continuation cannot issue an author lease")
         if immutable_contracts.get("delivery_plan_reentry"):
             from .delivery_design_reentry import begin_plan_writer
             return begin_plan_writer(self, ref, attempt)

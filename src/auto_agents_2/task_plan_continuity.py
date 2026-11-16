@@ -325,12 +325,7 @@ def _retain_native_design(engine, rid, task, saved, work):
     """Retain original native evidence only through this reviewed design/plan chain."""
     if work is None or saved.get("phase") != "accepted" or not saved.get("commit"):
         return None
-    from pathlib import Path
-
-    from .candidate_task_handoff import snapshot
-    from .candidate_workspace import CandidateRef, SourceSeal
     from .delivery_design_reentry import DeliveryDesignReentry, current_published_plan_consumer
-    from .skill_origin import observe_git
     store = engine.store
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -343,66 +338,93 @@ def _retain_native_design(engine, rid, task, saved, work):
         mapped = mapping["tasks"].get(task.id, {})
         if mapped.get("disposition") != "retain":
             return None
-        evidence = _native_design_evidence(engine, db, rid, task, saved, owner, mapping)
-        ref = CandidateRef.model_validate(saved["candidate"])
-        seal = SourceSeal.model_validate(evidence["seal"])
-        plan = parse_plan(store.checkpoint_get_db(db, rid, "plan"))
-        tasks = {row.id: row for row in plan.tasks}
-        closure = task_dependencies(task, tasks) | {task.id}
-        scopes = []
-        for tid in closure:
-            entry = mapping["tasks"].get(tid, {})
-            current = tasks[tid]
-            if entry.get("disposition") != "retain" or entry.get("before") != current.model_dump() or entry.get("after") != current.model_dump():
-                raise StateConflict("Retained native task dependency requires its own current proof")
-            scopes.extend(current.allowed_paths)
-            for command in current.checks:
-                if not command.inputs or any(path == "." for path in command.inputs):
-                    raise StateConflict("Unknown native task input scope requires a scoped recheck")
-                scopes.extend(command.inputs)
-        if any(not path.rstrip("/") or "\\" in path or PurePosixPath(path).is_absolute()
-                or PurePosixPath(path).as_posix() != path.rstrip("/") or ".." in PurePosixPath(path).parts for path in scopes):
-            raise StateConflict("Noncanonical native task input scope requires a scoped recheck")
-        source = snapshot(engine, work, observe_git(work, "rev-parse", "HEAD"))
-        old = _committed_manifest(engine.workspaces, saved["commit"])
-        actual = _committed_manifest(engine.workspaces, source["head"])
-        if old is None or actual is None or not engine.workspaces.is_ancestor(saved["commit"], source["head"]):
-            raise StateConflict("Retained native task lost its accepted integration ancestry")
-        from .candidate_workspace import ExecutionBinding, execution_scope
-        old_plan = parse_plan(store.checkpoint_get_db(db, rid, owner + "/plan-activation")["journal"]["previous_plan"])
-        binding = ExecutionBinding.model_validate(evidence["checks"]["binding"])
-        with execution_scope(binding, engine.authoring.candidates):
-            original_dependencies = _native_dependency_inputs(engine, Path(ref.source), old_plan,
-                [path for path, entry in seal.entries.items() if entry["kind"] == "file"])
-        current_dependencies = _native_dependency_inputs(engine, work, plan, list(source["entries"]))
-        if original_dependencies != current_dependencies:
-            raise StateConflict("Retained native task dependency inputs changed; require scoped recheck")
-        selected = {path for path in set(old) | set(actual) if path_allowed(path, scopes)}
-        if any(old.get(path) != actual.get(path) for path in selected):
-            raise StateConflict("Retained native task source/dependency inputs changed; require scoped recheck")
-        for path, entry in seal.entries.items():
-            if path_allowed(path, scopes) and source["modes"].get(path) != entry["mode"]:
-                raise StateConflict("Retained native task scoped mode/membership changed")
-        proof = {"version": 2, "task": task.id, "from": mapping["sources"]["before"], "to": mapping["sources"]["after"],
-            "design_transition": pointer, "accepted_record_hash": digest(saved), "accepted_commit": saved["commit"],
-            "accepted_source_hash": saved["source_hash"], "review_hash": digest(saved["review"]), "candidate": ref.model_dump(),
-            "current_source": source, "scopes": sorted(set(scopes)), "dependency_inputs_hash": digest(original_dependencies),
-            "environment_config_hash": digest(evidence["config"]),
-            "scoped_source_hash": digest({path: actual.get(path) for path in sorted(selected)}),
-            "meaning": "Original scoped acceptance applies through approved design/plan transitions; no new execution or permission."}
+        proof, evidence = _native_design_continuity(engine, db, rid, task, saved, work, owner, pointer, mapping)
         service.require_current_db(db, rid, owner)
         service.require_task_transition_db(db, rid, owner)
-        if snapshot(engine, work, source["head"]) != source or store.checkpoint_get_db(db, rid, "develop/task/" + task.id) != saved:
-            raise StateConflict("Retained native task changed before continuity publication")
-        with execution_scope(binding, engine.authoring.candidates):
-            original_after = _native_dependency_inputs(engine, Path(ref.source), old_plan,
-                [path for path, entry in seal.entries.items() if entry["kind"] == "file"])
-        if original_after != original_dependencies or _native_dependency_inputs(engine, work, plan, list(source["entries"])) != current_dependencies:
-            raise StateConflict("Native dependency inputs changed before continuity publication")
-        if _native_design_evidence(engine, db, rid, task, saved, owner, mapping) != evidence:
-            raise StateConflict("Original native task proof changed before continuity publication")
+        if (store.checkpoint_get_db(db, rid, "develop/task/" + task.id) != saved
+                or _native_design_continuity(engine, db, rid, task, saved, work, owner, pointer, mapping) != (proof, evidence)):
+            raise StateConflict("Original native task/source/input proof changed before continuity publication")
         store._put(db, rid, "authority/task-continuity/" + task.id, proof)
     return saved
+
+
+def _native_design_continuity(engine, db, rid, task, saved, work, owner, pointer, mapping):
+    """Reconstruct scopes and input facts from the approved mapping, never a proof slot."""
+    from pathlib import Path
+
+    from .candidate_task_handoff import snapshot
+    from .candidate_workspace import CandidateRef, SourceSeal
+    from .skill_origin import observe_git
+    store = engine.store
+    evidence = _native_design_evidence(engine, db, rid, task, saved, owner, mapping)
+    ref = CandidateRef.model_validate(saved["candidate"])
+    seal = SourceSeal.model_validate(evidence["seal"])
+    plan = parse_plan(store.checkpoint_get_db(db, rid, "plan"))
+    tasks = {row.id: row for row in plan.tasks}
+    closure = task_dependencies(task, tasks) | {task.id}
+    scopes = []
+    for tid in closure:
+        entry = mapping["tasks"].get(tid, {})
+        current = tasks[tid]
+        if entry.get("disposition") != "retain" or entry.get("before") != current.model_dump() or entry.get("after") != current.model_dump():
+            raise StateConflict("Retained native task dependency requires its own current proof")
+        scopes.extend(current.allowed_paths)
+        for command in current.checks:
+            if not command.inputs or any(path == "." for path in command.inputs):
+                raise StateConflict("Unknown native task input scope requires a scoped recheck")
+            scopes.extend(command.inputs)
+    if any(not path.rstrip("/") or "\\" in path or PurePosixPath(path).is_absolute()
+            or PurePosixPath(path).as_posix() != path.rstrip("/") or ".." in PurePosixPath(path).parts for path in scopes):
+        raise StateConflict("Noncanonical native task input scope requires a scoped recheck")
+    source = snapshot(engine, work, observe_git(work, "rev-parse", "HEAD"))
+    old = _committed_manifest(engine.workspaces, saved["commit"])
+    actual = _committed_manifest(engine.workspaces, source["head"])
+    if old is None or actual is None or not engine.workspaces.is_ancestor(saved["commit"], source["head"]):
+        raise StateConflict("Retained native task lost its accepted integration ancestry")
+    from .candidate_workspace import ExecutionBinding, execution_scope
+    old_plan = parse_plan(store.checkpoint_get_db(db, rid, owner + "/plan-activation")["journal"]["previous_plan"])
+    binding = ExecutionBinding.model_validate(evidence["checks"]["binding"])
+    with execution_scope(binding, engine.authoring.candidates):
+        original_dependencies = _native_dependency_inputs(engine, Path(ref.source), old_plan,
+            [path for path, entry in seal.entries.items() if entry["kind"] == "file"])
+    current_dependencies = _native_dependency_inputs(engine, work, plan, list(source["entries"]))
+    if original_dependencies != current_dependencies:
+        raise StateConflict("Retained native task dependency inputs changed; require scoped recheck")
+    selected = {path for path in set(old) | set(actual) if path_allowed(path, scopes)}
+    if any(old.get(path) != actual.get(path) for path in selected):
+        raise StateConflict("Retained native task source/dependency inputs changed; require scoped recheck")
+    for path, entry in seal.entries.items():
+        if path_allowed(path, scopes) and source["modes"].get(path) != entry["mode"]:
+            raise StateConflict("Retained native task scoped mode/membership changed")
+    proof = {"version": 2, "task": task.id, "from": mapping["sources"]["before"], "to": mapping["sources"]["after"],
+        "design_transition": pointer, "accepted_record_hash": digest(saved), "accepted_commit": saved["commit"],
+        "accepted_source_hash": saved["source_hash"], "review_hash": digest(saved["review"]), "candidate": ref.model_dump(),
+        "current_source": source, "scopes": sorted(set(scopes)), "dependency_inputs_hash": digest(original_dependencies),
+        "environment_config_hash": digest(evidence["config"]),
+        "scoped_source_hash": digest({path: actual.get(path) for path in sorted(selected)}),
+        "meaning": "Original scoped acceptance applies through approved design/plan transitions; no new execution or permission."}
+    return proof, evidence
+
+
+def require_native_design_continuity(engine, db, rid, task, saved, work, owner, pointer, mapping):
+    """Validate the stored proof by reconstructing its complete current applicability."""
+    from .delivery_design_reentry import DeliveryDesignReentry
+    try:
+        expected, evidence = _native_design_continuity(engine, db, rid, task, saved, work, owner, pointer, mapping)
+        actual = engine.store.checkpoint_get_db(db, rid, "authority/task-continuity/" + task.id)
+        if (not isinstance(actual, dict) or set(actual) != set(expected)
+                or {key: value for key, value in actual.items() if key != "current_source"}
+                   != {key: value for key, value in expected.items() if key != "current_source"}):
+            raise StateConflict("Native continuity differs from its actual mapping/task/dependency proof")
+        scenes = [expected["current_source"]]
+        handoff = DeliveryDesignReentry(engine).task_handoff_state(db, rid, owner)
+        if handoff is not None:
+            scenes.append(handoff[1]["before"])
+        if actual["current_source"] not in scenes:
+            raise StateConflict("Native continuity source is not an exact authorized integration image")
+        return {"original": evidence, "continuity": actual, "current": expected}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise StateConflict("Native continuity inputs are missing/corrupt; require scoped recheck") from exc
 
 
 def _native_design_evidence_value(engine, db, rid, task, saved, owner, mapping):

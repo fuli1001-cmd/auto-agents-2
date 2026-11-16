@@ -25,6 +25,7 @@ _plan_dispatch = ContextVar("delivery_design_plan_dispatch", default=None)
 _plan_review_dispatch = ContextVar("delivery_design_plan_review_dispatch", default=None)
 _plan_activation_dispatch = ContextVar("delivery_design_plan_activation_dispatch", default=None)
 _task_inspection_dispatch = ContextVar("delivery_design_task_inspection_dispatch", default=None)
+_final_creation = ContextVar("delivery_design_final_creation", default=None)
 KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype", "prototype_approval",
         "design", "candidate/design", "design/review-receipt", "authority/accepted/design",
         "plan", "plan_revision/current", "authority/accepted/plan", "evidence_admission/active",
@@ -1397,27 +1398,8 @@ class DeliveryDesignReentry:
                 raise StateConflict("Final continuation cannot borrow an unaccepted or stale task")
             disposition = mapping["tasks"][task.id]["disposition"]
             if disposition == "retain":
-                from .task_plan_continuity import (
-                    _committed_manifest,
-                    _native_dependency_inputs,
-                    _native_design_evidence,
-                )
-                proof = _native_design_evidence(self.engine, db, rid, task, saved, key, mapping)
-                continuity = self.store.checkpoint_get_db(db, rid, "authority/task-continuity/" + task.id)
-                if (not continuity or continuity.get("design_transition") != mapping_pointer
-                        or continuity.get("accepted_record_hash") != digest(saved)):
-                    raise StateConflict("Final continuation lost its exact retained-task continuity proof")
-                old = _committed_manifest(self.engine.workspaces, saved["commit"])
-                current = _committed_manifest(self.engine.workspaces, scene["head"])
-                scopes = continuity["scopes"]
-                if (old is None or current is None
-                        or not self.engine.workspaces.is_ancestor(saved["commit"], scene["head"])
-                        or any(old.get(path) != current.get(path) for path in old.keys() | current.keys() if path_allowed(path, scopes))
-                        or any(scene["modes"].get(path) != entry["mode"] for path, entry in proof["seal"]["entries"].items()
-                               if path_allowed(path, scopes))
-                        or digest(_native_dependency_inputs(self.engine, work, plan, list(scene["entries"]))) != continuity["dependency_inputs_hash"]):
-                    raise StateConflict("Final continuation changed retained task inputs; require scoped recheck")
-                proof = {"original": proof, "continuity": continuity}
+                from .task_plan_continuity import require_native_design_continuity
+                proof = require_native_design_continuity(self.engine, db, rid, task, saved, work, key, mapping_pointer, mapping)
             elif disposition == "recheck":
                 ref = CandidateRef.model_validate(saved["candidate"])
                 data = self.candidates.record(ref)
@@ -1428,6 +1410,7 @@ class DeliveryDesignReentry:
                     "progress": self.store.checkpoint_get_db(db, rid, key + "/task-progress/" + task.id)}
                 if not proof["terminal"] or not proof["progress"]:
                     raise StateConflict("Final continuation requires the exact completed inspection and progress producers")
+                proof["checks"] = self.require_task_observation(db, rid, key, task, saved)
             else:
                 raise StateConflict("Final continuation awaits its narrowly scoped task repair")
             tasks[task.id] = {"consumer": saved, "state": state, "proof": proof}
@@ -1456,6 +1439,179 @@ class DeliveryDesignReentry:
             self.require_publication_artifact(pointer, value)
             self.store._put(db, rid, name, pointer)
         return pointer, value
+
+    def require_task_observation(self, db, rid, key, task, saved):
+        """Read original verification artifacts; metadata alone is not a result."""
+        from .candidate_workspace import ExecutionBinding, execution_scope
+        from .environment import Environment
+        from .models import CheckResult, Command
+        checked = self.store.checkpoint_get_db(db, rid, key + "/task-phase/" + task.id + "/checks")
+        prepared_environment = self.store.checkpoint_get_db(db, rid, key + "/task-phase/" + task.id + "/environment")
+        if not checked or not prepared_environment:
+            raise StateConflict("Final input lost its task check/environment producers")
+        rows = [(name, row) for name, row in checked["rows"].items() if name.startswith("candidate-verification/")]
+        if len(rows) != 1:
+            raise StateConflict("Final input has no unique original verifier producer")
+        name, verifier = rows[0]
+        binding = ExecutionBinding.model_validate(verifier["binding"])
+        raw = prepared_environment["rows"]["candidate-environment/" + binding.candidate.id]["environment"]
+        environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"])
+        commands = [Command.model_validate(row) for row in binding.commands]
+        checks = [CheckResult.model_validate(row) for row in saved["checks"]]
+        actual = task_checks_observation(self.engine, binding.candidate, binding, environment, commands, checks)
+        with execution_scope(binding, self.candidates):
+            operation = self.engine._verification_operation(rid, commands, Path(binding.candidate.source), environment, task)
+        if (binding.candidate.model_dump() != saved["candidate"] or verifier.get("status") != "completed"
+                or name != "candidate-verification/" + digest([binding.model_dump(), operation])
+                or verifier.get("checks") != saved["checks"] or self.store.checkpoint_get_db(db, rid, name) != verifier
+                or actual != checked.get("progress_observation") or not actual["comparable"]):
+            raise StateConflict("Final input lost its actual completed task report/log/resolution evidence")
+        return {"producer": name, "verifier": verifier, "observation": actual}
+
+    def prepare_final_source(self, rid, key):
+        """Initialize one fresh, no-writer final source from the proven HEAD."""
+        from . import candidate_exports
+        pointer, frozen = self.reserve_final_input(rid, key)
+        name = key + "/final"
+        existing = self.store.get(rid, name)
+        first = existing is None
+        if first:
+            generated = ["README.md", "AGENTS.md", *[(Path(path).parent / output).as_posix()
+                for path in frozen["scene"]["entries"] if Path(path).name == "package.json"
+                for output in ("package-lock.json", "next-env.d.ts")]]
+            spec = CandidateSpec.for_run(self.store, run=rid, operation=name, stage="readme", purpose="delivery_continuation",
+                generation=frozen["guards"]["plan_revision/current"]["revision"],
+                allowed_paths=["README.md", "docs", ".env.example"], generated_paths=generated,
+                sensitive_paths=self.engine.config.load().sensitive_paths,
+                contracts={"delivery_final_reentry": key, "delivery_final_input": pointer["hash"],
+                    "plan": digest(frozen["plan"]),
+                    "authority": digest(self.require_publication_artifact(frozen["mapping"])["sources"]["after"]),
+                    candidate_exports.GENERATOR: candidate_exports.CONTRACT})
+            body = {"version": 1, "input": pointer, "spec": spec.model_dump(), "base": frozen["scene"]["head"]}
+            producer = self.artifacts.put(body, "delivery_final_source_input")
+            existing = {**body, "phase": "creating", "producer": producer}
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if (self.final_input(db, rid, key) != frozen or self.store.checkpoint_get_db(db, rid, name) is not None
+                        or self.store.checkpoint_get_db(db, rid, name + "/input") is not None):
+                    raise StateConflict("Final source changed before its unique creation reservation")
+                self.require_publication_artifact(producer, body)
+                self.store._put(db, rid, name + "/input", producer)
+                self.store._put(db, rid, name, existing)
+        body = self.require_publication_artifact(existing.get("producer"))
+        if (body != {field: existing[field] for field in ("version", "input", "spec", "base")}
+                or body["input"] != pointer or body["base"] != frozen["scene"]["head"]
+                or self.store.get(rid, name + "/input") != existing["producer"]):
+            raise StateConflict("Final source lost its exact independent creation producer")
+        if first:
+            token = _final_creation.set((self, rid, key, existing, frozen))
+            try:
+                ref = self.candidates.create(CandidateSpec.model_validate(body["spec"]), body["base"])
+            finally:
+                _final_creation.reset(token)
+        else:
+            with self.store.connect() as db:
+                rows = [row for _, row in self.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/")
+                    if row.get("spec") == body["spec"] and row.get("baseline_commit") == body["base"]]
+            if len(rows) != 1 or not rows[0].get("ref") or rows[0].get("status") in {"RESERVED", "INITIALIZING"}:
+                raise StateConflict("Final creation has an unknown or ambiguous outcome; no replacement candidate")
+            ref = CandidateRef.model_validate(rows[0]["ref"])
+        data = self.candidates.record(ref)
+        if existing["phase"] == "initialized":
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                initialized = self.require_publication_artifact(self.store.checkpoint_get_db(db, rid, name + "/initialization"))
+                if (self.final_input(db, rid, key) != frozen or self.store.checkpoint_get_db(db, rid, name) != existing
+                        or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != data
+                        or data != initialized.get("candidate") or existing != initialized.get("consumer")):
+                    raise StateConflict("Completed final initialization changed its exact candidate/consumer postimage")
+                require_final_source(self.candidates, ref, data)
+            return ref
+        if existing["phase"] != "creating" or data["status"] != "PREPARED":
+            raise StateConflict("Final source cannot restart an unfinished or different lifecycle")
+        require_final_source(self.candidates, ref, data, owner={**existing, "candidate": ref.model_dump()})
+        observation_body = {"version": 1, "kind": "controller_delivery_continuation",
+            "candidate": ref.model_dump(), "spec_hash": digest(data["spec"]), "baseline": ref.baseline,
+            "owner": name, "input": existing["producer"]}
+        consumer = {**existing, "phase": "initialized", "candidate": ref.model_dump()}
+        observation = self.artifacts.reference(observation_body, "candidate_initialization_observation")
+        after = {**data, "status": "INITIALIZED", "initialization_observation": observation}
+        produced = {"version": 1, "before": data, "candidate": after, "consumer": consumer}
+        initialized = self.artifacts.reference(produced, "delivery_final_source_initialization")
+        start_key = name + "/initialization-start"
+        started = {"version": 1, "source": ref.model_dump(), "candidate": data, "input": existing["producer"],
+            "outputs": {"observation": observation, "initialization": initialized}}
+        def current(db):
+            if (self.final_input(db, rid, key) != frozen or self.store.checkpoint_get_db(db, rid, name) != existing
+                    or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != data):
+                raise StateConflict("Final initialization changed its complete frozen input")
+            require_final_source(self.candidates, ref, data, owner={**existing, "candidate": ref.model_dump()})
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current(db)
+            previous = self.store.checkpoint_get_db(db, rid, start_key)
+            prepared = self.store.checkpoint_get_db(db, rid, name + "/initialization-prepared")
+            if prepared not in (None, initialized) or prepared is not None and previous != started:
+                raise StateConflict("Final initialization changed its original completed production proof")
+            if previous is None:
+                self.store._put(db, rid, start_key, started)
+            elif previous != started:
+                raise StateConflict("Final initialization cannot refresh its deterministic started input")
+        def record(value, pointer):
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                current(db)
+                if self.store.checkpoint_get_db(db, rid, start_key) != started:
+                    raise StateConflict("Final initialization lost its original started producer")
+                if self.store.checkpoint_get_db(db, rid, name + "/initialization-prepared") != prepared:
+                    raise StateConflict("Final initialization prepared producer changed before output consumption")
+                if prepared is not None:
+                    require_registered_data(self.store, self.artifacts, db, rid, pointer, value)
+                    return
+                registered = data_registered(db, rid, pointer)
+                if registered:
+                    require_registered_data(self.store, self.artifacts, db, rid, pointer, value)
+            if not registered:
+                # No committed registration means this exact deterministic data
+                # step was unfinished. An existing file still must match in put.
+                try:
+                    actual = self.artifacts.put(value, pointer["kind"])
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    raise StateConflict("Unfinished final record production cannot replace inconsistent bytes") from exc
+                if actual != pointer:
+                    raise StateConflict("Final initialization produced a different deterministic identity")
+        record(observation_body, observation)
+        record(produced, initialized)
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current(db)
+            if self.store.checkpoint_get_db(db, rid, start_key) != started:
+                raise StateConflict("Final initialization lost its fixed start before retaining outputs")
+            require_registered_data(self.store, self.artifacts, db, rid, observation, observation_body)
+            require_registered_data(self.store, self.artifacts, db, rid, initialized, produced)
+            previous = self.store.checkpoint_get_db(db, rid, name + "/initialization-prepared")
+            if previous != prepared:
+                raise StateConflict("Final initialization prepared producer changed before its CAS")
+            if previous is None:
+                self.store._put(db, rid, name + "/initialization-prepared", initialized)
+            elif previous != initialized:
+                raise StateConflict("Final initialization cannot replace its prepared output identity")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self.final_input(db, rid, key) != frozen or self.store.checkpoint_get_db(db, rid, name) != existing
+                    or self.store.checkpoint_get_db(db, rid, name + "/input") != existing["producer"]
+                    or self.store.checkpoint_get_db(db, rid, name + "/initialization-prepared") != initialized
+                    or self.store.checkpoint_get_db(db, rid, start_key) != started
+                    or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != data
+                    or self.store.checkpoint_get_db(db, rid, name + "/initialization") is not None):
+                raise StateConflict("Final source changed before initialization publication")
+            require_final_source(self.candidates, ref, data, owner={**existing, "candidate": ref.model_dump()})
+            require_registered_data(self.store, self.artifacts, db, rid, observation, observation_body)
+            require_registered_data(self.store, self.artifacts, db, rid, initialized, produced)
+            self.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+            self.store._put(db, rid, name, consumer)
+            self.store._put(db, rid, name + "/initialization", initialized)
+        return ref
 
     def require_task_commit(self, task, consumer):
         """Consume the original complete private commit proof without Git writes."""
@@ -2759,6 +2915,127 @@ class DeliveryDesignReentry:
             self.store._put(db, rid, owner_key, updated)
         require_design_source(self.candidates, ref, self.candidates.record(ref))
         return ref
+
+
+def data_registered(db, rid, pointer):
+    kinds = {row[0] for row in db.execute("SELECT kind FROM artifact_kinds WHERE hash=?", (pointer["hash"],))}
+    owners = {row[0] for row in db.execute("SELECT run_id FROM artifact_owners WHERE hash=?", (pointer["hash"],))}
+    if (kinds or owners) and (pointer["kind"] not in kinds or rid not in owners):
+        raise StateConflict("Final record registration is incomplete or belongs to another producer")
+    return bool(kinds or owners)
+
+
+def require_registered_data(store, artifacts, db, rid, pointer, expected):
+    if not data_registered(db, rid, pointer):
+        raise StateConflict("Final record lost its completed artifact registration")
+    try:
+        if artifacts.reference(expected, pointer["kind"]) != pointer or artifacts.json(pointer) != expected:
+            raise StateConflict("Final record differs from its original deterministic bytes")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise StateConflict("Registered final record is missing/corrupt; it cannot be regenerated") from exc
+
+
+def require_final_creation(candidates, spec, commit, parent, initialization):
+    selected = _final_creation.get()
+    if selected is None:
+        raise StateConflict("Final continuation creation requires its unique controller reservation")
+    service, rid, key, owner, frozen = selected
+    with service.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if (service.candidates is not candidates or rid != spec.run or parent is not None or initialization is not None
+                or owner["spec"] != spec.model_dump() or owner["base"] != commit
+                or service.final_input(db, rid, key) != frozen
+                or service.store.checkpoint_get_db(db, rid, key + "/final") != owner
+                or service.store.checkpoint_get_db(db, rid, key + "/final/input") != owner["producer"]
+                or service.require_publication_artifact(owner["producer"]) != {
+                    field: owner[field] for field in ("version", "input", "spec", "base")}):
+            raise StateConflict("Final creation lost its original controller/input reservation")
+
+
+def require_final_source(candidates, ref, data, *, owner=None):
+    """Consume only the exact no-author initial source and its durable producer."""
+    from .candidate_workspace import SourceSeal
+    from .skill_candidates import verify_anchors
+    from .workspace import CandidateGit
+    store, artifacts = candidates.store, candidates.artifacts
+    try:
+        spec = data["spec"]
+        baseline = artifacts.json(ref.baseline)
+        key = baseline["contracts"]["delivery_final_reentry"]
+        name = key + "/final"
+        published = owner is None
+        owner = owner if owner is not None else store.get(ref.run, name, {})
+        producer = store.get(ref.run, name + "/input")
+        body = artifacts.json(producer)
+        frozen = artifacts.json(body["input"])
+        initial = ref.model_copy(update={"seal": data["input_seal"]})
+        if (producer != owner.get("producer") or store.get(ref.run, key + "/final-input") != body["input"]
+                or owner.get("candidate") != initial.model_dump()
+                or {field: owner[field] for field in ("version", "input", "spec", "base")} != body
+                or body["spec"] != spec or spec["stage"] != "readme" or spec["purpose"] != "delivery_continuation"
+                or spec["operation"] != name or spec["run"] != ref.run or spec["contracts"] != baseline["contracts"]
+                or spec["contracts"].get("delivery_final_input") != body["input"]["hash"]
+                or spec["contracts"].get("plan") != digest(frozen["plan"])
+                or frozen["run"] != ref.run or frozen["owner"] != key or body["base"] != frozen["scene"]["head"]
+                or data["baseline"] != baseline or baseline["commit"] != body["base"]
+                or data.get("writer") or data.get("parent") or data.get("initialization")):
+            raise StateConflict("Final source changed its original no-author ownership/baseline")
+        if published:
+            initialization = store.get(ref.run, name + "/initialization")
+            initialized = artifacts.json(initialization)
+            expected = initialized["candidate"]
+            if (store.get(ref.run, name + "/initialization-prepared") != initialization
+                    or store.get(ref.run, name + "/initialization-start") != {
+                        "version": 1, "source": initial.model_dump(), "candidate": initialized["before"], "input": producer,
+                        "outputs": {"observation": expected["initialization_observation"], "initialization": initialization}}
+                    or owner != initialized["consumer"] or owner["phase"] != "initialized"
+                    or initialized["version"] != 1 or expected["ref"] != initial.model_dump()
+                    or expected["status"] != "INITIALIZED" or expected["spec"] != spec
+                    or data.get("initialization_observation") != expected["initialization_observation"]
+                    or artifacts.json(expected["initialization_observation"]) != {
+                        "version": 1, "kind": "controller_delivery_continuation", "candidate": initial.model_dump(),
+                        "spec_hash": digest(spec), "baseline": ref.baseline, "owner": name, "input": producer}):
+                raise StateConflict("Final source lost its independent initialization producer")
+            with store.connect() as db:
+                require_registered_data(store, artifacts, db, ref.run, initialization, initialized)
+                require_registered_data(store, artifacts, db, ref.run, expected["initialization_observation"], {
+                    "version": 1, "kind": "controller_delivery_continuation", "candidate": initial.model_dump(),
+                    "spec_hash": digest(spec), "baseline": ref.baseline, "owner": name, "input": producer})
+        elif owner.get("phase") != "creating" or data["status"] != "PREPARED":
+            raise StateConflict("Final source cannot adopt another initialization phase")
+        seal = SourceSeal.model_validate(artifacts.json(initial.seal))
+        candidates.verify_seal(ref, ref.seal)
+        controller = CandidateGit(store.root.parent, Path(ref.source), store.root / "candidate-control" / ref.run / ref.id, readonly=True)
+        anchors = verify_anchors(candidates, ref, data)
+        created = set()
+        for path, row in anchors.items():
+            owned = store.get(ref.run, "skills/anchor/" + ref.id + "/" + digest(path), {})
+            if (row.get("created") is True and not row.get("inherited") and row.get("version") == 1
+                    and row.get("mode") == 0o755 and baseline["accepted_entries"].get(path) is None
+                    and owned.get("receipt") in data.get("mount_anchors", [])
+                    and artifacts.json(owned["receipt"]) == row
+                    and owned == {**{field: value for field, value in row.items() if field != "identity"},
+                                  "receipt": owned["receipt"]}):
+                created.add(path)
+        scaffold = {path for path, entry in seal.entries.items() if path not in frozen["scene"]["modes"]
+            and entry == {"kind": "directory", "mode": 0o755}
+            and path in created}
+        if (baseline["public"] | baseline["inherited"] != frozen["scene"]["entries"]
+                or baseline["tree"] != controller.tree(body["base"]) or seal.root_mode != frozen["scene"]["root"][2]
+                or seal.author_delta or any(row != {"path": row["path"], "before": None,
+                    "after": {"kind": "directory", "mode": 0o755}} or row["path"] not in scaffold for row in seal.delta)):
+            raise StateConflict("Final source differs from its complete accepted integration tree/root")
+        for path, entry in seal.entries.items():
+            if path not in frozen["scene"]["modes"]:
+                if (not any(path == root or root.startswith(path + "/") for root in anchors)
+                        or entry != {"kind": "directory", "mode": 0o755}):
+                    raise StateConflict("Final source contains an unexplained initial member")
+            elif entry["mode"] != frozen["scene"]["modes"][path]:
+                raise StateConflict("Final source lost an original source mode")
+        controller.require_tree(baseline["tree"], baseline, seal, artifacts)
+        return set()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise StateConflict("Final initialization evidence is missing/corrupt; do not recreate it") from exc
 
 
 @contextmanager

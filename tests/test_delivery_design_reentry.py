@@ -4349,7 +4349,7 @@ async def test_dispatched_design_plan_recheck_runs_entire_normal_develop_without
         await workflow.start(run_id=rid)
 
 
-@pytest.mark.parametrize("final_input_drift", [False, True])
+@pytest.mark.parametrize("final_input_drift", [False, True, "continuity_scope", "continuity_source", "report_loss"])
 async def test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(tmp_path, monkeypatch, final_input_drift):
     from auto_agents_2.models import parse_plan
     workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch, two_tasks=True)
@@ -4387,7 +4387,34 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                 workflow.store.update(rid, replans=47)
             return pointer
         before_calls, before_budget = list(calls), workflow.store.task_origin_state(rid)
-        if final_input_drift:
+        if isinstance(final_input_drift, str) and not final_input_drift.startswith("source_restart"):
+            if final_input_drift.startswith("continuity_"):
+                name = "authority/task-continuity/T2"
+                changed = workflow.store.get(rid, name)
+                if final_input_drift == "continuity_scope":
+                    changed["scopes"] = []
+                else:
+                    changed["accepted_source_hash"] = "Preserve substituted original source identity"
+                workflow.store.checkpoint(rid, name, changed)
+            else:
+                checked = workflow.store.get(rid, "develop/task/T1")["checks"]
+                report = next(row["report"] for row in checked if row.get("report"))
+                path = workflow.artifacts.root / report["hash"][:2] / report["hash"]
+                path.unlink()
+            before_consumer = workflow.store.get(rid, key + "/final")
+            with workflow.store.connect() as db:
+                before_candidates = workflow.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/")
+            with pytest.raises(StateConflict):
+                owner.reserve_final_input(rid, key)
+            assert workflow.store.get(rid, key + "/final-input") is None
+            assert workflow.store.get(rid, key + "/final") == before_consumer
+            with workflow.store.connect() as db:
+                assert workflow.store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/") == before_candidates
+            if final_input_drift.startswith("continuity_"):
+                assert workflow.store.get(rid, name) == changed
+            else:
+                assert not path.exists()
+        elif final_input_drift is True:
             monkeypatch.setattr(workflow.artifacts, "put", before_final_reservation)
             with pytest.raises(StateConflict):
                 owner.reserve_final_input(rid, key)
@@ -4400,11 +4427,201 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
             assert frozen["tasks"]["T2"]["consumer"] == retained
             assert frozen["tasks"]["T1"]["proof"]["candidate"]["acceptance"]
             assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+            if isinstance(final_input_drift, str) and final_input_drift.startswith("source_restart"):
+                candidates = workflow.authoring.candidates
+                create = candidates.create
+                created = []
+                def after_create(spec, *args, **kwargs):
+                    candidate = create(spec, *args, **kwargs)
+                    assert spec.purpose == "delivery_continuation"
+                    created.append(candidate)
+                    raise asyncio.CancelledError("Final source created before initialization/consumer publication")
+                monkeypatch.setattr(candidates, "create", after_create)
+                with pytest.raises(asyncio.CancelledError):
+                    owner.prepare_final_source(rid, key)
+                assert len(created) == 1
+                original = created[0]
+                assert candidates.record(original)["status"] == "PREPARED"
+                assert workflow.store.get(rid, key + "/final")["phase"] == "creating"
+                assert workflow.store.get(rid, key + "/final/initialization") is None
+                def no_recreation(*args, **kwargs):
+                    pytest.fail("A retained complete final source must not be recreated")
+                monkeypatch.setattr(candidates, "create", no_recreation)
+                if "registered_" in final_input_drift:
+                    write = workflow.store._put
+                    def before_final_publication(db, run, slot, value):
+                        if slot == "workspace-candidate/" + original.id and value.get("status") == "INITIALIZED":
+                            raise asyncio.CancelledError("Prepared producer committed before final initialization TX")
+                        return write(db, run, slot, value)
+                    monkeypatch.setattr(workflow.store, "_put", before_final_publication)
+                    with pytest.raises(asyncio.CancelledError):
+                        owner.prepare_final_source(rid, key)
+                    monkeypatch.setattr(workflow.store, "_put", write)
+                    started = workflow.store.get(rid, key + "/final/initialization-start")
+                    prepared = workflow.store.get(rid, key + "/final/initialization-prepared")
+                    assert prepared == started["outputs"]["initialization"]
+                    target = "observation" if final_input_drift.endswith("observation") else "initialization"
+                    lost = started["outputs"][target]
+                    with workflow.store.connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("DELETE FROM artifact_kinds WHERE hash=?", (lost["hash"],))
+                        db.execute("DELETE FROM artifact_owners WHERE hash=?", (lost["hash"],))
+                    path = workflow.artifacts.root / lost["hash"][:2] / lost["hash"]
+                    if target == "observation":
+                        path.unlink()
+                    def no_output_reproduction(value, kind, *args, **kwargs):
+                        if kind in {"candidate_initialization_observation", "delivery_final_source_initialization"}:
+                            pytest.fail("Prepared proves completed production even if both registration rows are lost")
+                        return put(value, kind, *args, **kwargs)
+                    monkeypatch.setattr(workflow.artifacts, "put", no_output_reproduction)
+                    before_candidate = candidates.record(original)
+                    before_consumer = workflow.store.get(rid, key + "/final")
+                    with pytest.raises(StateConflict):
+                        owner.prepare_final_source(rid, key)
+                    assert candidates.record(original) == before_candidate and before_candidate["status"] == "PREPARED"
+                    assert workflow.store.get(rid, key + "/final") == before_consumer
+                    assert workflow.store.get(rid, key + "/final/initialization") is None
+                    assert workflow.store.get(rid, key + "/final/initialization-prepared") == prepared
+                    assert path.exists() == (target != "observation")
+                    with workflow.store.connect() as db:
+                        assert not db.execute("SELECT 1 FROM artifact_kinds WHERE hash=?", (lost["hash"],)).fetchone()
+                        assert not db.execute("SELECT 1 FROM artifact_owners WHERE hash=?", (lost["hash"],)).fetchone()
+                    assert calls == before_calls and workflow.store.task_origin_state(rid) == before_budget
+                    raise asyncio.CancelledError("Registered-loss corruption refused without candidate or artifact reproduction")
+                if final_input_drift.endswith("after_start"):
+                    cuts = []
+                    def before_first_output(value, kind, *args, **kwargs):
+                        if kind == "candidate_initialization_observation":
+                            cuts.append(True)
+                            raise asyncio.CancelledError("Start committed before the first deterministic artifact")
+                        return put(value, kind, *args, **kwargs)
+                    monkeypatch.setattr(workflow.artifacts, "put", before_first_output)
+                    with pytest.raises(asyncio.CancelledError):
+                        owner.prepare_final_source(rid, key)
+                    assert cuts == [True] and workflow.store.get(rid, key + "/final/initialization-start")
+                    assert workflow.store.get(rid, key + "/final/initialization-prepared") is None
+                    monkeypatch.setattr(workflow.artifacts, "put", put)
+                elif final_input_drift.endswith("after_outputs"):
+                    write = workflow.store._put
+                    cuts = []
+                    def before_prepared(db, run, slot, value):
+                        if slot == key + "/final/initialization-prepared":
+                            cuts.append(True)
+                            raise asyncio.CancelledError("Both deterministic artifacts committed before the prepared pointer")
+                        return write(db, run, slot, value)
+                    monkeypatch.setattr(workflow.store, "_put", before_prepared)
+                    with pytest.raises(asyncio.CancelledError):
+                        owner.prepare_final_source(rid, key)
+                    assert cuts == [True] and workflow.store.get(rid, key + "/final/initialization-start")
+                    assert workflow.store.get(rid, key + "/final/initialization-prepared") is None
+                    monkeypatch.setattr(workflow.store, "_put", write)
+                    def no_record_republication(value, kind, *args, **kwargs):
+                        if kind in {"candidate_initialization_observation", "delivery_final_source_initialization"}:
+                            pytest.fail("Completed deterministic artifacts must be consumed read-only")
+                        return put(value, kind, *args, **kwargs)
+                    monkeypatch.setattr(workflow.artifacts, "put", no_record_republication)
+                if "observation_" in final_input_drift:
+                    candidate_before = candidates.record(original)
+                    consumer_before = workflow.store.get(rid, key + "/final")
+                    damaged = []
+                    def damage_observation(value, kind, *args, **kwargs):
+                        pointer = put(value, kind, *args, **kwargs)
+                        if kind == "delivery_final_source_initialization" and not damaged:
+                            observation = value["candidate"]["initialization_observation"]
+                            path = workflow.artifacts.root / observation["hash"][:2] / observation["hash"]
+                            if final_input_drift.endswith("missing"):
+                                path.unlink()
+                            else:
+                                path.write_bytes(b"Retain corrupt initialization observation")
+                            damaged.append(path)
+                        return pointer
+                    monkeypatch.setattr(workflow.artifacts, "put", damage_observation)
+                    with pytest.raises(StateConflict):
+                        owner.prepare_final_source(rid, key)
+                    assert len(damaged) == 1
+                    assert candidates.record(original) == candidate_before
+                    assert workflow.store.get(rid, key + "/final") == consumer_before
+                    assert workflow.store.get(rid, key + "/final/initialization") is None
+                    started = workflow.store.get(rid, key + "/final/initialization-start")
+                    assert started and workflow.store.get(rid, key + "/final/initialization-prepared") is None
+                    def no_regeneration(value, kind, *args, **kwargs):
+                        if kind in {"candidate_initialization_observation", "delivery_final_source_initialization"}:
+                            pytest.fail("Lost initialization evidence cannot be regenerated")
+                        return put(value, kind, *args, **kwargs)
+                    monkeypatch.setattr(workflow.artifacts, "put", no_regeneration)
+                    with pytest.raises(StateConflict):
+                        owner.prepare_final_source(rid, key)
+                    assert workflow.store.get(rid, key + "/final/initialization-start") == started
+                    assert workflow.store.get(rid, key + "/final/initialization-prepared") is None
+                    assert calls == before_calls and workflow.store.task_origin_state(rid) == before_budget
+                    raise asyncio.CancelledError("Lost original observation blocked initialization without repair/recreation")
+                ref = owner.prepare_final_source(rid, key)
+                assert ref == original and owner.prepare_final_source(rid, key) == ref
+                data = candidates.record(ref)
+                assert data["status"] == "INITIALIZED" and not data.get("writer")
+                assert not data.get("acceptance") and not data.get("execution_gate") and not data.get("gates")
+                assert ref.source != value["pending"]["candidate"]["source"]
+                assert data["baseline"]["commit"] == frozen["scene"]["head"]
+                assert not candidates.verify_seal(ref, ref.seal).author_delta
+                candidates.require_initialization_observation(ref, data)
+                if "completed_" in final_input_drift:
+                    producer_key = key + "/final/initialization"
+                    if final_input_drift.endswith("candidate"):
+                        changed = {**data, "status": "PREPARED"}
+                        target = "workspace-candidate/" + ref.id
+                        workflow.store.checkpoint(rid, target, changed)
+                    else:
+                        target = producer_key
+                        changed = (None if final_input_drift.endswith("missing") else
+                            workflow.artifacts.put({"version": 1, "candidate": {"status": "INITIALIZED"}}, "corrupt_final_producer_fixture"))
+                        with pytest.raises(StateConflict, match="immutable"):
+                            workflow.store.checkpoint(rid, target, changed)
+                        # Simulate damaged persisted bytes only after proving the
+                        # normal producer API rejects replacement.
+                        from auto_agents_2.state_codec import put_wire_db
+                        with workflow.store.connect() as db:
+                            db.execute("BEGIN IMMEDIATE")
+                            put_wire_db(db, rid, target, json.dumps(changed), replace=True)
+                    with pytest.raises(StateConflict):
+                        owner.prepare_final_source(rid, key)
+                    assert workflow.store.get(rid, target) == changed
+                    assert calls == before_calls and workflow.store.task_origin_state(rid) == before_budget
+                    raise asyncio.CancelledError("Completed initialization drift refused without recreation or status repair")
+                changed = copy.deepcopy(data)
+                changed["spec"]["purpose"] = "documentation"
+                changed["spec"]["contracts"].pop("delivery_final_reentry")
+                workflow.store.checkpoint(rid, "workspace-candidate/" + ref.id, changed)
+                with pytest.raises(StateConflict, match="cannot issue an author lease"):
+                    candidates.begin_write(ref, attempt="must-not-reopen-final-author")
+                assert workflow.store.get(rid, "workspace-candidate/" + ref.id) == changed
         assert calls == before_calls and workflow.store.task_origin_state(rid) == before_budget
         raise asyncio.CancelledError("Independent accepted task retained; affected task freshly inspected and integrated")
     monkeypatch.setattr(workflow, "_execute", run_owner)
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(run_id=rid)
+
+
+async def test_final_continuation_creation_cut_resumes_same_readonly_source_without_new_writer(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart")
+
+
+@pytest.mark.parametrize("cut", ["after_start", "after_outputs"])
+async def test_final_initialization_reconciles_deterministic_record_production(tmp_path, monkeypatch, cut):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_" + cut)
+
+
+@pytest.mark.parametrize("output", ["observation", "initialization"])
+async def test_prepared_final_initialization_refuses_lost_registration_without_reproduction(tmp_path, monkeypatch, output):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_registered_" + output)
+
+
+@pytest.mark.parametrize("damage", ["observation_missing", "observation_corrupt", "completed_candidate", "completed_missing", "completed_replaced"])
+async def test_final_initialization_requires_original_observation_and_exact_completed_producer(tmp_path, monkeypatch, damage):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_" + damage)
 
 
 @pytest.mark.parametrize("damage", ["environment_envelope", "protection_artifact", "final_window_archive"])
