@@ -1405,7 +1405,7 @@ class WorkflowEngine:
             from .delivery_design_reentry import require_plan_dispatch as require_design_plan_dispatch
             require_design_plan_dispatch(stage, workspace, rid, key, workspace_access, context=context, schema=schema)
             from .delivery_design_reentry import require_task_inspection_dispatch
-            require_task_inspection_dispatch(stage, workspace, rid, key, workspace_access)
+            require_task_inspection_dispatch(stage, workspace, rid, key, workspace_access, context=context, schema=schema)
             result = await self.agent.invoke(stage, context, schema, workspace, rid, key, fresh,
                 **({"access": workspace_access} if workspace_access is not None else {}))
         except ProviderError as exc:
@@ -1642,8 +1642,8 @@ class WorkflowEngine:
             raise ApprovalBoundary("当前任务缺少与原型内容及交互动作匹配的人工审批证据，已暂停派发")
         return {"prototype_approval": self.approvals.context(record, actions=prototype.get("browser_actions", []))}
 
-    def _task_design_context(self, rid, work):
-        receipt = DesignDocuments(self).context(rid, work)
+    def _task_design_context(self, rid, work, *, db=None):
+        receipt = DesignDocuments(self).context(rid, work, db=db)
         pending = self.store.get(rid, "candidate/design", {})
         if (self.store.get(rid, "design") and "review_documents" in pending
                 and receipt["status"] != "approved"):

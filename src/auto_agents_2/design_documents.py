@@ -142,7 +142,7 @@ class DesignDocuments:
         return {"current_documents": documents, "records": records,
                 "status": "matching_decisions" if records else "no_matching_decision"}
 
-    def context(self, rid, work):
+    def context(self, rid, work, *, db=None):
         evidence = self.evidence(rid, work)
         spec = digest(self.engine.store.get(rid, "clarify"))
         pending = self.engine.store.get(rid, "candidate/design", {})
@@ -154,7 +154,11 @@ class DesignDocuments:
                 return {**evidence, "status": "unverified"}
             if pending.get("delivery_design_reentry"):
                 from .delivery_design_reentry import DeliveryDesignReentry
-                DeliveryDesignReentry(self.engine).require_current(rid, pending["delivery_design_reentry"])
+                owner = DeliveryDesignReentry(self.engine)
+                if db is None:
+                    owner.require_current(rid, pending["delivery_design_reentry"])
+                else:
+                    owner.require_current_db(db, rid, pending["delivery_design_reentry"])
         if (not current or current["origin"] not in {"candidate/design", "design/review-receipt"}
                 or current["specification_hash"] != spec
                 or pending.get("review") and current["origin"] != "candidate/design"):

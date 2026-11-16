@@ -203,7 +203,7 @@ class SourceHistory:
         """Use the caller's bound task without changing its scope order/identity."""
         return self.collect(rid, work, task.allowed_paths)
 
-    def collect_plan(self, rid, work, plan, *, task_ids=None):
+    def collect_plan(self, rid, work, plan, *, task_ids=None, producer_out=None):
         """Read a bound plan, or an explicit nonempty subset of its tasks.
 
         Callers supply their active, inherited or journal-bound plan. This does
@@ -217,9 +217,9 @@ class SourceHistory:
             raise StateConflict("Source history task selection must identify tasks in the bound plan")
         scopes = sorted({path for task in plan.tasks if targets is None or task.id in targets
                          for path in task.allowed_paths})
-        return self.collect(rid, work, scopes)
+        return self.collect(rid, work, scopes, producer_out=producer_out)
 
-    def collect(self, rid, work, scopes):
+    def collect(self, rid, work, scopes, *, producer_out=None):
         """Collect an explicit controller scope; omitting it must not lose bodies."""
         source = tree_hash(work)
         repository = self.store.root.parent
@@ -250,6 +250,8 @@ class SourceHistory:
         observations = self._observations(rid, source, admitted)
         identity = digest([4, source, anchors, missing, list(scopes), extra, proposals, observations])
         key = "review-evidence/source-history/" + identity
+        if producer_out is not None:
+            producer_out["key"] = key
         cached = self.store.get(rid, key)
         if cached:
             self.engine.artifacts.json(cached["artifact"])

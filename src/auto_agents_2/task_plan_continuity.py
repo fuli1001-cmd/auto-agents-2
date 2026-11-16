@@ -24,6 +24,16 @@ REASSESSMENT = {"authority_reassessment": "Retain accepted implementation; obtai
 _MISSING = object()
 
 
+def retained_commands(task, work, plan):
+    """A proof reader cannot publish ordinary task-preparation recovery state."""
+    from .builds import verification_commands
+    from .errors import VerificationPreparationError
+    try:
+        return verification_commands(task.checks, work, plan.runtime_prepare)
+    except VerificationPreparationError as exc:
+        raise StateConflict("Retained native task command preparation changed; require scoped recheck") from exc
+
+
 class _StateReadFailure(Exception):
     """Keep storage failures outside the proof validator's business fallbacks."""
 
@@ -513,7 +523,7 @@ def _native_design_evidence_value(engine, db, rid, task, saved, owner, mapping):
     current_plan = parse_plan(store.checkpoint_get_db(db, rid, "plan"))
     if (binding.gate != data.get("execution_gate") or binding.derivations != data.get("derivations")
             or binding.mounts != data.get("runtime_mounts")
-            or commands != engine._task_commands(rid, task, Path(ref.source), old_plan)
+            or commands != retained_commands(task, Path(ref.source), old_plan)
             or current_plan.runtime_prepare != old_plan.runtime_prepare
             or current_plan.environment_file != old_plan.environment_file
             or current_plan.requirements_file != old_plan.requirements_file

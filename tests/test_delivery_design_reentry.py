@@ -34,9 +34,11 @@ async def frozen_merge(tmp_path, monkeypatch, *, preflight=None, legacy_admissio
                 pytest.fail("Unexpected bootstrap recovery diagnosis before the frozen delivery owner")
             if stage == "implement" and context["task"]["id"] == "T2":
                 agent.calls.append((stage, kwargs.get("fresh", False)))
-                return ImplementationResult(summary="Independent addition usage example", changes=[
+                proposal = ImplementationResult(summary="Independent addition usage example", changes=[
                     Change(path="usage.txt", content="2 + 3 = 5\n"),
                     Change(path="tests/test_usage.py", content="from pathlib import Path\n\ndef test_usage():\n    assert Path('usage.txt').read_text() == '2 + 3 = 5\\n'\n")])
+                agent.returned_implementation_proposal = proposal.model_dump()
+                return proposal
             result = await respond(stage, context, schema, *args, **kwargs)
             if stage == "plan" and not context.get("plan_patch"):
                 first = result.tasks[0].model_copy(update={"allowed_paths": ["calc.py", "tests/test_calc.py"]})
@@ -4898,6 +4900,89 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                         checked = candidates.record(current)
                         assert not checked.get("acceptance") and not checked.get("commit")
                         assert not checked.get("gates", {}).get("final_review")
+                        if "_checks_review" in final_input_drift:
+                            # Record the actual previously returned synthetic
+                            # response as proposal history, never as acceptance.
+                            proposal = workflow.agent.returned_implementation_proposal
+                            response = workflow.artifacts.put(proposal, "implement")
+                            workflow.store.event(rid, "artifact.created", {"stage": "implement",
+                                "operation": "develop/task/T2", "artifact": response})
+                            invoke = workflow.agent.invoke
+                            final_reviews = []
+                            async def actual_final_review(stage, context, schema, work, run, operation, fresh=False, *, access=None):
+                                assert stage == "verify" and fresh and operation == key + "/final-review"
+                                assert str(work) == current.source and access == workflow._final_review_access(current)
+                                assert context["design_review"]["status"] == "approved"
+                                assert context["source_history"] and "preview_contracts" in context
+                                history = workflow.artifacts.json(context["source_history"]["artifact"])
+                                assert any(row["status"] == "proposal_only" and row["proposal_hash"] == digest(proposal)
+                                           for row in history["proposals"])
+                                assert context["evidence"] == result["checks"]
+                                assert context["verification_observation"]["checks_hash"] == digest(result["checks"])
+                                assert context["controller_review_basis"]["source_hash"] == result["checks"][0]["source_hash"]
+                                final_reviews.append((str(work), access.model_dump()))
+                                return await invoke(stage, context, schema, work, run, operation, fresh, access=access)
+                            monkeypatch.setattr(workflow.agent, "invoke", actual_final_review)
+                            review_race = []
+                            if final_input_drift.endswith("_review_last_await"):
+                                boundary = workflow._storage_boundary
+                                async def drift_final_review_owner(run, stage, **kwargs):
+                                    result = await boundary(run, stage, **kwargs)
+                                    from auto_agents_2.delivery_design_reentry import _final_review_dispatch
+                                    if stage == "provider" and _final_review_dispatch.get() is not None and not review_race:
+                                        workflow.store.update(rid, replans=47)
+                                        review_race.append(True)
+                                    return result
+                                monkeypatch.setattr(workflow, "_storage_boundary", drift_final_review_owner)
+                            elif final_input_drift.endswith("_review_return_identity"):
+                                call = workflow._invoke
+                                async def replace_completed_review_identity(*args, **kwargs):
+                                    returned = await call(*args, **kwargs)
+                                    if args[5] == key + "/final-review" and not review_race:
+                                        name = "invocation/" + args[5]
+                                        changed = workflow.store.get(rid, name)
+                                        changed["identity"] = "Preserve return-boundary identity-only replacement"
+                                        workflow.store.checkpoint(rid, name, changed)
+                                        review_race.append((name, changed))
+                                    return returned
+                                monkeypatch.setattr(workflow, "_invoke", replace_completed_review_identity)
+                            if final_input_drift.endswith(("_review_last_await", "_review_return_identity")):
+                                with pytest.raises(StateConflict):
+                                    await owner.review_final_candidate(rid, key)
+                                assert len(review_race) == 1
+                                assert workflow.store.get(rid, key + "/final-review") is None
+                                if final_input_drift.endswith("_review_last_await"):
+                                    assert final_reviews == [] and workflow.store.run(rid)["data"]["replans"] == 47
+                                    assert workflow.store.get(rid, "invocation/" + key + "/final-review") is None
+                                else:
+                                    assert len(final_reviews) == 1
+                                    name, changed = review_race[0]
+                                    assert workflow.store.get(rid, name) == changed
+                                    async def no_replacement_review(*args, **kwargs):
+                                        pytest.fail("Changed completed review cannot be replayed")
+                                    monkeypatch.setattr(workflow.agent, "invoke", no_replacement_review)
+                                    with pytest.raises(StateConflict):
+                                        await owner.review_final_candidate(rid, key)
+                                    assert workflow.store.get(rid, name) == changed
+                                assert candidates.record(current) == checked and workflow.store.task_origin_state(rid) == before_budget
+                                assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+                                with workflow.store.connect() as db:
+                                    assert workflow.store.checkpoint_rows_db(db, rid, prefix="verify/") == original_verify
+                                raise asyncio.CancelledError("Actual final review drift refused without publication, replay or acceptance")
+                            reviewed = await owner.review_final_candidate(rid, key)
+                            assert reviewed["candidate"] == current.model_dump() and reviewed["checks"] == result
+                            assert reviewed["review"]["approved"] and len(final_reviews) == 1
+                            assert reviewed["authority"]["operation"] == key + "/final-review"
+                            assert workflow.artifacts.json(reviewed["invocation"]["artifact"]) == reviewed["review"]
+                            async def no_review_reexecution(*args, **kwargs):
+                                pytest.fail("Completed final review must consume its original invocation without replay")
+                            monkeypatch.setattr(workflow.agent, "invoke", no_review_reexecution)
+                            assert await owner.review_final_candidate(rid, key) == reviewed
+                            assert len(final_reviews) == len(check_sources) == len(environments) == 1
+                            assert candidates.record(current) == checked and workflow.store.task_origin_state(rid) == before_budget
+                            assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+                            with workflow.store.connect() as db:
+                                assert workflow.store.checkpoint_rows_db(db, rid, prefix="verify/") == original_verify
                     if final_input_drift.endswith("_static_reserved"):
                         assert workflow.store.get(rid, native_key) == reserved_journal
                         completed = workflow.store.get(rid, key + "/final-preparation/static/agent_instructions/completed")
@@ -5049,6 +5134,17 @@ async def test_final_fixed_statics_consume_only_original_native_journal_and_uniq
 async def test_final_continuation_runs_actual_same_candidate_final_checks_without_accepting(tmp_path, monkeypatch):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_checks")
+
+
+async def test_final_continuation_independent_review_consumes_same_source_checks_and_caches_without_acceptance(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review")
+
+
+@pytest.mark.parametrize("boundary", ["return_identity", "last_await"])
+async def test_final_independent_review_actual_return_and_dispatch_use_frozen_owner(tmp_path, monkeypatch, boundary):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_" + boundary)
 
 
 @pytest.mark.parametrize("fault", ["action", "input", "report", "wrapper"])

@@ -29,6 +29,7 @@ _task_inspection_dispatch = ContextVar("delivery_design_task_inspection_dispatch
 _final_creation = ContextVar("delivery_design_final_creation", default=None)
 _final_preparation = ContextVar("delivery_design_final_preparation", default=None)
 _final_checks_guard = ContextVar("delivery_design_final_checks_guard", default=None)
+_final_review_dispatch = ContextVar("delivery_design_final_review_dispatch", default=None)
 KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype", "prototype_approval",
         "design", "candidate/design", "design/review-receipt", "authority/accepted/design",
         "plan", "plan_revision/current", "authority/accepted/plan", "evidence_admission/active",
@@ -429,7 +430,7 @@ class DeliveryDesignReentry:
             valid = (saved.get("identity") in identities and saved.get("result") == raw
                 and saved.get("candidate_seal") == ref.seal and saved.get("workspace_access") == digest(access.model_dump())
                 and saved.get("execution_provider", saved.get("provider", cfg.active_provider)) == cfg.active_provider)
-            if stage == "review":
+            if stage in {"review", "verify"}:
                 authority = self.engine.authority.receipt(rid, raw)
                 valid = (valid and authority["operation"] == operation
                          and authority["basis"] == request["controller_review_basis"])
@@ -439,7 +440,41 @@ class DeliveryDesignReentry:
             raise StateConflict("Design invocation no longer matches its exact request/source/provider")
         if saved.get("cleanup_record"):
             self.engine.sandbox.confirm_record(saved["cleanup_record"])
+        self.invocation_transport(rid, operation, saved, stage=stage, request=request, schema=schema, workspace=Path(ref.source))
         return saved
+
+    def invocation_transport(self, rid, operation, saved, *, stage=None, request=None, schema=None, workspace=None):
+        """Consume the actual nested native completion, not just Engine's row."""
+        from .providers import ProviderRouter
+        native = isinstance(self.engine.agent, ProviderRouter)
+        receipt = saved.get("provider_receipt")
+        response = self.store.get(rid, "provider-result/" + operation)
+        if receipt is None:
+            if native or response is not None:
+                raise StateConflict("Native review lost its original transport completion")
+            return {"mode": "synthetic_shared_adapter", "provider_result": None}
+        if (not isinstance(receipt, dict) or receipt.get("version") != 1
+                or any(not isinstance(receipt.get(field), str) or not receipt[field]
+                       for field in ("attempt", "identity", "cleanup_record"))
+                or not isinstance(response, dict) or response.get("attempt") != receipt["attempt"]
+                or response.get("artifact") != receipt.get("artifact") or receipt.get("artifact") != saved.get("artifact")):
+            raise StateConflict("Review transport result or cleanup binding changed")
+        if not native or stage is None or request is None or schema is None or workspace is None:
+            raise StateConflict("Native review transport needs its exact original semantic invocation")
+        # Router._call binds the semantic context before presentation/material
+        # transformation, not the public view path or Engine's saved identity.
+        config = self.engine.config.load()
+        effective = self.engine.agent.effective(stage, config.active_provider)
+        execution = digest(["selected-provider-v1", effective["provider"], effective["fingerprint"]])
+        compatible = self.engine.authority.invocation_identities(stage, request, schema, Path(workspace),
+            config, tree_hash(Path(workspace)), execution,
+            {"identity": receipt["identity"], "result": saved["result"]})
+        if receipt["identity"] not in compatible:
+            raise StateConflict("Native review transport identity differs from its exact semantic request/schema/source/provider")
+        if self.require_publication_artifact(receipt["artifact"]) != saved["result"]:
+            raise StateConflict("Review transport response artifact changed")
+        self.engine.sandbox.confirm_record(receipt["cleanup_record"])
+        return {"mode": "native_transport", "receipt": receipt, "provider_result": response}
 
     def changes(self, value):
         old, new = value["old_design_bundle"]["documents"], value["proposed_design_bundle"]["documents"]
@@ -1725,6 +1760,9 @@ class DeliveryDesignReentry:
                     "final_action": self.store.get(rid, "recovery/final-action"), "review_owner": operation + "/review-evidence"}
                 input_pointer = self.store.get(rid, operation + "/input")
                 if input_pointer is None:
+                    if (self.store.get(rid, operation) is not None or self.store.get(rid, producer) is not None
+                            or self.store.get(rid, "verification/batches/" + producer) is not None):
+                        raise StateConflict("Existing final verification lost its original input; do not reproduce it")
                     input_pointer = self.artifacts.put(value, "delivery_final_checks_input")
                     with self.store.connect() as db:
                         db.execute("BEGIN IMMEDIATE")
@@ -1794,6 +1832,268 @@ class DeliveryDesignReentry:
                 return result
         finally:
             _final_preparation.reset(token)
+
+    def require_final_checks(self, db, rid, key):
+        """Consume the completed verifier and actual evidence without execution."""
+        from .candidate_workspace import execution_scope
+        from .models import CheckResult, parse_plan
+        parent, operation = key + "/final-preparation", key + "/final-checks"
+        pointer = self.store.checkpoint_get_db(db, rid, parent + "/input")
+        preparer = FinalPreparation(self, rid, key, pointer, self.require_publication_artifact(pointer))
+        preparer.guard(db=db)
+        pending = self.store.checkpoint_get_db(db, rid, parent)
+        ref = CandidateRef.model_validate(pending["candidate"])
+        environment = preparer.environment(rid, pending)
+        plan = parse_plan(pending["request"]["plan"])
+        commands = self.engine._candidate_checks(plan, Path(ref.source))
+        binding = self.candidates.execution_binding(ref, commands, environment=environment.execution_binding())
+        with execution_scope(binding, self.candidates):
+            identity = self.engine._verification_operation(rid, commands, Path(ref.source), environment,
+                phase="final", operation=operation)
+            producer = "candidate-verification/" + digest([binding.model_dump(), identity])
+            value = {"version": 1, "preparation": pointer,
+                "environment": self.store.checkpoint_get_db(db, rid, parent + "/environment"), "candidate": ref.model_dump(),
+                "execution": binding.model_dump(), "operation": operation, "producer": producer,
+                "final_action": self.store.checkpoint_get_db(db, rid, "recovery/final-action"),
+                "review_owner": operation + "/review-evidence"}
+            input_pointer = self.store.checkpoint_get_db(db, rid, operation + "/input")
+            self.require_publication_artifact(input_pointer, value)
+            result = self.store.checkpoint_get_db(db, rid, operation)
+            if not result:
+                raise StateConflict("Final review requires its completed source-bound checks")
+            checks = [CheckResult.model_validate(row) for row in result["checks"]]
+            canonical = {"version": 1, "status": "completed", "binding": binding.model_dump(),
+                "checks": [row.model_dump() for row in checks]}
+            batch = {"phase": "completed", "source_hash": tree_hash(Path(ref.source)),
+                "environment_hash": environment.fingerprint, "commands": binding.commands, "checks": canonical["checks"]}
+            if (self.store.checkpoint_get_db(db, rid, producer) != canonical
+                    or self.store.checkpoint_get_db(db, rid, "verification/batches/" + producer) != batch):
+                raise StateConflict("Final review lost its original complete verification batch")
+            production = {}
+            problem = self.engine._verification_problem(rid, commands, checks, Path(ref.source), environment,
+                phase="final", expected_source=batch["source_hash"], production_out=production, publish=False)
+            if problem:
+                problem = problem.model_copy(update={"evidence_refs": [operation, "verification/batches/" + producer]})
+            expected = {"version": 1, "input": input_pointer, "candidate": ref.model_dump(), "producer": producer,
+                "execution": binding.model_dump(), "checks": canonical["checks"],
+                "passed": problem is None, "failure": problem.model_dump() if problem else None}
+            if result != expected:
+                raise StateConflict("Final check outcome no longer matches its original actual evidence")
+        return preparer, pending, ref, environment, plan, commands, checks, production, result
+
+    def final_history_inputs(self, rid):
+        from .source_history import SourceHistory
+        with self.store.connect() as db:
+            responses = {str(seq): digest(json.loads(raw)) for seq, raw in db.execute(
+                "SELECT seq,data FROM events WHERE run_id=? AND kind='artifact.created' ORDER BY seq", (rid,))
+                if json.loads(raw).get("stage") == "implement"}
+        return {"baseline": self.store.get(rid, "baseline"),
+            "records": {name: digest(value) for name, value in SourceHistory(self.engine)._records(rid)},
+            "responses": responses}
+
+    def prepare_final_review_history(self, rid, key):
+        """Collect once outside any writer transaction, then freeze its real producer."""
+        from .candidate_workspace import source_identity_scope
+        from .diagnostics import references
+        from .source_history import SourceHistory
+        name = key + "/final-review/history"
+        if self.store.get(rid, name) is not None:
+            with authority_read_snapshot(self.store) as db:
+                return self.require_final_review_history(db, rid, key)
+        if self.store.get(rid, key + "/final-review/input") is not None or self.store.get(rid, key + "/final-review") is not None:
+            raise StateConflict("Final review lost its original source-history producer")
+        with authority_read_snapshot(self.store) as db:
+            values = self.require_final_checks(db, rid, key)
+        ref, plan, checked = values[2], values[4], values[-1]
+        before = self.final_history_inputs(rid)
+        producer = {}
+        data = self.candidates.record(ref)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            record = SourceHistory(self.engine).collect_plan(rid, Path(ref.source), plan, producer_out=producer)
+        manifest = self.require_publication_artifact(record["artifact"])
+        objects = sorted({digest(pointer): pointer for pointer in references(manifest)}.values(), key=digest)
+        for pointer in objects:
+            self.artifacts.bytes(pointer)
+        value = {"version": 1, "candidate": ref.model_dump(), "checks": checked, "inputs": before,
+            "key": producer["key"], "record": record, "manifest": manifest, "objects": objects,
+            "scopes": sorted({path for task in plan.tasks for path in task.allowed_paths})}
+        pointer = self.artifacts.put(value, "delivery_final_source_history")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self.require_final_checks(db, rid, key)[-1] != checked or self.final_history_inputs(rid) != before
+                    or self.store.checkpoint_get_db(db, rid, name) is not None):
+                raise StateConflict("Final source history changed before its original producer publication")
+            self.require_publication_artifact(pointer, value)
+            self.require_final_review_history(db, rid, key, proposed=(pointer, value))
+            self.store._put(db, rid, name, pointer)
+        return record
+
+    def require_final_review_history(self, db, rid, key, *, proposed=None):
+        from .candidate_workspace import source_identity_scope
+        from .diagnostics import references
+        from .skill_origin import observe_git
+        name = key + "/final-review/history"
+        pointer = proposed[0] if proposed else self.store.checkpoint_get_db(db, rid, name)
+        value = self.require_publication_artifact(pointer, proposed[1] if proposed else None)
+        checked = self.store.checkpoint_get_db(db, rid, key + "/final-checks")
+        plan = self.store.checkpoint_get_db(db, rid, "plan")
+        scopes = sorted({path for task in plan["tasks"] for path in task["allowed_paths"]})
+        if (value.get("version") != 1 or value["checks"] != checked or value["candidate"] != checked["candidate"]
+                or value["inputs"] != self.final_history_inputs(rid) or value["scopes"] != scopes
+                or self.store.checkpoint_get_db(db, rid, value["key"]) != value["record"]):
+            raise StateConflict("Final review source-history producer or original inputs changed")
+        manifest = self.require_publication_artifact(value["record"]["artifact"], value["manifest"])
+        ref = CandidateRef.model_validate(value["candidate"])
+        data = self.candidates.record(ref)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            actual_source = tree_hash(Path(ref.source))
+        if (manifest.get("version") != 4 or manifest.get("scope") != scopes or manifest.get("source_hash") != actual_source):
+            raise StateConflict("Final review source history no longer describes its exact source")
+        if value["objects"] != sorted({digest(item): item for item in references(manifest)}.values(), key=digest):
+            raise StateConflict("Final review source history lost its original complete artifact set")
+        for reference in value["objects"]:
+            try:
+                self.artifacts.bytes(reference)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise StateConflict("Final review source-history artifact is missing or corrupt") from exc
+        for label, commit in value["record"]["anchors"].items():
+            selected = value["inputs"]["baseline"] if label == "baseline" else label
+            if observe_git(self.engine.project, "rev-parse", "--verify", selected + "^{commit}") != commit:
+                raise StateConflict("Final review source-history Git anchor changed")
+        return value["record"]
+
+    def final_review_materials(self, db, rid, key):
+        """Use the normal final review's source, design and verification materials."""
+        from .preview_evidence import PreviewEvidence
+        values = self.require_final_checks(db, rid, key)
+        _, pending, ref, environment, plan, commands, checks, production, result = values
+        if not result["passed"]:
+            raise StateConflict("Failed final checks cannot authorize an independent acceptance review")
+        if pending["request"]["specification"].get("frontend"):
+            raise StateConflict("Final continuation still requires its separately bound browser observation")
+        context = {**pending["request"], "verification_contract": self.engine._verification_contract(commands),
+            "verification_observation": self.engine._verification_observation(commands, checks, environment, production),
+            **self.engine._task_design_context(rid, Path(ref.source), db=db),
+            "source_history": self.require_final_review_history(db, rid, key),
+            "preview_contracts": PreviewEvidence(self.engine).contracts(rid, plan),
+            "project": self.engine.contexts.build(Path(ref.source)), "evidence": result["checks"],
+            "implemented_visuals": [],
+            "approved_prototype_visuals": pending["request"].get("prototype_approval", {}).get("visuals", [])}
+        return ref, context, result
+
+    def require_final_review_receipt(self, rid, key, *, db=None):
+        """Fail early on lost completed proof; this never replaces input checks."""
+        operation = key + "/final-review"
+        with authority_read_snapshot(self.store, db) as connection:
+            result = self.store.checkpoint_get_db(connection, rid, operation)
+            if not result:
+                raise StateConflict("Final review has no completed original consumer")
+            pointer = self.store.checkpoint_get_db(connection, rid, operation + "/input")
+            frozen = self.require_publication_artifact(pointer)
+            invocation = self.store.checkpoint_get_db(connection, rid, "invocation/" + operation)
+            if (result.get("version") != 1 or result.get("input") != pointer
+                    or result.get("candidate") != frozen.get("candidate") or result.get("checks") != frozen.get("checks")
+                    or invocation != result.get("invocation") or not invocation
+                    or invocation.get("result") != result.get("review")
+                    or self.require_publication_artifact(invocation["artifact"]) != result["review"]
+                    or self.store.checkpoint_get_db(connection, rid, operation + "/history") != frozen.get("history")):
+                raise StateConflict("Completed final review lost its original input/invocation/artifact")
+            authority = self.engine.authority.receipt(rid, result["review"])
+            if (authority != result.get("authority") or authority["operation"] != operation
+                    or authority["basis"] != frozen["request"]["controller_review_basis"]):
+                raise StateConflict("Completed final review lost its original authority")
+            transport = result.get("transport")
+            if transport == {"mode": "synthetic_shared_adapter", "provider_result": None}:
+                if invocation.get("provider_receipt") is not None or self.store.checkpoint_get_db(
+                        connection, rid, "provider-result/" + operation) is not None:
+                    raise StateConflict("Completed synthetic review acquired another transport receipt")
+            elif (not isinstance(transport, dict) or transport.get("mode") != "native_transport"
+                    or transport.get("receipt") != invocation.get("provider_receipt")
+                    or self.store.checkpoint_get_db(connection, rid, "provider-result/" + operation) != transport.get("provider_result")):
+                raise StateConflict("Completed final review lost its original transport completion")
+            if isinstance(transport, dict) and transport.get("mode") == "native_transport":
+                self.engine.sandbox.confirm_record(transport["receipt"]["cleanup_record"])
+            if invocation.get("cleanup_record"):
+                self.engine.sandbox.confirm_record(invocation["cleanup_record"])
+            self.require_final_review_history(connection, rid, key)
+            return result
+
+    async def review_final_candidate(self, rid, key):
+        """Run only the independent review; acceptance/publication stay downstream."""
+        from .candidate_workspace import source_identity_scope
+        if self.store.get(rid, key + "/final-review") is not None:
+            self.require_final_review_receipt(rid, key)
+        await self.check_final_candidate(rid, key)
+        self.prepare_final_review_history(rid, key)
+        with authority_read_snapshot(self.store) as db:
+            ref, context, checked = self.final_review_materials(db, rid, key)
+        operation = key + "/final-review"
+        access = self.engine._final_review_access(ref)
+        data = self.candidates.record(ref)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            request, schema = self.engine._prepare_invocation_context("verify", context, ReviewResult,
+                Path(ref.source), rid, operation, access)
+            value = {"version": 1, "candidate": ref.model_dump(), "checks": checked,
+                "operation": operation, "access": access.model_dump(), "request": request,
+                "history": self.store.get(rid, operation + "/history")}
+            pointer = self.store.get(rid, operation + "/input")
+            if pointer is None:
+                if self.store.get(rid, operation) is not None:
+                    raise StateConflict("Completed final review lost its original input; do not reproduce it")
+                pointer = self.artifacts.put(value, "delivery_final_review_input")
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if (self.final_review_materials(db, rid, key) != (ref, context, checked)
+                            or self.store.checkpoint_get_db(db, rid, operation + "/input") is not None):
+                        raise StateConflict("Final review materials changed before reservation")
+                    self.require_publication_artifact(pointer, value)
+                    self.store._put(db, rid, operation + "/input", pointer)
+            self.require_publication_artifact(pointer, value)
+            def current(db=None):
+                with authority_read_snapshot(self.store, db) as connection:
+                    if (self.store.checkpoint_get_db(connection, rid, operation + "/input") != pointer
+                            or self.store.checkpoint_get_db(connection, rid, operation + "/history") != value["history"]
+                            or self.final_review_materials(connection, rid, key) != (ref, context, checked)):
+                        raise StateConflict("Final review lost its original input, checks or owner")
+                    self.require_publication_artifact(pointer, value)
+                    normalized, current_schema = self.engine._prepare_invocation_context("verify", context, ReviewResult,
+                        Path(ref.source), rid, operation, access)
+                    if normalized != request or current_schema.model_json_schema() != schema.model_json_schema():
+                        raise StateConflict("Final review request or authority changed")
+            current.request = (request, schema.model_json_schema())
+            current()
+            cached = self.invocation_receipt(rid, "verify", operation, ref, access, request, schema)
+            completed = self.store.get(rid, operation)
+            if completed is not None and cached is None:
+                raise StateConflict("Completed final review lost its original invocation; do not repeat it")
+            token = _final_review_dispatch.set((current, rid, ref, access, operation))
+            try:
+                review = (schema.model_validate(cached["result"]) if cached is not None else
+                    await self.engine._invoke("verify", context, ReviewResult, Path(ref.source), rid, operation,
+                        fresh=True, interactive_retry=False, workspace_access=access))
+            finally:
+                _final_review_dispatch.reset(token)
+            invocation = self.invocation_receipt(rid, "verify", operation, ref, access, request, schema)
+            if (invocation is None or invocation["result"] != review.model_dump()
+                    or cached is not None and cached != invocation):
+                raise StateConflict("Final review changed its exact original response")
+            authority = self.engine.authority.receipt(rid, review.model_dump())
+            result = {"version": 1, "input": pointer, "candidate": ref.model_dump(), "checks": checked,
+                "review": review.model_dump(), "invocation": invocation, "authority": authority,
+                "transport": self.invocation_transport(rid, operation, invocation,
+                    stage="verify", request=request, schema=schema, workspace=Path(ref.source))}
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                current(db)
+                if (self.store.checkpoint_get_db(db, rid, "invocation/" + operation) != invocation
+                        or self.invocation_receipt(rid, "verify", operation, ref, access, request, schema) != invocation
+                        or self.store.checkpoint_get_db(db, rid, "authority/reviews/" + digest(review.model_dump())) != authority
+                        or self.invocation_transport(rid, operation, invocation,
+                            stage="verify", request=request, schema=schema, workspace=Path(ref.source)) != result["transport"]
+                        or self.store.checkpoint_get_db(db, rid, operation) not in (None, result)):
+                    raise StateConflict("Final review evidence changed before its completed publication")
+                self.store._put(db, rid, operation, result)
+        return result
 
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors
@@ -3684,13 +3984,24 @@ def task_inspection_scope(engine, rid, task, saved, base, plan):
         _task_inspection_dispatch.reset(token)
 
 
-def require_task_inspection_dispatch(stage=None, work=None, rid=None, operation=None, access=None):
+def require_task_inspection_dispatch(stage=None, work=None, rid=None, operation=None, access=None, *, context=None, schema=None):
     final_guard = _final_preparation.get()
     if final_guard is not None:
         final_guard()
     checks_guard = _final_checks_guard.get()
     if checks_guard is not None:
         checks_guard()
+    final_review = _final_review_dispatch.get()
+    if final_review is not None:
+        guard, run, ref, expected, op = final_review
+        guard()
+        if rid is not None and (rid != run or stage != "material_probe" and (
+                stage != "verify" or str(work) != ref.source or operation != op or access != expected)):
+            raise StateConflict("Final review dispatch lost its exact readonly operation/source/access")
+        if rid is not None and stage != "material_probe":
+            request, expected_schema = guard.request
+            if context != request or schema is None or schema.model_json_schema() != expected_schema:
+                raise StateConflict("Final review dispatch changed its actual outgoing request/schema")
     selected = _task_inspection_dispatch.get()
     if selected is None:
         return

@@ -1812,8 +1812,26 @@ consumer. Failed assessments preserve the owner's exact failure without clearing
 the original global verification slots. Cached completed checks do not rerun the
 verifier, and missing or changed evidence cannot become an accepted gate.
 
-These are bounded preparation/check results, including offline faults and
-default-path compatibility tests. Independent final review, acceptance, Git
-handoff and adoption into the original delivery journal remain separate downstream
-obligations. Automatic continuation is not enabled by these results alone; native
-provider qualification and human approval requirements remain.
+The subsequent independent final review consumes the normal design, verification,
+source-history and preview-contract context on the same candidate. Source history
+is collected once outside a writer transaction, under the original candidate
+identity scope. Its fixed producer retains the actual cache, complete public
+artifact set, original history input identities and Git anchors. Transaction and
+cache consumers only read those original objects. Design context reuses the
+caller's transaction instead of opening a nested writer.
+
+The review's actual outgoing context/schema are checked after storage awaits and
+at the Router's final launch boundary. Consumption binds the unique Engine
+invocation and authority to the original request, artifact, source and access.
+Native-shaped receipts additionally require their actual semantic transport
+identity, provider-result and cleanup binding; normal cleanup may remove its
+process record. Synthetic shared-adapter evidence is explicitly distinct. Completed
+receipt loss fails before any replacement call, while full source/environment/
+verification-input checks still apply before a completed result can be returned.
+
+These are bounded preparation/check/backend-review results, including offline
+faults and default-path compatibility tests. The frontend browser continuation,
+review-refusal recovery, acceptance, Git handoff and adoption into the original
+delivery journal remain downstream obligations. Automatic continuation is not
+enabled by these results alone; native provider qualification and human approval
+requirements remain.
