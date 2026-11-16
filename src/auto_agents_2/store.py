@@ -150,7 +150,7 @@ class Store:
                 '/plan-publication', '/plan-publication-history', '/plan-completion', '/task-transition', '/task-followup',
                 '/task-followup-dispatch', '/task-integration-anchor', '/final-input',
                 '/final/initialization-start', '/final/initialization-prepared', '/final/initialization', '/final-checks', '/final-review',
-                '/final-review/history', '/final-acceptance'))):
+                '/final-review/history', '/final-acceptance', '/final-git-input'))):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:

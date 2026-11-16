@@ -5050,6 +5050,40 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                 assert candidates.record(current) == after and workflow.store.task_origin_state(rid) == before_budget
                                 assert len(final_reviews) == len(check_sources) == len(environments) == 1
                                 assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+                                if "_acceptance_git_input" in final_input_drift:
+                                    from auto_agents_2.workspace import CandidateGit, git
+                                    git_dir = Path(git(workflow.project, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+                                    shared_index = (git_dir / "index").read_bytes()
+                                    public_head = git(workflow.project, "rev-parse", "HEAD")
+                                    private_ref = f"refs/aa2/{rid}/candidates/{current.id}"
+                                    assert git(workflow.project, "for-each-ref", "--format=%(objectname)", private_ref) == ""
+                                    def no_git_write(*args, **kwargs):
+                                        pytest.fail("Final Git input reservation must not build a tree, commit or accept Git")
+                                    monkeypatch.setattr(CandidateGit, "build_tree", no_git_write)
+                                    monkeypatch.setattr(CandidateGit, "commit", no_git_write)
+                                    monkeypatch.setattr(workflow.workspaces, "accept_candidate", no_git_write)
+                                    pointer, git_input = await owner.reserve_final_git(rid, key)
+                                    assert git_input["before"] == after and git_input["acceptance"] == accepted
+                                    assert git_input["control"]["index"] == str(workflow.store.root / "candidate-control" / rid / current.id / "index")
+                                    put = workflow.artifacts.put
+                                    def no_new_git_input(value, kind, *args, **kwargs):
+                                        assert kind != "delivery_final_git_input", "Reserved input must be consumed read-only"
+                                        return put(value, kind, *args, **kwargs)
+                                    monkeypatch.setattr(workflow.artifacts, "put", no_new_git_input)
+                                    assert await owner.reserve_final_git(rid, key) == (pointer, git_input)
+                                    if final_input_drift.endswith("_git_input_control"):
+                                        control = Path(git_input["control"]["path"])
+                                        retained = control.with_name(control.name + "-retained-original-control")
+                                        control.rename(retained)
+                                        control.mkdir()
+                                        with pytest.raises(StateConflict, match="repository/control/owner"):
+                                            await owner.reserve_final_git(rid, key)
+                                        assert control.is_dir() and retained.is_dir()
+                                        assert workflow.store.get(rid, key + "/final-git-input") == pointer
+                                    assert (git_dir / "index").read_bytes() == shared_index
+                                    assert git(workflow.project, "rev-parse", "HEAD") == public_head
+                                    assert git(workflow.project, "for-each-ref", "--format=%(objectname)", private_ref) == ""
+                                    assert candidates.record(current) == after and workflow.store.task_origin_state(rid) == before_budget
                     if final_input_drift.endswith("_static_reserved"):
                         assert workflow.store.get(rid, native_key) == reserved_journal
                         completed = workflow.store.get(rid, key + "/final-preparation/static/agent_instructions/completed")
@@ -5211,6 +5245,13 @@ async def test_final_continuation_independent_review_consumes_same_source_checks
 async def test_final_continuation_accepts_same_candidate_once_with_original_gate_evidence(tmp_path, monkeypatch):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance")
+
+
+@pytest.mark.parametrize("boundary", ["normal", "control"])
+async def test_final_private_git_input_binds_original_accepted_source_without_git_writes(tmp_path, monkeypatch, boundary):
+    suffix = "git_input" if boundary == "normal" else "git_input_control"
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_" + suffix)
 
 
 @pytest.mark.parametrize("boundary", ["gate_cut", "budget"])

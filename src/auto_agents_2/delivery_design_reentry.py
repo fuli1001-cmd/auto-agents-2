@@ -2273,6 +2273,63 @@ class DeliveryDesignReentry:
         finally:
             _final_acceptance.reset(token)
 
+    def require_final_git_input(self, db, rid, key, pointer, *, proposed=None):
+        """Read the exact accepted input before any private index/object write."""
+        from .candidate_workspace import directory_identity
+        from .workspace import CandidateGit
+        name = key + "/final-git"
+        value = self.require_publication_artifact(pointer, proposed)
+        acceptance_input = self.store.checkpoint_get_db(db, rid, key + "/final-acceptance/input")
+        ref, _, before, accepted = self.final_acceptance_state(db, rid, key, acceptance_input)
+        if accepted is None or before["status"] != "ACCEPTED" or before.get("commit_intent") or before.get("commit"):
+            raise StateConflict("Final Git reservation requires its original accepted, uncommitted source")
+        controller = CandidateGit(self.engine.project, Path(ref.source),
+            self.store.root / "candidate-control" / rid / ref.id)
+        expected = {"version": 1, "run": rid, "owner": key, "acceptance_input": acceptance_input,
+            "acceptance": accepted, "before": before,
+            "repository": {"path": str(controller.git_dir), "identity": directory_identity(controller.git_dir)},
+            "control": {"path": str(controller.control), "identity": directory_identity(controller.control),
+                        "index": str(controller.index)},
+            "message": "aa2: verified delivery after design continuation"}
+        if value != expected:
+            raise StateConflict("Final Git input changed its accepted source/repository/control/owner")
+        if proposed is None and (self.store.checkpoint_get_db(db, rid, name + "-input") != pointer
+                or self.store.checkpoint_get_db(db, rid, name) != {"version": 1, "phase": "reserved", "input": pointer}):
+            raise StateConflict("Final Git reservation lost its exact independent input/journal")
+        return value
+
+    async def reserve_final_git(self, rid, key):
+        """Freeze the next private Git operation; do not build a tree or commit."""
+        accepted = await self.accept_final_candidate(rid, key)
+        name = key + "/final-git"
+        pointer, journal = self.store.get(rid, name + "-input"), self.store.get(rid, name)
+        if pointer is not None or journal is not None:
+            if pointer is None or journal is None:
+                raise StateConflict("Final Git lost part of its original reservation; do not recreate it")
+            with authority_read_snapshot(self.store) as db:
+                return pointer, self.require_final_git_input(db, rid, key, pointer)
+        from .candidate_workspace import directory_identity
+        from .workspace import CandidateGit
+        ref = CandidateRef.model_validate(accepted["candidate"])
+        before = self.candidates.record(ref)
+        controller = CandidateGit(self.engine.project, Path(ref.source),
+            self.store.root / "candidate-control" / rid / ref.id)
+        value = {"version": 1, "run": rid, "owner": key,
+            "acceptance_input": self.store.get(rid, key + "/final-acceptance/input"), "acceptance": accepted, "before": before,
+            "repository": {"path": str(controller.git_dir), "identity": directory_identity(controller.git_dir)},
+            "control": {"path": str(controller.control), "identity": directory_identity(controller.control), "index": str(controller.index)},
+            "message": "aa2: verified delivery after design continuation"}
+        pointer = self.artifacts.put(value, "delivery_final_git_input")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self.store.checkpoint_get_db(db, rid, name) is not None
+                    or self.store.checkpoint_get_db(db, rid, name + "-input") is not None):
+                raise StateConflict("Final Git reservation changed before its original publication")
+            self.require_final_git_input(db, rid, key, pointer, proposed=value)
+            self.store._put(db, rid, name + "-input", pointer)
+            self.store._put(db, rid, name, {"version": 1, "phase": "reserved", "input": pointer})
+        return pointer, value
+
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors
         ref = CandidateRef.model_validate(data["ref"])

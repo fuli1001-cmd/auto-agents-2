@@ -1843,6 +1843,14 @@ only this exact owned acceptance afterimage while retaining all current-input
 checks. No author lease, implementation round, Git commit or global delivery
 consumer is published by this private acceptance.
 
+The next private Git input is reserved once against that exact accepted candidate
+and its full live evidence. Its immutable input binds the original candidate,
+acceptance consumer, repository/control directory identities, private index path
+and fixed controller message. Input/journal publication uses the same source,
+authority and budget transaction guards. Reentry consumes the original reservation
+and refuses changed control identity or a missing half; it does not build a tree,
+create a commit or change the shared index, HEAD or refs.
+
 These are bounded backend preparation/check/review/private-acceptance results,
 including offline faults and default-path compatibility tests. The frontend
 browser continuation, review-refusal recovery, fixed private Git commit/handoff
