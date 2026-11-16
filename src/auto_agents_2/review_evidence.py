@@ -23,7 +23,8 @@ def consumer_key(task=None, phase="final"):
 
 
 def is_review_consumer(key):
-    return key in {"verify/review-evidence", "delivery/review-evidence"} or key.startswith("develop/review-evidence/")
+    return (key in {"verify/review-evidence", "delivery/review-evidence"} or key.startswith("develop/review-evidence/")
+            or key.startswith("delivery/design-reentry/") and key.endswith("/final-checks/review-evidence"))
 
 
 class ReviewEvidence:

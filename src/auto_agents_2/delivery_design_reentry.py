@@ -28,6 +28,7 @@ _plan_activation_dispatch = ContextVar("delivery_design_plan_activation_dispatch
 _task_inspection_dispatch = ContextVar("delivery_design_task_inspection_dispatch", default=None)
 _final_creation = ContextVar("delivery_design_final_creation", default=None)
 _final_preparation = ContextVar("delivery_design_final_preparation", default=None)
+_final_checks_guard = ContextVar("delivery_design_final_checks_guard", default=None)
 KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype", "prototype_approval",
         "design", "candidate/design", "design/review-receipt", "authority/accepted/design",
         "plan", "plan_revision/current", "authority/accepted/plan", "evidence_admission/active",
@@ -1696,6 +1697,101 @@ class DeliveryDesignReentry:
                 parse_plan(value["pending"]["request"]["plan"]), value["pending"]["request"])
             preparer.guard()
             return pending, ref, environment
+        finally:
+            _final_preparation.reset(token)
+
+    async def check_final_candidate(self, rid, key):
+        """Run the normal final verification contract; do not review or accept."""
+        from .candidate_workspace import execution_scope
+        from .models import CheckResult, parse_plan
+        pending, ref, environment = await self.prepare_final_environment(rid, key)
+        parent = key + "/final-preparation"
+        pointer = self.store.get(rid, parent + "/input")
+        preparer = FinalPreparation(self, rid, key, pointer, self.require_publication_artifact(pointer))
+        plan = parse_plan(pending["request"]["plan"])
+        commands = self.engine._candidate_checks(plan, Path(ref.source))
+        operation = key + "/final-checks"
+        token = _final_preparation.set(preparer.guard)
+        try:
+            preparer.guard()
+            binding = self.candidates.execution_binding(ref, commands, environment=environment.execution_binding())
+            with execution_scope(binding, self.candidates):
+                identity = self.engine._verification_operation(rid, commands, Path(ref.source), environment,
+                    phase="final", operation=operation)
+                producer = "candidate-verification/" + digest([binding.model_dump(), identity])
+                value = {"version": 1, "preparation": pointer,
+                    "environment": self.store.get(rid, parent + "/environment"), "candidate": ref.model_dump(),
+                    "execution": binding.model_dump(), "operation": operation, "producer": producer,
+                    "final_action": self.store.get(rid, "recovery/final-action"), "review_owner": operation + "/review-evidence"}
+                input_pointer = self.store.get(rid, operation + "/input")
+                if input_pointer is None:
+                    input_pointer = self.artifacts.put(value, "delivery_final_checks_input")
+                    with self.store.connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        preparer.guard(db=db)
+                        if (self.store.checkpoint_get_db(db, rid, operation + "/input") is not None
+                                or self.store.checkpoint_get_db(db, rid, "recovery/final-action") != value["final_action"]):
+                            raise StateConflict("Final checks changed before their source-bound reservation")
+                        self.require_publication_artifact(input_pointer, value)
+                        self.store._put(db, rid, operation + "/input", input_pointer)
+                self.require_publication_artifact(input_pointer, value)
+                def current_checks(db=None):
+                    with authority_read_snapshot(self.store, db) as connection:
+                        if (self.store.checkpoint_get_db(connection, rid, operation + "/input") != input_pointer
+                                or self.store.checkpoint_get_db(connection, rid, "recovery/final-action") != value["final_action"]
+                                or self.candidates.execution_binding(ref, commands, environment=environment.execution_binding()) != binding):
+                            raise StateConflict("Final check dispatch changed its fixed input/action/execution binding")
+                        self.require_publication_artifact(input_pointer, value)
+                check_token = _final_checks_guard.set(current_checks)
+                known = self.store.get(rid, operation)
+                try:
+                    existing = self.store.get(rid, producer)
+                    if existing and existing.get("status") == "completed":
+                        checks = [CheckResult.model_validate(row) for row in existing["checks"]]
+                    elif known is not None:
+                        raise StateConflict("Completed final checks lost their original verifier wrapper")
+                    else:
+                        checks = await self.engine._checks(rid, commands, Path(ref.source), environment,
+                            phase="final", operation=operation, review_owner=value["review_owner"])
+                finally:
+                    _final_checks_guard.reset(check_token)
+                preparer.guard()
+                canonical = {"version": 1, "status": "completed", "binding": binding.model_dump(),
+                    "checks": [row.model_dump() for row in checks]}
+                if self.store.get(rid, producer) != canonical:
+                    raise StateConflict("Final checks lost their exact independent verifier producer")
+                batch_key = "verification/batches/" + producer
+                batch = {"phase": "completed", "source_hash": tree_hash(Path(ref.source)),
+                    "environment_hash": environment.fingerprint, "commands": binding.commands, "checks": canonical["checks"]}
+                if self.store.get(rid, batch_key) != batch:
+                    raise StateConflict("Final checks wrapper differs from its immutable original verification batch")
+                problem = self.engine._verification_problem(rid, commands, checks, Path(ref.source), environment,
+                    phase="final", expected_source=batch["source_hash"], publish=False)
+                if problem:
+                    problem = problem.model_copy(update={"evidence_refs": [operation, batch_key]})
+                result = {"version": 1, "input": input_pointer, "candidate": ref.model_dump(), "producer": producer,
+                    "execution": binding.model_dump(), "checks": canonical["checks"],
+                    "passed": problem is None, "failure": problem.model_dump() if problem else None}
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    preparer.guard(db=db)
+                    current_checks(db)
+                    if (self.store.checkpoint_get_db(db, rid, operation + "/input") != input_pointer
+                            or self.store.checkpoint_get_db(db, rid, producer) != canonical
+                            or self.store.checkpoint_get_db(db, rid, batch_key) != batch
+                            or self.store.checkpoint_get_db(db, rid, parent + "/environment") != value["environment"]
+                            or self.store.checkpoint_get_db(db, rid, "recovery/final-action") != value["final_action"]
+                            or self.store.checkpoint_get_db(db, rid, operation) not in (None, result)):
+                        raise StateConflict("Final checks changed before their completed observation publication")
+                    self.require_publication_artifact(input_pointer, value)
+                    final_problem = self.engine._verification_problem(rid, commands, checks, Path(ref.source), environment,
+                        phase="final", expected_source=batch["source_hash"], publish=False)
+                    if final_problem:
+                        final_problem = final_problem.model_copy(update={"evidence_refs": [operation, batch_key]})
+                    if (final_problem.model_dump() if final_problem else None) != result["failure"]:
+                        raise StateConflict("Actual final-check evidence changed before its outcome publication")
+                    self.store._put(db, rid, operation, result)
+                return result
         finally:
             _final_preparation.reset(token)
 
@@ -3592,6 +3688,9 @@ def require_task_inspection_dispatch(stage=None, work=None, rid=None, operation=
     final_guard = _final_preparation.get()
     if final_guard is not None:
         final_guard()
+    checks_guard = _final_checks_guard.get()
+    if checks_guard is not None:
+        checks_guard()
     selected = _task_inspection_dispatch.get()
     if selected is None:
         return

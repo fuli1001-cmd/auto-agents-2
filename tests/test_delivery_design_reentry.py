@@ -21,7 +21,7 @@ from auto_agents_2.models import ReviewResult
 from auto_agents_2.util import digest
 
 
-async def frozen_merge(tmp_path, monkeypatch, *, preflight=None, legacy_admission=False, retained_task=False, two_tasks=False):
+async def frozen_merge(tmp_path, monkeypatch, *, preflight=None, legacy_admission=False, retained_task=False, two_tasks=False, final_command_failure=False):
     project, request = fixture(tmp_path)
     agent = ArchitectureAdvancingAgent(project, False)
     if two_tasks:
@@ -30,6 +30,8 @@ async def frozen_merge(tmp_path, monkeypatch, *, preflight=None, legacy_admissio
         from auto_agents_2.models import Change, Command, ImplementationResult, TaskSpec
         respond = agent._respond
         async def independent_tasks(stage, context, schema, *args, **kwargs):
+            if final_command_failure and context.get("review_kind") == "recovery_diagnosis" and not observed.get("key"):
+                pytest.fail("Unexpected bootstrap recovery diagnosis before the frozen delivery owner")
             if stage == "implement" and context["task"]["id"] == "T2":
                 agent.calls.append((stage, kwargs.get("fresh", False)))
                 return ImplementationResult(summary="Independent addition usage example", changes=[
@@ -42,7 +44,16 @@ async def frozen_merge(tmp_path, monkeypatch, *, preflight=None, legacy_admissio
                     requirement_ids=["R1"], allowed_paths=["usage.txt", "tests/test_usage.py"], acceptance=["Documented 2 + 3 = 5"],
                     checks=[Command(argv=[sys.executable, "-m", "pytest", "-q", "tests/test_usage.py"], expected_tests=1,
                                     inputs=["usage.txt", "tests/test_usage.py"])])
-                return result.model_copy(update={"tasks": [first, second]})
+                final_checks = result.final_checks
+                if final_command_failure:
+                    # A real pure command is proposed and reviewed in the initial
+                    # plan. Existing pytest assertions remain in the contract.
+                    final_checks = [*final_checks, Command(argv=[sys.executable, "-c",
+                        "from pathlib import Path; import sys; p=Path('AGENTS.md'); "
+                        "body=p.read_text() if p.exists() else ''; "
+                        "print('synthetic approved instruction sentinel check'); "
+                        "sys.exit(7 if '<!-- AA2_FINAL_FAILURE_FIXTURE -->' in body.splitlines() else 0)"], inputs=["AGENTS.md"])]
+                return result.model_copy(update={"tasks": [first, second], "final_checks": final_checks})
             return result
         monkeypatch.setattr(agent, "_respond", independent_tasks)
     workflow = engine(project, agent)
@@ -647,8 +658,8 @@ async def test_design_acceptance_rejects_review_cas_and_completed_metadata_drift
     assert workflow.store.get(rid, "delivery/journal") == value["journal"]
 
 
-async def design_owner_fixture(tmp_path, monkeypatch, *, retained_task=False, two_tasks=False):
-    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch, retained_task=retained_task, two_tasks=two_tasks)
+async def design_owner_fixture(tmp_path, monkeypatch, *, retained_task=False, two_tasks=False, final_command_failure=False):
+    workflow, agent, value = await frozen_merge(tmp_path, monkeypatch, retained_task=retained_task, two_tasks=two_tasks, final_command_failure=final_command_failure)
     respond, calls = agent._respond, []
     async def scenario(stage, context, schema, *args, **kwargs):
         calls.append((stage, context.get("review_kind")))
@@ -1582,9 +1593,9 @@ async def test_normal_plan_start_is_atomic_and_reuses_only_its_permission(tmp_pa
         await workflow.start(run_id=rid)
 
 
-async def design_plan_author_fixture(tmp_path, monkeypatch, *, protected=False, retained_task=False, two_tasks=False):
+async def design_plan_author_fixture(tmp_path, monkeypatch, *, protected=False, retained_task=False, two_tasks=False, final_command_failure=False):
     from auto_agents_2.plan_proposals import DesignPlanMetadata
-    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch, retained_task=retained_task, two_tasks=two_tasks)
+    workflow, value, owner, calls = await design_owner_fixture(tmp_path, monkeypatch, retained_task=retained_task, two_tasks=two_tasks, final_command_failure=final_command_failure)
     if protected:
         from auto_agents_2 import workspace
         original = workspace.protected_change_path
@@ -1817,11 +1828,11 @@ async def test_cached_design_plan_replacement_after_proposal_before_materializat
     assert workflow.store.get(rid, "delivery/journal") == value["journal"]
 
 
-async def design_plan_review_fixture(tmp_path, monkeypatch, *, approved=True, protected=False, retained_task=False, two_tasks=False):
+async def design_plan_review_fixture(tmp_path, monkeypatch, *, approved=True, protected=False, retained_task=False, two_tasks=False, final_command_failure=False):
     from evidence_test_fixtures import evidence_review
 
     from auto_agents_2.plan_proposals import DesignPlanReview
-    workflow, value, owner, calls, writes = await design_plan_author_fixture(tmp_path, monkeypatch, protected=protected, retained_task=retained_task, two_tasks=two_tasks)
+    workflow, value, owner, calls, writes = await design_plan_author_fixture(tmp_path, monkeypatch, protected=protected, retained_task=retained_task, two_tasks=two_tasks, final_command_failure=final_command_failure)
     invoke = workflow.agent.invoke
     reviews = []
     async def independent(stage, context, schema, work, run, operation, fresh=False, *, access=None):
@@ -4352,7 +4363,8 @@ async def test_dispatched_design_plan_recheck_runs_entire_normal_develop_without
 @pytest.mark.parametrize("final_input_drift", [False, True, "continuity_scope", "continuity_source", "report_loss"])
 async def test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(tmp_path, monkeypatch, final_input_drift):
     from auto_agents_2.models import parse_plan
-    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch, two_tasks=True)
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch, two_tasks=True,
+        final_command_failure="_checks_failure" in str(final_input_drift))
     rid, key = value["rid"], value["key"]
     async def run_owner(run, **kwargs):
         await owner.publish_design(run, key)
@@ -4566,6 +4578,7 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                 candidates.require_initialization_observation(ref, data)
                 if "_environment" in final_input_drift:
                     prepare_environment = workflow._candidate_environment
+                    original_checks = workflow._checks
                     environments = []
                     original_completed = []
                     if final_input_drift.endswith("_static_reserved"):
@@ -4577,6 +4590,10 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                 raise asyncio.CancelledError("Real derivation finished before native completed journal and own consumer")
                             return write(db, run, slot, value)
                         monkeypatch.setattr(workflow.store, "_put", before_native_journal)
+                    if "_checks_failure" in final_input_drift:
+                        render_failure = workflow._agent_instruction_text
+                        monkeypatch.setattr(workflow, "_agent_instruction_text",
+                            lambda work, plan: render_failure(work, plan) + "\n<!-- AA2_FINAL_FAILURE_FIXTURE -->\n")
                     protected = "_protection" in final_input_drift
                     protection_results = []
                     if protected:
@@ -4751,6 +4768,136 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                     assert workflow.store.get(rid, "delivery/journal") == value["journal"]
                     assert calls.count(("implement", False)) == before_calls.count(("implement", False))
                     assert workflow.store.task_origin_state(rid) == before_budget
+                    if "_environment_checks" in final_input_drift:
+                        from auto_agents_2.candidate_workspace import current_execution
+                        check_sources = []
+                        check_race = []
+                        with workflow.store.connect() as db:
+                            original_verify = workflow.store.checkpoint_rows_db(db, rid, prefix="verify/")
+                        if final_input_drift.endswith(("_checks_action", "_checks_input")):
+                            boundary = workflow._storage_boundary
+                            async def after_checks_storage(run, stage, **kwargs):
+                                result = await boundary(run, stage, **kwargs)
+                                from auto_agents_2.delivery_design_reentry import _final_checks_guard
+                                if stage == "verification" and _final_checks_guard.get() is not None and not check_race:
+                                    if final_input_drift.endswith("_checks_action"):
+                                        name, changed = "recovery/final-action", {"fixture": "Preserve concurrent final action"}
+                                        workflow.store.checkpoint(rid, name, changed)
+                                    else:
+                                        from auto_agents_2.state_codec import put_wire_db
+                                        name, changed = key + "/final-checks/input", None
+                                        with pytest.raises(StateConflict, match="immutable"):
+                                            workflow.store.checkpoint(rid, name, changed)
+                                        with workflow.store.connect() as db:
+                                            db.execute("BEGIN IMMEDIATE")
+                                            put_wire_db(db, rid, name, json.dumps(changed), replace=True)
+                                    check_race.append((name, changed))
+                                return result
+                            monkeypatch.setattr(workflow, "_storage_boundary", after_checks_storage)
+                            async def no_verifier_spawn(*args, **kwargs):
+                                pytest.fail("Changed final input/action at last storage await must prevent verifier entry/spawn")
+                            monkeypatch.setattr(workflow.verifier, "run_candidate", no_verifier_spawn)
+                        if final_input_drift.endswith("_checks_report"):
+                            assess = workflow._verification_problem
+                            def remove_final_report(run, commands, checks, work, selected_environment, **kwargs):
+                                problem = assess(run, commands, checks, work, selected_environment, **kwargs)
+                                if str(work) == current.source and kwargs.get("publish") is False and not check_race:
+                                    assert problem is None
+                                    report = next(check.report for check in checks if check.report)
+                                    path = workflow.artifacts.root / report["hash"][:2] / report["hash"]
+                                    path.unlink()
+                                    check_race.append(path)
+                                return problem
+                            monkeypatch.setattr(workflow, "_verification_problem", remove_final_report)
+                        async def actual_final_checks(run, commands, work, selected_environment, *args, **kwargs):
+                            execution = current_execution()
+                            assert run == rid and str(work) == current.source
+                            assert execution.candidate.id == current.id and execution.candidate.source == str(work)
+                            assert kwargs["phase"] == "final" and kwargs["operation"] == key + "/final-checks"
+                            check_sources.append(execution.candidate)
+                            result = await original_checks(run, commands, work, selected_environment, *args, **kwargs)
+                            if final_input_drift.endswith("_checks_failure_wrapper"):
+                                assert any(row.process_exit_code == 7 and row.report == {} for row in result)
+                                raise asyncio.CancelledError("Actual no-JUnit pure command failed before owner outcome publication")
+                            if final_input_drift.endswith("_checks_wrapper"):
+                                raise asyncio.CancelledError("Real immutable verifier batch+wrapper completed before owner publication")
+                            return result
+                        monkeypatch.setattr(workflow, "_checks", actual_final_checks)
+                        if "_checks_failure" in final_input_drift:
+                            assert any("AA2_FINAL_FAILURE_FIXTURE" in " ".join(command.argv) for command in plan.final_checks)
+                            if final_input_drift.endswith("_checks_failure_wrapper"):
+                                with pytest.raises(asyncio.CancelledError):
+                                    await owner.check_final_candidate(rid, key)
+                                input_value = workflow.artifacts.json(workflow.store.get(rid, key + "/final-checks/input"))
+                                wrapper_key = input_value["producer"]
+                                batch = workflow.store.get(rid, "verification/batches/" + wrapper_key)
+                                assert any(row["process_exit_code"] == 7 and row["report"] == {} for row in batch["checks"])
+                                changed = workflow.store.get(rid, wrapper_key)
+                                for row in changed["checks"]:
+                                    row.update(exit_code=0, process_exit_code=0, failure_reasons=[], output="Preserve falsely green pure-command wrapper")
+                                workflow.store.checkpoint(rid, wrapper_key, changed)
+                                monkeypatch.setattr(workflow, "_checks", no_final_checks)
+                                with pytest.raises(StateConflict, match="immutable original verification batch"):
+                                    await owner.check_final_candidate(rid, key)
+                                assert workflow.store.get(rid, wrapper_key) == changed
+                                assert workflow.store.get(rid, "verification/batches/" + wrapper_key) == batch
+                                assert workflow.store.get(rid, key + "/final-checks") is None
+                            else:
+                                result = await owner.check_final_candidate(rid, key)
+                                assert result["passed"] is False and result["failure"]["kind"] == "checks"
+                                assert any(row["process_exit_code"] == row["exit_code"] == 7 and row["report"] == {} for row in result["checks"])
+                                monkeypatch.setattr(workflow, "_checks", no_final_checks)
+                                assert await owner.check_final_candidate(rid, key) == result
+                            with workflow.store.connect() as db:
+                                assert workflow.store.checkpoint_rows_db(db, rid, prefix="verify/") == original_verify
+                            assert len(check_sources) == 1 and workflow.store.task_origin_state(rid) == before_budget
+                            assert not candidates.record(current).get("acceptance")
+                            raise asyncio.CancelledError("Real pure-command failure retained without global evidence pollution or replay")
+                        if final_input_drift.endswith(("_checks_action", "_checks_input", "_checks_report")):
+                            with pytest.raises(StateConflict):
+                                await owner.check_final_candidate(rid, key)
+                            assert len(check_sources) == len(check_race) == 1
+                            assert workflow.store.get(rid, key + "/final-checks") is None
+                            if final_input_drift.endswith("_checks_report"):
+                                assert not check_race[0].exists()
+                            else:
+                                assert workflow.store.get(rid, check_race[0][0]) == check_race[0][1]
+                            with workflow.store.connect() as db:
+                                assert workflow.store.checkpoint_rows_db(db, rid, prefix="verify/") == original_verify
+                            assert workflow.store.task_origin_state(rid) == before_budget
+                            raise asyncio.CancelledError("Final checks input/evidence drift preserved and refused without publication")
+                        if final_input_drift.endswith("_checks_wrapper"):
+                            with pytest.raises(asyncio.CancelledError):
+                                await owner.check_final_candidate(rid, key)
+                            input_value = workflow.artifacts.json(workflow.store.get(rid, key + "/final-checks/input"))
+                            producer_key = input_value["producer"]
+                            original_batch = workflow.store.get(rid, "verification/batches/" + producer_key)
+                            changed = workflow.store.get(rid, producer_key)
+                            assert original_batch["phase"] == changed["status"] == "completed"
+                            changed["checks"][0].update(output="Preserve tampered success-shaped wrapper", exit_code=0,
+                                process_exit_code=0, failure_reasons=[])
+                            workflow.store.checkpoint(rid, producer_key, changed)
+                            monkeypatch.setattr(workflow, "_checks", no_final_checks)
+                            with pytest.raises(StateConflict, match="immutable original verification batch"):
+                                await owner.check_final_candidate(rid, key)
+                            assert workflow.store.get(rid, producer_key) == changed
+                            assert workflow.store.get(rid, "verification/batches/" + producer_key) == original_batch
+                            assert workflow.store.get(rid, key + "/final-checks") is None and len(check_sources) == 1
+                            assert workflow.store.task_origin_state(rid) == before_budget
+                            raise asyncio.CancelledError("Mutable completed wrapper refused against original immutable batch, no reexecution")
+                        result = await owner.check_final_candidate(rid, key)
+                        assert len(check_sources) == 1 and result["passed"] is True and result["failure"] is None
+                        assert result["candidate"] == check_sources[0].model_dump()
+                        assert all(row["exit_code"] == row["process_exit_code"] == 0 for row in result["checks"])
+                        assert any(row["report"] and row["test_ids"] for row in result["checks"])
+                        producer = workflow.store.get(rid, result["producer"])
+                        assert producer["checks"] == result["checks"] and producer["binding"] == result["execution"]
+                        monkeypatch.setattr(workflow, "_checks", no_final_checks)
+                        assert await owner.check_final_candidate(rid, key) == result
+                        assert workflow.store.task_origin_state(rid) == before_budget and len(environments) == 1
+                        checked = candidates.record(current)
+                        assert not checked.get("acceptance") and not checked.get("commit")
+                        assert not checked.get("gates", {}).get("final_review")
                     if final_input_drift.endswith("_static_reserved"):
                         assert workflow.store.get(rid, native_key) == reserved_journal
                         completed = workflow.store.get(rid, key + "/final-preparation/static/agent_instructions/completed")
@@ -4897,6 +5044,24 @@ async def test_final_preparation_protection_and_pending_publication_use_owner_ca
 async def test_final_fixed_statics_consume_only_original_native_journal_and_unique_receipt(tmp_path, monkeypatch, case):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_static_" + case)
+
+
+async def test_final_continuation_runs_actual_same_candidate_final_checks_without_accepting(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks")
+
+
+@pytest.mark.parametrize("fault", ["action", "input", "report", "wrapper"])
+async def test_final_check_dispatch_and_publication_consume_original_input_and_evidence(tmp_path, monkeypatch, fault):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_" + fault)
+
+
+@pytest.mark.parametrize("outcome", ["retained", "wrapper"])
+async def test_final_checks_preserve_real_no_junit_command_failure_and_reject_false_green_wrapper(tmp_path, monkeypatch, outcome):
+    suffix = "failure_wrapper" if outcome == "wrapper" else "failure"
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_" + suffix)
 
 
 @pytest.mark.parametrize("cut", ["after_start", "after_outputs"])

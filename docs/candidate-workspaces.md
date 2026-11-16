@@ -1799,8 +1799,21 @@ trigger a replacement review. Preparation consumer writes compare their complete
 previous image in the publication transaction. No author lease or implementation
 round is added by these controller steps.
 
-These are bounded preparation results, including offline fault and default-path
-compatibility tests. Formal final checks, independent final review, acceptance,
-Git handoff and adoption into the original delivery journal remain separate
-downstream obligations. Automatic continuation is not enabled by preparation
-alone; native provider qualification and human approval requirements remain.
+Formal final checks now use the normal verifier on this exact prepared source.
+Their fixed input binds the execution gate, environment producer and current
+final action, including at the last storage await and process launch. The actual
+immutable verification batch must match its candidate wrapper in full. Completed
+consumption checks original reports, logs, resolution and source inputs again;
+the publication transaction repeats that read-only assessment before saving the
+owner's result. A forged green wrapper cannot replace a real failed batch.
+
+This owner retains pending review evidence separately from the global final
+consumer. Failed assessments preserve the owner's exact failure without clearing
+the original global verification slots. Cached completed checks do not rerun the
+verifier, and missing or changed evidence cannot become an accepted gate.
+
+These are bounded preparation/check results, including offline faults and
+default-path compatibility tests. Independent final review, acceptance, Git
+handoff and adoption into the original delivery journal remain separate downstream
+obligations. Automatic continuation is not enabled by these results alone; native
+provider qualification and human approval requirements remain.

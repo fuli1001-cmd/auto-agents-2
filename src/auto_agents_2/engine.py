@@ -900,10 +900,10 @@ class WorkflowEngine:
         finally:
             self._active_check_batches -= 1
 
-    async def _checks(self, rid, commands, work, environment, task=None, *, phase="final", operation=None):
+    async def _checks(self, rid, commands, work, environment, task=None, *, phase="final", operation=None, review_owner=None):
         identity = self._verification_operation(rid, commands, work, environment, task, phase=phase, operation=operation)
         token = verification_operation.set(identity)
-        consumer_token = review_consumer.set(consumer_key(task, phase))
+        consumer_token = review_consumer.set(review_owner if review_owner is not None else consumer_key(task, phase))
         try:
             return await self._run_checks(rid, commands, work, environment)
         except VerificationRefreshNeeded as exc:
@@ -2899,7 +2899,8 @@ class WorkflowEngine:
         raise RecoveryNeeded(task_failure.model_copy(update={
             "reason_code": failure.reason_code, "evidence": {**task_failure.evidence, **failure.evidence}}))
 
-    def _verification_problem(self, rid, commands, checks, work, environment, *, phase, task=None, expected_source=None, production_out=None):
+    def _verification_problem(self, rid, commands, checks, work, environment, *, phase, task=None, expected_source=None, production_out=None,
+                              publish=True):
         """Shared gate assessment. Stage adapters own the recovery dispatch, never its classification."""
         reuse = reusable(commands, checks, work, environment, self.artifacts)
         source = tree_hash(work)
@@ -2927,8 +2928,9 @@ class WorkflowEngine:
         if not task and phase not in {"runtime", "completion"}:
             updates.update({"verify/checks": evidence["checks"], "verify/identity": None, "verify/review_identity": None,
                             "verify/review": None})
-        self.store.checkpoints(rid, updates)
-        self.store.event(rid, "evidence.invalidated", {"phase": phase, **reuse.record()})
+        if publish:
+            self.store.checkpoints(rid, updates)
+            self.store.event(rid, "evidence.invalidated", {"phase": phase, **reuse.record()})
         code = reuse.issues[0].code if reuse.issues else "evidence_unavailable"
         return FailureRecord.create(kind=("contract" if any(i.category == "contract" for i in reuse.issues) else
             "checks" if reuse.issues and all(i.category == "checks" for i in reuse.issues) else "evidence"),

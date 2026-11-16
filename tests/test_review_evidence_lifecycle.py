@@ -24,7 +24,8 @@ def observation(artifacts, text="explicitly synthetic review screenshot fixture"
     return [{"attachments": [{"path": "required-view.png", "artifact": image}], "report": report}], image
 
 
-@pytest.mark.parametrize("key", ["develop/review-evidence/T1", "verify/review-evidence", "delivery/review-evidence"])
+@pytest.mark.parametrize("key", ["develop/review-evidence/T1", "verify/review-evidence", "delivery/review-evidence",
+                                 "delivery/design-reentry/fixture/final-checks/review-evidence"])
 def test_pending_review_survives_collection_then_consumption_releases_it(tmp_path, key):
     store, rid, artifacts, resources = setup(tmp_path)
     checks, image = observation(artifacts)

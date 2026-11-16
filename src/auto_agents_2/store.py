@@ -149,7 +149,7 @@ class Store:
                 '/plan-git-input', '/plan-git-intent', '/plan-activation-input', '/plan-activation', '/plan-handoff-input',
                 '/plan-publication', '/plan-publication-history', '/plan-completion', '/task-transition', '/task-followup',
                 '/task-followup-dispatch', '/task-integration-anchor', '/final-input',
-                '/final/initialization-start', '/final/initialization-prepared', '/final/initialization'))):
+                '/final/initialization-start', '/final/initialization-prepared', '/final/initialization', '/final-checks'))):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:
