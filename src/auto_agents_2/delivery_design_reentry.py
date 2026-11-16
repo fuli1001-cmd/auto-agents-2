@@ -2722,6 +2722,89 @@ class DeliveryDesignReentry:
                 raise StateConflict("Final FF lacks its exact completed source/receipt")
         return ref, commit
 
+    def final_verified_result(self, db, rid, key):
+        """Build the complete final result from original, still-valid producers."""
+        from .skill_origin import observe_git
+        from .workspace import source_manifest, source_manifest_hash
+        ref, reviewed = self.require_final_review_result(db, rid, key)
+        values = self.require_final_checks(db, rid, key)
+        _, pending, checked_ref, environment, plan, _, _, _, checked = values
+        pointer = self.store.checkpoint_get_db(db, rid, key + "/final-acceptance/input")
+        accepted_ref, _, candidate, acceptance = self.final_acceptance_state(db, rid, key, pointer)
+        handoff_input = self.store.checkpoint_get_db(db, rid, key + "/final-handoff-input")
+        self.require_final_handoff_input(db, rid, key, handoff_input)
+        frame = self.final_handoff_frame(db, rid, key)
+        if (ref != checked_ref or ref != accepted_ref or acceptance is None or not reviewed["review"]["approved"]
+                or frame is None or frame["phase"] != "completed" or not frame["after"]
+                or candidate != frame["candidate"] or candidate["status"] != "INTEGRATED" or not checked["checks"]):
+            raise StateConflict("Final result requires its exact accepted and integrated source")
+        binding = {"version": 1, "candidate": ref.model_dump(), "acceptance": candidate["acceptance"],
+            "commit": candidate["commit"], "source_hash": checked["checks"][0]["source_hash"],
+            "handoff": candidate["handoff_receipt"]}
+        work = Path(frame["scene"]["path"])
+        validation = digest([checked["execution"], checked["producer"]])
+        result = {"identity_version": 3, "candidate": candidate["commit"],
+            "candidate_tree": candidate["commit_intent"]["tree"], "work": str(work),
+            "source_hash": source_manifest_hash(source_manifest(work, git_observer=observe_git)),
+            "validation": validation, "candidate_binding": binding, "plan": plan.model_dump(),
+            "environment": {"prefix": str(environment.prefix), "fingerprint": environment.fingerprint,
+                "resolution": environment.resolution}}
+        return {"version": 1, "run": rid, "owner": key, "result": result,
+            "final_input": self.store.checkpoint_get_db(db, rid, key + "/final-input"),
+            "candidate": candidate, "acceptance": acceptance,
+            "handoff_input": handoff_input, "handoff": self.store.checkpoint_get_db(db, rid, key + "/final-handoff"),
+            "checks": checked, "review": reviewed, "metadata": pending["metadata"],
+            "checkout_policy": self.engine.workspaces.checkout_policy(work, sorted(frame["scene"]["entries"]),
+                git_observer=observe_git)}
+
+    def require_final_verified(self, db, rid, key, *, proposed=None):
+        pointer = self.store.checkpoint_get_db(db, rid, key + "/final-verified")
+        value = self.require_publication_artifact(pointer) if proposed is None else proposed
+        consumer = self.store.checkpoint_get_db(db, rid, key + "/final-checks/review-evidence")
+        expected = {"phase": "consumed", "observation": digest(value["checks"]["checks"])}
+        if proposed is None and consumer != expected:
+            raise StateConflict("Verified final result lost its completed evidence consumer")
+        if value != self.final_verified_result(db, rid, key):
+            raise StateConflict("Verified final result lost its exact current source/evidence/owner")
+        return value
+
+    async def publish_final_verified(self, rid, key):
+        """Consume the final observation atomically; journal adoption is separate."""
+        from .review_evidence import ReviewEvidence
+        name = key + "/final-verified"
+        if self.store.get(rid, name) is not None:
+            with authority_read_snapshot(self.store) as db:
+                return self.require_final_verified(db, rid, key)
+        consumer_key = key + "/final-checks/review-evidence"
+        if (self.store.get(rid, consumer_key) or {}).get("phase") == "consumed":
+            raise StateConflict("Completed final consumer lost its immutable result; do not reproduce it")
+        if (self.store.get(rid, key + "/final-handoff") or {}).get("phase") != "completed":
+            await self.handoff_final_candidate(rid, key)
+        with authority_read_snapshot(self.store) as db:
+            value = self.final_verified_result(db, rid, key)
+            consumer = self.store.checkpoint_get_db(db, rid, consumer_key)
+            if consumer != {"phase": "pending", "observation": digest(value["checks"]["checks"]),
+                    "checks": value["checks"]["checks"]}:
+                raise StateConflict("Final result requires its original pending review observation")
+        pointer = self.artifacts.reference(value, "delivery_final_verified")
+        with authority_read_snapshot(self.store) as db:
+            registered = data_registered(db, rid, pointer)
+            if registered:
+                require_registered_data(self.store, self.artifacts, db, rid, pointer, value)
+        if not registered and self.artifacts.put(value, "delivery_final_verified") != pointer:
+            raise StateConflict("Final result changed its original deterministic artifact identity")
+        def publish(db, updates):
+            if (updates or self.store.checkpoint_get_db(db, rid, name) is not None
+                    or self.store.checkpoint_get_db(db, rid, consumer_key) != consumer):
+                raise StateConflict("Final result changed before its original consumer publication")
+            self.require_publication_artifact(pointer, value)
+            require_registered_data(self.store, self.artifacts, db, rid, pointer, value)
+            self.require_final_verified(db, rid, key, proposed=value)
+            return {name: pointer}
+        ReviewEvidence(self.store).complete(rid, consumer_key, value["checks"]["checks"], publication=publish)
+        with authority_read_snapshot(self.store) as db:
+            return self.require_final_verified(db, rid, key)
+
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors
         ref = CandidateRef.model_validate(data["ref"])

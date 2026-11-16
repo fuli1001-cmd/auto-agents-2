@@ -1885,9 +1885,24 @@ Stage FF reads use the safe Git observer, and the merge suppresses local hooks,
 fsmonitor, signing, submodule recursion and automatic maintenance per command.
 User configuration and the shared project index remain unchanged.
 
+After FF, the owner can publish its immutable `final-verified` result in the
+existing review-evidence transaction. This consumes only its own observation.
+The result includes the actual final checks/review, metadata, acceptance, complete
+Git/handoff proof, checkout policy and delivery result. Every publication and
+completed read revalidates the source, actual evidence, authority and budgets.
+The original global final slots, progress, action permit and delivery journal
+remain unchanged at this boundary.
+
+An already-registered result artifact is consumed read-only after an interrupted
+record step. Result-row and evidence-consumer writes roll back together on an
+interruption. Lost completed proof refuses before reconstruction; storage read
+failure and publication-time budget drift leave the pending observation and
+newer state intact. No model, command, artifact recreation or FF is needed for
+the proven restart.
+
 These are bounded backend preparation/check/review/private-acceptance results,
 including offline faults and default-path compatibility tests. The frontend
-browser continuation, review-refusal recovery, final-result publication
+browser continuation, review-refusal recovery, global final publication/progress
 and adoption into the original delivery journal remain downstream obligations.
 Automatic continuation is not enabled by these results alone; native provider
 qualification and human approval requirements remain.

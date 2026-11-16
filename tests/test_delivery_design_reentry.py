@@ -5216,6 +5216,108 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                             assert git(integration, "rev-parse", "HEAD") == commit
                                             assert len(final_reviews) == len(check_sources) == len(environments) == 1
                                             assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+                                            if "_handoff_ff_result" in final_input_drift:
+                                                original_globals = {name: workflow.store.get(rid, name) for name in (
+                                                    "verify/identity", "verify/checks", "verify/review", "verify/candidate",
+                                                    "automation/final-round", "automation/progress/final", "rounds/final",
+                                                    "recovery/final-action", "delivery/journal")}
+                                                if final_input_drift.endswith("_ff_result_refusals"):
+                                                    from auto_agents_2.review_evidence import ReviewEvidence
+                                                    put_result, read_result = workflow.artifacts.put, workflow.artifacts.json
+                                                    produced, missing_reads, races = [], [], []
+                                                    consumer_key = key + "/final-checks/review-evidence"
+                                                    consumer_before = workflow.store.get(rid, consumer_key)
+                                                    def unreadable_result(ref):
+                                                        if produced and ref == produced[0]:
+                                                            missing_reads.append(ref)
+                                                            raise ValueError("Injected final result storage read fault before BEGIN publication")
+                                                        return read_result(ref)
+                                                    def result_then_read_fault(body, kind, *args, **kwargs):
+                                                        pointer = put_result(body, kind, *args, **kwargs)
+                                                        if kind == "delivery_final_verified" and not produced:
+                                                            produced.append(pointer)
+                                                            monkeypatch.setattr(workflow.artifacts, "json", unreadable_result)
+                                                        return pointer
+                                                    monkeypatch.setattr(workflow.artifacts, "put", result_then_read_fault)
+                                                    with pytest.raises(StateConflict):
+                                                        await owner.publish_final_verified(rid, key)
+                                                    assert len(produced) == 1 and missing_reads
+                                                    assert workflow.store.get(rid, key + "/final-verified") is None
+                                                    assert workflow.store.get(rid, consumer_key) == consumer_before
+                                                    assert workflow.store.task_origin_state(rid) == before_budget
+                                                    assert {name: workflow.store.get(rid, name) for name in original_globals} == original_globals
+                                                    monkeypatch.setattr(workflow.artifacts, "json", read_result)
+                                                    assert read_result(produced[0])["candidate"] == integrated
+                                                    monkeypatch.setattr(workflow.artifacts, "put", no_git_write)
+                                                    monkeypatch.setattr(owner, "handoff_final_candidate", no_git_write)
+                                                    complete_result = ReviewEvidence.complete
+                                                    def budget_before_result_transaction(service, *args, **kwargs):
+                                                        workflow.store.update(rid, replans=47)
+                                                        races.append(47)
+                                                        return complete_result(service, *args, **kwargs)
+                                                    monkeypatch.setattr(ReviewEvidence, "complete", budget_before_result_transaction)
+                                                    with pytest.raises(StateConflict):
+                                                        await owner.publish_final_verified(rid, key)
+                                                    assert races == [47] and workflow.store.run(rid)["data"]["replans"] == 47
+                                                    assert workflow.store.get(rid, key + "/final-verified") is None
+                                                    assert workflow.store.get(rid, consumer_key) == consumer_before
+                                                    assert candidates.record(current) == integrated
+                                                    assert workflow.store.task_origin_state(rid) == before_budget
+                                                    assert {name: workflow.store.get(rid, name) for name in original_globals} == original_globals
+                                                    with pytest.raises(StateConflict):
+                                                        await owner.publish_final_verified(rid, key)
+                                                    assert races == [47] and len(final_reviews) == len(check_sources) == len(environments) == 1
+                                                    raise asyncio.CancelledError("Final result read fault and real pre-BEGIN budget drift refused atomically")
+                                                if final_input_drift.endswith("_ff_result_cut"):
+                                                    put_result, put_checkpoint = workflow.artifacts.put, workflow.store._put
+                                                    produced, transactional = [], []
+                                                    def artifact_before_publication(body, kind, *args, **kwargs):
+                                                        pointer = put_result(body, kind, *args, **kwargs)
+                                                        if kind == "delivery_final_verified" and not produced:
+                                                            produced.append((pointer, copy.deepcopy(body)))
+                                                            raise asyncio.CancelledError("Actual final result artifact before consumer transaction")
+                                                        return pointer
+                                                    monkeypatch.setattr(workflow.artifacts, "put", artifact_before_publication)
+                                                    with pytest.raises(asyncio.CancelledError):
+                                                        await owner.publish_final_verified(rid, key)
+                                                    assert len(produced) == 1
+                                                    assert workflow.store.get(rid, key + "/final-verified") is None
+                                                    original_consumer = workflow.store.get(rid, key + "/final-checks/review-evidence")
+                                                    assert original_consumer["phase"] == "pending"
+                                                    monkeypatch.setattr(workflow.artifacts, "put", no_git_write)
+                                                    monkeypatch.setattr(owner, "handoff_final_candidate", no_git_write)
+                                                    def result_before_consumer(db, run, slot, body):
+                                                        result = put_checkpoint(db, run, slot, body)
+                                                        if slot == key + "/final-verified" and not transactional:
+                                                            transactional.append(copy.deepcopy(body))
+                                                            raise asyncio.CancelledError("Actual final result write before evidence-consumer write")
+                                                        return result
+                                                    monkeypatch.setattr(workflow.store, "_put", result_before_consumer)
+                                                    with pytest.raises(asyncio.CancelledError):
+                                                        await owner.publish_final_verified(rid, key)
+                                                    assert transactional == [produced[0][0]]
+                                                    assert workflow.store.get(rid, key + "/final-verified") is None
+                                                    assert workflow.store.get(rid, key + "/final-checks/review-evidence") == original_consumer
+                                                    assert {name: workflow.store.get(rid, name) for name in original_globals} == original_globals
+                                                    assert workflow.store.task_origin_state(rid) == before_budget
+                                                    monkeypatch.setattr(workflow.store, "_put", put_checkpoint)
+                                                verified = await owner.publish_final_verified(rid, key)
+                                                result_pointer = workflow.store.get(rid, key + "/final-verified")
+                                                assert workflow.artifacts.json(result_pointer) == verified
+                                                assert verified["candidate"] == integrated
+                                                assert verified["result"]["candidate"] == commit
+                                                assert verified["result"]["work"] == str(integration)
+                                                assert verified["result"]["candidate_binding"]["candidate"] == current.model_dump()
+                                                assert verified["result"]["candidate_binding"]["handoff"] == integrated["handoff_receipt"]
+                                                assert verified["result"]["plan"] == workflow.store.get(rid, "plan")
+                                                assert workflow.store.get(rid, key + "/final-checks/review-evidence") == {
+                                                    "phase": "consumed", "observation": digest(verified["checks"]["checks"])}
+                                                monkeypatch.setattr(owner, "handoff_final_candidate", no_git_write)
+                                                assert await owner.publish_final_verified(rid, key) == verified
+                                                assert {name: workflow.store.get(rid, name) for name in original_globals} == original_globals
+                                                assert candidates.record(current) == integrated
+                                                assert workflow.store.task_origin_state(rid) == before_budget
+                                                assert len(final_reviews) == len(check_sources) == len(environments) == 1
                                         if "_git_handoff_input" in final_input_drift:
                                             monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_git_write)
                                             if final_input_drift.endswith("_handoff_input_drift"):
@@ -5476,6 +5578,21 @@ async def test_final_ff_completed_before_store_reconciles_without_repeating_ff(t
 async def test_final_ff_publication_rechecks_budget_after_git_without_overwrite_or_repeat(tmp_path, monkeypatch):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_budget")
+
+
+async def test_final_verified_result_consumes_own_observation_and_preserves_original_delivery(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result")
+
+
+async def test_final_verified_result_resumes_record_and_consumer_transaction_without_reexecution(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_cut")
+
+
+async def test_final_verified_result_publication_refuses_storage_loss_and_preserves_new_budget(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_refusals")
 
 
 @pytest.mark.parametrize("boundary", ["gate_cut", "budget"])
