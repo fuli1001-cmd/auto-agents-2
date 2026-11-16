@@ -22,19 +22,32 @@ class Convergence:
         receipt = f"automation/observations/{owner}/{digest(token)}"
         existing = self.store.get(rid, receipt)
         if existing is not None:
+            if publication is not None and budget is None and replay is None:
+                raise StateConflict("Owned final progress requires its completed producer replay guard")
             if replay is not None:
                 with self.store.connect() as db:
                     db.execute("BEGIN")
                     if self.store.checkpoint_get_db(db, rid, receipt) != existing:
                         raise StateConflict("Completed progress observation changed during consumption")
+                    if publication is not None and budget is None and any(existing.get(name) != value for name, value in {
+                            "version": 1, "token": token, "observation": observation, "approved": approved,
+                            "phase": phase, "context": receipt_context}.items()):
+                        raise StateConflict("Completed final progress belongs to another observation")
                     replay(db, existing)
+                if publication is not None and budget is None:
+                    return existing["state"]
             if budget is not None and (existing.get("budget_after") != budget
                     or existing.get("state") != self.store.get(rid, key)):
                 raise StateConflict("Inspection progress no longer matches its exact completed budget observation")
             return self.state(rid, owner)
         prior_checkpoint = self.store.get(rid, key)
-        prior = (prior_checkpoint if prior_checkpoint is not None else
-                 ({"stalled": budget["stalled"]} if budget.get("stalled") else {})) if budget is not None else self.state(rid, owner)
+        legacy_before = self.store.get(rid, "rounds/" + owner) if budget is None and publication is not None else None
+        if budget is None and publication is not None:
+            prior = prior_checkpoint if prior_checkpoint is not None else (
+                {"stalled": legacy_before["stalled"]} if legacy_before and legacy_before.get("stalled") else {})
+        else:
+            prior = (prior_checkpoint if prior_checkpoint is not None else
+                     ({"stalled": budget["stalled"]} if budget.get("stalled") else {})) if budget is not None else self.state(rid, owner)
         valid = bool(observation and observation.get("criteria") and observation.get("comparable", True))
         if valid:
             actual = {"criteria": {**observation.get("progress_criteria", observation["criteria"]), "review/approved": approved}}
@@ -59,7 +72,27 @@ class Convergence:
         result = {"token": token, "valid": valid, "decision": decision}
         event = {"owner": owner, "stalled": state.get("stalled", 0),
                  "missing": state["missing"], "improved": decision.get("improved", False)}
-        if budget is None:
+        if budget is None and publication is not None:
+            # Final observations have no implementation budget to charge. Keep
+            # their ordinary accounting and the owning terminal update atomic.
+            progress_receipt = {**result, "version": 1, "state": state, "prior": prior_checkpoint,
+                "legacy_budget": legacy_before, "observation": observation, "approved": approved,
+                "phase": phase, "context": receipt_context}
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if (self.store.checkpoint_get_db(db, rid, key) != prior_checkpoint
+                        or self.store.checkpoint_get_db(db, rid, receipt) is not None
+                        or self.store.checkpoint_get_db(db, rid, "rounds/" + owner) != legacy_before):
+                    raise StateConflict("Final progress inputs changed before terminal publication")
+                updates = publication(db, progress_receipt)
+                if any(name.startswith(("automation/progress/", "automation/observations/", "rounds/")) for name in updates):
+                    raise StateConflict("Final progress publisher cannot replace accounting records")
+                self.store._put(db, rid, key, state)
+                self.store._put(db, rid, receipt, progress_receipt)
+                for name, value in updates.items():
+                    self.store._put(db, rid, name, value)
+                self.store._event(db, rid, "automation.progress", event)
+        elif budget is None:
             self.store.checkpoints(rid, {key: state, receipt: result})
             self.store.event(rid, "automation.progress", event)
         else:

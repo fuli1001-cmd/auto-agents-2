@@ -1914,6 +1914,14 @@ again inside publication. A changed final observation counter refuses both the
 first publication and later resampling, preserving the newer counter and original
 start. Actual adoption and final progress/action settlement remain pending.
 
+The existing convergence observer can now atomically publish a final owner's
+result without charging an implementation budget. Its optional publisher shares
+the observation/state/event transaction and cannot replace accounting keys.
+Completed consumption requires the owner's replay guard and the exact original
+observation arguments; it never republishes or recounts. Ordinary observation
+calls retain their existing wire and behavior. Wiring this interface to the
+final continuation's global publication is a separate step.
+
 These are bounded backend preparation/check/review/private-acceptance results,
 including offline faults and default-path compatibility tests. The frontend
 browser continuation, review-refusal recovery, global final publication/progress
