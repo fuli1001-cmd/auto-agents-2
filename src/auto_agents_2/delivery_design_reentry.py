@@ -2888,6 +2888,62 @@ class DeliveryDesignReentry:
             self.store._put(db, rid, name, pointer)
         return pointer, value
 
+    def final_progress_input(self, db, rid, key):
+        """Bind the ordinary final measurement to the actual accepted checks."""
+        from .candidate_workspace import ExecutionBinding
+        adoption_pointer = self.store.checkpoint_get_db(db, rid, key + "/final-adoption/input")
+        adoption = self.require_final_adoption_input(db, rid, key, adoption_pointer)
+        _, _, ref, environment, _, commands, checks, _, checked = self.require_final_checks(db, rid, key)
+        binding = ExecutionBinding.model_validate(checked["execution"])
+        observation = task_checks_observation(self.engine, ref, binding, environment, commands, checks)
+        if not observation["comparable"]:
+            raise StateConflict("Final progress requires its actual complete check observation")
+        before = adoption["before"]
+        counter = before["automation/final-round"]
+        if counter is not None and (type(counter) is not int or counter < 0):
+            raise StateConflict("Final observation counter has an unknown historical shape")
+        after = (counter or 0) + 1
+        token = ["final", after]
+        receipt = "automation/observations/final/" + digest(token)
+        if self.store.checkpoint_get_db(db, rid, receipt) is not None:
+            raise StateConflict("Final observation token already has an outcome; do not recount it")
+        return {"version": 1, "run": rid, "owner": key, "adoption": adoption_pointer,
+            "verified": adoption["verified"], "candidate": ref.model_dump(), "checks": checked,
+            "token": token, "receipt": receipt, "observation": observation, "approved": True, "phase": "checks",
+            "prior": before["automation/progress/final"], "legacy_budget": before["rounds/final"],
+            "counter_before": counter, "counter_after": after}
+
+    def require_final_progress_input(self, db, rid, key, pointer):
+        value = self.require_publication_artifact(pointer)
+        if value != self.final_progress_input(db, rid, key):
+            raise StateConflict("Final progress input changed its actual observation or counter preimage")
+        return value
+
+    async def reserve_final_progress(self, rid, key):
+        """Freeze one observation invocation; do not measure or advance gates."""
+        name = key + "/final-progress/input"
+        pointer = self.store.get(rid, name)
+        if pointer is not None:
+            with authority_read_snapshot(self.store) as db:
+                return pointer, self.require_final_progress_input(db, rid, key, pointer)
+        await self.reserve_final_adoption(rid, key)
+        with authority_read_snapshot(self.store) as db:
+            value = self.final_progress_input(db, rid, key)
+            pointer = self.artifacts.reference(value, "delivery_final_progress_input")
+            registered = data_registered(db, rid, pointer)
+            if registered:
+                require_registered_data(self.store, self.artifacts, db, rid, pointer, value)
+        if not registered and self.artifacts.put(value, "delivery_final_progress_input") != pointer:
+            raise StateConflict("Final progress record changed its fixed identity")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.store.checkpoint_get_db(db, rid, name) is not None:
+                raise StateConflict("Final progress already has another invocation input")
+            self.require_final_progress_input(db, rid, key, pointer)
+            require_registered_data(self.store, self.artifacts, db, rid, pointer, value)
+            self.store._put(db, rid, name, pointer)
+        return pointer, value
+
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors
         ref = CandidateRef.model_validate(data["ref"])

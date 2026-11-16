@@ -1922,6 +1922,14 @@ observation arguments; it never republishes or recounts. Ordinary observation
 calls retain their existing wire and behavior. Wiring this interface to the
 final continuation's global publication is a separate step.
 
+The continuation's final observation invocation is now reserved from its actual
+source-bound checks using the existing read-only assessment and progress-criteria
+compiler. It binds the adopted-input reservation, approved final result, complete
+execution binding, original progress/legacy-budget values and next ordinary final
+token. An already-used token refuses. Reservation and cached consumption recheck
+the full actual evidence in the same input CAS, without measuring progress,
+advancing a budget, completing an action or changing the delivery journal.
+
 These are bounded backend preparation/check/review/private-acceptance results,
 including offline faults and default-path compatibility tests. The frontend
 browser continuation, review-refusal recovery, global final publication/progress

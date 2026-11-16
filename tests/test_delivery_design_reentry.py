@@ -5385,6 +5385,21 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                                     monkeypatch.setattr(workflow.artifacts, "put", no_git_write)
                                                     monkeypatch.setattr(owner, "publish_final_verified", no_git_write)
                                                     assert await owner.reserve_final_adoption(rid, key) == (adoption_pointer, adoption)
+                                                    if final_input_drift.endswith("_adoption_progress"):
+                                                        monkeypatch.setattr(workflow.artifacts, "put", put_adoption)
+                                                        progress_pointer, progress = await owner.reserve_final_progress(rid, key)
+                                                        assert workflow.artifacts.json(progress_pointer) == progress
+                                                        assert progress["adoption"] == adoption_pointer and progress["verified"] == result_pointer
+                                                        assert progress["candidate"] == current.model_dump()
+                                                        assert progress["checks"] == verified["checks"]
+                                                        assert progress["counter_before"] == original_globals["automation/final-round"]
+                                                        assert progress["token"] == ["final", (original_globals["automation/final-round"] or 0) + 1]
+                                                        assert progress["observation"]["comparable"] and progress["approved"] is True
+                                                        assert progress["observation"]["source_hash"] == verified["result"]["candidate_binding"]["source_hash"]
+                                                        assert workflow.store.get(rid, progress["receipt"]) is None
+                                                        monkeypatch.setattr(workflow.artifacts, "put", no_git_write)
+                                                        monkeypatch.setattr(owner, "reserve_final_adoption", no_git_write)
+                                                        assert await owner.reserve_final_progress(rid, key) == (progress_pointer, progress)
                                                 assert {name: workflow.store.get(rid, name) for name in original_globals} == original_globals
                                                 assert candidates.record(current) == integrated
                                                 assert workflow.store.task_origin_state(rid) == before_budget
@@ -5679,6 +5694,11 @@ async def test_final_adoption_start_and_registered_output_resume_without_refresh
 async def test_final_adoption_input_rejects_new_counter_without_resampling_on_restart(tmp_path, monkeypatch):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_cas")
+
+
+async def test_final_progress_reservation_binds_actual_checks_and_next_token_without_accounting(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress")
 
 
 @pytest.mark.parametrize("boundary", ["gate_cut", "budget"])
