@@ -1872,9 +1872,22 @@ inside publication. Input/journal writes are atomic, cached consumption is
 read-only, and a concurrent integration edit preserves the new bytes while
 refusing publication. This reservation does not execute an FF.
 
+The final candidate now uses the ordinary fixed stage FF with full owner checks
+before Git and inside candidate/receipt publication. A completed Git afterimage
+can finish its original Store receipt read-only; completed consumption requires
+that exact afterimage, so a user rollback is preserved and refused. Original task
+checks and continuity remain bound to their historical sources, independently
+of the current final source and its fresh checks/review. Both proof chains are
+consumed again. Lost input, commit/ref, task evidence or budget drift prevents
+Store completion while preserving any already-completed Git result.
+
+Stage FF reads use the safe Git observer, and the merge suppresses local hooks,
+fsmonitor, signing, submodule recursion and automatic maintenance per command.
+User configuration and the shared project index remain unchanged.
+
 These are bounded backend preparation/check/review/private-acceptance results,
 including offline faults and default-path compatibility tests. The frontend
-browser continuation, review-refusal recovery, integration handoff
+browser continuation, review-refusal recovery, final-result publication
 and adoption into the original delivery journal remain downstream obligations.
 Automatic continuation is not enabled by these results alone; native provider
 qualification and human approval requirements remain.

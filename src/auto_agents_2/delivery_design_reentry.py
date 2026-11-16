@@ -1335,7 +1335,14 @@ class DeliveryDesignReentry:
         from .models import TaskSpec
         episode = self.store.checkpoint_get_db(db, rid, consumer["plan_recheck"])
         self.require_task_commit(TaskSpec.model_validate(episode["task"]), consumer)
-        if record["phase"] == "prepared" and git(work, "rev-parse", "HEAD") == before["head"]:
+        final_frame = self.final_handoff_frame(db, rid, key)
+        if final_frame is not None and final_frame["after"]:
+            # This is the recorded task handoff's historical afterimage, not
+            # an observation pretending the later final checkout is that tree.
+            if record["phase"] != "completed" or record.get("after") != final_frame["value"]["before"]:
+                raise StateConflict("Final FF lost its original completed task-integration source")
+            scene = record["after"]
+        elif record["phase"] == "prepared" and git(work, "rev-parse", "HEAD") == before["head"]:
             scene = snapshot(self.engine, work, before["head"])
             if scene != before:
                 raise StateConflict("Task integration no longer matches its complete frozen preimage")
@@ -1478,6 +1485,69 @@ class DeliveryDesignReentry:
             self.require_publication_artifact(pointer, value)
             self.store._put(db, rid, name, pointer)
         return pointer, value
+
+    def require_recorded_final_input(self, db, rid, key, frozen):
+        """Revalidate historical task facts without relabelling their checkout.
+
+        This is not an integration afterimage check. The handoff consumer must
+        separately prove its fixed FF and current final-source evidence before
+        it can use these original input facts after moving integration HEAD.
+        """
+        try:
+            return self._require_recorded_final_input(db, rid, key, frozen)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StateConflict("Recorded final input evidence is missing/corrupt; preserve its original sources") from exc
+
+    def _require_recorded_final_input(self, db, rid, key, frozen):
+        from .models import parse_plan
+        from .plan_task_recheck import require_completed
+        from .task_plan_continuity import _native_design_evidence
+        mapping_pointer, mapping = self.require_task_transition_db(db, rid, key)
+        plan = parse_plan(self.store.checkpoint_get_db(db, rid, "plan"))
+        if (frozen.get("version") != 1 or frozen.get("run") != rid or frozen.get("owner") != key
+                or frozen["cursor"] != self.require_current_db(db, rid, key)
+                or frozen["mapping"] != mapping_pointer or frozen["plan"] != plan.model_dump()
+                or frozen["guards"] != self._guards(db, rid, ())
+                or set(frozen["tasks"]) != {task.id for task in plan.tasks}):
+            raise StateConflict("Recorded final input changed its original authority, tasks or cumulative budgets")
+        for task in plan.tasks:
+            original = frozen["tasks"][task.id]
+            saved = self.store.checkpoint_get_db(db, rid, "develop/task/" + task.id)
+            state = self.store.checkpoint_get_db(db, rid, "task_state/" + task.id)
+            if saved != original["consumer"] or state != original["state"]:
+                raise StateConflict("Recorded final task input changed its exact original consumer/state")
+            disposition = mapping["tasks"][task.id]["disposition"]
+            if disposition == "retain":
+                evidence = _native_design_evidence(self.engine, db, rid, task, saved, key, mapping)
+                if (evidence != original["proof"]["original"] or self.store.checkpoint_get_db(
+                        db, rid, "authority/task-continuity/" + task.id) != original["proof"]["continuity"]):
+                    raise StateConflict("Recorded retained-task evidence lost its original source/applicability proof")
+            elif disposition == "recheck":
+                ref = CandidateRef.model_validate(saved["candidate"])
+                data = self.candidates.record(ref)
+                require_completed(self.engine, task, saved, ref, data,
+                    self.store.checkpoint_get_db(db, rid, saved["recovery_permit"]))
+                self.require_task_commit(task, saved)
+                proof = {"candidate": data, "terminal": self.store.checkpoint_get_db(db, rid, key + "/task-terminal/" + task.id),
+                    "progress": self.store.checkpoint_get_db(db, rid, key + "/task-progress/" + task.id),
+                    "checks": self.require_task_observation(db, rid, key, task, saved)}
+                if proof != original["proof"]:
+                    raise StateConflict("Recorded inspected-task evidence lost its exact original producer chain")
+            else:
+                raise StateConflict("Recorded final input awaits its scoped task repair; no inherited write authority")
+        return frozen
+
+    def require_current_final_input(self, db, rid, key, frozen):
+        frame = self.final_handoff_frame(db, rid, key)
+        if frame is not None and frame["after"]:
+            self.require_recorded_final_input(db, rid, key, frozen)
+            previous = self.task_handoff_state(db, rid, key)
+            if previous is not None and previous[3] != frozen["scene"]:
+                raise StateConflict("Final FF differs from its recorded task-complete input")
+            return frozen
+        if self.final_input(db, rid, key) != frozen:
+            raise StateConflict("Final input differs from its complete live preimage")
+        return frozen
 
     def require_task_observation(self, db, rid, key, task, saved):
         """Read original verification artifacts; metadata alone is not a result."""
@@ -2132,6 +2202,15 @@ class DeliveryDesignReentry:
 
     def final_acceptance_projection(self, db, rid, key, pointer):
         """Exact own afterimage only; callers still require full current inputs."""
+        ref, value, expected, completed = self.final_acceptance_base(db, rid, key, pointer)
+        if completed is not None:
+            expected = self.final_git_projection(db, rid, key, expected)
+        if self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != expected:
+            raise StateConflict("Final candidate changed outside its exact gate/acceptance postimages")
+        return ref, value, expected, completed
+
+    def final_acceptance_base(self, db, rid, key, pointer):
+        """Original acceptance facts, before later owned Git/checkout transitions."""
         name = key + "/final-acceptance"
         value = self.require_publication_artifact(pointer)
         ref = CandidateRef.model_validate(value["candidate"])
@@ -2183,9 +2262,6 @@ class DeliveryDesignReentry:
                     or self.require_publication_artifact(metadata) != value["metadata"]):
                 raise StateConflict("Final acceptance receipt changed its original metadata/contracts/gates")
             expected.update(status="ACCEPTED", acceptance=completed["acceptance"])
-            expected = self.final_git_projection(db, rid, key, expected)
-        if self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != expected:
-            raise StateConflict("Final candidate changed outside its exact gate/acceptance postimages")
         return ref, value, expected, completed
 
     async def accept_final_candidate(self, rid, key):
@@ -2301,7 +2377,7 @@ class DeliveryDesignReentry:
             raise StateConflict("Final Git reservation lost its exact independent input")
         return value
 
-    def final_git_projection(self, db, rid, key, accepted, *, proposed=None, intent_receipt=None):
+    def final_git_projection(self, db, rid, key, accepted, *, proposed=None, intent_receipt=None, include_handoff=True):
         """Read only the exact fixed Git postimage; never create tree/commit/ref."""
         from .candidate_workspace import directory_identity
         from .workspace import CandidateGit
@@ -2356,6 +2432,8 @@ class DeliveryDesignReentry:
             result.update(status="COMMITTED", commit=commit)
         if journal != shape:
             raise StateConflict("Final Git journal contains an unrelated postimage")
+        if journal["phase"] == "committed" and include_handoff:
+            result, _ = self.final_handoff_projection(db, rid, key, result)
         return result
 
     async def commit_final_candidate(self, rid, key):
@@ -2444,10 +2522,94 @@ class DeliveryDesignReentry:
             self.store._put(db, rid, name, {"version": 1, "phase": "reserved", "input": pointer})
         return pointer, value
 
+    def final_handoff_projection(self, db, rid, key, committed, *, journal_override=None):
+        """Exact ordinary FF before/after image, never a lineage-only exception."""
+        from .candidate_task_handoff import snapshot
+        from .skill_origin import observe_git
+        name = key + "/final-handoff"
+        pointer = self.store.checkpoint_get_db(db, rid, name + "-input")
+        actual = self.store.checkpoint_get_db(db, rid, name)
+        if pointer is None and actual is None and journal_override is None:
+            return committed, None
+        value = self.require_publication_artifact(pointer)
+        frozen = self.require_publication_artifact(self.store.checkpoint_get_db(db, rid, key + "/final-input"))
+        ref = CandidateRef.model_validate(committed["ref"])
+        if (committed["status"] != "COMMITTED" or value.get("version") != 1
+                or value.get("run") != rid or value.get("owner") != key or value.get("candidate") != committed
+                or value.get("git_input") != self.store.checkpoint_get_db(db, rid, key + "/final-git-input")
+                or value.get("git") != self.store.checkpoint_get_db(db, rid, key + "/final-git")
+                or value.get("before") != frozen["scene"]
+                or committed["baseline"]["commit"] != frozen["scene"]["head"]):
+            raise StateConflict("Final handoff projection lost its original commit/source/beforeimage")
+        intent = self.plan_handoff_intent({"integration": frozen["scene"]["path"], "base_commit": frozen["scene"]["head"]}, committed)
+        if value["intent"] != intent:
+            raise StateConflict("Final handoff changed its fixed ordinary FF intent")
+        journal = journal_override if journal_override is not None else actual
+        if not isinstance(journal, dict) or journal.get("phase") not in {"reserved", "intent", "completed"}:
+            raise StateConflict("Final handoff outcome is unknown; preserve it without replay")
+        phase = journal["phase"]
+        shape = {"version": 1, "phase": phase, "input": pointer}
+        expected = deepcopy(committed)
+        if phase != "reserved":
+            shape["intent"] = intent
+            expected["handoff_intent"] = intent
+        if phase == "completed":
+            shape["receipt"] = {**intent, "status": "completed"}
+            expected.update(status="INTEGRATED", handoff_receipt=shape["receipt"])
+        if journal != shape:
+            raise StateConflict("Final handoff journal has an unrelated source/receipt postimage")
+        target = Path(intent["target"])
+        head = observe_git(target, "rev-parse", "HEAD")
+        if head == intent["before"]:
+            if phase == "completed":
+                raise StateConflict("Completed final handoff refuses user rollback; do not FF again")
+            scene = snapshot(self.engine, target, head)
+            if scene != value["before"]:
+                raise StateConflict("Final handoff integration no longer matches its complete preimage")
+        elif head == intent["commit"]:
+            if phase == "reserved":
+                raise StateConflict("Final integration moved before its durable handoff intent")
+            seal = self.candidates.verify_seal(ref, ref.seal)
+            self.engine.workspaces.verify_stage_checkout(target, intent, seal)
+            scene = snapshot(self.engine, target, head)
+            if any(scene[field] != value["before"][field] for field in ("path", "root", "marker", "marker_hash")):
+                raise StateConflict("Final handoff replaced the original integration root/Git marker")
+            for path, mode in scene["modes"].items():
+                entry = seal.entries.get(path)
+                if entry is not None:
+                    wanted = entry["mode"]
+                elif scene["entries"].get(path) == value["before"]["entries"].get(path):
+                    wanted = value["before"]["modes"].get(path)
+                else:
+                    raise StateConflict("Final handoff inherited an unexplained source entry")
+                if mode != wanted:
+                    raise StateConflict("Final handoff mode differs from its verified source")
+        else:
+            raise StateConflict("Final handoff has a third user Git postimage; preserve it")
+        if journal_override is None and self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != expected:
+            raise StateConflict("Final handoff candidate differs from its exact journal phase")
+        return expected, scene
+
+    def final_handoff_frame(self, db, rid, key):
+        pointer = self.store.checkpoint_get_db(db, rid, key + "/final-handoff-input")
+        journal = self.store.checkpoint_get_db(db, rid, key + "/final-handoff")
+        if pointer is None and journal is None:
+            return None
+        if pointer is None or journal is None:
+            raise StateConflict("Final handoff lost one of its independent records")
+        _, _, accepted, completed = self.final_acceptance_base(db, rid, key,
+            self.store.checkpoint_get_db(db, rid, key + "/final-acceptance/input"))
+        if completed is None:
+            raise StateConflict("Final handoff has no original acceptance producer")
+        committed = self.final_git_projection(db, rid, key, accepted, include_handoff=False)
+        expected, scene = self.final_handoff_projection(db, rid, key, committed)
+        value = self.require_publication_artifact(pointer)
+        return {"input": pointer, "value": value, "candidate": expected, "scene": scene,
+                "phase": journal["phase"], "after": scene["head"] == value["intent"]["commit"]}
+
     def require_final_handoff_input(self, db, rid, key, pointer, *, proposed=None):
         """Only the complete original integration preimage may reserve an FF."""
         from .candidate_task_handoff import snapshot
-        name = key + "/final-handoff"
         value = self.require_publication_artifact(pointer, proposed)
         git_pointer = self.store.checkpoint_get_db(db, rid, key + "/final-git-input")
         self.require_final_git_input(db, rid, key, git_pointer)
@@ -2458,18 +2620,18 @@ class DeliveryDesignReentry:
         target = Path(frozen["scene"]["path"])
         ref = CandidateRef.model_validate(value["candidate"]["ref"])
         current = self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id)
-        if (current != value["candidate"] or current["status"] != "COMMITTED"
-                or current.get("handoff_intent") or current.get("handoff_receipt")
-                or current["baseline"]["commit"] != frozen["scene"]["head"]):
+        original = value["candidate"]
+        if (original["status"] != "COMMITTED" or original.get("handoff_intent") or original.get("handoff_receipt")
+                or original["baseline"]["commit"] != frozen["scene"]["head"]):
             raise StateConflict("Final handoff cannot freeze an unrelated candidate/earlier Git result")
-        scene = snapshot(self.engine, target, frozen["scene"]["head"])
-        intent = self.plan_handoff_intent({"integration": str(target), "base_commit": scene["head"]}, current)
+        frame = self.final_handoff_frame(db, rid, key) if proposed is None else None
+        scene = frame["value"]["before"] if frame else snapshot(self.engine, target, frozen["scene"]["head"])
+        intent = self.plan_handoff_intent({"integration": str(target), "base_commit": scene["head"]}, original)
         expected = {"version": 1, "run": rid, "owner": key, "git_input": git_pointer, "git": journal,
-            "candidate": current, "before": frozen["scene"], "intent": intent}
-        if scene != frozen["scene"] or value != expected:
+            "candidate": original, "before": frozen["scene"], "intent": intent}
+        if scene != frozen["scene"] or value != expected or proposed is not None and current != original:
             raise StateConflict("Final handoff input changed its full integration/source/root/marker beforeimage")
-        if proposed is None and (self.store.checkpoint_get_db(db, rid, name + "-input") != pointer
-                or self.store.checkpoint_get_db(db, rid, name) != {"version": 1, "phase": "reserved", "input": pointer}):
+        if proposed is None and (frame is None or frame["input"] != pointer):
             raise StateConflict("Final handoff lost its original input/reservation")
         return value
 
@@ -2500,6 +2662,66 @@ class DeliveryDesignReentry:
             self.store._put(db, rid, name, {"version": 1, "phase": "reserved", "input": pointer})
         return pointer, value
 
+    async def handoff_final_candidate(self, rid, key):
+        """Use the ordinary fixed FF, retaining only its exact durable images."""
+        pointer, value = await self.reserve_final_handoff(rid, key)
+        ref, name = CandidateRef.model_validate(value["candidate"]["ref"]), key + "/final-handoff"
+        target, commit = Path(value["intent"]["target"]), value["intent"]["commit"]
+        def require(db):
+            if self.require_final_handoff_input(db, rid, key, pointer) != value:
+                raise StateConflict("Final FF lost its frozen source/authority/input")
+            frame = self.final_handoff_frame(db, rid, key)
+            if frame is None or frame["input"] != pointer:
+                raise StateConflict("Final FF lost its exact handoff frame")
+            return frame
+        def publish(current_ref, after):
+            previous = self.store.get(rid, name)
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                frame = require(db)
+                if current_ref != ref or self.store.checkpoint_get_db(db, rid, name) != previous:
+                    raise StateConflict("Final FF source/journal changed before publication")
+                if previous["phase"] == "reserved":
+                    updated = {**previous, "phase": "intent", "intent": value["intent"]}
+                elif previous["phase"] == "intent":
+                    updated = {**previous, "phase": "completed", "receipt": {**value["intent"], "status": "completed"}}
+                else:
+                    raise StateConflict("Completed final FF is consumed read-only")
+                expected, _ = self.final_handoff_projection(db, rid, key, value["candidate"], journal_override=updated)
+                if after != expected or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != frame["candidate"]:
+                    raise StateConflict("Final FF attempted an unrelated candidate afterimage")
+                self.store._put(db, rid, name, updated)
+                self.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+        def before_git(current_ref, data):
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                frame = require(db)
+                if current_ref != ref or frame["candidate"] != data:
+                    raise StateConflict("Final FF changed source, owner or inputs before Git")
+        with authority_read_snapshot(self.store) as db:
+            frame = require(db)
+            if frame["phase"] == "completed":
+                return ref, commit
+            if frame["phase"] == "intent" and frame["after"]:
+                expected, _ = self.final_handoff_projection(db, rid, key, value["candidate"],
+                    journal_override={"version": 1, "phase": "completed", "input": pointer,
+                        "intent": value["intent"], "receipt": {**value["intent"], "status": "completed"}})
+            else:
+                expected = None
+        if expected is not None:
+            publish(ref, expected)
+            with authority_read_snapshot(self.store) as db:
+                if require(db)["phase"] != "completed":
+                    raise StateConflict("Known final FF has no completed consumer publication")
+            return ref, commit
+        actual = self.engine.workspaces.handoff_candidate(self.candidates, ref, target,
+            publication=publish, before_handoff=before_git)
+        with authority_read_snapshot(self.store) as db:
+            frame = require(db)
+            if actual != commit or frame["phase"] != "completed":
+                raise StateConflict("Final FF lacks its exact completed source/receipt")
+        return ref, commit
+
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors
         ref = CandidateRef.model_validate(data["ref"])
@@ -2524,6 +2746,26 @@ class DeliveryDesignReentry:
             return self.require_handoff_scene(rid, value, work)
         self.require_design_handoff_producer(rid, value)
         with authority_read_snapshot(self.store, db) as db:
+            final_frame = self.final_handoff_frame(db, rid, key)
+            if final_frame is not None:
+                scene = final_frame["scene"]
+                if scene["path"] != str(work):
+                    raise StateConflict("Final handoff belongs to another integration root")
+                saved_plan = self.require_publication_artifact(pointer)
+                before_plan, plan_intent = saved_plan["before"], saved_plan["intent"]
+                plan_ref = CandidateRef.model_validate(before_plan["ref"])
+                expected_plan = {**before_plan, "handoff_intent": plan_intent, "status": "INTEGRATED",
+                    "handoff_receipt": {**plan_intent, "status": "completed"}}
+                if self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + plan_ref.id) != expected_plan:
+                    raise StateConflict("Final handoff lost its original completed plan source")
+                self.require_plan_activation_git(rid, plan_ref, before_plan,
+                    self.store.checkpoint_get_db(db, rid, key + "/plan-git"))
+                previous = self.task_handoff_state(db, rid, key)
+                if previous is not None and previous[3] != final_frame["value"]["before"]:
+                    raise StateConflict("Final handoff changed its original task-integration boundary")
+                if previous is None and final_frame["value"]["before"]["head"] != plan_intent["commit"]:
+                    raise StateConflict("Final handoff baseline has no completed plan/task predecessor")
+                return scene
             task_handoff = self.task_handoff_state(db, rid, key)
         if task_handoff is not None:
             if task_handoff[3]["path"] != str(work):
@@ -3796,7 +4038,7 @@ class FinalPreparation(CandidateFinal):
                 "project_profile": config.project_profile, "sensitive_paths": config.sensitive_paths}
             if (self.store.checkpoint_get_db(db, self.rid, self.key + "/input") != self.pointer
                     or self.service.require_publication_artifact(self.pointer) != self.value
-                    or self.service.final_input(db, self.rid, self.owner) != frozen or current_config != self.value["config"]
+                    or self.service.require_current_final_input(db, self.rid, self.owner, frozen) != frozen or current_config != self.value["config"]
                     or self.store.checkpoint_get_db(db, self.rid, self.owner + "/final/initialization") != self.value["initialization"]):
                 raise StateConflict("Final preparation changed its immutable owner/source/authority/budget input")
             pending = self.store.checkpoint_get_db(db, self.rid, self.key)

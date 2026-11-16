@@ -28,6 +28,29 @@ def accepted_fixture(service, ref):
     return ref, metadata, service.accept(ref, metadata)
 
 
+def test_ordinary_stage_ff_does_not_execute_local_extensions_or_change_config(candidate, tmp_path):
+    from test_controlled_task_merge import extensions
+    service, ref, project = candidate
+    ref, _, acceptance = accepted_fixture(service, ref)
+    manager = WorkspaceManager(project)
+    commit = manager.accept_candidate(service, ref, acceptance, "synthetic constrained FF input")
+    target = manager.allocate(ref.run, "integration", service.record(ref)["baseline"]["commit"])
+    marker, executable = extensions(project, tmp_path)
+    hooks = tmp_path / "hooks"
+    for name in ("reference-transaction", "post-checkout", "post-index-change"):
+        (hooks / name).write_bytes(executable.read_bytes())
+        (hooks / name).chmod(0o755)
+    config = project / ".git/config"
+    original_config, shared_index = config.read_bytes(), (project / ".git/index").read_bytes()
+    public_head = git(project, "rev-parse", "HEAD")
+    assert not marker.exists()
+    assert manager.handoff_candidate(service, ref, target) == commit
+    assert git(target, "rev-parse", "HEAD") == commit and not marker.exists()
+    assert (target / "retained.bin").read_bytes() == b"\x00\xff"
+    assert config.read_bytes() == original_config and (project / ".git/index").read_bytes() == shared_index
+    assert git(project, "rev-parse", "HEAD") == public_head
+
+
 def test_provider_success_alone_cannot_accept_candidate(candidate):
     service, ref, _ = candidate
     ref = sealed(service, ref, lambda _: None)

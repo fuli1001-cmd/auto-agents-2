@@ -5144,6 +5144,78 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                         monkeypatch.setattr(CandidateGit, "commit", no_git_write)
                                         monkeypatch.setattr(workflow.workspaces, "accept_candidate", no_git_write)
                                         assert await owner.commit_final_candidate(rid, key) == (current, commit)
+                                        if "_git_handoff_ff" in final_input_drift:
+                                            if final_input_drift.endswith("_handoff_ff_after_git"):
+                                                handoff = workflow.workspaces.handoff_candidate
+                                                ff_cut = []
+                                                def ff_before_store(service, ref, target, **kwargs):
+                                                    publication = kwargs["publication"]
+                                                    def before_store(candidate, source):
+                                                        if source["status"] == "INTEGRATED" and not ff_cut:
+                                                            assert git(integration, "rev-parse", "HEAD") == commit
+                                                            ff_cut.append(commit)
+                                                            raise asyncio.CancelledError("Actual final FF completed before Store receipt publication")
+                                                        return publication(candidate, source)
+                                                    return handoff(service, ref, target, **{**kwargs, "publication": before_store})
+                                                monkeypatch.setattr(workflow.workspaces, "handoff_candidate", ff_before_store)
+                                                with pytest.raises(asyncio.CancelledError):
+                                                    await owner.handoff_final_candidate(rid, key)
+                                                assert ff_cut == [commit]
+                                                assert workflow.store.get(rid, key + "/final-handoff")["phase"] == "intent"
+                                                assert candidates.record(current)["status"] == "COMMITTED"
+                                                monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_git_write)
+                                            elif final_input_drift.endswith("_handoff_ff_budget"):
+                                                handoff = workflow.workspaces.handoff_candidate
+                                                after_ff_race = []
+                                                def ff_then_budget_drift(service, ref, target, **kwargs):
+                                                    publication = kwargs["publication"]
+                                                    def changed_before_store(candidate, source):
+                                                        if source["status"] == "INTEGRATED" and not after_ff_race:
+                                                            assert git(integration, "rev-parse", "HEAD") == commit
+                                                            after_ff_race.append((candidates.record(current),
+                                                                workflow.store.get(rid, key + "/final-handoff")))
+                                                            workflow.store.update(rid, replans=47)
+                                                        return publication(candidate, source)
+                                                    return handoff(service, ref, target, **{**kwargs, "publication": changed_before_store})
+                                                monkeypatch.setattr(workflow.workspaces, "handoff_candidate", ff_then_budget_drift)
+                                                with pytest.raises(StateConflict):
+                                                    await owner.handoff_final_candidate(rid, key)
+                                                assert len(after_ff_race) == 1 and workflow.store.run(rid)["data"]["replans"] == 47
+                                                assert candidates.record(current) == after_ff_race[0][0]
+                                                assert workflow.store.get(rid, key + "/final-handoff") == after_ff_race[0][1]
+                                                assert after_ff_race[0][1]["phase"] == "intent"
+                                                assert candidates.record(current)["status"] == "COMMITTED"
+                                                assert git(integration, "rev-parse", "HEAD") == commit
+                                                monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_git_write)
+                                                with pytest.raises(StateConflict):
+                                                    await owner.handoff_final_candidate(rid, key)
+                                                assert git(integration, "rev-parse", "HEAD") == commit
+                                                assert (git_dir / "index").read_bytes() == shared_index
+                                                assert git(workflow.project, "rev-parse", "HEAD") == public_head
+                                                assert workflow.store.task_origin_state(rid) == before_budget
+                                                assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+                                                raise asyncio.CancelledError("Actual FF afterimage retained while final Store publication atomically refused budget drift")
+                                            handed_ref, handed_commit = await owner.handoff_final_candidate(rid, key)
+                                            assert (handed_ref, handed_commit) == (current, commit)
+                                            integrated = candidates.record(current)
+                                            assert integrated["status"] == "INTEGRATED" and integrated["commit"] == commit
+                                            assert integrated["handoff_receipt"] == {**integrated["handoff_intent"], "status": "completed"}
+                                            mutable = {"status", "handoff_intent", "handoff_receipt"}
+                                            assert {k: v for k, v in integrated.items() if k not in mutable} == {
+                                                k: v for k, v in expected_candidate.items() if k not in mutable}
+                                            expected_candidate = integrated
+                                            assert git(integration, "rev-parse", "HEAD") == commit
+                                            assert workflow.store.get(rid, key + "/final-handoff")["phase"] == "completed"
+                                            frozen_tasks = workflow.artifacts.json(workflow.store.get(rid, key + "/final-input"))["tasks"]
+                                            for task_id, original in frozen_tasks.items():
+                                                assert workflow.store.get(rid, "develop/task/" + task_id) == original["consumer"]
+                                                assert workflow.store.get(rid, "task_state/" + task_id) == original["state"]
+                                            monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_git_write)
+                                            assert await owner.handoff_final_candidate(rid, key) == (current, commit)
+                                            assert candidates.record(current) == integrated
+                                            assert git(integration, "rev-parse", "HEAD") == commit
+                                            assert len(final_reviews) == len(check_sources) == len(environments) == 1
+                                            assert workflow.store.get(rid, "delivery/journal") == value["journal"]
                                         if "_git_handoff_input" in final_input_drift:
                                             monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_git_write)
                                             if final_input_drift.endswith("_handoff_input_drift"):
@@ -5389,6 +5461,21 @@ async def test_final_handoff_input_freezes_complete_original_integration_without
     suffix = "git_handoff_input" if boundary == "normal" else "git_handoff_input_drift"
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_" + suffix)
+
+
+async def test_final_verified_candidate_uses_ordinary_ff_and_preserves_original_task_sources(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff")
+
+
+async def test_final_ff_completed_before_store_reconciles_without_repeating_ff(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_after_git")
+
+
+async def test_final_ff_publication_rechecks_budget_after_git_without_overwrite_or_repeat(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_budget")
 
 
 @pytest.mark.parametrize("boundary", ["gate_cut", "budget"])

@@ -853,6 +853,7 @@ class WorkspaceManager:
     def handoff_candidate(self, candidates, ref, target, *, publication=None, before_handoff=None):
         """Journal an exact stage fast-forward; never adopt a third Git postimage."""
         from .safe_files import directory_fd, regular_file
+        from .skill_origin import observe_git
         data = candidates.record(ref)
         def persist(after):
             if publication is None:
@@ -875,8 +876,8 @@ class WorkspaceManager:
         from .legacy_plan_document import finish_mode, handoff_preimage, mode_intent, require_mode_preimage
         legacy_mode = mode_intent(candidates, ref, data, target, seal)
         if intent is None:
-            before = git(target, "rev-parse", "HEAD")
-            if before != data["baseline"]["commit"] or git(target, "status", "--porcelain", "--untracked-files=all"):
+            before = observe_git(target, "rev-parse", "HEAD")
+            if before != data["baseline"]["commit"] or observe_git(target, "status", "--porcelain", "--untracked-files=all"):
                 raise StateConflict("Stage integration baseline changed before handoff")
             intent = {"version": 1, "target": str(target), "before": before, "commit": commit,
                       "tree": data["commit_intent"]["tree"], "seal": ref.seal, "acceptance": data["acceptance"]}
@@ -893,8 +894,8 @@ class WorkspaceManager:
             raise StateConflict("Stage handoff intent changed")
         if before_handoff is not None:
             before_handoff(ref, data)
-        head = git(target, "rev-parse", "HEAD")
-        if head not in {intent["before"], commit} or git(target, "status", "--porcelain", "--untracked-files=all"):
+        head = observe_git(target, "rev-parse", "HEAD")
+        if head not in {intent["before"], commit} or observe_git(target, "status", "--porcelain", "--untracked-files=all"):
             raise StateConflict("Stage handoff has a third user postimage; preserve the journal")
         if head == intent["before"]:
             if legacy_mode:
@@ -921,7 +922,10 @@ class WorkspaceManager:
                         if (stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != before["mode"]
                                 or digest(stream.read()) != before["hash"]):
                             raise StateConflict("Stage source preimage changed before handoff")
-            git(target, "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+            git(target, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                "-c", "submodule.recurse=false", "-c", "commit.gpgsign=false",
+                "-c", "merge.verifySignatures=false",
+                "-c", "maintenance.auto=false", "-c", "gc.auto=0",
                 "merge", "--ff-only", "--no-edit", commit)
         finish_mode(target, intent)
         self.verify_stage_checkout(target, intent, seal)
@@ -933,8 +937,9 @@ class WorkspaceManager:
     def verify_stage_checkout(target, intent, seal):
         """Read-only handoff check, including the consumer publication boundary."""
         from .safe_files import directory_fd, regular_file
-        if (str(target) != intent["target"] or git(target, "rev-parse", "HEAD") != intent["commit"]
-                or git(target, "rev-parse", "HEAD^{tree}") != intent["tree"]):
+        from .skill_origin import observe_git
+        if (str(target) != intent["target"] or observe_git(target, "rev-parse", "HEAD") != intent["commit"]
+                or observe_git(target, "rev-parse", "HEAD^{tree}") != intent["tree"]):
             raise StateConflict("Stage handoff Git result differs from its fixed intent")
         # Check real checkout bytes and mode, not merely tree identity. This does
         # not read inherited secret bodies or copy source into the checkout.
@@ -957,7 +962,7 @@ class WorkspaceManager:
                 info = os.fstat(stream.fileno())
                 if stat.S_IMODE(info.st_mode) != entry["mode"] or digest(stream.read()) != entry["hash"]:
                     raise StateConflict("Stage checkout bytes or mode differ from the accepted source")
-        if git(target, "status", "--porcelain", "--untracked-files=all"):
+        if observe_git(target, "status", "--porcelain", "--untracked-files=all"):
             raise StateConflict("Stage checkout changed during handoff verification")
 
     def initialize(self):
