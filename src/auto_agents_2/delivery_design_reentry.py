@@ -2444,6 +2444,62 @@ class DeliveryDesignReentry:
             self.store._put(db, rid, name, {"version": 1, "phase": "reserved", "input": pointer})
         return pointer, value
 
+    def require_final_handoff_input(self, db, rid, key, pointer, *, proposed=None):
+        """Only the complete original integration preimage may reserve an FF."""
+        from .candidate_task_handoff import snapshot
+        name = key + "/final-handoff"
+        value = self.require_publication_artifact(pointer, proposed)
+        git_pointer = self.store.checkpoint_get_db(db, rid, key + "/final-git-input")
+        self.require_final_git_input(db, rid, key, git_pointer)
+        journal = self.store.checkpoint_get_db(db, rid, key + "/final-git")
+        if not journal or journal.get("phase") != "committed":
+            raise StateConflict("Final handoff requires its exact completed private commit")
+        frozen = self.require_publication_artifact(self.store.checkpoint_get_db(db, rid, key + "/final-input"))
+        target = Path(frozen["scene"]["path"])
+        ref = CandidateRef.model_validate(value["candidate"]["ref"])
+        current = self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id)
+        if (current != value["candidate"] or current["status"] != "COMMITTED"
+                or current.get("handoff_intent") or current.get("handoff_receipt")
+                or current["baseline"]["commit"] != frozen["scene"]["head"]):
+            raise StateConflict("Final handoff cannot freeze an unrelated candidate/earlier Git result")
+        scene = snapshot(self.engine, target, frozen["scene"]["head"])
+        intent = self.plan_handoff_intent({"integration": str(target), "base_commit": scene["head"]}, current)
+        expected = {"version": 1, "run": rid, "owner": key, "git_input": git_pointer, "git": journal,
+            "candidate": current, "before": frozen["scene"], "intent": intent}
+        if scene != frozen["scene"] or value != expected:
+            raise StateConflict("Final handoff input changed its full integration/source/root/marker beforeimage")
+        if proposed is None and (self.store.checkpoint_get_db(db, rid, name + "-input") != pointer
+                or self.store.checkpoint_get_db(db, rid, name) != {"version": 1, "phase": "reserved", "input": pointer}):
+            raise StateConflict("Final handoff lost its original input/reservation")
+        return value
+
+    async def reserve_final_handoff(self, rid, key):
+        """Freeze ordinary handoff input; do not move integration HEAD."""
+        ref, _ = await self.commit_final_candidate(rid, key)
+        name = key + "/final-handoff"
+        pointer, journal = self.store.get(rid, name + "-input"), self.store.get(rid, name)
+        if pointer is not None or journal is not None:
+            if pointer is None or journal is None:
+                raise StateConflict("Final handoff lost half of its original reservation; do not recreate it")
+            with authority_read_snapshot(self.store) as db:
+                return pointer, self.require_final_handoff_input(db, rid, key, pointer)
+        frozen = self.require_publication_artifact(self.store.get(rid, key + "/final-input"))
+        current = self.candidates.record(ref)
+        value = {"version": 1, "run": rid, "owner": key, "git_input": self.store.get(rid, key + "/final-git-input"),
+            "git": self.store.get(rid, key + "/final-git"), "candidate": current, "before": frozen["scene"],
+            "intent": self.plan_handoff_intent({"integration": frozen["scene"]["path"],
+                "base_commit": frozen["scene"]["head"]}, current)}
+        pointer = self.artifacts.put(value, "delivery_final_handoff_input")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if (self.store.checkpoint_get_db(db, rid, name) is not None
+                    or self.store.checkpoint_get_db(db, rid, name + "-input") is not None):
+                raise StateConflict("Final handoff changed before its original input publication")
+            self.require_final_handoff_input(db, rid, key, pointer, proposed=value)
+            self.store._put(db, rid, name + "-input", pointer)
+            self.store._put(db, rid, name, {"version": 1, "phase": "reserved", "input": pointer})
+        return pointer, value
+
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors
         ref = CandidateRef.model_validate(data["ref"])

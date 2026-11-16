@@ -1865,6 +1865,13 @@ read-only, and lost or changed input/intent/ref/tree/commit proof refuses rather
 than rebuilding. This step changes neither the project nor integration HEAD;
 ordinary integration handoff remains a separate guarded boundary.
 
+That handoff's complete beforeimage and ordinary fixed FF intent are now reserved
+once from the verified private commit. The original integration root/gitfile,
+tracked membership, bytes and full modes must still match the frozen final input
+inside publication. Input/journal writes are atomic, cached consumption is
+read-only, and a concurrent integration edit preserves the new bytes while
+refusing publication. This reservation does not execute an FF.
+
 These are bounded backend preparation/check/review/private-acceptance results,
 including offline faults and default-path compatibility tests. The frontend
 browser continuation, review-refusal recovery, integration handoff

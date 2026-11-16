@@ -5059,7 +5059,7 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                     assert git(workflow.project, "for-each-ref", "--format=%(objectname)", private_ref) == ""
                                     def no_git_write(*args, **kwargs):
                                         pytest.fail("Final Git input reservation must not build a tree, commit or accept Git")
-                                    committing = "_git_commit" in final_input_drift
+                                    committing = "_git_commit" in final_input_drift or "_git_handoff" in final_input_drift
                                     if not committing:
                                         monkeypatch.setattr(CandidateGit, "build_tree", no_git_write)
                                         monkeypatch.setattr(CandidateGit, "commit", no_git_write)
@@ -5144,6 +5144,48 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                         monkeypatch.setattr(CandidateGit, "commit", no_git_write)
                                         monkeypatch.setattr(workflow.workspaces, "accept_candidate", no_git_write)
                                         assert await owner.commit_final_candidate(rid, key) == (current, commit)
+                                        if "_git_handoff_input" in final_input_drift:
+                                            monkeypatch.setattr(workflow.workspaces, "handoff_candidate", no_git_write)
+                                            if final_input_drift.endswith("_handoff_input_drift"):
+                                                put_handoff = workflow.artifacts.put
+                                                handoff_race = []
+                                                user_path = integration / "calc.py"
+                                                user_body = "# Preserve concurrent integration change before handoff input publication\n"
+                                                def changed_handoff_input(value, kind, *args, **kwargs):
+                                                    pointer = put_handoff(value, kind, *args, **kwargs)
+                                                    if kind == "delivery_final_handoff_input" and not handoff_race:
+                                                        user_path.write_text(user_body)
+                                                        handoff_race.append(pointer)
+                                                    return pointer
+                                                monkeypatch.setattr(workflow.artifacts, "put", changed_handoff_input)
+                                                with pytest.raises(StateConflict):
+                                                    await owner.reserve_final_handoff(rid, key)
+                                                assert len(handoff_race) == 1 and user_path.read_text() == user_body
+                                                assert workflow.store.get(rid, key + "/final-handoff-input") is None
+                                                assert workflow.store.get(rid, key + "/final-handoff") is None
+                                                assert candidates.record(current) == expected_candidate
+                                                assert git(integration, "rev-parse", "HEAD") == integration_head
+                                                assert git(workflow.project, "rev-parse", "HEAD") == public_head
+                                                assert (git_dir / "index").read_bytes() == shared_index
+                                                assert workflow.store.task_origin_state(rid) == before_budget
+                                                raise asyncio.CancelledError("Handoff input transaction refused concurrent source, preserving user bytes and committed candidate")
+                                            handoff_pointer, handoff_input = await owner.reserve_final_handoff(rid, key)
+                                            frozen_final = workflow.artifacts.json(workflow.store.get(rid, key + "/final-input"))
+                                            assert handoff_input["before"] == frozen_final["scene"]
+                                            assert handoff_input["candidate"] == expected_candidate
+                                            assert handoff_input["intent"]["target"] == str(integration)
+                                            assert handoff_input["intent"]["before"] == integration_head
+                                            assert handoff_input["intent"]["commit"] == commit
+                                            assert handoff_input["intent"]["seal"] == current.seal
+                                            assert workflow.store.get(rid, key + "/final-handoff") == {
+                                                "version": 1, "phase": "reserved", "input": handoff_pointer}
+                                            put_handoff = workflow.artifacts.put
+                                            def no_repeated_handoff_input(value, kind, *args, **kwargs):
+                                                assert kind != "delivery_final_handoff_input", "Completed reservation is consumed read-only"
+                                                return put_handoff(value, kind, *args, **kwargs)
+                                            monkeypatch.setattr(workflow.artifacts, "put", no_repeated_handoff_input)
+                                            assert await owner.reserve_final_handoff(rid, key) == (handoff_pointer, handoff_input)
+                                            assert git(integration, "rev-parse", "HEAD") == integration_head
                                     elif final_input_drift.endswith("_git_input_control"):
                                         control = Path(git_input["control"]["path"])
                                         retained = control.with_name(control.name + "-retained-original-control")
@@ -5340,6 +5382,13 @@ async def test_final_private_git_completed_before_store_reconciles_without_repea
 async def test_final_private_commit_before_tree_rechecks_full_owner_without_git_writes(tmp_path, monkeypatch):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_commit_before_tree")
+
+
+@pytest.mark.parametrize("boundary", ["normal", "drift"])
+async def test_final_handoff_input_freezes_complete_original_integration_without_ff(tmp_path, monkeypatch, boundary):
+    suffix = "git_handoff_input" if boundary == "normal" else "git_handoff_input_drift"
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_" + suffix)
 
 
 @pytest.mark.parametrize("boundary", ["gate_cut", "budget"])
