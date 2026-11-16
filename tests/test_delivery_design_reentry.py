@@ -4983,6 +4983,73 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                             assert workflow.store.get(rid, "delivery/journal") == value["journal"]
                             with workflow.store.connect() as db:
                                 assert workflow.store.checkpoint_rows_db(db, rid, prefix="verify/") == original_verify
+                            if "_review_acceptance" in final_input_drift:
+                                for gate in ("formal_checks", "final_review"):
+                                    with pytest.raises(StateConflict, match="original owner publication guard"):
+                                        candidates.retain_gate(current, gate, [reviewed["invocation"]["artifact"]], passed=True)
+                                with pytest.raises(StateConflict, match="original owner publication guard"):
+                                    candidates.accept(current, pending["metadata"])
+                                retain, accept, gate_calls, acceptance_calls, acceptance_race = candidates.retain_gate, candidates.accept, [], [], []
+                                def actual_gate(candidate, gate, evidence, **kwargs):
+                                    receipt = retain(candidate, gate, evidence, **kwargs)
+                                    gate_calls.append(gate)
+                                    if final_input_drift.endswith("_acceptance_gate_cut") and gate == "formal_checks" and not acceptance_race:
+                                        acceptance_race.append(True)
+                                        raise asyncio.CancelledError("Actual first gate+producer committed before next gate")
+                                    return receipt
+                                def actual_accept(candidate, metadata, *, publication=None):
+                                    acceptance_calls.append(candidate.id)
+                                    if final_input_drift.endswith("_acceptance_budget"):
+                                        publish = publication
+                                        def changed_owner(ref, after, receipt):
+                                            workflow.store.update(rid, replans=47)
+                                            acceptance_race.append(True)
+                                            return publish(ref, after, receipt)
+                                        publication = changed_owner
+                                    return accept(candidate, metadata, publication=publication)
+                                monkeypatch.setattr(candidates, "retain_gate", actual_gate)
+                                monkeypatch.setattr(candidates, "accept", actual_accept)
+                                if final_input_drift.endswith("_acceptance_gate_cut"):
+                                    with pytest.raises(asyncio.CancelledError):
+                                        await owner.accept_final_candidate(rid, key)
+                                    assert gate_calls == ["formal_checks"] and acceptance_calls == []
+                                    assert workflow.store.get(rid, key + "/final-acceptance/gates/formal_checks")
+                                    assert workflow.store.get(rid, key + "/final-acceptance/gates/final_review") is None
+                                    assert workflow.store.get(rid, key + "/final-acceptance") is None
+                                    def resume_gate(candidate, gate, evidence, **kwargs):
+                                        assert gate == "final_review", "Completed formal gate must not be issued again"
+                                        return actual_gate(candidate, gate, evidence, **kwargs)
+                                    monkeypatch.setattr(candidates, "retain_gate", resume_gate)
+                                elif final_input_drift.endswith("_acceptance_budget"):
+                                    with pytest.raises(StateConflict):
+                                        await owner.accept_final_candidate(rid, key)
+                                    assert acceptance_race == [True] and gate_calls == ["formal_checks", "final_review"]
+                                    assert acceptance_calls == [current.id] and workflow.store.run(rid)["data"]["replans"] == 47
+                                    assert workflow.store.get(rid, key + "/final-acceptance") is None
+                                    after = candidates.record(current)
+                                    assert after["status"] != "ACCEPTED" and not after.get("acceptance") and not after.get("commit")
+                                    assert workflow.store.task_origin_state(rid) == before_budget and len(final_reviews) == len(check_sources) == len(environments) == 1
+                                    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+                                    raise asyncio.CancelledError("Final acceptance transaction refused budget drift, preserving new value and original source")
+                                accepted = await owner.accept_final_candidate(rid, key)
+                                after = candidates.record(current)
+                                assert accepted["candidate"] == current.model_dump() and after["status"] == "ACCEPTED"
+                                assert after["acceptance"] == accepted["acceptance"] and not after.get("commit") and not after.get("writer")
+                                mutable = {"status", "acceptance", "gates", "gate_history"}
+                                assert {k: v for k, v in after.items() if k not in mutable} == {k: v for k, v in checked.items() if k not in mutable}
+                                receipt = workflow.artifacts.json(accepted["acceptance"])
+                                assert receipt["seal"] == current.seal and receipt["contracts"] == checked["spec"]["contracts"]
+                                assert {"formal_checks", "final_review"} <= receipt["gates"].keys()
+                                assert workflow.artifacts.json(receipt["metadata"]) == pending["metadata"]
+                                assert gate_calls == ["formal_checks", "final_review"] and acceptance_calls == [current.id]
+                                def no_acceptance_replay(*args, **kwargs):
+                                    pytest.fail("Completed final acceptance must consume its original producer read-only")
+                                monkeypatch.setattr(candidates, "retain_gate", no_acceptance_replay)
+                                monkeypatch.setattr(candidates, "accept", no_acceptance_replay)
+                                assert await owner.accept_final_candidate(rid, key) == accepted
+                                assert candidates.record(current) == after and workflow.store.task_origin_state(rid) == before_budget
+                                assert len(final_reviews) == len(check_sources) == len(environments) == 1
+                                assert workflow.store.get(rid, "delivery/journal") == value["journal"]
                     if final_input_drift.endswith("_static_reserved"):
                         assert workflow.store.get(rid, native_key) == reserved_journal
                         completed = workflow.store.get(rid, key + "/final-preparation/static/agent_instructions/completed")
@@ -5139,6 +5206,17 @@ async def test_final_continuation_runs_actual_same_candidate_final_checks_withou
 async def test_final_continuation_independent_review_consumes_same_source_checks_and_caches_without_acceptance(tmp_path, monkeypatch):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_checks_review")
+
+
+async def test_final_continuation_accepts_same_candidate_once_with_original_gate_evidence(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance")
+
+
+@pytest.mark.parametrize("boundary", ["gate_cut", "budget"])
+async def test_final_acceptance_actual_gate_interruption_and_publication_cas(tmp_path, monkeypatch, boundary):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_" + boundary)
 
 
 @pytest.mark.parametrize("boundary", ["return_identity", "last_await"])

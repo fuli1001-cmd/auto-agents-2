@@ -1081,6 +1081,9 @@ class CandidateWorkspace:
         evidence object is checked and pinned by this source-bound receipt.
         """
         data = self.record(ref)
+        if name in {"formal_checks", "final_review"}:
+            from .delivery_design_reentry import require_final_acceptance_owner
+            require_final_acceptance_owner(self, ref, publication=publication, gate=name)
         self.verify_seal(ref, ref.seal)
         if data["status"] in {"ACCEPTED", "COMMITTED", "INTEGRATED"}:
             raise StateConflict("An accepted candidate cannot acquire a replacement gate")
@@ -1106,6 +1109,8 @@ class CandidateWorkspace:
     def accept(self, ref, metadata, *, publication=None):
         data = self.record(ref)
         seal = self.verify_seal(ref, ref.seal)
+        from .delivery_design_reentry import require_final_acceptance_owner
+        require_final_acceptance_owner(self, ref, publication=publication)
         if data.get('initialization') and self.artifacts.json(data['initialization']).get('kind') == 'legacy_report_initialization':
             from .legacy_report_author import require_candidate_acceptance
             require_candidate_acceptance(self, ref, data)

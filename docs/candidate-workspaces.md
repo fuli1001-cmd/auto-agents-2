@@ -1829,9 +1829,23 @@ process record. Synthetic shared-adapter evidence is explicitly distinct. Comple
 receipt loss fails before any replacement call, while full source/environment/
 verification-input checks still apply before a completed result can be returned.
 
-These are bounded preparation/check/backend-review results, including offline
-faults and default-path compatibility tests. The frontend browser continuation,
-review-refusal recovery, acceptance, Git handoff and adoption into the original
-delivery journal remain downstream obligations. Automatic continuation is not
-enabled by these results alone; native provider qualification and human approval
-requirements remain.
+Same-source private candidate acceptance now derives its two gates from those
+exact completed checks and independent review. A frozen original input binds the
+full candidate beforeimage, metadata and evidence. Ordinary gate and acceptance
+callbacks publish each candidate/producer pair in one transaction, rechecking
+source, authority and cumulative budgets. Canonical artifact references and full
+candidate postimages reject coherent substitute gates or metadata. The immutable
+final baseline also forbids direct gate/accept calls without this owner/publisher.
+
+Recovery after the first gate consumes its original producer and completes only
+the remaining steps. Completed acceptance is read-only; preparation recognizes
+only this exact owned acceptance afterimage while retaining all current-input
+checks. No author lease, implementation round, Git commit or global delivery
+consumer is published by this private acceptance.
+
+These are bounded backend preparation/check/review/private-acceptance results,
+including offline faults and default-path compatibility tests. The frontend
+browser continuation, review-refusal recovery, fixed private Git commit/handoff
+and adoption into the original delivery journal remain downstream obligations.
+Automatic continuation is not enabled by these results alone; native provider
+qualification and human approval requirements remain.

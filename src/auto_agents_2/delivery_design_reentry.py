@@ -30,6 +30,7 @@ _final_creation = ContextVar("delivery_design_final_creation", default=None)
 _final_preparation = ContextVar("delivery_design_final_preparation", default=None)
 _final_checks_guard = ContextVar("delivery_design_final_checks_guard", default=None)
 _final_review_dispatch = ContextVar("delivery_design_final_review_dispatch", default=None)
+_final_acceptance = ContextVar("delivery_design_final_acceptance", default=None)
 KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype", "prototype_approval",
         "design", "candidate/design", "design/review-receipt", "authority/accepted/design",
         "plan", "plan_revision/current", "authority/accepted/plan", "evidence_admission/active",
@@ -1965,10 +1966,15 @@ class DeliveryDesignReentry:
     def final_review_materials(self, db, rid, key):
         """Use the normal final review's source, design and verification materials."""
         from .preview_evidence import PreviewEvidence
+        from .profiles import ProjectProfile
         values = self.require_final_checks(db, rid, key)
         _, pending, ref, environment, plan, commands, checks, production, result = values
         if not result["passed"]:
             raise StateConflict("Failed final checks cannot authorize an independent acceptance review")
+        if (ProjectProfile.detect(Path(ref.source), self.engine.config.load().project_profile).has_frontend
+                and not pending["request"]["specification"].get("frontend")):
+            from .engine import Replan
+            raise Replan("clarify", "Implementation introduced a frontend without a prototype and browser verification contract")
         if pending["request"]["specification"].get("frontend"):
             raise StateConflict("Final continuation still requires its separately bound browser observation")
         context = {**pending["request"], "verification_contract": self.engine._verification_contract(commands),
@@ -2094,6 +2100,178 @@ class DeliveryDesignReentry:
                     raise StateConflict("Final review evidence changed before its completed publication")
                 self.store._put(db, rid, operation, result)
         return result
+
+    def require_final_review_result(self, db, rid, key):
+        """Full current-input consumption for gates, never just the saved verdict."""
+        from .candidate_workspace import source_identity_scope
+        result = self.require_final_review_receipt(rid, key, db=db)
+        ref, context, checked = self.final_review_materials(db, rid, key)
+        operation, access = key + "/final-review", self.engine._final_review_access(ref)
+        data = self.candidates.record(ref)
+        with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            request, schema = self.engine._prepare_invocation_context("verify", context, ReviewResult,
+                Path(ref.source), rid, operation, access)
+            value = {"version": 1, "candidate": ref.model_dump(), "checks": checked,
+                "operation": operation, "access": access.model_dump(), "request": request,
+                "history": self.store.checkpoint_get_db(db, rid, operation + "/history")}
+            self.require_publication_artifact(result["input"], value)
+            invocation = self.invocation_receipt(rid, "verify", operation, ref, access, request, schema)
+            if (invocation != result["invocation"] or self.engine.authority.receipt(rid, result["review"]) != result["authority"]
+                    or self.invocation_transport(rid, operation, invocation,
+                        stage="verify", request=request, schema=schema, workspace=Path(ref.source)) != result["transport"]):
+                raise StateConflict("Final acceptance lost its original full independent review")
+        return ref, result
+
+    def final_acceptance_state(self, db, rid, key, pointer):
+        """Derive only actual owned gate/acceptance postimages from frozen input."""
+        ref, reviewed = self.require_final_review_result(db, rid, key)
+        actual = self.final_acceptance_projection(db, rid, key, pointer)
+        if actual[0] != ref or actual[1]["review"] != reviewed:
+            raise StateConflict("Final acceptance projection changed its fully verified review")
+        return actual
+
+    def final_acceptance_projection(self, db, rid, key, pointer):
+        """Exact own afterimage only; callers still require full current inputs."""
+        name = key + "/final-acceptance"
+        value = self.require_publication_artifact(pointer)
+        ref = CandidateRef.model_validate(value["candidate"])
+        reviewed = self.require_final_review_receipt(rid, key, db=db)
+        pending = self.store.checkpoint_get_db(db, rid, key + "/final-preparation")
+        if (self.store.checkpoint_get_db(db, rid, name + "/input") != pointer
+                or value.get("version") != 1 or value["candidate"] != ref.model_dump()
+                or value["review"] != reviewed or not reviewed["review"]["approved"]
+                or value["metadata"] != pending["metadata"] or value["before"]["ref"] != ref.model_dump()
+                or value["before"]["spec"] != pending["spec"]):
+            raise StateConflict("Final acceptance changed its original metadata, source, review or input")
+        bodies = {"formal_checks": {"binding": reviewed["checks"]["execution"], "checks": reviewed["checks"]["checks"], "owner": key},
+                  "final_review": {**reviewed["invocation"], "owner": key}}
+        expected = deepcopy(value["before"])
+        if (expected.get("acceptance") or expected.get("commit")
+                or {"formal_checks", "final_review"} & expected.get("gates", {}).keys()):
+            raise StateConflict("Final acceptance cannot adopt gates predating its original reservation")
+        for gate in ("formal_checks", "final_review"):
+            kind = "candidate_formal_checks" if gate == "formal_checks" else "candidate_final_review"
+            if value["evidence"][gate] != self.artifacts.reference(bodies[gate], kind):
+                raise StateConflict("Final gate evidence differs from its exact original producer identity")
+            self.require_publication_artifact(value["evidence"][gate], bodies[gate])
+            published = self.store.checkpoint_get_db(db, rid, name + "/gates/" + gate)
+            if published is None:
+                if gate == "formal_checks" and self.store.checkpoint_get_db(db, rid, name + "/gates/final_review") is not None:
+                    raise StateConflict("Final gate publication lost its original preceding checks gate")
+                continue
+            body = {"version": 1, "candidate": ref.id, "seal": ref.seal, "kind": gate, "passed": True,
+                "evidence": [value["evidence"][gate]], "spec_hash": digest(expected["spec"])}
+            if published != {"version": 1, "input": pointer, "gate": published.get("gate")}:
+                raise StateConflict("Final gate producer changed its exact owner/input")
+            self.require_publication_artifact(published["gate"], body)
+            if published["gate"] != self.artifacts.reference(body, "candidate_gate"):
+                raise StateConflict("Final gate receipt differs from its fixed producer output")
+            expected.setdefault("gate_history", []).append(published["gate"])
+            expected["gates"] = {**expected.get("gates", {}), gate: published["gate"]}
+        completed = self.store.checkpoint_get_db(db, rid, name)
+        if completed is not None:
+            if not all(self.store.checkpoint_get_db(db, rid, name + "/gates/" + gate)
+                       for gate in ("formal_checks", "final_review")):
+                raise StateConflict("Completed final acceptance lost an original gate producer")
+            if completed != {"version": 1, "input": pointer, "candidate": ref.model_dump(), "acceptance": completed.get("acceptance")}:
+                raise StateConflict("Final acceptance consumer changed its exact original input")
+            receipt = self.require_publication_artifact(completed["acceptance"])
+            metadata = self.artifacts.reference(value["metadata"], "accepted_candidate_metadata")
+            if (receipt != {"version": 1, "candidate": ref.id, "seal": ref.seal, "spec_hash": digest(expected["spec"]),
+                    "metadata": metadata, "gates": expected["gates"], "contracts": expected["spec"]["contracts"]}
+                    or completed["acceptance"] != self.artifacts.reference(receipt, "candidate_acceptance")
+                    or self.require_publication_artifact(metadata) != value["metadata"]):
+                raise StateConflict("Final acceptance receipt changed its original metadata/contracts/gates")
+            expected.update(status="ACCEPTED", acceptance=completed["acceptance"])
+        if self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != expected:
+            raise StateConflict("Final candidate changed outside its exact gate/acceptance postimages")
+        return ref, value, expected, completed
+
+    async def accept_final_candidate(self, rid, key):
+        """Publish normal gates and one same-source acceptance, without Git."""
+        reviewed = await self.review_final_candidate(rid, key)
+        if not reviewed["review"]["approved"]:
+            raise StateConflict("Rejected final review cannot accept the retained candidate")
+        name, ref = key + "/final-acceptance", CandidateRef.model_validate(reviewed["candidate"])
+        pointer = self.store.get(rid, name + "/input")
+        if pointer is None:
+            before = self.candidates.record(ref)
+            metadata = self.store.get(rid, key + "/final-preparation")["metadata"]
+            evidence = {"formal_checks": self.artifacts.put({"binding": reviewed["checks"]["execution"],
+                "checks": reviewed["checks"]["checks"], "owner": key}, "candidate_formal_checks"),
+                "final_review": self.artifacts.put({**reviewed["invocation"], "owner": key}, "candidate_final_review")}
+            value = {"version": 1, "candidate": ref.model_dump(), "before": before,
+                "metadata": metadata, "review": reviewed, "evidence": evidence}
+            pointer = self.artifacts.put(value, "delivery_final_acceptance_input")
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if (self.require_final_review_result(db, rid, key) != (ref, reviewed)
+                        or self.store.checkpoint_get_db(db, rid, name + "/input") is not None
+                        or self.store.checkpoint_get_db(db, rid, key + "/final-preparation")["metadata"] != metadata
+                        or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != before):
+                    raise StateConflict("Final acceptance changed before its original reservation")
+                self.require_publication_artifact(pointer, value)
+                self.require_publication_artifact(evidence["formal_checks"], {"binding": reviewed["checks"]["execution"],
+                    "checks": reviewed["checks"]["checks"], "owner": key})
+                self.require_publication_artifact(evidence["final_review"], {**reviewed["invocation"], "owner": key})
+                if (evidence["formal_checks"] != self.artifacts.reference({"binding": reviewed["checks"]["execution"],
+                        "checks": reviewed["checks"]["checks"], "owner": key}, "candidate_formal_checks")
+                        or evidence["final_review"] != self.artifacts.reference({**reviewed["invocation"], "owner": key}, "candidate_final_review")):
+                    raise StateConflict("Final acceptance evidence changed its fixed producer identity")
+                if before.get("acceptance") or before.get("commit") or {"formal_checks", "final_review"} & before.get("gates", {}).keys():
+                    raise StateConflict("Unowned final gates cannot become an acceptance input")
+                self.store._put(db, rid, name + "/input", pointer)
+        token = _final_acceptance.set((self, rid, key, pointer))
+        try:
+            for gate in ("formal_checks", "final_review"):
+                with authority_read_snapshot(self.store) as db:
+                    _, value, before, completed = self.final_acceptance_state(db, rid, key, pointer)
+                    known = self.store.checkpoint_get_db(db, rid, name + "/gates/" + gate)
+                if completed is not None:
+                    return completed
+                if known is not None:
+                    continue
+                def publish_gate(candidate, after, receipt, selected=gate, previous=before):
+                    with self.store.connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        _, original, expected, _ = self.final_acceptance_state(db, rid, key, pointer)
+                        wanted = deepcopy(previous)
+                        wanted.setdefault("gate_history", []).append(receipt)
+                        wanted["gates"] = {**wanted.get("gates", {}), selected: receipt}
+                        body = {"version": 1, "candidate": ref.id, "seal": ref.seal, "kind": selected, "passed": True,
+                            "evidence": [original["evidence"][selected]], "spec_hash": digest(previous["spec"])}
+                        if (candidate != ref or expected != previous or after != wanted
+                                or self.store.checkpoint_get_db(db, rid, name + "/gates/" + selected) is not None):
+                            raise StateConflict("Final gate changed before its exact publication")
+                        self.require_publication_artifact(receipt, body)
+                        if receipt != self.artifacts.reference(body, "candidate_gate"):
+                            raise StateConflict("Final gate publication changed its fixed receipt identity")
+                        self.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+                        self.store._put(db, rid, name + "/gates/" + selected, {"version": 1, "input": pointer, "gate": receipt})
+                self.candidates.retain_gate(ref, gate, [value["evidence"][gate]], passed=True, publication=publish_gate)
+            with authority_read_snapshot(self.store) as db:
+                _, value, before, _ = self.final_acceptance_state(db, rid, key, pointer)
+            def publish_acceptance(candidate, after, receipt):
+                with self.store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    _, original, expected, _ = self.final_acceptance_state(db, rid, key, pointer)
+                    wanted = {**before, "status": "ACCEPTED", "acceptance": receipt}
+                    body = self.require_publication_artifact(receipt)
+                    metadata = self.artifacts.reference(original["metadata"], "accepted_candidate_metadata")
+                    if (candidate != ref or expected != before or after != wanted
+                            or body != {"version": 1, "candidate": ref.id, "seal": ref.seal, "spec_hash": digest(before["spec"]),
+                                "metadata": metadata, "gates": before["gates"], "contracts": before["spec"]["contracts"]}
+                            or receipt != self.artifacts.reference(body, "candidate_acceptance")
+                            or self.require_publication_artifact(body["metadata"]) != original["metadata"]):
+                        raise StateConflict("Final acceptance changed before its exact publication")
+                    self.store._put(db, rid, "workspace-candidate/" + ref.id, after)
+                    self.store._put(db, rid, name, {"version": 1, "input": pointer,
+                        "candidate": ref.model_dump(), "acceptance": receipt})
+            self.candidates.accept(ref, value["metadata"], publication=publish_acceptance)
+            with authority_read_snapshot(self.store) as db:
+                return self.final_acceptance_state(db, rid, key, pointer)[-1]
+        finally:
+            _final_acceptance.reset(token)
 
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors
@@ -3411,7 +3589,10 @@ class FinalPreparation(CandidateFinal):
             data = self.candidates.record(ref)
             require_final_source(self.candidates, ref, data)
             if data.get("acceptance"):
-                raise StateConflict("Environment preparation cannot consume a later acceptance without its own producer")
+                pointer = self.store.checkpoint_get_db(db, self.rid, self.owner + "/final-acceptance/input")
+                actual, _, expected, completed = self.service.final_acceptance_projection(db, self.rid, self.owner, pointer)
+                if actual != ref or expected != data or completed is None:
+                    raise StateConflict("Environment preparation cannot consume an unproven acceptance afterimage")
             self.require_statics(db, pending, ref)
             if (self.store.checkpoint_get_db(db, self.rid, self.key + "/protection/" + ref.seal["hash"]) is not None
                     or data.get("protection_observation") or data.get("gates", {}).get("protection")):
@@ -4018,6 +4199,33 @@ def require_task_inspection_dispatch(stage=None, work=None, rid=None, operation=
         if (str(work) != ref.source or operation != expected or saved.get("phase") != "tested"
                 or access != WorkspaceAccess(mode="read_only", purpose="implementation_review", candidate=ref, input_seal=ref.seal)):
             raise StateConflict("Task inspection review lost its exact readonly operation/source/access")
+
+
+def require_final_acceptance_owner(candidates, ref, *, publication, gate=None):
+    """An immutable readonly final type cannot use an unowned gate/accept path."""
+    baseline = candidates.artifacts.json(ref.baseline)
+    key = baseline.get("contracts", {}).get("delivery_final_reentry")
+    if not key:
+        return
+    selected = _final_acceptance.get()
+    if selected is None or publication is None:
+        raise StateConflict("Readonly final gates/acceptance require their original owner publication guard")
+    service, rid, owner, pointer = selected
+    if service.store.root != candidates.store.root or rid != ref.run or owner != key:
+        raise StateConflict("Final gate/acceptance belongs to another owner/source")
+    with authority_read_snapshot(candidates.store) as db:
+        actual, _, _, completed = service.final_acceptance_state(db, rid, key, pointer)
+        prefix = key + "/final-acceptance/gates/"
+        if actual != ref or completed is not None:
+            raise StateConflict("Completed final acceptance is consumed read-only, never repeated")
+        if gate is not None:
+            if (gate not in {"formal_checks", "final_review"}
+                    or candidates.store.checkpoint_get_db(db, rid, prefix + gate) is not None
+                    or gate == "final_review" and candidates.store.checkpoint_get_db(db, rid, prefix + "formal_checks") is None):
+                raise StateConflict("Final gate cannot replace or skip its exact original predecessor")
+        elif any(candidates.store.checkpoint_get_db(db, rid, prefix + name) is None
+                 for name in ("formal_checks", "final_review")):
+            raise StateConflict("Final acceptance requires both original gate producers")
 
 
 def task_phase_record(engine, rid, task, saved, phase):

@@ -244,3 +244,29 @@ def test_retained_task_command_preparation_fault_cannot_write_under_reader_trans
         with pytest.raises(StateConflict, match="command preparation changed"):
             retained_commands(task, tmp_path, plan)
         assert workflow.store.checkpoint_rows_db(db, rid, iterate_all=True) == before
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_final_review_preserves_normal_frontend_clarification_and_browser_gate(tmp_path, monkeypatch, declared):
+    import json
+
+    from auto_agents_2.engine import Replan
+    from auto_agents_2.profiles import ProjectProfile
+    workflow, rid, _, _ = history_fixture(tmp_path)
+    (tmp_path / "package.json").write_text(json.dumps({"dependencies": {"react": "EXAMPLE_VERSION"}}))
+    assert ProjectProfile.detect(tmp_path, workflow.config.load().project_profile).has_frontend
+    owner, key = DeliveryDesignReentry(workflow), "delivery/design-reentry/frontend-classification-fixture"
+    pending = {"request": {"specification": {"frontend": declared}}}
+    ref = SimpleNamespace(source=str(tmp_path))
+    monkeypatch.setattr(owner, "require_final_checks", lambda *args: (None, pending, ref, None, None, None, None, None, {"passed": True}))
+    with workflow.store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if declared:
+            with pytest.raises(StateConflict, match="browser observation"):
+                owner.final_review_materials(db, rid, key)
+        else:
+            with pytest.raises(Replan) as caught:
+                owner.final_review_materials(db, rid, key)
+            assert caught.value.stage == "clarify"
+        assert workflow.store.checkpoint_get_db(db, rid, key + "/final-review/input") is None
+        assert workflow.store.checkpoint_get_db(db, rid, key + "/final-acceptance/input") is None
