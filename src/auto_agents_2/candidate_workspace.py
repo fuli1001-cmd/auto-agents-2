@@ -1187,7 +1187,8 @@ class CandidateWorkspace:
 
     def authorize_execution(self, ref, *, publication=None):
         """A protection receipt authorizes execution only, never acceptance."""
-        if self.artifacts.json(ref.baseline).get("contracts", {}).get("delivery_plan_reentry") and publication is None:
+        if ({"delivery_plan_reentry", "delivery_final_reentry"} & self.artifacts.json(ref.baseline).get("contracts", {}).keys()
+                and publication is None):
             raise StateConflict("Design-impact plan execution requires its original precheck publication guard")
         data = self.record(ref)
         if data["status"] not in {"PRECHECKED", "EXECUTION_AUTHORIZED"}:

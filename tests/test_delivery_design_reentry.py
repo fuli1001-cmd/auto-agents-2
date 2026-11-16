@@ -4564,6 +4564,269 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                 assert data["baseline"]["commit"] == frozen["scene"]["head"]
                 assert not candidates.verify_seal(ref, ref.seal).author_delta
                 candidates.require_initialization_observation(ref, data)
+                if "_environment" in final_input_drift:
+                    prepare_environment = workflow._candidate_environment
+                    environments = []
+                    original_completed = []
+                    if final_input_drift.endswith("_static_reserved"):
+                        write = workflow.store._put
+                        static_cut = []
+                        def before_native_journal(db, run, slot, value):
+                            if slot.startswith("candidate-static/") and value.get("generator") == "agent_instructions" and value.get("status") == "completed":
+                                static_cut.append((slot, copy.deepcopy(value)))
+                                raise asyncio.CancelledError("Real derivation finished before native completed journal and own consumer")
+                            return write(db, run, slot, value)
+                        monkeypatch.setattr(workflow.store, "_put", before_native_journal)
+                    protected = "_protection" in final_input_drift
+                    protection_results = []
+                    if protected:
+                        renderer = workflow._agent_instruction_text
+                        monkeypatch.setattr(workflow, "_agent_instruction_text",
+                            lambda work, plan: renderer(work, plan) + "\n<!-- bounded final protection fixture -->\n")
+                        observe = workflow.authoring.protection_observation
+                        async def actual_protection(candidate, request, **kwargs):
+                            result = await observe(candidate, request, **kwargs)
+                            protection_results.append((candidate, result))
+                            if final_input_drift.endswith("_protection_drift"):
+                                workflow.store.update(rid, replans=47)
+                            elif final_input_drift.endswith("_protection_candidate"):
+                                changed = candidates.record(candidate)
+                                changed["execution_gate"] = workflow.artifacts.put({"fixture": "Preserve concurrent candidate control"},
+                                    "candidate_control_fixture")
+                                workflow.store.checkpoint(rid, "workspace-candidate/" + candidate.id, changed)
+                            return result
+                        monkeypatch.setattr(workflow.authoring, "protection_observation", actual_protection)
+                    if final_input_drift.endswith("_protection_missing_invocation"):
+                        authorize = candidates.authorize_execution
+                        cuts = []
+                        def gate_before_authorization(candidate, *, publication=None):
+                            current = candidates.record(candidate)
+                            assert current.get("gates", {}).get("protection") and not current.get("execution_gate")
+                            cuts.append(candidate)
+                            raise asyncio.CancelledError("Protection gate committed before execution authorization")
+                        monkeypatch.setattr(candidates, "authorize_execution", gate_before_authorization)
+                    if final_input_drift.endswith("_pending_drift"):
+                        from auto_agents_2.delivery_design_reentry import FinalPreparation
+                        save = FinalPreparation.save_pending
+                        raced = []
+                        def before_pending_cas(preparer, run, proposed, **kwargs):
+                            if not raced:
+                                changed = workflow.store.get(rid, preparer.key)
+                                changed["static"] = {"concurrent": {"marker": "Preserve concurrent consumer"}}
+                                workflow.store.checkpoint(rid, preparer.key, changed)
+                                raced.append((preparer.key, changed))
+                            return save(preparer, run, proposed, **kwargs)
+                        monkeypatch.setattr(FinalPreparation, "save_pending", before_pending_cas)
+                    async def actual_environment(candidate, *args, **kwargs):
+                        assert candidate.id == ref.id and candidate.source == ref.source
+                        assert kwargs.get("require_current") and kwargs.get("completion_out") == {}
+                        environments.append(candidate)
+                        result = await prepare_environment(candidate, *args, **kwargs)
+                        if "_environment_published_" in final_input_drift:
+                            assert workflow.store.get(rid, key + "/final-preparation/environment")
+                            assert workflow.store.get(rid, "candidate-environment/" + candidate.id)["status"] == "completed"
+                            raise asyncio.CancelledError("Engine completed+owner producer committed; adapter has not consumed result")
+                        if final_input_drift.endswith("_environment_return"):
+                            name = "candidate-environment/" + candidate.id
+                            changed = workflow.store.get(rid, name)
+                            producer = workflow.store.get(rid, key + "/final-preparation/environment")
+                            assert producer
+                            original_completed.append((producer, workflow.artifacts.json(producer), copy.deepcopy(changed)))
+                            changed["plan_hash"] = "Preserve return-boundary replacement"
+                            workflow.store.checkpoint(rid, name, changed)
+                        return result
+                    async def no_final_checks(*args, **kwargs):
+                        pytest.fail("This slice must not run final checks or acceptance")
+                    monkeypatch.setattr(workflow, "_candidate_environment", actual_environment)
+                    monkeypatch.setattr(workflow, "_checks", no_final_checks)
+                    if final_input_drift.endswith("_static_reserved"):
+                        with pytest.raises(asyncio.CancelledError):
+                            await owner.prepare_final_environment(rid, key)
+                        monkeypatch.setattr(workflow.store, "_put", write)
+                        assert len(static_cut) == 1 and not environments
+                        native_key, finished = static_cut[0]
+                        reserved_journal = workflow.store.get(rid, native_key)
+                        assert reserved_journal["status"] == "reserved"
+                        assert workflow.store.get(rid, key + "/final-preparation/static/agent_instructions/completed") is None
+                        derive = candidates.derive_text
+                        def no_repeat_finished(source, **kwargs):
+                            if kwargs["generator"] == "agent_instructions":
+                                pytest.fail("Unique completed original AGENTS derivation must be consumed read-only")
+                            return derive(source, **kwargs)
+                        monkeypatch.setattr(candidates, "derive_text", no_repeat_finished)
+                        monkeypatch.setattr(workflow, "_agent_instruction_text", lambda *args: pytest.fail("Frozen original static text must not render again"))
+                    if final_input_drift.endswith("_protection_missing_invocation"):
+                        with pytest.raises(asyncio.CancelledError):
+                            await owner.prepare_final_environment(rid, key)
+                        assert len(cuts) == 1 and protection_results and not environments
+                        stopped = cuts[0]
+                        before_candidate = candidates.record(stopped)
+                        before_consumer = workflow.store.get(rid, key + "/final-preparation")
+                        protection = workflow.artifacts.json(before_candidate["gates"]["protection"])
+                        operation = protection["operation"]
+                        workflow.store.checkpoint(rid, "invocation/" + operation, None)
+                        async def no_reviewer(*args, **kwargs):
+                            pytest.fail("A committed protection producer must not reissue missing invocation")
+                        monkeypatch.setattr(workflow.agent, "invoke", no_reviewer)
+                        monkeypatch.setattr(candidates, "authorize_execution", authorize)
+                        with pytest.raises(StateConflict):
+                            await owner.prepare_final_environment(rid, key)
+                        assert candidates.record(stopped) == before_candidate
+                        assert workflow.store.get(rid, key + "/final-preparation") == before_consumer
+                        assert workflow.store.get(rid, "invocation/" + operation) is None
+                        assert not environments and workflow.store.task_origin_state(rid) == before_budget
+                        raise asyncio.CancelledError("Missing committed protection invocation refused without reviewer replay")
+                    if final_input_drift.endswith(("_protection_drift", "_pending_drift", "_protection_candidate")):
+                        with pytest.raises(StateConflict):
+                            await owner.prepare_final_environment(rid, key)
+                        assert not environments
+                        if protected:
+                            assert protection_results and protection_results[0][1][1]["approved"] is True
+                            rejected_ref = protection_results[0][0]
+                            actual = candidates.record(rejected_ref)
+                            assert not actual.get("gates", {}).get("protection")
+                            assert workflow.store.get(rid, key + "/final-preparation/protection/" + rejected_ref.seal["hash"]) is None
+                            if final_input_drift.endswith("_protection_candidate"):
+                                assert workflow.artifacts.json(actual["execution_gate"]) == {"fixture": "Preserve concurrent candidate control"}
+                            else:
+                                assert not actual.get("execution_gate") and workflow.store.run(rid)["data"]["replans"] == 47
+                        else:
+                            assert len(raced) == 1 and workflow.store.get(rid, raced[0][0]) == raced[0][1]
+                            assert candidates.record(ref)["ref"] == ref.model_dump()
+                        assert workflow.store.task_origin_state(rid) == before_budget
+                        raise asyncio.CancelledError("Final protection/pending CAS refused actual drift before environment")
+                    if "_environment_published_" in final_input_drift:
+                        with pytest.raises(asyncio.CancelledError):
+                            await owner.prepare_final_environment(rid, key)
+                        assert len(environments) == 1
+                        before_pending = workflow.store.get(rid, key + "/final-preparation")
+                        assert before_pending.get("environment_completion") is None
+                        before_environment = workflow.store.get(rid, "candidate-environment/" + ref.id)
+                        async def no_environment_reexecution(*args, **kwargs):
+                            pytest.fail("The original completed environment must be reconciled read-only")
+                        monkeypatch.setattr(workflow, "_candidate_environment", no_environment_reexecution)
+                        if final_input_drift.endswith("_tamper"):
+                            changed = copy.deepcopy(before_environment)
+                            changed["environment"]["resolution"] = workflow.artifacts.put({
+                                "version": 1, "environment_hash": before_environment["environment"]["fingerprint"],
+                                "fixture": "SYNTHETIC_REPLACEMENT_RESOLUTION"}, "environment_resolution")
+                            assert {**changed["environment"], "resolution": before_environment["environment"]["resolution"]} == before_environment["environment"]
+                            workflow.store.checkpoint(rid, "candidate-environment/" + ref.id, changed)
+                            frozen_calls = list(calls)
+                            with pytest.raises(StateConflict):
+                                await owner.prepare_final_environment(rid, key)
+                            assert workflow.store.get(rid, "candidate-environment/" + ref.id) == changed
+                            assert workflow.store.get(rid, key + "/final-preparation") == before_pending
+                            assert calls == frozen_calls and workflow.store.task_origin_state(rid) == before_budget
+                            raise asyncio.CancelledError("Resolution-only replacement refused against original atomic publication")
+                    if final_input_drift.endswith("_environment_return"):
+                        with pytest.raises(StateConflict):
+                            await owner.prepare_final_environment(rid, key)
+                        assert len(environments) == 1
+                        assert workflow.store.get(rid, "candidate-environment/" + ref.id)["plan_hash"] == "Preserve return-boundary replacement"
+                        assert len(original_completed) == 1
+                        producer, proof, completed = original_completed[0]
+                        assert workflow.store.get(rid, key + "/final-preparation/environment") == producer
+                        assert workflow.artifacts.json(producer) == proof and proof["completion"] == completed
+                        assert completed["plan_hash"] == digest(plan.model_dump())
+                        assert workflow.store.get(rid, key + "/final-preparation").get("environment_completion") is None
+                        assert workflow.store.task_origin_state(rid) == before_budget
+                        raise asyncio.CancelledError("Actual environment receipt replacement refused before consumer publication")
+                    pending, current, environment = await owner.prepare_final_environment(rid, key)
+                    assert len(environments) == 1 and current.id == ref.id and current.source == ref.source
+                    assert current.directory_identity == ref.directory_identity
+                    assert pending["environment_completion"] == workflow.store.get(rid, "candidate-environment/" + ref.id)
+                    assert pending["environment_completion"]["status"] == "completed"
+                    assert pending["environment_completion"]["plan_hash"] == digest(plan.model_dump())
+                    # The standard offline workflow fixture explicitly leaves
+                    # native package inventory unrecorded (with_resolution is a
+                    # no-op). Assert the complete actual envelope, not invented
+                    # package evidence or live environment qualification.
+                    assert pending["environment_completion"]["environment"]["resolution"] == environment.resolution
+                    assert pending["request"]["design_review"]["status"] == "approved"
+                    assert set(pending["static"]) >= {"agent_instructions", "runtime_instructions"}
+                    ready = candidates.record(current)
+                    assert not ready.get("writer") and not ready.get("acceptance") and not ready.get("commit")
+                    assert not ({"formal_checks", "final_review"} & ready.get("gates", {}).keys())
+                    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+                    assert calls.count(("implement", False)) == before_calls.count(("implement", False))
+                    assert workflow.store.task_origin_state(rid) == before_budget
+                    if final_input_drift.endswith("_static_reserved"):
+                        assert workflow.store.get(rid, native_key) == reserved_journal
+                        completed = workflow.store.get(rid, key + "/final-preparation/static/agent_instructions/completed")
+                        assert completed["receipt"] == finished["receipt"]
+                        assert pending["static"]["agent_instructions"]["receipt"] == finished["receipt"]
+                    elif "_static_" in final_input_drift:
+                        name = key + "/final-preparation"
+                        bad_pending = workflow.store.get(rid, name)
+                        initial_step = workflow.store.get(rid, name + "/static/agent_instructions/input")
+                        native_key = "candidate-static/" + digest([current.id, initial_step["candidate"]["seal"], "agent_instructions", "1", "AGENTS.md"])
+                        bad_ref = current
+                        if final_input_drift.endswith("_static_consumer"):
+                            bad_pending.pop("static")
+                            workflow.store.checkpoint(rid, name, bad_pending)
+                        elif final_input_drift.endswith(("_static_journal_missing", "_static_journal_tamper")):
+                            native_bad = workflow.store.get(rid, native_key)
+                            native_bad = None if final_input_drift.endswith("missing") else {**native_bad, "path": "Preserve substituted native journal"}
+                            workflow.store.checkpoint(rid, native_key, native_bad)
+                        elif final_input_drift.endswith("_static_duplicate"):
+                            bad_ref, extra_receipt = candidates.derive_text(current, generator="agent_instructions", version="1", path="AGENTS.md",
+                                text=Path(current.source, "AGENTS.md").read_text())
+                            assert extra_receipt != pending["static"]["agent_instructions"]["receipt"]
+                        before_candidate = candidates.record(bad_ref)
+                        frozen_calls = list(calls)
+                        def no_render_or_derive(*args, **kwargs):
+                            pytest.fail("Completed fixed static evidence cannot authorize rendering or derivation again")
+                        async def no_static_replay(*args, **kwargs):
+                            pytest.fail("Completed static corruption cannot dispatch a model/environment")
+                        monkeypatch.setattr(candidates, "derive_text", no_render_or_derive)
+                        monkeypatch.setattr(workflow, "_agent_instruction_text", no_render_or_derive)
+                        monkeypatch.setattr(workflow, "_runtime_instruction_text", no_render_or_derive)
+                        monkeypatch.setattr(workflow.agent, "invoke", no_static_replay)
+                        monkeypatch.setattr(workflow, "_candidate_environment", no_static_replay)
+                        with pytest.raises(StateConflict, match="unique original receipt" if final_input_drift.endswith("duplicate") else None):
+                            await owner.prepare_final_environment(rid, key)
+                        assert workflow.store.get(rid, name) == bad_pending and calls == frozen_calls
+                        assert candidates.record(bad_ref) == before_candidate
+                        assert workflow.store.task_origin_state(rid) == before_budget
+                        if "_static_journal_" in final_input_drift:
+                            assert workflow.store.get(rid, native_key) == native_bad
+                        raise asyncio.CancelledError("Original fixed static proof loss/duplication refused without rerender/rederive")
+                    if protected:
+                        assert protection_results and all(result[1]["approved"] for _, result in protection_results)
+                        assert ready.get("execution_gate") and ready["gates"].get("protection")
+                        if final_input_drift.endswith("_protection_missing_artifact"):
+                            protection = workflow.artifacts.json(ready["gates"]["protection"])
+                            pointer = protection["invocation"]["artifact"]
+                            path = workflow.artifacts.root / pointer["hash"][:2] / pointer["hash"]
+                            path.unlink()
+                            snapshot = workflow.store.get(rid, key + "/final-preparation")
+                            frozen_calls = list(calls)
+                            async def no_cached_reviewer(*args, **kwargs):
+                                pytest.fail("Completed final protection loss cannot replay a reviewer")
+                            monkeypatch.setattr(workflow.agent, "invoke", no_cached_reviewer)
+                            with pytest.raises(StateConflict):
+                                await owner.prepare_final_environment(rid, key)
+                            assert not path.exists() and calls == frozen_calls and len(environments) == 1
+                            assert workflow.store.get(rid, key + "/final-preparation") == snapshot
+                    if final_input_drift.endswith("_environment_cache"):
+                        name = key + "/final-preparation"
+                        changed = workflow.store.get(rid, name)
+                        changed["environment_completion"]["plan_hash"] = "Preserve coherent cached replacement"
+                        env_name = "candidate-environment/" + current.id
+                        changed_env = workflow.store.get(rid, env_name)
+                        changed_env["plan_hash"] = "Preserve coherent cached replacement"
+                        producer = workflow.store.get(rid, name + "/environment")
+                        assert producer
+                        workflow.store.checkpoints(rid, {name: changed, env_name: changed_env})
+                        frozen_calls = list(calls)
+                        with pytest.raises(StateConflict):
+                            await owner.prepare_final_environment(rid, key)
+                        assert len(environments) == 1 and calls == frozen_calls
+                        assert workflow.store.get(rid, name) == changed and workflow.store.get(rid, env_name) == changed_env
+                        assert workflow.store.get(rid, name + "/environment") == producer
+                        assert workflow.store.task_origin_state(rid) == before_budget
+                    raise asyncio.CancelledError("Actual normal final statics/environment ready; final checks/adoption remain pending")
                 if "completed_" in final_input_drift:
                     producer_key = key + "/final/initialization"
                     if final_input_drift.endswith("candidate"):
@@ -4604,6 +4867,36 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
 async def test_final_continuation_creation_cut_resumes_same_readonly_source_without_new_writer(tmp_path, monkeypatch):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart")
+
+
+async def test_final_continuation_runs_normal_static_and_environment_path_without_new_author(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment")
+
+
+@pytest.mark.parametrize("boundary", ["cache", "return"])
+async def test_final_environment_consumes_original_completed_plan_envelope_without_reexecution(tmp_path, monkeypatch, boundary):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_" + boundary)
+
+
+@pytest.mark.parametrize("outcome", ["resume", "tamper"])
+async def test_final_environment_completed_publication_before_adapter_is_bound_and_resumable(tmp_path, monkeypatch, outcome):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_published_" + outcome)
+
+
+@pytest.mark.parametrize("boundary", ["normal", "protection_drift", "pending_drift", "protection_candidate", "protection_missing_invocation", "protection_missing_artifact"])
+async def test_final_preparation_protection_and_pending_publication_use_owner_cas(tmp_path, monkeypatch, boundary):
+    suffix = "protection" if boundary == "normal" else boundary
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_" + suffix)
+
+
+@pytest.mark.parametrize("case", ["reserved", "consumer", "journal_missing", "journal_tamper", "duplicate"])
+async def test_final_fixed_statics_consume_only_original_native_journal_and_unique_receipt(tmp_path, monkeypatch, case):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_static_" + case)
 
 
 @pytest.mark.parametrize("cut", ["after_start", "after_outputs"])

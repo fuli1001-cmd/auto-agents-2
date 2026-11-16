@@ -1775,7 +1775,32 @@ reproduction. Exact registered bytes and owner/kind are checked again at final
 publication. These record recoveries do not repeat candidate creation or external
 execution, and do not advance implementation budgets.
 
-This initializes a source only. Formal final environment preparation, checks,
-independent review, acceptance, Git handoff and adoption into the original delivery
-journal remain separate downstream obligations; the automatic continuation is
-not enabled by these initialization results.
+Normal final static/environment preparation now consumes this initialized source.
+The two fixed instruction steps freeze their original input refs and controller
+text. Their original candidate-static journals, unique completed derivations,
+output seals and consumer records must agree. A truly reserved journal may reuse
+its unique finished derivation read-only; lost or changed completed consumers do
+not authorize rendering or derivation again. Unrelated finite environment exports
+and Node/type generators keep their existing contracts.
+
+The actual environment-completed publication atomically retains its full original
+owner envelope. Recovery consumes that producer, including original plan/input
+seal, environment resolution and only proven later export derivations. A mutable
+completed row cannot certify itself after a restart. Completed-before-adapter
+recovery uses the same source without installation or generator replay.
+
+Protection classification is recomputed by the normal controller precheck and
+retained per seal. The complete candidate after request setup is frozen before
+the independent review await. Its exact beforeimage, actual invocation, authority
+and response artifact are checked in the gate-publication transaction; execution
+authorization has its own guarded transaction. Existing protection proof is also
+consumed before branch selection or cached continuation, so missing proof cannot
+trigger a replacement review. Preparation consumer writes compare their complete
+previous image in the publication transaction. No author lease or implementation
+round is added by these controller steps.
+
+These are bounded preparation results, including offline fault and default-path
+compatibility tests. Formal final checks, independent final review, acceptance,
+Git handoff and adoption into the original delivery journal remain separate
+downstream obligations. Automatic continuation is not enabled by preparation
+alone; native provider qualification and human approval requirements remain.

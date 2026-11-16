@@ -10,7 +10,7 @@ GENERATOR = "environment_lock_exports"
 VERSION = "1"
 FILES = {"aa2-pip.lock": "requirements.lock", "aa2-conda.lock": "conda-explicit.lock"}
 CONTRACT = digest({"version": VERSION, "generator": GENERATOR, "files": FILES})
-PURPOSES = {("readme", "documentation"), ("readme", "delivery_recheck"), ("implement", "delivery_repair"),
+PURPOSES = {("readme", "documentation"), ("readme", "delivery_recheck"), ("readme", "delivery_continuation"), ("implement", "delivery_repair"),
             ("implement", "final_task_repair"), ("implement", "final_task_recheck")}
 
 
@@ -18,6 +18,9 @@ def reserve(engine, ref, environment):
     """Freeze exact controller outputs, without granting an author any new path."""
     candidates = engine.authoring.candidates
     data = candidates.execution_state(ref)
+    if data["spec"]["purpose"] == "delivery_continuation":
+        from .delivery_design_reentry import require_final_export_source
+        require_final_export_source(candidates, ref, data, publish=True)
     if ((data["spec"]["stage"], data["spec"]["purpose"]) not in PURPOSES
             or data["spec"]["contracts"].get(GENERATOR) != CONTRACT):
         raise StateConflict("Candidate did not declare the finite environment export contract")
@@ -67,6 +70,9 @@ def output_proof(candidates, ref, data, generator, version, path):
         environment = proof["environment_completion"]["environment"]
         fingerprint = environment["fingerprint"]
         allowed = {"docs/aa2/environments/" + fingerprint + "/" + target for target in FILES.values()}
+        if data["spec"]["purpose"] == "delivery_continuation":
+            from .delivery_design_reentry import require_final_export_source
+            require_final_export_source(candidates, ref, data)
         if (proof.get("version") != 1 or proof.get("contract") != CONTRACT
                 or (data["spec"]["stage"], data["spec"]["purpose"]) not in PURPOSES
                 or data["spec"]["contracts"].get(GENERATOR) != CONTRACT or proof.get("spec_hash") != digest(data["spec"])

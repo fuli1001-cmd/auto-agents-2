@@ -474,16 +474,21 @@ class AuthoringService:
         if owned is None:
             data["protection_request"] = identity
             self.candidates._save(ref, data)
+        final_before = (deepcopy(self.candidates.record(ref)) if
+            self.candidates.artifacts.json(ref.baseline).get("contracts", {}).get("delivery_final_reentry") else None)
         receipt, record, response, rejection = await self.protection_observation(
             ref, request, recording_binding=recording_binding)
         data = self.candidates.record(ref)
-        previous = deepcopy(data)
+        if final_before is not None and data != final_before:
+            raise StateConflict("Final protection candidate controls changed during its independent review")
+        previous = final_before if final_before is not None else deepcopy(data)
         data["protection_observation"] = receipt
         if recording_binding is not None:
             data["recording_review"] = response.model_dump()
         if record["approved"]:
             data["gates"] = {**data.get("gates", {}), "protection": receipt}
-        if data["spec"]["contracts"].get("delivery_plan_reentry"):
+        if (data["spec"]["contracts"].get("delivery_plan_reentry")
+                or self.candidates.artifacts.json(ref.baseline).get("contracts", {}).get("delivery_final_reentry")):
             from .delivery_design_reentry import publish_plan_protection
             publish_plan_protection(self, ref, previous, data, request)
         else:

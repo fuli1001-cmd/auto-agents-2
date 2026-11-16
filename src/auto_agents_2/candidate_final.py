@@ -56,11 +56,11 @@ class CandidateFinal:
             step = {"input": ref.model_dump(), "path": path,
                     "text": self.artifacts.put(render(Path(ref.source)).encode("utf-8"), "controller_source_output")}
             pending["static"] = {**pending.get("static", {}), name: step}
-            self.store.checkpoint(rid, self.key, pending)
+            self.save_pending(rid, pending)
         ref, receipt = self.candidates.derive_text(CandidateRef.model_validate(step["input"]),
             generator=name, version="1", path=path, text=self.artifacts.bytes(step["text"]).decode("utf-8"))
         pending.update(candidate=ref.model_dump(), static={**pending["static"], name: {**step, "receipt": receipt}})
-        self.store.checkpoint(rid, self.key, pending)
+        self.save_pending(rid, pending)
         return ref
 
     def completed_static(self, pending, step):
@@ -99,7 +99,7 @@ class CandidateFinal:
                 "research": digest(self.store.get(rid, "provider_research")), "origin_state": self.store.task_origin_state(rid),
                 "previous_verification_binding": self.store.get(rid, "verify/candidate"),
                 "request": {**context, "project": self.engine.contexts.build(integration)}}
-            self.store.checkpoint(rid, self.key, pending)
+            self.save_pending(rid, pending)
         if (pending.get("output_protocol") != "workspace-files-v1"
                 or pending.get("spec", {}).get("contracts", {}).get("plan") != digest(plan.model_dump())):
             raise StateConflict("Final documentation lost its explicit protocol or plan binding")
@@ -111,7 +111,7 @@ class CandidateFinal:
                     **({"initialization": pending["merge"]} if pending.get("merge") else {})}
                    if pending.get("parent") else {}))
             pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=outcome.metadata.model_dump(), phase="sealed")
-            self.store.checkpoint(rid, self.key, pending)
+            self.save_pending(rid, pending)
         document = (ImplementationMetadata if pending["spec"]["purpose"] in {"delivery_repair", "final_task_repair", "final_task_recheck"}
                     else DocumentMetadata).model_validate(pending["metadata"])
         if getattr(document, "recovery_request", None):
@@ -137,7 +137,7 @@ class CandidateFinal:
                     if pending["spec"]["purpose"] != "documentation":
                         raise
                     pending.update(phase="rejected", precheck_error=str(exc))
-                    self.store.checkpoint(rid, self.key, pending)
+                    self.save_pending(rid, pending)
                     raise Replan("readme", str(exc)) from exc
             self.candidates.document(ref, "README.md")
             if not pending.get("environment_completion"):
@@ -150,16 +150,16 @@ class CandidateFinal:
                 profile = ProjectProfile.detect(Path(ref.source), self.engine.config.load().project_profile)
                 if profile.has_frontend and not plan.runtime_prepare:
                     raise Replan("plan", "Frontend delivery requires runtime_prepare commands for the primary workdir")
-                ref, environment = await self.engine._candidate_environment(ref, rid, plan, pending["request"],
+                ref, environment = await self.prepare_environment(ref, rid, plan, pending["request"],
                     require_current=lambda: self.require_inputs(rid, integration, pending))
-                pending.update(candidate=ref.model_dump(), environment_completion=self.store.get(rid, "candidate-environment/" + ref.id))
-                self.store.checkpoint(rid, self.key, pending)
+                pending.update(candidate=ref.model_dump(), environment_completion=self.environment_receipt(rid, ref))
+                self.save_pending(rid, pending)
             environment = self.environment(rid, pending)
             export = pending.get("exports")
             if export is None:
                 export = candidate_exports.reserve(self.engine, ref, environment)
                 pending["exports"] = export
-                self.store.checkpoint(rid, self.key, pending)
+                self.save_pending(rid, pending)
             proof = self.artifacts.json(export)
             for path, body in sorted(proof["outputs"].items()):
                 name = "environment_export/" + path
@@ -170,19 +170,28 @@ class CandidateFinal:
                 if step is None:
                     step = {"input": ref.model_dump(), "path": path, "text": body}
                     pending["static"] = {**pending.get("static", {}), name: step}
-                    self.store.checkpoint(rid, self.key, pending)
+                    self.save_pending(rid, pending)
                 ref, receipt = self.candidates.derive_text(CandidateRef.model_validate(step["input"]),
                     generator=candidate_exports.GENERATOR, version=candidate_exports.VERSION,
                     path=path, text=self.artifacts.bytes(body).decode("utf-8"))
                 pending.update(candidate=ref.model_dump(), static={**pending["static"], name: {**step, "receipt": receipt}})
-                self.store.checkpoint(rid, self.key, pending)
+                self.save_pending(rid, pending)
             if self.candidates.record(ref)["status"] == "PRECHECKED":
                 await self.engine.authoring.review_protection(ref, pending["request"])
         self.require_inputs(rid, integration, pending)
         pending["metadata"] = document.model_copy(update={"output_protocol": "workspace-files-v1",
             "document_refs": [self.candidates.document(ref, "README.md").model_dump()]}).model_dump()
-        self.store.checkpoint(rid, self.key, pending)
+        self.save_pending(rid, pending)
         return pending, ref, environment
+
+    def save_pending(self, rid, pending):
+        self.store.checkpoint(rid, self.key, pending)
+
+    async def prepare_environment(self, ref, rid, plan, request, *, require_current):
+        return await self.engine._candidate_environment(ref, rid, plan, request, require_current=require_current)
+
+    def environment_receipt(self, rid, ref):
+        return self.store.get(rid, "candidate-environment/" + ref.id)
 
     def environment(self, rid, pending):
         completion = pending["environment_completion"]
@@ -271,7 +280,7 @@ class CandidateFinal:
                 pending["final"] = final
                 if recheck:
                     pending["final_recheck"] = recheck
-                self.store.checkpoint(rid, self.key, pending)
+                self.save_pending(rid, pending)
                 self.candidates.accept(ref, pending["metadata"])
         elif not pending.get("final"):
             raise StateConflict("Accepted final candidate lost its independently verified consumer result")

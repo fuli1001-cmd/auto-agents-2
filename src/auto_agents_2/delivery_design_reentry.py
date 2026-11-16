@@ -12,6 +12,7 @@ from typing import Literal
 
 from pydantic import model_validator
 
+from .candidate_final import CandidateFinal
 from .candidate_workspace import CandidateRef, CandidateSpec
 from .design_documents import DESIGN_SCOPES, DesignDocuments
 from .faults import StateConflict
@@ -26,6 +27,7 @@ _plan_review_dispatch = ContextVar("delivery_design_plan_review_dispatch", defau
 _plan_activation_dispatch = ContextVar("delivery_design_plan_activation_dispatch", default=None)
 _task_inspection_dispatch = ContextVar("delivery_design_task_inspection_dispatch", default=None)
 _final_creation = ContextVar("delivery_design_final_creation", default=None)
+_final_preparation = ContextVar("delivery_design_final_preparation", default=None)
 KEYS = ("capture", "clarify", "clarify_context", "provider_research", "prototype", "prototype_approval",
         "design", "candidate/design", "design/review-receipt", "authority/accepted/design",
         "plan", "plan_revision/current", "authority/accepted/plan", "evidence_admission/active",
@@ -1638,6 +1640,65 @@ class DeliveryDesignReentry:
             raise StateConflict("Task handoff private ref is missing or moved")
         return consumer["commit"]
 
+    async def prepare_final_environment(self, rid, key):
+        """Use the normal final static/environment path on the initialized source."""
+        from .models import parse_plan
+        from .skill_origin import observe_git
+        from .workspace import source_manifest, source_manifest_hash
+        name = key + "/final-preparation"
+        pointer = self.store.get(rid, name + "/input")
+        if pointer is None:
+            frozen_pointer = self.store.get(rid, key + "/final-input")
+            frozen = self.require_publication_artifact(frozen_pointer)
+            initialization = self.store.get(rid, key + "/final/initialization")
+            initialized = self.require_publication_artifact(initialization)
+            ref = CandidateRef.model_validate(initialized["candidate"]["ref"])
+            work = Path(frozen["scene"]["path"])
+            current = self.candidates.record(ref)
+            if current != initialized["candidate"]:
+                raise StateConflict("Final preparation requires its exact completed initialized source")
+            require_final_source(self.candidates, ref, current)
+            request = {"specification": self.store.get(rid, "clarify"), "design": self.store.get(rid, "design"),
+                "plan": frozen["plan"], "provider_research": self.store.get(rid, "provider_research") or {},
+                "prototype": self.store.get(rid, "prototype") or {}, "prototype_approval": self.store.get(rid, "prototype_approval") or {},
+                "incoming": self.require_publication_artifact(frozen["cursor"]["input"])["journal"]["incoming"],
+                "delivery_merge": self.require_publication_artifact(frozen["cursor"]["input"])["pending"]["merge"]["receipt"],
+                "delivery_design_transition": frozen["mapping"], "project": self.engine.contexts.build(Path(ref.source)),
+                **self.engine._task_design_context(rid, Path(ref.source))}
+            pending = {"version": 1, "output_protocol": "workspace-files-v1", "phase": "initialized",
+                "candidate": ref.model_dump(), "spec": current["spec"], "base": frozen["scene"]["head"],
+                "baseline_hash": source_manifest_hash(source_manifest(work, git_observer=observe_git)),
+                "authority_sources": self.require_publication_artifact(frozen["mapping"])["sources"]["after"],
+                "research": digest(self.store.get(rid, "provider_research")), "origin_state": self.store.task_origin_state(rid),
+                "previous_verification_binding": self.store.get(rid, "verify/candidate"), "request": request,
+                "metadata": DocumentMetadata(summary="Controller final verification after approved design/plan continuation",
+                    output_protocol="workspace-files-v1", document_refs=[self.candidates.document(ref, "README.md").model_dump()]).model_dump()}
+            config = self.engine.config.load()
+            value = {"version": 1, "run": rid, "owner": key, "input": frozen_pointer, "initialization": initialization,
+                "pending": pending, "config": {"environment": config.environment.model_dump(),
+                    "project_profile": config.project_profile, "sensitive_paths": config.sensitive_paths}}
+            pointer = self.artifacts.put(value, "delivery_final_preparation_input")
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if (self.final_input(db, rid, key) != frozen or self.store.checkpoint_get_db(db, rid, name) is not None
+                        or self.store.checkpoint_get_db(db, rid, name + "/input") is not None
+                        or self.store.checkpoint_get_db(db, rid, key + "/final/initialization") != initialization
+                        or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != current):
+                    raise StateConflict("Final preparation changed before its normal consumer reservation")
+                self.require_publication_artifact(pointer, value)
+                self.store._put(db, rid, name + "/input", pointer)
+                self.store._put(db, rid, name, pending)
+        value = self.require_publication_artifact(pointer)
+        preparer = FinalPreparation(self, rid, key, pointer, value)
+        token = _final_preparation.set(preparer.guard)
+        try:
+            pending, ref, environment = await preparer.prepare(rid, Path(self.require_publication_artifact(value["input"])["scene"]["path"]),
+                parse_plan(value["pending"]["request"]["plan"]), value["pending"]["request"])
+            preparer.guard()
+            return pending, ref, environment
+        finally:
+            _final_preparation.reset(token)
+
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors
         ref = CandidateRef.model_validate(data["ref"])
@@ -2917,6 +2978,429 @@ class DeliveryDesignReentry:
         return ref
 
 
+class FinalPreparation(CandidateFinal):
+    """Normal final preparation with this finite continuation's original input."""
+
+    def __init__(self, service, rid, owner, pointer, value):
+        super().__init__(service.engine, key=owner + "/final-preparation")
+        self.service, self.rid, self.owner, self.pointer, self.value = service, rid, owner, pointer, value
+        self.completed_environment = None
+        self.pending_image = deepcopy(self.store.get(rid, self.key))
+
+    def guard(self, *, db=None):
+        with authority_read_snapshot(self.store, db) as db:
+            frozen = self.service.require_publication_artifact(self.value["input"])
+            config = self.engine.config.load()
+            current_config = {"environment": config.environment.model_dump(),
+                "project_profile": config.project_profile, "sensitive_paths": config.sensitive_paths}
+            if (self.store.checkpoint_get_db(db, self.rid, self.key + "/input") != self.pointer
+                    or self.service.require_publication_artifact(self.pointer) != self.value
+                    or self.service.final_input(db, self.rid, self.owner) != frozen or current_config != self.value["config"]
+                    or self.store.checkpoint_get_db(db, self.rid, self.owner + "/final/initialization") != self.value["initialization"]):
+                raise StateConflict("Final preparation changed its immutable owner/source/authority/budget input")
+            pending = self.store.checkpoint_get_db(db, self.rid, self.key)
+            seed = self.value["pending"]
+            mutable = {"candidate", "metadata", "static", "environment_completion", "exports"}
+            if (not isinstance(pending, dict)
+                    or {key: value for key, value in pending.items() if key not in mutable}
+                       != {key: value for key, value in seed.items() if key not in mutable}
+                    or {key: value for key, value in pending["metadata"].items() if key != "document_refs"}
+                       != {key: value for key, value in seed["metadata"].items() if key != "document_refs"}):
+                raise StateConflict("Final preparation cannot replace its original normal request/spec/metadata")
+            initial = CandidateRef.model_validate(seed["candidate"])
+            ref = self.candidates.derived_ref(initial)
+            claimed = CandidateRef.model_validate(pending["candidate"])
+            if self.candidates.derived_ref(claimed) != ref:
+                raise StateConflict("Final preparation lost its same-directory completed derivation chain")
+            data = self.candidates.record(ref)
+            require_final_source(self.candidates, ref, data)
+            if data.get("acceptance"):
+                raise StateConflict("Environment preparation cannot consume a later acceptance without its own producer")
+            self.require_statics(db, pending, ref)
+            if (self.store.checkpoint_get_db(db, self.rid, self.key + "/protection/" + ref.seal["hash"]) is not None
+                    or data.get("protection_observation") or data.get("gates", {}).get("protection")):
+                self.require_protection(db, self.engine.authoring, ref, data)
+            self.environment_proof(db, pending)
+            return ref
+
+    def environment_proof(self, db, pending):
+        pointer = self.store.checkpoint_get_db(db, self.rid, self.key + "/environment")
+        if pointer is None:
+            if pending.get("environment_completion") is not None:
+                raise StateConflict("Final environment consumer lost its original completion producer")
+            return None
+        value = self.service.require_publication_artifact(pointer)
+        initial = CandidateRef.model_validate(self.value["pending"]["candidate"])
+        before = CandidateRef.model_validate(value["input_candidate"])
+        after = CandidateRef.model_validate(value["candidate"])
+        actual = self.candidates.derived_ref(initial)
+        completion = value["completion"]
+        raw = completion["environment"]
+        expected = {"version": 1, "status": "completed", "final_seal": after.seal,
+            "plan_hash": digest(self.value["pending"]["request"]["plan"]),
+            "environment": {field: raw[field] for field in ("prefix", "fingerprint", "resolution", "candidate_source")}}
+        if (value["version"] != 1 or value["input"] != self.pointer or before.seal != value["input_seal"]
+                or before.model_copy(update={"seal": initial.seal}) != initial
+                or after.model_copy(update={"seal": initial.seal}) != initial
+                or value["source"]["ref"] != after.model_dump() or value["source"]["spec"] != self.value["pending"]["spec"]
+                or completion != expected or self.store.checkpoint_get_db(db, self.rid, "candidate-environment/" + after.id) != completion
+                or self.candidates.derived_ref(before) != actual or self.candidates.derived_ref(after) != actual
+                or pending.get("environment_completion") not in (None, completion)
+                or pending.get("environment_completion") is None and pending != value["before_pending"]):
+            raise StateConflict("Final environment lost its exact original input/plan/completion envelope")
+        # The only source-producing work after the completed environment in
+        # CandidateFinal.prepare is its already reserved finite lock export.
+        from . import candidate_exports
+        from .candidate_workspace import DerivationReceipt
+        data = self.candidates.record(actual)
+        seal = after.seal
+        for pointer in data["derivations"]:
+            receipt = DerivationReceipt.model_validate(self.service.require_publication_artifact(pointer))
+            if receipt.input_seal != seal:
+                continue
+            if receipt.generator != candidate_exports.GENERATOR or receipt.generator_version != candidate_exports.VERSION:
+                raise StateConflict("Post-environment final source needs its exact export derivation")
+            for path in receipt.outputs:
+                candidate_exports.output_proof(self.candidates, actual, data, receipt.generator, receipt.generator_version, path)
+            seal = receipt.output_seal
+        if seal != actual.seal:
+            raise StateConflict("Final environment cannot adopt an unproven subsequent source")
+        return value
+
+    def require_inputs(self, rid, integration, pending):
+        if rid != self.rid or str(integration) != self.service.require_publication_artifact(self.value["input"])["scene"]["path"]:
+            raise StateConflict("Final preparation cannot change its run/integration binding")
+        return self.guard()
+
+    def save_pending(self, rid, pending, *, producers=None):
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.guard(db=db)
+            if rid != self.rid or self.store.checkpoint_get_db(db, rid, self.key) != self.pending_image:
+                raise StateConflict("Final preparation consumer changed before its exact pending CAS")
+            mutable = {"candidate", "metadata", "static", "environment_completion", "exports"}
+            seed = self.value["pending"]
+            if ({key: value for key, value in pending.items() if key not in mutable}
+                    != {key: value for key, value in seed.items() if key not in mutable}
+                    or {key: value for key, value in pending["metadata"].items() if key != "document_refs"}
+                    != {key: value for key, value in seed["metadata"].items() if key != "document_refs"}):
+                raise StateConflict("Final pending publication cannot replace its original contract")
+            self.environment_proof(db, pending)
+            ref = self.candidates.derived_ref(CandidateRef.model_validate(self.value["pending"]["candidate"]))
+            self.require_statics(db, pending, ref, producers=producers)
+            for key, value in (producers or {}).items():
+                if self.store.checkpoint_get_db(db, rid, key) not in (None, value):
+                    raise StateConflict("Final static completion cannot replace its original producer")
+                self.store._put(db, rid, key, value)
+            self.store._put(db, rid, self.key, pending)
+        self.pending_image = deepcopy(pending)
+
+    def require_statics(self, db, pending, current, *, producers=None):
+        from .candidate_workspace import DerivationReceipt
+        expected = CandidateRef.model_validate(self.value["pending"]["candidate"])
+        data = self.candidates.record(current)
+        seal = self.candidates.verify_seal(current, current.seal)
+        incomplete = False
+        for name, path in (("agent_instructions", "AGENTS.md"), ("runtime_instructions", "README.md")):
+            prefix = self.key + "/static/" + name
+            source = self.store.checkpoint_get_db(db, self.rid, prefix + "/input")
+            output = (producers or {}).get(prefix + "/completed", self.store.checkpoint_get_db(db, self.rid, prefix + "/completed"))
+            step = pending.get("static", {}).get(name)
+            owned = [item for item in data["derivations"] if self.service.require_publication_artifact(item).get("generator") == name]
+            if len(owned) > 1:
+                raise StateConflict("Final fixed generator has more than its unique original receipt")
+            if incomplete and (source is not None or output is not None or step is not None):
+                raise StateConflict("Final fixed static sequence lost its preceding completion")
+            if source is None:
+                if output is not None or step is not None or owned:
+                    raise StateConflict("Final fixed static source input is missing; never rerender a completed step")
+                incomplete = True
+                continue
+            if source != {"version": 1, "input": self.pointer, "candidate": expected.model_dump(),
+                    "generator": name, "generator_version": "1", "path": path, "text": source["text"]}:
+                raise StateConflict("Final fixed static input changed its original source/path/generator")
+            self.service.require_publication_bytes(source["text"])
+            journal_key = "candidate-static/" + digest([expected.id, expected.seal, name, "1", path])
+            journal = self.store.checkpoint_get_db(db, self.rid, journal_key)
+            if journal is not None:
+                reserved = {"version": 1, "status": "reserved", "input": expected.model_dump(), "output": source["text"],
+                    "generator": name, "generator_version": "1", "path": path}
+                if (journal.get("status") not in {"reserved", "completed"} or {
+                        key: value for key, value in journal.items() if key not in {"status", "candidate", "receipt"}}
+                        != {key: value for key, value in reserved.items() if key != "status"}):
+                    raise StateConflict("Final fixed static journal changed its exact original invocation")
+                if journal["status"] == "reserved" and journal != reserved:
+                    raise StateConflict("Reserved final static journal contains an unproven completion")
+            elif owned or output is not None:
+                raise StateConflict("Final fixed static lost its original candidate-static journal")
+            if output is None:
+                if step is not None:
+                    raise StateConflict("Final static consumer lost its independent completion producer")
+                incomplete = True
+                continue
+            receipt = self.service.require_publication_artifact(output["receipt"])
+            successor = CandidateRef.model_validate(output["candidate"])
+            wanted = {"input": expected.model_dump(), "path": path, "text": source["text"], "receipt": output["receipt"]}
+            if (output != {"version": 1, "input": digest(source), "candidate": successor.model_dump(), "receipt": output["receipt"]}
+                    or step != wanted or output["receipt"] not in owned
+                    or receipt["generator"] != name or receipt["generator_version"] != "1" or receipt["outputs"] != [path]
+                    or receipt["input_seal"] != expected.seal or receipt["output_seal"] != successor.seal
+                    or self.candidates.derived_ref(successor) != current
+                    or seal.entries.get(path, {}).get("hash") != source["text"]["hash"]):
+                raise StateConflict("Final fixed static completion/consumer differs from its unique original receipt")
+            if len(owned) != 1 or journal is None:
+                raise StateConflict("Final fixed static completion has no exact singleton original journal/receipt")
+            if journal["status"] == "completed" and journal != {**reserved, "status": "completed",
+                    "candidate": successor.model_dump(), "receipt": output["receipt"]}:
+                raise StateConflict("Completed final static journal changed its original candidate/receipt")
+            DerivationReceipt.model_validate(receipt)
+            expected = successor
+
+    def static(self, rid, pending, name, path, render):
+        fixed = {"agent_instructions": "AGENTS.md", "runtime_instructions": "README.md"}
+        if rid != self.rid or fixed.get(name) != path:
+            raise StateConflict("Final preparation only owns the two fixed normal static steps")
+        current = self.guard()
+        prefix = self.key + "/static/" + name
+        source = self.store.get(rid, prefix + "/input")
+        expected = CandidateRef.model_validate(self.value["pending"]["candidate"])
+        if name == "runtime_instructions":
+            previous = self.store.get(rid, self.key + "/static/agent_instructions/completed")
+            if not previous:
+                raise StateConflict("Runtime instructions require their original preceding static step")
+            expected = CandidateRef.model_validate(previous["candidate"])
+        if source is None:
+            if current != expected:
+                raise StateConflict("Final static source advanced without its frozen input; do not render again")
+            text = self.artifacts.put(render(Path(current.source)).encode("utf-8"), "controller_source_output")
+            source = {"version": 1, "input": self.pointer, "candidate": expected.model_dump(),
+                "generator": name, "generator_version": "1", "path": path, "text": text}
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if (self.guard(db=db) != current or self.store.checkpoint_get_db(db, rid, self.key) != self.pending_image
+                        or self.store.checkpoint_get_db(db, rid, prefix + "/input") is not None):
+                    raise StateConflict("Final static input changed before its once-only reservation")
+                self.service.require_publication_bytes(text)
+                self.store._put(db, rid, prefix + "/input", source)
+        completed = self.store.get(rid, prefix + "/completed")
+        if completed is not None:
+            with authority_read_snapshot(self.store) as db:
+                self.require_statics(db, pending, current)
+            return current
+        data = self.candidates.record(current)
+        matches = [item for item in data["derivations"] if (lambda row:
+            row.get("generator") == name and row.get("generator_version") == "1"
+            and row.get("input_seal") == expected.seal and row.get("outputs") == [path])(
+                self.service.require_publication_artifact(item))]
+        if matches:
+            if len(matches) != 1:
+                raise StateConflict("Final static completion is ambiguous; preserve every receipt")
+            receipt = matches[0]
+            successor = expected.model_copy(update={"seal": self.service.require_publication_artifact(receipt)["output_seal"]})
+        else:
+            if current != expected:
+                raise StateConflict("Final static generation lacks its original completed prefix")
+            successor, receipt = self.candidates.derive_text(expected, generator=name, version="1", path=path,
+                text=self.service.require_publication_bytes(source["text"]).decode("utf-8"))
+        completed = {"version": 1, "input": digest(source), "candidate": successor.model_dump(), "receipt": receipt}
+        proposed = {**pending, "candidate": successor.model_dump(), "static": {**pending.get("static", {}), name: {
+            "input": expected.model_dump(), "path": path, "text": source["text"], "receipt": receipt}}}
+        self.save_pending(rid, proposed, producers={prefix + "/completed": completed})
+        pending.clear()
+        pending.update(proposed)
+        return self.candidates.derived_ref(successor)
+
+    def precheck_producer(self, ref):
+        self.guard()
+        before = self.candidates.record(ref)
+        captured = {}
+        self.candidates.precheck(ref, publication=lambda actual, after, receipt: captured.update(ref=actual, receipt=receipt))
+        if captured.get("ref") != ref or captured.get("receipt") != before.get("precheck"):
+            raise StateConflict("Final protection classification differs from the actual controller precheck")
+        value = {"version": 1, "input": self.pointer, "candidate": ref.model_dump(), "precheck": before["precheck"],
+            "result": self.service.require_publication_artifact(before["precheck"])}
+        pointer = self.artifacts.put(value, "delivery_final_precheck")
+        name = self.key + "/precheck/" + ref.seal["hash"]
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.guard(db=db)
+            if (self.store.checkpoint_get_db(db, self.rid, "workspace-candidate/" + ref.id) != before
+                    or self.store.checkpoint_get_db(db, self.rid, self.key) != self.pending_image
+                    or self.store.checkpoint_get_db(db, self.rid, name) not in (None, pointer)):
+                raise StateConflict("Final precheck changed before its immutable protection input publication")
+            self.service.require_publication_artifact(pointer, value)
+            self.store._put(db, self.rid, name, pointer)
+        return pointer
+
+    def require_protection(self, db, authoring, ref, data):
+        from .authoring import protection_context, validate_protection_authority
+        precheck_key = self.key + "/precheck/" + ref.seal["hash"]
+        precheck = self.service.require_publication_artifact(self.store.checkpoint_get_db(db, ref.run, precheck_key))
+        if precheck != {"version": 1, "input": self.pointer, "candidate": ref.model_dump(), "precheck": data["precheck"],
+                "result": self.service.require_publication_artifact(data["precheck"])}:
+            raise StateConflict("Final protection lost its original controller classification")
+        name = self.key + "/protection/" + ref.seal["hash"]
+        pointer = self.store.checkpoint_get_db(db, ref.run, name)
+        if not precheck["result"]["protected_paths"] and pointer is None:
+            return
+        value = self.service.require_publication_artifact(pointer)
+        request = protection_context(ref, self.value["pending"]["request"], self.candidates.verify_seal(ref, ref.seal), data["precheck"])
+        proof, saved, authority = value["proof"], value["invocation"], value["authority"]
+        if (value["input"] != self.pointer or value["candidate"] != ref.model_dump() or value["request"] != request
+                or proof != self.service.require_publication_artifact(data["protection_observation"])
+                or proof["invocation"] != saved or proof["request"] != digest(request)
+                or self.store.checkpoint_get_db(db, ref.run, "invocation/" + proof["operation"]) != saved
+                or self.store.checkpoint_get_db(db, ref.run, "authority/reviews/" + digest(saved["result"])) != authority
+                or self.service.require_publication_artifact(saved["artifact"]) != saved["result"]
+                or validate_protection_authority(self.candidates, ref, request, proof["operation"], saved) != authority):
+            raise StateConflict("Final protection lost its exact original invocation/authority/artifact chain")
+        if proof["approved"] and data.get("gates", {}).get("protection") != data["protection_observation"]:
+            raise StateConflict("Final protection gate no longer matches the approved observation")
+
+    def publish_protection(self, authoring, ref, before, after, request):
+        from .authoring import protection_context
+        expected = protection_context(ref, self.value["pending"]["request"], self.candidates.verify_seal(ref, ref.seal), before["precheck"])
+        proof = self.service.require_publication_artifact(after["protection_observation"])
+        saved = self.store.get(ref.run, "invocation/" + proof["operation"])
+        authority = authoring.agent.require_protection_invocation(ref, request, ReviewResult, saved)
+        value = {"version": 1, "input": self.pointer, "candidate": ref.model_dump(), "request": request,
+            "proof": proof, "invocation": saved, "authority": authority}
+        pointer = self.artifacts.put(value, "delivery_final_protection")
+        name = self.key + "/protection/" + ref.seal["hash"]
+        wanted = {**before, "protection_observation": after["protection_observation"]}
+        if proof["approved"]:
+            wanted["gates"] = {**before.get("gates", {}), "protection": after["protection_observation"]}
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.guard(db=db)
+            if (request != expected or after != wanted or self.store.checkpoint_get_db(db, ref.run, "workspace-candidate/" + ref.id) != before
+                    or self.store.checkpoint_get_db(db, ref.run, self.key) != self.pending_image
+                    or self.store.checkpoint_get_db(db, ref.run, name) not in (None, pointer)):
+                raise StateConflict("Final protection changed before its actual gate publication CAS")
+            self.service.require_publication_artifact(pointer, value)
+            self.store._put(db, ref.run, name, pointer)
+            self.require_protection(db, authoring, ref, after)
+            self.store._put(db, ref.run, "workspace-candidate/" + ref.id, after)
+
+    def execution_publication(self, authoring, ref):
+        self.precheck_producer(ref)
+        before = self.candidates.record(ref)
+        def publish(actual, after, receipt):
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.guard(db=db)
+                self.require_protection(db, authoring, ref, before)
+                protected = self.service.require_publication_artifact(before["precheck"])["protected_paths"]
+                if (actual != ref or self.store.checkpoint_get_db(db, ref.run, "workspace-candidate/" + ref.id) != before
+                        or self.store.checkpoint_get_db(db, ref.run, self.key) != self.pending_image
+                        or after != {**before, "status": "EXECUTION_AUTHORIZED", "execution_gate": receipt}
+                        or protected and receipt != before["gates"]["protection"]
+                        or not protected and self.service.require_publication_artifact(receipt) != {
+                            "version": 1, "candidate": ref.id, "seal": ref.seal,
+                            "kind": "no_protected_delta", "precheck": before["precheck"]}):
+                    raise StateConflict("Final execution authorization changed its exact protected beforeimage")
+                self.store._put(db, ref.run, "workspace-candidate/" + ref.id, after)
+        return publish
+
+    async def prepare_environment(self, ref, rid, plan, request, *, require_current):
+        with authority_read_snapshot(self.store) as db:
+            self.guard(db=db)
+            pending_before = self.store.checkpoint_get_db(db, rid, self.key)
+            known = self.environment_proof(db, pending_before)
+        if known is not None:
+            from .environment import Environment
+            raw = known["completion"]["environment"]
+            environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"])
+            if not self.engine.environments.valid(environment.prefix, environment.fingerprint):
+                raise StateConflict("Completed final environment changed; do not reinstall it")
+            self.completed_environment = known["completion"]
+            return CandidateRef.model_validate(known["candidate"]), environment
+        def completion_publication(updated, environment, completion, *, cached):
+            if cached:
+                # A mutable completed row alone cannot recover a lost original
+                # producer. Real interrupted publications commit the pair below.
+                raise StateConflict("Completed final environment lost its original owner publication")
+            expected = {"version": 1, "status": "completed", "final_seal": updated.seal,
+                "plan_hash": digest(plan.model_dump()), "environment": {"prefix": str(environment.prefix),
+                    "fingerprint": environment.fingerprint, "resolution": environment.resolution,
+                    "candidate_source": environment.candidate_source}}
+            if completion != expected:
+                raise StateConflict("Final environment changed its actual returned complete envelope")
+            source = self.candidates.record(updated)
+            value = {"version": 1, "input": self.pointer, "input_candidate": ref.model_dump(), "input_seal": ref.seal,
+                "candidate": updated.model_dump(), "source": source, "completion": deepcopy(expected), "before_pending": pending_before}
+            pointer = self.artifacts.put(value, "delivery_final_environment_completion")
+            started = {"version": 1, "status": "started", "input_seal": ref.seal, "plan_hash": digest(plan.model_dump())}
+            def publish(db, updates):
+                self.guard(db=db)
+                if (updates != {"candidate-environment/" + ref.id: completion}
+                        or self.store.checkpoint_get_db(db, rid, self.key) != pending_before
+                        or self.store.checkpoint_get_db(db, rid, "candidate-environment/" + ref.id) != started
+                        or self.store.checkpoint_get_db(db, rid, "workspace-candidate/" + ref.id) != source
+                        or self.store.checkpoint_get_db(db, rid, self.key + "/environment") is not None):
+                    raise StateConflict("Final environment changed before its actual atomic completed publication")
+                self.service.require_publication_artifact(pointer, value)
+                return {self.key + "/environment": pointer}
+            return publish
+        captured = {}
+        updated, environment = await self.engine._candidate_environment(ref, rid, plan, request,
+            require_current=require_current, completion_out=captured, completion_publication=completion_publication)
+        with authority_read_snapshot(self.store) as db:
+            value = self.environment_proof(db, self.store.checkpoint_get_db(db, rid, self.key))
+        if (value is None or value["completion"] != captured.get("receipt")
+                or value["candidate"] != updated.model_dump() or value["before_pending"] != pending_before):
+            raise StateConflict("Final environment lost its original completed publication before adapter consumption")
+        expected = value["completion"]
+        self.completed_environment = deepcopy(expected)
+        return updated, environment
+
+    def environment_receipt(self, rid, ref):
+        with authority_read_snapshot(self.store) as db:
+            value = self.environment_proof(db, self.store.checkpoint_get_db(db, rid, self.key))
+        if (value is None or self.completed_environment != value["completion"]
+                or self.completed_environment != super().environment_receipt(rid, ref)):
+            raise StateConflict("Final environment producer changed after its actual completion")
+        return self.completed_environment
+
+    def environment(self, rid, pending):
+        with authority_read_snapshot(self.store) as db:
+            if self.environment_proof(db, pending) is None:
+                raise StateConflict("Final environment has no independently completed producer")
+        return super().environment(rid, pending)
+
+
+def require_final_export_source(candidates, ref, data, *, publish=False):
+    require_final_source(candidates, ref, data)
+    key = candidates.artifacts.json(ref.baseline)["contracts"]["delivery_final_reentry"]
+    pointer = candidates.store.get(ref.run, key + "/final-preparation/input")
+    try:
+        value = candidates.artifacts.json(pointer)
+        if (value["owner"] != key or value["run"] != ref.run or value["pending"]["spec"] != data["spec"]
+                or value["initialization"] != candidates.store.get(ref.run, key + "/final/initialization")
+                or value["input"] != candidates.store.get(ref.run, key + "/final-input")):
+            raise StateConflict("Final export lost its exact normal preparation/source reservation")
+        if publish:
+            guard = _final_preparation.get()
+            selected = getattr(guard, "__self__", None)
+            if selected is None or selected.owner != key or selected.candidates is not candidates or selected.pointer != pointer:
+                raise StateConflict("Final exports require their active controller preparation scope")
+            guard()
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise StateConflict("Final export preparation evidence is missing/corrupt") from exc
+
+
+def final_protection_preparer(authoring, ref):
+    key = authoring.candidates.artifacts.json(ref.baseline).get("contracts", {}).get("delivery_final_reentry")
+    if not key:
+        return None
+    selected = getattr(_final_preparation.get(), "__self__", None)
+    if (selected is None or selected.owner != key or selected.rid != ref.run
+            or selected.candidates is not authoring.candidates
+            or selected.value["pending"]["candidate"]["id"] != ref.id):
+        raise StateConflict("Final protection lost its active original preparation owner")
+    return selected
+
+
 def data_registered(db, rid, pointer):
     kinds = {row[0] for row in db.execute("SELECT kind FROM artifact_kinds WHERE hash=?", (pointer["hash"],))}
     owners = {row[0] for row in db.execute("SELECT run_id FROM artifact_owners WHERE hash=?", (pointer["hash"],))}
@@ -3105,6 +3589,9 @@ def task_inspection_scope(engine, rid, task, saved, base, plan):
 
 
 def require_task_inspection_dispatch(stage=None, work=None, rid=None, operation=None, access=None):
+    final_guard = _final_preparation.get()
+    if final_guard is not None:
+        final_guard()
     selected = _task_inspection_dispatch.get()
     if selected is None:
         return
@@ -3836,6 +4323,8 @@ def plan_protection_scope(authoring, ref):
 def plan_execution_publication(authoring, ref):
     """Check before branch selection and again in the execution authorization CAS."""
     baseline = authoring.candidates.artifacts.json(ref.baseline)
+    if baseline.get("contracts", {}).get("delivery_final_reentry"):
+        return final_protection_preparer(authoring, ref).execution_publication(authoring, ref)
     key = baseline.get("contracts", {}).get("delivery_plan_reentry")
     if not key:
         return None
@@ -3902,6 +4391,8 @@ def plan_precheck_publication(engine, rid, pending, before):
 
 def publish_plan_protection(authoring, ref, previous, updated, request):
     """Archive the actual protection producer in the transaction publishing its gate."""
+    if authoring.candidates.artifacts.json(ref.baseline).get("contracts", {}).get("delivery_final_reentry"):
+        return final_protection_preparer(authoring, ref).publish_protection(authoring, ref, previous, updated, request)
     engine = authoring.agent.engine
     service = DeliveryDesignReentry(engine)
     key = previous["spec"]["contracts"]["delivery_plan_reentry"]

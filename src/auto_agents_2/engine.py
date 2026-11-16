@@ -3676,7 +3676,8 @@ class WorkflowEngine:
                 self.store.publish_candidate_stage(rid, "plan", pending, candidates.record(ref), sources, updates)
         return document.model_dump()
 
-    async def _candidate_environment(self, ref, rid, plan, review_context, *, coverage_commands=(), require_current=None, completion_out=None):
+    async def _candidate_environment(self, ref, rid, plan, review_context, *, coverage_commands=(), require_current=None, completion_out=None,
+                                     completion_publication=None):
         """Prepare dependencies and finite source generators on the authored directory."""
         from .candidate_workspace import execution_scope
         from .environment import Environment
@@ -3703,6 +3704,8 @@ class WorkflowEngine:
             environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"])
             if not self.environments.valid(environment.prefix, environment.fingerprint):
                 raise StateConflict("Prepared candidate environment changed; retain its installation evidence")
+            if completion_publication is not None:
+                completion_publication(ref, environment, saved, cached=True)
             if completion_out is not None:
                 completion_out["receipt"] = saved
             return ref, environment
@@ -3754,7 +3757,11 @@ class WorkflowEngine:
                 "fingerprint": environment.fingerprint, "resolution": environment.resolution,
                 "candidate_source": environment.candidate_source},
             **({"inspection_owner": inspection_owner} if inspection_owner else {})}
-        self.store.checkpoint(rid, key, completion)
+        if completion_publication is None:
+            self.store.checkpoint(rid, key, completion)
+        else:
+            publication = completion_publication(ref, environment, completion, cached=False)
+            self.store.checkpoints(rid, {key: completion}, publication=publication)
         if completion_out is not None:
             completion_out["receipt"] = completion
         return ref, environment
