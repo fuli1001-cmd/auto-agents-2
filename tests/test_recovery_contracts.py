@@ -628,7 +628,7 @@ async def test_delivery_repeated_collection_failure_requires_diagnosis_and_keeps
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["snapshot", "review", "journal", "activation", "document"])
-async def test_local_patch_recovers_each_side_effect_boundary(tmp_path, monkeypatch, boundary):
+async def test_local_patch_recovers_each_side_effect_boundary(tmp_path, monkeypatch, boundary, *, persisted_legacy=False):
     import asyncio
 
     class Agent(CodingAgent):
@@ -663,6 +663,15 @@ async def test_local_patch_recovers_each_side_effect_boundary(tmp_path, monkeypa
     active["decision"] = {"version": 1, "failure_id": record.id, "action": "plan_patch", "task_ids": ["T3"],
                           "evidence_refs": record.evidence_refs, "reason": "repair contract", "budget_owner": "T3"}
     workflow.store.checkpoint(rid, "recovery/active", active)
+    historical = None
+    if persisted_legacy:
+        from plan_proposal_fixtures import freeze_legacy_author
+        assert boundary in {"snapshot", "review"} and worker == integration
+        # These two old shared-worktree cases already have a historical response.
+        # Freeze its genuine normalized request/preimage before injecting any
+        # snapshot/review fault. Production remains persisted-only thereafter.
+        historical = await freeze_legacy_author(workflow, rid, record)
+        assert workflow.store.get(rid, "candidate/plan-amendment/" + record.id + "/1") is None
     interrupted = False
 
     def inject(function, matches):
@@ -686,6 +695,17 @@ async def test_local_patch_recovers_each_side_effect_boundary(tmp_path, monkeypa
             patching.setattr("auto_agents_2.recovery_controller.materialize_plan", inject(materialize_plan, lambda a: True))
         with pytest.raises(asyncio.CancelledError):
             await workflow.recovery.resume(rid)
+    snapshot_commit = None
+    if historical is not None:
+        snapshots = workflow.store.get(rid, "recovery/patch-snapshots/" + record.id + "/1")
+        snapshot = snapshots["T3"]
+        snapshot_commit = git(worker, "rev-parse", "HEAD")
+        assert git(worker, "rev-parse", snapshot["ref"]) == snapshot_commit
+        if boundary == "snapshot":
+            assert "commit" not in snapshot
+        else:
+            assert snapshot["commit"] == snapshot_commit
+        assert workflow.store.get(rid, "invocation/recovery/patch/" + record.id + "/1") == historical
     workflow = engine(tmp_path, agent)
     await workflow.recovery.resume(rid)
     assert workflow.store.get(rid, "recovery/active") is None
@@ -694,5 +714,11 @@ async def test_local_patch_recovers_each_side_effect_boundary(tmp_path, monkeypa
     assert workflow.store.get(rid, "develop/done") == ["T1", "T2"]
     assert (worker / "part3.py").read_text() == "unfinished = True\n"
     assert workflow.store.get(rid, "develop/task/T3")["workspace"] == str(worker)
+    if historical is not None:
+        snapshot = workflow.store.get(rid, "recovery/patch-snapshots/" + record.id + "/1")["T3"]
+        assert snapshot["commit"] == snapshot_commit == git(worker, "rev-parse", snapshot["ref"])
+        assert git(worker, "rev-parse", "HEAD") == snapshot_commit
+        assert workflow.store.get(rid, "plan_revision/journal/" + record.id + "/1")["base_commit"] == snapshot_commit
+        assert workflow.store.get(rid, "invocation/recovery/patch/" + record.id + "/1") == historical
     materialize_plan(workflow.store, rid, integration, parse_plan(workflow.store.get(rid, "plan")))
     assert (integration / "docs/aa2/plan.md").read_text() == "revised"

@@ -157,7 +157,7 @@ async def test_patch_resume_reconciles_commit_on_integration_workspace(tmp_path,
             integration = result
         return result
     monkeypatch.setattr(WorkspaceManager, 'allocate', allocate)
-    await patch_boundary(tmp_path, monkeypatch, boundary)
+    await patch_boundary(tmp_path, monkeypatch, boundary, persisted_legacy=True)
 
 
 @pytest.mark.parametrize('cancel', [False, True])
