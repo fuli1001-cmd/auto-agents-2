@@ -2043,3 +2043,12 @@ read-only, and normal engine recovery waits on the same source-bound prerequisit
 without another command or model call. Budget, source or evidence drift at either
 capture boundary preserves the newer scene and leaves the failure uncompleted.
 This is capture and original-failure replay, not answered-prerequisite retry.
+
+The normal prerequisite question now has an independent immutable binding to that
+failure receipt, exact prompt/choices, source and original counter. First and
+cached consumption verify all actual evidence; the publishing transaction checks
+the wait and counter again. Registered-output interruption resumes the original
+question without another material write, command or model call. Counter/wait
+replacement or missing evidence preserves the newer state and issues no question
+from the stale binding. This records neither an answer nor a retry grant; normal
+answer consumption and one authorized revalidation remain separate steps.

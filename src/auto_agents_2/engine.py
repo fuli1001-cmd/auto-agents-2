@@ -475,6 +475,9 @@ class WorkflowEngine:
             prior = next((q for q in retained if q["artifact_hash"] == identity), None)
             if prior:
                 prompt = self.store.question(prior["id"])["prompt"]
+        if observed_environment:
+            from .candidate_environment_prerequisite import bind_question
+            bind_question(self, rid, pending, question_key, prompt, interaction)
         await self._ask(rid, question_key, prompt, identity, interaction)
         if source_wait is not None:
             questions = self.store.decision_questions(rid, [f"{key}/{attempt}"])

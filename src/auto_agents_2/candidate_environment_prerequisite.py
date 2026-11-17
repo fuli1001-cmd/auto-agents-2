@@ -1,5 +1,6 @@
 """Bind a known failed initial preparation; this module grants no retry."""
 import json
+from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 
@@ -16,7 +17,7 @@ KEYS = ('clarify', 'provider_research', 'prototype', 'prototype_approval', 'desi
         'task_origins', 'develop/done', 'recovery/active', 'control/cancel')
 PREFIXES = ('develop/task/', 'task_state/', 'rounds/', 'budget_grants/', 'recovery/permits/',
             'recovery/cycles/', 'recovery/count/', 'recovery/budgets/', 'recovery/diagnosis_grants/',
-            'automation/', 'invocation/', 'provider-result/', 'authority/reviews/')
+            'automation/', 'invocation/', 'provider-result/', 'authority/reviews/', 'prerequisite/')
 
 
 def task_boundary(error, task, plan, base, saved, state):
@@ -239,11 +240,13 @@ def finish(engine, ref, key):
     return {'key': key, 'receipt': receipt}
 
 
-def require(engine, ref, key):
+def require(engine, ref, key, *, db=None):
     """Read original proof and live source; never recapture or rebuild it."""
     store, artifacts = engine.store, engine.artifacts
-    with store.connect() as db:
-        db.execute('BEGIN')
+    owned = db is None
+    with (store.connect() if owned else nullcontext(db)) as db:
+        if owned:
+            db.execute('BEGIN')
         record = store.checkpoint_get_db(db, ref.run, key)
         body = store.checkpoint_get_db(db, ref.run, key + '/input')
         try:
@@ -261,6 +264,90 @@ def require(engine, ref, key):
         except (KeyError, TypeError, ValueError, OSError) as exc:
             raise StateConflict('Failed preparation evidence is missing or corrupt') from exc
     return body
+
+
+def _question_source(engine, rid, pending):
+    task = pending.get('requirement', {}).get('evidence', {}).get('controller_task') or {}
+    saved = engine.store.get(rid, 'develop/task/' + task.get('task_id', '')) or {}
+    if saved.get('output_protocol') != 'workspace-files-v1' or not saved.get('candidate'):
+        if task.get('workspace') and Path(task['workspace']).is_relative_to(engine.store.root / 'candidates'):
+            raise StateConflict('Preparation question lost its actual candidate consumer')
+        return None
+    try:
+        ref = CandidateRef.model_validate(saved['candidate'])
+    except (TypeError, ValueError) as exc:
+        raise StateConflict('Preparation question lost its typed source reference') from exc
+    key = PREFIX + ref.id
+    data = engine.authoring.candidates.record(ref)
+    environment = engine.store.get(rid, 'candidate-environment/' + ref.id) or {}
+    if (not data.get('failed_preparation') and engine.store.get(rid, key) is None
+            and engine.store.get(rid, key + '/input') is None and not environment.get('prerequisite')):
+        return None
+    if ref.run != rid or task.get('workspace') != ref.source:
+        raise StateConflict('Preparation question changed its candidate/source owner')
+    return ref, key
+
+
+def question_value(engine, rid, ref, key, *, db):
+    from .interaction import choice_spec, question_text
+    body = require(engine, ref, key, db=db)
+    pending = body['wait']
+    counter_key = 'prerequisite/' + pending['identity']
+    counter = engine.store.checkpoint_get_db(db, rid, counter_key)
+    attempt = 0 if counter is None else counter
+    if type(attempt) is not int or attempt < 0:
+        raise StateConflict('Preparation question lost its cumulative prerequisite counter')
+    interaction = choice_spec(['已处理，重新核对', '暂停，稍后续跑'], ['retry', 'pause'], yes_no=True)
+    interaction['pause_on'] = 'n'
+    return {'version': 1, 'failure': engine.store.checkpoint_get_db(db, rid, key)['receipt'],
+        'wait': pending, 'counter_before': counter, 'question_key': f'{counter_key}/{attempt}',
+        'artifact_hash': pending['identity'],
+        'prompt': question_text(engine._environment_boundary(pending).requirement.prompt()), 'interaction': interaction}
+
+
+def bind_question(engine, rid, pending, question_key, prompt, interaction):
+    """Record only the ordinary source-bound question; no answer or retry grant."""
+    from .interaction import question_text
+    source = _question_source(engine, rid, pending)
+    if source is None:
+        return None
+    ref, key = source
+    with engine.store.connect() as db:
+        db.execute('BEGIN')
+        value = question_value(engine, rid, ref, key, db=db)
+        pointer = engine.artifacts.reference(value, 'candidate_environment_question')
+        registered = _registered(engine, db, rid, pointer, value)
+    if (value['wait'] != pending or value['question_key'] != question_key
+            or value['prompt'] != question_text(prompt) or value['interaction'] != interaction):
+        raise StateConflict('Preparation question differs from its original source/ordinary choices')
+    name = key + '/question'
+    previous = engine.store.get(rid, name)
+    if previous is not None:
+        with engine.store.connect() as db:
+            db.execute('BEGIN')
+            return require_question(engine, rid, ref, key, value, db=db)
+    if not registered and engine.artifacts.put(value, 'candidate_environment_question') != pointer:
+        raise StateConflict('Preparation question changed its fixed output identity')
+    with engine.store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if (engine.store.checkpoint_get_db(db, rid, name) is not None
+                or engine.store.checkpoint_get_db(db, rid, 'environment/prerequisite-wait') != pending
+                or question_value(engine, rid, ref, key, db=db) != value
+                or engine.artifacts.reference(value, 'candidate_environment_question') != pointer
+                or not _registered(engine, db, rid, pointer, value)):
+            raise StateConflict('Preparation question changed before its original binding publication')
+        engine.store._put(db, rid, name, pointer)
+    return pointer
+
+
+def require_question(engine, rid, ref, key, value, *, db):
+    pointer = engine.store.checkpoint_get_db(db, rid, key + '/question')
+    if (value != question_value(engine, rid, ref, key, db=db)
+            or engine.store.checkpoint_get_db(db, rid, 'environment/prerequisite-wait') != value['wait']
+            or engine.artifacts.reference(value, 'candidate_environment_question') != pointer
+            or not _registered(engine, db, rid, pointer, value)):
+        raise StateConflict('Preparation question lost its original independent input/receipt')
+    return pointer
 
 
 def replay(engine, ref):
