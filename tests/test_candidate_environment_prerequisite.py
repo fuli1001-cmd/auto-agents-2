@@ -9,6 +9,7 @@ from test_workflow import CodingAgent, engine
 
 from auto_agents_2.candidate_environment_prerequisite import (
     PREFIX,
+    answer_projection,
     bind_question,
     finish,
     require,
@@ -129,6 +130,215 @@ async def test_original_preparation_question_is_bound_without_answer_or_retry_au
     assert workflow.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'failed'
     assert (workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)) == before
     assert len(commands) == 1
+
+
+async def test_actual_answer_consumption_is_atomic_without_new_round_or_preparation(tmp_path, monkeypatch):
+    workflow, rid, ref, commands, _, _ = await failed_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    body = require(workflow, ref, key)
+    question = workflow.store.pending(rid)[0]
+    original_budget = workflow.store.task_origin_state(rid)
+    original_candidate = workflow.authoring.candidates.record(ref)
+    workflow.store.answer(question['id'], 'y', question['artifact_hash'])
+    checkpoints, completed = workflow.store.checkpoints, []
+    counter = 'prerequisite/' + body['wait']['identity']
+    def after_normal_consumption(run, updates, **kwargs):
+        result = checkpoints(run, updates, **kwargs)
+        if counter in updates and updates.get('environment/prerequisite-wait', 'not-cleared') is None:
+            completed.append(dict(updates))
+            raise asyncio.CancelledError('Actual normal answer transaction committed, before stage revalidation')
+        return result
+    async def no_work(*args, **kwargs):
+        pytest.fail('Answer consumption cannot execute preparation or a model')
+    monkeypatch.setattr(workflow.store, 'checkpoints', after_normal_consumption)
+    monkeypatch.setattr(workflow.environments, 'ensure_candidate', no_work)
+    monkeypatch.setattr(workflow.agent, 'invoke', no_work)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(completed) == 1
+    assert workflow.store.get(rid, counter) == 1
+    assert workflow.store.get(rid, 'environment/prerequisite-wait') is None
+    assert workflow.store.get(rid, 'environment/prerequisite-queue') == {}
+    assert workflow.store.get(rid, key + '/answer-input')['question_row']['id'] == question['id']
+    assert workflow.store.get(rid, key + '/answer-input')['question_row']['answer'] == 'y'
+    assert workflow.store.get(rid, key + '/answer')['updates'] == completed[0]
+    assert workflow.store.pending(rid) == []
+    assert workflow.store.task_origin_state(rid) == original_budget
+    assert workflow.authoring.candidates.record(ref) == original_candidate
+    assert workflow.store.get(rid, key + '/revalidation') is None
+    assert len(commands) == 1
+    with workflow.store.connect() as db:
+        db.execute('BEGIN')
+        assert require(workflow, ref, key, db=db) == body
+        assert answer_projection(workflow, db, ref, key, body)['result'] == workflow.store.get(rid, key + '/answer')
+    with pytest.raises(StateConflict, match='Failed preparation'):
+        workflow.authoring.candidates.execution_binding(ref, [])
+
+
+async def answered_case(tmp_path, monkeypatch):
+    workflow, rid, ref, commands, _, _ = await failed_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    body = require(workflow, ref, key)
+    question = workflow.store.pending(rid)[0]
+    workflow.store.answer(question['id'], 'y', question['artifact_hash'])
+    async def no_work(*args, **kwargs):
+        pytest.fail('Answer consumption must not dispatch a model or preparation')
+    monkeypatch.setattr(workflow.environments, 'ensure_candidate', no_work)
+    monkeypatch.setattr(workflow.agent, 'invoke', no_work)
+    return workflow, rid, ref, commands, body, question
+
+
+async def test_answer_transaction_rolls_back_each_normal_and_owner_write_then_consumes_once(tmp_path, monkeypatch):
+    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    counter = 'prerequisite/' + body['wait']['identity']
+    checkpoints, put = workflow.store.checkpoints, workflow.store._put
+    before_queue = workflow.store.get(rid, 'environment/prerequisite-queue')
+    before_budget = workflow.store.task_origin_state(rid)
+    before_source = workflow.authoring.candidates.record(ref)
+    cuts = []
+    slots = [counter, 'environment/prerequisite-wait', 'environment/prerequisite-queue',
+             key + '/answer-input', key + '/answer']
+    for selected in slots:
+        def cut_transaction(run, updates, **kwargs):
+            if counter in updates and updates.get('environment/prerequisite-wait', 'not-cleared') is None:
+                def after_write(db, run, slot, value):
+                    result = put(db, run, slot, value)
+                    if slot == selected:
+                        cuts.append(slot)
+                        raise asyncio.CancelledError('Actual answer write before transaction commit')
+                    return result
+                with monkeypatch.context() as patch:
+                    patch.setattr(workflow.store, '_put', after_write)
+                    return checkpoints(run, updates, **kwargs)
+            return checkpoints(run, updates, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(workflow.store, 'checkpoints', cut_transaction)
+            with pytest.raises(asyncio.CancelledError):
+                await workflow.start(run_id=rid)
+        assert cuts[-1] == selected
+        assert workflow.store.get(rid, counter) is None
+        assert workflow.store.get(rid, 'environment/prerequisite-wait') == body['wait']
+        assert workflow.store.get(rid, 'environment/prerequisite-queue') == before_queue
+        assert workflow.store.get(rid, key + '/answer-input') is None
+        assert workflow.store.get(rid, key + '/answer') is None
+        assert workflow.store.question(question['id'])['answer'] == 'y'
+        assert workflow.store.task_origin_state(rid) == before_budget
+    assert cuts == slots
+    completed = []
+    def after_commit(run, updates, **kwargs):
+        result = checkpoints(run, updates, **kwargs)
+        if counter in updates and updates.get('environment/prerequisite-wait', 'not-cleared') is None:
+            completed.append(dict(updates))
+            raise asyncio.CancelledError('Actual answer committed before revalidation')
+        return result
+    monkeypatch.setattr(workflow.store, 'checkpoints', after_commit)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(completed) == 1 and workflow.store.get(rid, counter) == 1
+    assert workflow.store.get(rid, key + '/answer')['updates'] == completed[0]
+    assert workflow.authoring.candidates.record(ref) == before_source
+    assert workflow.store.task_origin_state(rid) == before_budget and len(commands) == 1
+    assert workflow.store.question(question['id'])['answer'] == 'y'
+
+
+@pytest.mark.parametrize('point,damage', [('after_ask', 'question'), ('before_begin', 'question'),
+                                         ('before_begin', 'budget'), ('before_begin', 'product_answer')])
+async def test_answer_consumption_preserves_await_or_final_begin_drift(tmp_path, monkeypatch, point, damage):
+    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    counter = 'prerequisite/' + body['wait']['identity']
+    changed = []
+    original_budget = workflow.store.task_origin_state(rid)
+    def inject():
+        changed.append(damage)
+        if damage == 'question':
+            with workflow.store.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('UPDATE questions SET prompt=? WHERE id=?', ('CONCURRENT_QUESTION_POSTIMAGE', question['id']))
+        elif damage == 'budget':
+            slot = {**workflow.store.get(rid, 'rounds/T1'), 'stalled': 47}
+            workflow.store.checkpoint(rid, 'rounds/T1', slot)
+        else:
+            extra = workflow.store.request(rid, 'clarify/new-source/0', 'New source fact', 'new-source-hash')
+            workflow.store.answer(extra['id'], 'New actual requirement', 'new-source-hash')
+    if point == 'after_ask':
+        ask = workflow._ask
+        async def after_ask(*args, **kwargs):
+            result = await ask(*args, **kwargs)
+            if args[1] == counter + '/0':
+                inject()
+            return result
+        monkeypatch.setattr(workflow, '_ask', after_ask)
+    else:
+        checkpoints = workflow.store.checkpoints
+        def before_begin(run, updates, **kwargs):
+            if counter in updates and updates.get('environment/prerequisite-wait', 'not-cleared') is None:
+                inject()
+            return checkpoints(run, updates, **kwargs)
+        monkeypatch.setattr(workflow.store, 'checkpoints', before_begin)
+    refused = []
+    async def pause_on_actual_guard(question):
+        fault = workflow.store.get(rid, 'recovery/current-fault')
+        assert fault['reason_code'] == 'state_conflict'
+        expected_reason = ('Preparation answer is not the exact active source-bound retry choice' if damage == 'question'
+                           else 'Failed preparation authority/answers/budgets/consumer changed')
+        assert fault['human_requirement']['reason'] == expected_reason
+        assert question['artifact_hash'] != body['wait']['identity']
+        refused.append(damage)
+        raise asyncio.CancelledError('Normal engine source-guard boundary paused without consumption')
+    monkeypatch.setattr(workflow, 'question_handler', pause_on_actual_guard)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert refused == [damage]
+    assert changed == [damage]
+    assert workflow.store.get(rid, counter) is None
+    assert workflow.store.get(rid, 'environment/prerequisite-wait') == body['wait']
+    assert workflow.store.get(rid, key + '/answer-input') is None
+    assert workflow.store.get(rid, key + '/answer') is None
+    assert workflow.store.question(question['id'])['answer'] == 'y'
+    assert not any(event['kind'] == 'workflow.internal_error' for event in workflow.store.events(rid))
+    assert len(commands) == 1
+    if damage == 'question':
+        assert workflow.store.question(question['id'])['prompt'] == 'CONCURRENT_QUESTION_POSTIMAGE'
+    elif damage == 'budget':
+        assert workflow.store.get(rid, 'rounds/T1')['stalled'] == 47
+    else:
+        assert any(q['answer'] == 'New actual requirement' for q in workflow.store.decision_questions(rid, ['clarify/new-source/0']))
+    if damage != 'budget':
+        assert workflow.store.task_origin_state(rid) == original_budget
+
+
+@pytest.mark.parametrize('damage', ['input', 'both', 'question'])
+async def test_completed_answer_producer_loss_cannot_reset_counter_or_reopen_source(tmp_path, monkeypatch, damage):
+    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    counter = 'prerequisite/' + body['wait']['identity']
+    checkpoints = workflow.store.checkpoints
+    def after_commit(run, updates, **kwargs):
+        result = checkpoints(run, updates, **kwargs)
+        if counter in updates and updates.get('environment/prerequisite-wait', 'not-cleared') is None:
+            raise asyncio.CancelledError('Actual completed answer before next stage')
+        return result
+    monkeypatch.setattr(workflow.store, 'checkpoints', after_commit)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert workflow.store.get(rid, counter) == 1 and workflow.store.get(rid, key + '/answer')
+    budget = workflow.store.task_origin_state(rid)
+    if damage == 'question':
+        with workflow.store.connect() as db:
+            db.execute('UPDATE questions SET prompt=? WHERE id=?', ('CHANGED_COMPLETED_QUESTION', question['id']))
+    else:
+        workflow.store.invalidate(rid, [key + '/answer-input', *([key + '/answer'] if damage == 'both' else [])])
+    def no_new_record(*args, **kwargs):
+        pytest.fail('Missing completed answer cannot regenerate consumption or reset budgets')
+    monkeypatch.setattr(workflow.artifacts, 'put', no_new_record)
+    with pytest.raises(StateConflict):
+        require(workflow, ref, key)
+    with pytest.raises(StateConflict, match='Failed preparation'):
+        workflow.authoring.candidates.execution_binding(ref, [])
+    assert workflow.store.get(rid, counter) == 1 and len(commands) == 1
+    assert workflow.store.task_origin_state(rid) == budget
 
 
 async def test_registered_question_output_cut_recovers_without_new_material_or_preparation(tmp_path, monkeypatch):

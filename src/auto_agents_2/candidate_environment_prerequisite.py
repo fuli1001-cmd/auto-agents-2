@@ -88,7 +88,16 @@ def begin(engine, ref, binding, started):
 def _current(engine, db, frozen, *, marked):
     candidates, store = engine.authoring.candidates, engine.store
     ref = CandidateRef.model_validate(frozen['candidate'])
-    if controls(engine, db, ref.run) != frozen['controls']:
+    expected_controls = {**frozen['controls']}
+    key = PREFIX + ref.id
+    if (store.checkpoint_get_db(db, ref.run, key + '/answer') is not None
+            or store.checkpoint_get_db(db, ref.run, key + '/answer-input') is not None):
+        body = store.checkpoint_get_db(db, ref.run, key + '/input')
+        if not body or body['input'] != frozen:
+            raise StateConflict('Answered preparation lost its original failure input')
+        image = answer_projection(engine, db, ref, key, body)
+        expected_controls.update(image['control_updates'])
+    if controls(engine, db, ref.run) != expected_controls:
         raise StateConflict('Failed preparation authority/answers/budgets/consumer changed')
     if engine.config.load().sensitive_paths != frozen['candidate_record']['spec']['sensitive_paths']:
         raise StateConflict('Failed preparation privacy policy changed')
@@ -288,21 +297,28 @@ def _question_source(engine, rid, pending):
     return ref, key
 
 
-def question_value(engine, rid, ref, key, *, db):
+def _question_definition(engine, body, failure, counter):
     from .interaction import choice_spec, question_text
-    body = require(engine, ref, key, db=db)
     pending = body['wait']
     counter_key = 'prerequisite/' + pending['identity']
-    counter = engine.store.checkpoint_get_db(db, rid, counter_key)
     attempt = 0 if counter is None else counter
     if type(attempt) is not int or attempt < 0:
         raise StateConflict('Preparation question lost its cumulative prerequisite counter')
     interaction = choice_spec(['已处理，重新核对', '暂停，稍后续跑'], ['retry', 'pause'], yes_no=True)
     interaction['pause_on'] = 'n'
-    return {'version': 1, 'failure': engine.store.checkpoint_get_db(db, rid, key)['receipt'],
+    return {'version': 1, 'failure': failure,
         'wait': pending, 'counter_before': counter, 'question_key': f'{counter_key}/{attempt}',
         'artifact_hash': pending['identity'],
         'prompt': question_text(engine._environment_boundary(pending).requirement.prompt()), 'interaction': interaction}
+
+
+def question_value(engine, rid, ref, key, *, db):
+    body = require(engine, ref, key, db=db)
+    counter_key = 'prerequisite/' + body['wait']['identity']
+    counter = body['input']['controls'].get(counter_key)
+    if engine.store.checkpoint_get_db(db, rid, counter_key) != counter:
+        raise StateConflict('Preparation question cannot refresh its original counter')
+    return _question_definition(engine, body, engine.store.checkpoint_get_db(db, rid, key)['receipt'], counter)
 
 
 def bind_question(engine, rid, pending, question_key, prompt, interaction):
@@ -350,12 +366,118 @@ def require_question(engine, rid, ref, key, value, *, db):
     return pointer
 
 
+def _queue_image(engine, snapshot, pending):
+    if (not isinstance(snapshot, dict) or set(snapshot) != {'present', 'value'}
+            or type(snapshot['present']) is not bool
+            or (snapshot['present'] and not isinstance(snapshot['value'], dict))
+            or (not snapshot['present'] and snapshot['value'] is not None)):
+        raise StateConflict('Answered preparation lost its exact original queue observation')
+    queue = deepcopy(snapshot['value']) if snapshot['present'] else {}
+    for identity, item in queue.items():
+        engine._environment_boundary(item)
+        if identity != item['identity']:
+            raise StateConflict('Answered preparation queue identity changed')
+    if pending['identity'] in queue and queue[pending['identity']] != pending:
+        raise StateConflict('Answered preparation cannot consume another queued observation')
+    queue.pop(pending['identity'], None)
+    return queue
+
+
+def _queue_snapshot(store, db, rid):
+    missing = object()
+    value = store.checkpoint_get_db(db, rid, 'environment/prerequisite-queue', missing)
+    return {'present': value is not missing, 'value': None if value is missing else value}
+
+
+def _answer_values(engine, db, ref, key, body, pointer, answered, queue_before):
+    store = engine.store
+    failure = store.checkpoint_get_db(db, ref.run, key)
+    if (not isinstance(failure, dict)
+            or failure != {'version': 1, 'phase': 'failed', 'input': digest(body), 'receipt': failure.get('receipt')}):
+        raise StateConflict('Answered preparation lost its original completed failure')
+    if (engine.artifacts.reference(body, 'candidate_environment_prerequisite') != failure['receipt']
+            or not _registered(engine, db, ref.run, failure['receipt'], body)):
+        raise StateConflict('Answered preparation lost its original failure artifact')
+    counter_key = 'prerequisite/' + body['wait']['identity']
+    counter = body['input']['controls'].get(counter_key)
+    question = _question_definition(engine, body, failure['receipt'], counter)
+    if (store.checkpoint_get_db(db, ref.run, key + '/question') != pointer
+            or engine.artifacts.reference(question, 'candidate_environment_question') != pointer
+            or not _registered(engine, db, ref.run, pointer, question)):
+        raise StateConflict('Answered preparation changed its original question binding')
+    if not isinstance(answered, dict):
+        raise StateConflict('Original answered prerequisite receipt is missing')
+    row = db.execute('SELECT * FROM questions WHERE id=? AND run_id=?', (answered.get('id'), ref.run)).fetchone()
+    if (row is None or store._question(row) != answered or answered.get('superseded')
+            or answered.get('key') != question['question_key'] or answered.get('answer') != 'y'
+            or any(answered.get(name) != question[name] for name in ('prompt', 'interaction', 'artifact_hash'))):
+        raise StateConflict('Preparation answer is not the exact active source-bound retry choice')
+    updates = {counter_key: (0 if counter is None else counter) + 1,
+        'environment/prerequisite-wait': None,
+        'environment/prerequisite-queue': _queue_image(engine, queue_before, body['wait'])}
+    value = {'version': 1, 'failure': failure['receipt'], 'question': pointer,
+        'question_row': deepcopy(answered), 'queue_before': deepcopy(queue_before)}
+    result = {'version': 1, 'input': digest(value), 'updates': updates}
+    return value, result, updates, {counter_key: updates[counter_key]}
+
+
+def answer_projection(engine, db, ref, key, body):
+    """Only this normal question consumption can advance the frozen counter."""
+    try:
+        value = engine.store.checkpoint_get_db(db, ref.run, key + '/answer-input')
+        result = engine.store.checkpoint_get_db(db, ref.run, key + '/answer')
+        if not value or not result:
+            raise StateConflict('Answered preparation lost its complete consumption producers')
+        expected, outcome, updates, control_updates = _answer_values(engine, db, ref, key, body,
+            value['question'], value['question_row'], value['queue_before'])
+        if (value != expected or result != outcome
+                or any(engine.store.checkpoint_get_db(db, ref.run, name) != after for name, after in updates.items())):
+            raise StateConflict('Answered preparation changed its exact consumed postimage')
+        return {'input': value, 'result': result, 'control_updates': control_updates}
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Answered preparation proof is missing or corrupt') from exc
+
+
+def answer_publication(engine, rid, pending, pointer, answered, queue_before, proposed):
+    """Join the ordinary counter/wait/queue transaction; no command starts here."""
+    try:
+        question = engine.artifacts.json(pointer)
+        body = engine.artifacts.json(question['failure'])
+        ref = CandidateRef.model_validate(body['input']['candidate'])
+        key = PREFIX + ref.id
+        if ref.run != rid or pending != body['wait']:
+            raise StateConflict('Preparation answer belongs to another original failure')
+        with engine.store.connect() as db:
+            db.execute('BEGIN')
+            if require(engine, ref, key, db=db) != body:
+                raise StateConflict('Preparation answer lost its original failure source')
+            require_question(engine, rid, ref, key, question, db=db)
+            value, outcome, updates, _ = _answer_values(engine, db, ref, key, body, pointer, answered, queue_before)
+            if proposed != updates or _queue_snapshot(engine.store, db, rid) != queue_before:
+                raise StateConflict('Preparation answer changed its actual queue/counter update input')
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Preparation answer input is missing or corrupt') from exc
+    def publish(db, actual):
+        if (actual != updates or require(engine, ref, key, db=db) != body
+                or require_question(engine, rid, ref, key, question, db=db) != pointer
+                or _queue_snapshot(engine.store, db, rid) != queue_before
+                or engine.store.checkpoint_get_db(db, rid, key + '/answer-input') is not None
+                or engine.store.checkpoint_get_db(db, rid, key + '/answer') is not None
+                or _answer_values(engine, db, ref, key, body, pointer, answered, queue_before)[:3] != (value, outcome, updates)
+                or db.execute('SELECT status FROM runs WHERE id=?', (rid,)).fetchone()[0] != 'RUNNING'):
+            raise StateConflict('Preparation answer changed before its exact normal consumption transaction')
+        return {key + '/answer-input': value, key + '/answer': outcome}
+    return publish
+
+
 def replay(engine, ref):
     key = PREFIX + ref.id
     if engine.store.get(ref.run, key) is None and engine.store.get(ref.run, key + '/input') is None:
         return
     finish(engine, ref, key)
     body = require(engine, ref, key)
+    if engine.store.get(ref.run, key + '/answer') is not None:
+        raise StateConflict('Answered preparation needs its single reserved revalidation episode; no automatic retry')
     raise engine._environment_boundary(body['wait'])
 
 

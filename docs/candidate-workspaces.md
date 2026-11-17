@@ -2052,3 +2052,18 @@ question without another material write, command or model call. Counter/wait
 replacement or missing evidence preserves the newer state and issues no question
 from the stale binding. This records neither an answer nor a retry grant; normal
 answer consumption and one authorized revalidation remain separate steps.
+
+Normal answer consumption now carries the actual returned question row across
+the await and verifies its active `y`, prompt, choices and source hash in the final
+transaction. The ordinary counter increment, wait clearing, removal of only this
+queued observation and independent consumption producers commit together. Only
+that proof admits the corresponding counter postimage; it does not refresh old
+source/authority/budget inputs or authorize execution.
+
+All normal and owner write points roll back together on interruption, leaving the
+external answer durable for a once-only retry of record consumption. Await/final
+transaction drift preserves the replacement question, budget or requirement
+answer and pauses at the actual source guard without consumption. Lost completed
+proof cannot reset the counter or reopen source. Existing ordinary and parallel
+wait contracts retain their behavior. A new environment attempt still needs its
+own exact reservation and controlled readiness/execution boundary.

@@ -407,14 +407,19 @@ class WorkflowEngine:
             raise StateConflict("Pending environment observation changed; preserve its original question")
         return boundary
 
-    def _environment_waits(self, rid):
-        pending = self.store.get(rid, "environment/prerequisite-queue", {})
+    def _environment_waits(self, rid, *, raw_out=None):
+        missing = object()
+        raw = self.store.get(rid, "environment/prerequisite-queue", missing)
+        pending = {} if raw is missing else raw
         if not isinstance(pending, dict):
             raise StateConflict("Invalid pending environment observations; preserve their original questions")
         for identity, item in pending.items():
             self._environment_boundary(item)
             if identity != item["identity"]:
                 raise StateConflict("Pending environment observation identity changed")
+        if raw_out is not None:
+            from copy import deepcopy
+            raw_out.update(present=raw is not missing, value=None if raw is missing else deepcopy(raw))
         return pending
 
     async def _resume_environment_waits(self, rid):
@@ -475,10 +480,15 @@ class WorkflowEngine:
             prior = next((q for q in retained if q["artifact_hash"] == identity), None)
             if prior:
                 prompt = self.store.question(prior["id"])["prompt"]
+        preparation_question = None
+        answer_receipt = {}
         if observed_environment:
             from .candidate_environment_prerequisite import bind_question
-            bind_question(self, rid, pending, question_key, prompt, interaction)
-        await self._ask(rid, question_key, prompt, identity, interaction)
+            preparation_question = bind_question(self, rid, pending, question_key, prompt, interaction)
+        if preparation_question is None:
+            await self._ask(rid, question_key, prompt, identity, interaction)
+        else:
+            await self._ask(rid, question_key, prompt, identity, interaction, _receipt_out=answer_receipt)
         if source_wait is not None:
             questions = self.store.decision_questions(rid, [f"{key}/{attempt}"])
             matching = [question for question in questions
@@ -503,12 +513,22 @@ class WorkflowEngine:
             granted.pop("error_input")
             updates[failed_key] = granted
         if observed_environment:
-            queued = self._environment_waits(rid)
+            queue_before = {}
+            queued = (self._environment_waits(rid, raw_out=queue_before) if preparation_question is not None
+                      else self._environment_waits(rid))
             if identity in queued and queued[identity] != pending:
                 raise StateConflict("Queued environment observation no longer matches its original answer")
             queued.pop(identity, None)
             updates.update({wait_key: None, "environment/prerequisite-queue": queued})
-        self.store.checkpoints(rid, updates)
+        publication = None
+        if preparation_question is not None:
+            from .candidate_environment_prerequisite import answer_publication
+            publication = answer_publication(self, rid, pending, preparation_question,
+                answer_receipt.get('question'), queue_before, updates)
+        if publication is None:
+            self.store.checkpoints(rid, updates)
+        else:
+            self.store.checkpoints(rid, updates, publication=publication)
 
     def _internal_error(self, rid, error):
         import traceback
@@ -1058,7 +1078,7 @@ class WorkflowEngine:
                 safe_event(self.store, rid, "maintenance.failed", {"error_type": type(exc).__name__})
                 elapsed = 0
 
-    async def _ask(self, rid, key, prompt, artifact_hash="", interaction=None) -> str:
+    async def _ask(self, rid, key, prompt, artifact_hash="", interaction=None, *, _receipt_out=None) -> str:
         from .output_limit_recovery import Incident
         incident = Incident(self.store, rid)
         if incident.active():
@@ -1125,6 +1145,9 @@ class WorkflowEngine:
             # A pause is not a reusable confirmation on the next resume.
             self.store.supersede_questions(rid, key, include_answered=True)
             raise asyncio.CancelledError()
+        if _receipt_out is not None:
+            from copy import deepcopy
+            _receipt_out['question'] = deepcopy(question)
         return answer
 
     def _prototype_reentry_context(self, rid, work, context, *, review=False):
