@@ -2302,6 +2302,16 @@ the mutable task slot, preventing missing/replaced consumers from starting a new
 author. Narrow routing probes and normal non-owner compatibility are separate
 from the full same-source workflow tests.
 
+The next normal task merge has a bounded input-reservation primitive. It freezes
+the exact accepted consumer/success/progress proof and managed integration
+HEAD/root/gitfile, complete disk/Git membership, bytes and modes, plus the
+expected accepted entries/modes. First publication revalidates all evidence,
+budgets and the complete integration scene in the same transaction. Completed
+reservation consumes its registered original artifact read-only. A user file
+added to integration refuses and remains untouched; no merge, ref, checkpoint,
+done or counter write occurs. The primitive has an actual same-source workflow
+test; the normal development loop has not yet been wired to execute its handoff.
+
 This does not update develop/done or integrate Git. Integration, final delivery,
 permit/cycle completion for separately authorized recovery routes, and failure
 terminal handovers remain unfinished. These local tests do not qualify a native

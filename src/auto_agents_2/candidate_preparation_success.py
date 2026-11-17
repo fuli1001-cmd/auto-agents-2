@@ -134,15 +134,20 @@ def _call(engine, rid, task, plan, saved, context):
 
 
 def require_completed(engine, rid, task, plan, saved, context):
-    from .candidate_preparation_acceptance import require_protection
-    call = _call(engine, rid, task, plan, saved, context)
     with engine.store.connect() as db:
         db.execute('BEGIN')
-        call.guard(db)
-        pairs = projection(engine, db, call.ref)
-        if pairs.get('develop/task/' + task.id, (None, None))[1] != saved:
-            raise StateConflict('Preparation success lost its original accepted consumer')
-        require_protection(engine, db, call.ref, engine.authoring.candidates.record(call.ref))
+        return require_completed_db(engine, db, rid, task, plan, saved, context)
+
+
+def require_completed_db(engine, db, rid, task, plan, saved, context):
+    """Consume the same complete proof inside a caller's final transaction."""
+    from .candidate_preparation_acceptance import require_protection
+    call = _call(engine, rid, task, plan, saved, context)
+    call.guard(db)
+    pairs = projection(engine, db, call.ref)
+    if pairs.get('develop/task/' + task.id, (None, None))[1] != saved:
+        raise StateConflict('Preparation success lost its original accepted consumer')
+    require_protection(engine, db, call.ref, engine.authoring.candidates.record(call.ref))
     return saved['commit']
 
 

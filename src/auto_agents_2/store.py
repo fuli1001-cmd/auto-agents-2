@@ -148,7 +148,7 @@ class Store:
                 '/task-checks-input', '/task-checks', '/task-tested', '/task-review-input', '/task-review-launch', '/task-review',
                 '/task-reviewed', '/candidate-gates-input', '/candidate-acceptance-input', '/candidate-acceptance',
                 '/candidate-commit-input', '/candidate-commit-intent', '/candidate-commit',
-                '/task-success-input', '/task-success')) or (
+                '/task-success-input', '/task-success', '/task-integration-input')) or (
                     key.startswith('candidate-environment-prerequisite/') and '/candidate-gate/' in key):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
