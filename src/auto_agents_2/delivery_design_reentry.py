@@ -45,6 +45,51 @@ ARCHIVE_KEYS = {"design", "candidate/design", "design/review-receipt", "authorit
 ARCHIVE_PREFIXES = ("invocation/", "provider-result/", "verify/")
 
 
+async def resume_final_adoption(engine, rid, journal):
+    """Consume an existing final owner before opening the old delivery view.
+
+    Discovery is not approval: adopt_final still verifies the full original
+    episode. Earlier owner stages deliberately cannot fall through to delivery.
+    """
+    owner = DeliveryDesignReentry(engine)
+    keys = set()
+    binding = journal.get("candidate_binding")
+    try:
+        if journal.get("phase") == "reintegrating" and binding and journal.get("incoming"):
+            key = PREFIX + digest([binding, journal["incoming"]])
+            if engine.store.get(rid, key) is not None or engine.store.get(rid, key + "/input") is not None:
+                keys.add(key)
+        if binding:
+            ref = CandidateRef.model_validate(binding["candidate"])
+            baseline = engine.artifacts.json(ref.baseline)
+            key = baseline.get("contracts", {}).get("delivery_final_reentry")
+            if key:
+                if ref.run != rid or not isinstance(key, str) or not key.startswith(PREFIX):
+                    raise StateConflict("Delivery final source names a different continuation owner")
+                keys.add(key)
+        if not keys:
+            return False
+        if len(keys) != 1:
+            raise StateConflict("Delivery cannot choose between different retained owners")
+        key = keys.pop()
+        cursor = engine.store.get(rid, key)
+        producer = engine.store.get(rid, key + "/input")
+        if not cursor or producer != {"version": 1, "input": cursor.get("input")}:
+            raise StateConflict("Delivery continuation lost its original independent owner input")
+        value = owner.require_publication_artifact(cursor["input"])
+        original = value["journal"]
+        if (value.get("run") != rid or key != PREFIX + digest([original["candidate_binding"], original["incoming"]])):
+            raise StateConflict("Delivery continuation owner differs from its original journal")
+        if engine.store.get(rid, key + "/final-verified") is None:
+            raise StateConflict("Retained design/plan/task continuation must finish before ordinary delivery can resume")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise StateConflict("Delivery continuation input is missing or corrupt; preserve it without fallback") from exc
+    adopted = await owner.adopt_final(rid, key)
+    if engine.store.get(rid, "delivery/journal") != adopted["journal"]:
+        raise StateConflict("Original delivery journal changed after its verified adoption")
+    return True
+
+
 class DesignSubmission(Record):
     version: Literal[1] = 1
     input_hash: str

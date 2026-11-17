@@ -1910,6 +1910,9 @@ class WorkflowEngine:
                 self.store.update(rid, status="PAUSED", pause_reason="requested_stage_boundary")
                 return self.store.run(rid)
             journal = self.store.get(rid, "delivery/journal")
+            from .delivery_design_reentry import resume_final_adoption
+            if await resume_final_adoption(self, rid, journal):
+                journal = self.store.get(rid, "delivery/journal")
             if (journal.get("plan") or {}).get("preview"):
                 try:
                     await self._ensure_prototype_approval(rid, Path(journal["work"]))

@@ -1985,3 +1985,11 @@ and refuses both initial adoption and restart. Earlier published final consumers
 and the once-only observation remain intact. This bounded journal CAS does not
 publish the target or connect the automatic owner loop; normal delivery routing,
 later delivery phases and full end-to-end success still require integration.
+
+Engine delivery recovery now identifies a retained final owner before ordinary
+delivery reaudit or material views. The original reintegration identity and the
+final source's immutable baseline contract locate the owner independently of a
+mutable cursor marker. Missing input or unfinished owner stages refuse before
+falling back. An already-verified final uses the same strict adoption consumer;
+ordinary non-owner ready/runtime recovery retains its existing behavior. This
+entry seam does not yet orchestrate the earlier design/plan/task stages.
