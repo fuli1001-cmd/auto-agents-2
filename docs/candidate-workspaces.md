@@ -1993,3 +1993,14 @@ mutable cursor marker. Missing input or unfinished owner stages refuse before
 falling back. An already-verified final uses the same strict adoption consumer;
 ordinary non-owner ready/runtime recovery retains its existing behavior. This
 entry seam does not yet orchestrate the earlier design/plan/task stages.
+
+An explicit owner continuation now composes the existing guarded design,
+PlanPatch, normal task scheduler, fresh final initialization and final acceptance
+methods before journal adoption. Its normal backend note case then re-enters the
+real engine, publishes through ordinary delivery and completes runtime and
+resource consumers with one implementation round. The plan revision and actual
+stage return remain cumulative. A scoped task-repair final-input consumer is
+still missing; revision/repair branches retain their refusals rather than gaining
+new writer permission. Automatic initial-event routing, interruption recovery
+through later normal-delivery phases and stale-final rejection still need their
+own production evidence.

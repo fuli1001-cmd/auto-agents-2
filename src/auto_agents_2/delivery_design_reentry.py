@@ -139,6 +139,39 @@ class DeliveryDesignReentry:
         self.engine, self.store = engine, engine.store
         self.candidates, self.artifacts = engine.authoring.candidates, engine.artifacts
 
+    async def continue_owner(self, rid, key):
+        """Compose the existing guarded stages on this episode's private source.
+
+        The normal task scheduler retains or inspects accepted work. Repair and
+        revision episodes keep their existing refusals until their own source-
+        bound continuation is implemented; this method grants no writer scope.
+        """
+        from .models import parse_plan
+        if self.store.get(rid, key + "/final-verified") is not None:
+            return await self.adopt_final(rid, key)
+        if self.store.get(rid, key + "/plan-completion") is None:
+            await self.publish_design(rid, key)
+            await self.complete_plan(rid, key)
+        self.require_current(rid, key)
+        if self.store.get(rid, key + "/task-followup-dispatch") is None:
+            await self.dispatch_task_followup(rid, key)
+        with authority_read_snapshot(self.store) as db:
+            self.require_current_db(db, rid, key)
+            _, mapping = self.require_task_transition_db(db, rid, key)
+            plan = parse_plan(self.store.checkpoint_get_db(db, rid, "plan"))
+            activation = self.store.checkpoint_get_db(db, rid, key + "/plan-activation")
+            if any(row["disposition"] == "repair" for row in mapping["tasks"].values()):
+                raise StateConflict("Delivery design continuation awaits its scoped task repair and final-input consumer")
+            work = Path(activation["journal"]["integration"])
+            context = {"specification": self.store.checkpoint_get_db(db, rid, "clarify"),
+                "design": self.store.checkpoint_get_db(db, rid, "design"),
+                "provider_research": self.store.checkpoint_get_db(db, rid, "provider_research"),
+                "prototype": self.store.checkpoint_get_db(db, rid, "prototype")}
+        await self.engine._develop(rid, work, plan, context)
+        self.prepare_final_source(rid, key)
+        await self.publish_final_verified(rid, key)
+        return await self.adopt_final(rid, key)
+
     def _guards(self, db, rid, extra):
         values = {name: self.store.checkpoint_get_db(db, rid, name) for name in (*KEYS, *extra)}
         # Resolve references from this same snapshot, never a preceding get().

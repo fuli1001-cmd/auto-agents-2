@@ -6021,6 +6021,51 @@ async def test_original_journal_concurrent_budget_change_is_preserved_before_ado
         tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_publish_adopt_cas")
 
 
+async def test_owner_continuation_delivers_original_journal_with_one_implementation(tmp_path, monkeypatch):
+    from auto_agents_2.engine import WorkflowEngine
+    from auto_agents_2.workspace import git, tree_hash
+
+    workflow, value, owner, calls, writes, reviews = await design_plan_review_fixture(tmp_path, monkeypatch)
+    rid, key = value["rid"], value["key"]
+    old_source = Path(value["journal"]["candidate_binding"]["candidate"]["source"])
+    old_hash = tree_hash(old_source)
+    original_rounds = workflow.store.task_origin_state(rid)
+    original_replans = workflow.store.run(rid)["data"].get("replans", 0)
+    invoke = workflow.agent.invoke
+
+    async def no_unexpected_recovery(stage, context, *args, **kwargs):
+        if context.get("review_kind") == "recovery_diagnosis":
+            pytest.fail("Unexpected recovery diagnosis in the normal approved owner-continuation path")
+        return await invoke(stage, context, *args, **kwargs)
+
+    monkeypatch.setattr(workflow.agent, "invoke", no_unexpected_recovery)
+
+    async def run_owner(run, **kwargs):
+        adopted = await owner.continue_owner(run, key)
+        assert adopted["journal"]["phase"] == "ready"
+        assert adopted["journal"]["old"] == value["journal"]["incoming"]
+        for field in ("reintegrations", "runtime_budget_used"):
+            assert adopted["journal"][field] == value["journal"][field]
+        assert tree_hash(old_source) == old_hash
+        # Re-enter the real engine before its ordinary delivery audit/view. No
+        # publication, runtime or resource-completion consumer is substituted.
+        return await WorkflowEngine._execute(workflow, run)
+
+    monkeypatch.setattr(workflow, "_execute", run_owner)
+    result = await workflow.start(run_id=rid)
+    assert result["status"] == "SUCCEEDED" and result["data"]["outcome"] == "DELIVERED"
+    assert sum(stage == "implement" for stage, _ in workflow.agent.calls) == 1
+    assert len(writes) == len(reviews) == 1
+    assert workflow.store.task_origin_state(rid)["budgets"]["T1"]["round"] == original_rounds["budgets"]["T1"]["round"] == 1
+    assert workflow.store.get(rid, "plan_revision/current")["revision"] == 2
+    assert result["data"]["replans"] == original_replans + 1
+    receipt = workflow.store.get(rid, "delivery/receipt")
+    assert receipt["reintegrations"] == value["journal"]["reintegrations"]
+    assert (workflow.project / ARCHITECTURE).read_text() == ORIGINAL + "Keep this concurrent integration note when delivering.\n"
+    assert git(workflow.project, "rev-parse", "HEAD") == receipt["candidate"]
+    assert not git(workflow.project, "status", "--porcelain")
+
+
 @pytest.mark.parametrize("boundary", ["gate_cut", "budget"])
 async def test_final_acceptance_actual_gate_interruption_and_publication_cas(tmp_path, monkeypatch, boundary):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
