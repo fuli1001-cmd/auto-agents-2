@@ -2067,3 +2067,13 @@ answer and pauses at the actual source guard without consumption. Lost completed
 proof cannot reset the counter or reopen source. Existing ordinary and parallel
 wait contracts retain their behavior. A new environment attempt still needs its
 own exact reservation and controlled readiness/execution boundary.
+
+The consumed answer can now reserve one distinct current readiness request on the
+same candidate. Its immutable input and independent choice bind the real failure,
+question, consumed answer, candidate record, profile, selectors, all controls and
+a digest of resolver environment inputs. Reservation changes no source, writer,
+environment result or implementation budget and starts no native operation.
+Existing reservation evidence is consumed read-only; loss or drift refuses rather
+than selecting new inputs. A transaction interruption rolls back selection while
+preserving the already-consumed answer, then resumes the same request once. The
+actual readiness/probe execution and completion consumer remain unconnected.

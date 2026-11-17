@@ -1,5 +1,6 @@
 """Bind a known failed initial preparation; this module grants no retry."""
 import json
+import os
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
@@ -470,6 +471,65 @@ def answer_publication(engine, rid, pending, pointer, answered, queue_before, pr
     return publish
 
 
+def revalidation_value(engine, db, ref, key):
+    """A distinct current request, never a relabeling of the failed attempt."""
+    from .profiles import ProjectProfile
+    body = require(engine, ref, key, db=db)
+    answer = answer_projection(engine, db, ref, key, body)
+    profile = ProjectProfile.detect(Path(ref.source), engine.config.load().project_profile)
+    plan = parse_plan(engine.store.checkpoint_get_db(db, ref.run, 'plan'))
+    value = {'version': 1, 'run': ref.run, 'candidate': ref.model_dump(),
+        'failure': engine.store.checkpoint_get_db(db, ref.run, key)['receipt'],
+        'question': engine.store.checkpoint_get_db(db, ref.run, key + '/question'),
+        'answer_input': digest(answer['input']), 'answer_result': digest(answer['result']),
+        'candidate_record': engine.store.checkpoint_get_db(db, ref.run, engine.authoring.candidates._key(ref.id)),
+        'environment': engine.store.checkpoint_get_db(db, ref.run, 'candidate-environment/' + ref.id),
+        'controls': controls(engine, db, ref.run),
+        'profile': {'name': profile.name, 'has_frontend': profile.has_frontend,
+                    'node_roots': [path.relative_to(Path(ref.source)).as_posix() for path in profile.node_roots]},
+        'selectors': {'environment_file': plan.environment_file, 'requirements_file': plan.requirements_file},
+        'resolver_environment': digest({name: value for name, value in os.environ.items()
+                                        if name.startswith(('PIP_', 'CONDA_'))})}
+    if require(engine, ref, key, db=db) != body:
+        raise StateConflict('Revalidation request changed while observing its exact source input')
+    return value
+
+
+def require_revalidation_reservation(engine, db, ref, key):
+    value = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation-input')
+    result = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation')
+    choice = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation-choice')
+    if (not value or result != {'version': 1, 'phase': 'reserved', 'input': digest(value), 'native_status': 'not_started'}
+            or choice != {'version': 1, 'key': key + '/revalidation', 'input': digest(value)}
+            or revalidation_value(engine, db, ref, key) != value):
+        raise StateConflict('Revalidation reservation lost its one exact source/answer input')
+    return result
+
+
+def reserve_revalidation(engine, ref):
+    """Reserve one same-directory readiness attempt; start no native operation."""
+    store = engine.store
+    key = PREFIX + ref.id
+    names = [key + '/revalidation-input', key + '/revalidation-choice', key + '/revalidation']
+    with store.connect() as db:
+        db.execute('BEGIN')
+        if any(store.checkpoint_get_db(db, ref.run, name) is not None for name in names):
+            return require_revalidation_reservation(engine, db, ref, key)
+        value = revalidation_value(engine, db, ref, key)
+    result = {'version': 1, 'phase': 'reserved', 'input': digest(value), 'native_status': 'not_started'}
+    choice = {'version': 1, 'key': key + '/revalidation', 'input': digest(value)}
+    def publish(db, updates):
+        if (updates or any(store.checkpoint_get_db(db, ref.run, name) is not None for name in names)
+                or revalidation_value(engine, db, ref, key) != value
+                or db.execute('SELECT status FROM runs WHERE id=?', (ref.run,)).fetchone()[0] != 'RUNNING'):
+            raise StateConflict('Revalidation request changed before its unique reservation transaction')
+        return {names[0]: value, names[1]: choice, names[2]: result}
+    store.checkpoints(ref.run, {}, publication=publish)
+    with store.connect() as db:
+        db.execute('BEGIN')
+        return require_revalidation_reservation(engine, db, ref, key)
+
+
 def replay(engine, ref):
     key = PREFIX + ref.id
     if engine.store.get(ref.run, key) is None and engine.store.get(ref.run, key + '/input') is None:
@@ -477,7 +537,8 @@ def replay(engine, ref):
     finish(engine, ref, key)
     body = require(engine, ref, key)
     if engine.store.get(ref.run, key + '/answer') is not None:
-        raise StateConflict('Answered preparation needs its single reserved revalidation episode; no automatic retry')
+        reserve_revalidation(engine, ref)
+        raise StateConflict('Reserved preparation needs its controlled readiness boundary; no automatic command retry')
     raise engine._environment_boundary(body['wait'])
 
 

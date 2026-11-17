@@ -14,6 +14,8 @@ from auto_agents_2.candidate_environment_prerequisite import (
     finish,
     require,
     require_question,
+    require_revalidation_reservation,
+    reserve_revalidation,
     retain,
 )
 from auto_agents_2.candidate_workspace import CandidateRef, ExecutionBinding, execution_scope
@@ -186,6 +188,188 @@ async def answered_case(tmp_path, monkeypatch):
     monkeypatch.setattr(workflow.environments, 'ensure_candidate', no_work)
     monkeypatch.setattr(workflow.agent, 'invoke', no_work)
     return workflow, rid, ref, commands, body, question
+
+
+async def test_consumed_answer_reserves_same_candidate_once_without_launch_or_new_round(tmp_path, monkeypatch):
+    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    original = workflow.authoring.candidates.record(ref)
+    budget = workflow.store.task_origin_state(rid)
+    checkpoints, reserved = workflow.store.checkpoints, []
+    def after_reservation(run, updates, **kwargs):
+        result = checkpoints(run, updates, **kwargs)
+        record = workflow.store.get(run, key + '/revalidation')
+        if not updates and kwargs.get('publication') and record:
+            reserved.append(deepcopy(record))
+            raise asyncio.CancelledError('Actual same-candidate revalidation reserved before any readiness/launch')
+        return result
+    monkeypatch.setattr(workflow.store, 'checkpoints', after_reservation)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(reserved) == 1
+    value = workflow.store.get(rid, key + '/revalidation-input')
+    assert value['candidate'] == ref.model_dump() and value['candidate_record'] == original
+    assert value['failure'] == workflow.store.get(rid, key)['receipt']
+    assert value['question'] == workflow.store.get(rid, key + '/question')
+    assert value['profile']['name'] == 'python' and value['profile']['node_roots'] == []
+    assert reserved[0]['phase'] == 'reserved' and reserved[0]['native_status'] == 'not_started'
+    assert workflow.store.get(rid, 'prerequisite/' + body['wait']['identity']) == 1
+    assert workflow.store.question(question['id'])['answer'] == 'y'
+    assert workflow.store.get(rid, 'environment/prerequisite-wait') is None
+    assert workflow.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'failed'
+    assert workflow.authoring.candidates.record(ref) == original
+    assert workflow.store.task_origin_state(rid) == budget and len(commands) == 1
+    def no_write(*args, **kwargs):
+        pytest.fail('Existing reservation must be consumed without refreshing its source or recording another attempt')
+    monkeypatch.setattr(workflow.store, 'checkpoints', no_write)
+    monkeypatch.setattr(workflow.artifacts, 'put', no_write)
+    assert reserve_revalidation(workflow, ref) == reserved[0]
+    with workflow.store.connect() as db:
+        db.execute('BEGIN')
+        assert require_revalidation_reservation(workflow, db, ref, key) == reserved[0]
+    with pytest.raises(StateConflict, match='Failed preparation'):
+        workflow.authoring.candidates.execution_binding(ref, [])
+
+
+async def reserved_case(tmp_path, monkeypatch):
+    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    checkpoints, observed = workflow.store.checkpoints, []
+    def stop_reserved(run, updates, **kwargs):
+        result = checkpoints(run, updates, **kwargs)
+        if not updates and kwargs.get('publication') and workflow.store.get(run, key + '/revalidation'):
+            observed.append(True)
+            raise asyncio.CancelledError('Real reservation committed, no readiness command')
+        return result
+    monkeypatch.setattr(workflow.store, 'checkpoints', stop_reserved)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    monkeypatch.setattr(workflow.store, 'checkpoints', checkpoints)
+    assert observed == [True]
+    return workflow, rid, ref, commands, body, question
+
+
+async def test_generic_other_yes_cannot_reserve_initial_preparation_revalidation(tmp_path, monkeypatch):
+    workflow, rid, ref, commands, _, _ = await failed_case(tmp_path, monkeypatch)
+    unrelated = workflow.store.request(rid, 'unrelated-readiness', 'Unrelated confirmation', 'unrelated-hash')
+    workflow.store.answer(unrelated['id'], 'y', 'unrelated-hash')
+    before = workflow.store.task_origin_state(rid)
+    with pytest.raises(StateConflict):
+        reserve_revalidation(workflow, ref)
+    assert workflow.store.get(rid, PREFIX + ref.id + '/revalidation') is None
+    assert workflow.store.get(rid, PREFIX + ref.id + '/revalidation-input') is None
+    assert workflow.store.get(rid, PREFIX + ref.id + '/revalidation-choice') is None
+    assert workflow.store.task_origin_state(rid) == before and len(commands) == 1
+
+
+@pytest.mark.parametrize('damage', ['input', 'choice', 'input_and_state'])
+async def test_reservation_loss_cannot_refresh_from_current_candidate(tmp_path, monkeypatch, damage):
+    workflow, rid, ref, commands, _, _ = await reserved_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    before = workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)
+    slots = ([key + '/revalidation-choice'] if damage == 'choice' else
+             [key + '/revalidation-input', *([key + '/revalidation'] if damage == 'input_and_state' else [])])
+    workflow.store.invalidate(rid, slots)
+    after = {name: workflow.store.get(rid, name) for name in
+             (key + '/revalidation-input', key + '/revalidation-choice', key + '/revalidation')}
+    def no_write(*args, **kwargs):
+        pytest.fail('Missing reservation proof cannot create another source selection')
+    monkeypatch.setattr(workflow.store, 'checkpoints', no_write)
+    monkeypatch.setattr(workflow.artifacts, 'put', no_write)
+    with pytest.raises(StateConflict):
+        reserve_revalidation(workflow, ref)
+    assert {name: workflow.store.get(rid, name) for name in after} == after
+    assert (workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)) == before
+    assert len(commands) == 1
+
+
+async def test_reserved_resolver_environment_drift_is_not_refrozen(tmp_path, monkeypatch):
+    workflow, rid, ref, commands, _, _ = await reserved_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    before = {name: workflow.store.get(rid, key + '/' + name) for name in
+              ('revalidation-input', 'revalidation-choice', 'revalidation')}
+    monkeypatch.setenv('PIP_INDEX_URL', 'https://synthetic.invalid/revalidation-postimage')
+    def no_write(*args, **kwargs):
+        pytest.fail('A reservation cannot silently adopt new resolver configuration')
+    monkeypatch.setattr(workflow.store, 'checkpoints', no_write)
+    with pytest.raises(StateConflict):
+        reserve_revalidation(workflow, ref)
+    assert {name: workflow.store.get(rid, key + '/' + name) for name in before} == before
+    assert len(commands) == 1 and before['revalidation']['native_status'] == 'not_started'
+
+
+async def test_reservation_budget_drift_at_final_begin_preserves_normal_consumed_answer(tmp_path, monkeypatch):
+    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    checkpoints, changed, refused = workflow.store.checkpoints, [], []
+    def before_reservation(run, updates, **kwargs):
+        publisher = kwargs.get('publication')
+        if not updates and publisher and publisher.__qualname__.startswith('reserve_revalidation.'):
+            counter = {**workflow.store.get(run, 'rounds/T1'), 'stalled': 47}
+            checkpoints(run, {'rounds/T1': counter})
+            changed.append(counter)
+        return checkpoints(run, updates, **kwargs)
+    async def pause_guard(question):
+        fault = workflow.store.get(rid, 'recovery/current-fault')
+        assert fault['reason_code'] == 'state_conflict'
+        assert fault['human_requirement']['reason'] == 'Failed preparation authority/answers/budgets/consumer changed'
+        refused.append(True)
+        raise asyncio.CancelledError('Actual reservation final source guard paused')
+    monkeypatch.setattr(workflow.store, 'checkpoints', before_reservation)
+    monkeypatch.setattr(workflow, 'question_handler', pause_guard)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(changed) == 1 and refused == [True]
+    assert workflow.store.get(rid, 'rounds/T1') == changed[0]
+    assert workflow.store.get(rid, 'prerequisite/' + body['wait']['identity']) == 1
+    assert workflow.store.question(question['id'])['answer'] == 'y'
+    assert workflow.store.get(rid, key + '/answer')
+    assert all(workflow.store.get(rid, key + '/' + slot) is None for slot in
+               ('revalidation-input', 'revalidation-choice', 'revalidation'))
+    assert len(commands) == 1
+
+
+async def test_reservation_transaction_cut_rolls_back_selection_and_resumes_without_another_answer(tmp_path, monkeypatch):
+    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    checkpoints, put, selected, cuts = workflow.store.checkpoints, workflow.store._put, [], []
+    def cut_selection(run, updates, **kwargs):
+        publisher = kwargs.get('publication')
+        if not updates and publisher and publisher.__qualname__.startswith('reserve_revalidation.'):
+            def after_choice(db, run, slot, value):
+                result = put(db, run, slot, value)
+                if slot == key + '/revalidation-input':
+                    selected.append(deepcopy(value))
+                if slot == key + '/revalidation-choice':
+                    cuts.append(slot)
+                    raise asyncio.CancelledError('Actual selection/choice writes before reservation commit')
+                return result
+            with monkeypatch.context() as patch:
+                patch.setattr(workflow.store, '_put', after_choice)
+                return checkpoints(run, updates, **kwargs)
+        return checkpoints(run, updates, **kwargs)
+    monkeypatch.setattr(workflow.store, 'checkpoints', cut_selection)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(selected) == len(cuts) == 1
+    assert all(workflow.store.get(rid, key + '/' + slot) is None for slot in
+               ('revalidation-input', 'revalidation-choice', 'revalidation'))
+    assert workflow.store.get(rid, 'prerequisite/' + body['wait']['identity']) == 1
+    assert workflow.store.question(question['id'])['answer'] == 'y'
+    committed = []
+    def after_commit(run, updates, **kwargs):
+        result = checkpoints(run, updates, **kwargs)
+        if not updates and workflow.store.get(run, key + '/revalidation'):
+            committed.append(True)
+            raise asyncio.CancelledError('Actual reservation after selection recovery')
+        return result
+    monkeypatch.setattr(workflow.store, 'checkpoints', after_commit)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert committed == [True]
+    assert workflow.store.get(rid, key + '/revalidation-input') == selected[0]
+    assert workflow.store.get(rid, key + '/revalidation')['native_status'] == 'not_started'
+    assert workflow.store.get(rid, 'prerequisite/' + body['wait']['identity']) == 1 and len(commands) == 1
 
 
 async def test_answer_transaction_rolls_back_each_normal_and_owner_write_then_consumes_once(tmp_path, monkeypatch):
