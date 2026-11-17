@@ -1967,6 +1967,21 @@ browser evidence remains an independent uncompleted boundary.
 These are bounded backend preparation/check/review/private-acceptance results,
 including offline faults and default-path compatibility tests. The frontend
 browser continuation, review-refusal/source-bound action recovery
-and adoption into the original delivery journal remain downstream obligations.
+remain downstream obligations.
 Automatic continuation is not enabled by these results alone; native provider
 qualification and human approval requirements remain.
+
+The verified backend result can now be adopted into the retained original
+delivery journal through the existing checkpoint publication transaction. The
+immutable adoption result and journal share one commit. The new journal is
+derived only from the frozen original and verified result: it returns to `ready`
+with `old` equal to the original incoming commit, preserving reintegration,
+runtime-budget and delivery-history fields. Completed consumption revalidates
+all original source, authority, accounting and final evidence without new work.
+
+Interruptions after either journal or result writes roll back both, then resume
+from the same input. A concurrent journal-budget change before BEGIN is preserved
+and refuses both initial adoption and restart. Earlier published final consumers
+and the once-only observation remain intact. This bounded journal CAS does not
+publish the target or connect the automatic owner loop; normal delivery routing,
+later delivery phases and full end-to-end success still require integration.

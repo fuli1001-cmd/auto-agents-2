@@ -1505,7 +1505,8 @@ class DeliveryDesignReentry:
         mapping_pointer, mapping = self.require_task_transition_db(db, rid, key)
         plan = parse_plan(self.store.checkpoint_get_db(db, rid, "plan"))
         guards = self._guards(db, rid, ())
-        for image in (self.final_progress_projection(db, rid, key), self.final_publication_projection(db, rid, key)):
+        for image in (self.final_progress_projection(db, rid, key), self.final_publication_projection(db, rid, key),
+                      self.final_adoption_projection(db, rid, key)):
             if image is None:
                 continue
             for name, before in image["before"].items():
@@ -2826,6 +2827,11 @@ class DeliveryDesignReentry:
             raise StateConflict("Final adoption lost its original immutable owner input producer")
         original = self.require_publication_artifact(cursor["input"])
         journal = self.store.checkpoint_get_db(db, rid, "delivery/journal")
+        adopted = self.final_adoption_projection(db, rid, key)
+        if adopted is not None:
+            if journal != adopted["after"]["delivery/journal"]:
+                raise StateConflict("Adopted delivery journal lost its exact controlled postimage")
+            journal = adopted["before"]["delivery/journal"]
         if (journal != original["journal"] or journal.get("phase") != "reintegrating"
                 or not journal.get("incoming") or journal.get("publication_started")):
             raise StateConflict("Final adoption requires its exact original unpublished delivery journal")
@@ -2840,7 +2846,7 @@ class DeliveryDesignReentry:
                 raise StateConflict("Final adoption lost its existing action/cycle proof")
             names.update((action, "recovery/cycles/" + permit["cycle_id"]))
         before = {name: self.store.checkpoint_get_db(db, rid, name) for name in sorted(names)}
-        for image in (self.final_progress_projection(db, rid, key), self.final_publication_projection(db, rid, key)):
+        for image in (self.final_progress_projection(db, rid, key), self.final_publication_projection(db, rid, key), adopted):
             if image is None:
                 continue
             for name, original_value in image["before"].items():
@@ -3048,6 +3054,13 @@ class DeliveryDesignReentry:
                     raise StateConflict("Final publication cannot replace its original consumer input")
             expected.update(publication["after"])
             extra.extend(publication["after"])
+        adopted = self.final_adoption_projection(db, rid, key)
+        if adopted is not None:
+            for name, before in adopted["before"].items():
+                if name in expected and expected[name] != before:
+                    raise StateConflict("Final journal adoption cannot replace its original delivery input")
+            expected.update(adopted["after"])
+            extra.extend(adopted["after"])
         return expected, extra
 
     async def observe_final_progress(self, rid, key):
@@ -3196,6 +3209,65 @@ class DeliveryDesignReentry:
             raise StateConflict("Final global consumers lost their exact completed publication")
         self.require_final_publication_input(db, rid, key, image["record"]["input"])
         return image["record"]
+
+    def final_adoption_projection(self, db, rid, key, *, proposed=None):
+        """The single original-journal successor, never an arbitrary live lineage."""
+        record = proposed if proposed is not None else self.store.checkpoint_get_db(db, rid, key + "/final-adoption/result")
+        if record is None:
+            return None
+        pointer = self.store.checkpoint_get_db(db, rid, key + "/final-adoption/input")
+        value = self.require_publication_artifact(pointer)
+        verified = self.require_publication_artifact(value["verified"])
+        publication = self.final_publication_projection(db, rid, key)
+        original = value["before"]["delivery/journal"]
+        after = {**original, **verified["result"], "old": original["incoming"], "phase": "ready"}
+        expected = {"version": 1, "input": pointer,
+            "publication": digest(publication["record"]) if publication is not None else None, "journal": after}
+        if (pointer != self.artifacts.reference(value, "delivery_final_adoption_input")
+                or value.get("version") != 1 or value.get("run") != rid or value.get("owner") != key
+                or publication is None or publication["input"]["adoption"] != pointer
+                or publication["input"]["verified"] != value["verified"]
+                or original.get("phase") != "reintegrating" or original.get("publication_started")
+                or value["journal_after"] != after or record != expected):
+            raise StateConflict("Final journal adoption lost its exact original input/result/publication")
+        return {"record": expected, "before": {"delivery/journal": original}, "after": {"delivery/journal": after}}
+
+    def require_final_adoption_result(self, db, rid, key):
+        image = self.final_adoption_projection(db, rid, key)
+        if image is None or self.store.checkpoint_get_db(db, rid, "delivery/journal") != image["after"]["delivery/journal"]:
+            raise StateConflict("Original delivery journal lost its exact completed adoption")
+        self.require_final_publication_result(db, rid, key)
+        self.require_final_adoption_input(db, rid, key, image["record"]["input"])
+        return image["record"]
+
+    async def adopt_final(self, rid, key):
+        """Atomically adopt into the retained original delivery journal; no new Git."""
+        name = key + "/final-adoption/result"
+        if self.store.get(rid, name) is not None:
+            with authority_read_snapshot(self.store) as db:
+                return self.require_final_adoption_result(db, rid, key)
+        if self.store.get(rid, key + "/final-publication") is None:
+            await self.publish_final_consumers(rid, key)
+        with authority_read_snapshot(self.store) as db:
+            publication = self.require_final_publication_result(db, rid, key)
+            pointer = self.store.checkpoint_get_db(db, rid, key + "/final-adoption/input")
+            value = self.require_final_adoption_input(db, rid, key, pointer)
+        record = {"version": 1, "input": pointer, "publication": digest(publication), "journal": value["journal_after"]}
+        updates = {"delivery/journal": value["journal_after"]}
+        def publish(db, proposed):
+            if (proposed != updates or self.store.checkpoint_get_db(db, rid, name) is not None
+                    or self.require_final_publication_result(db, rid, key) != publication
+                    or self.require_final_adoption_input(db, rid, key, pointer) != value):
+                raise StateConflict("Final journal adoption changed its full approved source/authority/budget input")
+            if db.execute("SELECT status FROM runs WHERE id=?", (rid,)).fetchone()[0] != "RUNNING":
+                raise StateConflict("New final journal adoption requires its running controller episode")
+            image = self.final_adoption_projection(db, rid, key, proposed=record)
+            if self.store.checkpoint_get_db(db, rid, "delivery/journal") != image["before"]["delivery/journal"]:
+                raise StateConflict("Original delivery journal changed before adoption publication")
+            return {name: image["record"]}
+        self.store.checkpoints(rid, updates, publication=publish)
+        with authority_read_snapshot(self.store) as db:
+            return self.require_final_adoption_result(db, rid, key)
 
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors

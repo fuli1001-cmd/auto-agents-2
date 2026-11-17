@@ -5565,6 +5565,69 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                                                 with workflow.store.connect() as db:
                                                                     db.execute("BEGIN")
                                                                     assert owner.require_final_verified(db, rid, key) == verified
+                                                                if "_publish_adopt" in final_input_drift:
+                                                                    monkeypatch.setattr(owner, "publish_final_consumers", no_git_write)
+                                                                    if final_input_drift.endswith("_adopt_cut"):
+                                                                        put_journal, interrupted = workflow.store._put, []
+                                                                        for selected_slot in ("delivery/journal", key + "/final-adoption/result"):
+                                                                            def after_adoption_write(db, run, slot, body, selected=selected_slot):
+                                                                                result = put_journal(db, run, slot, body)
+                                                                                if slot == selected:
+                                                                                    interrupted.append((selected, copy.deepcopy(body)))
+                                                                                    raise asyncio.CancelledError("Actual journal/adoption result write before transaction commit")
+                                                                                return result
+                                                                            monkeypatch.setattr(workflow.store, "_put", after_adoption_write)
+                                                                            with pytest.raises(asyncio.CancelledError):
+                                                                                await owner.adopt_final(rid, key)
+                                                                            assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+                                                                            assert workflow.store.get(rid, key + "/final-adoption/result") is None
+                                                                            assert all(workflow.store.get(rid, slot) == body for slot, body in publication["updates"].items())
+                                                                            assert workflow.store.get(rid, progress_name) == measured
+                                                                            assert workflow.store.get(rid, "automation/final-round") == progress["counter_after"]
+                                                                            assert workflow.store.task_origin_state(rid) == before_budget
+                                                                            assert candidates.record(current) == integrated
+                                                                            monkeypatch.setattr(workflow.store, "_put", put_journal)
+                                                                        assert [slot for slot, _ in interrupted] == ["delivery/journal", key + "/final-adoption/result"]
+                                                                    elif final_input_drift.endswith("_adopt_cas"):
+                                                                        checkpoint_journal, races = workflow.store.checkpoints, []
+                                                                        concurrent = {**value["journal"], "runtime_budget_used": 47}
+                                                                        def user_journal_before_adoption_begin(run, updates, **kwargs):
+                                                                            if "delivery/journal" in updates and not races:
+                                                                                checkpoint_journal(run, {"delivery/journal": concurrent})
+                                                                                races.append(copy.deepcopy(concurrent))
+                                                                            return checkpoint_journal(run, updates, **kwargs)
+                                                                        monkeypatch.setattr(workflow.store, "checkpoints", user_journal_before_adoption_begin)
+                                                                        with pytest.raises(StateConflict):
+                                                                            await owner.adopt_final(rid, key)
+                                                                        assert races == [concurrent]
+                                                                        assert workflow.store.get(rid, "delivery/journal") == concurrent
+                                                                        assert workflow.store.get(rid, key + "/final-adoption/result") is None
+                                                                        assert all(workflow.store.get(rid, slot) == body for slot, body in publication["updates"].items())
+                                                                        monkeypatch.setattr(workflow.store, "checkpoints", no_git_write)
+                                                                        with pytest.raises(StateConflict):
+                                                                            await owner.adopt_final(rid, key)
+                                                                        assert workflow.store.get(rid, "delivery/journal") == concurrent
+                                                                        assert workflow.store.get(rid, progress_name) == measured
+                                                                        assert workflow.store.task_origin_state(rid) == before_budget
+                                                                        assert candidates.record(current) == integrated
+                                                                        assert len(final_reviews) == len(check_sources) == len(environments) == 1
+                                                                        raise asyncio.CancelledError("Actual changed original journal preserved before adoption, no overwrite or repeated work")
+                                                                    adopted = await owner.adopt_final(rid, key)
+                                                                    assert adopted == workflow.store.get(rid, key + "/final-adoption/result")
+                                                                    assert adopted["journal"] == adoption["journal_after"]
+                                                                    assert workflow.store.get(rid, "delivery/journal") == adopted["journal"]
+                                                                    assert adopted["journal"]["old"] == value["journal"]["incoming"]
+                                                                    for field in ("target", "incoming", "reintegrations", "runtime_budget_used", "outcome"):
+                                                                        assert adopted["journal"].get(field) == value["journal"].get(field)
+                                                                    assert adopted["journal"]["candidate_binding"] == verified["result"]["candidate_binding"]
+                                                                    assert adopted["journal"]["phase"] == "ready"
+                                                                    original_globals = {**original_globals, "delivery/journal": adopted["journal"]}
+                                                                    monkeypatch.setattr(workflow.store, "checkpoints", no_git_write)
+                                                                    assert await owner.adopt_final(rid, key) == adopted
+                                                                    with workflow.store.connect() as db:
+                                                                        db.execute("BEGIN")
+                                                                        assert owner.require_final_verified(db, rid, key) == verified
+                                                                        assert owner.require_final_publication_result(db, rid, key) == publication
                                                             if final_input_drift.endswith("_observe_loss"):
                                                                 from auto_agents_2.diagnostics import (
                                                                     references,
@@ -5941,6 +6004,21 @@ async def test_final_global_publication_input_and_consumer_transaction_interrupt
 async def test_final_global_publication_pre_begin_run_counter_drift_preserves_all_consumers(tmp_path, monkeypatch):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_publish_cas")
+
+
+async def test_original_delivery_journal_adopts_exact_verified_result_and_replays_without_new_work(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_publish_adopt")
+
+
+async def test_original_journal_and_adoption_result_transaction_interruptions_resume_without_repeat(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_publish_adopt_cut")
+
+
+async def test_original_journal_concurrent_budget_change_is_preserved_before_adoption_and_restart(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_publish_adopt_cas")
 
 
 @pytest.mark.parametrize("boundary", ["gate_cut", "budget"])
