@@ -12,6 +12,14 @@ from .util import digest
 from .workspace import CandidateGit, git, tree_hash
 
 
+class DeliveryContractChanged(StateConflict):
+    """Exact owner classification after both sealed sources were verified."""
+
+    def __init__(self, owners):
+        self.owners = frozenset(owners)
+        super().__init__("Advanced target changed an upstream contract or approved prototype; return to its owner")
+
+
 class CandidateDelivery:
     def __init__(self, engine):
         self.engine, self.store = engine, engine.store
@@ -60,11 +68,13 @@ class CandidateDelivery:
     def require_contract_source(self, parent, ref):
         before = self.candidates.verify_seal(parent, parent.seal).entries
         after = self.candidates.verify_seal(ref, ref.seal).entries
+        owners = set()
         for path in before.keys() | after.keys():
-            if (_owned_path(path) in {"clarify", "design", "prototype"}
-                    or path in {"docs/aa2/plan.md", "docs/aa2/provider_research.md"}):
-                if before.get(path) != after.get(path):
-                    raise StateConflict("Advanced target changed an upstream contract or approved prototype; return to its owner")
+            owner = {"docs/aa2/plan.md": "plan", "docs/aa2/provider_research.md": "provider_research"}.get(path, _owned_path(path))
+            if owner in {"clarify", "design", "prototype", "plan", "provider_research"} and before.get(path) != after.get(path):
+                owners.add(owner)
+        if owners:
+            raise DeliveryContractChanged(owners)
 
     def require_contract_tree(self, parent, tree):
         before = self.candidates.verify_seal(parent, parent.seal).entries
@@ -161,7 +171,16 @@ class CandidateDelivery:
             self.store.checkpoint(rid, key, pending)
         ref = self.candidates.derived_ref(CandidateRef.model_validate(pending["candidate"]))
         self.require_inputs(rid, journal, pending)
-        self.require_contract_source(parent, ref)
+        try:
+            self.require_contract_source(parent, ref)
+        except DeliveryContractChanged as exc:
+            if exc.owners != {"design"}:
+                raise
+            from .delivery import AdoptedDeliveryJournal
+            from .delivery_design_reentry import DeliveryDesignReentry
+            owner = DeliveryDesignReentry(self.engine)
+            owner_key, _ = owner.reserve(rid, journal, key, pending)
+            return AdoptedDeliveryJournal(rid, owner_key, await owner.continue_owner(rid, owner_key))
         if plan is None:
             from .candidate_reuse import CandidateReuse
             # A real external baseline has no implementation plan to fabricate.

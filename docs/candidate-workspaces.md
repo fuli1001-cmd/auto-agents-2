@@ -2004,3 +2004,17 @@ still missing; revision/repair branches retain their refusals rather than gainin
 new writer permission. Automatic initial-event routing, interruption recovery
 through later normal-delivery phases and stale-final rejection still need their
 own production evidence.
+
+Pure architecture changes in the real clean delivery merge now enter this owner
+loop automatically. Other upstream-owner changes remain refused. The original
+ordinary-note delivery case succeeds through full design and plan approval,
+fresh final verification and ordinary delivery with one implementation round.
+The coordinator consumes the completed adoption receipt without saving its old
+local journal again; concurrent journal or receipt changes refuse read-only.
+
+The stale-final case reaches the new final review after real design/plan approval
+and rejects the old authority binding. Its historical repeated-response fixture
+is still failing at the normal request for a new read-only response-correction
+authorization. That correction's owner/control afterimages and later normal
+delivery interruption recovery are not yet qualified; neither is silently
+authorized by the successful note path.

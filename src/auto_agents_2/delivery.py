@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 from .config import ConfigStore
@@ -16,6 +17,14 @@ class RuntimeVerificationError(AA2Error):
     def __init__(self, evidence):
         self.evidence = {"checks": evidence, "visuals": []} if isinstance(evidence, list) else evidence
         super().__init__("主目录运行检查失败，需要在隔离工作区诊断修复")
+
+
+@dataclass(frozen=True)
+class AdoptedDeliveryJournal:
+    """Controller-only result of an already completed original-journal CAS."""
+    run: str
+    owner: str
+    result: dict
 
 
 class DeliveryCoordinator:
@@ -198,6 +207,14 @@ class DeliveryCoordinator:
                     journal.update(reintegrations=journal["reintegrations"] + 1, incoming=current)
                     self.save(rid, journal, "reintegrating")
                 result = await self.verify(rid, journal)
+                if isinstance(result, AdoptedDeliveryJournal):
+                    if (result.run != rid or result.result.get("journal", {}).get("phase") != "ready"
+                            or self.store.get(rid, result.owner + "/final-adoption/result") != result.result
+                            or self.store.get(rid, "delivery/journal") != result.result["journal"]):
+                        raise StateConflict("Adopted delivery journal changed before coordinator consumption")
+                    # The owner already published this exact journal atomically.
+                    # Do not overwrite a concurrent value with our old local copy.
+                    return None
                 journal.update(result, old=journal["incoming"])
                 self.save(rid, journal, "ready")
                 # Check again after potentially slow verification; bounded across restarts.

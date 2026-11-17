@@ -1,8 +1,4 @@
-"""Real Git target advance plus architecture drift must bind a new final review.
-
-The current contract permits fresh independent verification of the merged state;
-it does not require every unverified architecture receipt to reopen design.
-"""
+"""Architecture drift returns to design and plan before fresh final acceptance."""
 import copy
 from pathlib import Path
 
@@ -20,7 +16,7 @@ INCOMING = ORIGINAL + "Keep this concurrent integration note when delivering.\n"
 
 
 class ArchitectureAdvancingAgent(ApprovingAgent):
-    def __init__(self, project, stale):
+    def __init__(self, project, stale, *, owner_continuation=False):
         super().__init__()
         self.project = project
         self.stale = stale
@@ -28,9 +24,68 @@ class ArchitectureAdvancingAgent(ApprovingAgent):
         self.original_context = None
         self.reintegrated_contexts = []
         self.incoming_commit = None
+        self.owner_continuation = owner_continuation
+        self.owner_stages = []
+
+    async def invoke(self, stage, context, schema, work, rid, operation, fresh=False, *, access=None):
+        from auto_agents_2.plan_proposals import DesignPlanMetadata
+        if self.owner_continuation and schema is DesignPlanMetadata:
+            assert stage == "plan" and access.mode == "candidate_write" and access.lease
+            assert access.candidate.source == str(work) and (work / "docs/aa2/plan.md").is_file()
+            transition = context["delivery_design_transition"]
+            self.owner_stages.append("plan-author")
+            writer = self.direct_engine.authoring.candidates.record(access.candidate)["writer"]
+            self.direct_engine.store.checkpoint(rid, "candidate-cleanup/" + writer["attempt"], {
+                "version": 1, "status": "cleaned", "attempt": writer["attempt"],
+                "supervisor": "controlled-architecture-plan-author", "lease": access.lease})
+            # The real candidate already contains the complete unchanged plan.
+            # Submit metadata through its actual lease, without a JSON patch.
+            return DesignPlanMetadata(proposal_version=1, base_plan_hash=transition["plan_hash"],
+                base_revision=transition["base_revision"], failure_ids=[context["failure"]["id"]],
+                reason="Retain the addition task after reviewing the compatible architecture note",
+                evidence_update={"mode": "amend", "base_contract_hash": context["plan_proposal_base"]["evidence_hash"], "changes": []},
+                design_impact={"input_hash": transition["binding"], **{name: [
+                    {**row, "disposition": "retain", "reason": "The complete task/obligation and method remain unchanged"}
+                    for row in transition[name]] for name in ("tasks", "globals")}})
+        return await super().invoke(stage, context, schema, work, rid, operation, fresh, access=access)
 
     async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
-        if operation.startswith("reintegration-review/"):
+        if self.owner_continuation:
+            from authority_review_fixtures import authority_review
+            from evidence_test_fixtures import evidence_review
+
+            from auto_agents_2.delivery_design_reentry import DesignReassessmentReview, DesignSubmission
+            from auto_agents_2.plan_proposals import DesignPlanReview
+            if schema is DesignSubmission:
+                self.owner_stages.append("design-submission")
+                return DesignSubmission(input_hash=context["input_hash"], disposition="submit_existing",
+                    summary="Submit the complete current documents, preserving the addition interface")
+            if isinstance(schema, type) and issubclass(schema, DesignReassessmentReview):
+                self.owner_stages.append("design-review")
+                transition = context["delivery_design_transition"]
+                def quote(row, side):
+                    document = row[side]
+                    return self.direct_engine.artifacts.bytes(document["document"]["object"]).decode() if document else ""
+                base = authority_review(context, summary="The added note preserves the complete interface commitment")
+                return schema.model_validate({**base.model_dump(), "transition": {
+                    "input_hash": transition["input_hash"], "changes": [
+                        {"change_id": row["id"], "status": "preserved", "previous_quote": quote(row, "before"),
+                         "current_quote": quote(row, "after"), "reason": "The same add(a,b) method and obligations remain"}
+                        for row in transition["changes"]], "previous_choices": [],
+                    "all_commitments_reviewed": True, "plan_obligations": []}})
+            if isinstance(schema, type) and issubclass(schema, DesignPlanReview):
+                self.owner_stages.append("plan-review")
+                assert context["design_review"]["status"] == "approved"
+                assert context["plan"]["tasks"] == context["previous_plan"]["tasks"]
+                transition = context["delivery_design_transition"]
+                base = evidence_review(context)
+                return schema.model_validate({**base.model_dump(), "design_impact": {
+                    "input_hash": transition["binding"], **{name: [
+                        {**row, "disposition": "retain", "reason": "Independently inspected unchanged full task/obligation"}
+                        for row in transition[name]] for name in ("tasks", "globals")}},
+                    "proposed_impact_hash": context["proposed_design_impact_hash"]})
+        owner_final = self.owner_continuation and operation.startswith("delivery/design-reentry/") and operation.endswith("/final-review")
+        if operation.startswith("reintegration-review/") or owner_final:
             assert fresh
             assert (work / ARCHITECTURE).read_text() == INCOMING
             self.reintegrated_contexts.append(copy.deepcopy(context))
@@ -40,9 +95,14 @@ class ArchitectureAdvancingAgent(ApprovingAgent):
             assert basis["hash"] != old_basis["hash"]
             assert basis["candidate_hash"] != old_basis["candidate_hash"]
             design = context["design_review"]
-            assert design["status"] == "unverified"
-            assert design["current_documents"][ARCHITECTURE]["hash"] == digest(INCOMING.encode())
-            assert design["records"] == []  # Do not call the old document receipt current approval.
+            if owner_final:
+                assert self.owner_stages == ["design-submission", "design-review", "plan-author", "plan-review"]
+                assert design["status"] == "approved"
+                assert design["documents"][ARCHITECTURE]["hash"] == digest(INCOMING.encode())
+            else:
+                assert design["status"] == "unverified"
+                assert design["current_documents"][ARCHITECTURE]["hash"] == digest(INCOMING.encode())
+                assert design["records"] == []
             assert context["incoming"] == self.incoming_commit
             assert context["evidence"]
             assert all(row["source_hash"] == basis["source_hash"] and row["exit_code"] == 0
@@ -67,7 +127,7 @@ class ArchitectureAdvancingAgent(ApprovingAgent):
 @pytest.mark.parametrize("stale", [False, True], ids=["current-review", "replayed-old-review"])
 async def test_architecture_change_and_target_advance_require_current_reintegration_review(tmp_path, stale):
     project, request = fixture(tmp_path)
-    agent = ArchitectureAdvancingAgent(project, stale)
+    agent = ArchitectureAdvancingAgent(project, stale, owner_continuation=True)
     workflow = engine(project, agent)
     (project / ARCHITECTURE).parent.mkdir(parents=True)
     (project / ARCHITECTURE).write_text(ORIGINAL)
@@ -79,7 +139,9 @@ async def test_architecture_change_and_target_advance_require_current_reintegrat
     assert (project / ARCHITECTURE).read_text() == INCOMING
     assert sum(stage == "implement" for stage, _ in agent.calls) == 1
     assert workflow.store.get(rid, "rounds/T1")["round"] == 1
-    assert result["data"]["replans"] == 0
+    assert result["data"]["replans"] == 1
+    assert workflow.store.get(rid, "plan_revision/current")["revision"] == 2
+    assert agent.owner_stages == ["design-submission", "design-review", "plan-author", "plan-review"]
     assert workflow.store.get(rid, "task_state/T1")["implementation"] == "accepted"
     invalid = [e for e in workflow.store.events(rid) if e["kind"] == "review.authority_invalid"]
 

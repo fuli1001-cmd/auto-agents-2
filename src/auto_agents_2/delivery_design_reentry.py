@@ -80,11 +80,10 @@ async def resume_final_adoption(engine, rid, journal):
         original = value["journal"]
         if (value.get("run") != rid or key != PREFIX + digest([original["candidate_binding"], original["incoming"]])):
             raise StateConflict("Delivery continuation owner differs from its original journal")
-        if engine.store.get(rid, key + "/final-verified") is None:
-            raise StateConflict("Retained design/plan/task continuation must finish before ordinary delivery can resume")
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise StateConflict("Delivery continuation input is missing or corrupt; preserve it without fallback") from exc
-    adopted = await owner.adopt_final(rid, key)
+    adopted = (await owner.adopt_final(rid, key) if engine.store.get(rid, key + "/final-verified") is not None
+               else await owner.continue_owner(rid, key))
     if engine.store.get(rid, "delivery/journal") != adopted["journal"]:
         raise StateConflict("Original delivery journal changed after its verified adoption")
     return True
