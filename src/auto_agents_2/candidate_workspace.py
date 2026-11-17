@@ -85,6 +85,22 @@ def provider_scope():
 
 
 @contextmanager
+def controller_git_read_scope(controller):
+    """Readonly controller queries omit formal mounts without entering a provider."""
+    if not controller.readonly:
+        raise StateConflict('Controller read scope cannot authorize a Git writer')
+    from .candidate_environment_prerequisite import require_controller_git_read
+    require_controller_git_read(controller)
+    token = _execution_scope.set(None)
+    outputs = _derivation_outputs.set(())
+    try:
+        yield
+    finally:
+        _derivation_outputs.reset(outputs)
+        _execution_scope.reset(token)
+
+
+@contextmanager
 def derivation_scope(binding, candidates, intent):
     if candidates.record(binding.candidate).get("pending_derivation") != intent:
         raise StateConflict("Generator has no matching durable derivation intent")

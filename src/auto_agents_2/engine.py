@@ -4149,7 +4149,11 @@ class WorkflowEngine:
         if data.get("acceptance") and not saved.get("candidate_recheck"):
             if saved.get("phase") == "reverify":
                 raise StateConflict("A new verification request cannot reuse the prior acceptance; preserve its candidate and permit")
-            commit = self.workspaces.accept_candidate(candidates, ref, data["acceptance"], f"aa2: {task.title}")
+            if self.store.get(rid, 'candidate-environment-prerequisite/' + ref.id + '/candidate-acceptance') is not None:
+                from .candidate_preparation_commit import resume as resume_preparation_commit
+                commit = resume_preparation_commit(self, rid, task, plan, saved, context)
+            else:
+                commit = self.workspaces.accept_candidate(candidates, ref, data["acceptance"], f"aa2: {task.title}")
         else:
             from .delivery_design_reentry import task_current_guard, task_inspection_scope, task_phase_record
             retained_environment = task_phase_record(self, rid, task, saved, "environment")
@@ -4196,6 +4200,8 @@ class WorkflowEngine:
                 retain_preparation_gates(self, rid, task, plan, saved, environment, context)
                 from .candidate_preparation_acceptance import accept as accept_preparation
                 accept_preparation(self, rid, task, plan, saved, environment, context)
+                from .candidate_preparation_commit import commit as commit_preparation
+                commit_preparation(self, rid, task, plan, saved, environment, context)
             commands = self._task_commands(rid, task, work, plan)
             binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
             with execution_scope(binding, candidates), task_inspection_scope(self, rid, task, saved, base, plan):

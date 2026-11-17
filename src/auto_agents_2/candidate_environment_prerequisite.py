@@ -689,6 +689,13 @@ def require_readiness_dispatch():
         frame.guard()
 
 
+def require_controller_git_read(controller):
+    frame = _readiness_scope.get()
+    if frame is not None and (not controller.readonly or controller.project != frame.engine.project
+            or controller.source != Path(frame.ref.source)):
+        raise StateConflict('Readiness cannot borrow another controller Git source or a writer')
+
+
 def _ready_value(frame, observation):
     return {'version': 1, 'candidate': frame.ref.model_dump(), 'reservation': frame.reservation,
         'reservation_input': digest(frame.input), 'platform': frame.platform, 'observation': observation}

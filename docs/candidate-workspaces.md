@@ -2267,6 +2267,22 @@ acceptance. Ref, directory/inode, spec, author seal, cleaned writer, old failure
 marker and cumulative rounds remain unchanged. Ordinary external execution does
 not inherit the temporary acceptance capability.
 
-This accepts only the candidate. Task success, permit/cycle completion where
-applicable, progress accounting, private Git publication, integration and final
-delivery remain separate unfinished steps, as do failure terminal handovers.
+The accepted candidate can now use the ordinary private-index Git commit path.
+An immutable input binds the original acceptance, task message, repository and
+control directory identities. A content-addressed fixed intent binds the full
+sealed/inherited tree, parents, controller identity, message, date and private
+ref; intent and completed candidate records publish with complete source,
+evidence, authority and budget guards. Git success before the database update
+reconciles that exact commit and ref read-only, without rebuilding or committing
+again. Completed consumption checks full tree membership and raw commit bytes;
+coherent replacement trees/messages/dates, missing refs or evidence refuse.
+Budget drift after actual Git success preserves the private commit and newer
+budget while refusing the completed consumer. Shared HEAD/index remain untouched.
+
+Read-only controller Git queries detach formal runtime mounts while retaining
+the preparation frame's provider and writer prohibitions. This scope does not
+authorize another source or Git writes.
+
+Task success, permit/cycle completion where applicable, progress accounting,
+integration and final delivery remain separate unfinished steps, as do failure
+terminal handovers. These local tests do not qualify a native provider.

@@ -63,7 +63,7 @@ def require_protection(engine, db, ref, data):
             raise StateConflict('Preparation protection lost its full original response/authority/transport receipt')
 
 
-def accepted_postimage(candidates, db, ref, before):
+def accepted_postimage(candidates, db, ref, before, *, commit=True):
     key, store = PREFIX + ref.id, candidates.store
     result = store.checkpoint_get_db(db, ref.run, key + '/candidate-acceptance')
     if result is None:
@@ -92,6 +92,9 @@ def accepted_postimage(candidates, db, ref, before):
             proof = candidates.artifacts.json(gate)
             for evidence in proof.get('evidence', []):
                 candidates.artifacts.bytes(evidence)
+        if commit:
+            from .candidate_preparation_commit import expected
+            after = expected(candidates, db, ref, after)
         return after
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise StateConflict('Preparation acceptance evidence is missing or corrupt') from exc

@@ -374,7 +374,7 @@ class CandidateGit:
                         continue
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         raise StateConflict('Candidate private index or lock is not an unlinked regular file')
-                from .candidate_workspace import provider_scope
+                from .candidate_workspace import controller_git_read_scope, provider_scope
                 from .sandbox import SandboxRunner
                 private_index = Path('/tmp/aa2-controller-index')
                 # Attribute validation reads an empty index. An existing zero-byte
@@ -388,7 +388,7 @@ class CandidateGit:
                 # Controller Git uses the existing sandbox primitive, not the
                 # candidate's formal-runtime mounts. Its repository root stays
                 # readonly: even a leaf swap cannot create the user's index.lock.
-                with provider_scope():
+                with (controller_git_read_scope(self) if self.readonly else provider_scope()):
                     launch = SandboxRunner(self.project / '.aa2').command(argv, self.source, [],
                         [self.git_dir, selected_git], discover_git=False)
                 descriptors = [git_fd]
