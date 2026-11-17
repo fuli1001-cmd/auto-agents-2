@@ -90,8 +90,16 @@ def install_native(monkeypatch):
         workflows.append(workflow)
         return workflow
     monkeypatch.setattr(repair_fixture, 'engine', create)
-    monkeypatch.setattr(recheck_fixture, 'engine', create)
+    # Current recheck fixtures import the genuine joint factory. Its underlying
+    # repair module resolves engine above; do not invent the removed attribute.
+    monkeypatch.setattr(recheck_fixture, 'joint_engine', repair_fixture.joint_engine)
     return workflows
+
+
+def test_native_fixture_installation_binds_existing_factory_without_dispatch(monkeypatch):
+    workflows = install_native(monkeypatch)
+    assert workflows == []
+    assert recheck_fixture.joint_engine is repair_fixture.joint_engine
 
 
 @pytest.mark.asyncio
