@@ -255,6 +255,21 @@ class EnvironmentManager:
         candidates.verify_seal(binding.candidate, binding.seal)
         return environment
 
+    async def ready_candidate(self, binding, profile, environment_file="", requirements_file=""):
+        """Use the same input recipe, but never create or repair an environment."""
+        from .candidate_workspace import CandidateWorkspace, execution_scope
+        from .faults import StateConflict
+        candidates = CandidateWorkspace(self.store, self.resources)
+        expected = candidates.execution_binding(binding.candidate, binding.commands, mounts=binding.mounts,
+                                                 environment=binding.environment)
+        if binding != expected:
+            raise StateConflict('Ready environment lookup changed its exact candidate binding')
+        with execution_scope(binding, candidates):
+            environment = await self.ensure(Path(binding.candidate.source), profile, environment_file, requirements_file,
+                                            ready_only=True)
+        candidates.verify_seal(binding.candidate, binding.seal)
+        return environment
+
     async def install_browser(self, workspace, cache, scratch):
         """One project-local install. The recovery controller decides subsequent attempts."""
         from .candidate_workspace import require_execution_access
@@ -282,7 +297,7 @@ class EnvironmentManager:
         self.resources = ResourceManager(self.store, config.load().cleanup)
         self.shared = SharedCache(config)
 
-    async def ensure(self, workspace: Path, profile: str, environment_file="", requirements_file="") -> Environment:
+    async def ensure(self, workspace: Path, profile: str, environment_file="", requirements_file="", *, ready_only=False) -> Environment:
         from .candidate_workspace import current_execution, require_execution_access
         require_execution_access(workspace, self.root)
         candidate = current_execution()
@@ -318,9 +333,32 @@ class EnvironmentManager:
                         prefix = selected
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
+            if ready_only:
+                from .faults import StateConflict
+                if prefix.absolute() != prefix.resolve():
+                    raise StateConflict('Ready environment lookup requires its owned canonical prefix')
+                try:
+                    before = prefix.stat(follow_symlinks=False)
+                    identity = before.st_dev, before.st_ino, before.st_mode
+                except FileNotFoundError:
+                    identity = None
             if self.valid(prefix, fingerprint) and has_installation_record(prefix):
+                if ready_only:
+                    try:
+                        environment = Environment(prefix, self.installed_identity(prefix), candidate_source=source_binding)
+                        after = prefix.stat(follow_symlinks=False)
+                        if (identity != (after.st_dev, after.st_ino, after.st_mode)
+                                or not self.valid(prefix, fingerprint) or not self.valid(prefix, environment.fingerprint)
+                                or not has_installation_record(prefix)):
+                            raise StateConflict('Ready environment changed while verifying its exact installed input')
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        raise StateConflict('Ready environment evidence disappeared or changed; do not reinstall') from exc
+                    self.resources.register(prefix, "environment", run["id"] if run else None)
+                    return environment
                 self.resources.register(prefix, "environment", run["id"] if run else None)
                 return Environment(prefix, self.installed_identity(prefix), candidate_source=source_binding)
+            if ready_only:
+                raise StateConflict('Selected environment is not ready with verified installation evidence; no installer was started')
             # A corrupt or interrupted instance can still be referenced by recovery records.
             if prefix.exists():
                 prefix = prefix.with_name(fingerprint + "-" + identifier("instance"))

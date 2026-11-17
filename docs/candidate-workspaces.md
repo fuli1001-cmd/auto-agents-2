@@ -2077,3 +2077,14 @@ Existing reservation evidence is consumed read-only; loss or drift refuses rathe
 than selecting new inputs. A transaction interruption rolls back selection while
 preserving the already-consumed answer, then resumes the same request once. The
 actual readiness/probe execution and completion consumer remain unconnected.
+
+Environment preparation now exposes a ready-only lookup using the same manifest,
+local dependency, resolver-input fingerprint and instance-selection protocol as
+ordinary ensure. A candidate lookup still requires its exact execution binding.
+Only a valid installed prefix with complete installation evidence can return;
+missing or changed input/evidence refuses before installer preparation or prefix
+replacement. Root identity and requested recipe are rechecked at return, and
+normal default ensure behavior is unchanged. These cache-contract tests use
+declared deterministic installation records, not native-provider qualification.
+Failed-candidate access, a fixed metadata probe and final revalidation completion
+still require their own reservation-bound consumers.
