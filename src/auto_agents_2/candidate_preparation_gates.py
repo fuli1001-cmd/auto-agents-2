@@ -11,7 +11,7 @@ from .util import digest
 NAMES = ('formal_checks', 'implementation_review')
 
 
-def candidate_postimage(candidates, db, ref, before):
+def candidate_postimage(candidates, db, ref, before, *, acceptance=True):
     store, key = candidates.store, PREFIX + ref.id
     inputs = store.checkpoint_get_db(db, ref.run, key + '/candidate-gates-input')
     data = deepcopy(before)
@@ -52,6 +52,9 @@ def candidate_postimage(candidates, db, ref, before):
                 or candidates.artifacts.json(receipt) != gate):
             raise StateConflict('Preparation gate changed its exact normal candidate postimage')
         data = after
+    if acceptance:
+        from .candidate_preparation_acceptance import accepted_postimage
+        data = accepted_postimage(candidates, db, ref, data)
     return data
 
 

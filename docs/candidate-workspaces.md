@@ -2244,6 +2244,29 @@ producer transaction interruption rolls back both and resumes the same receipt.
 Complete gate consumption supports a read-only database and rechecks actual
 receipt/evidence objects and exact predecessor producers. Final candidate/budget
 drift and completed evidence loss refuse without overwriting or rebuilding.
-These gates leave the candidate execution-authorized and unaccepted. Candidate
-and task acceptance, failure terminal handover and success accounting remain
-separate unfinished steps.
+These gates preserve the original execution-authorized preimage until the
+separate normal acceptance transaction below.
+
+Candidate acceptance now uses the ordinary `CandidateWorkspace.accept` API under
+an exact temporary acceptance-only scope. It consumes original metadata, full
+checks/review/gates, original managed writer cleanup and protection request,
+invocation, authority, response artifact and transport evidence. A canonical
+archive can reorder an artifact reference's JSON fields; historical protection
+replay reconstructs the exact original ArtifactStore reference encoding and
+requires the original text/basis/identity, without unordered equivalence or a
+replacement review.
+
+The immutable acceptance input, normal metadata/receipt and exact ACCEPTED
+candidate postimage are rechecked at final publication, with producer and
+candidate updated atomically. A registered own acceptance receipt interrupted
+before publication reconciles without another accept/model/check operation;
+transaction interruption rolls back both records. Read-only cached consumption
+rejects lost receipt/metadata/protection/gate/producers and candidate downgrade.
+Final budget or actual review-identity drift preserves the new value and refuses
+acceptance. Ref, directory/inode, spec, author seal, cleaned writer, old failure
+marker and cumulative rounds remain unchanged. Ordinary external execution does
+not inherit the temporary acceptance capability.
+
+This accepts only the candidate. Task success, permit/cycle completion where
+applicable, progress accounting, private Git publication, integration and final
+delivery remain separate unfinished steps, as do failure terminal handovers.

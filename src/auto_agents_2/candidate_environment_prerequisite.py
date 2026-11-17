@@ -797,4 +797,7 @@ def require_no_failure(candidates, ref, data, *, execution=False):
             if frame is not None and execution:
                 frame.receiver(candidates, ref, data)
                 return
+            from .candidate_preparation_acceptance import permit
+            if permit(candidates, ref, data, execution=execution):
+                return
             raise StateConflict('Failed preparation needs its exact independently authorized revalidation episode')
