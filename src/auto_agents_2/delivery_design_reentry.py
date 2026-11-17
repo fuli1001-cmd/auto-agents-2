@@ -5262,6 +5262,8 @@ def task_inspection_scope(engine, rid, task, saved, base, plan):
 
 
 def require_task_inspection_dispatch(stage=None, work=None, rid=None, operation=None, access=None, *, context=None, schema=None):
+    from .candidate_environment_prerequisite import require_readiness_dispatch
+    require_readiness_dispatch()
     final_guard = _final_preparation.get()
     if final_guard is not None:
         final_guard()

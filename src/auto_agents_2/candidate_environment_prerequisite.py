@@ -657,6 +657,12 @@ def forbid_readiness_provider():
         raise StateConflict('Readiness-only scope cannot dispatch a model/provider')
 
 
+def require_readiness_dispatch():
+    frame = _readiness_scope.get()
+    if frame is not None:
+        frame.guard()
+
+
 def _ready_value(frame, observation):
     return {'version': 1, 'candidate': frame.ref.model_dump(), 'reservation': frame.reservation,
         'reservation_input': digest(frame.input), 'platform': frame.platform, 'observation': observation}

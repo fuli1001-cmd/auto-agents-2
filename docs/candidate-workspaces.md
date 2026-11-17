@@ -2152,5 +2152,26 @@ checked before publication. No new permit, writer, round or acceptance is
 created. Original reservation guards recognize only this precise controlled
 consumer postimage. Registered-output and uncommitted-consumer interruptions
 resume the same proof read-only; missing proof or final budget drift refuses.
-The failed marker continues to block formal execution until the subsequent
-source-bound checks/review handover is implemented.
+The failed marker blocks ordinary execution; only the source-bound check episode
+below can run the original task commands before the remaining review handover.
+
+Formal task checks now have a narrow scope bound to the exact completed
+environment, original task/plan, unchanged authored directory, current handover
+and full authority/budget guards. It constructs the ordinary execution binding
+with only the already accepted task commands and uses the existing verifier and
+its original operation identity. Actual storage/log awaits recheck the scope
+before spawn. The scope cannot invoke providers, install, create candidates,
+write source, derive files, publish gates or accept a task.
+
+The independent checks input and completed observation consume the exact normal
+candidate-verification wrapper and immutable verifier batch, plus actual report,
+log, resolution, runtime/input and production evidence. Missing or changed
+evidence cannot be adopted as success. A completed verifier before owner-record
+interruption reconciles without invoking the verifier; unknown/incomplete
+verification is not repeated. The consumer records an exact evidence failure
+when reports disappear after execution, without changing raw exit observations
+or global task evidence. Completed proof loss is a readonly refusal.
+
+This remains checks-only evidence. The normal tested task consumer, independent
+review, acceptance, success accounting and full workflow continuation still need
+their source-bound handover; the original failure archive and marker remain.

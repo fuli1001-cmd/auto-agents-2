@@ -39,7 +39,7 @@ async def failed_case(tmp_path, monkeypatch, *, cut=False, after_command=None, a
         from auto_agents_2.util import write_json
         original_config = workflow.config.load().model_dump(mode='json')
         cache, _, cache_calls = fake_installer(project, monkeypatch)
-        if ready_cache in {'metadata', 'resolution'}:
+        if ready_cache in {'metadata', 'resolution', 'checks'}:
             installer = cache._command
             async def metadata_fixture(argv, *args, **kwargs):
                 result = await installer(argv, *args, **kwargs)
@@ -51,7 +51,7 @@ async def failed_case(tmp_path, monkeypatch, *, cut=False, after_command=None, a
                         '#!' + sys.executable + '\nimport json\nfrom pathlib import Path\n'
                         'print(json.dumps({"prefix":str(Path(__file__).parent.parent),'
                         '"runtime":{"python":"3.11.18"},"packages":[{"name":"app","version":"1.0"}]}))\n')
-                    if ready_cache == 'resolution':
+                    if ready_cache in {'resolution', 'checks'}:
                         from test_installation_provenance import report
                         markers = report()['environment']
                         payload = {'runtime': {'python': markers['python_full_version'],
@@ -62,6 +62,16 @@ async def failed_case(tmp_path, monkeypatch, *, cut=False, after_command=None, a
                             + '\nimport json\nfrom pathlib import Path\n'
                             + 'value=' + repr(payload) + '\n'
                             + 'value["prefix"]=str(Path(__file__).parent.parent)\nprint(json.dumps(value))\n')
+                        if ready_cache == 'checks':
+                            from auto_agents_2.environment_evidence import PYTHON_METADATA
+                            program = (prefix / 'bin/python').read_text()
+                            # Explicit synthetic interpreter contract: only the
+                            # fixed metadata query is answered by this fixture;
+                            # approved task checks run in the project Python.
+                            program = program.replace('import json\n', 'import json, os, sys\n'
+                                + 'if sys.argv[1:] != ' + repr(['-I', '-c', PYTHON_METADATA]) + ':\n'
+                                + '    os.execv(' + repr(sys.executable) + ', [' + repr(sys.executable) + ', *sys.argv[1:]])\n', 1)
+                            (prefix / 'bin/python').write_text(program)
                         write_json(prefix / 'conda-meta/python.json', {'name': 'python',
                             'version': markers['python_full_version'], 'build': 'fixture-0', 'depends': [], 'constrains': []})
                 return result

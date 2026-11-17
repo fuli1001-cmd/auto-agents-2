@@ -4174,6 +4174,8 @@ class WorkflowEngine:
                     from .candidate_preparation_task import publish_ready
                     if not publish_ready(self, rid, task, saved, environment, environment_receipt["receipt"]):
                         self.store.checkpoint(rid, key, saved)
+            from .candidate_preparation_checks import run as preparation_checks
+            await preparation_checks(self, rid, task, plan, saved, environment)
             commands = self._task_commands(rid, task, work, plan)
             binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
             with execution_scope(binding, candidates), task_inspection_scope(self, rid, task, saved, base, plan):
