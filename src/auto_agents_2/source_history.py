@@ -199,9 +199,11 @@ class SourceHistory:
         """Explicit no-plan view; never infer scope from a proposal or citation."""
         return self.collect(rid, work, [])
 
-    def collect_task(self, rid, work, task):
+    def collect_task(self, rid, work, task, *, producer_out=None):
         """Use the caller's bound task without changing its scope order/identity."""
-        return self.collect(rid, work, task.allowed_paths)
+        if producer_out is None:
+            return self.collect(rid, work, task.allowed_paths)
+        return self.collect(rid, work, task.allowed_paths, producer_out=producer_out)
 
     def collect_plan(self, rid, work, plan, *, task_ids=None, producer_out=None):
         """Read a bound plan, or an explicit nonempty subset of its tasks.

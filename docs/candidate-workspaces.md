@@ -2187,3 +2187,16 @@ preserves newer values. Independent implementation review, task acceptance,
 failure terminal handover, success accounting and full workflow continuation
 still remain separate unfinished steps; the original failure archive and marker
 remain, and passing checks alone does not accept the task.
+
+The next independent implementation-review request can now be frozen using the
+normal context builder, including SourceHistory, verification observation,
+PreviewEvidence refusal rules, current authority basis and readonly candidate
+access. History collection runs outside writer transactions and returns its
+exact producer key; publication and cache reads consume that original record,
+manifest, complete object set, historical input identities and actual Git anchors
+without recollection. The normalized request and normal authority schema are
+rechecked with complete source/check/budget guards inside the input transaction.
+Missing history, substituted normalization or publication-time drift refuses
+without a provider call. This input is neither a review verdict nor permission
+to retry a denied operation; reviewer dispatch and its result/acceptance handover
+remain unfinished.

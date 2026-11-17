@@ -3827,14 +3827,15 @@ class WorkflowEngine:
         return request
 
     def _implementation_review_context(self, rid, task, saved, plan, context, implementation, ref,
-                                       observation, environment, *, record_outcome=True):
+                                       observation, environment, *, record_outcome=True, history_out=None):
         work = Path(ref.source)
         review_context = {**saved["request"], **self._task_approval_context(rid, work, context),
             **self._task_design_context(rid, work), "review_kind": "implementation",
             "implementation": implementation, "candidate_seal": ref.seal,
             "actual_source": self.authoring.candidates.verify_seal(ref, ref.seal).model_dump(),
             "project": self.contexts.build(work, scopes=task.allowed_paths),
-            "source_history": SourceHistory(self).collect_task(rid, work, task),
+            "source_history": SourceHistory(self).collect_task(rid, work, task,
+                **({'producer_out': history_out} if history_out is not None else {})),
             "verification_observation": observation, "checks": saved["checks"], "source_hash": saved["source_hash"]}
         preview = PreviewEvidence(self).context(rid, work, plan, environment, task_id=task.id)
         if saved.get("preview_permit") and not preview:
@@ -4184,6 +4185,8 @@ class WorkflowEngine:
             if preparation_observation is not None:
                 from .candidate_preparation_task import publish_tested
                 saved = publish_tested(self, rid, task, plan, saved, environment, preparation_observation)
+                from .candidate_preparation_review import prepare as prepare_preparation_review
+                prepare_preparation_review(self, rid, task, plan, saved, environment, context)
             commands = self._task_commands(rid, task, work, plan)
             binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
             with execution_scope(binding, candidates), task_inspection_scope(self, rid, task, saved, base, plan):
