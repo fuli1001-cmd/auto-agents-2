@@ -149,3 +149,133 @@ async def test_task_handoff_record_and_consumer_interruptions_resume_once_then_e
         original_publish(workflow, rid, task, saved, environment, receipt)
     assert workflow.store.get(rid, operation) == saved
     assert workflow.store.get(rid, key + '/task-handoff') == pointer
+
+
+async def test_actual_tested_task_publication_and_normal_restart_consume_same_checks_without_writer(tmp_path, monkeypatch):
+    from auto_agents_2 import candidate_environment_prerequisite as prerequisite
+    from auto_agents_2 import candidate_preparation_task as task_owner
+
+    workflow, rid, ref, commands, _, _, _ = await ready_case(tmp_path, monkeypatch, ready_cache='checks')
+    key = PREFIX + ref.id
+    before = workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)
+    original, calls = task_owner.publish_tested, []
+    def after_publication(*args):
+        value = original(*args)
+        calls.append(value)
+        raise asyncio.CancelledError('Actual normal tested consumer published before independent review')
+    monkeypatch.setattr(prerequisite, 'lookup_ready', lookup_ready)
+    monkeypatch.setattr(task_owner, 'publish_tested', after_publication)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(calls) == 1
+    tested = workflow.store.get(rid, 'develop/task/T1')
+    assert tested == calls[0] and tested['phase'] == 'tested'
+    assert tested['checks'] == workflow.store.get(rid, key + '/task-checks')['checks']
+    assert tested['checks'][0]['process_exit_code'] == tested['checks'][0]['exit_code'] == 0
+    assert tested['checks'][0]['tests'] == 1
+    pointer = workflow.store.get(rid, key + '/task-tested')
+    assert workflow.artifacts.json(pointer)['after'] == tested
+    assert workflow.authoring.candidates.record(ref).get('acceptance') is None
+    assert (workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)) == before
+    async def no_checks(*args, **kwargs):
+        pytest.fail('Normal tested restart must consume the existing verifier and task producer')
+    def no_put(*args, **kwargs):
+        pytest.fail('Normal tested restart must not rebuild any completed evidence')
+    def no_ready(*args, **kwargs):
+        pytest.fail('Normal tested restart must not downgrade to execution_ready')
+    monkeypatch.setattr(workflow, '_checks', no_checks)
+    monkeypatch.setattr(workflow.environments, '_command', no_checks)
+    monkeypatch.setattr(workflow.artifacts, 'put', no_put)
+    monkeypatch.setattr(task_owner, 'publish_ready', no_ready)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert calls == [tested, tested]
+    assert workflow.store.get(rid, 'develop/task/T1') == tested
+    assert workflow.store.get(rid, key + '/task-tested') == pointer
+    assert (workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)) == before
+    assert len(commands) == 1
+
+
+@pytest.mark.parametrize('boundary', ['record', 'report', 'budget'])
+async def test_tested_consumer_record_transaction_recovery_and_final_proof_cas(tmp_path, monkeypatch, boundary):
+    from auto_agents_2 import candidate_environment_prerequisite as prerequisite
+    from auto_agents_2 import candidate_preparation_task as task_owner
+
+    workflow, rid, ref, commands, _, _, _ = await ready_case(tmp_path, monkeypatch, ready_cache='checks')
+    key, operation = PREFIX + ref.id, 'develop/task/T1'
+    put, produced, changes = workflow.artifacts.put, [], []
+    def before_transaction(body, kind):
+        pointer = put(body, kind)
+        if kind == 'candidate_preparation_task_tested':
+            produced.append((body, pointer))
+            if boundary == 'record':
+                raise asyncio.CancelledError('Actual tested artifact registered before consumer transaction')
+            if boundary == 'report':
+                report = body['observation']['checks'][0]['report']
+                path = workflow.artifacts.root / report['hash'][:2] / report['hash']
+                path.unlink()
+                changes.append(path)
+            else:
+                value = workflow.store.get(rid, 'rounds/T1')
+                value['stalled'] = 47
+                workflow.store.checkpoint(rid, 'rounds/T1', value)
+                changes.append(value)
+        return pointer
+    monkeypatch.setattr(prerequisite, 'lookup_ready', lookup_ready)
+    monkeypatch.setattr(workflow.artifacts, 'put', before_transaction)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(produced) == 1
+    body, pointer = produced[0]
+    assert workflow.store.get(rid, operation) == body['before']
+    assert workflow.store.get(rid, key + '/task-tested') is None
+    assert workflow.authoring.candidates.record(ref).get('acceptance') is None
+    assert len(commands) == 1
+    if boundary != 'record':
+        assert workflow.store.get(rid, 'recovery/current-fault')['reason_code'] == 'state_conflict'
+        if boundary == 'report':
+            assert not changes[0].exists()
+            assert workflow.store.get(rid, key + '/task-checks') == body['observation']
+        else:
+            assert workflow.store.get(rid, 'rounds/T1') == changes[0]
+        return
+    budgets = workflow.store.task_origin_state(rid)
+    def no_put(*args, **kwargs):
+        pytest.fail('Registered tested producer must not be produced again')
+    async def no_checks(*args, **kwargs):
+        pytest.fail('Tested consumer recovery must not repeat checks or metadata')
+    monkeypatch.setattr(workflow.artifacts, 'put', no_put)
+    monkeypatch.setattr(workflow, '_checks', no_checks)
+    monkeypatch.setattr(workflow.environments, '_command', no_checks)
+    original_put, cuts = workflow.store._put, []
+    def after_both(db, run, slot, value):
+        result = original_put(db, run, slot, value)
+        if slot == key + '/task-tested':
+            assert value == pointer
+            assert workflow.store.checkpoint_get_db(db, run, operation) == body['after']
+            cuts.append(True)
+            raise asyncio.CancelledError('Both tested consumer/producer writes before commit')
+        return result
+    monkeypatch.setattr(workflow.store, '_put', after_both)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert cuts == [True]
+    assert workflow.store.get(rid, operation) == body['before']
+    assert workflow.store.get(rid, key + '/task-tested') is None
+    monkeypatch.setattr(workflow.store, '_put', original_put)
+    publish = task_owner.publish_tested
+    def after_published(*args):
+        publish(*args)
+        raise asyncio.CancelledError('Same actual tested producer finally committed')
+    monkeypatch.setattr(task_owner, 'publish_tested', after_published)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert workflow.store.get(rid, operation) == body['after']
+    assert workflow.store.get(rid, key + '/task-tested') == pointer
+    assert workflow.store.task_origin_state(rid) == budgets
+    assert len(commands) == 1
+    (workflow.artifacts.root / pointer['hash'][:2] / pointer['hash']).unlink()
+    with pytest.raises(StateConflict):
+        task_owner.retained_tested(workflow, rid, ref)
+    assert workflow.store.get(rid, operation) == body['after']
+    assert workflow.store.get(rid, key + '/task-tested') == pointer

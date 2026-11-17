@@ -1,9 +1,13 @@
-"""Hand a proved preparation result to the original normal task consumer."""
+"""Hand proved preparation/check results to the original normal task consumer."""
+from pathlib import Path
+
+from .builds import verification_commands
 from .candidate_environment_metadata import MetadataFrame, completed_environment, completion_value
 from .candidate_environment_prerequisite import PREFIX, _registered
-from .candidate_workspace import CandidateRef
+from .candidate_workspace import CandidateRef, ExecutionBinding, execution_scope, source_identity_scope
+from .errors import AA2Error
 from .faults import StateConflict
-from .models import parse_plan
+from .models import CheckResult, parse_plan
 from .util import digest
 
 
@@ -30,6 +34,11 @@ def task_projection(candidates, db, ref, failure):
                 or completed_environment(candidates, db, ref, failure)
                     != store.checkpoint_get_db(db, ref.run, 'candidate-environment/' + ref.id)):
             raise StateConflict('Preparation task handover lost its exact normal consumer proof')
+        tested = store.checkpoint_get_db(db, ref.run, key + '/task-tested')
+        if tested is not None:
+            proof = candidates.artifacts.json(tested)
+            after = validate_tested(candidates, db, ref, failure, pointer, after, proof)
+            _require_artifact(candidates, db, ref.run, tested, proof, 'candidate_preparation_task_tested')
         return {operation: after}
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise StateConflict('Preparation task handover evidence is missing or corrupt') from exc
@@ -84,3 +93,126 @@ def publish_ready(engine, rid, task, saved, environment, receipt):
             return {key + '/task-handoff': pointer}
         engine.store.checkpoints(rid, {operation: after}, publication=publish)
     return True
+
+
+def _require_artifact(candidates, db, rid, pointer, value, kind):
+    kinds = {row[0] for row in db.execute('SELECT kind FROM artifact_kinds WHERE hash=?', (pointer['hash'],))}
+    owners = {row[0] for row in db.execute('SELECT run_id FROM artifact_owners WHERE hash=?', (pointer['hash'],))}
+    if (pointer != candidates.artifacts.reference(value, kind) or kind not in kinds or rid not in owners
+            or candidates.artifacts.json(pointer) != value):
+        raise StateConflict('Tested task consumer lost its exact immutable artifact')
+
+
+def validate_tested(candidates, db, ref, failure, handoff, before, value):
+    """Read the actual original checks and evidence; no command or producer write."""
+    from .check_production import observe
+    from .environment import Environment
+    from .evidence import reusable
+    from .workspace import tree_hash
+    store, key = candidates.store, PREFIX + ref.id
+    try:
+        inputs, observed = value['checks_input'], value['observation']
+        data = failure['input']['candidate_record']
+        plan = parse_plan(failure['input']['controls']['plan'])
+        tasks = [task for task in plan.tasks if task.id == data['spec']['task']]
+        if len(tasks) != 1:
+            raise StateConflict('Tested preparation lost its original task')
+        task = tasks[0]
+        commands = verification_commands(task.checks, Path(ref.source), plan.runtime_prepare)
+        completion = completed_environment(candidates, db, ref, failure)
+        raw = completion['environment']
+        environment = Environment(Path(raw['prefix']), raw['fingerprint'], raw['resolution'], raw['candidate_source'])
+        expected_binding = ExecutionBinding.model_validate(failure['input']['execution']).model_copy(update={
+            'commands': [c.model_dump() for c in commands], 'environment': environment.execution_binding()})
+        after = {**before, 'phase': 'tested', 'checks': observed['checks'], 'source_hash': inputs['source_hash']}
+        if (value != {'version': 1, 'candidate': ref.model_dump(), 'handoff': handoff,
+                    'checks_input': inputs, 'observation': observed, 'before': before, 'after': after}
+                or inputs['candidate'] != ref.model_dump() or inputs['task'] != task.model_dump()
+                or inputs['plan'] != plan.model_dump() or inputs['handoff'] != handoff
+                or inputs['environment'] != completion or inputs['execution'] != expected_binding.model_dump()
+                or store.checkpoint_get_db(db, ref.run, key + '/task-checks-input') != inputs
+                or store.checkpoint_get_db(db, ref.run, key + '/task-checks') != observed
+                or store.checkpoint_get_db(db, ref.run, inputs['producer']) != observed['producer']
+                or store.checkpoint_get_db(db, ref.run, inputs['batch']) != observed['batch']
+                or observed['input'] != digest(inputs) or observed['problem'] is not None
+                or observed['producer'] != {'version': 1, 'status': 'completed',
+                    'binding': inputs['execution'], 'checks': observed['checks']}
+                or observed['batch'] != {'phase': 'completed', 'source_hash': inputs['source_hash'],
+                    'environment_hash': environment.fingerprint, 'commands': [c.model_dump() for c in commands],
+                    'checks': observed['checks']}):
+            raise StateConflict('Tested task differs from its original verifier/command/environment chain')
+        checks = [CheckResult.model_validate(row) for row in observed['checks']]
+        candidates.verify_seal(ref, ref.seal)
+        with source_identity_scope(ref, data['spec']['sensitive_paths'], data['placeholders']):
+            if tree_hash(Path(ref.source)) != inputs['source_hash'] or not reusable(
+                    commands, checks, Path(ref.source), environment, candidates.artifacts).allowed:
+                raise StateConflict('Tested task source or actual execution evidence changed')
+            production = observe(lambda name: store.checkpoint_get_db(db, ref.run, name), commands, checks,
+                Path(ref.source), environment, candidates.artifacts, task=task, phase='task')
+            if observed['production'] != ({'check_production': production} if production is not None else {}):
+                raise StateConflict('Tested task production evidence changed')
+        return after
+    except (AA2Error, KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Tested preparation evidence is missing, changed or incomplete') from exc
+
+
+def retained_tested(engine, rid, ref):
+    key = PREFIX + ref.id
+    if engine.store.get(rid, key + '/task-tested') is None:
+        return None
+    frame = MetadataFrame(engine, ref)
+    with frame.active(), engine.store.connect() as db:
+        db.execute('BEGIN')
+        frame.guard(db)
+        projection = task_projection(engine.authoring.candidates, db, ref,
+            engine.store.checkpoint_get_db(db, rid, key + '/input'))
+        if len(projection) != 1:
+            raise StateConflict('Tested preparation lost its unique original task consumer')
+        return next(iter(projection.values()))
+
+
+def publish_tested(engine, rid, task, plan, saved, environment, observed):
+    from .candidate_preparation_checks import ChecksFrame, evidence
+    if observed is None:
+        return saved
+    ref = CandidateRef.model_validate(saved['candidate'])
+    frame = ChecksFrame(engine, ref, task, plan, environment)
+    key, store, candidates = frame.key, engine.store, engine.authoring.candidates
+    frame.check_input = store.get(rid, key + '/task-checks-input')
+    with frame.active(), execution_scope(frame.binding, candidates):
+        with store.connect() as db:
+            db.execute('BEGIN')
+            frame.guard(db)
+            if evidence(frame, db, observed['checks']) != observed or observed['problem'] is not None:
+                raise StateConflict('Task checks cannot advance without their complete successful observation')
+            handoff = store.checkpoint_get_db(db, rid, key + '/task-handoff')
+            before = candidates.artifacts.json(handoff)['after']
+            after = {**before, 'phase': 'tested', 'checks': observed['checks'], 'source_hash': frame.check_input['source_hash']}
+            value = {'version': 1, 'candidate': ref.model_dump(), 'handoff': handoff,
+                'checks_input': frame.check_input, 'observation': observed, 'before': before, 'after': after}
+            failure = store.checkpoint_get_db(db, rid, key + '/input')
+            validate_tested(candidates, db, ref, failure, handoff, before, value)
+            pointer = engine.artifacts.reference(value, 'candidate_preparation_task_tested')
+            existing = store.checkpoint_get_db(db, rid, key + '/task-tested')
+            if existing is not None:
+                if existing != pointer or task_projection(candidates, db, ref, failure) != {'develop/task/' + task.id: after}:
+                    raise StateConflict('Completed tested consumer changed its exact proof')
+                return after
+            if saved != before:
+                raise StateConflict('Tested consumer differs from its original preimage')
+            registered = _registered(engine, db, rid, pointer, value)
+        if not registered and engine.artifacts.put(value, 'candidate_preparation_task_tested') != pointer:
+            raise StateConflict('Tested consumer changed its fixed publication artifact')
+        operation = 'develop/task/' + task.id
+        def publish(db, actual):
+            frame.guard(db)
+            if (actual != {operation: after} or evidence(frame, db, observed['checks']) != observed
+                    or validate_tested(candidates, db, ref, failure, handoff, before, value) != after
+                    or store.checkpoint_get_db(db, rid, operation) != before
+                    or store.checkpoint_get_db(db, rid, key + '/task-tested') is not None
+                    or db.execute('SELECT status FROM runs WHERE id=?', (rid,)).fetchone()[0] != 'RUNNING'
+                    or not _registered(engine, db, rid, pointer, value)):
+                raise StateConflict('Tested task consumer changed before its exact final transaction')
+            return {key + '/task-tested': pointer}
+        store.checkpoints(rid, {operation: after}, publication=publish)
+        return after

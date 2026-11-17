@@ -4169,13 +4169,21 @@ class WorkflowEngine:
                 raise RecoveryNeeded(failure) from exc
             from .delivery_design_reentry import publish_task_phase
             if retained_environment is None:
-                saved.update(candidate=ref.model_dump(), phase="execution_ready")
-                if not publish_task_phase(self, rid, task, saved, "environment", environment, environment_receipt=environment_receipt["receipt"]):
-                    from .candidate_preparation_task import publish_ready
-                    if not publish_ready(self, rid, task, saved, environment, environment_receipt["receipt"]):
-                        self.store.checkpoint(rid, key, saved)
+                from .candidate_preparation_task import retained_tested
+                prior_tested = retained_tested(self, rid, ref)
+                if prior_tested is not None:
+                    saved = prior_tested
+                else:
+                    saved.update(candidate=ref.model_dump(), phase="execution_ready")
+                    if not publish_task_phase(self, rid, task, saved, "environment", environment, environment_receipt=environment_receipt["receipt"]):
+                        from .candidate_preparation_task import publish_ready
+                        if not publish_ready(self, rid, task, saved, environment, environment_receipt["receipt"]):
+                            self.store.checkpoint(rid, key, saved)
             from .candidate_preparation_checks import run as preparation_checks
-            await preparation_checks(self, rid, task, plan, saved, environment)
+            preparation_observation = await preparation_checks(self, rid, task, plan, saved, environment)
+            if preparation_observation is not None:
+                from .candidate_preparation_task import publish_tested
+                saved = publish_tested(self, rid, task, plan, saved, environment, preparation_observation)
             commands = self._task_commands(rid, task, work, plan)
             binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
             with execution_scope(binding, candidates), task_inspection_scope(self, rid, task, saved, base, plan):

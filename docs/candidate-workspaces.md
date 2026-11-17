@@ -2172,6 +2172,18 @@ verification is not repeated. The consumer records an exact evidence failure
 when reports disappear after execution, without changing raw exit observations
 or global task evidence. Completed proof loss is a readonly refusal.
 
-This remains checks-only evidence. The normal tested task consumer, independent
-review, acceptance, success accounting and full workflow continuation still need
-their source-bound handover; the original failure archive and marker remain.
+Successful checks can now publish the normal `tested` task consumer and its
+immutable producer in one transaction. The proposed postimage derives only the
+phase, exact original checks and original native source identity from the prior
+handover; task scope, author input and budgets remain unchanged. Publication and
+cached consumption reconstruct actual report/log/resolution/runtime/production
+evidence on the sealed source and compare both verifier envelopes. A normal
+restart consumes this proven tested postimage before any execution-ready
+fallback, without repeating checks or rebuilding completed artifacts.
+
+Registered-output and uncommitted consumer/producer interruptions reconcile the
+same proof. Final report loss, budget drift or completed proof loss refuses and
+preserves newer values. Independent implementation review, task acceptance,
+failure terminal handover, success accounting and full workflow continuation
+still remain separate unfinished steps; the original failure archive and marker
+remain, and passing checks alone does not accept the task.
