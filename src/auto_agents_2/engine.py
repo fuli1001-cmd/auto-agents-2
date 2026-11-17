@@ -2804,17 +2804,11 @@ class WorkflowEngine:
             # may admit a fully bound unknown npm failure to read-only diagnosis.
             if isinstance(exc, DependencyResolutionError) or exc.evidence.get("authority") != "external_command_observation":
                 raise
-            boundary = known_exception(exc, "develop")
+            from .candidate_environment_prerequisite import task_boundary
             saved = self.store.get(rid, "develop/task/" + task.id, {})
-            binding = {"task_id": task.id, "origin_id": task.origin_id or task.id,
-                       "plan_hash": digest(plan.model_dump()), "task_hash": digest(task.model_dump()),
-                       "base": base, "source_hash": saved.get("source_hash"),
-                       "workspace": saved.get("workspace"),
-                       "task_revision": self.store.get(rid, "task_state/" + task.id, {}).get("revision")}
-            requirement = boundary.requirement.model_copy(update={
-                "reason": f"Task {task.id}: {boundary.requirement.reason}",
-                "evidence": {**boundary.requirement.evidence, "controller_task": binding}})
-            boundary = HumanIntervention(requirement, reason_code=boundary.reason_code, phase=boundary.phase)
+            boundary = task_boundary(exc, task, plan, base, saved,
+                self.store.get(rid, "task_state/" + task.id, {}))
+            requirement = boundary.requirement
             identity = digest([boundary.reason_code, boundary.phase, requirement.model_dump()])
             observation = {"version": 1, "identity": identity, "reason_code": boundary.reason_code,
                            "phase": boundary.phase, "requirement": requirement.model_dump()}
@@ -3698,6 +3692,8 @@ class WorkflowEngine:
         key = "candidate-environment/" + ref.id
         saved = self.store.get(rid, key)
         if saved:
+            from .candidate_environment_prerequisite import replay
+            replay(self, ref)
             if inspection_owner and saved.get("inspection_owner") != inspection_owner:
                 raise StateConflict("Candidate environment belongs to another source inspection episode")
             if saved.get("status") != "completed" or saved["plan_hash"] != contract_hash:
@@ -3714,9 +3710,9 @@ class WorkflowEngine:
             if completion_out is not None:
                 completion_out["receipt"] = saved
             return ref, environment
-        self.store.checkpoint(rid, key, {"version": 1, "status": "started", "input_seal": ref.seal,
-                                        "plan_hash": contract_hash,
-                                        **({"inspection_owner": inspection_owner} if inspection_owner else {})})
+        started = {"version": 1, "status": "started", "input_seal": ref.seal, "plan_hash": contract_hash,
+                   **({"inspection_owner": inspection_owner} if inspection_owner else {})}
+        self.store.checkpoint(rid, key, started)
         profile = ProjectProfile.detect(work, self.config.load().project_profile)
         mounts = []
         for directory in profile.node_roots:
@@ -3734,8 +3730,15 @@ class WorkflowEngine:
         candidates.prepare_runtime(ref, mounts)
         binding = candidates.execution_binding(ref, [])
         current()
-        environment = await self.environments.ensure_candidate(binding, profile.name,
-            plan.environment_file if plan else "", plan.requirements_file if plan else "")
+        from .candidate_environment_prerequisite import begin, retain
+        preparation_input = begin(self, ref, binding, started)
+        try:
+            environment = await self.environments.ensure_candidate(binding, profile.name,
+                plan.environment_file if plan else "", plan.requirements_file if plan else "")
+        except EnvironmentCommandError as error:
+            current()
+            retain(self, preparation_input, error)
+            raise
         current()
         for directory in profile.node_roots:
             name = directory.relative_to(work).as_posix()

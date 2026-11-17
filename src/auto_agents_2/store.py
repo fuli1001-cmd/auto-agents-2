@@ -141,6 +141,11 @@ class Store:
     def _put(self, db, rid, key, value):
         from .state_codec import _transaction
         _transaction(db, write=True)
+        if key.startswith('candidate-environment-prerequisite/') and key.endswith('/input'):
+            from .faults import StateConflict
+            previous = self.checkpoint_get_db(db, rid, key)
+            if previous is not None and previous != value:
+                raise StateConflict('Initial failed preparation input is immutable')
         if key.startswith('delivery/design-reentry/') and (('/task-handoff/' in key and key.endswith('/intent')) or any(part in key for part in (
                 "/task-prepared/", "/task-phase/", "/task-terminal/", "/task-progress/", "/final-preparation/", "/final-acceptance/")) or key.endswith((
                 '/input', '/design-permission', '/design-start', '/design-git-input', '/design-git-intent',

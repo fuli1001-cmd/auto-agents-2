@@ -2026,3 +2026,20 @@ of the cleanup file still uses the existing confirmation contract. This transien
 controller handoff grants no retry and does not clear an unfinished candidate
 environment. Durable failed-attempt binding and answered-prerequisite revalidation
 remain required before that recovery path can proceed.
+
+Ordinary initial implementation preparation now freezes its actual pre-await
+candidate, execution binding, started environment and source/authority/budget
+controls. Only a complete unknown-classified nonzero command with confirmed owned
+cleanup can publish this failure observation. The first transaction records the
+fixed input and blocks execution before artifact production; the final transaction
+rechecks source, logs, cleanup and all original controls before publishing failure.
+The ordinary task/source prerequisite identity is built by the same pure function
+used by the normal task waiting queue.
+
+Independent failure input prevents a deleted candidate marker from reopening
+execution, authorization or acceptance. Completed proof loss refuses without
+recreation. A registered-artifact interruption finishes only the original record
+read-only, and normal engine recovery waits on the same source-bound prerequisite
+without another command or model call. Budget, source or evidence drift at either
+capture boundary preserves the newer scene and leaves the failure uncompleted.
+This is capture and original-failure replay, not answered-prerequisite retry.

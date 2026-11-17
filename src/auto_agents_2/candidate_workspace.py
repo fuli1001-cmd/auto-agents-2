@@ -1108,6 +1108,8 @@ class CandidateWorkspace:
 
     def accept(self, ref, metadata, *, publication=None):
         data = self.record(ref)
+        from .candidate_environment_prerequisite import require_no_failure
+        require_no_failure(self, ref, data)
         seal = self.verify_seal(ref, ref.seal)
         from .delivery_design_reentry import require_final_acceptance_owner
         require_final_acceptance_owner(self, ref, publication=publication)
@@ -1196,6 +1198,8 @@ class CandidateWorkspace:
                 and publication is None):
             raise StateConflict("Design-impact plan execution requires its original precheck publication guard")
         data = self.record(ref)
+        from .candidate_environment_prerequisite import require_no_failure
+        require_no_failure(self, ref, data)
         if data["status"] not in {"PRECHECKED", "EXECUTION_AUTHORIZED"}:
             raise StateConflict("Execution requires candidate precheck")
         seal = self.verify_seal(ref, ref.seal)
@@ -1262,6 +1266,8 @@ class CandidateWorkspace:
     def execution_state(self, ref):
         """Inspection may revisit accepted bytes; it cannot reopen source mutation."""
         data = self.record(ref)
+        from .candidate_environment_prerequisite import require_no_failure
+        require_no_failure(self, ref, data)
         if data.get('generator_recheck'):
             from .candidate_generator_recheck import require_execution
             require_execution(self, ref, data)
