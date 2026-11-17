@@ -270,8 +270,10 @@ def require(engine, ref, key, *, db=None):
                 raise StateConflict('Failed preparation lost its independent completed input/receipt')
             marker = {'key': key, 'input': digest(body)}
             _current(engine, db, body['input'], marked=marker)
-            if store.checkpoint_get_db(db, ref.run, 'candidate-environment/' + ref.id) != {
-                    **body['input']['environment'], 'status': 'failed', 'prerequisite': marker}:
+            from .candidate_environment_metadata import completed_environment
+            expected_environment = completed_environment(engine.authoring.candidates, db, ref, body) or {
+                **body['input']['environment'], 'status': 'failed', 'prerequisite': marker}
+            if store.checkpoint_get_db(db, ref.run, 'candidate-environment/' + ref.id) != expected_environment:
                 raise StateConflict('Failed preparation lost its exact environment postimage')
             _evidence(engine, body)
         except (KeyError, TypeError, ValueError, OSError) as exc:
@@ -502,9 +504,19 @@ def require_revalidation_reservation(engine, db, ref, key):
     value = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation-input')
     result = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation')
     choice = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation-choice')
+    current = revalidation_value(engine, db, ref, key)
+    if engine.store.checkpoint_get_db(db, ref.run, key + '/completion') is not None:
+        from .candidate_environment_metadata import completed_environment
+        body = engine.store.checkpoint_get_db(db, ref.run, key + '/input')
+        after = completed_environment(engine.authoring.candidates, db, ref, body)
+        producer = engine.store.checkpoint_get_db(db, ref.run, key + '/completion-input')
+        if (not producer or current['environment'] != after or not value
+                or value['environment'] != producer['before']):
+            raise StateConflict('Revalidation completion differs from its original environment handover')
+        current = {**current, 'environment': producer['before']}
     if (not value or result != {'version': 1, 'phase': 'reserved', 'input': digest(value), 'native_status': 'not_started'}
             or choice != {'version': 1, 'key': key + '/revalidation', 'input': digest(value)}
-            or revalidation_value(engine, db, ref, key) != value):
+            or current != value):
         raise StateConflict('Revalidation reservation lost its one exact source/answer input')
     return result
 
@@ -721,7 +733,8 @@ async def replay(engine, ref):
     body = require(engine, ref, key)
     if engine.store.get(ref.run, key + '/answer') is not None:
         await lookup_ready(engine, ref)
-        raise StateConflict('Ready preparation still needs its fixed metadata probe and completion; no installer retry')
+        from .candidate_environment_metadata import complete
+        return await complete(engine, ref)
     raise engine._environment_boundary(body['wait'])
 
 

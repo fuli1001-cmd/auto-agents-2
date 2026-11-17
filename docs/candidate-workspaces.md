@@ -2129,5 +2129,17 @@ frozen independently; first publication, final CAS and cached consumption compar
 them with the actual original raw result and still-verified prefix. Registered
 record interruption reconciles read-only. Missing evidence, changed controls or
 incomplete metadata refuses without querying or reinstalling. This resolution
-artifact still leaves the original environment failure and candidate gates in
-place; the normal completion handover is a separate unfinished step.
+artifact leaves the original failed-source evidence and candidate gates in place.
+
+Normal environment reentry can consume that resolution and atomically publish
+the ordinary completed-environment envelope together with an immutable completion
+producer. The producer binds the exact original failed row, unchanged candidate,
+ready/query/resolution chain and complete proposed postimage. Final publication
+rechecks the full original authority, consent, source and budgets. Interruption
+after artifact registration or both uncommitted consumer writes reconciles once
+without commands or artifact regeneration. Completed reentry admits only this
+proven environment postimage; it never refreshes the original reservation.
+
+The failed command archive and candidate marker remain intact. Formal execution,
+independent task review and acceptance still need the normal task-consumer
+handover; environment completion alone does not release those gates.

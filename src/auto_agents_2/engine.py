@@ -3721,7 +3721,9 @@ class WorkflowEngine:
         saved = self.store.get(rid, key)
         if saved:
             from .candidate_environment_prerequisite import replay
-            await replay(self, ref)
+            replayed = await replay(self, ref)
+            if replayed is not None:
+                saved = replayed
             if inspection_owner and saved.get("inspection_owner") != inspection_owner:
                 raise StateConflict("Candidate environment belongs to another source inspection episode")
             if saved.get("status") != "completed" or saved["plan_hash"] != contract_hash:

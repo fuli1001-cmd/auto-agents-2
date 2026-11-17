@@ -261,3 +261,99 @@ async def resolve(engine, ref):
                 raise StateConflict('Resolution producer changed before publication')
             store._put(db, ref.run, key + '/resolution', expected)
         return expected
+
+
+def completion_value(frame, db):
+    store, rid, key = frame.engine.store, frame.ref.run, frame.key
+    resolution = store.checkpoint_get_db(db, rid, key + '/resolution')
+    inputs = store.checkpoint_get_db(db, rid, key + '/resolution-input')
+    if not inputs or require_resolution(frame, db, inputs) != resolution:
+        raise StateConflict('Preparation completion lost its exact resolution producer')
+    if not _registered(frame.engine, db, rid, resolution, inputs['document']):
+        raise StateConflict('Preparation completion lost its actual resolution artifact')
+    failure = store.checkpoint_get_db(db, rid, key + '/input')
+    marker = {'key': key, 'input': digest(failure)}
+    raw = frame.ready['observation']['environment']
+    after = {'version': 1, 'status': 'completed', 'final_seal': frame.ref.seal,
+             'plan_hash': failure['input']['environment']['plan_hash'],
+             'environment': {**raw, 'resolution': resolution}}
+    return {'version': 1, 'candidate': frame.ref.model_dump(), 'failure': digest(failure),
+            'before': {**failure['input']['environment'], 'status': 'failed', 'prerequisite': marker},
+            'resolution_input': inputs, 'resolution': resolution, 'after': after}
+
+
+def completed_environment(candidates, db, ref, failure):
+    """Read the exact controlled environment postimage; never release a gate."""
+    from .environment import EnvironmentManager
+    store, key = candidates.store, 'candidate-environment-prerequisite/' + ref.id
+    value = store.checkpoint_get_db(db, ref.run, key + '/completion-input')
+    pointer = store.checkpoint_get_db(db, ref.run, key + '/completion')
+    if pointer is None:
+        return None
+    try:
+        inputs = value['resolution_input']
+        raw = inputs['ready']['observation']['environment']
+        resolution = inputs['metadata']['metadata-observation']
+        expected = {'version': 1, 'status': 'completed', 'final_seal': ref.seal,
+            'plan_hash': failure['input']['environment']['plan_hash'],
+            'environment': {**raw, 'resolution': value['resolution']}}
+        if (value != {'version': 1, 'candidate': ref.model_dump(), 'failure': digest(failure),
+                    'before': {**failure['input']['environment'], 'status': 'failed',
+                        'prerequisite': {'key': key, 'input': digest(failure)}},
+                    'resolution_input': inputs, 'resolution': value['resolution'], 'after': expected}
+                or inputs['candidate'] != ref.model_dump()
+                or candidates.artifacts.reference(value, 'candidate_environment_revalidated') != pointer
+                or candidates.artifacts.json(pointer) != value
+                or candidates.artifacts.json(value['resolution']) != inputs['document']
+                or store.checkpoint_get_db(db, ref.run, key + '/resolution-input') != inputs
+                or store.checkpoint_get_db(db, ref.run, key + '/resolution') != value['resolution']
+                or any(store.checkpoint_get_db(db, ref.run, key + '/' + name) != body
+                    for name, body in inputs['metadata'].items())
+                or candidates.artifacts.json(inputs['metadata']['metadata']) != resolution
+                or directory_identity(Path(raw['prefix'])) != inputs['ready']['observation']['directory_identity']
+                or not EnvironmentManager.valid(Path(raw['prefix']), raw['fingerprint'])):
+            raise StateConflict('Completed preparation lost its immutable controlled postimage')
+        return expected
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Completed preparation evidence is missing or corrupt') from exc
+
+
+async def complete(engine, ref):
+    """Publish the normal environment envelope; retain the failed-source gates."""
+    await resolve(engine, ref)
+    frame = MetadataFrame(engine, ref)
+    frame.value = engine.store.get(ref.run, frame.key + '/metadata-input')
+    frame.published = True
+    store, key = engine.store, frame.key
+    with frame.active():
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            value = completion_value(frame, db)
+            saved = store.checkpoint_get_db(db, ref.run, key + '/completion-input')
+            if saved is None:
+                store._put(db, ref.run, key + '/completion-input', value)
+            elif saved != value:
+                raise StateConflict('Preparation completion changed its original publication input')
+            expected = engine.artifacts.reference(value, 'candidate_environment_revalidated')
+            pointer = store.checkpoint_get_db(db, ref.run, key + '/completion')
+            registered = _registered(engine, db, ref.run, expected, value)
+            if pointer is not None:
+                if (pointer != expected or not registered
+                        or completed_environment(engine.authoring.candidates, db, ref,
+                            store.checkpoint_get_db(db, ref.run, key + '/input')) != value['after']):
+                    raise StateConflict('Completed preparation lost its original publication')
+                return value['after']
+        if not registered and engine.artifacts.put(value, 'candidate_environment_revalidated') != expected:
+            raise StateConflict('Preparation completion changed its fixed artifact')
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            frame.guard(db)
+            if (store.checkpoint_get_db(db, ref.run, key + '/completion-input') != value
+                    or store.checkpoint_get_db(db, ref.run, key + '/completion') is not None
+                    or store.checkpoint_get_db(db, ref.run, 'candidate-environment/' + ref.id) != value['before']
+                    or completion_value(frame, db) != value
+                    or not _registered(engine, db, ref.run, expected, value)):
+                raise StateConflict('Preparation completion changed before its normal consumer transaction')
+            store._put(db, ref.run, key + '/completion', expected)
+            store._put(db, ref.run, 'candidate-environment/' + ref.id, value['after'])
+        return value['after']
