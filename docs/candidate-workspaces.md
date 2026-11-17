@@ -2312,7 +2312,19 @@ added to integration refuses and remains untouched; no merge, ref, checkpoint,
 done or counter write occurs. The primitive has an actual same-source workflow
 test; the normal development loop has not yet been wired to execute its handoff.
 
-This does not update develop/done or integrate Git. Integration, final delivery,
+The service can now execute the existing controlled task merge using that
+reservation and the ordinary `candidate_task_handoff.integrate` owner callback.
+It always consumes the frozen input/normal intent and full task evidence, and
+admits only the exact original before or controlled Git afterimage. Actual Git
+success before the completed database journal reconciles without another merge,
+model/check operation, artifact publication or checkpoint. Completed service
+entry revalidates the full proof and returns read-only; it never replays Git if
+the checkout was restored to the original before. Missing input with an existing
+journal refuses recapture. The actual Git/Store interruption workflow and cheap
+completed-entry routing probes are separate evidence.
+
+This does not update develop/done or wire the service into the development loop.
+Normal-loop integration, final delivery,
 permit/cycle completion for separately authorized recovery routes, and failure
 terminal handovers remain unfinished. These local tests do not qualify a native
 provider or establish a final HEAD regression result.
