@@ -17,6 +17,19 @@ class Convergence:
         legacy = self.store.get(rid, "rounds/" + owner, {})
         return {"stalled": legacy["stalled"]} if legacy.get("stalled") else {}
 
+    @staticmethod
+    def comparable_state(prior, observation, approved, *, canonical=False):
+        """The ordinary comparable measurement, also usable for receipt validation."""
+        actual = {"criteria": {**observation.get("progress_criteria", observation["criteria"]), "review/approved": approved}}
+        measured, decision = assess(prior, {"obligations": actual})
+        if canonical:
+            decision = {**decision, "gains": sorted(decision["gains"]), "regressions": sorted(decision["regressions"])}
+        state = {**prior, **measured}
+        if decision["baseline"]:
+            state["stalled"] = max(state["stalled"], prior.get("stalled", 0))
+        state["missing"] = 0
+        return state, decision
+
     def observe(self, rid, owner, token, observation=None, *, approved=False, phase="checks", budget=None, receipt_context=None, publication=None, replay=None):
         key = "automation/progress/" + owner
         receipt = f"automation/observations/{owner}/{digest(token)}"
@@ -50,12 +63,8 @@ class Convergence:
                      ({"stalled": budget["stalled"]} if budget.get("stalled") else {})) if budget is not None else self.state(rid, owner)
         valid = bool(observation and observation.get("criteria") and observation.get("comparable", True))
         if valid:
-            actual = {"criteria": {**observation.get("progress_criteria", observation["criteria"]), "review/approved": approved}}
-            measured, decision = assess(prior, {"obligations": actual})
-            state = {**prior, **measured}
-            if decision["baseline"]:
-                state["stalled"] = max(state["stalled"], prior.get("stalled", 0))
-            state["missing"] = 0
+            state, decision = self.comparable_state(prior, observation, approved,
+                canonical=budget is None and publication is not None)
         elif phase == "checks":
             # Unavailable check evidence is distinct from a failure before checks.
             state = {**prior, "missing": prior.get("missing", 0) + 1}

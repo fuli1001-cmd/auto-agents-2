@@ -1930,6 +1930,23 @@ token. An already-used token refuses. Reservation and cached consumption recheck
 the full actual evidence in the same input CAS, without measuring progress,
 advancing a budget, completing an action or changing the delivery journal.
 
+The actual final observation now uses that fixed invocation and the ordinary
+convergence calculation. Its owner result, progress state, unique receipt, next
+final counter and event commit together; implementation budgets stay unchanged.
+All activation readers admit only this exact independently derived afterimage.
+Historical final-input guards restore their original key presence, including
+absence versus null, while current counters must match the proven measurement.
+Only the new final publication mode canonicalizes unordered gain/regression
+facts for deterministic receipt consumption; ordinary accounting is unchanged.
+
+An owner-write interruption rolls back the entire measurement. A committed
+observation whose caller did not finish resumes from the stored result through
+full source/report/environment/review/authority/Git validation, without entering
+the observer again. Pre-BEGIN counter drift preserves the newer value and
+publishes no observation. Missing completed producer or final-report evidence
+refuses without reconstruction or recounting. Global final slots, action
+settlement and the original delivery journal remain pending separate publication.
+
 These are bounded backend preparation/check/review/private-acceptance results,
 including offline faults and default-path compatibility tests. The frontend
 browser continuation, review-refusal recovery, global final publication/progress

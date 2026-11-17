@@ -5385,7 +5385,7 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                                     monkeypatch.setattr(workflow.artifacts, "put", no_git_write)
                                                     monkeypatch.setattr(owner, "publish_final_verified", no_git_write)
                                                     assert await owner.reserve_final_adoption(rid, key) == (adoption_pointer, adoption)
-                                                    if final_input_drift.endswith("_adoption_progress"):
+                                                    if "_adoption_progress" in final_input_drift:
                                                         monkeypatch.setattr(workflow.artifacts, "put", put_adoption)
                                                         progress_pointer, progress = await owner.reserve_final_progress(rid, key)
                                                         assert workflow.artifacts.json(progress_pointer) == progress
@@ -5400,6 +5400,127 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                                         monkeypatch.setattr(workflow.artifacts, "put", no_git_write)
                                                         monkeypatch.setattr(owner, "reserve_final_adoption", no_git_write)
                                                         assert await owner.reserve_final_progress(rid, key) == (progress_pointer, progress)
+                                                        if "_progress_observe" in final_input_drift:
+                                                            progress_name = key + "/final-progress/result"
+                                                            if final_input_drift.endswith("_observe_cut"):
+                                                                put_progress, observe_progress = workflow.store._put, workflow.convergence.observe
+                                                                rolled_back, committed = [], []
+                                                                def after_owned_progress_write(db, run, slot, body):
+                                                                    result = put_progress(db, run, slot, body)
+                                                                    if slot == progress_name and not rolled_back:
+                                                                        rolled_back.append(copy.deepcopy(body))
+                                                                        raise asyncio.CancelledError("Real final progress owner write before transaction commit")
+                                                                    return result
+                                                                monkeypatch.setattr(workflow.store, "_put", after_owned_progress_write)
+                                                                with pytest.raises(asyncio.CancelledError):
+                                                                    await owner.observe_final_progress(rid, key)
+                                                                assert len(rolled_back) == 1
+                                                                assert workflow.store.get(rid, progress_name) is None
+                                                                assert workflow.store.get(rid, progress["receipt"]) is None
+                                                                assert workflow.store.get(rid, "automation/progress/final") == progress["prior"]
+                                                                assert workflow.store.get(rid, "automation/final-round") == progress["counter_before"]
+                                                                monkeypatch.setattr(workflow.store, "_put", put_progress)
+                                                                def after_observation_commit(*args, **kwargs):
+                                                                    observe_progress(*args, **kwargs)
+                                                                    committed.append(workflow.store.get(rid, progress_name))
+                                                                    raise asyncio.CancelledError("Real final progress commit before caller completion")
+                                                                monkeypatch.setattr(workflow.convergence, "observe", after_observation_commit)
+                                                                with pytest.raises(asyncio.CancelledError):
+                                                                    await owner.observe_final_progress(rid, key)
+                                                                assert committed == rolled_back
+                                                                monkeypatch.setattr(workflow.convergence, "observe", no_git_write)
+                                                                resumed_owner = type(owner)(workflow)
+                                                                measured = await resumed_owner.observe_final_progress(rid, key)
+                                                            elif final_input_drift.endswith("_observe_counter"):
+                                                                from auto_agents_2 import (
+                                                                    convergence as convergence_module,
+                                                                )
+                                                                assess_progress, races = convergence_module.assess, []
+                                                                def counter_before_observation_begin(*args, **kwargs):
+                                                                    result = assess_progress(*args, **kwargs)
+                                                                    if not races:
+                                                                        workflow.store.checkpoint(rid, "automation/final-round", 47)
+                                                                        races.append(47)
+                                                                    return result
+                                                                monkeypatch.setattr(convergence_module, "assess", counter_before_observation_begin)
+                                                                with pytest.raises(StateConflict):
+                                                                    await owner.observe_final_progress(rid, key)
+                                                                monkeypatch.setattr(convergence_module, "assess", assess_progress)
+                                                                assert races == [47] and workflow.store.get(rid, "automation/final-round") == 47
+                                                                assert workflow.store.get(rid, progress_name) is None
+                                                                assert workflow.store.get(rid, progress["receipt"]) is None
+                                                                assert workflow.store.get(rid, "automation/progress/final") == progress["prior"]
+                                                                monkeypatch.setattr(workflow.convergence, "observe", no_git_write)
+                                                                with pytest.raises(StateConflict):
+                                                                    await owner.observe_final_progress(rid, key)
+                                                                assert workflow.store.get(rid, "automation/final-round") == 47
+                                                                assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+                                                                assert candidates.record(current) == integrated
+                                                                assert workflow.store.task_origin_state(rid) == before_budget
+                                                                assert len(final_reviews) == len(check_sources) == len(environments) == 1
+                                                                raise asyncio.CancelledError("Actual final observation pre-BEGIN counter drift refused without measurement or retry")
+                                                            else:
+                                                                measured = await owner.observe_final_progress(rid, key)
+                                                            receipt = measured["receipt"]
+                                                            assert measured == workflow.store.get(rid, key + "/final-progress/result")
+                                                            assert measured["input"] == progress_pointer
+                                                            assert receipt == workflow.store.get(rid, progress["receipt"])
+                                                            assert receipt["observation"] == progress["observation"] and receipt["approved"] is True
+                                                            assert receipt["state"]["observations"] == (progress["prior"] or {}).get("observations", 0) + 1
+                                                            assert workflow.store.get(rid, "automation/final-round") == progress["counter_after"]
+                                                            assert workflow.store.get(rid, "rounds/final") == original_globals["rounds/final"]
+                                                            original_globals = {**original_globals,
+                                                                "automation/final-round": progress["counter_after"],
+                                                                "automation/progress/final": receipt["state"]}
+                                                            reserve_progress = owner.reserve_final_progress
+                                                            monkeypatch.setattr(workflow.convergence, "observe", no_git_write)
+                                                            monkeypatch.setattr(owner, "reserve_final_progress", no_git_write)
+                                                            assert await owner.observe_final_progress(rid, key) == measured
+                                                            with workflow.store.connect() as db:
+                                                                db.execute("BEGIN")
+                                                                assert owner.require_final_verified(db, rid, key) == verified
+                                                            if final_input_drift.endswith("_observe_loss"):
+                                                                from auto_agents_2.diagnostics import (
+                                                                    references,
+                                                                )
+                                                                get_progress, read_progress = workflow.store.get, workflow.store.checkpoint_get_db
+                                                                missing_producer = []
+                                                                def lost_progress_get(run, slot, *args, **kwargs):
+                                                                    if run == rid and slot == progress_name:
+                                                                        missing_producer.append(slot)
+                                                                        return None
+                                                                    return get_progress(run, slot, *args, **kwargs)
+                                                                def lost_progress_db(db, run, slot, *args, **kwargs):
+                                                                    if run == rid and slot == progress_name:
+                                                                        missing_producer.append(slot)
+                                                                        return None
+                                                                    return read_progress(db, run, slot, *args, **kwargs)
+                                                                monkeypatch.setattr(owner, "reserve_final_progress", reserve_progress)
+                                                                monkeypatch.setattr(workflow.store, "get", lost_progress_get)
+                                                                monkeypatch.setattr(workflow.store, "checkpoint_get_db", lost_progress_db)
+                                                                with pytest.raises(StateConflict):
+                                                                    await owner.observe_final_progress(rid, key)
+                                                                assert missing_producer
+                                                                monkeypatch.setattr(workflow.store, "get", get_progress)
+                                                                monkeypatch.setattr(workflow.store, "checkpoint_get_db", read_progress)
+                                                                assert workflow.store.get(rid, progress_name) == measured
+                                                                assert await type(owner)(workflow).observe_final_progress(rid, key) == measured
+                                                                task_refs = {ref["hash"] for ref in references(frozen_tasks)}
+                                                                report = next(row["report"] for row in verified["checks"]["checks"]
+                                                                    if row.get("report") and row["report"]["hash"] not in task_refs)
+                                                                assert workflow.artifacts.bytes(report)
+                                                                report_path = workflow.artifacts.root / report["hash"][:2] / report["hash"]
+                                                                report_path.unlink()
+                                                                with pytest.raises(StateConflict):
+                                                                    await owner.observe_final_progress(rid, key)
+                                                                assert not report_path.exists()
+                                                                assert workflow.store.get(rid, progress_name) == measured
+                                                                assert workflow.store.get(rid, progress["receipt"]) == receipt
+                                                                assert {name: workflow.store.get(rid, name) for name in original_globals} == original_globals
+                                                                assert workflow.store.task_origin_state(rid) == before_budget
+                                                                assert candidates.record(current) == integrated
+                                                                assert len(final_reviews) == len(check_sources) == len(environments) == 1
+                                                                raise asyncio.CancelledError("Completed producer read loss and unique final JUnit loss refuse without rebuilding or recounting")
                                                 assert {name: workflow.store.get(rid, name) for name in original_globals} == original_globals
                                                 assert candidates.record(current) == integrated
                                                 assert workflow.store.task_origin_state(rid) == before_budget
@@ -5699,6 +5820,26 @@ async def test_final_adoption_input_rejects_new_counter_without_resampling_on_re
 async def test_final_progress_reservation_binds_actual_checks_and_next_token_without_accounting(tmp_path, monkeypatch):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress")
+
+
+async def test_final_progress_measures_exactly_once_and_replays_full_original_evidence(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe")
+
+
+async def test_final_progress_atomic_write_and_committed_return_interruptions_preserve_once_only_measurement(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_cut")
+
+
+async def test_final_progress_pre_begin_counter_drift_preserves_new_value_without_observation(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_counter")
+
+
+async def test_completed_final_progress_refuses_lost_producer_and_unique_final_report_without_reexecution(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_loss")
 
 
 @pytest.mark.parametrize("boundary", ["gate_cut", "budget"])

@@ -1131,7 +1131,7 @@ class DeliveryDesignReentry:
         expected, extra = deepcopy(result["after"]), list(result["extra"])
         producer = self.store.checkpoint_get_db(db, rid, key + "/plan-handoff-input")
         if producer is None:
-            return expected, extra
+            return self.with_final_progress_expected(db, rid, key, expected, extra)
         saved = self.require_publication_artifact(producer)
         ref = CandidateRef.model_validate(result["journal"]["candidate"])
         name = "workspace-candidate/" + ref.id
@@ -1296,7 +1296,7 @@ class DeliveryDesignReentry:
                             for name in (key + "/task-integration-anchor/input", key + "/task-integration-anchor"):
                                 expected[name] = self.store.checkpoint_get_db(db, rid, name)
                                 extra.append(name)
-        return expected, extra
+        return self.with_final_progress_expected(db, rid, key, expected, extra)
 
     def task_handoff_state(self, db, rid, key):
         """Validate one ordinary merge episode from its independent fixed intent."""
@@ -1504,10 +1504,21 @@ class DeliveryDesignReentry:
         from .task_plan_continuity import _native_design_evidence
         mapping_pointer, mapping = self.require_task_transition_db(db, rid, key)
         plan = parse_plan(self.store.checkpoint_get_db(db, rid, "plan"))
+        guards = self._guards(db, rid, ())
+        progress = self.final_progress_projection(db, rid, key)
+        if progress is not None:
+            for name, before in progress["before"].items():
+                if name in guards:
+                    if guards[name] != progress["after"][name]:
+                        raise StateConflict("Final progress lost its exact current accounting afterimage")
+                    if name in frozen["guards"]:
+                        guards[name] = before
+                    else:
+                        guards.pop(name)
         if (frozen.get("version") != 1 or frozen.get("run") != rid or frozen.get("owner") != key
                 or frozen["cursor"] != self.require_current_db(db, rid, key)
                 or frozen["mapping"] != mapping_pointer or frozen["plan"] != plan.model_dump()
-                or frozen["guards"] != self._guards(db, rid, ())
+                or frozen["guards"] != guards
                 or set(frozen["tasks"]) != {task.id for task in plan.tasks}):
             raise StateConflict("Recorded final input changed its original authority, tasks or cumulative budgets")
         for task in plan.tasks:
@@ -2828,6 +2839,12 @@ class DeliveryDesignReentry:
                 raise StateConflict("Final adoption lost its existing action/cycle proof")
             names.update((action, "recovery/cycles/" + permit["cycle_id"]))
         before = {name: self.store.checkpoint_get_db(db, rid, name) for name in sorted(names)}
+        progress = self.final_progress_projection(db, rid, key)
+        if progress is not None:
+            for name, original_value in progress["before"].items():
+                if before[name] != progress["after"][name]:
+                    raise StateConflict("Final adoption lost its exact measured accounting postimage")
+                before[name] = original_value
         origins = {"origins": self.store.checkpoint_get_db(db, rid, "task_origins") or {},
             "budgets": {name.removeprefix("rounds/"): value for name, value in
                 self.store.checkpoint_rows_db(db, rid, prefix="rounds/") if name != "rounds/delivery"}}
@@ -2905,7 +2922,9 @@ class DeliveryDesignReentry:
         after = (counter or 0) + 1
         token = ["final", after]
         receipt = "automation/observations/final/" + digest(token)
-        if self.store.checkpoint_get_db(db, rid, receipt) is not None:
+        existing = self.store.checkpoint_get_db(db, rid, receipt)
+        completed = self.final_progress_projection(db, rid, key)
+        if existing is not None and (completed is None or completed["after"].get(receipt) != existing):
             raise StateConflict("Final observation token already has an outcome; do not recount it")
         return {"version": 1, "run": rid, "owner": key, "adoption": adoption_pointer,
             "verified": adoption["verified"], "candidate": ref.model_dump(), "checks": checked,
@@ -2943,6 +2962,106 @@ class DeliveryDesignReentry:
             require_registered_data(self.store, self.artifacts, db, rid, pointer, value)
             self.store._put(db, rid, name, pointer)
         return pointer, value
+
+    def final_progress_projection(self, db, rid, key, *, proposed=None):
+        """Pure owned accounting image; full source/report validation remains required."""
+        from .convergence import Convergence
+        from .models import CheckResult, Command
+        from .replanning import check_criteria
+        record = proposed if proposed is not None else self.store.checkpoint_get_db(db, rid, key + "/final-progress/result")
+        if record is None:
+            return None
+        pointer = self.store.checkpoint_get_db(db, rid, key + "/final-progress/input")
+        value = self.require_publication_artifact(pointer)
+        adoption_pointer = self.store.checkpoint_get_db(db, rid, key + "/final-adoption/input")
+        adoption = self.require_publication_artifact(adoption_pointer)
+        verified_pointer = self.store.checkpoint_get_db(db, rid, key + "/final-verified")
+        verified = self.require_publication_artifact(verified_pointer)
+        checked = verified["checks"]
+        if (pointer != self.artifacts.reference(value, "delivery_final_progress_input")
+                or adoption_pointer != self.artifacts.reference(adoption, "delivery_final_adoption_input")
+                or verified_pointer != self.artifacts.reference(verified, "delivery_final_verified")
+                or adoption["verified"] != verified_pointer
+                or checked != self.store.checkpoint_get_db(db, rid, key + "/final-checks")
+                or verified["review"] != self.store.checkpoint_get_db(db, rid, key + "/final-review")
+                or not checked["passed"] or not verified["review"]["review"]["approved"]):
+            raise StateConflict("Final accounting lost its original approved/check producers")
+        before = adoption["before"]
+        counter = before["automation/final-round"]
+        if counter is not None and (type(counter) is not int or counter < 0):
+            raise StateConflict("Final accounting lost its original counter")
+        token = ["final", (counter or 0) + 1]
+        receipt_key = "automation/observations/final/" + digest(token)
+        commands = [Command.model_validate(row) for row in checked["execution"]["commands"]]
+        checks = [CheckResult.model_validate(row) for row in checked["checks"]]
+        source = verified["result"]["candidate_binding"]["source_hash"]
+        environment = verified["result"]["environment"]["fingerprint"]
+        observation = {"criteria": check_criteria(commands, checks, source, environment),
+            "progress_criteria": check_criteria(commands, checks, source, environment, process_exit=True),
+            "source_hash": source, "environment_hash": environment, "comparable": True}
+        expected_input = {"version": 1, "run": rid, "owner": key, "adoption": adoption_pointer,
+            "verified": verified_pointer, "candidate": verified["candidate"]["ref"], "checks": checked,
+            "token": token, "receipt": receipt_key, "observation": observation, "approved": True, "phase": "checks",
+            "prior": before["automation/progress/final"], "legacy_budget": before["rounds/final"],
+            "counter_before": counter, "counter_after": token[1]}
+        if value != expected_input or not observation["criteria"]:
+            raise StateConflict("Final accounting changed its source observation or token")
+        prior = value["prior"] if value["prior"] is not None else (
+            {"stalled": value["legacy_budget"]["stalled"]} if value["legacy_budget"] and value["legacy_budget"].get("stalled") else {})
+        state, decision = Convergence.comparable_state(prior, observation, True, canonical=True)
+        state.update(observations=prior.get("observations", 0) + 1, last=decision)
+        context = {"delivery_design_reentry": key, "input": pointer}
+        receipt = {"token": token, "valid": True, "decision": decision, "version": 1, "state": state,
+            "prior": value["prior"], "legacy_budget": value["legacy_budget"], "observation": observation,
+            "approved": True, "phase": "checks", "context": context}
+        expected = {"version": 1, "input": pointer, "receipt": receipt}
+        if record != expected:
+            raise StateConflict("Final accounting result differs from the ordinary unique measurement")
+        return {"record": expected, "input": value,
+            "before": {"automation/progress/final": value["prior"], "automation/final-round": counter},
+            "after": {"automation/progress/final": state, "automation/final-round": token[1], receipt_key: receipt}}
+
+    def require_final_progress_result(self, db, rid, key):
+        projection = self.final_progress_projection(db, rid, key)
+        if projection is None:
+            raise StateConflict("Final progress lost its original completed owner result")
+        if any(self.store.checkpoint_get_db(db, rid, name) != value for name, value in projection["after"].items()):
+            raise StateConflict("Final progress lost its exact observation/state/counter afterimage")
+        self.require_final_progress_input(db, rid, key, projection["record"]["input"])
+        return projection["record"]
+
+    def with_final_progress_expected(self, db, rid, key, expected, extra):
+        """Every activation reader consumes the same strictly derived accounting image."""
+        progress = self.final_progress_projection(db, rid, key)
+        if progress is not None:
+            for name, before in progress["before"].items():
+                if name in expected and expected[name] != before:
+                    raise StateConflict("Final progress cannot replace its original owner accounting input")
+            expected.update(progress["after"])
+            extra.extend(progress["after"])
+        return expected, extra
+
+    async def observe_final_progress(self, rid, key):
+        """Measure one actual final observation; no author round or delivery adoption."""
+        name = key + "/final-progress/result"
+        if self.store.get(rid, name) is not None:
+            with authority_read_snapshot(self.store) as db:
+                return self.require_final_progress_result(db, rid, key)
+        pointer, value = await self.reserve_final_progress(rid, key)
+        def publish(db, receipt):
+            self.require_final_progress_input(db, rid, key, pointer)
+            if self.store.checkpoint_get_db(db, rid, name) is not None:
+                raise StateConflict("Final progress cannot publish another measurement")
+            record = {"version": 1, "input": pointer, "receipt": receipt}
+            projection = self.final_progress_projection(db, rid, key, proposed=record)
+            return {name: projection["record"], "automation/final-round": value["counter_after"]}
+        def replay(db, receipt):
+            if self.require_final_progress_result(db, rid, key)["receipt"] != receipt:
+                raise StateConflict("Final progress replay belongs to another owner")
+        self.engine.convergence.observe(rid, "final", value["token"], value["observation"], approved=True,
+            receipt_context={"delivery_design_reentry": key, "input": pointer}, publication=publish, replay=replay)
+        with authority_read_snapshot(self.store) as db:
+            return self.require_final_progress_result(db, rid, key)
 
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors

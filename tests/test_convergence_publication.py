@@ -1,6 +1,7 @@
 """Atomic final observation publication; no implementation round or approval."""
 import asyncio
 import copy
+import json
 
 import pytest
 
@@ -124,3 +125,15 @@ def test_ordinary_final_measurement_keeps_legacy_wire_and_idempotence(tmp_path):
     assert set(store.get(run, RECEIPT)) == {"token", "valid", "decision"}
     assert service.observe(run, "final", TOKEN, {"criteria": {"changed": False}}, approved=False) == state
     assert store.get(run, "rounds/final") is None and state["observations"] == 1
+
+
+def test_owned_measurement_is_stable_across_canonical_artifact_key_order():
+    prior = {"evaluations": 1, "stalled": 3, "tracked": {"obligations": {"z": True, "a": True}}}
+    canonical_prior = json.loads(json.dumps(prior, sort_keys=True))
+    observation = {"criteria": {"z": False, "a": False}}
+    actual = Convergence.comparable_state(prior, observation, True, canonical=True)
+    assert actual == Convergence.comparable_state(canonical_prior, observation, True, canonical=True)
+    assert actual[1]["regressions"] == [["obligations", "a"], ["obligations", "z"]]
+    assert actual[0]["stalled"] == 4
+    legacy = Convergence.comparable_state(prior, observation, True)
+    assert legacy[1]["regressions"] == [["obligations", "z"], ["obligations", "a"]]
