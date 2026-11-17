@@ -101,6 +101,10 @@ def _current(engine, db, frozen, *, marked):
             raise StateConflict('Answered preparation lost its original failure input')
         image = answer_projection(engine, db, ref, key, body)
         expected_controls.update(image['control_updates'])
+    if store.checkpoint_get_db(db, ref.run, key + '/task-handoff') is not None:
+        from .candidate_preparation_task import task_projection
+        expected_controls.update(task_projection(candidates, db, ref,
+            store.checkpoint_get_db(db, ref.run, key + '/input')))
     if controls(engine, db, ref.run) != expected_controls:
         raise StateConflict('Failed preparation authority/answers/budgets/consumer changed')
     if engine.config.load().sensitive_paths != frozen['candidate_record']['spec']['sensitive_paths']:
@@ -514,6 +518,16 @@ def require_revalidation_reservation(engine, db, ref, key):
                 or value['environment'] != producer['before']):
             raise StateConflict('Revalidation completion differs from its original environment handover')
         current = {**current, 'environment': producer['before']}
+    if engine.store.checkpoint_get_db(db, ref.run, key + '/task-handoff') is not None:
+        from .candidate_preparation_task import task_projection
+        projection = task_projection(engine.authoring.candidates, db, ref,
+            engine.store.checkpoint_get_db(db, ref.run, key + '/input'))
+        old_controls = {**current['controls']}
+        for name, after in projection.items():
+            if not value or old_controls.get(name) != after:
+                raise StateConflict('Task handover changed its exact current consumer')
+            old_controls[name] = value['controls'][name]
+        current = {**current, 'controls': old_controls}
     if (not value or result != {'version': 1, 'phase': 'reserved', 'input': digest(value), 'native_status': 'not_started'}
             or choice != {'version': 1, 'key': key + '/revalidation', 'input': digest(value)}
             or current != value):

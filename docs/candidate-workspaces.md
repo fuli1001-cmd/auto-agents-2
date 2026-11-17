@@ -2141,5 +2141,16 @@ without commands or artifact regeneration. Completed reentry admits only this
 proven environment postimage; it never refreshes the original reservation.
 
 The failed command archive and candidate marker remain intact. Formal execution,
-independent task review and acceptance still need the normal task-consumer
-handover; environment completion alone does not release those gates.
+independent task review and acceptance still need their normal guarded stage
+consumers; environment completion alone does not release those gates.
+
+The completed preparation can now atomically hand its original normal task slot
+to `execution_ready`. The independently registered immutable producer derives
+only that phase and the identical candidate from the frozen original consumer;
+the full task, environment, authority, consent, budgets and running state are
+checked before publication. No new permit, writer, round or acceptance is
+created. Original reservation guards recognize only this precise controlled
+consumer postimage. Registered-output and uncommitted-consumer interruptions
+resume the same proof read-only; missing proof or final budget drift refuses.
+The failed marker continues to block formal execution until the subsequent
+source-bound checks/review handover is implemented.
