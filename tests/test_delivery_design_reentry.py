@@ -5479,6 +5479,92 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                                             with workflow.store.connect() as db:
                                                                 db.execute("BEGIN")
                                                                 assert owner.require_final_verified(db, rid, key) == verified
+                                                            if "_observe_publish" in final_input_drift:
+                                                                publication_inputs = []
+                                                                def record_first_global_input(body, kind, *args, **kwargs):
+                                                                    assert kind == "delivery_final_publication_input"
+                                                                    pointer = put_adoption(body, kind, *args, **kwargs)
+                                                                    publication_inputs.append(pointer)
+                                                                    if final_input_drift.endswith("_publish_cut"):
+                                                                        raise asyncio.CancelledError("Actual global publication input registered before pointer")
+                                                                    return pointer
+                                                                monkeypatch.setattr(workflow.artifacts, "put", record_first_global_input)
+                                                                global_slots = ("candidate/readme", "readme", "verify/identity", "verify/checks",
+                                                                    "verify/review", "verify/review_identity", "verify/visuals", "verify/candidate",
+                                                                    "verify/checkout_policy", "verify/review-evidence", "replanning/evidence/final-checks")
+                                                                globals_before = {slot: workflow.store.get(rid, slot) for slot in global_slots}
+                                                                if final_input_drift.endswith("_publish_cut"):
+                                                                    with pytest.raises(asyncio.CancelledError):
+                                                                        await owner.publish_final_consumers(rid, key)
+                                                                    assert len(publication_inputs) == 1
+                                                                    assert workflow.store.get(rid, key + "/final-publication/input") is None
+                                                                    assert workflow.store.get(rid, key + "/final-publication") is None
+                                                                    assert {slot: workflow.store.get(rid, slot) for slot in global_slots} == globals_before
+                                                                    monkeypatch.setattr(workflow.artifacts, "put", no_git_write)
+                                                                    put_global, rolled_back = workflow.store._put, []
+                                                                    def after_global_marker_write(db, run, slot, body):
+                                                                        result = put_global(db, run, slot, body)
+                                                                        if slot == key + "/final-publication":
+                                                                            rolled_back.append(copy.deepcopy(body))
+                                                                            raise asyncio.CancelledError("Actual global consumers and marker written before transaction commit")
+                                                                        return result
+                                                                    monkeypatch.setattr(workflow.store, "_put", after_global_marker_write)
+                                                                    with pytest.raises(asyncio.CancelledError):
+                                                                        await owner.publish_final_consumers(rid, key)
+                                                                    assert len(rolled_back) == 1
+                                                                    assert workflow.store.get(rid, key + "/final-publication/input") == publication_inputs[0]
+                                                                    assert workflow.store.get(rid, key + "/final-publication") is None
+                                                                    assert {slot: workflow.store.get(rid, slot) for slot in global_slots} == globals_before
+                                                                    assert workflow.store.get(rid, progress_name) == measured
+                                                                    assert workflow.store.get(rid, "automation/final-round") == progress["counter_after"]
+                                                                    assert workflow.store.task_origin_state(rid) == before_budget
+                                                                    monkeypatch.setattr(workflow.store, "_put", put_global)
+                                                                elif final_input_drift.endswith("_publish_cas"):
+                                                                    from auto_agents_2.review_evidence import (
+                                                                        ReviewEvidence,
+                                                                    )
+                                                                    complete_global, races = ReviewEvidence.complete, []
+                                                                    def run_counter_before_global_begin(service, *args, **kwargs):
+                                                                        workflow.store.update(rid, replans=47)
+                                                                        races.append(47)
+                                                                        return complete_global(service, *args, **kwargs)
+                                                                    monkeypatch.setattr(ReviewEvidence, "complete", run_counter_before_global_begin)
+                                                                    with pytest.raises(StateConflict):
+                                                                        await owner.publish_final_consumers(rid, key)
+                                                                    assert races == [47] and workflow.store.run(rid)["data"]["replans"] == 47
+                                                                    assert len(publication_inputs) == 1
+                                                                    assert workflow.store.get(rid, key + "/final-publication/input") == publication_inputs[0]
+                                                                    assert workflow.store.get(rid, key + "/final-publication") is None
+                                                                    assert {slot: workflow.store.get(rid, slot) for slot in global_slots} == globals_before
+                                                                    assert workflow.store.get(rid, progress_name) == measured
+                                                                    monkeypatch.setattr(workflow.artifacts, "put", no_git_write)
+                                                                    monkeypatch.setattr(owner, "observe_final_progress", no_git_write)
+                                                                    with pytest.raises(StateConflict):
+                                                                        await owner.publish_final_consumers(rid, key)
+                                                                    assert races == [47] and workflow.store.run(rid)["data"]["replans"] == 47
+                                                                    assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+                                                                    assert workflow.store.task_origin_state(rid) == before_budget
+                                                                    assert candidates.record(current) == integrated
+                                                                    assert len(final_reviews) == len(check_sources) == len(environments) == 1
+                                                                    raise asyncio.CancelledError("Actual global publication pre-BEGIN run counter drift refused without consumer changes or repeat")
+                                                                publication = await owner.publish_final_consumers(rid, key)
+                                                                assert publication_inputs == [publication["input"]]
+                                                                monkeypatch.setattr(workflow.artifacts, "put", no_git_write)
+                                                                assert publication == workflow.store.get(rid, key + "/final-publication")
+                                                                assert workflow.store.get(rid, "readme") == verified["metadata"]
+                                                                assert workflow.store.get(rid, "verify/checks") == verified["checks"]["checks"]
+                                                                assert workflow.store.get(rid, "verify/review") == verified["review"]["review"]
+                                                                assert workflow.store.get(rid, "verify/candidate") == verified["result"]["candidate_binding"]
+                                                                assert workflow.store.get(rid, "verify/identity") == verified["result"]["validation"]
+                                                                assert workflow.store.get(rid, "candidate/readme")["candidate"] == current.model_dump()
+                                                                assert workflow.store.get(rid, "candidate/readme")["phase"] == "published"
+                                                                assert workflow.store.get(rid, "delivery/journal") == value["journal"]
+                                                                original_globals = {**original_globals, **publication["updates"]}
+                                                                monkeypatch.setattr(owner, "observe_final_progress", no_git_write)
+                                                                assert await owner.publish_final_consumers(rid, key) == publication
+                                                                with workflow.store.connect() as db:
+                                                                    db.execute("BEGIN")
+                                                                    assert owner.require_final_verified(db, rid, key) == verified
                                                             if final_input_drift.endswith("_observe_loss"):
                                                                 from auto_agents_2.diagnostics import (
                                                                     references,
@@ -5840,6 +5926,21 @@ async def test_final_progress_pre_begin_counter_drift_preserves_new_value_withou
 async def test_completed_final_progress_refuses_lost_producer_and_unique_final_report_without_reexecution(tmp_path, monkeypatch):
     await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
         tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_loss")
+
+
+async def test_final_global_consumers_publish_same_verified_source_and_replay_without_journal_adoption(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_publish")
+
+
+async def test_final_global_publication_input_and_consumer_transaction_interruptions_resume_without_repeat(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_publish_cut")
+
+
+async def test_final_global_publication_pre_begin_run_counter_drift_preserves_all_consumers(tmp_path, monkeypatch):
+    await test_normal_develop_rechecks_affected_task_and_retains_independent_accepted_task(
+        tmp_path, monkeypatch, "source_restart_environment_checks_review_acceptance_git_handoff_ff_result_adoption_progress_observe_publish_cas")
 
 
 @pytest.mark.parametrize("boundary", ["gate_cut", "budget"])

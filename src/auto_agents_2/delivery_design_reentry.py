@@ -1505,12 +1505,13 @@ class DeliveryDesignReentry:
         mapping_pointer, mapping = self.require_task_transition_db(db, rid, key)
         plan = parse_plan(self.store.checkpoint_get_db(db, rid, "plan"))
         guards = self._guards(db, rid, ())
-        progress = self.final_progress_projection(db, rid, key)
-        if progress is not None:
-            for name, before in progress["before"].items():
+        for image in (self.final_progress_projection(db, rid, key), self.final_publication_projection(db, rid, key)):
+            if image is None:
+                continue
+            for name, before in image["before"].items():
                 if name in guards:
-                    if guards[name] != progress["after"][name]:
-                        raise StateConflict("Final progress lost its exact current accounting afterimage")
+                    if guards[name] != image["after"][name]:
+                        raise StateConflict("Final consumer lost its exact current owned afterimage")
                     if name in frozen["guards"]:
                         guards[name] = before
                     else:
@@ -2839,11 +2840,12 @@ class DeliveryDesignReentry:
                 raise StateConflict("Final adoption lost its existing action/cycle proof")
             names.update((action, "recovery/cycles/" + permit["cycle_id"]))
         before = {name: self.store.checkpoint_get_db(db, rid, name) for name in sorted(names)}
-        progress = self.final_progress_projection(db, rid, key)
-        if progress is not None:
-            for name, original_value in progress["before"].items():
-                if before[name] != progress["after"][name]:
-                    raise StateConflict("Final adoption lost its exact measured accounting postimage")
+        for image in (self.final_progress_projection(db, rid, key), self.final_publication_projection(db, rid, key)):
+            if image is None:
+                continue
+            for name, original_value in image["before"].items():
+                if before[name] != image["after"][name]:
+                    raise StateConflict("Final adoption lost its exact owned consumer postimage")
                 before[name] = original_value
         origins = {"origins": self.store.checkpoint_get_db(db, rid, "task_origins") or {},
             "budgets": {name.removeprefix("rounds/"): value for name, value in
@@ -3039,6 +3041,13 @@ class DeliveryDesignReentry:
                     raise StateConflict("Final progress cannot replace its original owner accounting input")
             expected.update(progress["after"])
             extra.extend(progress["after"])
+        publication = self.final_publication_projection(db, rid, key)
+        if publication is not None:
+            for name, before in publication["before"].items():
+                if name in expected and expected[name] != before:
+                    raise StateConflict("Final publication cannot replace its original consumer input")
+            expected.update(publication["after"])
+            extra.extend(publication["after"])
         return expected, extra
 
     async def observe_final_progress(self, rid, key):
@@ -3062,6 +3071,131 @@ class DeliveryDesignReentry:
             receipt_context={"delivery_design_reentry": key, "input": pointer}, publication=publish, replay=replay)
         with authority_read_snapshot(self.store) as db:
             return self.require_final_progress_result(db, rid, key)
+
+    def final_publication_updates(self, value, verified):
+        """Compile ordinary global consumers from the already-approved final result."""
+        original = self.require_publication_artifact(value["preparation"])["pending"]
+        pending = value["pending"]
+        if (pending["spec"] != original["spec"] or pending["metadata"] != verified["metadata"]
+                or pending["candidate"] != verified["candidate"]["ref"]
+                or original["spec"] != verified["candidate"]["spec"]):
+            raise StateConflict("Final global consumer lost its readonly preparation contract")
+        if verified["result"]["plan"].get("preview") is not None:
+            raise StateConflict("Final publication still requires its separately bound browser observation")
+        progress = value["progress"]
+        final = {"review": verified["review"]["review"], "checks": verified["checks"]["checks"],
+            "review_identity": verified["review"]["invocation"]["identity"],
+            "verification_identity": verified["result"]["validation"],
+            "observation_round": progress["receipt"]["token"][1], "visuals": [], "visual_checkpoint": []}
+        # Only normal preparation fields enter the global consumer. Private
+        # unknown extensions cannot become workflow rules or recovery owners.
+        consumer = {**original, **{name: pending[name] for name in
+            ("candidate", "metadata", "static", "environment_completion", "exports")},
+            "phase": "published", "final": final, "commit": verified["result"]["candidate"],
+            "publication_binding": verified["result"]["candidate_binding"]}
+        return {"candidate/readme": consumer, "readme": verified["metadata"],
+            "verify/identity": final["verification_identity"], "verify/checks": final["checks"],
+            "verify/review": final["review"], "verify/review_identity": final["review_identity"],
+            "verify/visuals": [], "verify/candidate": verified["result"]["candidate_binding"],
+            "verify/checkout_policy": verified["checkout_policy"],
+            "verify/review-evidence": {"phase": "consumed", "observation": digest(final["checks"])},
+            "replanning/evidence/final-checks": progress["receipt"]["observation"]}
+
+    def final_publication_input(self, db, rid, key):
+        measured = self.require_final_progress_result(db, rid, key)
+        adoption_pointer = self.store.checkpoint_get_db(db, rid, key + "/final-adoption/input")
+        adoption = self.require_final_adoption_input(db, rid, key, adoption_pointer)
+        if adoption["before"]["recovery/final-action"] is not None:
+            # The existing final recovery gate binds that action to its failed
+            # source. A new continuation must not settle it without its own
+            # matching failure/inspection reservation.
+            raise StateConflict("Final continuation cannot settle an unmatched source-bound recovery action")
+        return {"version": 1, "run": rid, "owner": key, "adoption": adoption_pointer,
+            "verified": adoption["verified"], "progress": measured,
+            "preparation": self.store.checkpoint_get_db(db, rid, key + "/final-preparation/input"),
+            "pending": self.store.checkpoint_get_db(db, rid, key + "/final-preparation")}
+
+    def require_final_publication_input(self, db, rid, key, pointer):
+        value = self.require_publication_artifact(pointer)
+        if value != self.final_publication_input(db, rid, key):
+            raise StateConflict("Final publication changed its approved source or consumer reservation")
+        return value
+
+    def final_publication_projection(self, db, rid, key, *, proposed=None):
+        """Exact global consumer image, independently of mutable current slots."""
+        record = proposed if proposed is not None else self.store.checkpoint_get_db(db, rid, key + "/final-publication")
+        if record is None:
+            return None
+        pointer = self.store.checkpoint_get_db(db, rid, key + "/final-publication/input")
+        value = self.require_publication_artifact(pointer)
+        adoption = self.require_publication_artifact(value["adoption"])
+        verified = self.require_publication_artifact(value["verified"])
+        progress = self.final_progress_projection(db, rid, key)
+        if (pointer != self.artifacts.reference(value, "delivery_final_publication_input")
+                or value.get("version") != 1 or value.get("run") != rid or value.get("owner") != key
+                or value["adoption"] != self.store.checkpoint_get_db(db, rid, key + "/final-adoption/input")
+                or value["verified"] != self.store.checkpoint_get_db(db, rid, key + "/final-verified")
+                or adoption["verified"] != value["verified"] or adoption["before"]["recovery/final-action"] is not None
+                or progress is None or value["progress"] != progress["record"]
+                or value["preparation"] != self.store.checkpoint_get_db(db, rid, key + "/final-preparation/input")
+                or value["pending"] != self.store.checkpoint_get_db(db, rid, key + "/final-preparation")):
+            raise StateConflict("Final publication lost its independent input/progress/preparation producers")
+        updates = self.final_publication_updates(value, verified)
+        expected = {"version": 1, "input": pointer, "updates": updates}
+        if record != expected:
+            raise StateConflict("Final publication changed its normal exact consumer postimage")
+        return {"record": expected, "input": value,
+            "before": {name: adoption["before"][name] for name in updates}, "after": updates}
+
+    async def publish_final_consumers(self, rid, key):
+        """Publish readme/verify atomically, keeping journal adoption separate."""
+        from .review_evidence import ReviewEvidence
+        name = key + "/final-publication"
+        if self.store.get(rid, name) is not None:
+            with authority_read_snapshot(self.store) as db:
+                return self.require_final_publication_result(db, rid, key)
+        pointer = self.store.get(rid, name + "/input")
+        if pointer is None:
+            await self.observe_final_progress(rid, key)
+            with authority_read_snapshot(self.store) as db:
+                value = self.final_publication_input(db, rid, key)
+                pointer = self.artifacts.reference(value, "delivery_final_publication_input")
+                registered = data_registered(db, rid, pointer)
+                if registered:
+                    require_registered_data(self.store, self.artifacts, db, rid, pointer, value)
+            if not registered and self.artifacts.put(value, "delivery_final_publication_input") != pointer:
+                raise StateConflict("Final publication input changed its deterministic identity")
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if self.store.checkpoint_get_db(db, rid, name + "/input") is not None:
+                    raise StateConflict("Final publication already has another input")
+                self.require_final_publication_input(db, rid, key, pointer)
+                require_registered_data(self.store, self.artifacts, db, rid, pointer, value)
+                self.store._put(db, rid, name + "/input", pointer)
+        with authority_read_snapshot(self.store) as db:
+            value = self.require_final_publication_input(db, rid, key, pointer)
+            verified = self.require_final_verified(db, rid, key)
+        def publish(db, incoming):
+            if incoming or self.store.checkpoint_get_db(db, rid, name) is not None:
+                raise StateConflict("Final global consumers already belong to another publication")
+            if self.require_final_publication_input(db, rid, key, pointer) != value:
+                raise StateConflict("Final global publication changed its complete source/authority/evidence")
+            record = {"version": 1, "input": pointer, "updates": self.final_publication_updates(value, verified)}
+            image = self.final_publication_projection(db, rid, key, proposed=record)
+            if any(self.store.checkpoint_get_db(db, rid, slot) != before for slot, before in image["before"].items()):
+                raise StateConflict("Final global consumer beforeimage changed inside publication")
+            return {**image["after"], name: record}
+        ReviewEvidence(self.store).complete(rid, key + "/final-checks/review-evidence", verified["checks"]["checks"],
+            source_candidate=verified["candidate"]["ref"], publication=publish)
+        with authority_read_snapshot(self.store) as db:
+            return self.require_final_publication_result(db, rid, key)
+
+    def require_final_publication_result(self, db, rid, key):
+        image = self.final_publication_projection(db, rid, key)
+        if image is None or any(self.store.checkpoint_get_db(db, rid, name) != value for name, value in image["after"].items()):
+            raise StateConflict("Final global consumers lost their exact completed publication")
+        self.require_final_publication_input(db, rid, key, image["record"]["input"])
+        return image["record"]
 
     def plan_handoff_intent(self, journal, data):
         from .skill_candidates import verify_anchors
@@ -3842,6 +3976,9 @@ class DeliveryDesignReentry:
         value = self.artifacts.json(cursor["input"])
         activated = self.store.checkpoint_get_db(db, rid, key + "/plan-activation")
         replaced = set(result["updates"]) | (set(activated["changed"]) if activated is not None else set())
+        final = self.final_publication_projection(db, rid, key)
+        if final is not None:
+            replaced.update(final["after"])
         self.require_original_wires(db, rid, value, replaced=replaced)
         ref = CandidateRef.model_validate(result["candidate"])
         data = self.candidates.record(ref)

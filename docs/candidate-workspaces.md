@@ -1947,9 +1947,26 @@ publishes no observation. Missing completed producer or final-report evidence
 refuses without reconstruction or recounting. Global final slots, action
 settlement and the original delivery journal remain pending separate publication.
 
+Backend continuation can now publish the normal `readme`, native readme consumer
+and global `verify/*` slots in the existing review-evidence transaction. A fixed
+publication input binds the adopted-input reservation, measured observation,
+accepted final result, immutable preparation and complete private pending image.
+Only known preparation fields enter the global consumer. The immutable result
+records the uniquely derived write set; every activation reader and completed
+consumer verifies that exact afterimage and reconsumes the full live evidence.
+Original checkpoint-wire archives remain readable historical evidence.
+
+Registered-input recovery performs no new put. Cancellation after writing all
+global consumers and the result marker rolls back that entire transaction while
+retaining the earlier once-only observation. A run-counter change immediately
+before BEGIN preserves the newer value and publishes no consumers. Journal
+adoption remains a separate CAS. A nonempty final recovery action remains refused
+without its existing matching failed-source/inspection reservation, and required
+browser evidence remains an independent uncompleted boundary.
+
 These are bounded backend preparation/check/review/private-acceptance results,
 including offline faults and default-path compatibility tests. The frontend
-browser continuation, review-refusal recovery, global final publication/progress
+browser continuation, review-refusal/source-bound action recovery
 and adoption into the original delivery journal remain downstream obligations.
 Automatic continuation is not enabled by these results alone; native provider
 qualification and human approval requirements remain.

@@ -30,7 +30,7 @@ def test_historical_guard_image_restores_exact_original_key_presence(shape, drif
     frozen = {"version": 1, "run": "unit", "owner": "unit-owner", "cursor": cursor,
         "mapping": pointer, "plan": plan.model_dump(), "guards": original, "tasks": {}}
     service = object.__new__(DeliveryDesignReentry)
-    service.store = SimpleNamespace(checkpoint_get_db=lambda db, rid, key: plan.model_dump())
+    service.store = SimpleNamespace(checkpoint_get_db=lambda db, rid, key: plan.model_dump() if key == "plan" else None)
     service.require_task_transition_db = lambda *_: (pointer, {"tasks": {}})
     service.require_current_db = lambda *_: cursor
     service._guards = lambda *_: copy.deepcopy(actual)
