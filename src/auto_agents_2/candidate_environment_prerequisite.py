@@ -109,6 +109,8 @@ def _current(engine, db, frozen, *, marked):
         from .candidate_preparation_review import controlled_updates
         expected_controls.update(controlled_updates(engine, db, ref,
             store.checkpoint_get_db(db, ref.run, key + '/input')))
+    from .candidate_preparation_success import projection as success_projection
+    expected_controls.update({name: after for name, (_, after) in success_projection(engine, db, ref).items()})
     if controls(engine, db, ref.run) != expected_controls:
         raise StateConflict('Failed preparation authority/answers/budgets/consumer changed')
     if engine.config.load().sensitive_paths != frozen['candidate_record']['spec']['sensitive_paths']:
@@ -515,6 +517,18 @@ def require_revalidation_reservation(engine, db, ref, key):
     result = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation')
     choice = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation-choice')
     current = revalidation_value(engine, db, ref, key)
+    from .candidate_preparation_success import projection as success_projection
+    success = success_projection(engine, db, ref)
+    if success:
+        old_controls = {**current['controls']}
+        for name, (before, after) in success.items():
+            if old_controls.get(name) != after:
+                raise StateConflict('Successful preparation lost its exact control postimage')
+            if before is None:
+                old_controls.pop(name, None)
+            else:
+                old_controls[name] = before
+        current = {**current, 'controls': old_controls}
     if engine.store.checkpoint_get_db(db, ref.run, key + '/candidate-gates-input') is not None:
         from .candidate_preparation_gates import candidate_postimage
         if not value or current['candidate_record'] != candidate_postimage(engine.authoring.candidates, db, ref, value['candidate_record']):

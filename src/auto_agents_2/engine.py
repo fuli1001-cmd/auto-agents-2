@@ -3024,6 +3024,10 @@ class WorkflowEngine:
         from .output_limit_recovery import Incident
         operation = "develop/task/" + task.id
         saved = self.store.get(rid, operation, {})
+        from .candidate_preparation_success import entry as preparation_entry
+        preparation = preparation_entry(self, rid, task, plan, saved, context)
+        if preparation is not None:
+            return preparation
         incident = Incident(self.store, rid)
         if incident.active():
             from .models import strict_schema
@@ -4152,6 +4156,8 @@ class WorkflowEngine:
             if self.store.get(rid, 'candidate-environment-prerequisite/' + ref.id + '/candidate-acceptance') is not None:
                 from .candidate_preparation_commit import resume as resume_preparation_commit
                 commit = resume_preparation_commit(self, rid, task, plan, saved, context)
+                from .candidate_preparation_success import complete as complete_preparation
+                return complete_preparation(self, rid, task, plan, saved, context)
             else:
                 commit = self.workspaces.accept_candidate(candidates, ref, data["acceptance"], f"aa2: {task.title}")
         else:
@@ -4202,6 +4208,8 @@ class WorkflowEngine:
                 accept_preparation(self, rid, task, plan, saved, environment, context)
                 from .candidate_preparation_commit import commit as commit_preparation
                 commit_preparation(self, rid, task, plan, saved, environment, context)
+                from .candidate_preparation_success import complete as complete_preparation
+                return complete_preparation(self, rid, task, plan, saved, context)
             commands = self._task_commands(rid, task, work, plan)
             binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
             with execution_scope(binding, candidates), task_inspection_scope(self, rid, task, saved, base, plan):

@@ -2283,6 +2283,26 @@ Read-only controller Git queries detach formal runtime mounts while retaining
 the preparation frame's provider and writer prohibitions. This scope does not
 authorize another source or Git writes.
 
-Task success, permit/cycle completion where applicable, progress accounting,
-integration and final delivery remain separate unfinished steps, as do failure
-terminal handovers. These local tests do not qualify a native provider.
+For an initial implementation without a recovery permit, the original privately
+committed candidate can now publish normal task success. The existing
+`ReviewEvidence.complete` transaction reconsumes the complete source,
+environment, verifier batch/reports/logs, independent review, protection,
+acceptance and fixed Git proof. It publishes task/task_state plus one ordinary
+comparable progress observation and its exact budget postimage atomically. No
+implementation round or writer is added. Immutable input/result records bind
+the original token, criteria, prior progress, counters and consumer. The
+preparation owner admits only those derived control changes.
+
+Interrupted task/state/result writes roll back together with progress/budgets;
+restart consumes the completed checks, review, acceptance and commit without
+reexecution. Completed task consumption is read-only and rejects missing or
+foreign progress, changed counters/state, lost terminal producer and unavailable
+review evidence. Entry discovers the retained initial owner independently of
+the mutable task slot, preventing missing/replaced consumers from starting a new
+author. Narrow routing probes and normal non-owner compatibility are separate
+from the full same-source workflow tests.
+
+This does not update develop/done or integrate Git. Integration, final delivery,
+permit/cycle completion for separately authorized recovery routes, and failure
+terminal handovers remain unfinished. These local tests do not qualify a native
+provider or establish a final HEAD regression result.
