@@ -146,7 +146,8 @@ class Store:
                 '/ready-input', '/ready-choice', '/ready', '/metadata-input', '/metadata-launch',
                 '/metadata-observation', '/metadata', '/resolution-input', '/resolution', '/completion-input', '/completion', '/task-handoff',
                 '/task-checks-input', '/task-checks', '/task-tested', '/task-review-input', '/task-review-launch', '/task-review',
-                '/task-reviewed')):
+                '/task-reviewed', '/candidate-gates-input')) or (
+                    key.startswith('candidate-environment-prerequisite/') and '/candidate-gate/' in key):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:

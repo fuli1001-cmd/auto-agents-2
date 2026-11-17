@@ -2232,5 +2232,18 @@ normal restart cannot downgrade or reissue checks/review. Registered-output and
 uncommitted dual-write interruptions reconcile once, while final evidence loss,
 budget drift or completed proof loss refuses and preserves the newer scene.
 
-The task remains `tested`: candidate gates, candidate/task acceptance, failure
-terminal handover and success accounting remain separate unfinished steps.
+The task remains `tested`. Its exact successful checks and independent review
+can now produce the ordinary `formal_checks` and `implementation_review`
+candidate gates. Each normal gate API publishes a full candidate postimage and
+an immutable producer together, preserving spec, source/ref/author seal, writer,
+status, old failure marker and budgets. Earlier reservation guards admit only
+that derived postimage. A registered but unpublished gate receipt is consumed
+without another gate operation or duplicate gate-history entry; a candidate and
+producer transaction interruption rolls back both and resumes the same receipt.
+
+Complete gate consumption supports a read-only database and rechecks actual
+receipt/evidence objects and exact predecessor producers. Final candidate/budget
+drift and completed evidence loss refuse without overwriting or rebuilding.
+These gates leave the candidate execution-authorized and unaccepted. Candidate
+and task acceptance, failure terminal handover and success accounting remain
+separate unfinished steps.

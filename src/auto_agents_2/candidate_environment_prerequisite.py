@@ -117,6 +117,8 @@ def _current(engine, db, frozen, *, marked):
     expected = frozen['candidate_record']
     if marked:
         expected = {**expected, 'failed_preparation': marked}
+    from .candidate_preparation_gates import candidate_postimage
+    expected = candidate_postimage(candidates, db, ref, expected)
     if store.checkpoint_get_db(db, ref.run, candidates._key(ref.id)) != expected:
         raise StateConflict('Failed preparation changed its exact candidate postimage')
     return ref, expected
@@ -513,6 +515,11 @@ def require_revalidation_reservation(engine, db, ref, key):
     result = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation')
     choice = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation-choice')
     current = revalidation_value(engine, db, ref, key)
+    if engine.store.checkpoint_get_db(db, ref.run, key + '/candidate-gates-input') is not None:
+        from .candidate_preparation_gates import candidate_postimage
+        if not value or current['candidate_record'] != candidate_postimage(engine.authoring.candidates, db, ref, value['candidate_record']):
+            raise StateConflict('Revalidation candidate differs from its controlled gate postimage')
+        current = {**current, 'candidate_record': value['candidate_record']}
     if engine.store.checkpoint_get_db(db, ref.run, key + '/completion') is not None:
         from .candidate_environment_metadata import completed_environment
         body = engine.store.checkpoint_get_db(db, ref.run, key + '/input')
@@ -616,8 +623,11 @@ class ReadinessFrame:
 
     def receiver(self, candidates, ref, data):
         ReadinessFrame.guard(self)
+        from .candidate_preparation_gates import candidate_postimage
+        with self.engine.store.connect() as db:
+            expected = candidate_postimage(candidates, db, ref, self.input['candidate_record'])
         if (candidates.store.root != self.engine.store.root or ref != self.ref
-                or data != self.input['candidate_record']):
+                or data != expected):
             raise StateConflict('Readiness receiver differs from its exact failed candidate')
 
     def observe(self, environment):

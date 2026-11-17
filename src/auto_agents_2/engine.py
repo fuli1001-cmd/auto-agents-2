@@ -4192,6 +4192,8 @@ class WorkflowEngine:
                 preparation_review = await review_preparation(self, rid, task, plan, saved, environment, context)
                 from .candidate_preparation_task import publish_reviewed
                 saved = publish_reviewed(self, rid, task, plan, saved, environment, preparation_review, context)
+                from .candidate_preparation_gates import retain as retain_preparation_gates
+                retain_preparation_gates(self, rid, task, plan, saved, environment, context)
             commands = self._task_commands(rid, task, work, plan)
             binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
             with execution_scope(binding, candidates), task_inspection_scope(self, rid, task, saved, base, plan):
