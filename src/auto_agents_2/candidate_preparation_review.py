@@ -23,6 +23,8 @@ def require_input(frame, db, value):
     frame.guard(db)
     try:
         saved = store.checkpoint_get_db(db, rid, 'develop/task/' + frame.task.id)
+        tested = store.checkpoint_get_db(db, rid, key + '/task-tested')
+        tested_consumer = frame.engine.artifacts.json(tested)['after']
         checked = store.checkpoint_get_db(db, rid, key + '/task-checks')
         operation = 'develop/task/' + frame.task.id + '/candidate-review/' + digest([
             frame.ref.seal, saved.get('observation_id'), saved.get('recovery_permit')])
@@ -33,7 +35,8 @@ def require_input(frame, db, value):
             Path(frame.ref.source), rid, operation, access)
         if (value['version'] != 1 or value['candidate'] != frame.ref.model_dump()
                 or value['context'] != frame.review_context
-                or value['consumer'] != saved or value['checks'] != evidence(frame, db, checked['checks'])
+                or value['consumer'] != tested_consumer or saved.get('candidate') != frame.ref.model_dump()
+                or value['checks'] != evidence(frame, db, checked['checks'])
                 or value['operation'] != operation or value['access'] != access.model_dump()
                 or value['schema'] != review_schema(ReviewResult).model_json_schema()
                 or normalized != value['normalized'] or schema.model_json_schema() != value['schema']
@@ -120,7 +123,11 @@ def controlled_updates(engine, db, ref, failure):
         if result is not None:
             raise StateConflict('Completed preparation review lost its original input')
         return {}
-    before = next(iter(task_projection(engine.authoring.candidates, db, ref, failure).values()))
+    projection = task_projection(engine.authoring.candidates, db, ref, failure)
+    if len(projection) != 1:
+        raise StateConflict('Preparation review lost its unique task source')
+    tested = store.checkpoint_get_db(db, ref.run, key + '/task-tested')
+    before = engine.artifacts.json(tested)['after']
     operation = 'develop/task/' + failure['input']['candidate_record']['spec']['task'] + '/candidate-review/' + digest([
         ref.seal, before.get('observation_id'), before.get('recovery_permit')])
     access = WorkspaceAccess(mode='read_only', purpose='implementation_review', candidate=ref, input_seal=ref.seal)

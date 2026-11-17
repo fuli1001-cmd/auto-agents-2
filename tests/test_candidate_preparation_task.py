@@ -279,3 +279,50 @@ async def test_tested_consumer_record_transaction_recovery_and_final_proof_cas(t
         task_owner.retained_tested(workflow, rid, ref)
     assert workflow.store.get(rid, operation) == body['after']
     assert workflow.store.get(rid, key + '/task-tested') == pointer
+
+
+async def test_normal_reviewed_task_consumer_restarts_without_reviewer_or_check_replay(tmp_path, monkeypatch):
+    from test_candidate_preparation_review import enable_shared_reviewer
+
+    from auto_agents_2 import candidate_environment_prerequisite as prerequisite
+    from auto_agents_2 import candidate_preparation_task as task_owner
+    workflow, rid, ref, commands, _, _, _ = await ready_case(tmp_path, monkeypatch, ready_cache='checks')
+    key, operation = PREFIX + ref.id, 'develop/task/T1'
+    calls = enable_shared_reviewer(workflow, rid, ref, monkeypatch)
+    before = workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)
+    publish, observed = task_owner.publish_reviewed, []
+    def after_published(*args):
+        value = publish(*args)
+        observed.append(value)
+        raise asyncio.CancelledError('Actual normal reviewed consumer published before candidate gates')
+    monkeypatch.setattr(prerequisite, 'lookup_ready', lookup_ready)
+    monkeypatch.setattr(task_owner, 'publish_reviewed', after_published)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(observed) == len(calls) == 1
+    saved = workflow.store.get(rid, operation)
+    result = workflow.store.get(rid, key + '/task-review')
+    pointer = workflow.store.get(rid, key + '/task-reviewed')
+    assert saved == observed[0] and saved['phase'] == 'tested'
+    assert saved['review'] == result['review'] and saved['review']['approved'] is True
+    assert saved['checks'] == workflow.store.get(rid, key + '/task-checks')['checks']
+    assert workflow.artifacts.json(pointer)['after'] == saved
+    assert workflow.authoring.candidates.record(ref).get('acceptance') is None
+    assert workflow.authoring.candidates.record(ref)['gates'] == before[0]['gates']
+    assert (workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)) == before
+    async def no_call(*args, **kwargs):
+        pytest.fail('Reviewed task restart must reuse its original actual checks and independent review')
+    def no_put(*args, **kwargs):
+        pytest.fail('Reviewed task restart must not regenerate completed producer artifacts')
+    monkeypatch.setattr(workflow, '_invoke', no_call)
+    monkeypatch.setattr(workflow.agent, 'invoke', no_call)
+    monkeypatch.setattr(workflow, '_checks', no_call)
+    monkeypatch.setattr(workflow.environments, '_command', no_call)
+    monkeypatch.setattr(workflow.artifacts, 'put', no_put)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert observed == [saved, saved]
+    assert workflow.store.get(rid, operation) == saved
+    assert workflow.store.get(rid, key + '/task-reviewed') == pointer
+    assert (workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)) == before
+    assert len(calls) == len(commands) == 1

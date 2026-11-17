@@ -39,6 +39,13 @@ def task_projection(candidates, db, ref, failure):
             proof = candidates.artifacts.json(tested)
             after = validate_tested(candidates, db, ref, failure, pointer, after, proof)
             _require_artifact(candidates, db, ref.run, tested, proof, 'candidate_preparation_task_tested')
+        reviewed = store.checkpoint_get_db(db, ref.run, key + '/task-reviewed')
+        if reviewed is not None:
+            if tested is None:
+                raise StateConflict('Reviewed preparation lost its original tested producer')
+            proof = candidates.artifacts.json(reviewed)
+            after = validate_reviewed(candidates, db, ref, tested, after, proof)
+            _require_artifact(candidates, db, ref.run, reviewed, proof, 'candidate_preparation_task_reviewed')
         return {operation: after}
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise StateConflict('Preparation task handover evidence is missing or corrupt') from exc
@@ -195,9 +202,10 @@ def publish_tested(engine, rid, task, plan, saved, environment, observed):
             pointer = engine.artifacts.reference(value, 'candidate_preparation_task_tested')
             existing = store.checkpoint_get_db(db, rid, key + '/task-tested')
             if existing is not None:
-                if existing != pointer or task_projection(candidates, db, ref, failure) != {'develop/task/' + task.id: after}:
+                projection = task_projection(candidates, db, ref, failure)
+                if existing != pointer or projection != {'develop/task/' + task.id: saved}:
                     raise StateConflict('Completed tested consumer changed its exact proof')
-                return after
+                return saved
             if saved != before:
                 raise StateConflict('Tested consumer differs from its original preimage')
             registered = _registered(engine, db, rid, pointer, value)
@@ -216,3 +224,74 @@ def publish_tested(engine, rid, task, plan, saved, environment, observed):
             return {key + '/task-tested': pointer}
         store.checkpoints(rid, {operation: after}, publication=publish)
         return after
+
+
+def validate_reviewed(candidates, db, ref, tested, before, value):
+    from .models import ReviewResult
+    from .review_authority import validate_review
+    store, key = candidates.store, PREFIX + ref.id
+    try:
+        review_input = store.checkpoint_get_db(db, ref.run, key + '/task-review-input')
+        review = store.checkpoint_get_db(db, ref.run, key + '/task-review')
+        raw = ReviewResult.model_validate(review['review']).model_dump(mode='json')
+        operation = review_input['operation']
+        after = {**before, 'review': raw}
+        if (value != {'version': 1, 'candidate': ref.model_dump(), 'tested': tested,
+                    'review': review, 'before': before, 'after': after}
+                or review['candidate'] != ref.model_dump() or review['input'] != digest(review_input)
+                or review_input['consumer'] != before or review['invocation']['result'] != raw
+                or store.checkpoint_get_db(db, ref.run, 'invocation/' + operation) != review['invocation']
+                or store.checkpoint_get_db(db, ref.run, 'authority/reviews/' + digest(raw)) != review['authority']
+                or store.checkpoint_get_db(db, ref.run, 'provider-result/' + operation) != review['provider_result']
+                or review['authority']['operation'] != operation
+                or review['authority']['basis'] != review_input['normalized']['controller_review_basis']
+                or candidates.artifacts.json(review['invocation']['artifact']) != raw):
+            raise StateConflict('Reviewed task differs from its actual same-source independent verdict')
+        validate_review(raw, review_input['normalized']['controller_review_basis'])
+        return after
+    except (AA2Error, KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Reviewed task evidence is missing, changed or incomplete') from exc
+
+
+def publish_reviewed(engine, rid, task, plan, saved, environment, reviewed, context):
+    from .candidate_preparation_review import ReviewCall, controlled_updates
+    ref = CandidateRef.model_validate(saved['candidate'])
+    store, candidates, key = engine.store, engine.authoring.candidates, PREFIX + ref.id
+    review_input = store.get(rid, key + '/task-review-input')
+    call = ReviewCall(engine, rid, task, plan, saved, environment, context, review_input)
+    operation = 'develop/task/' + task.id
+    with store.connect() as db:
+        db.execute('BEGIN')
+        call.guard(db)
+        if (store.checkpoint_get_db(db, rid, key + '/task-review') != reviewed
+                or not controlled_updates(engine, db, ref, store.checkpoint_get_db(db, rid, key + '/input'))):
+            raise StateConflict('Reviewed task has no exact independent review producer')
+        tested = store.checkpoint_get_db(db, rid, key + '/task-tested')
+        before = candidates.artifacts.json(tested)['after']
+        after = {**before, 'review': reviewed['review']}
+        value = {'version': 1, 'candidate': ref.model_dump(), 'tested': tested,
+                 'review': reviewed, 'before': before, 'after': after}
+        validate_reviewed(candidates, db, ref, tested, before, value)
+        pointer = engine.artifacts.reference(value, 'candidate_preparation_task_reviewed')
+        current = store.checkpoint_get_db(db, rid, key + '/task-reviewed')
+        if current is not None:
+            if (current != pointer or saved != after
+                    or task_projection(candidates, db, ref, store.checkpoint_get_db(db, rid, key + '/input')) != {operation: after}):
+                raise StateConflict('Completed reviewed consumer lost its exact postimage')
+            return after
+        if saved != before:
+            raise StateConflict('Reviewed task consumer changed before publication')
+        registered = _registered(engine, db, rid, pointer, value)
+    if not registered and engine.artifacts.put(value, 'candidate_preparation_task_reviewed') != pointer:
+        raise StateConflict('Reviewed task artifact changed its exact bytes')
+    def publish(db, actual):
+        call.guard(db)
+        if (actual != {operation: after} or validate_reviewed(candidates, db, ref, tested, before, value) != after
+                or store.checkpoint_get_db(db, rid, operation) != before
+                or store.checkpoint_get_db(db, rid, key + '/task-reviewed') is not None
+                or db.execute('SELECT status FROM runs WHERE id=?', (rid,)).fetchone()[0] != 'RUNNING'
+                or not _registered(engine, db, rid, pointer, value)):
+            raise StateConflict('Reviewed task changed before its exact consumer transaction')
+        return {key + '/task-reviewed': pointer}
+    store.checkpoints(rid, {operation: after}, publication=publish)
+    return after

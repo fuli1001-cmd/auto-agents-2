@@ -2220,5 +2220,17 @@ The local proposal tests use an explicit synthetic shared adapter. Native
 post-sandbox-preparation launch proof, cold material-probe continuity and full
 installed configuration/tool/skill/provider qualification remain unproved and
 blocked. These controller tests do not issue native capability receipts or
-authorize retries of earlier denials. The normal reviewed consumer, acceptance,
-failure terminal handover and success accounting remain unfinished.
+authorize retries of earlier denials.
+
+The normal task consumer can now retain its exact independent review through an
+immutable reviewed producer published in the same transaction. Its predecessor
+is the original tested producer, and its only task change is the actual review
+body. Source, checks, invocation/artifact/authority/transport receipts and complete
+control/budget guards are reconsumed before publication and cached restart.
+Earlier preparation/tested consumers recognize only this proven postimage;
+normal restart cannot downgrade or reissue checks/review. Registered-output and
+uncommitted dual-write interruptions reconcile once, while final evidence loss,
+budget drift or completed proof loss refuses and preserves the newer scene.
+
+The task remains `tested`: candidate gates, candidate/task acceptance, failure
+terminal handover and success accounting remain separate unfinished steps.
