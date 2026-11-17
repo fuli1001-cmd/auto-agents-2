@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import sys
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -401,6 +402,7 @@ class EnvironmentManager:
             # text or assumed dependency diagnosis becomes a repair permission.
             raise EnvironmentCommandError("Environment command could not start", evidence=command_failure(
                 argv, workspace, outcome="start_failed", capture_status="not_started", secrets=secrets)) from exc
+        observed_failure = None
         try:
             async with asyncio.timeout(timeout):
                 if machine:
@@ -439,9 +441,10 @@ class EnvironmentManager:
                 message = "Dependency preparation failed: " + detail
                 classification = {DependencyResolutionError: "declared_resolution", DependencySolverError: "solver_crash",
                                   RetryableInfrastructureError: "transient_transport"}.get(failure, "unknown")
-                raise failure(message, evidence=command_failure(argv, workspace, outcome="nonzero_exit",
+                observed_failure = failure(message, evidence=command_failure(argv, workspace, outcome="nonzero_exit",
                     exit_code=process.returncode, classification=classification, capture_status="complete",
                     logs=logs, secrets=secrets))
+                raise observed_failure
             return stdout.decode(errors="replace")
         except TimeoutError as exc:
             raise RetryableInfrastructureError("Dependency preparation timed out", evidence=command_failure(
@@ -449,6 +452,14 @@ class EnvironmentManager:
                 capture_status="incomplete", logs=logs, secrets=secrets)) from exc
         finally:
             await self.sandbox.stop(process)
+            if observed_failure is not None and process.cleanup_confirmed:
+                # Controller-only handoff, separate from the public v2 failure
+                # wire. A caller may durably bind it to its own preparation
+                # attempt; it grants no retry, source write or acceptance.
+                observed_failure.command_completion = {
+                    "version": 1, "observation": deepcopy(observed_failure.evidence),
+                    "cleanup_record": str(process.record), "cleanup_confirmed": True,
+                    "returncode": process.returncode}
             if completion is not None and process.cleanup_confirmed:
                 completion.update(status="cleaned", identity=str(process.record), returncode=process.returncode)
 

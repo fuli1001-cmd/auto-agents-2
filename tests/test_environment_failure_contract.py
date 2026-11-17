@@ -8,7 +8,13 @@ from test_runtime import configured
 
 from auto_agents_2.artifacts import ArtifactStore
 from auto_agents_2.environment import EnvironmentManager
-from auto_agents_2.errors import AA2Error, DependencyResolutionError, RetryableInfrastructureError
+from auto_agents_2.errors import (
+    AA2Error,
+    DependencyResolutionError,
+    EnvironmentCommandError,
+    PolicyViolation,
+    RetryableInfrastructureError,
+)
 from auto_agents_2.faults import known_exception
 from auto_agents_2.sandbox import SandboxRunner
 
@@ -197,21 +203,26 @@ async def test_engine_start_preserves_unknown_failure_through_real_pause_and_ree
     project = tmp_path / 'project'
     project.mkdir()
     workflow = engine(project, CodingAgent())
-    actual_environment = workflow._environment
+    actual_environment = workflow.environments.ensure_candidate
     commands, questions = [], []
     request = tmp_path / 'request.md'
     request.write_text('Add numbers')
-    async def fail_environment(work, *args, **kwargs):
+    async def fail_environment(binding, *args, **kwargs):
+        from pathlib import Path
+
+        from auto_agents_2.candidate_workspace import execution_scope
         commands.append(True)
-        await workflow.environments._command(
-            [sys.executable, '-c', "import sys; print('ENOTCACHED original observation'); sys.exit(1)"],
-            work, {}, [work])
+        work = Path(binding.candidate.source)
+        with execution_scope(binding, workflow.authoring.candidates):
+            await workflow.environments._command(
+                [sys.executable, '-c', "import sys; print('ENOTCACHED original observation'); sys.exit(1)"],
+                work, {}, [], [work])
     async def pause_at_question(question):
         questions.append(question)
         if reply and len(questions) == 1:
             return reply
         raise asyncio.CancelledError()
-    workflow._environment = fail_environment
+    workflow.environments.ensure_candidate = fail_environment
     workflow.question_handler = pause_at_question
     with pytest.raises(asyncio.CancelledError):
         await workflow.start(str(request))
@@ -236,13 +247,65 @@ async def test_engine_start_preserves_unknown_failure_through_real_pause_and_ree
     # The original formal answer only enables another real stage check. It
     # cannot set a passing environment or task result by itself.
     workflow.store.answer(current[0]['id'], 'y', current[0]['artifact_hash'])
-    workflow._environment = actual_environment
+    workflow.environments.ensure_candidate = actual_environment
     result = await workflow.start()
     assert result['status'] == 'SUCCEEDED'
     assert workflow.store.get(rid, 'environment/prerequisite-wait') is None
     assert workflow.store.get(rid, 'rounds/T1') == rounds
     assert workflow.store.get(rid, 'develop/done') == ['T1']
     assert workflow.store.get(rid, 'verify/review')['approved']
+
+
+async def test_nonzero_command_cleanup_handoff_preserves_original_observation(tmp_path):
+    from pathlib import Path
+
+    from auto_agents_2.installation_failure import CommandFailureObservation
+    manager, store, _, work, _ = fixture(tmp_path)
+    with pytest.raises(EnvironmentCommandError) as caught:
+        await manager._command([sys.executable, '-c', "print('CLEANED_FAILURE_WITNESS'); raise SystemExit(7)"],
+            work, {}, [], [work])
+    error = caught.value
+    original = CommandFailureObservation.model_validate(error.evidence).model_dump()
+    handoff = error.command_completion
+    assert handoff['version'] == 1 and handoff['observation'] == original
+    assert handoff['returncode'] == original['exit_code'] == 7
+    assert original['outcome'] == 'nonzero_exit' and original['classification'] == 'unknown'
+    assert original['capture_status'] == 'complete' and handoff['cleanup_confirmed'] is True
+    assert Path(handoff['cleanup_record']).parent == store.root / 'processes'
+    manager.sandbox.confirm_record(handoff['cleanup_record'])
+    assert any('CLEANED_FAILURE_WITNESS' in ArtifactStore(store.root).read(ref) for ref in original['logs'])
+    error.evidence['classification'] = 'declared_resolution'
+    assert handoff['observation'] == original  # An outer wrapper cannot refresh the original command facts.
+
+
+async def test_failed_command_cleanup_does_not_export_completed_handoff(tmp_path, monkeypatch):
+    manager, _, _, work, _ = fixture(tmp_path)
+    spawn, stop = manager.sandbox.spawn, manager.sandbox.stop
+    processes = []
+
+    async def tracked_spawn(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    async def unknown_cleanup(process):
+        raise PolicyViolation('Controlled cleanup is not yet confirmed')
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(manager.sandbox, 'spawn', tracked_spawn)
+            patch.setattr(manager.sandbox, 'stop', unknown_cleanup)
+            with pytest.raises(PolicyViolation) as caught:
+                await manager._command([sys.executable, '-c', 'raise SystemExit(7)'], work, {}, [], [work])
+            command_error = caught.value.__context__
+            assert isinstance(command_error, EnvironmentCommandError)
+            assert command_error.evidence['exit_code'] == 7
+            assert not hasattr(command_error, 'command_completion')
+            assert len(processes) == 1 and not processes[0].cleanup_confirmed
+    finally:
+        for process in processes:
+            await stop(process)
+    assert processes[0].cleanup_confirmed
 
 
 @pytest.mark.parametrize('code', [1, 0])

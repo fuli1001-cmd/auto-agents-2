@@ -2018,3 +2018,11 @@ is still failing at the normal request for a new read-only response-correction
 authorization. That correction's owner/control afterimages and later normal
 delivery interruption recovery are not yet qualified; neither is silently
 authorized by the successful note path.
+
+For generic environment preparation, a completed nonzero managed command now
+hands its caller a detached original v2 observation and actual confirmed cleanup
+record/return code. Cleanup failure exports no completed handoff; normal removal
+of the cleanup file still uses the existing confirmation contract. This transient
+controller handoff grants no retry and does not clear an unfinished candidate
+environment. Durable failed-attempt binding and answered-prerequisite revalidation
+remain required before that recovery path can proceed.
