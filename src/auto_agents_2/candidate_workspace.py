@@ -55,6 +55,8 @@ def scoped_source_manifest(root):
 
 @contextmanager
 def execution_scope(binding, candidates):
+    from .candidate_environment_prerequisite import require_readiness_binding
+    require_readiness_binding(candidates, binding)
     data = candidates.execution_state(binding.candidate)
     token = _execution_scope.set(binding)
     try:
@@ -71,6 +73,8 @@ def current_execution():
 @contextmanager
 def provider_scope():
     """A provider never inherits formal execution's dependency/secret mounts."""
+    from .candidate_environment_prerequisite import forbid_readiness_provider
+    forbid_readiness_provider()
     token = _execution_scope.set(None)
     outputs = _derivation_outputs.set(())
     try:
@@ -481,6 +485,8 @@ class CandidateWorkspace:
         return current
 
     def _save(self, ref, data):
+        from .candidate_environment_prerequisite import forbid_readiness_mutation
+        forbid_readiness_mutation()
         self.store.checkpoint(ref.run, self._key(ref.id), data)
 
     def require_initialization(self, spec, commit, parent, initialization):
@@ -592,6 +598,8 @@ class CandidateWorkspace:
     def create(self, spec: CandidateSpec, commit: str, *, parent: CandidateRef | None = None, initialization=None,
                edit_authority=None):
         """Materialize a baseline before dispatch. Never apply a response to a checkout."""
+        from .candidate_environment_prerequisite import forbid_readiness_mutation
+        forbid_readiness_mutation()
         from .skill_candidates import bind_candidate, policy_for, prepare_anchors, reserve_candidate
         from .workspace import CandidateGit
         skill_policy = policy_for(self, spec)
@@ -780,6 +788,8 @@ class CandidateWorkspace:
         return saved
 
     def begin_write(self, ref, *, attempt):
+        from .candidate_environment_prerequisite import forbid_readiness_mutation
+        forbid_readiness_mutation()
         data = self.record(ref)
         immutable_contracts = self.artifacts.json(ref.baseline).get("contracts", {})
         if immutable_contracts.get("delivery_final_reentry"):
@@ -1080,6 +1090,8 @@ class CandidateWorkspace:
         Stage producers still own their semantic/authority checks. Every original
         evidence object is checked and pinned by this source-bound receipt.
         """
+        from .candidate_environment_prerequisite import forbid_readiness_mutation
+        forbid_readiness_mutation()
         data = self.record(ref)
         if name in {"formal_checks", "final_review"}:
             from .delivery_design_reentry import require_final_acceptance_owner
@@ -1267,7 +1279,7 @@ class CandidateWorkspace:
         """Inspection may revisit accepted bytes; it cannot reopen source mutation."""
         data = self.record(ref)
         from .candidate_environment_prerequisite import require_no_failure
-        require_no_failure(self, ref, data)
+        require_no_failure(self, ref, data, execution=True)
         if data.get('generator_recheck'):
             from .candidate_generator_recheck import require_execution
             require_execution(self, ref, data)
@@ -1304,10 +1316,13 @@ class CandidateWorkspace:
             if mount not in data["runtime_mounts"]:
                 raise PolicyViolation("Execution mount has no durable candidate registration")
             destinations.append(target)
-        return ExecutionBinding(candidate=ref, seal=ref.seal, gate=gate,
+        result = ExecutionBinding(candidate=ref, seal=ref.seal, gate=gate,
             commands=[command.model_dump() if hasattr(command, "model_dump") else command for command in commands],
             mounts=list(mounts), environment=environment or {}, derivations=data["derivations"],
             input_identities=self.execution_inputs(ref, mounts))
+        from .candidate_environment_prerequisite import require_readiness_binding
+        require_readiness_binding(self, result)
+        return result
 
     def execution_inputs(self, ref, mounts):
         inputs = self.runtime_inputs(mounts)
@@ -1327,6 +1342,8 @@ class CandidateWorkspace:
                 for row in mounts if row["role"] == "dependency"}
 
     def begin_derivation(self, ref, *, generator, version, outputs, execution=False):
+        from .candidate_environment_prerequisite import forbid_readiness_mutation
+        forbid_readiness_mutation()
         data = self.record(ref)
         if data.get("acceptance"):
             raise StateConflict("Accepted source is immutable; source generation requires a new candidate")

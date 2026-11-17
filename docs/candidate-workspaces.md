@@ -2088,3 +2088,18 @@ normal default ensure behavior is unchanged. These cache-contract tests use
 declared deterministic installation records, not native-provider qualification.
 Failed-candidate access, a fixed metadata probe and final revalidation completion
 still require their own reservation-bound consumers.
+
+Failed-candidate readiness now runs in a narrow scope bound to the consumed
+answer and exact reservation. It accepts only the original empty preparation
+binding and forbids formal commands, candidate creation/writes/derivation/gates,
+authorization/acceptance and model/provider dispatch. It supports the bounded
+backend cache lookup; local/generated dependency and browser/node continuations
+remain separate. The shared pure input selection preserves normal ensure's
+recipe and supplies read-only cache observations without a write branch in SQL.
+
+The selected cache observation is frozen once as independent input/choice before
+artifact publication. Registered-output interruption resumes that same record
+without selecting another cache. Proof loss or cache/source/gate drift refuses
+while preserving the replacement and old failure. A ready observation leaves the
+candidate/environment failed and formal execution blocked. It is not a metadata
+probe result, environment completion or native-provider qualification.

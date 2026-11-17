@@ -1,11 +1,13 @@
 """Bind a known failed initial preparation; this module grants no retry."""
 import json
 import os
-from contextlib import nullcontext
+import platform
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 
-from .candidate_workspace import CandidateRef
+from .candidate_workspace import CandidateRef, ExecutionBinding
 from .errors import EnvironmentCommandError
 from .faults import HumanIntervention, StateConflict, known_exception
 from .installation_failure import CommandFailureObservation
@@ -13,6 +15,7 @@ from .models import parse_plan
 from .util import digest
 
 PREFIX = 'candidate-environment-prerequisite/'
+_readiness_scope = ContextVar('initial_preparation_readiness_scope', default=None)
 KEYS = ('clarify', 'provider_research', 'prototype', 'prototype_approval', 'design', 'plan',
         'authority/protocol', 'authority/accepted/design', 'authority/accepted/plan', 'plan_revision/current',
         'task_origins', 'develop/done', 'recovery/active', 'control/cancel')
@@ -530,23 +533,194 @@ def reserve_revalidation(engine, ref):
         return require_revalidation_reservation(engine, db, ref, key)
 
 
-def replay(engine, ref):
+class ReadinessFrame:
+    def __init__(self, engine, ref):
+        self.engine, self.ref = engine, ref
+        self.key = PREFIX + ref.id
+        self.platform = platform.platform()  # Observe host input before any publishing transaction.
+        with engine.store.connect() as db:
+            db.execute('BEGIN')
+            self.reservation = require_revalidation_reservation(engine, db, ref, self.key)
+            self.input = engine.store.checkpoint_get_db(db, ref.run, self.key + '/revalidation-input')
+            body = require(engine, ref, self.key, db=db)
+        if self.input['profile']['has_frontend'] or self.input['profile']['node_roots']:
+            raise StateConflict('Readiness-only initial revalidation awaits its separate browser/node continuation')
+        self.binding = ExecutionBinding.model_validate(body['input']['execution'])
+        if self.binding.commands or self.binding.environment:
+            raise StateConflict('Readiness lookup needs its original empty environment-preparation binding')
+
+    def guard(self, db=None):
+        owned = db is None
+        with (self.engine.store.connect() if owned else nullcontext(db)) as db:
+            if owned:
+                db.execute('BEGIN')
+            if (require_revalidation_reservation(self.engine, db, self.ref, self.key) != self.reservation
+                    or self.engine.store.checkpoint_get_db(db, self.ref.run, self.key + '/revalidation-input') != self.input):
+                raise StateConflict('Readiness scope changed its actual source/answer reservation')
+
+    @contextmanager
+    def active(self):
+        if _readiness_scope.get() is not None:
+            raise StateConflict('Readiness scopes cannot be nested or borrowed')
+        self.guard()
+        token = _readiness_scope.set(self)
+        try:
+            yield self
+        finally:
+            _readiness_scope.reset(token)
+
+    def receiver(self, candidates, ref, data):
+        self.guard()
+        if (candidates.store.root != self.engine.store.root or ref != self.ref
+                or data != self.input['candidate_record']):
+            raise StateConflict('Readiness receiver differs from its exact failed candidate')
+
+    def observe(self, environment):
+        from .candidate_workspace import execution_scope
+        self.guard()
+        with execution_scope(self.binding, self.engine.authoring.candidates):
+            _, _, conda, _, inputs = self.engine.environments._preparation_input(Path(self.ref.source),
+                self.input['profile']['name'], **self.input['selectors'], _platform=self.platform)
+            sealed = self.engine.authoring.candidates.verify_seal(self.ref, self.ref.seal).entries
+            paths = set(inputs.manifests) | set(inputs.source_paths)
+            if conda is not None:
+                paths.add(conda.relative_to(Path(self.ref.source)).as_posix())
+            if inputs.local or any(path not in sealed or sealed[path]['kind'] != 'file' for path in paths):
+                raise StateConflict('Readiness lookup needs its separately bound local/generated dependency inputs')
+        result = self.engine.environments.ready_observation(self.binding, self.input['profile']['name'], environment,
+            **self.input['selectors'], _platform=self.platform)
+        self.guard()
+        return result
+
+
+def require_readiness_binding(candidates, binding):
+    frame = _readiness_scope.get()
+    if frame is not None:
+        frame.receiver(candidates, binding.candidate, candidates.record(binding.candidate))
+        if binding != frame.binding:
+            raise StateConflict('Readiness cannot borrow a formal command or another environment binding')
+
+
+def forbid_readiness_mutation():
+    if _readiness_scope.get() is not None:
+        raise StateConflict('Readiness-only scope cannot create or mutate an author candidate or gate')
+
+
+def forbid_readiness_command():
+    if _readiness_scope.get() is not None:
+        raise StateConflict('Readiness-only scope cannot dispatch installation or metadata commands')
+
+
+def forbid_readiness_provider():
+    if _readiness_scope.get() is not None:
+        raise StateConflict('Readiness-only scope cannot dispatch a model/provider')
+
+
+def _ready_value(frame, observation):
+    return {'version': 1, 'candidate': frame.ref.model_dump(), 'reservation': frame.reservation,
+        'reservation_input': digest(frame.input), 'platform': frame.platform, 'observation': observation}
+
+
+def _ready_check(frame, value, *, db=None):
+    try:
+        return _ready_check_value(frame, value, db=db)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Readiness output evidence is missing or corrupt') from exc
+
+
+def _ready_check_value(frame, value, *, db=None):
+    from .environment import Environment
+    frame.guard(db)
+    if value != _ready_value(frame, value['observation']):
+        raise StateConflict('Readiness observation changed its original source/reservation producer')
+    raw = value['observation']['environment']
+    environment = Environment(Path(raw['prefix']), raw['fingerprint'], raw['resolution'], raw['candidate_source'])
+    if frame.observe(environment) != value['observation']:
+        raise StateConflict('Readiness observation lost its exact current installed-cache facts')
+    return environment
+
+
+def finish_ready(engine, ref):
+    frame = ReadinessFrame(engine, ref)
+    key, store, artifacts = frame.key, engine.store, engine.artifacts
+    with frame.active():
+        with store.connect() as db:
+            db.execute('BEGIN')
+            value = store.checkpoint_get_db(db, ref.run, key + '/ready-input')
+            choice = store.checkpoint_get_db(db, ref.run, key + '/ready-choice')
+            pointer = store.checkpoint_get_db(db, ref.run, key + '/ready')
+            if not value:
+                raise StateConflict('Readiness output lost its independent original producer')
+            _ready_check(frame, value, db=db)
+            expected = artifacts.reference(value, 'candidate_environment_ready_lookup')
+            if choice != {'version': 1, 'input': digest(value), 'output': expected}:
+                raise StateConflict('Readiness output lost its one fixed observation choice')
+            registered = _registered(engine, db, ref.run, expected, value)
+            if pointer is not None:
+                if pointer != expected or not registered:
+                    raise StateConflict('Completed readiness output lost its actual receipt')
+                return value
+        if not registered and artifacts.put(value, 'candidate_environment_ready_lookup') != expected:
+            raise StateConflict('Readiness receipt changed its original deterministic bytes')
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if (store.checkpoint_get_db(db, ref.run, key + '/ready-input') != value
+                    or store.checkpoint_get_db(db, ref.run, key + '/ready-choice') != choice
+                    or store.checkpoint_get_db(db, ref.run, key + '/ready') is not None
+                    or not _registered(engine, db, ref.run, expected, value)):
+                raise StateConflict('Readiness receipt changed before its exact final publication')
+            _ready_check(frame, value, db=db)
+            store._put(db, ref.run, key + '/ready', expected)
+    return value
+
+
+async def lookup_ready(engine, ref):
+    """Only observe a ready cache; leave failure, execution and native status intact."""
+    reserve_revalidation(engine, ref)
+    key = PREFIX + ref.id
+    if any(engine.store.get(ref.run, key + '/' + name) is not None for name in ('ready-input', 'ready-choice', 'ready')):
+        return finish_ready(engine, ref)
+    frame = ReadinessFrame(engine, ref)
+    with frame.active():
+        environment = await engine.environments.ready_candidate(frame.binding, frame.input['profile']['name'],
+            **frame.input['selectors'])
+        frame.guard()
+        value = _ready_value(frame, frame.observe(environment))
+        expected = engine.artifacts.reference(value, 'candidate_environment_ready_lookup')
+        with engine.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            _ready_check(frame, value, db=db)
+            if any(engine.store.checkpoint_get_db(db, ref.run, key + '/' + name) is not None
+                   for name in ('ready-input', 'ready-choice', 'ready')):
+                raise StateConflict('Readiness cannot replace another observed cache input')
+            engine.store._put(db, ref.run, key + '/ready-input', value)
+            engine.store._put(db, ref.run, key + '/ready-choice', {'version': 1, 'input': digest(value), 'output': expected})
+    return finish_ready(engine, ref)
+
+
+async def replay(engine, ref):
     key = PREFIX + ref.id
     if engine.store.get(ref.run, key) is None and engine.store.get(ref.run, key + '/input') is None:
         return
     finish(engine, ref, key)
     body = require(engine, ref, key)
     if engine.store.get(ref.run, key + '/answer') is not None:
-        reserve_revalidation(engine, ref)
-        raise StateConflict('Reserved preparation needs its controlled readiness boundary; no automatic command retry')
+        await lookup_ready(engine, ref)
+        raise StateConflict('Ready preparation still needs its fixed metadata probe and completion; no installer retry')
     raise engine._environment_boundary(body['wait'])
 
 
-def require_no_failure(candidates, ref, data):
+def require_no_failure(candidates, ref, data, *, execution=False):
+    frame = _readiness_scope.get()
+    if frame is not None and not execution:
+        raise StateConflict('Readiness-only scope cannot authorize or accept a candidate')
     key = PREFIX + ref.id
     with candidates.store.connect() as db:
         environment = candidates.store.checkpoint_get_db(db, ref.run, 'candidate-environment/' + ref.id) or {}
         if (data.get('failed_preparation') or candidates.store.checkpoint_get_db(db, ref.run, key) is not None
                 or candidates.store.checkpoint_get_db(db, ref.run, key + '/input') is not None
                 or environment.get('prerequisite')):
+            if frame is not None and execution:
+                frame.receiver(candidates, ref, data)
+                return
             raise StateConflict('Failed preparation needs its exact independently authorized revalidation episode')

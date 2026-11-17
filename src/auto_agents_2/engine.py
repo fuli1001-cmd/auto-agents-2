@@ -1299,6 +1299,8 @@ class WorkflowEngine:
 
     async def _invoke(self, stage, context, schema, workspace, rid, key, fresh=False, *, interactive_retry=True,
                       _incident_acceptance=None, workspace_access=None, _persisted_only=False):
+        from .candidate_environment_prerequisite import forbid_readiness_provider
+        forbid_readiness_provider()
         from .candidate_environment_failure import require_plan_author_dispatch
         require_plan_author_dispatch(stage, workspace, rid, workspace_access)
         from .candidate_final_recovery import access_for
@@ -3719,7 +3721,7 @@ class WorkflowEngine:
         saved = self.store.get(rid, key)
         if saved:
             from .candidate_environment_prerequisite import replay
-            replay(self, ref)
+            await replay(self, ref)
             if inspection_owner and saved.get("inspection_owner") != inspection_owner:
                 raise StateConflict("Candidate environment belongs to another source inspection episode")
             if saved.get("status") != "completed" or saved["plan_hash"] != contract_hash:

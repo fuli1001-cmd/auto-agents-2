@@ -9,9 +9,12 @@ from test_workflow import CodingAgent, engine
 
 from auto_agents_2.candidate_environment_prerequisite import (
     PREFIX,
+    ReadinessFrame,
     answer_projection,
     bind_question,
     finish,
+    finish_ready,
+    lookup_ready,
     require,
     require_question,
     require_revalidation_reservation,
@@ -24,10 +27,27 @@ from auto_agents_2.faults import StateConflict
 
 
 async def failed_case(tmp_path, monkeypatch, *, cut=False, after_command=None, after_output=None,
-                      after_question=None, expected=asyncio.CancelledError):
+                      after_question=None, expected=asyncio.CancelledError, ready_cache=False):
     project = tmp_path / 'project'
     project.mkdir()
     workflow = engine(project, CodingAgent())
+    if ready_cache:
+        from test_delivery import commit
+        from test_installation_provenance import fake_installer
+
+        from auto_agents_2.environment import EnvironmentManager
+        from auto_agents_2.util import write_json
+        original_config = workflow.config.load().model_dump(mode='json')
+        cache, _, cache_calls = fake_installer(project, monkeypatch)
+        # Keep all provider/model settings intact; only this isolated fixture's
+        # declared environment tool is synthetic, before any run is admitted.
+        original_config['environment']['conda'] = sys.executable
+        write_json(workflow.config.path, original_config)
+        (project / 'requirements.txt').write_text('app==1.0\n')
+        commit(project, 'Declared dependency input before admission')
+        selected = await cache.ensure(project, 'python')
+        monkeypatch.setattr(workflow.environments, 'valid', EnvironmentManager.valid)
+        workflow.ready_cache_fixture = selected, cache_calls
     commands, errors, produced = [], [], []
 
     async def fail(binding, *args):
@@ -177,8 +197,8 @@ async def test_actual_answer_consumption_is_atomic_without_new_round_or_preparat
         workflow.authoring.candidates.execution_binding(ref, [])
 
 
-async def answered_case(tmp_path, monkeypatch):
-    workflow, rid, ref, commands, _, _ = await failed_case(tmp_path, monkeypatch)
+async def answered_case(tmp_path, monkeypatch, *, ready_cache=False):
+    workflow, rid, ref, commands, _, _ = await failed_case(tmp_path, monkeypatch, ready_cache=ready_cache)
     key = PREFIX + ref.id
     body = require(workflow, ref, key)
     question = workflow.store.pending(rid)[0]
@@ -188,6 +208,47 @@ async def answered_case(tmp_path, monkeypatch):
     monkeypatch.setattr(workflow.environments, 'ensure_candidate', no_work)
     monkeypatch.setattr(workflow.agent, 'invoke', no_work)
     return workflow, rid, ref, commands, body, question
+
+
+async def test_failed_candidate_ready_lookup_observes_owned_cache_without_command_or_acceptance(tmp_path, monkeypatch):
+    from auto_agents_2 import candidate_environment_prerequisite as module
+    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch, ready_cache=True)
+    key = PREFIX + ref.id
+    before = workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)
+    lookup, observed = lookup_ready, []
+    async def stopped_ready(*args):
+        value = await lookup(*args)
+        observed.append(deepcopy(value))
+        raise asyncio.CancelledError('Actual ready lookup committed before metadata/verification continuation')
+    monkeypatch.setattr(module, 'lookup_ready', stopped_ready)
+    async def no_command(*args, **kwargs):
+        pytest.fail('Failed-source readiness cannot repeat a command or enter an installer')
+    monkeypatch.setattr(workflow.environments, '_command', no_command)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(observed) == 1
+    value = observed[0]
+    assert workflow.store.get(rid, key + '/ready-input') == value
+    pointer = workflow.store.get(rid, key + '/ready')
+    assert workflow.artifacts.json(pointer) == value
+    assert value['candidate'] == ref.model_dump()
+    assert value['observation']['environment']['prefix'] == str(workflow.ready_cache_fixture[0].prefix)
+    assert value['observation']['environment']['fingerprint'] == workflow.ready_cache_fixture[0].fingerprint
+    assert value['observation']['environment']['resolution'] == {}
+    assert workflow.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'failed'
+    assert workflow.store.get(rid, key + '/revalidation')['native_status'] == 'not_started'
+    assert workflow.store.get(rid, 'prerequisite/' + body['wait']['identity']) == 1
+    assert workflow.store.question(question['id'])['answer'] == 'y'
+    assert (workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)) == before
+    assert len(commands) == 1
+    def no_put(*args, **kwargs):
+        pytest.fail('Completed readiness must consume its original observation without re-query/records')
+    monkeypatch.setattr(workflow.artifacts, 'put', no_put)
+    monkeypatch.setattr(workflow.environments, 'ready_candidate', no_command)
+    assert await lookup(workflow, ref) == value
+    assert finish_ready(workflow, ref) == value
+    with pytest.raises(StateConflict, match='Failed preparation'):
+        workflow.authoring.candidates.execution_binding(ref, [])
 
 
 async def test_consumed_answer_reserves_same_candidate_once_without_launch_or_new_round(tmp_path, monkeypatch):
@@ -231,8 +292,8 @@ async def test_consumed_answer_reserves_same_candidate_once_without_launch_or_ne
         workflow.authoring.candidates.execution_binding(ref, [])
 
 
-async def reserved_case(tmp_path, monkeypatch):
-    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch)
+async def reserved_case(tmp_path, monkeypatch, *, ready_cache=False):
+    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch, ready_cache=ready_cache)
     key = PREFIX + ref.id
     checkpoints, observed = workflow.store.checkpoints, []
     def stop_reserved(run, updates, **kwargs):
@@ -247,6 +308,182 @@ async def reserved_case(tmp_path, monkeypatch):
     monkeypatch.setattr(workflow.store, 'checkpoints', checkpoints)
     assert observed == [True]
     return workflow, rid, ref, commands, body, question
+
+
+async def ready_case(tmp_path, monkeypatch):
+    from auto_agents_2 import candidate_environment_prerequisite as module
+    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch, ready_cache=True)
+    observed = []
+    async def stopped(*args):
+        value = await lookup_ready(*args)
+        observed.append(value)
+        raise asyncio.CancelledError('Ready lookup completed, metadata not dispatched')
+    monkeypatch.setattr(module, 'lookup_ready', stopped)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(observed) == 1
+    return workflow, rid, ref, commands, body, question, observed[0]
+
+
+async def test_readiness_scope_cannot_borrow_commands_mutations_or_model_dispatch(tmp_path, monkeypatch):
+    from auto_agents_2.candidate_workspace import CandidateSpec, provider_scope
+    from auto_agents_2.models import Command, ReviewResult
+    workflow, rid, ref, commands, _, _ = await reserved_case(tmp_path, monkeypatch, ready_cache=True)
+    candidates = workflow.authoring.candidates
+    frame = ReadinessFrame(workflow, ref)
+    before, budget = candidates.record(ref), workflow.store.task_origin_state(rid)
+    with workflow.store.connect() as db:
+        count = len(workflow.store.checkpoint_rows_db(db, rid, prefix='workspace-candidate/'))
+    with frame.active():
+        assert candidates.execution_binding(ref, []) == frame.binding
+        with execution_scope(frame.binding, candidates):
+            pass
+        command = Command(argv=[sys.executable, '-c', 'raise SystemExit(0)'])
+        with pytest.raises(StateConflict, match='Readiness cannot borrow'):
+            candidates.execution_binding(ref, [command])
+        wrong = frame.binding.model_copy(update={'commands': [command.model_dump()]})
+        with pytest.raises(StateConflict, match='Readiness cannot borrow'):
+            with execution_scope(wrong, candidates):
+                pass
+        spec = CandidateSpec.model_validate(before['spec']).model_copy(update={'operation': 'forbidden/readiness-author', 'generation': 99})
+        mutations = [lambda: candidates.create(spec, before['baseline']['commit']),
+            lambda: candidates.begin_write(ref, attempt='forbidden-new-lease'),
+            lambda: candidates.begin_derivation(ref, generator='forbidden', version='1', outputs=['calc.py']),
+            lambda: candidates.retain_gate(ref, 'formal_checks', [workflow.store.get(rid, PREFIX + ref.id)['receipt']], passed=True),
+            lambda: candidates._save(ref, before), lambda: candidates.authorize_execution(ref),
+            lambda: candidates.accept(ref, {'output_protocol': 'workspace-files-v1', 'summary': 'No acceptance'})]
+        for mutation in mutations:
+            with pytest.raises(StateConflict, match='Readiness-only scope'):
+                mutation()
+        with pytest.raises(StateConflict, match='Readiness-only scope cannot dispatch'):
+            await workflow.environments._command([sys.executable, '-c', 'raise SystemExit(0)'], Path(ref.source), {}, [], [])
+        with pytest.raises(StateConflict, match='Readiness-only scope cannot dispatch a model'):
+            await workflow._invoke('verify', {}, ReviewResult, Path(ref.source), rid, 'forbidden-model')
+        with pytest.raises(StateConflict, match='Readiness-only scope cannot dispatch a model'):
+            with provider_scope():
+                pytest.fail('Provider scope must not be entered')
+    assert candidates.record(ref) == before and workflow.store.task_origin_state(rid) == budget
+    with workflow.store.connect() as db:
+        assert len(workflow.store.checkpoint_rows_db(db, rid, prefix='workspace-candidate/')) == count
+    assert len(commands) == 1
+    with pytest.raises(StateConflict, match='Failed preparation'):
+        candidates.execution_binding(ref, [])
+
+
+@pytest.mark.parametrize('damage', ['artifact', 'input_and_marker'])
+async def test_ready_output_loss_never_reselects_cache_or_unblocks_failure(tmp_path, monkeypatch, damage):
+    workflow, rid, ref, commands, _, _, value = await ready_case(tmp_path, monkeypatch)
+    key = PREFIX + ref.id
+    pointer = workflow.store.get(rid, key + '/ready')
+    if damage == 'artifact':
+        path = workflow.artifacts.root / pointer['hash'][:2] / pointer['hash']
+        path.unlink()
+    else:
+        workflow.store.invalidate(rid, [key + '/ready-input', key + '/ready'])
+        assert workflow.store.get(rid, key + '/ready-choice')
+    before = workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)
+    def no_put(*args, **kwargs):
+        pytest.fail('Lost readiness cannot re-query or recreate its observation')
+    monkeypatch.setattr(workflow.artifacts, 'put', no_put)
+    monkeypatch.setattr(workflow.environments, 'ready_candidate', no_put)
+    with pytest.raises(StateConflict):
+        await lookup_ready(workflow, ref)
+    with pytest.raises(StateConflict, match='Failed preparation'):
+        workflow.authoring.candidates.execution_binding(ref, [])
+    assert (workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)) == before
+    assert workflow.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'failed'
+    assert len(commands) == 1 and value['observation']['environment']['resolution'] == {}
+    if damage == 'artifact':
+        assert not path.exists()
+
+
+async def test_ready_registered_output_cut_resumes_known_observation_without_lookup(tmp_path, monkeypatch):
+    from auto_agents_2 import candidate_environment_prerequisite as module
+    workflow, rid, ref, commands, _, _ = await answered_case(tmp_path, monkeypatch, ready_cache=True)
+    key, put, produced = PREFIX + ref.id, workflow.artifacts.put, []
+    def registered_then_cut(value, kind):
+        result = put(value, kind)
+        if kind == 'candidate_environment_ready_lookup':
+            produced.append(result)
+            raise asyncio.CancelledError('Actual ready artifact registered before logical pointer transaction')
+        return result
+    monkeypatch.setattr(workflow.artifacts, 'put', registered_then_cut)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(produced) == 1 and workflow.store.get(rid, key + '/ready') is None
+    before = workflow.store.get(rid, key + '/ready-input')
+    source, budget = workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)
+    def no_new_record(*args, **kwargs):
+        pytest.fail('Registered readiness output must not be regenerated or reselected')
+    monkeypatch.setattr(workflow.artifacts, 'put', no_new_record)
+    monkeypatch.setattr(workflow.environments, 'ready_candidate', no_new_record)
+    observed = []
+    async def stop_finished(*args):
+        value = await lookup_ready(*args)
+        observed.append(value)
+        raise asyncio.CancelledError('Actual ready record reconciled without another lookup')
+    monkeypatch.setattr(module, 'lookup_ready', stop_finished)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert observed == [before] and workflow.store.get(rid, key + '/ready') == produced[0]
+    assert workflow.authoring.candidates.record(ref) == source and workflow.store.task_origin_state(rid) == budget
+    assert len(commands) == 1
+
+
+async def test_ready_publisher_refuses_same_content_cache_root_replacement(tmp_path, monkeypatch):
+    import shutil
+    workflow, rid, ref, commands, _, _ = await answered_case(tmp_path, monkeypatch, ready_cache=True)
+    key, put, swapped = PREFIX + ref.id, workflow.artifacts.put, []
+    def after_observed(value, kind):
+        result = put(value, kind)
+        if kind == 'candidate_environment_ready_lookup':
+            prefix = Path(value['observation']['environment']['prefix'])
+            retained = prefix.with_name(prefix.name + '-retained-observed')
+            prefix.rename(retained)
+            shutil.copytree(retained, prefix)
+            swapped.append((prefix, retained))
+        return result
+    monkeypatch.setattr(workflow.artifacts, 'put', after_observed)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(swapped) == 1 and workflow.store.get(rid, key + '/ready') is None
+    assert workflow.store.get(rid, key + '/ready-input') and workflow.store.get(rid, key + '/ready-choice')
+    assert swapped[0][0].stat().st_ino != swapped[0][1].stat().st_ino
+    assert (swapped[0][0] / 'aa2-ready.json').read_bytes() == (swapped[0][1] / 'aa2-ready.json').read_bytes()
+    def no_put(*args, **kwargs):
+        pytest.fail('Changed cache root cannot replace the original ready observation')
+    monkeypatch.setattr(workflow.artifacts, 'put', no_put)
+    with pytest.raises(StateConflict):
+        await lookup_ready(workflow, ref)
+    assert len(commands) == 1 and workflow.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'failed'
+
+
+@pytest.mark.parametrize('damage', ['source', 'gate'])
+async def test_ready_lookup_return_preserves_failed_candidate_drift_before_observation(tmp_path, monkeypatch, damage):
+    workflow, rid, ref, commands, _, _ = await answered_case(tmp_path, monkeypatch, ready_cache=True)
+    key, ready, changed = PREFIX + ref.id, workflow.environments.ready_candidate, []
+    async def at_return(*args, **kwargs):
+        value = await ready(*args, **kwargs)
+        if damage == 'source':
+            path = Path(ref.source) / 'calc.py'
+            path.write_text('USER_READY_RETURN_POSTIMAGE = 47\n')
+            changed.append(path)
+        else:
+            data = workflow.authoring.candidates.record(ref)
+            data['execution_gate'] = workflow.artifacts.put({'different': 'gate postimage'}, 'counterexample')
+            workflow.store.checkpoint(rid, workflow.authoring.candidates._key(ref.id), data)
+            changed.append(data)
+        return value
+    monkeypatch.setattr(workflow.environments, 'ready_candidate', at_return)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(run_id=rid)
+    assert len(changed) == 1
+    assert all(workflow.store.get(rid, key + '/' + name) is None for name in ('ready-input', 'ready-choice', 'ready'))
+    if damage == 'source':
+        assert changed[0].read_text() == 'USER_READY_RETURN_POSTIMAGE = 47\n'
+    else:
+        assert workflow.authoring.candidates.record(ref) == changed[0]
+    assert workflow.store.get(rid, 'candidate-environment/' + ref.id)['status'] == 'failed' and len(commands) == 1
 
 
 async def test_generic_other_yes_cannot_reserve_initial_preparation_revalidation(tmp_path, monkeypatch):

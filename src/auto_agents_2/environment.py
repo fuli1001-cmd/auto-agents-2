@@ -270,6 +270,44 @@ class EnvironmentManager:
         candidates.verify_seal(binding.candidate, binding.seal)
         return environment
 
+    def ready_observation(self, binding, profile, environment, environment_file="", requirements_file="", *, _platform=None):
+        """Read current cache facts for the exact recipe; this is not acceptance."""
+        from .candidate_workspace import CandidateWorkspace, execution_scope
+        from .environment_evidence import read
+        from .faults import StateConflict
+        candidates = CandidateWorkspace(self.store, self.resources)
+        expected = candidates.execution_binding(binding.candidate, binding.commands, mounts=binding.mounts,
+                                                 environment=binding.environment)
+        if binding != expected:
+            raise StateConflict('Ready observation lost its actual candidate execution input')
+        try:
+            with execution_scope(binding, candidates):
+                fingerprint, source_binding, _, _, _ = self._preparation_input(Path(binding.candidate.source), profile,
+                    environment_file, requirements_file, _platform=_platform)
+            prefix = environment.prefix
+            if (prefix.parent != self.root / 'environments' or prefix.absolute() != prefix.resolve()
+                    or environment.resolution or environment.candidate_source != source_binding):
+                raise StateConflict('Ready observation changed its owned prefix/source recipe')
+            before = prefix.stat(follow_symlinks=False)
+            raw = read(prefix / 'aa2-ready.json')
+            ready = json.loads(raw)
+            if (ready['fingerprint'] != fingerprint or self.installed_identity(prefix) != environment.fingerprint
+                    or not self.valid(prefix, fingerprint) or not self.valid(prefix, environment.fingerprint)
+                    or not has_installation_record(prefix)):
+                raise StateConflict('Ready observation lacks exact current input/installation evidence')
+            after = prefix.stat(follow_symlinks=False)
+            if ((before.st_dev, before.st_ino, before.st_mode) != (after.st_dev, after.st_ino, after.st_mode)
+                    or read(prefix / 'aa2-ready.json') != raw):
+                raise StateConflict('Ready observation changed during its complete read')
+            return {'version': 1, 'input_fingerprint': fingerprint,
+                'environment': {'prefix': str(prefix), 'fingerprint': environment.fingerprint,
+                    'resolution': {}, 'candidate_source': source_binding},
+                'directory_identity': [after.st_dev, after.st_ino, after.st_mode],
+                'ready_hash': digest(raw), 'ready_bytes': len(raw.encode()),
+                'installation_hash': ready['installation_hash']}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StateConflict('Ready observation evidence is missing or changed; no installer fallback') from exc
+
     async def install_browser(self, workspace, cache, scratch):
         """One project-local install. The recovery controller decides subsequent attempts."""
         from .candidate_workspace import require_execution_access
@@ -297,7 +335,7 @@ class EnvironmentManager:
         self.resources = ResourceManager(self.store, config.load().cleanup)
         self.shared = SharedCache(config)
 
-    async def ensure(self, workspace: Path, profile: str, environment_file="", requirements_file="", *, ready_only=False) -> Environment:
+    def _preparation_input(self, workspace, profile, environment_file="", requirements_file="", *, _platform=None):
         from .candidate_workspace import current_execution, require_execution_access
         require_execution_access(workspace, self.root)
         candidate = current_execution()
@@ -310,7 +348,7 @@ class EnvironmentManager:
                                              for line in inputs.requirements),
             "local_roots": inputs.local_roots, "local_inputs": inputs.local_paths,
             "source_paths": inputs.source_paths} if candidate else {})
-        fingerprint = digest({"format": 4, "platform": platform.platform(), "python": cfg.python_version,
+        fingerprint = digest({"format": 4, "platform": platform.platform() if _platform is None else _platform, "python": cfg.python_version,
                               "node": cfg.node_version, "profile": profile, "manifests": inputs.manifests,
                               "resolver_configuration": digest({k: v for k, v in os.environ.items()
                                                                   if k.startswith(("PIP_", "CONDA_"))}),
@@ -322,6 +360,12 @@ class EnvironmentManager:
                               "private_source": [str(workspace), tree_hash(workspace)] if local else None,
                               **({"candidate_source": source_binding} if local and candidate else {}),
                               **({"source_copy_version": 2} if local else {})})
+        return fingerprint, source_binding, conda_file, conda_document, inputs
+
+    async def ensure(self, workspace: Path, profile: str, environment_file="", requirements_file="", *, ready_only=False) -> Environment:
+        fingerprint, source_binding, conda_file, conda_document, inputs = self._preparation_input(
+            workspace, profile, environment_file, requirements_file)
+        local = inputs.local
         location = self.root / "environment-records" / fingerprint / "instance.json"
         run = self.store.current(unfinished=True)
         async with async_file_lock(self.root / "environment-locks" / f"{fingerprint}.lock"):
@@ -415,6 +459,8 @@ class EnvironmentManager:
             return False
 
     async def _command(self, argv, workspace, env, writes, reads=(), timeout=1800, *, conda_manifest=False, npm_resolution=False, machine=False, cache_writes=(), completion=None):
+        from .candidate_environment_prerequisite import forbid_readiness_command
+        forbid_readiness_command()
         from .candidate_workspace import require_execution_access
         require_execution_access(workspace, self.root)
         from .candidate_generator_recheck import before_command
