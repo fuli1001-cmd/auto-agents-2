@@ -145,7 +145,7 @@ class Store:
                 '/input', '/question', '/answer-input', '/answer', '/revalidation-input', '/revalidation-choice',
                 '/ready-input', '/ready-choice', '/ready', '/metadata-input', '/metadata-launch',
                 '/metadata-observation', '/metadata', '/resolution-input', '/resolution', '/completion-input', '/completion', '/task-handoff',
-                '/task-checks-input', '/task-checks', '/task-tested', '/task-review-input')):
+                '/task-checks-input', '/task-checks', '/task-tested', '/task-review-input', '/task-review-launch', '/task-review')):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:

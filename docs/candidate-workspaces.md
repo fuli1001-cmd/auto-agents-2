@@ -2198,5 +2198,27 @@ without recollection. The normalized request and normal authority schema are
 rechecked with complete source/check/budget guards inside the input transaction.
 Missing history, substituted normalization or publication-time drift refuses
 without a provider call. This input is neither a review verdict nor permission
-to retry a denied operation; reviewer dispatch and its result/acceptance handover
-remain unfinished.
+to retry a denied operation.
+
+The normal readonly implementation-review proposal now has a once-only Engine
+call boundary. Actual outgoing context/schema/access and full source, input,
+authority and budgets are rechecked after the storage await; a native Router
+semantic-input hook also checks the frozen invocation before its sandbox call.
+Only the exact operation's validated Engine invocation, authority receipt and
+actual nested transport completion/provider-result can become controlled
+postimages. Cleanup uses existing confirmation semantics; an already removed
+cleaned record is not itself missing evidence.
+
+An entered call without a complete result is not repeated. A completed Engine
+receipt interrupted before owner publication reconciles without invoking a
+reviewer, and the owner transaction can roll back and resume that same receipt.
+Completed consumption is supported on a read-only database, including original
+artifact/identity/provider/authority/dispatch/result checks. A review proposal
+still leaves the task `tested`, with no acceptance, gate or success accounting.
+
+The local proposal tests use an explicit synthetic shared adapter. Native
+post-sandbox-preparation launch proof, cold material-probe continuity and full
+installed configuration/tool/skill/provider qualification remain unproved and
+blocked. These controller tests do not issue native capability receipts or
+authorize retries of earlier denials. The normal reviewed consumer, acceptance,
+failure terminal handover and success accounting remain unfinished.

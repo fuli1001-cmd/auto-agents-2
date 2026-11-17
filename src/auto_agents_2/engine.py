@@ -1434,6 +1434,9 @@ class WorkflowEngine:
             require_design_plan_dispatch(stage, workspace, rid, key, workspace_access, context=context, schema=schema)
             from .delivery_design_reentry import require_task_inspection_dispatch
             require_task_inspection_dispatch(stage, workspace, rid, key, workspace_access, context=context, schema=schema)
+            from .candidate_preparation_review import require_dispatch as require_preparation_review_dispatch
+            require_preparation_review_dispatch(stage, workspace, rid, key, workspace_access,
+                context=context, schema=schema, boundary='engine')
             result = await self.agent.invoke(stage, context, schema, workspace, rid, key, fresh,
                 **({"access": workspace_access} if workspace_access is not None else {}))
         except ProviderError as exc:
@@ -4185,8 +4188,8 @@ class WorkflowEngine:
             if preparation_observation is not None:
                 from .candidate_preparation_task import publish_tested
                 saved = publish_tested(self, rid, task, plan, saved, environment, preparation_observation)
-                from .candidate_preparation_review import prepare as prepare_preparation_review
-                prepare_preparation_review(self, rid, task, plan, saved, environment, context)
+                from .candidate_preparation_review import review as review_preparation
+                await review_preparation(self, rid, task, plan, saved, environment, context)
             commands = self._task_commands(rid, task, work, plan)
             binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
             with execution_scope(binding, candidates), task_inspection_scope(self, rid, task, saved, base, plan):
