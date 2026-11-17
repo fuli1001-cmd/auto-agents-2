@@ -534,6 +534,8 @@ def reserve_revalidation(engine, ref):
 
 
 class ReadinessFrame:
+    mode = 'lookup'
+
     def __init__(self, engine, ref):
         self.engine, self.ref = engine, ref
         self.key = PREFIX + ref.id
@@ -562,22 +564,23 @@ class ReadinessFrame:
     def active(self):
         if _readiness_scope.get() is not None:
             raise StateConflict('Readiness scopes cannot be nested or borrowed')
-        self.guard()
+        ReadinessFrame.guard(self)
         token = _readiness_scope.set(self)
         try:
+            self.guard()
             yield self
         finally:
             _readiness_scope.reset(token)
 
     def receiver(self, candidates, ref, data):
-        self.guard()
+        ReadinessFrame.guard(self)
         if (candidates.store.root != self.engine.store.root or ref != self.ref
                 or data != self.input['candidate_record']):
             raise StateConflict('Readiness receiver differs from its exact failed candidate')
 
     def observe(self, environment):
         from .candidate_workspace import execution_scope
-        self.guard()
+        ReadinessFrame.guard(self)
         with execution_scope(self.binding, self.engine.authoring.candidates):
             _, _, conda, _, inputs = self.engine.environments._preparation_input(Path(self.ref.source),
                 self.input['profile']['name'], **self.input['selectors'], _platform=self.platform)
@@ -589,7 +592,7 @@ class ReadinessFrame:
                 raise StateConflict('Readiness lookup needs its separately bound local/generated dependency inputs')
         result = self.engine.environments.ready_observation(self.binding, self.input['profile']['name'], environment,
             **self.input['selectors'], _platform=self.platform)
-        self.guard()
+        ReadinessFrame.guard(self)
         return result
 
 
@@ -607,8 +610,20 @@ def forbid_readiness_mutation():
 
 
 def forbid_readiness_command():
-    if _readiness_scope.get() is not None:
+    frame = _readiness_scope.get()
+    if frame is not None and frame.mode != 'metadata':
         raise StateConflict('Readiness-only scope cannot dispatch installation or metadata commands')
+
+
+def readiness_command(manager, argv, workspace, env, writes, reads, options):
+    """Only the fixed metadata episode can cross this otherwise readonly scope."""
+    frame = _readiness_scope.get()
+    if frame is None:
+        return None
+    from .candidate_environment_metadata import MetadataFrame
+    if not isinstance(frame, MetadataFrame):
+        raise StateConflict('Readiness lookup cannot run a command')
+    return frame.command(manager, argv, workspace, env, writes, reads, options)
 
 
 def forbid_readiness_provider():
@@ -630,7 +645,7 @@ def _ready_check(frame, value, *, db=None):
 
 def _ready_check_value(frame, value, *, db=None):
     from .environment import Environment
-    frame.guard(db)
+    ReadinessFrame.guard(frame, db)
     if value != _ready_value(frame, value['observation']):
         raise StateConflict('Readiness observation changed its original source/reservation producer')
     raw = value['observation']['environment']

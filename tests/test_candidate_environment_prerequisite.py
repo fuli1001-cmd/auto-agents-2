@@ -39,6 +39,20 @@ async def failed_case(tmp_path, monkeypatch, *, cut=False, after_command=None, a
         from auto_agents_2.util import write_json
         original_config = workflow.config.load().model_dump(mode='json')
         cache, _, cache_calls = fake_installer(project, monkeypatch)
+        if ready_cache == 'metadata':
+            installer = cache._command
+            async def metadata_fixture(argv, *args, **kwargs):
+                result = await installer(argv, *args, **kwargs)
+                if 'create' in argv:
+                    prefix = Path(argv[argv.index('-p') + 1])
+                    # A synthetic owned interpreter, frozen by the normal ready
+                    # integrity record before admission. No live provider/cache.
+                    (prefix / 'bin/python').write_text(
+                        '#!' + sys.executable + '\nimport json\nfrom pathlib import Path\n'
+                        'print(json.dumps({"prefix":str(Path(__file__).parent.parent),'
+                        '"runtime":{"python":"3.11.18"},"packages":[{"name":"app","version":"1.0"}]}))\n')
+                return result
+            monkeypatch.setattr(cache, '_command', metadata_fixture)
         # Keep all provider/model settings intact; only this isolated fixture's
         # declared environment tool is synthetic, before any run is admitted.
         original_config['environment']['conda'] = sys.executable
@@ -310,9 +324,9 @@ async def reserved_case(tmp_path, monkeypatch, *, ready_cache=False):
     return workflow, rid, ref, commands, body, question
 
 
-async def ready_case(tmp_path, monkeypatch):
+async def ready_case(tmp_path, monkeypatch, *, ready_cache=True):
     from auto_agents_2 import candidate_environment_prerequisite as module
-    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch, ready_cache=True)
+    workflow, rid, ref, commands, body, question = await answered_case(tmp_path, monkeypatch, ready_cache=ready_cache)
     observed = []
     async def stopped(*args):
         value = await lookup_ready(*args)
@@ -323,6 +337,199 @@ async def ready_case(tmp_path, monkeypatch):
         await workflow.start(run_id=rid)
     assert len(observed) == 1
     return workflow, rid, ref, commands, body, question, observed[0]
+
+
+async def test_fixed_metadata_probe_retains_managed_raw_result_without_completing_preparation(tmp_path, monkeypatch):
+    import json
+
+    from auto_agents_2.candidate_environment_metadata import probe
+    from auto_agents_2.environment_evidence import PYTHON_METADATA
+
+    workflow, rid, ref, commands, _, _, ready = await ready_case(tmp_path, monkeypatch, ready_cache='metadata')
+    key = PREFIX + ref.id
+    before = workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)
+    environment = workflow.store.get(rid, 'candidate-environment/' + ref.id)
+    calls = []
+    spawn = workflow.environments.sandbox.spawn
+    async def actual_spawn(argv, *args, **kwargs):
+        calls.append(list(argv))
+        assert kwargs.get('_incident_launch') is not None
+        return await spawn(argv, *args, **kwargs)
+    monkeypatch.setattr(workflow.environments.sandbox, 'spawn', actual_spawn)
+    result = await probe(workflow, ref)
+    assert calls == [[ready['observation']['environment']['prefix'] + '/bin/python', '-I', '-c', PYTHON_METADATA]]
+    assert result['exit_code'] == 0 and result['cleanup_confirmed'] is True
+    assert json.loads(result['stdout']['text'])['packages'] == [{'name': 'app', 'version': '1.0'}]
+    assert result['stderr']['text'] == ''
+    assert workflow.store.get(rid, key + '/metadata-observation') == result
+    assert workflow.artifacts.json(workflow.store.get(rid, key + '/metadata')) == result
+    assert workflow.store.get(rid, 'candidate-environment/' + ref.id) == environment
+    assert (workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)) == before
+    assert len(commands) == 1
+    async def forbidden(*args, **kwargs):
+        pytest.fail('Completed metadata must not execute again')
+    monkeypatch.setattr(workflow.environments, '_command', forbidden)
+    def no_put(*args, **kwargs):
+        pytest.fail('Completed metadata must consume original registered observation')
+    monkeypatch.setattr(workflow.artifacts, 'put', no_put)
+    assert await probe(workflow, ref) == result
+    with pytest.raises(StateConflict, match='Failed preparation'):
+        workflow.authoring.candidates.execution_binding(ref, [])
+
+
+async def test_metadata_last_sandbox_preparation_await_rechecks_budget_before_native_spawn(tmp_path, monkeypatch):
+    from auto_agents_2.candidate_environment_metadata import probe
+
+    workflow, rid, ref, commands, _, _, _ = await ready_case(tmp_path, monkeypatch, ready_cache='metadata')
+    key = PREFIX + ref.id
+    sandbox_command = workflow.environments.sandbox.command
+    changed = []
+    def replace_budget(*args, **kwargs):
+        result = sandbox_command(*args, **kwargs)
+        if not changed:
+            value = workflow.store.get(rid, 'rounds/T1')
+            value['stalled'] = 47
+            workflow.store.checkpoint(rid, 'rounds/T1', value)
+            changed.append(value)
+        return result
+    monkeypatch.setattr(workflow.environments.sandbox, 'command', replace_budget)
+    async def no_native(*args, **kwargs):
+        pytest.fail('Last preparation await drift must be rejected before native creation')
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', no_native)
+    with pytest.raises(StateConflict):
+        await probe(workflow, ref)
+    assert workflow.store.get(rid, 'rounds/T1') == changed[0]
+    assert workflow.store.get(rid, key + '/metadata-input') is None
+    assert workflow.store.get(rid, key + '/metadata-launch') is None
+    assert workflow.store.get(rid, key + '/metadata-observation') is None
+    assert len(commands) == 1
+
+
+async def test_metadata_prelaunch_preparation_failure_can_retry_without_spending_launch(tmp_path, monkeypatch):
+    from auto_agents_2.candidate_environment_metadata import MetadataFrame, probe
+
+    workflow, rid, ref, commands, _, _, _ = await ready_case(tmp_path, monkeypatch, ready_cache='metadata')
+    key = PREFIX + ref.id
+    command = workflow.environments.sandbox.command
+    def failed_preparation(*args, **kwargs):
+        raise StateConflict('Known preparation failed before managed claim')
+    monkeypatch.setattr(workflow.environments.sandbox, 'command', failed_preparation)
+    with pytest.raises(StateConflict, match='Known preparation'):
+        await probe(workflow, ref)
+    assert all(workflow.store.get(rid, key + '/' + part) is None
+               for part in ('metadata-input', 'metadata-launch', 'metadata-observation', 'metadata'))
+    monkeypatch.setattr(workflow.environments.sandbox, 'command', command)
+    result = await probe(workflow, ref)
+    assert result['exit_code'] == 0 and len(commands) == 1
+    frame = MetadataFrame(workflow, ref)
+    frame.value = workflow.store.get(rid, key + '/metadata-input')
+    frame.published = True
+    with frame.active(), execution_scope(frame.binding, workflow.authoring.candidates):
+        with pytest.raises(StateConflict, match='another command'):
+            await workflow.environments._command([sys.executable, '-c', 'raise SystemExit(0)'],
+                Path(ref.source), {}, [], [], timeout=60, machine=True)
+
+
+async def test_metadata_launch_without_observation_never_repeats_command(tmp_path, monkeypatch):
+    from auto_agents_2.candidate_environment_metadata import MetadataLaunch, probe
+
+    workflow, rid, ref, commands, _, _, _ = await ready_case(tmp_path, monkeypatch, ready_cache='metadata')
+    key = PREFIX + ref.id
+    claim = MetadataLaunch.claim
+    def cut_after_claim(self, *args):
+        claim(self, *args)
+        raise asyncio.CancelledError('Actual durable launch claim, no completed result')
+    monkeypatch.setattr(MetadataLaunch, 'claim', cut_after_claim)
+    async def no_native(*args, **kwargs):
+        pytest.fail('Fixture cuts after durable claim before subprocess creation')
+    monkeypatch.setattr(asyncio, 'create_subprocess_exec', no_native)
+    with pytest.raises(asyncio.CancelledError):
+        await probe(workflow, ref)
+    assert workflow.store.get(rid, key + '/metadata-input')
+    assert workflow.store.get(rid, key + '/metadata-launch')
+    assert workflow.store.get(rid, key + '/metadata-observation') is None
+    before = workflow.store.task_origin_state(rid), workflow.authoring.candidates.record(ref)
+    async def no_command(*args, **kwargs):
+        pytest.fail('An unobserved launch cannot spend another command')
+    monkeypatch.setattr(workflow.environments, '_command', no_command)
+    with pytest.raises(StateConflict, match='no complete original result'):
+        await probe(workflow, ref)
+    assert (workflow.store.task_origin_state(rid), workflow.authoring.candidates.record(ref)) == before
+    assert len(commands) == 1
+
+
+async def test_metadata_record_interruption_reuses_cleaned_result_without_command_or_put(tmp_path, monkeypatch):
+    from auto_agents_2.candidate_environment_metadata import probe
+
+    workflow, rid, ref, commands, _, _, _ = await ready_case(tmp_path, monkeypatch, ready_cache='metadata')
+    key = PREFIX + ref.id
+    put, outputs = workflow.artifacts.put, []
+    def after_registered(body, kind):
+        value = put(body, kind)
+        if kind == 'candidate_environment_metadata':
+            outputs.append(deepcopy(body))
+            raise asyncio.CancelledError('Actual raw artifact registered before metadata pointer')
+        return value
+    monkeypatch.setattr(workflow.artifacts, 'put', after_registered)
+    with pytest.raises(asyncio.CancelledError):
+        await probe(workflow, ref)
+    assert workflow.store.get(rid, key + '/metadata-observation') == outputs[0]
+    assert workflow.store.get(rid, key + '/metadata') is None
+    async def no_command(*args, **kwargs):
+        pytest.fail('Known cleaned metadata cannot execute again')
+    def no_put(*args, **kwargs):
+        pytest.fail('Registered metadata must only be consumed')
+    monkeypatch.setattr(workflow.environments, '_command', no_command)
+    monkeypatch.setattr(workflow.artifacts, 'put', no_put)
+    assert await probe(workflow, ref) == outputs[0]
+    assert await probe(workflow, ref) == outputs[0]
+    assert len(commands) == 1
+
+
+@pytest.mark.parametrize('damage', ['artifact', 'observation'])
+async def test_completed_metadata_proof_loss_refuses_without_command_or_rearchive(tmp_path, monkeypatch, damage):
+    from auto_agents_2.candidate_environment_metadata import probe
+
+    workflow, rid, ref, commands, _, _, _ = await ready_case(tmp_path, monkeypatch, ready_cache='metadata')
+    key = PREFIX + ref.id
+    await probe(workflow, ref)
+    pointer = workflow.store.get(rid, key + '/metadata')
+    if damage == 'artifact':
+        (workflow.artifacts.root / pointer['hash'][:2] / pointer['hash']).unlink()
+    else:
+        workflow.store.invalidate(rid, [key + '/metadata-observation'])
+    async def no_command(*args, **kwargs):
+        pytest.fail('Lost completed result cannot justify another command')
+    def no_put(*args, **kwargs):
+        pytest.fail('Lost completed result cannot be repaired by rearchiving')
+    monkeypatch.setattr(workflow.environments, '_command', no_command)
+    monkeypatch.setattr(workflow.artifacts, 'put', no_put)
+    with pytest.raises(StateConflict):
+        await probe(workflow, ref)
+    assert workflow.store.get(rid, key + '/metadata') == pointer
+    assert len(commands) == 1
+
+
+async def test_metadata_result_survives_return_boundary_source_drift_without_completion(tmp_path, monkeypatch):
+    from auto_agents_2.candidate_environment_metadata import probe
+
+    workflow, rid, ref, commands, _, _, _ = await ready_case(tmp_path, monkeypatch, ready_cache='metadata')
+    key = PREFIX + ref.id
+    command = workflow.environments._command
+    changed = Path(ref.source) / 'user-postimage.txt'
+    async def after_result(*args, **kwargs):
+        result = await command(*args, **kwargs)
+        changed.write_text('Concurrent user bytes must survive\n')
+        return result
+    monkeypatch.setattr(workflow.environments, '_command', after_result)
+    with pytest.raises(StateConflict):
+        await probe(workflow, ref)
+    result = workflow.store.get(rid, key + '/metadata-observation')
+    assert result['exit_code'] == 0 and result['cleanup_confirmed']
+    assert result['stdout']['text']
+    assert workflow.store.get(rid, key + '/metadata') is None
+    assert changed.read_text() == 'Concurrent user bytes must survive\n'
+    assert len(commands) == 1
 
 
 async def test_readiness_scope_cannot_borrow_commands_mutations_or_model_dispatch(tmp_path, monkeypatch):

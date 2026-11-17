@@ -466,6 +466,12 @@ class EnvironmentManager:
         from .candidate_generator_recheck import before_command
         before_command(self.store, argv, workspace, env=env)
         options = {"cache_writes": list(cache_writes)} if cache_writes else {}
+        from .candidate_environment_prerequisite import readiness_command
+        metadata_launch = readiness_command(self, argv, workspace, env, writes, reads,
+            {'timeout': timeout, 'machine': machine, 'conda_manifest': conda_manifest,
+             'npm_resolution': npm_resolution, 'cache_writes': list(cache_writes)})
+        if metadata_launch is not None:
+            options['_incident_launch'] = metadata_launch
         logs = []
         secrets = [v for k, v in env.items() if SECRET.search(k)] + sensitive_values(workspace, self.config.load().sensitive_paths)
         artifacts = ArtifactStore(self.root)
@@ -487,6 +493,7 @@ class EnvironmentManager:
             raise EnvironmentCommandError("Environment command could not start", evidence=command_failure(
                 argv, workspace, outcome="start_failed", capture_status="not_started", secrets=secrets)) from exc
         observed_failure = None
+        stdout = stderr = None
         try:
             async with asyncio.timeout(timeout):
                 if machine:
@@ -536,6 +543,8 @@ class EnvironmentManager:
                 capture_status="incomplete", logs=logs, secrets=secrets)) from exc
         finally:
             await self.sandbox.stop(process)
+            if metadata_launch is not None:
+                metadata_launch.observe(process, stdout, stderr, secrets)
             if observed_failure is not None and process.cleanup_confirmed:
                 # Controller-only handoff, separate from the public v2 failure
                 # wire. A caller may durably bind it to its own preparation

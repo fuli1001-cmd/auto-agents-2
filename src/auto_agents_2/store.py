@@ -143,7 +143,8 @@ class Store:
         _transaction(db, write=True)
         if key.startswith('candidate-environment-prerequisite/') and key.endswith((
                 '/input', '/question', '/answer-input', '/answer', '/revalidation-input', '/revalidation-choice',
-                '/ready-input', '/ready-choice', '/ready')):
+                '/ready-input', '/ready-choice', '/ready', '/metadata-input', '/metadata-launch',
+                '/metadata-observation', '/metadata')):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
             if previous is not None and previous != value:

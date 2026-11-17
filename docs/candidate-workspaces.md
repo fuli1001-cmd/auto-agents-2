@@ -2086,8 +2086,8 @@ missing or changed input/evidence refuses before installer preparation or prefix
 replacement. Root identity and requested recipe are rechecked at return, and
 normal default ensure behavior is unchanged. These cache-contract tests use
 declared deterministic installation records, not native-provider qualification.
-Failed-candidate access, a fixed metadata probe and final revalidation completion
-still require their own reservation-bound consumers.
+Failed-candidate access and a fixed metadata probe have reservation-bound
+consumers described below; final revalidation completion remains unconnected.
 
 Failed-candidate readiness now runs in a narrow scope bound to the consumed
 answer and exact reservation. It accepts only the original empty preparation
@@ -2103,3 +2103,20 @@ without selecting another cache. Proof loss or cache/source/gate drift refuses
 while preserving the replacement and old failure. A ready observation leaves the
 candidate/environment failed and formal execution blocked. It is not a metadata
 probe result, environment completion or native-provider qualification.
+
+The metadata consumer can run only the existing fixed isolated Python metadata
+program against that exact ready prefix and original failed candidate. Its only
+write destination is its owned temporary scratch directory. After sandbox
+preparation, the managed launch claim atomically freezes the command input and
+one launch record while rechecking source, ready cache, consent and all controls.
+A preparation failure before that claim spends no launch. A launch without a
+complete result cannot be repeated automatically.
+
+After managed cleanup, stdout/stderr are retained before parsing or checking
+return-time source changes: scrubbed text, original byte hashes/sizes, exact
+launch, actual exit code and cleanup record identity. Registered-artifact
+interruption reconciles read-only; evidence loss refuses without re-execution or
+rearchiving. These observations leave the old failure, writer and cumulative
+rounds intact and do not complete the environment or authorize formal checks.
+The local tests use a frozen synthetic interpreter and installation records;
+they do not qualify native providers or an actual Conda installation.
