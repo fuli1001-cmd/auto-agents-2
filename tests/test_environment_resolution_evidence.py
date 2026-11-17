@@ -79,6 +79,20 @@ async def test_complete_resolution_is_bound_and_reusable_without_installing(tmp_
     assert not (manager.root / 'environment-records').exists()
 
 
+async def test_resolution_document_reuses_normal_capture_facts_without_command_or_artifact_write(tmp_path, installed, monkeypatch):
+    from auto_agents_2.environment_evidence import resolution_document
+
+    manager, env, snapshot, calls = installed
+    captured = await manager.with_resolution(tmp_path, env)
+    original = ArtifactStore(manager.root).json(captured.resolution)
+    def forbidden(*args, **kwargs):
+        pytest.fail('Readonly fact reconstruction must not execute or publish')
+    monkeypatch.setattr(manager, '_command', forbidden)
+    monkeypatch.setattr(ArtifactStore, 'put', forbidden)
+    assert resolution_document(manager, tmp_path, env, json.dumps(snapshot)) == original
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize('damage', ['pip', 'conda', 'ready_hash', 'metadata', 'missing_metadata', 'link', 'identity'])
 async def test_missing_or_inconsistent_evidence_never_publishes_success(tmp_path, installed, damage):
     manager, env, _, _ = installed

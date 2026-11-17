@@ -40,8 +40,7 @@ def read(path):
     return read_regular(path, MAX_RECORD_BYTES).decode("utf-8")
 
 
-async def capture_resolution(manager, workspace, environment, *, completion=None, observation=None, result_observation=None):
-    """Capture facts from an existing ready environment; never resolve or install."""
+def _resolution_inputs(manager, environment):
     prefix = environment.prefix
     try:
         ready = json.loads(read(prefix / "aa2-ready.json"))
@@ -63,13 +62,16 @@ async def capture_resolution(manager, workspace, environment, *, completion=None
             conda_packages.append(package)
         if not conda_packages:
             raise ValueError("Conda package metadata unavailable")
-        with manager.resources.temporary("environment-evidence") as scratch:
-            env = environment.variables(scratch)
-            raw = await manager._command([str(prefix / "bin/python"), "-I", "-c", PYTHON_METADATA],
-                workspace, env, [scratch], [prefix], timeout=60, machine=True,
-                **({"completion": completion} if completion is not None else {}))
-        if observation is not None:
-            observation(raw, completion)
+        return ready, pip, conda, conda_packages
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise AA2Error("Environment resolution evidence unavailable or inconsistent; preserve the installed environment") from exc
+
+
+def resolution_document(manager, workspace, environment, raw):
+    """Read and validate existing facts without command, artifact or checkpoint writes."""
+    prefix = environment.prefix
+    try:
+        ready, pip, conda, conda_packages = _resolution_inputs(manager, environment)
         python = json.loads(raw)
         if not isinstance(python, dict) or python.pop("prefix", None) != str(prefix):
             raise ValueError("Metadata interpreter identity mismatch")
@@ -104,7 +106,7 @@ async def capture_resolution(manager, workspace, environment, *, completion=None
     if manager.config.load().shared_cache.enabled:
         facts["shared_browsers"] = manager.shared.facts(workspace)
     sanitized = public(facts)
-    result = ArtifactStore(manager.root).put({"version": 1,
+    return {"version": 1,
         "environment_hash": environment.fingerprint, "input_fingerprint": ready["fingerprint"],
         "resolution_hash": digest([pip, conda]), "pip_hash": digest(pip), "conda_hash": digest(conda),
         "redacted": sanitized != facts or installation.get("redacted", False),
@@ -113,7 +115,23 @@ async def capture_resolution(manager, workspace, environment, *, completion=None
             "root requirements and constraints are declared in the workspace manifests. "
             "Hashes identify the original private locks; exposed bodies are credential-scrubbed. "
             "These facts are not a compatibility approval.",
-        **sanitized}, "environment_resolution")
+        **sanitized}
+
+
+async def capture_resolution(manager, workspace, environment, *, completion=None, observation=None, result_observation=None):
+    """Capture facts from an existing ready environment; never resolve or install."""
+    try:
+        _resolution_inputs(manager, environment)
+        with manager.resources.temporary("environment-evidence") as scratch:
+            raw = await manager._command([str(environment.prefix / "bin/python"), "-I", "-c", PYTHON_METADATA],
+                workspace, environment.variables(scratch), [scratch], [environment.prefix], timeout=60, machine=True,
+                **({"completion": completion} if completion is not None else {}))
+        if observation is not None:
+            observation(raw, completion)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise AA2Error("Environment resolution evidence unavailable or inconsistent; preserve the installed environment") from exc
+    result = ArtifactStore(manager.root).put(resolution_document(manager, workspace, environment, raw),
+                                             "environment_resolution")
     if result_observation is not None:
         result_observation(result)
     return result

@@ -39,7 +39,7 @@ async def failed_case(tmp_path, monkeypatch, *, cut=False, after_command=None, a
         from auto_agents_2.util import write_json
         original_config = workflow.config.load().model_dump(mode='json')
         cache, _, cache_calls = fake_installer(project, monkeypatch)
-        if ready_cache == 'metadata':
+        if ready_cache in {'metadata', 'resolution'}:
             installer = cache._command
             async def metadata_fixture(argv, *args, **kwargs):
                 result = await installer(argv, *args, **kwargs)
@@ -51,6 +51,19 @@ async def failed_case(tmp_path, monkeypatch, *, cut=False, after_command=None, a
                         '#!' + sys.executable + '\nimport json\nfrom pathlib import Path\n'
                         'print(json.dumps({"prefix":str(Path(__file__).parent.parent),'
                         '"runtime":{"python":"3.11.18"},"packages":[{"name":"app","version":"1.0"}]}))\n')
+                    if ready_cache == 'resolution':
+                        from test_installation_provenance import report
+                        markers = report()['environment']
+                        payload = {'runtime': {'python': markers['python_full_version'],
+                            'platform': markers['sys_platform'], 'machine': markers['platform_machine']},
+                            'packages': [{'name': 'app', 'version': '1.0', 'requires_python': '',
+                                          'requires_dist': ['leaf>=2'], 'provides_extra': []}]}
+                        (prefix / 'bin/python').write_text('#!' + sys.executable
+                            + '\nimport json\nfrom pathlib import Path\n'
+                            + 'value=' + repr(payload) + '\n'
+                            + 'value["prefix"]=str(Path(__file__).parent.parent)\nprint(json.dumps(value))\n')
+                        write_json(prefix / 'conda-meta/python.json', {'name': 'python',
+                            'version': markers['python_full_version'], 'build': 'fixture-0', 'depends': [], 'constrains': []})
                 return result
             monkeypatch.setattr(cache, '_command', metadata_fixture)
         # Keep all provider/model settings intact; only this isolated fixture's
@@ -529,6 +542,35 @@ async def test_metadata_result_survives_return_boundary_source_drift_without_com
     assert result['stdout']['text']
     assert workflow.store.get(rid, key + '/metadata') is None
     assert changed.read_text() == 'Concurrent user bytes must survive\n'
+    assert len(commands) == 1
+
+
+async def test_failed_preparation_resolution_uses_original_metadata_without_second_query(tmp_path, monkeypatch):
+    from auto_agents_2.candidate_environment_metadata import probe, resolve
+
+    workflow, rid, ref, commands, _, _, ready = await ready_case(tmp_path, monkeypatch, ready_cache='resolution')
+    key = PREFIX + ref.id
+    raw = await probe(workflow, ref)
+    before = workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)
+    environment = workflow.store.get(rid, 'candidate-environment/' + ref.id)
+    async def no_command(*args, **kwargs):
+        pytest.fail('Resolution must only consume the original cleaned metadata')
+    monkeypatch.setattr(workflow.environments, '_command', no_command)
+    pointer = await resolve(workflow, ref)
+    facts = workflow.artifacts.json(pointer)
+    assert pointer['kind'] == 'environment_resolution'
+    assert facts['environment_hash'] == ready['observation']['environment']['fingerprint']
+    assert facts['installation']['status'] == 'recorded'
+    assert facts['python']['packages'][0]['name'] == 'app'
+    assert facts['conda_packages'][0]['build'] == 'fixture-0'
+    assert workflow.store.get(rid, key + '/resolution') == pointer
+    assert workflow.store.get(rid, key + '/metadata-observation') == raw
+    def no_put(*args, **kwargs):
+        pytest.fail('Completed resolution must be consumed read-only')
+    monkeypatch.setattr(workflow.artifacts, 'put', no_put)
+    assert await resolve(workflow, ref) == pointer
+    assert workflow.store.get(rid, 'candidate-environment/' + ref.id) == environment
+    assert (workflow.authoring.candidates.record(ref), workflow.store.task_origin_state(rid)) == before
     assert len(commands) == 1
 
 

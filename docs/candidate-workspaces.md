@@ -2120,3 +2120,14 @@ rearchiving. These observations leave the old failure, writer and cumulative
 rounds intact and do not complete the environment or authorize formal checks.
 The local tests use a frozen synthetic interpreter and installation records;
 they do not qualify native providers or an actual Conda installation.
+
+The cleaned metadata result can now feed the ordinary resolution fact builder
+without a second command. That shared builder performs only reads and retains
+normal complete lock, runtime, distribution, Conda and installation-provenance
+validation and redaction. The original query producers and complete facts are
+frozen independently; first publication, final CAS and cached consumption compare
+them with the actual original raw result and still-verified prefix. Registered
+record interruption reconciles read-only. Missing evidence, changed controls or
+incomplete metadata refuses without querying or reinstalling. This resolution
+artifact still leaves the original environment failure and candidate gates in
+place; the normal completion handover is a separate unfinished step.
