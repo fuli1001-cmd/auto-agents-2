@@ -537,16 +537,48 @@ async def test_cancellation_during_started_handshake_joins_monitor_and_superviso
 
 
 async def test_resuming_delivery_repair_does_not_complete_recheck_with_old_feedback(tmp_path):
+    from authority_review_fixtures import seed_original
+
+    from auto_agents_2.models import Change, ImplementationResult
+    from auto_agents_2.workspace import git, tree_hash
+
     workflow = engine(tmp_path, CodingAgent())
+    (tmp_path / 'existing.py').write_text('value = 0\n')
+    base = workflow.workspaces.checkpoint(tmp_path, 'refs/aa2/fixture/base', 'Historical delivery input')
     rid = workflow.store.admit('fixture', {})['id']
+    seed_original(workflow, rid)
     feedback = {'checks': [CheckResult(argv=['pytest'], cwd='.', exit_code=1, duration=0, output='',
-        source_hash='s', environment_hash='e', failure_reasons=['test_report_missing']).model_dump()]}
+        source_hash=tree_hash(tmp_path), environment_hash=digest('test-environment'),
+        failure_reasons=['test_report_missing']).model_dump()]}
+    # The old JSON handler consumes only genuine historical inputs. Keep an
+    # unaccepted proposal here; the normal controller must select inspection
+    # before applying it, rather than dispatching a new legacy author.
+    scopes = ['part.py']
+    feedback_identity = digest([feedback, scopes])
+    original = {'identity': digest(['fixed', feedback_identity]), 'trigger': 'fixed',
+        'feedback_identity': feedback_identity, 'feedback': feedback, 'scopes': scopes,
+        'base_source': tree_hash(tmp_path), 'base_head': base, 'round': 1,
+        'rejection': {}, 'recovery_permit': None,
+        'proposal': ImplementationResult(summary='Unaccepted historical proposal',
+            changes=[Change(path='part.py', content='value = 1\n')]).model_dump()}
+    assert workflow.store.get(rid, 'skills/policy') is None
+    workflow.store.checkpoints(rid, {'candidate/delivery-repair': original, 'rounds/delivery': {'round': 1}})
     await workflow._delivery_repair(rid, tmp_path, feedback, ['part.py'], observation='fixed')
     workflow.recovery.start_delivery_recheck(rid, tmp_path)
     key = workflow.store.get(rid, 'recovery/delivery-recheck-active')
+    reservation = workflow.store.get(rid, key)
+    permit = workflow.store.get(rid, reservation['permit']) if reservation.get('permit') else None
+    assert reservation['phase'] == 'started' and not (tmp_path / 'part.py').exists()
     with pytest.raises(AA2Error, match='Interrupted'):
         await workflow._delivery_repair(rid, tmp_path, feedback, ['part.py'], observation='fixed')
-    assert workflow.store.get(rid, key)['phase'] == 'started'
+    assert workflow.store.get(rid, key) == reservation
+    assert workflow.store.get(rid, 'candidate/delivery-repair') == original
+    assert workflow.store.get(rid, 'rounds/delivery') == {'round': 1}
+    if reservation.get('permit'):
+        assert workflow.store.get(rid, reservation['permit']) == permit
+    assert not any(stage == 'implement' for stage, _ in workflow.agent.calls)
+    assert not (tmp_path / 'part.py').exists() and git(tmp_path, 'rev-parse', 'HEAD') == base
+    assert (tmp_path / 'existing.py').read_text() == 'value = 0\n'
 
 
 async def test_persisted_provider_result_waits_for_cleanup_and_is_reused_without_another_call(tmp_path, monkeypatch):
