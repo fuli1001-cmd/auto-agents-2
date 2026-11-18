@@ -516,3 +516,49 @@ def reserve_author(engine, rid, task, base, plan, saved, context):
         engine.store._put(db, rid, frozen['source']['owner'], {
             **frozen['previous_owner'], 'phase': 'initial_author_reserved', 'handoff': key})
     return updated
+
+
+def reserve_writer(candidates, ref, *, attempt):
+    """Issue one exact lease; this primitive does not authorize a model call."""
+    from .candidate_workspace import WorkspaceAccess
+    from .util import identifier
+    store = candidates.store
+    association = store.get(ref.run, 'candidate-initial-repair-candidate/' + ref.id)
+    if not association or association.get('candidate') != ref.model_dump():
+        raise StateConflict('Initial resolver writer lost its immutable candidate association')
+    materialization = store.get(ref.run, association['owner'])
+    initialization = association['initialization']
+    author_key = 'candidate-initial-repair-author/' + initialization['hash']
+    record = store.get(ref.run, author_key)
+    if not record or record.get('candidate') != ref.model_dump() or record.get('materialization') != materialization:
+        raise StateConflict('Initial resolver writer requires the single originally reserved candidate')
+    key = 'candidate-initial-repair-writer/' + ref.id
+    candidates.verify_seal(ref, ref.seal)
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        binding = record['inputs']['source']
+        owner = store.checkpoint_get_db(db, ref.run, binding['owner'])
+        current = require_author_owner(store, db, ref.run, binding, owner)
+        data = store.checkpoint_get_db(db, ref.run, candidates._key(ref.id))
+        if (current != record or data != record['candidate_record'] or data.get('status') != 'PREPARED'
+                or data.get('writer') or attempt != record['authoring']['attempt']
+                or store.checkpoint_get_db(db, ref.run, record['authoring_key']) != record['authoring']
+                or store.checkpoint_get_db(db, ref.run, key) is not None):
+            raise StateConflict('Initial resolver writer lease inputs changed before reservation')
+        candidates.verify_seal(ref, ref.seal)
+        if (require_author_owner(store, db, ref.run, binding, owner) != record
+                or store.checkpoint_get_db(db, ref.run, record['authoring_key']) != record['authoring']
+                or store.checkpoint_get_db(db, ref.run, candidates._key(ref.id)) != data):
+            raise StateConflict('Initial resolver writer input changed during final source validation')
+        lease = identifier('writer')
+        access = WorkspaceAccess(mode='candidate_write', purpose='task_repair', candidate=ref,
+            lease=lease, input_seal=ref.seal)
+        updated = {**data, 'status': 'WRITING', 'writer': {'lease': lease, 'attempt': attempt,
+            'status': 'reserved', 'initial_repair_reservation': key}}
+        reservation = {'version': 1, 'phase': 'lease_reserved', 'author': author_key,
+            'candidate': ref.model_dump(), 'before': data, 'candidate_record': updated,
+            'attempt': attempt, 'lease': lease, 'access': access.model_dump(),
+            'authoring_key': record['authoring_key'], 'authoring': record['authoring']}
+        store._put(db, ref.run, candidates._key(ref.id), updated)
+        store._put(db, ref.run, key, reservation)
+    return access

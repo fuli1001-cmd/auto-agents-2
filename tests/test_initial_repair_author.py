@@ -161,3 +161,29 @@ async def test_shared_authoring_service_selects_reserved_candidate_and_never_cre
     assert not seen
     assert workflow.store.get(rid, record['authoring_key']) == record['authoring']
     assert workflow.store.get(rid, 'rounds/T1')['round'] == 2
+
+
+@pytest.mark.parametrize('field', ['attempt', 'request', 'candidate'])
+async def test_reserved_shared_journal_replacement_cannot_reopen_or_refresh_author(tmp_path, monkeypatch, field):
+    workflow, rid, plan, base, saved = await dispatched(tmp_path, monkeypatch)
+    updated = reserve_author(workflow, rid, plan.tasks[0], base, plan, saved, {'specification': {}})
+    record = workflow.store.get(rid, updated['initial_resolution_repair'])
+    journal = {**record['authoring']}
+    if field == 'candidate':
+        journal[field] = saved['candidate']
+    else:
+        journal[field] = 'Preserve a replacement prepared journal'
+    workflow.store.checkpoint(rid, record['authoring_key'], journal)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('A replacement author journal cannot allocate, regenerate or dispatch')
+    monkeypatch.setattr(workflow.authoring.candidates, 'create', forbidden)
+    monkeypatch.setattr(workflow.artifacts, 'put', forbidden)
+    monkeypatch.setattr(workflow.authoring.candidates.artifacts, 'put', forbidden)
+    monkeypatch.setattr(workflow.authoring, 'generate', forbidden)
+    for _ in range(2):
+        with pytest.raises(StateConflict, match='authoring producer'):
+            reserve_author(workflow, rid, plan.tasks[0], base, plan, updated, {'specification': {}})
+    assert workflow.store.get(rid, record['authoring_key']) == journal
+    assert workflow.store.get(rid, 'develop/task/T1') == updated
+    assert workflow.store.get(rid, 'rounds/T1')['round'] == 2

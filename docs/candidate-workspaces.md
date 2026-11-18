@@ -82,6 +82,13 @@ from current budgets. This helper is not yet the normal author entry and issues
 no lease. Native dispatch, new-source environment/checks/review and terminal
 publication still require their own completed integration.
 
+The isolated initial-resolver lease primitive now validates the original
+candidate, attempt, prepared shared-authoring journal, unused permit and complete
+owner inputs in its actual transaction. It publishes WRITING and one lease receipt
+atomically, and rolls both back on interruption. This primitive remains separate
+from generic begin_write and provider dispatch; its controlled writer afterimage
+and dispatch lifecycle are not yet integrated.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current
