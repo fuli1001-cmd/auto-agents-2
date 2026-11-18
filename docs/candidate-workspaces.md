@@ -86,8 +86,13 @@ The isolated initial-resolver lease primitive now validates the original
 candidate, attempt, prepared shared-authoring journal, unused permit and complete
 owner inputs in its actual transaction. It publishes WRITING and one lease receipt
 atomically, and rolls both back on interruption. This primitive remains separate
-from generic begin_write and provider dispatch; its controlled writer afterimage
-and dispatch lifecycle are not yet integrated.
+from generic begin_write. Its exact lease and canonical dispatched-journal
+afterimages are now readable under the original owner. A single logical-call
+reservation binds the original operation and rechecks semantic request/schema;
+the actual Engine entry/cache/last-await and Router final preparation hooks
+consume that scope. These tests include no-edit synthetic responses and zero
+native spawn observations. They do not qualify a provider or complete normal
+author writing/cleanup/sealing, environment, verification or terminal acceptance.
 
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted

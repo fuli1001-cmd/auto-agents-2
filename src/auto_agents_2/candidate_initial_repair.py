@@ -3,6 +3,7 @@
 This input receipt grants no writer, installation retry, gate or acceptance.
 """
 import os
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
@@ -20,6 +21,7 @@ PREFIX = 'candidate-initial-repair-input/'
 KIND = 'failed_initial_resolution_repair_input'
 ANCHOR = 'initial_resolution_repair_input'
 _creation = ContextVar('initial_resolution_repair_creation', default=None)
+_dispatch = ContextVar('initial_resolution_repair_dispatch', default=None)
 
 
 def inputs(engine, rid, task, base, plan, saved, *, db=None):
@@ -380,10 +382,40 @@ def _require_author_owner(store, db, rid, binding, owner):
     frozen = record['inputs']
     def get(name):
         return store._submitted_answers(db, rid) if name == 'authority/submitted-answers' else store.checkpoint_get_db(db, rid, name)
+    raw_get = get
+    ref = CandidateRef.model_validate(record['candidate'])
+    writer_key = 'candidate-initial-repair-writer/' + ref.id
+    writer = raw_get(writer_key)
+    if writer is not None:
+        from .candidate_workspace import WorkspaceAccess
+        access = WorkspaceAccess.model_validate(writer.get('access'))
+        expected_candidate = {**record['candidate_record'], 'status': 'WRITING', 'writer': {
+            'lease': access.lease, 'attempt': record['authoring']['attempt'], 'status': 'reserved',
+            'initial_repair_reservation': writer_key}}
+        expected_writer = {'version': 1, 'phase': writer.get('phase'), 'author': key,
+            'candidate': ref.model_dump(), 'before': record['candidate_record'],
+            'candidate_record': expected_candidate, 'attempt': record['authoring']['attempt'],
+            'lease': access.lease, 'access': access.model_dump(), 'authoring_key': record['authoring_key'],
+            'authoring': record['authoring']}
+        operation = record['spec']['operation'] + '/workspace/' + str(record['spec']['generation'])
+        if writer.get('phase') == 'call_reserved':
+            expected_writer['operation'] = operation
+        dispatched = {**record['authoring'], 'status': 'dispatched', 'access': access.model_dump()}
+        if (writer.get('phase') not in {'lease_reserved', 'call_reserved'} or writer != expected_writer
+                or access.candidate != ref or access.mode != 'candidate_write'
+                or access.purpose != 'task_repair' or access.input_seal != ref.seal or not access.lease
+                or raw_get('workspace-candidate/' + ref.id) != expected_candidate
+                or raw_get(record['authoring_key']) not in (record['authoring'], dispatched)):
+            raise StateConflict('Initial resolver writer lost its exact controlled lease afterimage')
+        def get(name):
+            if name == 'workspace-candidate/' + ref.id:
+                return record['candidate_record']
+            if name == record['authoring_key']:
+                return record['authoring']
+            return raw_get(name)
     origins = {'origins': get('task_origins') or {}, 'budgets': {
         name.removeprefix('rounds/'): value for name, value in store.checkpoint_rows_db(db, rid, prefix='rounds/')
         if name != 'rounds/delivery'}}
-    ref = CandidateRef.model_validate(record['candidate'])
     origin = record['spec']['origin']
     budget_before = frozen['origin_state']['budgets'][origin]
     budget_after = {**budget_before, 'round': budget_before['round'] + 1}
@@ -562,3 +594,92 @@ def reserve_writer(candidates, ref, *, attempt):
         store._put(db, ref.run, candidates._key(ref.id), updated)
         store._put(db, ref.run, key, reservation)
     return access
+
+
+def reserve_author_call(candidates, access, operation):
+    """One logical call reservation, not permission to launch an unqualified CLI."""
+    ref, store = access.candidate, candidates.store
+    if ref is None:
+        raise StateConflict('Initial resolver call lost its actual candidate')
+    key = 'candidate-initial-repair-writer/' + ref.id
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        writer = store.checkpoint_get_db(db, ref.run, key)
+        if not writer or writer.get('phase') != 'lease_reserved' or writer.get('access') != access.model_dump():
+            raise StateConflict('Initial resolver author call already reserved or lost its lease; do not repeat it')
+        record = store.checkpoint_get_db(db, ref.run, writer['author'])
+        binding = record['inputs']['source']
+        owner = store.checkpoint_get_db(db, ref.run, binding['owner'])
+        require_author_owner(store, db, ref.run, binding, owner)
+        expected = record['spec']['operation'] + '/workspace/' + str(record['spec']['generation'])
+        dispatched = {**record['authoring'], 'status': 'dispatched', 'access': access.model_dump()}
+        if operation != expected or store.checkpoint_get_db(db, ref.run, record['authoring_key']) != dispatched:
+            raise StateConflict('Initial resolver call differs from its actual dispatched source/request producer')
+        candidates.verify_seal(ref, access.input_seal)
+        require_author_owner(store, db, ref.run, binding, owner)
+        store._put(db, ref.run, key, {**writer, 'phase': 'call_reserved', 'operation': operation})
+
+
+def require_author_call(candidates, access, operation):
+    ref = access.candidate
+    if ref is None:
+        raise StateConflict('Initial resolver call has no source binding')
+    store = candidates.store
+    with store.connect() as db:
+        db.execute('BEGIN')
+        writer = store.checkpoint_get_db(db, ref.run, 'candidate-initial-repair-writer/' + ref.id)
+        if (not writer or writer.get('phase') != 'call_reserved' or writer.get('operation') != operation
+                or writer.get('access') != access.model_dump()):
+            raise StateConflict('Initial resolver call lost its single reserved operation/access')
+        record = store.checkpoint_get_db(db, ref.run, writer['author'])
+        binding = record['inputs']['source']
+        require_author_owner(store, db, ref.run, binding, store.checkpoint_get_db(db, ref.run, binding['owner']))
+
+
+def validate_author_dispatch(engine, stage, context, schema, work, rid, operation, access):
+    """Validate actual semantic inputs; this does not qualify native capabilities."""
+    from .authoring import AUTHOR_SCHEMAS
+    ref = access.candidate if access is not None else None
+    if ref is None or ref.run != rid or Path(ref.source) != Path(work):
+        raise StateConflict('Initial resolver dispatch lost its exact candidate cwd/run')
+    require_author_call(engine.authoring.candidates, access, operation)
+    writer = engine.store.get(rid, 'candidate-initial-repair-writer/' + ref.id)
+    record = engine.store.get(rid, writer['author'])
+    spec = record['spec']
+    response = AUTHOR_SCHEMAS.get((spec['stage'], spec['purpose']))
+    if stage != spec['stage'] or response is None:
+        raise StateConflict('Initial resolver dispatch changed its registered stage/purpose')
+    expected_context, expected_schema = engine._prepare_invocation_context(stage, record['authoring']['context'],
+        response, Path(ref.source), rid, operation, access)
+    if context != expected_context or schema.model_json_schema() != expected_schema.model_json_schema():
+        raise StateConflict('Initial resolver dispatch changed its actual outgoing request/schema')
+    require_author_call(engine.authoring.candidates, access, operation)
+
+
+@contextmanager
+def dispatch_scope(engine, access, operation):
+    require_author_call(engine.authoring.candidates, access, operation)
+    token = _dispatch.set((engine, access, operation))
+    try:
+        yield
+    finally:
+        _dispatch.reset(token)
+
+
+def require_dispatch(store, stage, context, schema, work, rid, operation, access):
+    if access is None or access.mode != 'candidate_write':
+        return
+    ref = access.candidate if access is not None else None
+    if ref is None:
+        return
+    registered = store.get(ref.run, 'candidate-initial-repair-candidate/' + ref.id)
+    if registered is None:
+        # The immutable baseline also protects a lost mutable association.
+        from .artifacts import ArtifactStore
+        if not ArtifactStore(store.root).json(ref.baseline).get('contracts', {}).get(ANCHOR):
+            return
+    selected = _dispatch.get()
+    if selected is None or selected[1:] != (access, operation) or selected[0].store.root != store.root:
+        raise StateConflict('Initial resolver author dispatch has no exact owning call scope')
+    engine = selected[0]
+    validate_author_dispatch(engine, stage, context, schema, work, rid, operation, access)
