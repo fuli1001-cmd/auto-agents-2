@@ -4,7 +4,7 @@ from test_candidate_initial_repair import dispatched
 
 from auto_agents_2.candidate_environment_failure import require_owner
 from auto_agents_2.candidate_initial_repair import materialize, reserve_author
-from auto_agents_2.candidate_workspace import CandidateRef
+from auto_agents_2.candidate_workspace import CandidateRef, CandidateSpec
 from auto_agents_2.faults import StateConflict
 
 
@@ -23,6 +23,7 @@ async def test_initial_repair_round_reservation_is_atomic_and_reused_without_dis
     assert workflow.store.get(rid, saved['recovery_permit']) == permit
     data = workflow.authoring.candidates.record(ref)
     assert data['status'] == 'PREPARED' and not data.get('writer')
+    assert workflow.store.get(rid, record['authoring_key']) == record['authoring']
     assert updated['generation'] == data['spec']['generation'] == before['round'] + 1
     with workflow.store.connect() as db:
         owner = require_owner(workflow.store, db, rid, binding)
@@ -131,3 +132,32 @@ async def test_reserved_author_replay_rejects_changed_budget_or_missing_original
     assert workflow.store.get(rid, 'rounds/T1')['round'] == 2
     if damage == 'origin':
         assert workflow.store.get(rid, 'rounds/another-origin') == {'round': 9, 'stalled': 7}
+
+
+async def test_shared_authoring_service_selects_reserved_candidate_and_never_creates_another(tmp_path, monkeypatch):
+    workflow, rid, plan, base, saved = await dispatched(tmp_path, monkeypatch)
+    updated = reserve_author(workflow, rid, plan.tasks[0], base, plan, saved, {'specification': {}})
+    record = workflow.store.get(rid, updated['initial_resolution_repair'])
+    candidates = workflow.authoring.candidates
+    expected = CandidateRef.model_validate(record['candidate'])
+    seen = []
+    begin = candidates.begin_write
+
+    def actual_begin(ref, *, attempt):
+        assert ref == expected and attempt == record['authoring']['attempt']
+        seen.append(True)
+        return begin(ref, attempt=attempt)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Shared adapter cannot create a second candidate or dispatch a still-blocked author')
+    monkeypatch.setattr(candidates, 'create', forbidden)
+    monkeypatch.setattr(candidates, 'begin_write', actual_begin)
+    monkeypatch.setattr(workflow.authoring.agent, 'invoke', forbidden)
+    # The shared service revalidates initialization before asking for the lease;
+    # the next slice must supply its typed reservation context, not skip it.
+    with pytest.raises(StateConflict, match='owned materialization context'):
+        await workflow.authoring.generate(CandidateSpec.model_validate(record['spec']), base,
+            updated['request'], initialization=updated['baseline_initialization'])
+    assert not seen
+    assert workflow.store.get(rid, record['authoring_key']) == record['authoring']
+    assert workflow.store.get(rid, 'rounds/T1')['round'] == 2

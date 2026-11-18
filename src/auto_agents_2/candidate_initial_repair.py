@@ -418,6 +418,22 @@ def _require_author_owner(store, db, rid, binding, owner):
                 'candidate': ref.model_dump(), 'candidate_record': record['candidate_record']}
             or get('workspace-candidate/' + ref.id) != record['candidate_record']):
         raise StateConflict('Initial resolver author source, history, permit, authority or round afterimage changed')
+    from .authoring import author_context
+    spec = CandidateSpec.model_validate(record['spec'])
+    normalized = author_context(spec, record['consumer']['request'])
+    request = [spec.model_dump(), frozen['base'], normalized, None, record['initialization']]
+    if record['candidate_record'].get('skill_binding'):
+        from .artifacts import ArtifactStore
+        edit = ArtifactStore(store.root).json(record['candidate_record']['skill_binding']).get('edit_authority')
+        if edit:
+            request.append(edit)
+    expected_journal = {'version': 1, 'request': digest(request), 'candidate': ref.model_dump(),
+        'context': normalized, 'attempt': record['authoring']['attempt'], 'status': 'prepared',
+        'initialization': record['initialization']}
+    if (record['authoring'] != expected_journal
+            or record['authoring_key'] != 'authoring/' + digest([spec.operation, spec.generation])
+            or get(record['authoring_key']) != expected_journal):
+        raise StateConflict('Initial resolver authoring producer differs from its exact reserved request')
     candidates = CandidateWorkspace(store, None)
     require_diagnosis_source(candidates, binding)
     candidates.verify_seal(ref, ref.seal)
@@ -462,22 +478,37 @@ def reserve_author(engine, rid, task, base, plan, saved, context):
         'preview_permit': saved.get('preview_permit'), 'source_hash': saved['source_hash'],
         'observation_id': ['implementation', origin, after['round']]}
     updated['author_input'] = author_input(engine, rid, task, updated, feedback, capture='author_invocation')
+    from .authoring import author_context
+    from .util import identifier
+    spec = CandidateSpec.model_validate(data['spec'])
+    normalized = author_context(spec, request)
+    identity = [spec.model_dump(), base, normalized, None, initialization]
+    if data.get('skill_binding'):
+        edit = engine.authoring.candidates.artifacts.json(data['skill_binding']).get('edit_authority')
+        if edit:
+            identity.append(edit)
+    authoring_key = 'authoring/' + digest([spec.operation, spec.generation])
+    authoring = {'version': 1, 'request': digest(identity), 'candidate': ref.model_dump(),
+        'context': normalized, 'attempt': identifier('author'), 'status': 'prepared', 'initialization': initialization}
     origin_after = {'origins': frozen['origin_state']['origins'],
         'budgets': {**frozen['origin_state']['budgets'], origin: after}}
     record = {'version': 1, 'phase': 'reserved', 'inputs': frozen, 'initialization': initialization,
         'spec': data['spec'], 'candidate': ref.model_dump(), 'candidate_record': data,
         'materialization': materialization, 'candidate_owner': candidate_owner,
-        'consumer': updated, 'state': state, 'origin_state': origin_after}
+        'consumer': updated, 'state': state, 'origin_state': origin_after,
+        'authoring_key': authoring_key, 'authoring': authoring}
     with engine.store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         if (inputs(engine, rid, task, base, plan, saved, db=db) != frozen
                 or engine.store.checkpoint_get_db(db, rid, key) is not None
+                or engine.store.checkpoint_get_db(db, rid, authoring_key) is not None
                 or engine.store.checkpoint_get_db(db, rid, materialization_key) != materialization
                 or engine.store.checkpoint_get_db(db, rid, 'candidate-initial-repair-candidate/' + ref.id) != candidate_owner
                 or engine.store.checkpoint_get_db(db, rid, 'workspace-candidate/' + ref.id) != data):
             raise StateConflict('Initial resolver author reservation changed before its atomic round publication')
         engine.authoring.candidates.verify_seal(ref, ref.seal)
         engine.store._put(db, rid, key, record)
+        engine.store._put(db, rid, authoring_key, authoring)
         engine.store._put(db, rid, 'candidate/task-history/' + task.id + '/' + digest(saved), saved)
         engine.store._put(db, rid, frozen['source']['task_key'], updated)
         engine.store._put(db, rid, frozen['source']['state_key'], state)
