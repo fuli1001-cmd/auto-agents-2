@@ -1434,6 +1434,8 @@ class WorkflowEngine:
             require_design_plan_dispatch(stage, workspace, rid, key, workspace_access, context=context, schema=schema)
             from .delivery_design_reentry import require_task_inspection_dispatch
             require_task_inspection_dispatch(stage, workspace, rid, key, workspace_access, context=context, schema=schema)
+            from .recovery_policy import require_readonly_decision_dispatch
+            require_readonly_decision_dispatch(stage, workspace, rid, key, workspace_access)
             from .candidate_preparation_review import require_dispatch as require_preparation_review_dispatch
             require_preparation_review_dispatch(stage, workspace, rid, key, workspace_access,
                 context=context, schema=schema, boundary='engine')

@@ -135,6 +135,14 @@ async def test_readonly_review_format_retry_keeps_candidate_for_decision(tmp_pat
         reviews = 0
 
         async def invoke(self, stage, context, schema, work, run, operation, fresh=False, *, access=None):
+            if stage == "decision":
+                from auto_agents_2.faults import StateConflict
+                from auto_agents_2.recovery_policy import require_readonly_decision_dispatch
+                # The independent probe keeps its own workspace/access contract,
+                # while this additional guard still requires the original run.
+                require_readonly_decision_dispatch("material_probe", work.parent, run, operation + "/probe", None)
+                with pytest.raises(StateConflict, match="registered source/access"):
+                    require_readonly_decision_dispatch("material_probe", work.parent, run + "_other", operation + "/probe", None)
             if stage == "review":
                 assert access == review_access and work == Path(ref.source)
                 self.reviews += 1
@@ -157,3 +165,89 @@ async def test_readonly_review_format_retry_keeps_candidate_for_decision(tmp_pat
         "readonly-format-review", fresh=True, workspace_access=review_access)
     assert replay.model_dump() == result.model_dump()
     assert agent.reviews == 2
+
+
+@pytest.mark.parametrize("boundary", ["engine_await", "native_preparation"])
+async def test_decision_control_drift_before_dispatch_never_calls_provider(tmp_path, monkeypatch, boundary):
+    from types import SimpleNamespace
+
+    from auto_agents_2.faults import StateConflict
+    from auto_agents_2.providers import ProviderRouter
+    from auto_agents_2.transports import CodexTransport
+
+    workflow, rid, base, task, plan, _, _ = fixture(tmp_path, monkeypatch)
+    agent = MetadataAgent(workflow)
+    workflow.agent = agent
+    selected, replacements = {}, []
+
+    def drift():
+        access = selected["access"]
+        key = "workspace-candidate/" + access.candidate.id
+        original = workflow.store.get(rid, key)
+        changed = {**original, "execution_gate": {"replacement": boundary}}
+        workflow.store.checkpoint(rid, key, changed)
+        replacements.append((key, changed))
+
+    if boundary == "engine_await":
+        prepare, storage = workflow._prepare_invocation_context, workflow._storage_boundary
+
+        def capture(stage, context, schema, work, run, operation, workspace_access=None):
+            result = prepare(stage, context, schema, work, run, operation, workspace_access)
+            if stage == "decision":
+                selected["access"] = workspace_access
+            return result
+
+        async def after_await(*args, **kwargs):
+            await storage(*args, **kwargs)
+            if selected and not replacements:
+                drift()
+
+        monkeypatch.setattr(workflow, "_prepare_invocation_context", capture)
+        monkeypatch.setattr(workflow, "_storage_boundary", after_await)
+    else:
+        # Actual Router preparation and final hook, with native spawn forbidden.
+        # This synthetic historical admission has no run skill inventory; none is removed.
+        assert workflow.store.get(rid, "skills/policy") is None
+        native = workflow.store.root / "no-launch-native"
+        native.mkdir()
+        transport = CodexTransport()
+        monkeypatch.setattr(transport, "native_home", lambda _: native)
+        router = ProviderRouter(workflow.config, workflow.store, workflow.sandbox, transports={"codex": transport})
+        effective = {"kind": "codex", "provider": "codex", "binary": "/usr/bin/false", "model": "EXAMPLE_MODEL",
+            "effort": "high", "native_profile": "", "level": "fixture", "prompt_profile": "", "args": [],
+            "environment": {"CODEX_HOME": str(native)}, "fingerprint": digest("no-launch-decision-boundary")}
+        monkeypatch.setattr(router, "effective", lambda *args: effective)
+        monkeypatch.setattr(router, "_prepare_context", lambda *args: SimpleNamespace(
+            payload={"fixture": "readonly decision boundary"}, version="fixture-inline", purpose="review",
+            selections=[], reference_map={}))
+        argv, invoke = transport.argv, agent.invoke
+
+        def after_preparation(*args, **kwargs):
+            result = argv(*args, **kwargs)
+            drift()
+            return result
+
+        async def no_spawn(*args, **kwargs):
+            pytest.fail("Changed readonly decision candidate must refuse before native spawn")
+
+        async def decide(stage, context, schema, work, run, operation, fresh=False, *, access=None):
+            if stage == "decision":
+                selected["access"] = access
+                return await router.invoke(stage, context, schema, work, run, operation, fresh, access=access)
+            return await invoke(stage, context, schema, work, run, operation, fresh, access=access)
+
+        monkeypatch.setattr(transport, "argv", after_preparation)
+        monkeypatch.setattr(router.sandbox, "spawn", no_spawn)
+        monkeypatch.setattr(agent, "invoke", decide)
+
+    with pytest.raises(StateConflict, match="decision candidate changed"):
+        await workflow._task(rid, task, base, plan, {"specification": {}})
+    assert len(replacements) == 1
+    key, changed = replacements[0]
+    assert workflow.store.get(rid, key) == changed
+    assert not hasattr(agent, "decision_access") and agent.corrections == 0
+    with workflow.store.connect() as db:
+        assert not workflow.store.checkpoint_rows_db(db, rid, prefix="recovery/permits/")
+    assert sum(stage == "implement" for stage, *_ in agent.calls) == 1
+    assert workflow.store.get(rid, "rounds/T3")["round"] == 1
+    assert not list((workflow.store.root / "processes").glob("*.json"))

@@ -1,6 +1,7 @@
 """Action authorization over facts; cumulative counts do not replace action availability."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Literal
 
 from .action_authority import STAGE_REENTRY_ACTIONS, route_action, transition_effects
@@ -27,6 +28,20 @@ from .recovery_progress import RecoveryProgress
 from .stage_responsibilities import ACTION_OWNERS
 from .util import digest
 from .workspace import tree_hash
+
+_decision_source = ContextVar("readonly_recovery_decision_source", default=None)
+
+
+def require_readonly_decision_dispatch(stage, work, rid, operation, access):
+    """Recheck the original candidate after engine and transport preparation."""
+    selected = _decision_source.get()
+    if selected is None:
+        return
+    current, run, source, expected = selected
+    current()
+    if rid != run or stage != "material_probe" and (
+            stage != "decision" or str(work) != source or access != expected):
+        raise StateConflict("Read-only recovery decision lost its registered source/access")
 
 
 class ActionPermit(Record):
@@ -187,6 +202,7 @@ class RecoveryPolicy:
                         diagnosis_assessment=False, prerequisite_resolved=False, supersede_keys=(), publication=None,
                         workspace_access=None):
         """Reserve a concrete action and its audit receipt in one CAS transaction."""
+        decision_source = None
         if workspace_access is not None:
             from pathlib import Path
             ref = workspace_access.candidate
@@ -199,10 +215,17 @@ class RecoveryPolicy:
             candidate_store.verify_seal(ref, ref.seal)
             original_publication = publication
 
-            def publication(db, updates, receipt, receipt_value):
-                if self.store.checkpoint_get_db(db, rid, candidate_store._key(ref.id)) != candidate_before:
+            def current_candidate(db=None):
+                data = (self.store.checkpoint_get_db(db, rid, candidate_store._key(ref.id))
+                        if db is not None else candidate_store.record(ref))
+                if data != candidate_before:
                     raise StateConflict("Read-only recovery decision candidate changed before authorization")
                 candidate_store.verify_seal(ref, ref.seal)
+
+            decision_source = (current_candidate, rid, ref.source, workspace_access)
+
+            def publication(db, updates, receipt, receipt_value):
+                current_candidate(db)
                 return (original_publication(db, updates, receipt, receipt_value)
                         if original_publication is not None else {})
         if (not isinstance(suggested, RecoveryDecision) or candidates is not None and
@@ -503,8 +526,14 @@ class RecoveryPolicy:
             actor = "human"
             grant[slot] -= 1
         elif not manual and not rule:
-            result_key, result = await self.engine.decisions.propose(rid, request, work,
-                **({"workspace_access": workspace_access} if workspace_access is not None else {}))
+            token = _decision_source.set(decision_source)
+            try:
+                result_key, result = await self.engine.decisions.propose(rid, request, work,
+                    **({"workspace_access": workspace_access} if workspace_access is not None else {}))
+            finally:
+                _decision_source.reset(token)
+            if decision_source is not None:
+                decision_source[0]()
             if tree_hash(work) != source or self.engine.config.load().automation != cfg:
                 raise StateConflict("Recovery evidence or policy changed during decision; preserve the candidate")
             if result.action == "approve":

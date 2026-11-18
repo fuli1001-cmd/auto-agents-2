@@ -931,6 +931,8 @@ class ProviderRouter:
                 from .delivery_design_reentry import require_task_inspection_dispatch
                 require_task_inspection_dispatch(stage, semantic_workspace, run_id, operation, selected_access,
                                                  context=semantic_context, schema=schema)
+                from .recovery_policy import require_readonly_decision_dispatch
+                require_readonly_decision_dispatch(stage, semantic_workspace, run_id, operation, selected_access)
                 from .candidate_preparation_review import (
                     require_dispatch as require_preparation_review_dispatch,
                 )

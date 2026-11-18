@@ -152,7 +152,9 @@ Implemented components:
   The normal correction decision receives explicit read-only access to that same
   sealed candidate with purpose `decision` and no writer lease. Authorization
   publication compares the original complete candidate record and seal inside
-  its transaction. This access binding also applies to format correction of a
+  its transaction. Engine and transport dispatch also recheck that original
+  candidate after preparation; a same-run material probe retains its independent
+  isolation contract. This access binding also applies to format correction of a
   read-only review. It does not complete the delivery design owner's separate
   correction-permit, budget and dispatch continuation.
 - Initial plans pair their actual Markdown file with the complete structured DAG,
