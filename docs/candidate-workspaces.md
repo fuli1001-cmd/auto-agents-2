@@ -45,6 +45,12 @@ architecture, plan amendments and final documentation use the candidate API. Oth
 migrated. This development revision is not a deployment or task-resume candidate
 for the completed architecture migration.
 
+Conda manifest error annotation preserves the original command's internal
+completion observation when cleanup was confirmed. Missing confirmation remains
+missing; annotation creates no evidence. This is a prerequisite for a separate
+source-bound initial resolver-failure owner, whose diagnosis and repair admission
+remain incomplete. It does not authorize an installation retry.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

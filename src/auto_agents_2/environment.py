@@ -423,7 +423,12 @@ class EnvironmentManager:
                 try:
                     await self._prepare(prefix, ready, fingerprint, profile, selected_conda, pip_file, workspace, [], local, inputs)
                 except DependencyResolutionError as exc:
-                    raise DependencyResolutionError(f"Conda manifest {conda_file.relative_to(workspace)}: {exc}", evidence=exc.evidence) from exc
+                    annotated = DependencyResolutionError(
+                        f"Conda manifest {conda_file.relative_to(workspace)}: {exc}", evidence=exc.evidence)
+                    completion = getattr(exc, 'command_completion', None)
+                    if completion is not None:
+                        annotated.command_completion = deepcopy(completion)
+                    raise annotated from exc
             write_json(location, {"prefix": str(prefix)})
         return Environment(prefix, self.installed_identity(prefix), candidate_source=source_binding)
 

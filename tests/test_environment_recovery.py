@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from pathlib import Path
 
 import pytest
 from authority_review_fixtures import seed_original
@@ -59,6 +60,12 @@ async def test_conda_failure_classification_uses_manifest_and_actual_error(tmp_p
         from auto_agents_2.artifacts import ArtifactStore
         assert caught.value.evidence["exit_code"] == 1
         assert any(message in ArtifactStore(store.root).read(r) for r in caught.value.evidence["logs"])
+        completion = caught.value.command_completion
+        assert completion == caught.value.__cause__.command_completion
+        assert completion is not caught.value.__cause__.command_completion
+        assert completion['observation'] == caught.value.evidence
+        assert completion['cleanup_confirmed'] is True and completion['returncode'] == 1
+        assert not Path(completion['cleanup_record']).exists()
 
     if repairable:
         assert "Conda manifest environment.yml" in str(caught.value)
@@ -66,6 +73,43 @@ async def test_conda_failure_classification_uses_manifest_and_actual_error(tmp_p
     with store.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM checkpoint_records WHERE run_id=? AND key LIKE 'environment/logs/%'",
                           (rid,)).fetchone()[0]
+
+
+async def test_conda_annotation_cannot_invent_unconfirmed_command_completion(tmp_path, monkeypatch):
+    config, store = configured(tmp_path)
+    store.admit('Conda cleanup observation', {})
+    executable = tmp_path / 'fixture-conda'
+    executable.write_text(f'#!{sys.executable}\nimport sys\nprint("PackagesNotFoundError: missing fixture")\nsys.exit(1)\n')
+    executable.chmod(0o755)
+    body = config.load().model_dump(mode='json')
+    body['environment']['conda'] = str(executable)
+    write_json(config.path, body)
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    (workspace / 'environment.yml').write_text('dependencies:\n  - python=3.12\n')
+    runner = SandboxRunner(store.root, _test_unconfined=True)
+    manager = EnvironmentManager(config, runner)
+    stop, spawn = runner.stop, runner.spawn
+    launched = []
+
+    async def actual_spawn(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        launched.append(process)
+        return process
+
+    async def lost_confirmation(process):
+        await stop(process)
+        process.cleanup_confirmed = False  # Fault: caller has no cleanup confirmation.
+
+    monkeypatch.setattr(runner, 'spawn', actual_spawn)
+    monkeypatch.setattr(runner, 'stop', lost_confirmation)
+    with pytest.raises(DependencyResolutionError) as caught:
+        await manager.ensure(workspace, 'python')
+    assert len(launched) == 1 and launched[0].returncode == 1
+    assert caught.value.evidence == caught.value.__cause__.evidence
+    assert not hasattr(caught.value, 'command_completion')
+    assert not hasattr(caught.value.__cause__, 'command_completion')
+    assert not list((store.root / 'environments').glob('*/aa2-ready.json'))
 
 
 @pytest.mark.asyncio
