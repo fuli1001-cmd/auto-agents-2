@@ -3833,6 +3833,8 @@ class WorkflowEngine:
                 plan.environment_file if plan else "", plan.requirements_file if plan else "")
         except EnvironmentCommandError as error:
             current()
+            from .candidate_initial_resolution import retain as retain_initial_resolution
+            retain_initial_resolution(self, preparation_input, error)
             retain(self, preparation_input, error)
             raise
         current()

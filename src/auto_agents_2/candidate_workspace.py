@@ -807,6 +807,8 @@ class CandidateWorkspace:
         from .candidate_environment_prerequisite import forbid_readiness_mutation
         forbid_readiness_mutation()
         data = self.record(ref)
+        from .candidate_initial_resolution import refuse
+        refuse(self, ref, data)
         immutable_contracts = self.artifacts.json(ref.baseline).get("contracts", {})
         if immutable_contracts.get("delivery_final_reentry"):
             raise StateConflict("Read-only final continuation cannot issue an author lease")
@@ -1136,6 +1138,8 @@ class CandidateWorkspace:
 
     def accept(self, ref, metadata, *, publication=None):
         data = self.record(ref)
+        from .candidate_initial_resolution import refuse
+        refuse(self, ref, data)
         from .candidate_environment_prerequisite import require_no_failure
         require_no_failure(self, ref, data)
         seal = self.verify_seal(ref, ref.seal)
@@ -1294,6 +1298,8 @@ class CandidateWorkspace:
     def execution_state(self, ref):
         """Inspection may revisit accepted bytes; it cannot reopen source mutation."""
         data = self.record(ref)
+        from .candidate_initial_resolution import refuse
+        refuse(self, ref, data)
         from .candidate_environment_prerequisite import require_no_failure
         require_no_failure(self, ref, data, execution=True)
         if data.get('generator_recheck'):

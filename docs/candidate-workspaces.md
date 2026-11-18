@@ -48,8 +48,13 @@ for the completed architecture migration.
 Conda manifest error annotation preserves the original command's internal
 completion observation when cleanup was confirmed. Missing confirmation remains
 missing; annotation creates no evidence. This is a prerequisite for a separate
-source-bound initial resolver-failure owner, whose diagnosis and repair admission
-remain incomplete. It does not authorize an installation retry.
+source-bound initial resolver-failure owner. Its original sealed source, complete
+command/log/cleanup facts and full controller inputs are now retained before
+receipt publication. Recording interruptions can finish deterministic records
+without another command; completed evidence loss cannot trigger regeneration.
+The failed candidate remains blocked for execution, acceptance and writer leases,
+including when its mutable marker disappears. Diagnosis and repair admission
+remain incomplete. This does not authorize an installation retry.
 
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
