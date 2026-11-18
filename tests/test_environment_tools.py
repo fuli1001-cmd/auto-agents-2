@@ -171,6 +171,10 @@ else:
 @pytest.mark.parametrize("interrupt", [False, True])
 async def test_engine_manifest_preparation_resume_evidence_and_reuse(tmp_path, monkeypatch, interrupt):
     workflow = engine(tmp_path, CodingAgent())
+    # This is the real offline toolchain contract, not the common workflow's
+    # unrelated host-environment/empty-resolution shortcut. Both branches must
+    # consume the same genuine manager and managed observation path.
+    workflow.environments = EnvironmentManager(workflow.config, workflow.sandbox)
     trace = offline_conda(tmp_path, workflow.config)
     rid = workflow.store.admit("Node-only toolchain fixture", {})["id"]
     work = tmp_path / "work"
