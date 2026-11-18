@@ -407,8 +407,7 @@ async def test_added_delivery_repair_reconciles_interrupted_git_checkpoint(tmp_p
         proposals = 0
         async def invoke(self, stage, *a, **kw):
             if stage == "implement":
-                self.proposals += 1
-                return ImplementationResult(summary="repair", changes=[Change(path="new.py", content="new")])
+                pytest.fail('A persisted historical checkpoint repair cannot dispatch a new JSON author')
             return authority_review(a[0], approved=True, summary="reviewed")
     agent = Agent()
     workflow = engine(tmp_path, agent)
@@ -416,6 +415,20 @@ async def test_added_delivery_repair_reconciles_interrupted_git_checkpoint(tmp_p
     workflow.workspaces.checkpoint(tmp_path, "refs/aa2/fixture/base", "baseline")
     rid = workflow.store.admit("fixture", {})["id"]
     seed_original(workflow, rid)
+    # Explicit historical input, before the interrupted consumer is exercised.
+    # No new-run native protocol/skill policy is stripped or accepted result
+    # manufactured: this is the old proposed operation awaiting real review.
+    assert workflow.store.get(rid, 'skills/policy') is None
+    retained_proposal = ImplementationResult(summary='repair', changes=[Change(path='new.py', content='new')]).model_dump()
+    feedback, scopes = {'review': 'repair'}, ['new.py']
+    feedback_identity = digest([feedback, scopes])
+    previous = {'identity': digest(['first', feedback_identity]), 'trigger': 'first',
+        'feedback_identity': feedback_identity, 'feedback': feedback, 'scopes': scopes,
+        'base_source': tree_hash(tmp_path), 'base_head': git(tmp_path, 'rev-parse', 'HEAD'),
+        'round': 1, 'rejection': {}, 'recovery_permit': None, 'proposal': retained_proposal}
+    workflow.store.checkpoints(rid, {'candidate/delivery-repair': previous, 'rounds/delivery': {'round': 1}})
+    with workflow.store.connect() as db:
+        original_wire = workflow.store.checkpoint_wire_bytes_db(db, rid, 'candidate/delivery-repair')
     async def decision(*a, **kw):
         return "repair"
     monkeypatch.setattr(workflow.recovery, "delivery_decision", decision)
@@ -438,7 +451,10 @@ async def test_added_delivery_repair_reconciles_interrupted_git_checkpoint(tmp_p
     await workflow._delivery_repair(rid, tmp_path, {"review": "repair"}, ["new.py"], observation="first")
     pending = workflow.store.get(rid, "candidate/delivery-repair")
     assert pending["commit"] == git(tmp_path, "rev-parse", "HEAD")
-    assert agent.proposals == 1 and workflow.store.get(rid, "rounds/delivery")["round"] == 1
+    assert agent.proposals == 0 and workflow.store.get(rid, "rounds/delivery")["round"] == 1
+    assert pending['proposal'] == retained_proposal
+    archive = workflow.store.get(rid, 'legacy-delivery-operation/' + previous['identity'])
+    assert workflow.artifacts.bytes(archive['wires']['consumer']) == original_wire
     assert (tmp_path / "new.py").read_text() == "new"
 
 
