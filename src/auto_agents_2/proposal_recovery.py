@@ -49,7 +49,8 @@ class ProposalRecovery:
             suggested = RecoveryDecision(failure_id=failure.id, action="recheck", budget_owner=owner,
                 evidence_refs=["failure.evidence.response_contract"], reason="Correct metadata once without reopening the author writer")
             _, permit = await engine.recovery_policy.authorize(spec.run, failure, state["active"], Path(ref.source),
-                None, suggested, operation="candidate-metadata", candidates={"recheck": suggested}, force_decision=True)
+                None, suggested, operation="candidate-metadata", candidates={"recheck": suggested}, force_decision=True,
+                workspace_access=WorkspaceAccess(mode="read_only", purpose="decision", candidate=ref, input_seal=ref.seal))
             state.update(permit=permit, phase="authorized")
             store.checkpoint(spec.run, key, state)
         engine.recovery_policy.validate_consumption(spec.run, state["permit"], expected={"recheck"})
@@ -120,7 +121,9 @@ class ProposalRecovery:
                     reason="当前阶段响应未通过结构校验；评估是否按同一任务与 schema 重新生成提案，不执行源码修改或验收。")
                 _, permit = await engine.recovery_policy.authorize(rid, failure, state["active"], work, None, suggested,
                     operation="proposal-response", candidates={"recheck": suggested}, force_decision=True,
-                    supersede_keys=state.get("legacy_question_keys", []))
+                    supersede_keys=state.get("legacy_question_keys", []),
+                    **({"workspace_access": workspace_access.model_copy(update={"purpose": "decision"})}
+                       if workspace_access is not None else {}))
                 state.update(phase="authorized", permit=permit, permit_active=state["active"],
                              attempt=state["active"]["attempt"])
                 store.checkpoint(rid, key, state)

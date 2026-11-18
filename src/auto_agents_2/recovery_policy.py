@@ -184,8 +184,27 @@ class RecoveryPolicy:
 
     async def authorize(self, rid, failure, active, work, plan, suggested, *, operation,
                         established=False, correction=False, force_decision=False, candidates=None, controller_owned=False,
-                        diagnosis_assessment=False, prerequisite_resolved=False, supersede_keys=(), publication=None):
+                        diagnosis_assessment=False, prerequisite_resolved=False, supersede_keys=(), publication=None,
+                        workspace_access=None):
         """Reserve a concrete action and its audit receipt in one CAS transaction."""
+        if workspace_access is not None:
+            from pathlib import Path
+            ref = workspace_access.candidate
+            if (workspace_access.mode != "read_only" or workspace_access.purpose != "decision"
+                    or ref is None or ref.run != rid or Path(ref.source) != Path(work)
+                    or workspace_access.input_seal != ref.seal or workspace_access.lease):
+                raise StateConflict("Recovery decision requires exact read-only candidate access")
+            candidate_store = self.engine.authoring.candidates
+            candidate_before = candidate_store.record(ref)
+            candidate_store.verify_seal(ref, ref.seal)
+            original_publication = publication
+
+            def publication(db, updates, receipt, receipt_value):
+                if self.store.checkpoint_get_db(db, rid, candidate_store._key(ref.id)) != candidate_before:
+                    raise StateConflict("Read-only recovery decision candidate changed before authorization")
+                candidate_store.verify_seal(ref, ref.seal)
+                return (original_publication(db, updates, receipt, receipt_value)
+                        if original_publication is not None else {})
         if (not isinstance(suggested, RecoveryDecision) or candidates is not None and
                 any(not isinstance(value, RecoveryDecision) for value in candidates.values())):
             raise StateConflict("Authorization requires validated recovery decisions, never diagnosis catalog proposals")
@@ -484,7 +503,8 @@ class RecoveryPolicy:
             actor = "human"
             grant[slot] -= 1
         elif not manual and not rule:
-            result_key, result = await self.engine.decisions.propose(rid, request, work)
+            result_key, result = await self.engine.decisions.propose(rid, request, work,
+                **({"workspace_access": workspace_access} if workspace_access is not None else {}))
             if tree_hash(work) != source or self.engine.config.load().automation != cfg:
                 raise StateConflict("Recovery evidence or policy changed during decision; preserve the candidate")
             if result.action == "approve":

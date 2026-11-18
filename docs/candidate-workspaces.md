@@ -149,6 +149,12 @@ Implemented components:
   metadata correction using the original provider configuration. Unknown cleanup,
   failed correction and unknown dispatch retain their occupancy; no writer retry
   or provider fallback is introduced.
+  The normal correction decision receives explicit read-only access to that same
+  sealed candidate with purpose `decision` and no writer lease. Authorization
+  publication compares the original complete candidate record and seal inside
+  its transaction. This access binding also applies to format correction of a
+  read-only review. It does not complete the delivery design owner's separate
+  correction-permit, budget and dispatch continuation.
 - Initial plans pair their actual Markdown file with the complete structured DAG,
   evidence contract, task origins and runtime obligations. Independent plan
   admission binds both; its publication rechecks authority and activation evidence
