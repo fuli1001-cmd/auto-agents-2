@@ -26,65 +26,69 @@ from auto_agents_2.errors import EnvironmentCommandError
 from auto_agents_2.faults import StateConflict
 
 
+async def prepare_owned_ready_cache(workflow, project, monkeypatch, *, ready_cache='checks'):
+    from test_delivery import commit
+    from test_installation_provenance import fake_installer
+
+    from auto_agents_2.environment import EnvironmentManager
+    from auto_agents_2.util import write_json
+    original_config = workflow.config.load().model_dump(mode='json')
+    cache, _, cache_calls = fake_installer(project, monkeypatch)
+    if ready_cache in {'metadata', 'resolution', 'checks'}:
+        installer = cache._command
+        async def metadata_fixture(argv, *args, **kwargs):
+            result = await installer(argv, *args, **kwargs)
+            if 'create' in argv:
+                prefix = Path(argv[argv.index('-p') + 1])
+                # A synthetic owned interpreter, frozen by the normal ready
+                # integrity record before admission. No live provider/cache.
+                (prefix / 'bin/python').write_text(
+                    '#!' + sys.executable + '\nimport json\nfrom pathlib import Path\n'
+                    'print(json.dumps({"prefix":str(Path(__file__).parent.parent),'
+                    '"runtime":{"python":"3.11.18"},"packages":[{"name":"app","version":"1.0"}]}))\n')
+                if ready_cache in {'resolution', 'checks'}:
+                    from test_installation_provenance import report
+                    markers = report()['environment']
+                    payload = {'runtime': {'python': markers['python_full_version'],
+                        'platform': markers['sys_platform'], 'machine': markers['platform_machine']},
+                        'packages': [{'name': 'app', 'version': '1.0', 'requires_python': '',
+                                      'requires_dist': ['leaf>=2'], 'provides_extra': []}]}
+                    (prefix / 'bin/python').write_text('#!' + sys.executable
+                        + '\nimport json\nfrom pathlib import Path\n'
+                        + 'value=' + repr(payload) + '\n'
+                        + 'value["prefix"]=str(Path(__file__).parent.parent)\nprint(json.dumps(value))\n')
+                    if ready_cache == 'checks':
+                        from auto_agents_2.environment_evidence import PYTHON_METADATA
+                        program = (prefix / 'bin/python').read_text()
+                        # Explicit synthetic interpreter contract: only the
+                        # fixed metadata query is answered by this fixture;
+                        # approved task checks run in the project Python.
+                        program = program.replace('import json\n', 'import json, os, sys\n'
+                            + 'if sys.argv[1:] != ' + repr(['-I', '-c', PYTHON_METADATA]) + ':\n'
+                            + '    os.execv(' + repr(sys.executable) + ', [' + repr(sys.executable) + ', *sys.argv[1:]])\n', 1)
+                        (prefix / 'bin/python').write_text(program)
+                    write_json(prefix / 'conda-meta/python.json', {'name': 'python',
+                        'version': markers['python_full_version'], 'build': 'fixture-0', 'depends': [], 'constrains': []})
+            return result
+        monkeypatch.setattr(cache, '_command', metadata_fixture)
+    # Keep all provider/model settings intact; only this isolated fixture's
+    # declared environment tool is synthetic, before any run is admitted.
+    original_config['environment']['conda'] = sys.executable
+    write_json(workflow.config.path, original_config)
+    (project / 'requirements.txt').write_text('app==1.0\n')
+    commit(project, 'Declared dependency input before admission')
+    selected = await cache.ensure(project, 'python')
+    monkeypatch.setattr(workflow.environments, 'valid', EnvironmentManager.valid)
+    workflow.ready_cache_fixture = selected, cache_calls
+
+
 async def failed_case(tmp_path, monkeypatch, *, cut=False, after_command=None, after_output=None,
                       after_question=None, expected=asyncio.CancelledError, ready_cache=False):
     project = tmp_path / 'project'
     project.mkdir()
     workflow = engine(project, CodingAgent())
     if ready_cache:
-        from test_delivery import commit
-        from test_installation_provenance import fake_installer
-
-        from auto_agents_2.environment import EnvironmentManager
-        from auto_agents_2.util import write_json
-        original_config = workflow.config.load().model_dump(mode='json')
-        cache, _, cache_calls = fake_installer(project, monkeypatch)
-        if ready_cache in {'metadata', 'resolution', 'checks'}:
-            installer = cache._command
-            async def metadata_fixture(argv, *args, **kwargs):
-                result = await installer(argv, *args, **kwargs)
-                if 'create' in argv:
-                    prefix = Path(argv[argv.index('-p') + 1])
-                    # A synthetic owned interpreter, frozen by the normal ready
-                    # integrity record before admission. No live provider/cache.
-                    (prefix / 'bin/python').write_text(
-                        '#!' + sys.executable + '\nimport json\nfrom pathlib import Path\n'
-                        'print(json.dumps({"prefix":str(Path(__file__).parent.parent),'
-                        '"runtime":{"python":"3.11.18"},"packages":[{"name":"app","version":"1.0"}]}))\n')
-                    if ready_cache in {'resolution', 'checks'}:
-                        from test_installation_provenance import report
-                        markers = report()['environment']
-                        payload = {'runtime': {'python': markers['python_full_version'],
-                            'platform': markers['sys_platform'], 'machine': markers['platform_machine']},
-                            'packages': [{'name': 'app', 'version': '1.0', 'requires_python': '',
-                                          'requires_dist': ['leaf>=2'], 'provides_extra': []}]}
-                        (prefix / 'bin/python').write_text('#!' + sys.executable
-                            + '\nimport json\nfrom pathlib import Path\n'
-                            + 'value=' + repr(payload) + '\n'
-                            + 'value["prefix"]=str(Path(__file__).parent.parent)\nprint(json.dumps(value))\n')
-                        if ready_cache == 'checks':
-                            from auto_agents_2.environment_evidence import PYTHON_METADATA
-                            program = (prefix / 'bin/python').read_text()
-                            # Explicit synthetic interpreter contract: only the
-                            # fixed metadata query is answered by this fixture;
-                            # approved task checks run in the project Python.
-                            program = program.replace('import json\n', 'import json, os, sys\n'
-                                + 'if sys.argv[1:] != ' + repr(['-I', '-c', PYTHON_METADATA]) + ':\n'
-                                + '    os.execv(' + repr(sys.executable) + ', [' + repr(sys.executable) + ', *sys.argv[1:]])\n', 1)
-                            (prefix / 'bin/python').write_text(program)
-                        write_json(prefix / 'conda-meta/python.json', {'name': 'python',
-                            'version': markers['python_full_version'], 'build': 'fixture-0', 'depends': [], 'constrains': []})
-                return result
-            monkeypatch.setattr(cache, '_command', metadata_fixture)
-        # Keep all provider/model settings intact; only this isolated fixture's
-        # declared environment tool is synthetic, before any run is admitted.
-        original_config['environment']['conda'] = sys.executable
-        write_json(workflow.config.path, original_config)
-        (project / 'requirements.txt').write_text('app==1.0\n')
-        commit(project, 'Declared dependency input before admission')
-        selected = await cache.ensure(project, 'python')
-        monkeypatch.setattr(workflow.environments, 'valid', EnvironmentManager.valid)
-        workflow.ready_cache_fixture = selected, cache_calls
+        await prepare_owned_ready_cache(workflow, project, monkeypatch, ready_cache=ready_cache)
     commands, errors, produced = [], [], []
 
     async def fail(binding, *args):

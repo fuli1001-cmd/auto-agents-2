@@ -2361,9 +2361,23 @@ restart and independent multitask budget tests remain compatible.
 This single-task proof does not establish historical continuity after unrelated
 tasks or plan transitions advance the original preparation owner's frozen
 global epoch. That continuation must consume genuine controller receipts rather
-than refresh current values or waive guards. The original unknown-environment
-end-to-end recovery tests and fresh normal final delivery remain separate.
-Final delivery,
+than refresh current values or waive guards.
+
+Both original unknown-environment recovery cases now exercise the full normal
+path: an unanswered prerequisite or an initial refusal preserves the original
+complete unknown nonzero observation and rounds; a later formal affirmative
+answer performs the distinct ready-cache revalidation, then the same-source
+task/development path and fresh normal final checks/review/acceptance/delivery
+reach `SUCCEEDED`. The failed command and implementation each occur once. All
+original refusal, question, wait, classification, round, done and final-review
+assertions remain intact. The fixture declares an isolated synthetic owned
+runtime/cache with normal integrity and installation provenance before run
+admission, replacing its previous unowned `sys.prefix` shortcut. After the answer
+the environment-command fixture accepts only the fixed metadata query, so no
+installer or failed-command replay can hide in the final path. This is full
+local workflow evidence, not real Conda installation or provider qualification.
+
+Final delivery rejection/interruption variants,
 permit/cycle completion for separately authorized recovery routes, and failure
 terminal handovers remain unfinished. These local tests do not qualify a native
 provider or establish a final HEAD regression result.

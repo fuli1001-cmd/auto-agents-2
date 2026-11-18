@@ -197,13 +197,18 @@ async def test_actual_prerequisite_saves_full_unknown_failure_and_does_not_auto_
 
 
 @pytest.mark.parametrize('reply', [None, 'n'])
-async def test_engine_start_preserves_unknown_failure_through_real_pause_and_reentry(tmp_path, reply):
+async def test_engine_start_preserves_unknown_failure_through_real_pause_and_reentry(tmp_path, reply, monkeypatch):
+    from test_candidate_environment_prerequisite import prepare_owned_ready_cache
     from test_workflow import CodingAgent, engine
 
     project = tmp_path / 'project'
     project.mkdir()
     workflow = engine(project, CodingAgent())
-    actual_environment = workflow.environments.ensure_candidate
+    # Explicit synthetic owned installation, declared/frozen before admission.
+    # Its normal integrity/provenance is consumed; the old sys.prefix shortcut
+    # cannot prove candidate readiness. No provider/permission setting changes.
+    await prepare_owned_ready_cache(workflow, project, monkeypatch, ready_cache='checks')
+    actual_environment = EnvironmentManager.ensure_candidate.__get__(workflow.environments)
     commands, questions = [], []
     request = tmp_path / 'request.md'
     request.write_text('Add numbers')
@@ -248,12 +253,21 @@ async def test_engine_start_preserves_unknown_failure_through_real_pause_and_ree
     # cannot set a passing environment or task result by itself.
     workflow.store.answer(current[0]['id'], 'y', current[0]['artifact_hash'])
     workflow.environments.ensure_candidate = actual_environment
+    workflow.environments.with_resolution = EnvironmentManager.with_resolution.__get__(workflow.environments)
+    command = workflow.environments._command
+    async def metadata_only(argv, *args, **kwargs):
+        from auto_agents_2.environment_evidence import PYTHON_METADATA
+        assert list(argv) == [str(workflow.ready_cache_fixture[0].prefix / 'bin/python'), '-I', '-c', PYTHON_METADATA]
+        return await command(argv, *args, **kwargs)
+    monkeypatch.setattr(workflow.environments, '_command', metadata_only)
     result = await workflow.start()
     assert result['status'] == 'SUCCEEDED'
     assert workflow.store.get(rid, 'environment/prerequisite-wait') is None
     assert workflow.store.get(rid, 'rounds/T1') == rounds
     assert workflow.store.get(rid, 'develop/done') == ['T1']
     assert workflow.store.get(rid, 'verify/review')['approved']
+    assert len(commands) == 1  # Neither affirmative answer nor later final work repeats the failed command.
+    assert sum(stage == 'implement' for stage, _ in workflow.agent.calls) == 1
 
 
 async def test_nonzero_command_cleanup_handoff_preserves_original_observation(tmp_path):
