@@ -60,6 +60,14 @@ unaccepted responses remain proposals when referenced in diagnosis. The distinct
 replacement-source writer initialization and installation-recheck episode remain
 blocked. No installation retry is authorized by retaining or diagnosing failure.
 
+A distinct initial-resolver repair input helper consumes the genuine dispatched
+task permit and preserves the complete sealed entries/root mode in a private
+tree receipt. It binds the repository, control parent and control identities;
+project HEAD, refs, shared index, old source and consumed rounds stay unchanged.
+Completed inputs are consumed read-only with exact object membership and receipt
+checks. Unknown private-Git preparation outcomes remain blocked. This helper is
+not yet connected to candidate creation or writer dispatch.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

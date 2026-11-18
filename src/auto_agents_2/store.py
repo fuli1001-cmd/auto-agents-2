@@ -164,6 +164,17 @@ class Store:
                     'receipt': ArtifactStore.reference(previous['input'], 'candidate_initial_resolution_failure')}
                 if previous.get('phase') != 'recording' or value != completed:
                     raise StateConflict('Initial resolver observation and completed receipt are immutable')
+        if key.startswith('candidate-initial-repair-input/'):
+            from .faults import StateConflict
+            previous = self.checkpoint_get_db(db, rid, key)
+            if previous is not None and previous != value:
+                identity = value.get('control_identity')
+                ready = {**previous, 'control_identity': identity}
+                completed = {**previous, 'phase': 'completed', 'receipt': value.get('receipt')}
+                if not (previous.get('phase') == 'started' and (
+                        'control_identity' not in previous and identity is not None and value == ready
+                        or previous.get('control_identity') is not None and value == completed)):
+                    raise StateConflict('Initial resolver repair input and its completed receipt are immutable')
         if key.startswith('delivery/design-reentry/') and (('/task-handoff/' in key and key.endswith('/intent')) or any(part in key for part in (
                 "/task-prepared/", "/task-phase/", "/task-terminal/", "/task-progress/", "/final-preparation/", "/final-acceptance/")) or key.endswith((
                 '/input', '/design-permission', '/design-start', '/design-git-input', '/design-git-intent',
