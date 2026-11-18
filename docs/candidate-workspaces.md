@@ -66,7 +66,13 @@ tree receipt. It binds the repository, control parent and control identities;
 project HEAD, refs, shared index, old source and consumed rounds stay unchanged.
 Completed inputs are consumed read-only with exact object membership and receipt
 checks. Unknown private-Git preparation outcomes remain blocked. This helper is
-not yet connected to candidate creation or writer dispatch.
+now supports one distinct PREPARED candidate. Actual creation and its immutable
+creation witness publish in the same transaction; interruptions reuse that exact
+candidate, and later consumer publication compares its whole original postimage.
+The full source entries/root mode and original accepted baseline remain intact.
+No task consumer or implementation round advances during materialization. The
+immutable initialization type still blocks leases, precheck, execution and
+acceptance until its separate writer admission is implemented.
 
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted

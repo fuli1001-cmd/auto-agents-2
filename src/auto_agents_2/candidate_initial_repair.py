@@ -3,11 +3,12 @@
 This input receipt grants no writer, installation retry, gate or acceptance.
 """
 import os
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 
 from .candidate_environment_failure import require_owner
-from .candidate_workspace import CandidateRef, directory_identity
+from .candidate_workspace import CandidateRef, CandidateSpec, SourceSeal, _shape, collect, directory_identity
 from .faults import StateConflict
 from .models import parse_plan
 from .private_merge import public_tree
@@ -17,6 +18,8 @@ from .workspace import CandidateGit
 
 PREFIX = 'candidate-initial-repair-input/'
 KIND = 'failed_initial_resolution_repair_input'
+ANCHOR = 'initial_resolution_repair_input'
+_creation = ContextVar('initial_resolution_repair_creation', default=None)
 
 
 def inputs(engine, rid, task, base, plan, saved, *, db=None):
@@ -183,3 +186,176 @@ def prepare(engine, rid, task, base, plan, saved):
         _require(engine, rid, task, base, plan, saved, key, started, db=db)
         store._put(db, rid, key, {**started, 'phase': 'completed', 'receipt': receipt})
     return {**value, 'receipt': receipt}
+
+
+def _spec(engine, value):
+    frozen = value['inputs']
+    task = frozen['task']
+    original = frozen['source']['candidate_record']['spec']
+    origin = task.get('origin_id') or task['id']
+    return CandidateSpec.for_run(engine.store, run=frozen['run'], operation='develop/task/' + task['id'],
+        stage='implement', purpose='task_repair', task=task['id'], origin=origin,
+        generation=frozen['origin_state']['budgets'][origin]['round'] + 1,
+        revision=str(frozen['state']['revision']), allowed_paths=task['allowed_paths'],
+        generated_paths=original['generated_paths'], sensitive_paths=original['sensitive_paths'],
+        permits=[frozen['permit_key']], contracts={**original['contracts'],
+            ANCHOR: value['receipt']['hash'], 'permit': digest(frozen['permit'])})
+
+
+def require_initialization(candidates, spec, commit, initialization):
+    selected = _creation.get()
+    if selected is None:
+        raise StateConflict('Initial resolver initialization requires its owned materialization context')
+    engine, rid, task, base, plan, saved, key, owner, value, expected, _ = selected
+    if (engine.authoring.candidates is not candidates or spec != expected or commit != base
+            or initialization != value or initialization.get('kind') != KIND):
+        raise StateConflict('Initial resolver initialization lost its exact scope, source or specification')
+    actual = prepare(engine, rid, task, base, plan, saved)
+    if actual != value:
+        raise StateConflict('Initial resolver initialization lost its original private input')
+    with candidates.store.connect() as db:
+        db.execute('BEGIN')
+        if candidates.store.checkpoint_get_db(db, rid, key) != owner:
+            raise StateConflict('Initial resolver materialization owner changed')
+    return value['tree']
+
+
+def require_creation(candidates, spec, commit, initialization):
+    selected = _creation.get()
+    if selected is None or selected[-1].get('claimed') or not selected[-1].get('allow_create'):
+        raise StateConflict('Initial resolver source allocation has no unused controller reservation')
+    require_initialization(candidates, spec, commit, initialization)
+    selected[-1]['claimed'] = True
+
+
+def refuse_unadmitted(candidates, ref, data):
+    try:
+        baseline = candidates.artifacts.json(ref.baseline)
+    except (KeyError, ValueError, TypeError, OSError) as exc:
+        raise StateConflict('Candidate baseline evidence is unavailable before writer admission') from exc
+    if (baseline.get('contracts', {}).get(ANCHOR)
+            or candidates.store.get(ref.run, 'candidate-initial-repair-candidate/' + ref.id) is not None):
+        raise StateConflict('Initial resolver repair writer admission is not yet connected; preserve the prepared source')
+
+
+def _materialized(candidates, ref, spec, value, *, proposed=None):
+    if proposed is None:
+        data = candidates.record(ref)
+        seal = candidates.verify_seal(ref, ref.seal)
+    else:
+        data = proposed
+        seal = SourceSeal.model_validate(candidates.artifacts.json(ref.seal))
+        actual = collect(Path(ref.source), sensitive_paths=spec.sensitive_paths, placeholders=data['placeholders'],
+            expected_root=[*ref.directory_identity, ref.directory_mode])
+        if (seal.candidate != ref.id or seal.source != ref.source or seal.directory_identity != ref.directory_identity
+                or seal.root_mode != ref.directory_mode or _shape(actual) != _shape(seal.entries)):
+            raise StateConflict('Initial resolver creation changed its original collected source')
+        for entry in seal.entries.values():
+            if entry['kind'] == 'file':
+                raw = candidates.artifacts.bytes(entry['object'])
+                if len(raw) != entry['size'] or digest(raw) != entry['hash']:
+                    raise StateConflict('Initial resolver created source archive changed')
+    if (data.get('status') != 'PREPARED' or data.get('spec') != spec.model_dump()
+            or data.get('initialization') != value['receipt'] or data.get('parent')
+            or any(data.get(name) for name in ('writer', 'author_seal', 'execution_gate', 'acceptance', 'gates',
+                'pending_derivation', 'pending_runtime'))
+            or data['baseline'] != candidates.artifacts.json(ref.baseline)
+            or data['baseline']['commit'] != value['incoming'] or data['baseline']['contracts'] != spec.contracts
+            or _shape(seal.entries) != _shape(value['entries']) or seal.root_mode != value['root_mode']):
+        raise StateConflict('Initial resolver prepared source differs from its complete owned input')
+    return data
+
+
+def publish_creation(candidates, ref, data):
+    selected = _creation.get()
+    if selected is None:
+        raise StateConflict('Initial resolver creation has no owning publication context')
+    engine, rid, task, base, plan, saved, key, owner, value, spec, claim = selected
+    if engine.authoring.candidates is not candidates or not claim.get('claimed') or owner['phase'] != 'creating':
+        raise StateConflict('Initial resolver creation publication lost its actual allocation')
+    expected = deepcopy(data)
+    with candidates.store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        previous = candidates.store.checkpoint_get_db(db, rid, candidates._key(ref.id))
+        if (not previous or previous.get('status') != 'RESERVED'
+                or any(expected.get(name) != value for name, value in previous.items() if name != 'status')
+                or candidates.store.checkpoint_get_db(db, rid, key) != owner
+                or candidates.store.checkpoint_get_db(db, rid, key + '/created') is not None
+                or inputs(engine, rid, task, base, plan, saved, db=db) != value['inputs']):
+            raise StateConflict('Initial resolver creation changed before its exact prepared transaction')
+        _materialized(candidates, ref, spec, value, proposed=expected)
+        proof = {'version': 1, 'owner': digest(owner), 'input': value['receipt'],
+            'candidate': ref.model_dump(), 'candidate_record': expected}
+        candidates.store._put(db, rid, candidates._key(ref.id), expected)
+        candidates.store._put(db, rid, key + '/created', proof)
+
+
+def materialize(engine, rid, task, base, plan, saved):
+    """One controller-created source; no implementation round or writer lease."""
+    candidates, store = engine.authoring.candidates, engine.store
+    value = prepare(engine, rid, task, base, plan, saved)
+    spec = _spec(engine, value)
+    key = 'candidate-initial-repair-materialization/' + value['receipt']['hash']
+    owner = store.get(rid, key)
+    if owner is None:
+        owner = {'version': 1, 'phase': 'creating', 'input': value['receipt'], 'spec': spec.model_dump()}
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if store.checkpoint_get_db(db, rid, key) is not None or inputs(engine, rid, task, base, plan, saved, db=db) != value['inputs']:
+                raise StateConflict('Initial resolver materialization inputs changed before reservation')
+            store._put(db, rid, key, owner)
+        new = True
+    else:
+        new = False
+        expected = {'version': 1, 'phase': owner.get('phase'), 'input': value['receipt'], 'spec': spec.model_dump()}
+        if owner.get('phase') == 'prepared':
+            expected.update(candidate=owner.get('candidate'), candidate_record=owner.get('candidate_record'))
+        if owner != expected or owner.get('phase') not in {'creating', 'prepared'}:
+            raise StateConflict('Initial resolver materialization changed its unique source reservation')
+    token = _creation.set((engine, rid, task, base, plan, saved, key, owner, value, spec,
+                           {'allow_create': new, 'claimed': False}))
+    try:
+        created = store.get(rid, key + '/created')
+        if owner['phase'] == 'prepared':
+            ref = CandidateRef.model_validate(owner['candidate'])
+            if _materialized(candidates, ref, spec, value) != owner['candidate_record']:
+                raise StateConflict('Completed initial resolver materialization changed its source record')
+            with store.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if (store.checkpoint_get_db(db, rid, key) != owner
+                        or store.checkpoint_get_db(db, rid, key + '/created') != created
+                        or store.checkpoint_get_db(db, rid, 'candidate-initial-repair-candidate/' + ref.id) != {
+                            'version': 1, 'owner': key, 'candidate': ref.model_dump(), 'initialization': value['receipt']}
+                        or inputs(engine, rid, task, base, plan, saved, db=db) != value['inputs']
+                        or _materialized(candidates, ref, spec, value) != owner['candidate_record']):
+                    raise StateConflict('Completed initial resolver materialization lost its exact owned afterimage')
+                if created != {'version': 1, 'owner': digest({k: v for k, v in owner.items()
+                        if k not in {'candidate', 'candidate_record'} and k != 'phase'} | {'phase': 'creating'}),
+                        'input': value['receipt'], 'candidate': ref.model_dump(), 'candidate_record': owner['candidate_record']}:
+                    raise StateConflict('Completed initial resolver source lost its original creation producer')
+            return ref
+        if new:
+            ref = candidates.create(spec, base, initialization=value)
+        else:
+            if (not created or created.get('version') != 1 or created.get('owner') != digest(owner)
+                    or created.get('input') != value['receipt']):
+                raise StateConflict('Initial resolver source allocation is unknown or ambiguous; do not recreate it')
+            ref = CandidateRef.model_validate(created['candidate'])
+        data = _materialized(candidates, ref, spec, value)
+        created = store.get(rid, key + '/created')
+        if created != {'version': 1, 'owner': digest(owner), 'input': value['receipt'],
+                'candidate': ref.model_dump(), 'candidate_record': data}:
+            raise StateConflict('Initial resolver candidate changed after its actual creation')
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if (store.checkpoint_get_db(db, rid, key) != owner
+                    or store.checkpoint_get_db(db, rid, key + '/created') != created
+                    or inputs(engine, rid, task, base, plan, saved, db=db) != value['inputs']
+                    or _materialized(candidates, ref, spec, value) != data):
+                raise StateConflict('Initial resolver source changed before its prepared publication')
+            store._put(db, rid, key, {**owner, 'phase': 'prepared', 'candidate': ref.model_dump(), 'candidate_record': data})
+            store._put(db, rid, 'candidate-initial-repair-candidate/' + ref.id, {
+                'version': 1, 'owner': key, 'candidate': ref.model_dump(), 'initialization': value['receipt']})
+        return ref
+    finally:
+        _creation.reset(token)

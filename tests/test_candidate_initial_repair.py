@@ -159,7 +159,7 @@ async def test_private_input_receipt_cannot_authorize_a_broad_candidate(tmp_path
         before = workflow.store.checkpoint_rows_db(db, rid, prefix='workspace-candidate/')
     spec = CandidateSpec(run=rid, operation='not-the-authorized-task', stage='implement',
         purpose='implementation', generation=2, allowed_paths=['*'])
-    with pytest.raises(StateConflict, match='initialization'):
+    with pytest.raises(StateConflict, match='controller reservation'):
         candidates.create(spec, base, initialization=result)
     with workflow.store.connect() as db:
         assert workflow.store.checkpoint_rows_db(db, rid, prefix='workspace-candidate/') == before

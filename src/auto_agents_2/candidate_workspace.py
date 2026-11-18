@@ -517,6 +517,11 @@ class CandidateWorkspace:
                 raise StateConflict('A failed generator input cannot substitute a normal successful parent seal')
             from .candidate_environment_repair import require_initialization
             return require_initialization(self, spec, commit, initialization)
+        if initialization.get('kind') == 'failed_initial_resolution_repair_input':
+            if parent is not None:
+                raise StateConflict('Initial resolver repair cannot substitute a successful parent seal')
+            from .candidate_initial_repair import require_initialization
+            return require_initialization(self, spec, commit, initialization)
         if initialization.get("kind") == "legacy_source_initialization":
             if parent is not None:
                 raise StateConflict("Historical input cannot substitute a new-protocol parent")
@@ -634,6 +639,9 @@ class CandidateWorkspace:
         if not spec.run or Path(spec.run).name != spec.run or spec.run in {".", ".."}:
             raise PolicyViolation("Invalid candidate run")
         if initialization is not None:
+            if initialization.get('kind') == 'failed_initial_resolution_repair_input':
+                from .candidate_initial_repair import require_creation
+                require_creation(self, spec, commit, initialization)
             initial_tree = self.require_initialization(spec, commit, parent, initialization)
         accepted_parent = False
         if parent is not None and initialization is None:
@@ -734,11 +742,11 @@ class CandidateWorkspace:
                     target.chmod(entry["mode"])
                 else:
                     raise PolicyViolation("Parent candidate contains unsupported entries; preserve it")
-        if initialization is not None and initialization.get('kind') in {'failed_generator_repair_input', 'legacy_report_initialization'}:
+        if initialization is not None and initialization.get('kind') in {'failed_generator_repair_input', 'legacy_report_initialization', 'failed_initial_resolution_repair_input'}:
             materialize_directory_metadata(source, initialization['entries'], root_contract, initialization['root_mode'])
         initial_entries = collect(source, self.artifacts, sensitive_paths=spec.sensitive_paths, placeholders=[".git"],
                                   expected_root=root_contract)
-        if initialization is not None and initialization.get('kind') in {'failed_generator_repair_input', 'legacy_report_initialization'}:
+        if initialization is not None and initialization.get('kind') in {'failed_generator_repair_input', 'legacy_report_initialization', 'failed_initial_resolution_repair_input'}:
             if _shape(initial_entries) != _shape(initialization['entries']):
                 raise StateConflict('Repair input differs from its complete recorded entries')
             self.require_initialization(spec, commit, parent, initialization)
@@ -779,7 +787,11 @@ class CandidateWorkspace:
         if skill_policy is not None:
             data.update(skill_policy_ref=skill_policy, mount_anchors=anchors,
                 skill_binding=bind_candidate(self, spec, ref, skill_policy, anchors, initial_entries, edit_authority))
-        self._save(ref, data)
+        if initialization is not None and initialization.get('kind') == 'failed_initial_resolution_repair_input':
+            from .candidate_initial_repair import publish_creation
+            publish_creation(self, ref, data)
+        else:
+            self._save(ref, data)
         return ref
 
     def verify_seal(self, ref, seal):
@@ -810,6 +822,8 @@ class CandidateWorkspace:
         from .candidate_initial_resolution import refuse
         refuse(self, ref, data)
         immutable_contracts = self.artifacts.json(ref.baseline).get("contracts", {})
+        from .candidate_initial_repair import refuse_unadmitted
+        refuse_unadmitted(self, ref, data)
         if immutable_contracts.get("delivery_final_reentry"):
             raise StateConflict("Read-only final continuation cannot issue an author lease")
         if immutable_contracts.get("delivery_plan_reentry"):
@@ -985,6 +999,8 @@ class CandidateWorkspace:
         from .stage_responsibilities import validate_stage_writes
         from .workspace import path_allowed, protected_change_path
         data = self.record(ref)
+        from .candidate_initial_repair import refuse_unadmitted
+        refuse_unadmitted(self, ref, data)
         if data["status"] not in {"AUTHOR_SEALED", "INITIALIZED", "PRECHECKED"}:
             raise StateConflict("Precheck requires an author seal")
         if data.get("initialization_observation"):

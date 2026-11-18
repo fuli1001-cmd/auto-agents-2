@@ -175,6 +175,20 @@ class Store:
                         'control_identity' not in previous and identity is not None and value == ready
                         or previous.get('control_identity') is not None and value == completed)):
                     raise StateConflict('Initial resolver repair input and its completed receipt are immutable')
+        if key.startswith('candidate-initial-repair-materialization/'):
+            from .faults import StateConflict
+            previous = self.checkpoint_get_db(db, rid, key)
+            if previous is not None and previous != value:
+                prepared = {**previous, 'phase': 'prepared', 'candidate': value.get('candidate'),
+                    'candidate_record': value.get('candidate_record')}
+                if previous.get('phase') != 'creating' or value != prepared:
+                    raise StateConflict('Initial resolver materialization reservation is immutable')
+        if key.startswith('candidate-initial-repair-candidate/') or (
+                key.startswith('candidate-initial-repair-materialization/') and key.endswith('/created')):
+            from .faults import StateConflict
+            previous = self.checkpoint_get_db(db, rid, key)
+            if previous is not None and previous != value:
+                raise StateConflict('Initial resolver candidate ownership is immutable')
         if key.startswith('delivery/design-reentry/') and (('/task-handoff/' in key and key.endswith('/intent')) or any(part in key for part in (
                 "/task-prepared/", "/task-phase/", "/task-terminal/", "/task-progress/", "/final-preparation/", "/final-acceptance/")) or key.endswith((
                 '/input', '/design-permission', '/design-start', '/design-git-input', '/design-git-intent',

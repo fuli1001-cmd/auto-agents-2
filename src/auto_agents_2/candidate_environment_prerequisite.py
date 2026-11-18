@@ -841,6 +841,8 @@ async def replay(engine, ref):
 
 
 def require_no_failure(candidates, ref, data, *, execution=False):
+    from .candidate_initial_repair import refuse_unadmitted
+    refuse_unadmitted(candidates, ref, data)
     frame = _readiness_scope.get()
     if frame is not None and not execution:
         raise StateConflict('Readiness-only scope cannot authorize or accept a candidate')
