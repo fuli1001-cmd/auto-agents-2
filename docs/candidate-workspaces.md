@@ -2381,3 +2381,20 @@ Final delivery rejection/interruption variants,
 permit/cycle completion for separately authorized recovery routes, and failure
 terminal handovers remain unfinished. These local tests do not qualify a native
 provider or establish a final HEAD regression result.
+
+A separate fake-data launcher contract opens a fake private auth file in the
+parent before `spawn_managed`, deliberately marks its descriptor inheritable,
+and uses the unchanged production supervisor plus real v2 outer projection. The
+projected Python target and its descendant must not receive that file's original
+device/inode descriptor, the unprojected pathname must remain inaccessible, and
+actual managed cleanup must complete. This proves only that complete launcher
+chain's observable boundary. It does not attribute protection to one filter or
+prove the native CLI's lifecycle for private files it opens itself. The older
+wrapper counterexample intentionally handing over an FD after isolation remains
+a distinct counterexample, not evidence that the production launcher leaks.
+
+Installed-native observations are source/identity-bound. A changed core binary
+cannot inherit old qualification merely because its Node wrapper is unchanged;
+preserve a `not_run` blocker instead of reverting versions, changing transport or
+issuing a capability receipt. The launcher Python contract is independent of
+native CLI sandbox/model/direct-tool qualification.
