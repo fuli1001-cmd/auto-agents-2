@@ -2725,9 +2725,27 @@ class WorkflowEngine:
                     reconciled = True
             if reconciled:
                 design_owner.finish_task_batch(rid, design_key)
+        from .candidate_preparation_success import entry as preparation_entry
         from .task_plan_continuity import retained_record
+        if design_owner is None:
+            from .candidate_preparation_handoff import finish_anchor as preparation_anchor
+            from .candidate_preparation_handoff import integrate as preparation_integrate
+            for task in plan.tasks:
+                retained = self.store.get(rid, 'develop/task/' + task.id, {})
+                if not retained.get('candidate'):
+                    continue
+                preparation_key = 'candidate-environment-prerequisite/' + retained['candidate']['id']
+                if self.store.get(rid, preparation_key + '/task-integration') is not None:
+                    original_context = self.store.get(rid, preparation_key + '/task-review-input')['context']
+                    preparation_integrate(self, rid, task, plan, retained, original_context, integration)
+                    preparation_anchor(self, rid, task, plan, retained, original_context, integration)
         for task in plan.tasks:
             saved = self.store.get(rid, "develop/task/" + task.id, {})
+            if design_owner is None and saved.get('candidate'):
+                preparation_key = 'candidate-environment-prerequisite/' + saved['candidate']['id']
+                original = self.store.get(rid, preparation_key + '/task-review-input')
+                if preparation_entry(self, rid, task, plan, saved, original['context'] if original else context) is not None:
+                    continue  # Exact same-authority completed proof; no new review/contract.
             if task.id in self.store.get(rid, "develop/done", []) or retained_record(saved):
                 self.authority.retain_task(rid, task, saved, work=integration)
         done = set(self.store.get(rid, "develop/done", []))
@@ -2759,14 +2777,19 @@ class WorkflowEngine:
                     "index": positions[task.id], "total": len(plan.tasks),
                 })
             inspected = {}
+            preparations = {}
             for task in batch:
                 retained = self.store.get(rid, 'develop/task/' + task.id, {})
+                if design_owner is None and retained.get('candidate'):
+                    preparation_key = 'candidate-environment-prerequisite/' + retained['candidate']['id']
+                    if self.store.get(rid, preparation_key + '/input') is not None:
+                        preparations[task.id] = retained['candidate']['id']
                 permit = self.store.get(rid, retained.get('recovery_permit', ''), {})
                 if (retained.get('generator_inspection_success') or retained.get('candidate_environment_failure')
                         and retained.get('phase') == 'reverify' and permit.get('action', {}).get('action') == 'recheck'):
                     inspected[task.id] = retained.get('candidate', {}).get('id')
             integration_image = None
-            if inspected:
+            if inspected or preparations:
                 from .candidate_task_handoff import snapshot as integration_snapshot
                 integration_image = integration_snapshot(self, integration, base)
             outcomes = await collect_batch([self._observed_task(rid, task, base, plan, context) for task in batch])
@@ -2791,6 +2814,19 @@ class WorkflowEngine:
                     elif task.id in inspected:
                         from .candidate_task_handoff import integrate as integrate_inspected
                         integration_image = integrate_inspected(self, rid, task, current, integration, integration_image)
+                    elif task.id in preparations:
+                        current = self.store.get(rid, 'develop/task/' + task.id, {})
+                        if current.get('candidate', {}).get('id') != preparations[task.id] or current.get('commit') != outcome:
+                            raise StateConflict('Preparation task changed while awaiting its batch')
+                        preparation_key = 'candidate-environment-prerequisite/' + preparations[task.id]
+                        original_context = self.store.get(rid, preparation_key + '/task-review-input')['context']
+                        integration_image = preparation_integrate(self, rid, task, plan, current, original_context,
+                            integration, before=integration_image)
+                        from .candidate_preparation_success import (
+                            require_completed as require_preparation_completed,
+                        )
+                        if require_preparation_completed(self, rid, task, plan, current, original_context) != outcome:
+                            raise StateConflict('Preparation handoff evidence changed after integration returned')
                     else:
                         if integration_image is not None and integration_snapshot(self, integration, integration_image['head']) != integration_image:
                             raise StateConflict('Integration source changed during its controlled batch')
@@ -2798,15 +2834,16 @@ class WorkflowEngine:
                         if integration_image is not None:
                             integration_image = integration_snapshot(self, integration, git(integration, 'rev-parse', 'HEAD'))
                 except AA2Error as exc:
-                    if (task.id in inspected or design_owner is not None) and isinstance(exc, StateConflict):
+                    if (task.id in inspected or task.id in preparations or design_owner is not None) and isinstance(exc, StateConflict):
                         raise
                     if incident.active():
                         raise incident.stop("integration_failure_" + type(exc).__name__) from exc
                     raise RecoveryNeeded(FailureRecord.create(kind="integration", component="workspace", origin_id=task.origin_id or task.id,
                         task_id=task.id, step="integration", obligations=task.requirement_ids,
                         evidence_refs=["develop/task/" + task.id], evidence={"error": str(exc), "commit": outcome})) from exc
-                if design_owner is not None:
-                    design_owner.require_current(rid, design_key)
+                if design_owner is not None or task.id in preparations:
+                    if design_owner is not None:
+                        design_owner.require_current(rid, design_key)
                     done = set(self.store.get(rid, "develop/done", []))
                     if task.id not in done:
                         raise StateConflict('Task handoff did not publish its verified done consumer')
@@ -2820,10 +2857,30 @@ class WorkflowEngine:
                     self.resources.retire_worktree(Path(saved_task["workspace"]), saved_task["recovery_ref"])
             if design_owner is not None:
                 design_owner.finish_task_batch(rid, design_key)
+            elif preparations:
+                self._finish_preparation_batch(rid, integration, plan, preparations, integration_image)
             else:
                 self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/integration", "aa2: integrated tasks")
             if failures:
                 raise failures[0]
+
+    def _finish_preparation_batch(self, rid, integration, plan, preparations, scene):
+        """Validate published done and anchor only accepted bytes; never stage files."""
+        from .candidate_preparation_handoff import finish_anchor
+        from .candidate_task_handoff import snapshot
+        if snapshot(self, integration, scene['head']) != scene:
+            raise StateConflict('Preparation integration changed after its merge returned')
+        for task in plan.tasks:
+            if task.id not in preparations:
+                continue
+            saved = self.store.get(rid, 'develop/task/' + task.id, {})
+            if saved.get('candidate', {}).get('id') != preparations[task.id]:
+                raise StateConflict('Preparation consumer changed before its batch tail')
+            key = 'candidate-environment-prerequisite/' + preparations[task.id]
+            context = self.store.get(rid, key + '/task-review-input')['context']
+            finish_anchor(self, rid, task, plan, saved, context, integration)
+        if snapshot(self, integration, scene['head']) != scene:
+            raise StateConflict('Preparation integration changed before leaving its batch tail')
 
     async def _observed_task(self, rid, task, base, plan, context):
         try:

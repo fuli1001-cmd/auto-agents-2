@@ -9,6 +9,98 @@ from .faults import StateConflict
 from .util import digest
 
 
+def anchor_proof(engine, db, rid, ref, value, journal, done):
+    """Same fixed empty-old private integration anchor protocol as design reentry."""
+    from .workspace import CandidateGit
+    store, name = engine.store, PREFIX + ref.id + '/task-integration-anchor'
+    pointer = store.checkpoint_get_db(db, rid, name + '/input')
+    completed = store.checkpoint_get_db(db, rid, name)
+    if pointer is None:
+        if completed is not None:
+            raise StateConflict('Preparation integration anchor lost its immutable input')
+        return None
+    try:
+        scene = journal['after']
+        body = {'version': 1, 'handoff': digest(journal), 'done': digest(done), 'scene': scene,
+            'ref': f'refs/aa2/{rid}/preparation/{ref.id}/integration', 'commit': scene['head'], 'before': ''}
+        if (journal['phase'] != 'completed' or done != done_value(engine, db, rid, PREFIX + ref.id, value, journal)
+                or store.checkpoint_get_db(db, rid, 'develop/done') != done['after']
+                or not _registered(engine, db, rid, pointer, body)):
+            raise StateConflict('Preparation integration anchor changed its accepted source/done input')
+        reader = CandidateGit(engine.project, Path(scene['path']), store.root / 'candidate-control/anchor-reader', readonly=True)
+        actual = reader.run('for-each-ref', '--format=%(objectname)', body['ref']).decode().strip()
+        result = {'version': 1, 'input': pointer, 'ref': body['ref'], 'commit': body['commit']}
+        if (actual not in ({body['commit']} if completed is not None else {'', body['commit']})
+                or completed not in (None, result)):
+            raise StateConflict('Preparation integration anchor has no exact original Git postimage')
+        return body
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Preparation integration anchor evidence is missing or corrupt') from exc
+
+
+def finish_anchor(engine, rid, task, plan, saved, context, integration):
+    """Retain only the accepted handoff HEAD; never add/commit current files."""
+    from .workspace import CandidateGit
+    ref = CandidateRef.model_validate(saved['candidate'])
+    key, store = PREFIX + ref.id, engine.store
+    name = key + '/task-integration-anchor'
+    with store.connect() as db:
+        db.execute('BEGIN')
+        value = require_reserved(engine, db, rid, task, plan, saved, context, integration)
+        journal = store.checkpoint_get_db(db, rid, key + '/task-integration')
+        done = store.checkpoint_get_db(db, rid, key + '/task-integration-done')
+        if done is None or done != done_value(engine, db, rid, key, value, journal):
+            raise StateConflict('Task integration anchor requires its completed done consumer')
+        scene = journal['after']
+        body = {'version': 1, 'handoff': digest(journal), 'done': digest(done), 'scene': scene,
+            'ref': f'refs/aa2/{rid}/preparation/{ref.id}/integration', 'commit': scene['head'], 'before': ''}
+        pointer = store.checkpoint_get_db(db, rid, name + '/input')
+        completed = store.checkpoint_get_db(db, rid, name)
+        if pointer is not None:
+            if anchor_proof(engine, db, rid, ref, value, journal, done) != body:
+                raise StateConflict('Task anchor cannot refresh its accepted input')
+            if completed is not None:
+                return completed
+        elif completed is not None:
+            raise StateConflict('Completed task anchor lost its original input')
+    if pointer is None:
+        pointer = engine.artifacts.reference(body, 'accepted_task_integration_anchor')
+        with store.connect() as db:
+            db.execute('BEGIN')
+            registered = _registered(engine, db, rid, pointer, body)
+        if not registered and engine.artifacts.put(body, 'accepted_task_integration_anchor') != pointer:
+            raise StateConflict('Task integration anchor changed its fixed artifact bytes')
+        with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if (require_reserved(engine, db, rid, task, plan, saved, context, integration) != value
+                    or store.checkpoint_get_db(db, rid, name + '/input') is not None
+                    or store.checkpoint_get_db(db, rid, key + '/task-integration') != journal
+                    or store.checkpoint_get_db(db, rid, key + '/task-integration-done') != done
+                    or not _registered(engine, db, rid, pointer, body)):
+                raise StateConflict('Task integration anchor input changed before reservation')
+            reader = CandidateGit(engine.project, integration, store.root / 'candidate-control/anchor-reader', readonly=True)
+            if reader.run('for-each-ref', '--format=%(objectname)', body['ref']).strip():
+                raise StateConflict('An unowned preparation integration anchor already exists')
+            store._put(db, rid, name + '/input', pointer)
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if (require_reserved(engine, db, rid, task, plan, saved, context, integration) != value
+                or anchor_proof(engine, db, rid, ref, value, journal, done) != body):
+            raise StateConflict('Task integration anchor changed before its fixed Git CAS')
+        controller = CandidateGit(engine.project, integration, store.root / 'candidate-control' / rid / ref.id)
+        actual = controller.run('for-each-ref', '--format=%(objectname)', body['ref']).decode().strip()
+        if not actual:
+            controller.run('update-ref', body['ref'], body['commit'], '0' * len(body['commit']))
+        if (require_reserved(engine, db, rid, task, plan, saved, context, integration) != value
+                or store.checkpoint_get_db(db, rid, name + '/input') != pointer
+                or anchor_proof(engine, db, rid, ref, value, journal, done) != body
+                or controller.run('for-each-ref', '--format=%(objectname)', body['ref']).decode().strip() != body['commit']):
+            raise StateConflict('Task integration anchor disappeared or drifted before completion')
+        result = {'version': 1, 'input': pointer, 'ref': body['ref'], 'commit': body['commit']}
+        store._put(db, rid, name, result)
+    return result
+
+
 def require_reserved(engine, db, rid, task, plan, saved, context, integration):
     """Read the original reservation; never sample a new before after Git."""
     commit = require_completed_db(engine, db, rid, task, plan, saved, context)
@@ -92,6 +184,8 @@ def control_projection(engine, db, ref):
                 or result != done_value(engine, db, ref.run, key, value, journal)
                 or store.checkpoint_get_db(db, ref.run, 'develop/done') != result['after']):
             raise StateConflict('Preparation task lost its exact completed done/journal publication')
+        with controller_input_read(engine, ref, value['before']):
+            anchor_proof(engine, db, ref.run, ref, value, journal, result)
         return {'develop/done': (result['before'], result['after'])}
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise StateConflict('Completed preparation task handoff evidence is unavailable') from exc
@@ -115,7 +209,7 @@ def finish_done(engine, rid, task, plan, saved, context, integration, value, jou
     return journal['after']
 
 
-def integrate(engine, rid, task, plan, saved, context, integration):
+def integrate(engine, rid, task, plan, saved, context, integration, *, before=None):
     """Use the existing controlled task merge and its exact Git/Store recovery."""
     from .candidate_task_handoff import integrate as normal_integrate
     integration = Path(integration)
@@ -125,10 +219,12 @@ def integrate(engine, rid, task, plan, saved, context, integration):
         if (store.get(rid, key + '/task-integration') is not None
                 or store.get(rid, key + '/task-integration/intent') is not None):
             raise StateConflict('Existing task merge lost its original input; do not capture again')
-        reserve(engine, rid, task, plan, saved, context, integration)
+        reserve(engine, rid, task, plan, saved, context, integration, before=before)
     with store.connect() as db:
         db.execute('BEGIN')
         value = require_reserved(engine, db, rid, task, plan, saved, context, integration)
+        if before is not None and value['before'] != before:
+            raise StateConflict('Task handoff changed its original pre-batch integration scene')
         current = store.checkpoint_get_db(db, rid, key + '/task-integration')
         if current is not None and current['phase'] == 'completed':
             # require_reserved already consumed the original intent, full task
@@ -158,13 +254,16 @@ def integrate(engine, rid, task, plan, saved, context, integration):
         'publication': publication})
 
 
-def reserve(engine, rid, task, plan, saved, context, integration):
+def reserve(engine, rid, task, plan, saved, context, integration, *, before=None):
     ref = CandidateRef.model_validate(saved['candidate'])
     key, store = PREFIX + ref.id, engine.store
     integration = Path(integration)
     if integration != store.root / 'worktrees' / rid / 'integration':
         raise StateConflict('Preparation task handoff requires the original managed integration')
-    before = snapshot(engine, integration, saved['base'])
+    observed = snapshot(engine, integration, saved['base'])
+    if before is not None and before != observed:
+        raise StateConflict('Preparation integration changed while its task batch was running')
+    before = observed
     with store.connect() as db:
         db.execute('BEGIN')
         commit = require_completed_db(engine, db, rid, task, plan, saved, context)

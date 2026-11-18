@@ -2338,8 +2338,32 @@ root identity. It retains the candidate readiness frame and its provider/writer
 denials; other paths or identities refuse. Actual bwrap read/denial probes are
 separate from native provider qualification.
 
-This does not yet wire the service into the development loop or publish its
-private integration anchor. Normal-loop integration, final delivery,
+The normal development loop now captures the full integration scene before
+awaiting a retained initial-preparation task, validates its actual returned
+consumer/commit and uses this controlled handoff. It consumes the published done
+list rather than overwriting it from a stale local set. A fresh full owner check
+after the integrator returns precedes the integrated event and anchor tail.
+Restart reconciles any known handoff before selecting a new base and consumes
+the exact same-authority completed task proof without another review/contract.
+
+The batch tail validates the complete scene and retains its fixed HEAD through
+the existing per-owner empty-old private-ref protocol, with immutable input,
+expected-old CAS and exact ref verification in the completion transaction. It
+never stages or commits current files. Completed anchor consumption is read-only;
+Git-success-before-database recovery does not rewrite the ref, and ref/evidence
+loss or user-source drift refuses. Actual private Git probes verify hook
+suppression and unchanged shared HEAD/index. The full single-task development
+workflow proves task/handoff/done/anchor, restart without repeated work and
+preservation/refusal of a new user file. Scheduler refusal-order probes isolate
+the callback from actual task authority; normal non-owner delivery, review
+restart and independent multitask budget tests remain compatible.
+
+This single-task proof does not establish historical continuity after unrelated
+tasks or plan transitions advance the original preparation owner's frozen
+global epoch. That continuation must consume genuine controller receipts rather
+than refresh current values or waive guards. The original unknown-environment
+end-to-end recovery tests and fresh normal final delivery remain separate.
+Final delivery,
 permit/cycle completion for separately authorized recovery routes, and failure
 terminal handovers remain unfinished. These local tests do not qualify a native
 provider or establish a final HEAD regression result.
