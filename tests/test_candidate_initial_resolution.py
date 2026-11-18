@@ -15,7 +15,7 @@ from auto_agents_2.faults import StateConflict
 from auto_agents_2.util import write_json
 
 
-def prepared(tmp_path):
+def prepared(tmp_path, *, manifest_scope=False):
     project = tmp_path / 'project'
     project.mkdir()
     workflow = engine(project, CodingAgent())
@@ -30,6 +30,8 @@ def prepared(tmp_path):
     rid = workflow.store.admit('Initial resolver source observation', {})['id']
     seed_original(workflow, rid)
     plan = source_plan(environment_file='environment.yml')
+    if manifest_scope:
+        plan.tasks[0].allowed_paths.append('environment.yml')
     workflow.store.checkpoint(rid, 'plan', plan.model_dump())
     base = workflow.workspaces.committed_baseline(rid, 'main')
     workflow.workspaces.allocate(rid, 'integration', base)
@@ -39,10 +41,26 @@ def prepared(tmp_path):
     return workflow, rid, plan, base
 
 
+async def captured(workflow, rid, plan, base, monkeypatch):
+    """Stop after real source-receipt completion, before the next owner consumes it."""
+    import asyncio
+
+    from auto_agents_2 import candidate_initial_resolution
+    completed = candidate_initial_resolution.finish
+
+    def after_completion(*args):
+        completed(*args)
+        raise asyncio.CancelledError('Real source producer completed; diagnosis handover has not begun')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(candidate_initial_resolution, 'finish', after_completion)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow._task(rid, plan.tasks[0], base, plan, {'specification': {}})
+
+
 async def test_actual_initial_resolver_failure_is_retained_and_blocks_formal_use(tmp_path, monkeypatch):
     workflow, rid, plan, base = prepared(tmp_path)
-    with pytest.raises(StateConflict, match='Recognized candidate resolution failure'):
-        await workflow._task(rid, plan.tasks[0], base, plan, {'specification': {}})
+    await captured(workflow, rid, plan, base, monkeypatch)
     saved = workflow.store.get(rid, 'develop/task/T1')
     ref = CandidateRef.model_validate(saved['candidate'])
     key = PREFIX + ref.id
@@ -86,8 +104,7 @@ async def test_actual_initial_resolver_failure_is_retained_and_blocks_formal_use
 @pytest.mark.parametrize('damage', ['source', 'origin', 'receipt', 'log', 'seal_object', 'marker'])
 async def test_retained_initial_resolution_proof_loss_never_reexecutes_or_recaptures(tmp_path, monkeypatch, damage):
     workflow, rid, plan, base = prepared(tmp_path)
-    with pytest.raises(StateConflict, match='Recognized candidate resolution failure'):
-        await workflow._task(rid, plan.tasks[0], base, plan, {'specification': {}})
+    await captured(workflow, rid, plan, base, monkeypatch)
     ref = CandidateRef.model_validate(workflow.store.get(rid, 'develop/task/T1')['candidate'])
     key = PREFIX + ref.id
     record = workflow.store.get(rid, key)

@@ -13,6 +13,8 @@ from .workspace import CandidateGit
 def _inputs(engine, rid, task, base, plan, saved):
     store = engine.store
     binding = saved.get('candidate_environment_failure')
+    if binding and binding.get('failure_kind') == 'initial_resolution':
+        raise StateConflict('Initial resolver repair requires its own sealed-source initialization; no writer was reserved')
     if binding and binding.get('failure_kind') == 'npm_ci':
         raise StateConflict('Retained npm-ci failure needs its own repair input handoff; no writer or install retry was reserved')
     if (not binding or saved.get('phase') != 'rejected' or saved.get('output_protocol') != 'workspace-files-v1'

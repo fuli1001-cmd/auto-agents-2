@@ -195,6 +195,9 @@ def diagnosis_binding(engine, rid, pending, plan, task, saved):
 
 
 def require_diagnosis_source(candidates, binding):
+    if binding.get('failure_kind') == 'initial_resolution':
+        from .candidate_initial_resolution import require_diagnosis_source as require_initial_source
+        return require_initial_source(candidates, binding)
     from .candidate_workspace import CandidateRef
     from .workspace import source_manifest_hash
     ref = CandidateRef.model_validate(binding['candidate'])
@@ -362,13 +365,19 @@ def diagnosis_scope(engine, rid, binding):
 
 
 def diagnosis_access(stage, work, rid):
-    from .candidate_workspace import WorkspaceAccess
+    from .candidate_workspace import CandidateRef, WorkspaceAccess
     binding = _diagnostic_source.get()
     if binding is None:
         return None
     ref = binding['candidate']
     if stage not in {'decision', 'recovery_diagnosis'} or rid != ref['run'] or str(work) != ref['source']:
         raise StateConflict('A failed environment observation grants only its exact readonly diagnosis/decision view')
+    if binding.get('failure_kind') == 'initial_resolution':
+        # This command changed no source: its original complete author seal is
+        # still the real readonly input, unlike a failed generator's postimage.
+        candidate = CandidateRef.model_validate(ref)
+        return WorkspaceAccess(mode='read_only', purpose='decision' if stage == 'decision' else 'diagnosis',
+                               candidate=candidate, input_seal=candidate.seal)
     # The failed snapshot is not the candidate's successful execution seal.
     # Keep it as an explicitly bound readonly input, never mint a candidate
     # execution reference or writer lease from the incomplete derivation.
@@ -422,6 +431,8 @@ def require_owner(store, db, rid, binding):
         key.removeprefix('rounds/'): value for key, value in rounds if key != 'rounds/delivery'}}
     if (not owner or owner.get('version') != 1 or owner.get('phase') not in {'retained', 'admitted', 'dispatched'}
             or owner.get('binding') != binding or binding['candidate']['run'] != rid
+            or binding.get('failure_kind') == 'initial_resolution' and owner.get('phase') in {'retained', 'admitted'}
+                and owner.get('task_state') != binding.get('initial_state')
             or get(binding['task_key']) != owner.get('consumer')
             or get(binding['state_key']) != owner.get('task_state')
             or any(get(key) != value for key, value in owner.get('controls', {}).items())

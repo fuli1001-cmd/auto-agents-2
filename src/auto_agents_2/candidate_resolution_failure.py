@@ -6,18 +6,22 @@ from .util import digest
 
 def retain(engine, rid, task, plan, saved, error):
     """Bind the actual post-command scene; this does not authorize another action."""
+    from .candidate_initial_resolution import PREFIX
+    from .candidate_initial_resolution import diagnosis_binding as initial_binding
     from .errors import DependencyResolutionError
     from .review_authority import source_identity
+    initial = engine.store.get(rid, PREFIX + saved.get('candidate', {}).get('id', ''))
     if (not isinstance(error, DependencyResolutionError)
             or error.evidence.get('classification') not in {'declared_resolution', 'solver_crash'}
-            or not any(name in error.evidence for name in ('candidate_failed_generator', 'candidate_failed_installation'))):
+            or not initial and not any(name in error.evidence for name in ('candidate_failed_generator', 'candidate_failed_installation'))):
         raise StateConflict('Recognized candidate resolution failure lacks a completed owned source observation')
     if saved.get('recovery_permit'):
         raise StateConflict('A repeated resolution failure needs its previous action terminal handoff; preserve both observations')
     state = engine.store.get(rid, 'task_state/' + task.id)
     identity = digest(['recognized_resolution', rid, task.id, saved['candidate'], error.evidence])
     pending = {'identity': identity, 'requirement': {'evidence': error.evidence}}
-    binding = diagnosis_binding(engine, rid, pending, plan, task, saved)
+    binding = (initial_binding(engine, rid, identity, plan, task, saved, error) if initial is not None else
+               diagnosis_binding(engine, rid, pending, plan, task, saved))
     binding = {**binding, 'admission_kind': 'recognized_resolution'}
     if not state or str(state.get('revision')) != binding['candidate_record']['spec']['revision']:
         raise StateConflict('Recognized resolution failure task revision differs from its authored source')

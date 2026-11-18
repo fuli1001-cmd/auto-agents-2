@@ -75,6 +75,24 @@ def reference_catalog(value, *, prefixes=("",), provenance=None, observation_id=
             for prefix in prefixes:
                 refs.add(prefix + path, path, "proposal" if proposal else "controller")
         if isinstance(item, dict):
+            if item.get('failure_kind') == 'initial_resolution':
+                # Capturing a controller snapshot proves which responses were
+                # present; it does not turn the authored metadata into facts.
+                root = path + '.' if path else ''
+                refs.provenance.setdefault(root + 'initial_consumer.implementation', 'proposal')
+                captured = item.get('capture_record') or {}
+                outer = captured.get('input') or {} if isinstance(captured, dict) else {}
+                original = outer.get('input') or {} if isinstance(outer, dict) else {}
+                controls = original.get('controls') or {} if isinstance(original, dict) else {}
+                if isinstance(controls, dict):
+                    prefix = root + 'capture_record.input.input.controls.'
+                    for key in controls:
+                        if not isinstance(key, str):
+                            continue
+                        if key.startswith('develop/task/'):
+                            refs.provenance.setdefault(prefix + key + '.implementation', 'proposal')
+                        elif key.startswith(('invocation/', 'provider-result/')):
+                            refs.provenance.setdefault(prefix + key + '.result', 'proposal')
             if not proposal and isinstance(item.get("hash"), str) and re.fullmatch(r"[a-f0-9]{64}", item["hash"]):
                 refs.add(item["hash"], path, "controller")
             for key, child in item.items():

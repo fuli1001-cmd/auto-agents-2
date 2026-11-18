@@ -155,3 +155,109 @@ def retain(engine, frozen, error):
             store._put(db, ref.run, candidates._key(ref.id), {
                 **frozen['candidate_record'], 'failed_initial_resolution': marker})
     return finish(engine, key, ref.run)
+
+
+def require_source(candidates, ref, record):
+    """Read historical source facts; the typed diagnosis owner guards consumers."""
+    from types import SimpleNamespace
+
+    from .candidate_workspace import SourceSeal
+    from .config import ConfigStore
+    store = candidates.store
+    namespace = SimpleNamespace(store=store, artifacts=candidates.artifacts)
+    try:
+        value = record['input']
+        # Check the current privacy/configuration before reading archived source.
+        if digest(ConfigStore(store.root.parent).load().model_dump(mode='json')) != value['input']['controls']['config']:
+            raise StateConflict('Initial resolver configuration changed before diagnosis')
+        pointer = candidates.artifacts.reference(value, KIND)
+        marker = {'key': PREFIX + ref.id, 'input_hash': digest(value)}
+        with store.connect() as db:
+            db.execute('BEGIN')
+            if (record != {'version': 1, 'phase': 'completed', 'input': value, 'receipt': pointer}
+                    or store.checkpoint_get_db(db, ref.run, PREFIX + ref.id) != record
+                    or not _registered(namespace, db, ref, pointer)):
+                raise StateConflict('Initial resolver lost its exact completed source producer')
+        if (CandidateRef.model_validate(value['input']['candidate']) != ref
+                or _observed(namespace, value) != ref or candidates.artifacts.json(pointer) != value
+                or candidates.record(ref) != {**value['input']['candidate_record'], 'failed_initial_resolution': marker}
+                or store.get(ref.run, 'candidate-environment/' + ref.id) != value['input']['environment']):
+            raise StateConflict('Initial resolver source or command receipt changed')
+        candidates.verify_seal(ref, ref.seal)
+        return SourceSeal.model_validate(candidates.artifacts.json(ref.seal))
+    except (KeyError, ValueError, TypeError, OSError) as exc:
+        raise StateConflict('Initial resolver historical source proof is missing or corrupt') from exc
+
+
+def diagnosis_binding(engine, rid, identity, plan, task, saved, error):
+    from .candidate_workspace import _shape
+    from .review_authority import source_identity
+    from .workspace import source_manifest_hash
+    ref = CandidateRef.model_validate(saved['candidate'])
+    key = PREFIX + ref.id
+    finish(engine, key, rid)  # Initial handover still consumes the entire original input.
+    record = engine.store.get(rid, key)
+    snapshot = require_source(engine.authoring.candidates, ref, record)
+    frozen = record['input']['input']
+    data = engine.authoring.candidates.record(ref)
+    task_key, state_key = 'develop/task/' + task.id, 'task_state/' + task.id
+    authority = saved.get('authority_sources')
+    origins = {'origins': frozen['controls'].get('task_origins') or {}, 'budgets': {
+        name.removeprefix('rounds/'): value for name, value in frozen['controls'].items()
+        if name.startswith('rounds/') and name != 'rounds/delivery'}}
+    source = source_manifest_hash({'': {'kind': 'root', 'mode': ref.directory_mode}, **_shape(snapshot.entries)})
+    if (ref.run != rid or error.evidence != record['input']['failure']
+            or getattr(error, 'command_completion', None) != record['input']['completion']
+            or saved != frozen['controls'].get(task_key) or saved.get('phase') != 'sealed'
+            or saved.get('workspace') != ref.source or saved.get('source_hash') != source or saved.get('commit')
+            or data['spec']['task'] != task.id or data['spec']['origin'] != (task.origin_id or task.id)
+            or data['spec']['allowed_paths'] != task.allowed_paths
+            or data['spec']['contracts'] != saved.get('contracts')
+            or data['spec']['contracts'].get('task') != digest(task.model_dump())
+            or data['spec']['contracts'].get('plan') != digest(plan.model_dump())
+            or data['spec']['contracts'].get('authority') != digest(authority)
+            or authority != source_identity(lambda name: engine.store.authority_get(rid, name))
+            or origins != engine.store.task_origin_state(rid)
+            or engine.store.get(rid, state_key) != frozen['controls'].get(state_key)):
+        raise StateConflict('Initial resolver diagnosis lost its original task, source, authority or budget input')
+    return deepcopy({'version': 1, 'failure_kind': 'initial_resolution', 'candidate': ref.model_dump(),
+        'observation': {'key': key, 'receipt': record['receipt']}, 'source': ref.seal,
+        'owner': 'candidate-failed-diagnosis/' + identity, 'task_key': task_key, 'state_key': state_key,
+        'source_hash': source, 'authority_sources': authority, 'origin_state': origins,
+        'environment': frozen['environment'], 'candidate_record': data, 'capture_record': record,
+        'initial_consumer': saved, 'initial_state': frozen['controls'][state_key]})
+
+
+def require_diagnosis_source(candidates, binding):
+    try:
+        return _require_diagnosis_source(candidates, binding)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Initial resolver diagnostic proof is missing or malformed') from exc
+
+
+def _require_diagnosis_source(candidates, binding):
+    from .candidate_workspace import _shape
+    from .workspace import source_manifest_hash
+    ref = CandidateRef.model_validate(binding['candidate'])
+    record = binding['capture_record']
+    snapshot = require_source(candidates, ref, record)
+    frozen = record['input']['input']
+    spec = frozen['candidate_record']['spec']
+    consumer = frozen['controls']['develop/task/' + spec['task']]
+    if (binding.get('version') != 1 or binding.get('failure_kind') != 'initial_resolution'
+            or binding['observation'] != {'key': PREFIX + ref.id, 'receipt': record['receipt']}
+            or binding['source'] != ref.seal or binding['candidate_record'] != candidates.record(ref)
+            or binding['environment'] != frozen['environment']
+            or binding['task_key'] != 'develop/task/' + spec['task']
+            or binding['state_key'] != 'task_state/' + spec['task']
+            or binding['initial_consumer'] != consumer
+            or binding['initial_state'] != frozen['controls'][binding['state_key']]
+            or binding['authority_sources'] != consumer.get('authority_sources')
+            or spec['contracts'].get('authority') != digest(binding['authority_sources'])
+            or binding['origin_state'] != {'origins': frozen['controls'].get('task_origins') or {}, 'budgets': {
+                name.removeprefix('rounds/'): value for name, value in frozen['controls'].items()
+                if name.startswith('rounds/') and name != 'rounds/delivery'}}
+            or binding['source_hash'] != source_manifest_hash(
+                {'': {'kind': 'root', 'mode': ref.directory_mode}, **_shape(snapshot.entries)})):
+        raise StateConflict('Initial resolver diagnostic binding changed its historical source facts')
+    return ref

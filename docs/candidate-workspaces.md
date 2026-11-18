@@ -53,8 +53,12 @@ command/log/cleanup facts and full controller inputs are now retained before
 receipt publication. Recording interruptions can finish deterministic records
 without another command; completed evidence loss cannot trigger regeneration.
 The failed candidate remains blocked for execution, acceptance and writer leases,
-including when its mutable marker disappears. Diagnosis and repair admission
-remain incomplete. This does not authorize an installation retry.
+including when its mutable marker disappears. Normal recognized-failure diagnosis
+now reads this exact source with no lease, preserves its initial consumer/state
+and cumulative budgets, and uses the existing scoped action policy. Archived
+unaccepted responses remain proposals when referenced in diagnosis. The distinct
+replacement-source writer initialization and installation-recheck episode remain
+blocked. No installation retry is authorized by retaining or diagnosing failure.
 
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
