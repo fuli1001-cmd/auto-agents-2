@@ -347,6 +347,7 @@ async def test_delivery_work_in_progress_resumes_before_stable_candidate_authori
 
     from test_delivery import commit
 
+    from auto_agents_2.candidate_workspace import CandidateRef, source_identity_scope
     from auto_agents_2.delivery import RuntimeVerificationError
     from auto_agents_2.models import Change, ImplementationResult
     from auto_agents_2.workspace import git, tree_hash
@@ -384,19 +385,49 @@ async def test_delivery_work_in_progress_resumes_before_stable_candidate_authori
         return result
     workflow.delivery.runtime = first_runtime_failure
     environment = workflow._environment
+    candidate_environment = workflow._candidate_environment
+    interrupted_candidates = []
+
+    async def interrupt_before_candidate_environment(ref, rid, *args, **kwargs):
+        journal = workflow.store.get(rid, 'delivery/journal', {})
+        if journal.get('phase') == 'reintegrating':
+            assert ref != CandidateRef.model_validate(journal['candidate_binding']['candidate'])
+            data = workflow.authoring.candidates.record(ref)
+            assert data['spec']['purpose'] == 'delivery_recheck'
+            assert (Path(ref.source) / 'user.txt').read_text() == 'Retain this concurrent user change'
+            assert data.get('writer') is None
+            interrupted_candidates.append(ref)
+            raise asyncio.CancelledError()
+        return await candidate_environment(ref, rid, *args, **kwargs)
+
     async def interrupt_after_owned_write(work, rid, *args, **kwargs):
         journal = workflow.store.get(rid, 'delivery/journal', {})
         if journal.get('phase') == phase and git(work, 'rev-parse', 'HEAD') != journal['candidate']:
             raise asyncio.CancelledError()
         return await environment(work, rid, *args, **kwargs)
     with monkeypatch.context() as stopped:
-        stopped.setattr(workflow, '_environment', interrupt_after_owned_write)
+        if phase == 'reintegrating':
+            stopped.setattr(workflow, '_candidate_environment', interrupt_before_candidate_environment)
+        else:
+            stopped.setattr(workflow, '_environment', interrupt_after_owned_write)
         with pytest.raises(asyncio.CancelledError):
             await workflow.start(str(request))
     rid = workflow.store.current()['id']
     journal = workflow.store.get(rid, 'delivery/journal')
     assert journal['phase'] == phase
-    assert tree_hash(Path(journal['work'])) != journal['source_hash']
+    if phase == 'reintegrating':
+        assert len(interrupted_candidates) == 1
+        ref = interrupted_candidates[0]
+        data = workflow.authoring.candidates.record(ref)
+        with source_identity_scope(ref, data['spec']['sensitive_paths'], data['placeholders']):
+            assert tree_hash(Path(ref.source)) != journal['candidate_binding']['source_hash']
+        parent = CandidateRef.model_validate(journal['candidate_binding']['candidate'])
+        parent_data = workflow.authoring.candidates.record(parent)
+        with source_identity_scope(parent, parent_data['spec']['sensitive_paths'], parent_data['placeholders']):
+            assert tree_hash(Path(parent.source)) == journal['candidate_binding']['source_hash']
+        workflow.authoring.candidates.verify_seal(parent, parent.seal)
+    else:
+        assert tree_hash(Path(journal['work'])) != journal['source_hash']
     calls = len(agent.calls)
     counters = workflow.store.get(rid, 'rounds/T1')
     result = await workflow.start(run_id=rid)
