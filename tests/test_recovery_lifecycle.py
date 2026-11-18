@@ -202,14 +202,18 @@ async def test_retained_rejection_is_diagnosed_and_can_continue_past_old_limit(t
     config["automation"]["enabled"] = False
     write_json(workflow.config.path, config)
     rows = await workflow.verifier.run(proposal.tasks[0].checks, work, await workflow._environment())
-    saved = {"phase": "rejected", "workspace": str(work), "checks": [r.model_dump() for r in rows]}
+    saved = {"phase": "rejected", "workspace": str(work), "source_hash": rows[0].source_hash,
+             "checks": [r.model_dump() for r in rows]}
+    assert saved['source_hash'] == tree_hash(work)
     workflow.store.checkpoints(rid, {"develop/task/T1": saved, "rounds/T1": {"round": 4, "stalled": 0}})
     with pytest.raises(RecoveryNeeded) as caught:
         await workflow._task(rid, proposal.tasks[0], base, proposal, {"specification": {}})
     assert caught.value.failure.kind == "checks" and not workflow.agent.calls
 
-    async def invoke(stage, context, schema, workspace, run_id, operation, fresh=False):
+    async def invoke(stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
         if stage == "implement":
+            assert access is not None and access.mode == 'candidate_write' and access.lease
+            assert access.candidate.source == str(workspace) and workspace != work
             raise RuntimeError("authorized implementation reached")
         return Diagnosis(action="repair", task_ids=["T1"], evidence_refs=context["failure"]["evidence_refs"], reason="verified arithmetic defect")
 
