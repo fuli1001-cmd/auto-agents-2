@@ -343,14 +343,14 @@ async def test_repeated_ungrounded_verdict_stops_after_one_correction_without_au
 @pytest.mark.parametrize("phase", ["reintegrating", "repairing_runtime"])
 async def test_delivery_work_in_progress_resumes_before_stable_candidate_authority_check(tmp_path, monkeypatch, phase):
     import asyncio
+    import sys
     from pathlib import Path
 
     from test_delivery import commit
 
     from auto_agents_2.candidate_workspace import CandidateRef, source_identity_scope
-    from auto_agents_2.delivery import RuntimeVerificationError
-    from auto_agents_2.models import Change, ImplementationResult
-    from auto_agents_2.workspace import git, tree_hash
+    from auto_agents_2.models import Change, Command, ImplementationResult
+    from auto_agents_2.workspace import tree_hash
     project = tmp_path / 'project'
     project.mkdir()
     request = tmp_path / 'request.md'
@@ -360,9 +360,18 @@ async def test_delivery_work_in_progress_resumes_before_stable_candidate_authori
         async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
             if stage == 'implement' and operation.startswith('delivery-repair/'):
                 self.calls.append((stage, fresh))
+                failure = context['feedback']['runtime_failure']
+                assert any(row['exit_code'] != 0 and row['process_exit_code'] != 0 for row in failure['checks'])
                 return ImplementationResult(summary='Repair retained runtime candidate', changes=[
-                    Change(path='calc.py', content='# Runtime repair\ndef add(a, b):\n    return a + b\n')])
+                    Change(path='calc.py', content='# Runtime repair\npublished_ready = True\ndef add(a, b):\n    return a + b\n')])
             result = await super()._respond(stage, context, schema, work, rid, operation, fresh)
+            if phase == 'repairing_runtime' and stage == 'plan':
+                # A declared deployment probe: prepublication candidate checks
+                # pass, but the actual published checkout needs the repair.
+                result.runtime_probes.append(Command(argv=[sys.executable, '-c',
+                    "from pathlib import Path; import calc; "
+                    "assert Path.cwd().name != 'project' or getattr(calc, 'published_ready', False)"],
+                    inputs=['calc.py']))
             if phase == 'reintegrating' and operation == 'final-review' and not self.advanced:
                 self.advanced = True
                 (project / 'user.txt').write_text('Retain this concurrent user change')
@@ -372,62 +381,50 @@ async def test_delivery_work_in_progress_resumes_before_stable_candidate_authori
     workflow = engine(project, agent)
     (project / 'initial.txt').write_text('baseline')
     commit(project)
-    runtime = workflow.delivery.runtime
-    runtime_calls = 0
-    async def first_runtime_failure(*args):
-        nonlocal runtime_calls
-        result = await runtime(*args)
-        runtime_calls += 1
-        if phase == 'repairing_runtime' and runtime_calls == 1:
-            row = copy.deepcopy(result['checks'][0])
-            row.update(exit_code=1, process_exit_code=1, passed=False, failure_reasons=['Injected runtime failure'])
-            raise RuntimeVerificationError({'checks': [row]})
-        return result
-    workflow.delivery.runtime = first_runtime_failure
-    environment = workflow._environment
     candidate_environment = workflow._candidate_environment
     interrupted_candidates = []
 
     async def interrupt_before_candidate_environment(ref, rid, *args, **kwargs):
         journal = workflow.store.get(rid, 'delivery/journal', {})
-        if journal.get('phase') == 'reintegrating':
+        if journal.get('phase') == phase:
             assert ref != CandidateRef.model_validate(journal['candidate_binding']['candidate'])
             data = workflow.authoring.candidates.record(ref)
-            assert data['spec']['purpose'] == 'delivery_recheck'
-            assert (Path(ref.source) / 'user.txt').read_text() == 'Retain this concurrent user change'
-            assert data.get('writer') is None
+            if phase == 'reintegrating':
+                assert data['spec']['purpose'] == 'delivery_recheck'
+                assert (Path(ref.source) / 'user.txt').read_text() == 'Retain this concurrent user change'
+                assert data.get('writer') is None
+            else:
+                assert data['spec']['purpose'] == 'delivery_repair'
+                assert data['writer']['status'] == 'cleaned'
+                author_ref = ref.model_copy(update={'seal': data['author_seal']})
+                assert workflow.authoring.candidates.derived_ref(author_ref) == ref
+                author = workflow.store.get(rid, 'authoring/' + digest([
+                    data['spec']['operation'], data['spec']['generation']]))
+                assert author['status'] == 'sealed' and author['candidate'] == author_ref.model_dump()
+                workflow.authoring.candidates.verify_seal(ref, ref.seal)
+                assert 'published_ready = True' in (Path(ref.source) / 'calc.py').read_text()
+                assert data['spec']['permits']
             interrupted_candidates.append(ref)
             raise asyncio.CancelledError()
         return await candidate_environment(ref, rid, *args, **kwargs)
 
-    async def interrupt_after_owned_write(work, rid, *args, **kwargs):
-        journal = workflow.store.get(rid, 'delivery/journal', {})
-        if journal.get('phase') == phase and git(work, 'rev-parse', 'HEAD') != journal['candidate']:
-            raise asyncio.CancelledError()
-        return await environment(work, rid, *args, **kwargs)
     with monkeypatch.context() as stopped:
-        if phase == 'reintegrating':
-            stopped.setattr(workflow, '_candidate_environment', interrupt_before_candidate_environment)
-        else:
-            stopped.setattr(workflow, '_environment', interrupt_after_owned_write)
+        stopped.setattr(workflow, '_candidate_environment', interrupt_before_candidate_environment)
         with pytest.raises(asyncio.CancelledError):
             await workflow.start(str(request))
     rid = workflow.store.current()['id']
     journal = workflow.store.get(rid, 'delivery/journal')
     assert journal['phase'] == phase
-    if phase == 'reintegrating':
-        assert len(interrupted_candidates) == 1
-        ref = interrupted_candidates[0]
-        data = workflow.authoring.candidates.record(ref)
-        with source_identity_scope(ref, data['spec']['sensitive_paths'], data['placeholders']):
-            assert tree_hash(Path(ref.source)) != journal['candidate_binding']['source_hash']
-        parent = CandidateRef.model_validate(journal['candidate_binding']['candidate'])
-        parent_data = workflow.authoring.candidates.record(parent)
-        with source_identity_scope(parent, parent_data['spec']['sensitive_paths'], parent_data['placeholders']):
-            assert tree_hash(Path(parent.source)) == journal['candidate_binding']['source_hash']
-        workflow.authoring.candidates.verify_seal(parent, parent.seal)
-    else:
-        assert tree_hash(Path(journal['work'])) != journal['source_hash']
+    assert len(interrupted_candidates) == 1
+    ref = interrupted_candidates[0]
+    data = workflow.authoring.candidates.record(ref)
+    with source_identity_scope(ref, data['spec']['sensitive_paths'], data['placeholders']):
+        assert tree_hash(Path(ref.source)) != journal['candidate_binding']['source_hash']
+    parent = CandidateRef.model_validate(journal['candidate_binding']['candidate'])
+    parent_data = workflow.authoring.candidates.record(parent)
+    with source_identity_scope(parent, parent_data['spec']['sensitive_paths'], parent_data['placeholders']):
+        assert tree_hash(Path(parent.source)) == journal['candidate_binding']['source_hash']
+    workflow.authoring.candidates.verify_seal(parent, parent.seal)
     calls = len(agent.calls)
     counters = workflow.store.get(rid, 'rounds/T1')
     result = await workflow.start(run_id=rid)
