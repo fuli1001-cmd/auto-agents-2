@@ -89,15 +89,17 @@ async def test_native_evidence_classification_is_consistent_across_gates(tmp_pat
 
 
 @pytest.mark.parametrize("operation", ["final-review", "no-change-review"])
-async def test_real_run_automatically_rechecks_review_drift_without_reimplementation(tmp_path, operation):
+async def test_real_run_automatically_rechecks_review_drift_without_reimplementation(tmp_path, operation, monkeypatch):
+    # Native candidate bytes are sealed; inventing node_modules in readonly
+    # source is not an installed-runtime overlay. Exercise an actual inherited
+    # execution input here, and preserve that old perturbation as refusal below.
+    monkeypatch.setenv('AA2_TEST_REVIEW_RUNTIME_WITNESS', 'before-review')
     class DriftingReviewer(CodingAgent):
         drifted = False
-        async def invoke(self, stage, context, schema, workspace, run_id, key, fresh=False):
-            result = await super().invoke(stage, context, schema, workspace, run_id, key, fresh)
+        async def _respond(self, stage, context, schema, workspace, run_id, key, fresh=False):
+            result = await super()._respond(stage, context, schema, workspace, run_id, key, fresh)
             if key == operation and not self.drifted:
-                dependency = workspace / "node_modules/fixture/index.js"
-                dependency.parent.mkdir(parents=True, exist_ok=True)
-                dependency.write_text("export const fixture = 1;")
+                monkeypatch.setenv('AA2_TEST_REVIEW_RUNTIME_WITNESS', 'after-review')
                 self.drifted = True
             return result
     project = tmp_path / "project"
@@ -110,10 +112,44 @@ async def test_real_run_automatically_rechecks_review_drift_without_reimplementa
     workflow = engine(project, agent)
     current = await workflow.start(str(requirement)) if operation == "no-change-review" else first
     assert current["status"] == "SUCCEEDED" and agent.drifted
-    assert agent.calls.count(("implement", False)) == 1
+    assert sum(stage == 'implement' for stage, _ in agent.calls) == 1
+    assert workflow.store.get(first['id'], 'rounds/T1')['round'] == 1
     events = workflow.store.events(current["id"])
     assert any(event["kind"] == "evidence.invalidated" for event in events)
     assert not any(event["kind"] == "question.waiting" for event in events)
+
+
+async def test_unowned_node_modules_injection_during_readonly_final_review_is_source_drift(tmp_path):
+    import asyncio
+
+    class SourceDriftingReviewer(CodingAgent):
+        changed = None
+        async def _respond(self, stage, context, schema, workspace, run_id, key, fresh=False):
+            result = await super()._respond(stage, context, schema, workspace, run_id, key, fresh)
+            if key == 'final-review' and self.changed is None:
+                path = workspace / 'node_modules/fixture/index.js'
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'UNOWNED_SOURCE_AFTER_REVIEW\n')
+                self.changed = path
+            return result
+    project = tmp_path / 'project'
+    project.mkdir()
+    requirement = tmp_path / 'requirements.md'
+    requirement.write_text('Add two numbers')
+    agent = SourceDriftingReviewer()
+    workflow = engine(project, agent)
+    async def pause(question):
+        raise asyncio.CancelledError('Actual source integrity refusal is retained for inspection')
+    workflow.question_handler = pause
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(str(requirement))
+    run = workflow.store.current()
+    assert run['status'] == 'PAUSED'
+    assert workflow.store.get(run['id'], 'recovery/current-fault')['reason_code'] == 'state_conflict'
+    assert agent.changed.read_bytes() == b'UNOWNED_SOURCE_AFTER_REVIEW\n'
+    assert sum(stage == 'implement' for stage, _ in agent.calls) == 1
+    assert workflow.store.get(run['id'], 'rounds/T1')['round'] == 1
+    assert not run['data'].get('delivery_commit')
 
 
 async def test_completed_verification_survives_failure_before_consumer_checkpoint(tmp_path, monkeypatch):
