@@ -6,7 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from authority_review_fixtures import authority_review, seed_original
 from test_runtime import configured
 from test_workflow import CodingAgent, engine
 from typer.testing import CliRunner
@@ -81,26 +80,85 @@ def test_duplicate_repair_targets_are_rejected_before_information_loss():
 
 
 async def test_completed_repair_replays_only_for_same_observation(tmp_path, monkeypatch):
+    from test_delivery import commit
+
     class Agent(CodingAgent):
         proposals = 0
-        async def invoke(self, stage, context, *args, **kwargs):
-            if stage == "implement":
+
+        async def _respond(self, stage, context, schema, work, rid, operation, fresh=False):
+            if stage == "implement" and operation.startswith("delivery-repair/"):
                 self.proposals += 1
-                return ImplementationResult(summary="repair", changes=[Change(path="app.py", content=str(self.proposals))])
-            return authority_review(context, approved=True, summary="reviewed")
+                assert any(row['exit_code'] != 0 and row['process_exit_code'] != 0
+                    for row in context['feedback']['runtime_failure']['checks'])
+                return ImplementationResult(summary="Repair this actual published observation", changes=[
+                    Change(path="calc.py", content=f"delivery_observation = {self.proposals}\n"
+                        "def add(a, b):\n    return a + b\n")])
+            result = await super()._respond(stage, context, schema, work, rid, operation, fresh)
+            if stage == 'plan':
+                result.runtime_probes.append(Command(argv=[sys.executable, '-c',
+                    "from pathlib import Path; import calc; "
+                    "assert Path.cwd().name != 'project' or getattr(calc, 'delivery_observation', 0) >= 2"],
+                    inputs=['calc.py']))
+            return result
+
     agent = Agent()
-    workflow = engine(tmp_path, agent)
-    (tmp_path / "app.py").write_text("initial")
-    workflow.workspaces.checkpoint(tmp_path, "refs/aa2/fixture/base", "baseline")
-    rid = workflow.store.admit("fixture", {})["id"]
-    seed_original(workflow, rid)
-    async def decision(*args, **kwargs):
-        return "repair"
-    monkeypatch.setattr(workflow.recovery, "delivery_decision", decision)
-    for observation, count in (("first", 1), ("first", 1), ("second", 2)):
-        await workflow._delivery_repair(rid, tmp_path, {"review": "same failure"}, ["app.py"], observation=observation)
-        assert agent.proposals == count
-        assert workflow.store.get(rid, "rounds/delivery")["round"] == count
+    project = tmp_path / 'project'
+    project.mkdir()
+    (project / 'app.py').write_text('initial = True\n')
+    request = tmp_path / 'request.md'
+    request.write_text('Add two numbers and retain existing source')
+    workflow = engine(project, agent)
+    commit(project)
+    assert workflow.config.load().delivery.max_runtime_retries >= 2
+    assert workflow.config.load().execution.max_rounds >= 2
+    environment = workflow._candidate_environment
+    first = []
+    replayed = []
+
+    async def inspect_same_source(ref, rid, *args, **kwargs):
+        data = workflow.authoring.candidates.record(ref)
+        if data['spec']['purpose'] == 'delivery_repair':
+            generation = data['spec']['generation']
+            assert agent.proposals == generation
+            assert workflow.store.get(rid, 'rounds/delivery')['round'] == generation
+            assert data['writer']['status'] == 'cleaned'
+            if generation == 1:
+                if not first:
+                    first.append((ref, data))
+                    raise asyncio.CancelledError('First actual observation already has its single stopped writer')
+                assert ref == first[0][0] and data == first[0][1]
+                replayed.append(ref)
+            else:
+                assert generation == 2 and replayed
+                assert ref.id != first[0][0].id
+        return await environment(ref, rid, *args, **kwargs)
+
+    monkeypatch.setattr(workflow, '_candidate_environment', inspect_same_source)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(str(request))
+    rid = workflow.store.current()['id']
+    assert agent.proposals == 1 and len(first) == 1
+    assert workflow.store.get(rid, 'rounds/delivery')['round'] == 1
+    result = await workflow.start(run_id=rid)
+    assert result['status'] == 'SUCCEEDED' and agent.proposals == 2 and len(replayed) == 1
+    assert workflow.store.get(rid, 'rounds/delivery')['round'] == 2
+    assert workflow.store.get(rid, 'rounds/T1')['round'] == 1
+    journal = workflow.store.get(rid, 'delivery/journal')
+    failures = journal['runtime_failures']
+    assert len(failures) == 2 and len({row['identity'] for row in failures}) == 2
+    assert len({row['attempt'] for row in failures}) == 2
+    assert (project / 'app.py').read_text() == 'initial = True\n'
+    source = workflow.authoring.candidates.derived_ref(first[0][0])
+    workflow.authoring.candidates.verify_seal(source, source.seal)
+    original = workflow.authoring.candidates.record(source)
+    assert source.id == first[0][0].id and source.directory_identity == first[0][0].directory_identity
+    assert {name: original[name] for name in ('spec', 'writer', 'author_seal', 'parent')} == {
+        name: first[0][1][name] for name in ('spec', 'writer', 'author_seal', 'parent')}
+    assert 'delivery_observation = 1' in (Path(source.source) / 'calc.py').read_text()
+    calls = list(agent.calls)
+    assert (await workflow.start(run_id=rid))['status'] == 'SUCCEEDED'
+    assert agent.proposals == 2 and agent.calls == calls
+    assert workflow.store.get(rid, 'rounds/delivery')['round'] == 2
 
 
 async def test_delivery_recheck_budget_survives_new_observation_ids(tmp_path, monkeypatch):
