@@ -31,7 +31,7 @@ from .research_batch import (
 from .util import SECRET, digest, identifier
 
 
-def public_url(value: str):
+def url_syntax(value: str):
     url = urlsplit(value)
     if url.scheme not in {"https", "http"} or not url.hostname or url.username or url.password:
         raise ResearchURLRejected(url.hostname or "", "invalid_url",
@@ -39,6 +39,11 @@ def public_url(value: str):
     if any(SECRET.search(k) for k in parse_qs(url.query)):
         raise ResearchURLRejected(url.hostname, "credentials",
                                   "Research URLs must not contain credentials")
+    return url
+
+
+def public_url(value: str):
+    url = url_syntax(value)
     if url.hostname.rstrip(".").lower() == "localhost":
         raise ResearchURLRejected(url.hostname, "non_public", "Research destination must be public")
     try:
@@ -198,6 +203,16 @@ class ResearchService:
         return result
 
     async def verify(self, sources: list[SourceEvidence]) -> list[dict]:
+        # Reject a malformed proposal before *any* sibling is scheduled. Only
+        # syntax is global: DNS, target denials and missing document grants stay
+        # in the existing independent per-document acquisition/ledger path.
+        for source in sources:
+            url = urldefrag(source.url)[0]
+            if self.document_authorizations is None:
+                url_syntax(url)
+            else:
+                from .research_destinations import parse_document_url
+                parse_document_url(url)
         batch = ResearchBatch(self.resolver_config)
         token = current_batch.set(batch)
         try:

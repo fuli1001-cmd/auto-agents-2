@@ -944,6 +944,14 @@ No system settings, permissions, probe timeouts or user approval semantics chang
 
 ## Research acquisition recovery
 
+Before scheduling any source acquisition, validate the complete proposal's URL
+syntax without DNS, capture, document-attempt reservation or network access. A
+later malformed/non-HTTP(S)/credential-bearing source cannot race an earlier
+source into fetching. This preflight is syntax-only: target policy, DNS results,
+document authorization gaps and retained refusals remain in the existing
+independent per-document admission and ledger path. It does not authorize a
+request or clear any prior denial.
+
 Provider research uses one configured author, controller collection, and independent
 authority review. Provider/model comparison does not participate in this stage.
 A provider response remains a proposal. Downloading or caching a document never
