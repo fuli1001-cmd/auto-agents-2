@@ -2323,8 +2323,23 @@ the checkout was restored to the original before. Missing input with an existing
 journal refuses recapture. The actual Git/Store interruption workflow and cheap
 completed-entry routing probes are separate evidence.
 
-This does not update develop/done or wire the service into the development loop.
-Normal-loop integration, final delivery,
+The handoff now publishes its exact done afterimage in the same transaction as
+the completed journal. An immutable producer binds the original done preimage,
+original handoff input and actual completed journal. Original preparation guards
+admit only that derived afterimage. Completed-before-done records can reconcile
+the deterministic records under the same full guards without replaying Git.
+An actual interruption after journal/producer/done writes rolls all three back;
+restart consumes the known Git afterimage, publishes once and supports a
+zero-write completed read. External done drift refuses and remains untouched.
+
+Parent validation can observe this exact frozen integration input using a
+controller-only read scope bound to project, candidate, managed path and frozen
+root identity. It retains the candidate readiness frame and its provider/writer
+denials; other paths or identities refuse. Actual bwrap read/denial probes are
+separate from native provider qualification.
+
+This does not yet wire the service into the development loop or publish its
+private integration anchor. Normal-loop integration, final delivery,
 permit/cycle completion for separately authorized recovery routes, and failure
 terminal handovers remain unfinished. These local tests do not qualify a native
 provider or establish a final HEAD regression result.

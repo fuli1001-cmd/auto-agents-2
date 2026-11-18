@@ -11,13 +11,18 @@ from .util import digest
 
 def require_reserved(engine, db, rid, task, plan, saved, context, integration):
     """Read the original reservation; never sample a new before after Git."""
+    commit = require_completed_db(engine, db, rid, task, plan, saved, context)
+    return require_body(engine, db, rid, task, plan, saved, integration, commit)
+
+
+def require_body(engine, db, rid, task, plan, saved, integration, commit):
+    """Original handoff proof, also used to derive this owner's control postimage."""
     from .candidate_task_handoff import verify_after
     ref = CandidateRef.model_validate(saved['candidate'])
     key, store = PREFIX + ref.id, engine.store
     pointer = store.checkpoint_get_db(db, rid, key + '/task-integration-input')
     try:
         value = engine.artifacts.json(pointer)
-        commit = require_completed_db(engine, db, rid, task, plan, saved, context)
         entries = expected_entries(engine, integration, value['before'], commit, saved['base'])
         if (value != {'version': 1, 'candidate': ref.model_dump(), 'consumer': saved,
                 'task': task.model_dump(), 'plan': digest(plan.model_dump()),
@@ -56,11 +61,66 @@ def require_reserved(engine, db, rid, task, plan, saved, context, integration):
         raise StateConflict('Preparation task handoff evidence is missing or corrupt; do not recreate it') from exc
 
 
+def done_value(engine, db, rid, key, value, journal):
+    failure = engine.store.checkpoint_get_db(db, rid, key + '/input')
+    before = failure['input']['controls']['develop/done']
+    task = value['task']['id']
+    if (before is not None and (not isinstance(before, list) or len(before) != len(set(before)))
+            or task in (before or []) or journal.get('phase') != 'completed'):
+        raise StateConflict('Preparation task cannot replace its original done consumer')
+    return {'version': 1, 'input': engine.store.checkpoint_get_db(db, rid, key + '/task-integration-input'),
+        'journal': journal, 'before': before, 'after': sorted({*(before or []), task})}
+
+
+def control_projection(engine, db, ref):
+    """Fold only the independently proved completed handoff into original guards."""
+    from .models import TaskSpec, parse_plan
+    key, store = PREFIX + ref.id, engine.store
+    result = store.checkpoint_get_db(db, ref.run, key + '/task-integration-done')
+    if result is None:
+        return {}
+    try:
+        value = engine.artifacts.json(store.checkpoint_get_db(db, ref.run, key + '/task-integration-input'))
+        task = TaskSpec.model_validate(value['task'])
+        plan = parse_plan(store.checkpoint_get_db(db, ref.run, 'plan'))
+        from .candidate_environment_prerequisite import controller_input_read
+        with controller_input_read(engine, ref, value['before']):
+            current = require_body(engine, db, ref.run, task, plan, value['consumer'],
+                Path(value['before']['path']), value['success']['consumer']['commit'])
+        journal = store.checkpoint_get_db(db, ref.run, key + '/task-integration')
+        if (current != value or value['candidate'] != ref.model_dump()
+                or result != done_value(engine, db, ref.run, key, value, journal)
+                or store.checkpoint_get_db(db, ref.run, 'develop/done') != result['after']):
+            raise StateConflict('Preparation task lost its exact completed done/journal publication')
+        return {'develop/done': (result['before'], result['after'])}
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Completed preparation task handoff evidence is unavailable') from exc
+
+
+def finish_done(engine, rid, task, plan, saved, context, integration, value, journal):
+    """Reconcile only known completed Git/journal; no merge or fresh capture."""
+    ref = CandidateRef.model_validate(saved['candidate'])
+    key, store = PREFIX + ref.id, engine.store
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if (require_reserved(engine, db, rid, task, plan, saved, context, integration) != value
+                or store.checkpoint_get_db(db, rid, key + '/task-integration') != journal):
+            raise StateConflict('Known task handoff changed before done reconciliation')
+        expected = done_value(engine, db, rid, key, value, journal)
+        if (store.checkpoint_get_db(db, rid, key + '/task-integration-done') is not None
+                or store.checkpoint_get_db(db, rid, 'develop/done') != expected['before']):
+            raise StateConflict('Task done consumer changed; preserve its newer value')
+        store._put(db, rid, key + '/task-integration-done', expected)
+        store._put(db, rid, 'develop/done', expected['after'])
+    return journal['after']
+
+
 def integrate(engine, rid, task, plan, saved, context, integration):
     """Use the existing controlled task merge and its exact Git/Store recovery."""
     from .candidate_task_handoff import integrate as normal_integrate
     integration = Path(integration)
     key, store = PREFIX + saved['candidate']['id'], engine.store
+    completed = None
     if store.get(rid, key + '/task-integration-input') is None:
         if (store.get(rid, key + '/task-integration') is not None
                 or store.get(rid, key + '/task-integration/intent') is not None):
@@ -73,7 +133,12 @@ def integrate(engine, rid, task, plan, saved, context, integration):
         if current is not None and current['phase'] == 'completed':
             # require_reserved already consumed the original intent, full task
             # evidence and exact completed checkout in this read snapshot.
-            return current['after']
+            if store.checkpoint_get_db(db, rid, key + '/task-integration-done') is not None:
+                control_projection(engine, db, CandidateRef.model_validate(saved['candidate']))
+                return current['after']
+            completed = current
+    if completed is not None:
+        return finish_done(engine, rid, task, plan, saved, context, integration, value, completed)
     def require(actual_engine, actual_run, actual_task, actual_saved, *, transaction):
         if (actual_engine is not engine or actual_run != rid or actual_task != task or actual_saved != saved
                 or require_reserved(engine, transaction, rid, task, plan, saved, context, integration) != value):
@@ -82,7 +147,12 @@ def integrate(engine, rid, task, plan, saved, context, integration):
     def publication(db, before, after):
         if require_reserved(engine, db, rid, task, plan, saved, context, integration) != value:
             raise StateConflict('Task merge evidence changed before journal completion')
-        return {}  # done/ref publication remains a separate bounded step.
+        if store.checkpoint_get_db(db, rid, key + '/task-integration-done') is not None:
+            raise StateConflict('Task done was already published by another handoff')
+        result = done_value(engine, db, rid, key, value, after)
+        if store.checkpoint_get_db(db, rid, 'develop/done') != result['before']:
+            raise StateConflict('Task done consumer changed before merge completion')
+        return {key + '/task-integration-done': result, 'develop/done': result['after']}
     return normal_integrate(engine, rid, task, saved, integration, value['before'], _owner={
         'key': key + '/task-integration', 'success': value['success'], 'require': require,
         'publication': publication})

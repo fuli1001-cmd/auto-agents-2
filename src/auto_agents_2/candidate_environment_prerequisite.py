@@ -16,6 +16,7 @@ from .util import digest
 
 PREFIX = 'candidate-environment-prerequisite/'
 _readiness_scope = ContextVar('initial_preparation_readiness_scope', default=None)
+_controller_input_scope = ContextVar('preparation_controller_input_read', default=None)
 KEYS = ('clarify', 'provider_research', 'prototype', 'prototype_approval', 'design', 'plan',
         'authority/protocol', 'authority/accepted/design', 'authority/accepted/plan', 'plan_revision/current',
         'task_origins', 'develop/done', 'recovery/active', 'control/cancel')
@@ -111,6 +112,8 @@ def _current(engine, db, frozen, *, marked):
             store.checkpoint_get_db(db, ref.run, key + '/input')))
     from .candidate_preparation_success import projection as success_projection
     expected_controls.update({name: after for name, (_, after) in success_projection(engine, db, ref).items()})
+    from .candidate_preparation_handoff import control_projection as handoff_projection
+    expected_controls.update({name: after for name, (_, after) in handoff_projection(engine, db, ref).items()})
     if controls(engine, db, ref.run) != expected_controls:
         raise StateConflict('Failed preparation authority/answers/budgets/consumer changed')
     if engine.config.load().sensitive_paths != frozen['candidate_record']['spec']['sensitive_paths']:
@@ -517,6 +520,15 @@ def require_revalidation_reservation(engine, db, ref, key):
     result = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation')
     choice = engine.store.checkpoint_get_db(db, ref.run, key + '/revalidation-choice')
     current = revalidation_value(engine, db, ref, key)
+    from .candidate_preparation_handoff import control_projection as handoff_projection
+    handoff = handoff_projection(engine, db, ref)
+    if handoff:
+        old_controls = {**current['controls']}
+        for name, (before, after) in handoff.items():
+            if old_controls.get(name) != after:
+                raise StateConflict('Integrated preparation lost its exact done postimage')
+            old_controls[name] = before
+        current = {**current, 'controls': old_controls}
     from .candidate_preparation_success import projection as success_projection
     success = success_projection(engine, db, ref)
     if success:
@@ -705,9 +717,32 @@ def require_readiness_dispatch():
 
 def require_controller_git_read(controller):
     frame = _readiness_scope.get()
-    if frame is not None and (not controller.readonly or controller.project != frame.engine.project
-            or controller.source != Path(frame.ref.source)):
-        raise StateConflict('Readiness cannot borrow another controller Git source or a writer')
+    if frame is not None:
+        extra = _controller_input_scope.get()
+        owned = extra == (frame.engine.project, frame.ref.model_dump(), controller.source)
+        if (not controller.readonly or controller.project != frame.engine.project
+                or controller.source != Path(frame.ref.source) and not owned):
+            raise StateConflict('Readiness cannot borrow another controller Git source or a writer')
+
+
+@contextmanager
+def controller_input_read(engine, ref, before):
+    """Observe only this exact managed handoff input, retaining provider denial."""
+    import stat
+
+    from .safe_files import directory_fd
+    path = Path(before['path'])
+    if path != engine.store.root / 'worktrees' / ref.run / 'integration':
+        raise StateConflict('Controller input read requires the original managed integration')
+    with directory_fd(path) as fd:
+        info = os.fstat(fd)
+        if [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)] != before['root']:
+            raise StateConflict('Controller input read lost its frozen integration root')
+        token = _controller_input_scope.set((engine.project, ref.model_dump(), path))
+        try:
+            yield
+        finally:
+            _controller_input_scope.reset(token)
 
 
 def _ready_value(frame, observation):

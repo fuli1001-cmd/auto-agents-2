@@ -53,3 +53,36 @@ def test_readonly_controller_query_detaches_formal_mounts_but_keeps_provider_and
         _readiness_scope.reset(source_token)
     assert git(project, 'rev-parse', 'HEAD') == head
     assert (project / '.git/index').read_bytes() == index
+
+
+def test_exact_managed_input_observer_keeps_provider_and_writer_denied(candidate):  # noqa: F811
+    import stat
+
+    from auto_agents_2.candidate_environment_prerequisite import controller_input_read
+    from auto_agents_2.workspace import WorkspaceManager
+    candidates, ref, project = candidate
+    base = candidates.record(ref)['baseline']['commit']
+    work = WorkspaceManager(project).allocate(ref.run, 'integration', base)
+    info = work.stat()
+    before = {'path': str(work), 'root': [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)]}
+    observer = CandidateGit(project, work, candidates.store.root / 'candidate-control' / 'input-observer', readonly=True)
+    engine = SimpleNamespace(project=project, store=candidates.store)
+    token = _readiness_scope.set(SimpleNamespace(engine=engine, ref=ref))
+    try:
+        with pytest.raises(StateConflict, match='another controller Git source'):
+            observer.tree(base)
+        with controller_input_read(engine, ref, before):
+            assert observer.tree(base) == git(project, 'rev-parse', base + '^{tree}')
+            with pytest.raises(StateConflict, match='model/provider'):
+                with provider_scope():
+                    pytest.fail('Input observation cannot authorize a provider')
+            with pytest.raises(StateConflict, match='cannot perform index'):
+                observer.run('read-tree', '--empty')
+        with pytest.raises(StateConflict, match='frozen integration root'):
+            with controller_input_read(engine, ref, {**before, 'root': [info.st_dev, info.st_ino + 1, before['root'][2]]}):
+                pytest.fail('Changed input identity cannot enter read scope')
+        with pytest.raises(StateConflict, match='original managed integration'):
+            with controller_input_read(engine, ref, {**before, 'path': str(project)}):
+                pytest.fail('Another input cannot enter read scope')
+    finally:
+        _readiness_scope.reset(token)

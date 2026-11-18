@@ -54,8 +54,7 @@ async def test_actual_task_merge_git_before_store_reconciles_without_merge_or_do
     assert integrate(workflow, rid, plan.tasks[0], plan, saved, context, integration) == cuts[0]['after']
     assert workflow.store.get(rid, key + '/task-integration') == cuts[0]
     monkeypatch.setattr(workflow.store, '_put', no_work)
-    # The generic handoff re-publishes an identical completed record. Test its
-    # real protocol without pretending this is a no-write API on completed use.
-    assert workflow.store.get(rid, 'develop/done', []) == []
+    assert integrate(workflow, rid, plan.tasks[0], plan, saved, context, integration) == cuts[0]['after']
+    assert workflow.store.get(rid, 'develop/done', []) == ['T1']
     assert workflow.store.task_origin_state(rid) == budgets
     assert git(integration, 'rev-parse', 'HEAD') == cuts[0]['after']['head']
