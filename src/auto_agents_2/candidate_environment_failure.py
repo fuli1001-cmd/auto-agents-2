@@ -414,6 +414,10 @@ def require_owner(store, db, rid, binding):
         return (store._submitted_answers(db, rid) if name == 'authority/submitted-answers'
                 else store.checkpoint_get_db(db, rid, name))
     owner = get(binding['owner'])
+    if owner and owner.get('phase') == 'initial_author_reserved':
+        from .candidate_initial_repair import require_author_owner as require_initial_author
+        require_initial_author(store, db, rid, binding, owner)
+        return owner
     if owner and owner.get('phase') == 'generator_recheck':
         from .candidate_generator_recheck import require as require_generator_recheck
         require_generator_recheck(store, db, rid, binding, owner)
@@ -470,7 +474,7 @@ def recovery_transaction_guard(store, db, rid, updates, *, dispatch=False):
         from .failed_environment_plan import validate_updates
         validate_updates(store, db, rid, binding, owner, updates, dispatch)
         return binding, owner
-    if owner.get('phase') == 'author_reserved':
+    if owner.get('phase') in {'author_reserved', 'initial_author_reserved'}:
         if dispatch or 'recovery/active' in updates:
             raise StateConflict('A reserved repair author cannot reopen its earlier diagnostic dispatcher')
         return binding, owner
@@ -516,7 +520,7 @@ def publish_recovery_owner(store, db, rid, owned, updates):
     if owner.get('phase') == 'plan_activated':
         from .failed_environment_plan import publish_controls
         return publish_controls(store, db, rid, binding, owner, updates)
-    if owner.get('phase') == 'author_reserved':
+    if owner.get('phase') in {'author_reserved', 'initial_author_reserved'}:
         return  # The immutable author handoff owns its distinct terminal receipt.
     controls = {**owner.get('controls', {})}
     for key in updates:

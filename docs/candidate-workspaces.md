@@ -74,6 +74,14 @@ No task consumer or implementation round advances during materialization. The
 immutable initialization type still blocks leases, precheck, execution and
 acceptance until its separate writer admission is implemented.
 
+An initial resolver author-reservation helper now binds that single candidate to
+the original started task permit and atomically publishes the next cumulative
+round, task consumer/state and diagnostic-owner handover. Replay verifies the
+original creation proof and derives the exact round afterimage; it cannot refresh
+from current budgets. This helper is not yet the normal author entry and issues
+no lease. Native dispatch, new-source environment/checks/review and terminal
+publication still require their own completed integration.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

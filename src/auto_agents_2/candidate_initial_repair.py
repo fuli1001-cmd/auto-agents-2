@@ -359,3 +359,129 @@ def materialize(engine, rid, task, base, plan, saved):
         return ref
     finally:
         _creation.reset(token)
+
+
+def require_author_owner(store, db, rid, binding, owner):
+    try:
+        return _require_author_owner(store, db, rid, binding, owner)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Initial resolver reserved author proof is missing or corrupt') from exc
+
+
+def _require_author_owner(store, db, rid, binding, owner):
+    """Validate only this reservation's exact controlled round/consumer afterimage."""
+    from .candidate_initial_resolution import require_diagnosis_source
+    from .candidate_workspace import CandidateWorkspace
+    from .review_authority import source_identity
+    key = owner.get('handoff', '')
+    record = store.checkpoint_get_db(db, rid, key)
+    if not record or record.get('version') != 1 or record.get('phase') != 'reserved':
+        raise StateConflict('Initial resolver author reservation is missing or unknown')
+    frozen = record['inputs']
+    def get(name):
+        return store._submitted_answers(db, rid) if name == 'authority/submitted-answers' else store.checkpoint_get_db(db, rid, name)
+    origins = {'origins': get('task_origins') or {}, 'budgets': {
+        name.removeprefix('rounds/'): value for name, value in store.checkpoint_rows_db(db, rid, prefix='rounds/')
+        if name != 'rounds/delivery'}}
+    ref = CandidateRef.model_validate(record['candidate'])
+    origin = record['spec']['origin']
+    budget_before = frozen['origin_state']['budgets'][origin]
+    budget_after = {**budget_before, 'round': budget_before['round'] + 1}
+    materialization = record['materialization']
+    creating = {name: value for name, value in materialization.items()
+        if name not in {'candidate', 'candidate_record', 'phase'}} | {'phase': 'creating'}
+    if (key != 'candidate-initial-repair-author/' + record['initialization']['hash']
+            or frozen['source'] != binding or binding['candidate']['run'] != rid
+            or record['spec'] != materialization['spec'] or materialization.get('phase') != 'prepared'
+            or record['candidate'] != materialization['candidate']
+            or record['candidate_record'] != materialization['candidate_record']
+            or record['initialization'] != materialization['input']
+            or record['candidate_owner'] != {'version': 1,
+                'owner': 'candidate-initial-repair-materialization/' + record['initialization']['hash'],
+                'candidate': ref.model_dump(), 'initialization': record['initialization']}
+            or record['state'] != {**frozen['state'], 'implementation': 'in_progress'}
+            or record['origin_state'] != {'origins': frozen['origin_state']['origins'],
+                'budgets': {**frozen['origin_state']['budgets'], origin: budget_after}}
+            or record['spec']['generation'] != budget_after['round']
+            or record['consumer'].get('generation') != budget_after['round']
+            or record['consumer'].get('initial_resolution_repair') != key
+            or record['consumer'].get('previous_evidence') != frozen['consumer']
+            or owner != {**frozen['previous_owner'], 'phase': 'initial_author_reserved', 'handoff': key}
+            or get(binding['task_key']) != record['consumer'] or get(binding['state_key']) != record['state']
+            or get(frozen['permit_key']) != frozen['permit'] or get(frozen['cycle_key']) != frozen['cycle']
+            or any(get(name) != value for name, value in frozen['previous_owner'].get('controls', {}).items())
+            or source_identity(get) != binding['authority_sources'] or origins != record['origin_state']
+            or get('candidate-initial-repair-candidate/' + ref.id) != record['candidate_owner']
+            or get('candidate-initial-repair-materialization/' + record['initialization']['hash']) != record['materialization']
+            or get('candidate-initial-repair-materialization/' + record['initialization']['hash'] + '/created') != {
+                'version': 1, 'owner': digest(creating), 'input': record['initialization'],
+                'candidate': ref.model_dump(), 'candidate_record': record['candidate_record']}
+            or get('workspace-candidate/' + ref.id) != record['candidate_record']):
+        raise StateConflict('Initial resolver author source, history, permit, authority or round afterimage changed')
+    candidates = CandidateWorkspace(store, None)
+    require_diagnosis_source(candidates, binding)
+    candidates.verify_seal(ref, ref.seal)
+    if candidates.artifacts.json(ref.baseline) != record['candidate_record']['baseline']:
+        raise StateConflict('Initial resolver reserved candidate baseline archive changed')
+    return record
+
+
+def reserve_author(engine, rid, task, base, plan, saved, context):
+    """One next round, one materialized candidate; no lease or native dispatch."""
+    from .task_feedback import author_input, selected_feedback
+    existing = saved.get('initial_resolution_repair')
+    if existing:
+        binding = saved['previous_evidence']['candidate_environment_failure']
+        with engine.store.connect() as db:
+            db.execute('BEGIN')
+            owner = engine.store.checkpoint_get_db(db, rid, binding['owner'])
+            record = require_author_owner(engine.store, db, rid, binding, owner)
+            if existing != owner['handoff']:
+                raise StateConflict('Initial resolver consumer points to another author reservation')
+        return record['consumer']
+    ref = materialize(engine, rid, task, base, plan, saved)
+    frozen = inputs(engine, rid, task, base, plan, saved)
+    data = engine.authoring.candidates.record(ref)
+    initialization = data['initialization']
+    materialization_key = 'candidate-initial-repair-materialization/' + initialization['hash']
+    materialization = engine.store.get(rid, materialization_key)
+    candidate_owner = engine.store.get(rid, 'candidate-initial-repair-candidate/' + ref.id)
+    origin = task.origin_id or task.id
+    before = frozen['origin_state']['budgets'][origin]
+    after = {**before, 'round': before['round'] + 1}
+    state = {**frozen['state'], 'implementation': 'in_progress'}
+    key = 'candidate-initial-repair-author/' + initialization['hash']
+    feedback = {**selected_feedback(saved), **{name: saved[name] for name in
+        ('checks', 'review', 'environment_error', 'environment_failure', 'candidate_error') if name in saved}}
+    request = engine._candidate_task_request(rid, task, Path(ref.source), plan, context, state, feedback, saved)
+    updated = {'output_protocol': 'workspace-files-v1', 'phase': 'authoring', 'base': base,
+        'contracts': saved['contracts'], 'authority_sources': frozen['source']['authority_sources'],
+        'generation': after['round'], 'request': request, 'previous_evidence': saved,
+        'baseline_initialization': {**engine.authoring.candidates.artifacts.json(initialization), 'receipt': initialization},
+        'initial_resolution_repair': key, 'feedback': feedback, 'recovery_permit': frozen['permit_key'],
+        'preview_permit': saved.get('preview_permit'), 'source_hash': saved['source_hash'],
+        'observation_id': ['implementation', origin, after['round']]}
+    updated['author_input'] = author_input(engine, rid, task, updated, feedback, capture='author_invocation')
+    origin_after = {'origins': frozen['origin_state']['origins'],
+        'budgets': {**frozen['origin_state']['budgets'], origin: after}}
+    record = {'version': 1, 'phase': 'reserved', 'inputs': frozen, 'initialization': initialization,
+        'spec': data['spec'], 'candidate': ref.model_dump(), 'candidate_record': data,
+        'materialization': materialization, 'candidate_owner': candidate_owner,
+        'consumer': updated, 'state': state, 'origin_state': origin_after}
+    with engine.store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if (inputs(engine, rid, task, base, plan, saved, db=db) != frozen
+                or engine.store.checkpoint_get_db(db, rid, key) is not None
+                or engine.store.checkpoint_get_db(db, rid, materialization_key) != materialization
+                or engine.store.checkpoint_get_db(db, rid, 'candidate-initial-repair-candidate/' + ref.id) != candidate_owner
+                or engine.store.checkpoint_get_db(db, rid, 'workspace-candidate/' + ref.id) != data):
+            raise StateConflict('Initial resolver author reservation changed before its atomic round publication')
+        engine.authoring.candidates.verify_seal(ref, ref.seal)
+        engine.store._put(db, rid, key, record)
+        engine.store._put(db, rid, 'candidate/task-history/' + task.id + '/' + digest(saved), saved)
+        engine.store._put(db, rid, frozen['source']['task_key'], updated)
+        engine.store._put(db, rid, frozen['source']['state_key'], state)
+        engine.store._put(db, rid, 'rounds/' + origin, after)
+        engine.store._put(db, rid, frozen['source']['owner'], {
+            **frozen['previous_owner'], 'phase': 'initial_author_reserved', 'handoff': key})
+    return updated

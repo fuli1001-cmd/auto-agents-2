@@ -183,7 +183,7 @@ class Store:
                     'candidate_record': value.get('candidate_record')}
                 if previous.get('phase') != 'creating' or value != prepared:
                     raise StateConflict('Initial resolver materialization reservation is immutable')
-        if key.startswith('candidate-initial-repair-candidate/') or (
+        if key.startswith(('candidate-initial-repair-candidate/', 'candidate-initial-repair-author/')) or (
                 key.startswith('candidate-initial-repair-materialization/') and key.endswith('/created')):
             from .faults import StateConflict
             previous = self.checkpoint_get_db(db, rid, key)
