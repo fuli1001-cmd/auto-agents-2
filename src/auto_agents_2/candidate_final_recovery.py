@@ -11,11 +11,32 @@ from .workspace import tree_hash
 _current = ContextVar("final_recovery_source", default=None)
 
 
+def _terminal_source(engine, value, receipt):
+    """Follow only completed source-bound PlanPatch rejection observations."""
+    if receipt is None and value.get("pending", {}).get("plan_rejection") is not None:
+        receipt = engine.store.get(value["run"], "candidate/final-failure-current/" + value["candidate"]["id"])
+    guards, seen = {}, set()
+    while (value.get("pending", {}).get("plan_rejection") is not None
+           or value.get("failure", {}).get("evidence", {}).get("plan_rejection_owner") is not None):
+        identity = digest(receipt)
+        if identity in seen:
+            raise StateConflict("Final rejection source chain repeats an earlier receipt")
+        seen.add(identity)
+        from .final_plan_transition import rejected_source
+        previous, previous_receipt, proof = rejected_source(engine, value, receipt)
+        if any(name in guards and guards[name] != expected for name, expected in proof.items()):
+            raise StateConflict("Final rejection observations have conflicting terminal owners")
+        guards.update(proof)
+        value, receipt = previous, previous_receipt
+    return value, receipt, guards
+
+
 def terminal_owner_guards(engine, value, receipt):
     """The previous failure's terminal action remains immutable input evidence."""
+    value, receipt, linked = _terminal_source(engine, value, receipt)
     owner_key = value.get("pending", {}).get("joint_owner")
     if not owner_key:
-        return {}
+        return linked
     run = value["run"]
     owner = engine.store.get(run, owner_key, {})
     permit_key = owner.get("input", {}).get("permit")
@@ -27,18 +48,24 @@ def terminal_owner_guards(engine, value, receipt):
                   for task in owner.get("author", {}).get("affected", [])},
         "successor_failure": owner.get("failure", {}).get("id"), "candidate_final_source": receipt}
     original = owner.get("author", {}).get("postimages", {}).get(permit_key, {})
+    original_cycle = owner.get("input", {}).get("guards", {}).get(cycle_key)
     result_fields = {"phase", "outcome", "outcome_hash"}
     if (owner.get("phase") != "rejected" or not expected["expected_tasks"]
             or owner.get("failure", {}).get("evidence", {}).get("candidate_final_source") != receipt
             or permit.get("phase") != "completed" or permit.get("outcome") != expected
             or permit.get("outcome_hash") != digest(expected)
             or {k: v for k, v in permit.items() if k not in result_fields} != {k: v for k, v in original.items() if k not in result_fields}
-            or cycle.get("phase") != "completed" or cycle.get("outcomes") != expected):
+            or not original_cycle or original_cycle.get("id") != permit.get("cycle_id")
+            or cycle != {**original_cycle, "phase": "completed", "outcomes": expected}):
         raise StateConflict("Final source lost its exact previous terminal permit and cycle outcome")
-    return {owner_key: owner, permit_key: permit, cycle_key: cycle}
+    return {**linked, owner_key: owner, permit_key: permit, cycle_key: cycle}
 
 
 def inspection_kind(engine, value, receipt=None):
+    original, original_receipt, linked = _terminal_source(engine, value, receipt)
+    if linked:
+        terminal_owner_guards(engine, value, receipt)
+        return inspection_kind(engine, original, original_receipt)
     if value.get("kind") == "sealed_author_request":
         receipt = receipt or engine.store.get(value["run"], "candidate/final-failure-current/" + value["candidate"]["id"])
         terminal_owner_guards(engine, value, receipt)

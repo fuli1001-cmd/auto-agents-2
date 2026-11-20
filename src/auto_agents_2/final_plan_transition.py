@@ -24,8 +24,9 @@ def _authority_at(store, db, rid):
 
 def _checked_source(store, rid, record):
     from .candidate_workspace import CandidateWorkspace
+    from .store import Store
     ref = CandidateRef.model_validate(record["snapshot"]["candidate"])
-    candidates = CandidateWorkspace(store, None)
+    candidates = CandidateWorkspace(Store(store.root.parent, readonly=True), None)
     data = candidates.execution_state(ref)
     candidates.verify_seal(ref, ref.seal)
     if data != record["guards"]["workspace-candidate/" + ref.id] or data.get("acceptance"):
@@ -414,6 +415,26 @@ async def prepare(engine, rid, active, plan, key, record):
     return prepared
 
 
+def _rejection_review(engine, rid, evidence, *, db=None):
+    """Retain the existing independent receipt and actual response, no replay."""
+    raw = evidence.get("patch_review")
+    if raw is None:
+        return None, None
+    try:
+        receipt = engine.authority.receipt(rid, raw)
+        operation = receipt["operation"]
+        get = (lambda name: engine.store.checkpoint_get_db(db, rid, name)) if db is not None else (
+            lambda name: engine.store.get(rid, name))
+        invocation = get("invocation/" + operation)
+        if (get("authority/reviews/" + digest(raw)) != receipt or not invocation
+                or invocation.get("result") != raw
+                or engine.artifacts.json(invocation["artifact"]) != raw):
+            raise ValueError("Independent rejection response differs")
+        return receipt, invocation
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict("Final plan rejection lost its original review invocation/response; do not reissue it") from exc
+
+
 def reject(engine, rid, active, failure, identity, evidence):
     """Record a real plan rejection as a new observation of the same failed F."""
     key = PREFIX + digest([failure.evidence["candidate_final_source"], active["permit"]])
@@ -422,6 +443,7 @@ def reject(engine, rid, active, failure, identity, evidence):
     if completed:
         if completed.get("input_hash") != digest(record) or completed.get("evidence") != evidence:
             raise StateConflict("Completed final plan rejection changed; preserve its original outcome")
+        rejected_source(engine, engine.artifacts.json(completed["source"]), completed["source"])
         return FailureRecord.model_validate(completed["active"]["failure"])
     require_input(engine, rid, key, record or {})
     store = engine.store
@@ -433,13 +455,20 @@ def reject(engine, rid, active, failure, identity, evidence):
     if count != active["attempt"]:
         raise StateConflict("Final plan rejection lost its cumulative observation count")
     number = count + 1
+    replanning = store.get(rid, "replanning/pending")
+    raw_review = evidence.get("patch_review")
+    review_receipt, review_invocation = _rejection_review(engine, rid, evidence)
     observed = failure.model_copy(update={
         "evidence": {**{name: value for name, value in failure.evidence.items() if name != "candidate_final_source"},
                      **evidence, "previous_final_source": record["failure"], "plan_rejection_owner": key},
         "evidence_refs": list(dict.fromkeys([*failure.evidence_refs, rejection_key])),
         "observation_id": digest([rid, failure.id, number])})
     pending = {**record["guards"]["candidate/readme"],
-               "plan_rejection": {"owner": key, "observation": observed.model_dump()}}
+               "plan_rejection": {"owner": key, "input_hash": digest(record),
+                   "replanning_hash": digest(replanning), "review_hash": digest(review_receipt),
+                   "review_invocation_hash": digest(review_invocation),
+                   "review_artifact": review_invocation["artifact"] if review_invocation else None,
+                   "observation": observed.model_dump()}}
     ref = CandidateRef.model_validate(record["snapshot"]["candidate"])
     value = {"version": 1, "run": rid, "consumer": "candidate/readme", "pending": pending,
              "candidate": ref.model_dump(), "failure": observed.model_dump(),
@@ -449,9 +478,11 @@ def reject(engine, rid, active, failure, identity, evidence):
     next_active = {"version": 2, "failure": observed.model_dump(), "attempt": number}
     outcome = {"status": "rejected", "evidence": rejection_key, "candidate_final_source": receipt}
     updates = engine.recovery_policy.completion_updates(rid, record["permit"], outcome)
-    replanning = store.get(rid, "replanning/pending")
     guards = {**record["guards"], counter_key: count, "replanning/pending": replanning,
               rejection_key: store.get(rid, rejection_key), key + "/rejection": None}
+    if raw_review is not None:
+        guards["authority/reviews/" + digest(raw_review)] = review_receipt
+        guards["invocation/" + review_receipt["operation"]] = review_invocation
     basis = store.get(rid, "recovery/patch-progress-basis/" + identity)
     progress_event = None
     if basis:
@@ -481,7 +512,8 @@ def reject(engine, rid, active, failure, identity, evidence):
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         if (any(store.checkpoint_get_db(db, rid, name) != expected for name, expected in guards.items())
-                or _authority_at(store, db, rid) != record["authority_sources"]):
+                or _authority_at(store, db, rid) != record["authority_sources"]
+                or _rejection_review(engine, rid, evidence, db=db) != (review_receipt, review_invocation)):
             raise StateConflict("Final plan rejection lost its exact source/authority consumer")
         _checked_source(store, rid, record)
         if (git(Path(record["integration"]), "rev-parse", "HEAD") != record["base"]
@@ -497,6 +529,96 @@ def reject(engine, rid, active, failure, identity, evidence):
         store._event(db, rid, "recovery.requested", {"failure": observed.id, "owner": "final",
             "component": observed.component, "kind": observed.kind, "source": receipt})
     return observed
+
+
+def rejected_source(engine, value, receipt):
+    """Consume one completed same-F rejection, preserving its earlier owner."""
+    marker = value.get("pending", {}).get("plan_rejection")
+    key = value.get("failure", {}).get("evidence", {}).get("plan_rejection_owner")
+    if marker is None and key is None:
+        return None
+    try:
+        if not isinstance(key, str) or not key.startswith(PREFIX) or not isinstance(marker, dict):
+            raise ValueError("Missing rejection owner")
+        store = engine.store
+        record, result = store.get(value["run"], key), store.get(value["run"], key + "/rejection")
+        rid = value["run"]
+        if (not record or not result or marker.get("input_hash") != digest(record)
+                or key != PREFIX + digest([record["failure"], record["permit"]])):
+            raise ValueError("Missing immutable rejection input binding")
+        previous_receipt = record["failure"]
+        previous = engine.artifacts.json(previous_receipt)
+        active = record["guards"]["recovery/active"]
+        failure = FailureRecord.model_validate(active["failure"])
+        number = active["attempt"] + 1
+        identity = f"{failure.id}/{active['attempt']}"
+        rejection_key = "recovery/patch-rejection/" + identity
+        evidence = result["evidence"]
+        observed = failure.model_copy(update={
+            "evidence": {**{name: item for name, item in failure.evidence.items() if name != "candidate_final_source"},
+                **evidence, "previous_final_source": previous_receipt, "plan_rejection_owner": key},
+            "evidence_refs": list(dict.fromkeys([*failure.evidence_refs, rejection_key])),
+            "observation_id": digest([rid, failure.id, number])})
+        raw_review = evidence.get("patch_review")
+        review_receipt, review_invocation = _rejection_review(engine, rid, evidence)
+        expected_marker = {"owner": key, "input_hash": digest(record),
+            "replanning_hash": digest(result["replanning"]), "review_hash": digest(review_receipt),
+            "review_invocation_hash": digest(review_invocation),
+            "review_artifact": review_invocation["artifact"] if review_invocation else None,
+            "observation": observed.model_dump()}
+        pending = {**previous["pending"], "plan_rejection": expected_marker}
+        expected_value = {"version": 1, "run": rid, "consumer": "candidate/readme", "pending": pending,
+            "candidate": previous["candidate"], "failure": observed.model_dump(), "environment": previous["environment"]}
+        observed = observed.model_copy(update={"evidence": {**observed.evidence, "candidate_final_source": receipt}})
+        next_active = {"version": 2, "failure": observed.model_dump(), "attempt": number}
+        outcome = {"status": "rejected", "evidence": rejection_key, "candidate_final_source": receipt}
+        expected_result = {"version": 1, "phase": "rejected", "input_hash": digest(record),
+            "evidence": evidence, "active": next_active, "source": receipt, "replanning": result["replanning"]}
+        permit_key = record["permit"]
+        before_permit = record["guards"][permit_key]
+        cycle_key = "recovery/cycles/" + before_permit["cycle_id"]
+        before_cycle = record["guards"][cycle_key]
+        expected_permit = {**before_permit, "phase": "completed", "outcome": outcome, "outcome_hash": digest(outcome)}
+        expected_cycle = {**before_cycle, "phase": "completed", "outcomes": outcome}
+        if (value != expected_value or marker != expected_marker or result != expected_result
+                or engine.artifacts.json(receipt) != value
+                or engine.artifacts.reference(value, "candidate_final_failure") != receipt
+                or record["guards"]["candidate/readme"] != previous["pending"]
+                or record["snapshot"]["candidate"] != previous["candidate"]
+                or record["snapshot"]["failure"] != previous_receipt
+                or failure.evidence.get("candidate_final_source") != previous_receipt
+                or record["authority_sources"] != previous["pending"]["authority_sources"]
+                or record["origin_state"] != previous["pending"]["origin_state"]
+                or before_permit.get("phase") not in {"reserved", "started"} or before_permit.get("outcome")
+                or before_permit.get("owner") != "final" or before_permit["action"]["action"] != "plan_patch"
+                or before_permit["action"] != active["decision"]
+                or before_permit.get("source_hash") != record["snapshot"]["source_hash"]
+                or before_permit.get("plan_hash") != digest(record["plan"])
+                or before_permit.get("authority_sources") != record["authority_sources"]):
+            raise ValueError("Rejection changed its original source or permission")
+        completed_key = f"recovery/completed/{failure.id}/{active['attempt']}"
+        observation_key = f"recovery/failures/{failure.id}/{number}"
+        guards = {key: record, key + "/rejection": expected_result, rejection_key: evidence,
+            permit_key: expected_permit, cycle_key: expected_cycle,
+            "candidate/final-failure/" + previous_receipt["hash"]: previous_receipt,
+            "candidate/final-failure/" + receipt["hash"]: receipt,
+            completed_key: {**active, "phase": "completed", "outcome": outcome, "final_plan_transition": key},
+            observation_key: observed.model_dump()}
+        if raw_review is not None:
+            guards["authority/reviews/" + digest(raw_review)] = review_receipt
+            guards["invocation/" + review_receipt["operation"]] = review_invocation
+        for name in (record.get("joint_owner"), record.get("old_permit")):
+            if name:
+                guards[name] = record["guards"][name]
+        if record.get("old_permit"):
+            old_cycle = "recovery/cycles/" + record["guards"][record["old_permit"]]["cycle_id"]
+            guards[old_cycle] = record["guards"][old_cycle]
+        if any(store.get(rid, name) != expected for name, expected in guards.items()):
+            raise ValueError("Completed rejection lost its exact control postimages")
+        _checked_source(store, rid, record)
+        return previous, previous_receipt, guards
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict("Final plan rejection lost its exact source/input/terminal proof; preserve without replay") from exc
 
 
 def require_input(engine, rid, key, record):
@@ -524,7 +646,7 @@ def require_input(engine, rid, key, record):
 
 
 def reserve(engine, rid, active, plan):
-    from .candidate_final_recovery import require
+    from .candidate_final_recovery import require, terminal_owner_guards
     failure = FailureRecord.model_validate(active["failure"])
     receipt = failure.evidence.get("candidate_final_source")
     permit_key = active.get("permit")
@@ -571,6 +693,10 @@ def reserve(engine, rid, active, plan):
                   "develop/task/" + task.id, "task_state/" + task.id, "rounds/" + (task.origin_id or task.id))}}
     if joint_key:
         guards.update({joint_key: joint, old_permit: store.get(rid, old_permit)})
+    terminal = terminal_owner_guards(engine, value, receipt)
+    if any(name in guards and guards[name] != expected for name, expected in terminal.items()):
+        raise StateConflict("Final plan transition previous terminal controls changed before reservation")
+    guards.update(terminal)
     record = {"version": 1, "phase": "input_frozen", "failure": receipt, "permit": permit_key,
               "joint_owner": joint_key, "old_permit": old_permit, "plan": plan.model_dump(),
               "snapshot": {"kind": "unaccepted_final_source", "candidate": ref.model_dump(),

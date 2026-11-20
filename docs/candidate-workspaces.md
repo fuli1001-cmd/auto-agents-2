@@ -978,6 +978,15 @@ and source receipt for the same F, retaining the original receipt, permit histor
 logical failure count and no-progress budget. Continuation publication checks
 current answers and authority inside the Store transaction.
 
+A rejected final-owner PlanPatch has its own immutable source observation linked
+to the earlier failed candidate. Reading that observation validates the frozen
+transition input, actual independent review invocation/response and authority,
+both terminal permits and complete cycles, rejection archives and original source
+seal. It does not compare the new refusal receipt against the older writer's
+terminal receipt or reopen that writer. Reservation and later publication retain
+the complete earlier terminal controls. Missing or changed proof refuses readonly;
+an older incomplete rejection without the input binding is retained, not rebuilt.
+
 Controlled tests cover the original single-writer repair/plan-amendment sequence,
 same-source task and final reviews, explicit/nonroot command inputs, private merge
 and Git interruptions, independent plan refusal, and authority/publication races.
