@@ -153,8 +153,21 @@ The exact AUTHOR_SEALED candidate and independent producer publish atomically.
 Recovery after artifact publication or transaction rollback does not recapture or
 reauthor. Completed replay rechecks original response/cleanup, all archived output,
 the actual source and candidate postimage; missing objects or downgraded state
-cannot be repaired by replay. Normal authoring consumer publication and task
-environment/checks/review/acceptance remain separate unfinished integration.
+cannot be repaired by replay. Task environment/checks/review/acceptance remain
+separate unfinished integration.
+
+The normal shared authoring service can now finish that known response and seal
+into its original journal. Its immutable completion producer binds the original
+metadata as a proposal, exact response/cleanup, fixed seal, request and journal
+before/after images. Publication rechecks full authority, permits, source and
+cumulative budgets in the same transaction. Both first return and restart use
+this typed path; completed consumers cannot fall back to a new writer. A missing
+returned invocation remains an already reserved, unknown call. The first lease
+also has an immutable same-transaction witness, so resetting mutable candidate,
+writer and journal slots cannot authorize a second lease. Older experimental
+reservations lacking required independent ownership evidence remain blocked,
+without synthesizing that evidence or resetting their history. This shared
+author completion is not yet the ordinary task execution/acceptance continuation.
 
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted

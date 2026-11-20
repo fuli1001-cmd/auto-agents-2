@@ -439,6 +439,32 @@ def _author_candidate_image(store, db, rid, key, record, writer, before):
     return value['after']
 
 
+def _author_result_value(store, db, rid, record, writer):
+    from .models import ImplementationMetadata
+    key = record['consumer']['initial_resolution_repair']
+    sealed = store.checkpoint_get_db(db, rid, key + '/source-seal')
+    quiescence = store.checkpoint_get_db(db, rid, key + '/quiescence')
+    if not sealed or not quiescence:
+        raise StateConflict('Initial resolver author result lacks its original seal/cleanup producers')
+    metadata = ImplementationMetadata.model_validate(quiescence['proof']['proposal']['invocation']['result']).model_dump()
+    before = {**record['authoring'], 'status': 'dispatched', 'access': writer['access']}
+    after = {**before, 'status': 'sealed', 'candidate': sealed['after']['ref'], 'metadata': metadata}
+    return {'version': 1, 'input_hash': digest(record), 'seal_hash': digest(sealed),
+        'response_hash': digest(quiescence['proof']), 'before': before, 'after': after,
+        'proposal': {'metadata': metadata}}
+
+
+def _author_journal_image(store, db, rid, record, writer):
+    key = record['consumer']['initial_resolution_repair']
+    completed = store.checkpoint_get_db(db, rid, key + '/author-result')
+    if completed is None:
+        return {**record['authoring'], 'status': 'dispatched', 'access': writer['access']}
+    value = _author_result_value(store, db, rid, record, writer)
+    if completed != value:
+        raise StateConflict('Initial resolver completed author journal lost its exact immutable producer')
+    return value['after']
+
+
 def _require_author_owner(store, db, rid, binding, owner):
     """Validate only this reservation's exact controlled round/consumer afterimage."""
     from .candidate_initial_resolution import require_diagnosis_source
@@ -455,6 +481,10 @@ def _require_author_owner(store, db, rid, binding, owner):
     ref = CandidateRef.model_validate(record['candidate'])
     writer_key = 'candidate-initial-repair-writer/' + ref.id
     writer = raw_get(writer_key)
+    first_writer = raw_get(key + '/writer-reservation')
+    if writer is None and (first_writer is not None or any(raw_get(key + suffix) is not None for suffix in (
+            '/call-preparation', '/agent-start', '/quiescence', '/output-capture/input', '/source-seal', '/author-result'))):
+        raise StateConflict('Initial resolver original writer record is missing; do not issue another lease')
     if writer is not None:
         from .candidate_workspace import WorkspaceAccess
         access = WorkspaceAccess.model_validate(writer.get('access'))
@@ -469,13 +499,18 @@ def _require_author_owner(store, db, rid, binding, owner):
         operation = record['spec']['operation'] + '/workspace/' + str(record['spec']['generation'])
         if writer.get('phase') == 'call_reserved':
             expected_writer['operation'] = operation
+        original_writer = {name: value for name, value in expected_writer.items() if name != 'operation'} | {
+            'phase': 'lease_reserved'}
         dispatched = {**record['authoring'], 'status': 'dispatched', 'access': access.model_dump()}
+        journal = _author_journal_image(store, db, rid, record, writer)
+        allowed_journals = (record['authoring'], dispatched) if journal == dispatched else (journal,)
         actual_candidate = _author_candidate_image(store, db, rid, key, record, writer, expected_candidate)
         if (writer.get('phase') not in {'lease_reserved', 'call_reserved'} or writer != expected_writer
+                or first_writer != original_writer
                 or access.candidate != ref or access.mode != 'candidate_write'
                 or access.purpose != 'task_repair' or access.input_seal != ref.seal or not access.lease
                 or raw_get('workspace-candidate/' + ref.id) != actual_candidate
-                or raw_get(record['authoring_key']) not in (record['authoring'], dispatched)):
+                or raw_get(record['authoring_key']) not in allowed_journals):
             raise StateConflict('Initial resolver writer lost its exact controlled lease afterimage')
         def get(name):
             if name == 'workspace-candidate/' + ref.id:
@@ -568,8 +603,8 @@ def require_post_call_controls(store, db, rid, binding, owner):
         writer = store.checkpoint_get_db(db, rid, 'candidate-initial-repair-writer/' + ref.id)
         if (not writer or writer.get('phase') != 'call_reserved'
                 or data != _author_candidate_image(store, db, rid, writer['author'], record, writer, writer['candidate_record'])
-                or store.checkpoint_get_db(db, rid, record['authoring_key']) != {
-                    **record['authoring'], 'status': 'dispatched', 'access': writer['access']}):
+                or store.checkpoint_get_db(db, rid, record['authoring_key'])
+                    != _author_journal_image(store, db, rid, record, writer)):
             raise StateConflict('Initial resolver post-call controls lost their exact reserved call')
         candidates.record(CandidateRef.model_validate(data['ref']))
         original = SourceSeal.model_validate(candidates.artifacts.json(ref.seal))
@@ -709,6 +744,7 @@ def reserve_writer(candidates, ref, *, attempt, publish_authoring=False):
             'authoring_key': record['authoring_key'], 'authoring': record['authoring']}
         store._put(db, ref.run, candidates._key(ref.id), updated)
         store._put(db, ref.run, key, reservation)
+        store._put(db, ref.run, author_key + '/writer-reservation', reservation)
         if publish_authoring:
             store._put(db, ref.run, record['authoring_key'], {
                 **record['authoring'], 'status': 'dispatched', 'access': access.model_dump()})
@@ -890,10 +926,12 @@ def require_author_response(engine, rid, record, expected, *, db):
             'version': 1, 'input_hash': digest(record), 'preparation': digest(preparation),
             'operation': operation, 'stage': record['spec']['stage']}
         current = store.checkpoint_get_db(db, rid, 'invocation/' + operation)
+        if not isinstance(current, dict):
+            raise StateConflict('Initial resolver author call already reserved; response is unknown, do not repeat it')
         if (digest(engine.config.load().model_dump(mode='json')) != expected['config_hash']
                 or store.checkpoint_get_db(db, rid, key + '/call-preparation') != preparation
                 or store.checkpoint_get_db(db, rid, key + '/agent-start') != start
-                or not isinstance(current, dict) or current.get('identity') != start['identity']
+                or current.get('identity') != start['identity']
                 or current.get('workspace_access') != digest(expected['access'])
                 or current.get('execution_provider', current.get('provider', expected['provider'])) != expected['provider']):
             raise StateConflict('Initial resolver response differs from its original request/schema/source/provider')
@@ -1135,6 +1173,60 @@ def seal_author_output(engine, rid, record):
         store._put(db, rid, candidates._key(updated.id), value['after'])
         store._put(db, rid, key, value)
     return updated
+
+
+def complete_author_result(engine, rid, record):
+    """Finish only the existing author journal, from its original real response."""
+    from .authoring import AuthoringOutcome
+    from .models import ImplementationMetadata
+    updated = seal_author_output(engine, rid, record)
+    store, candidates = engine.store, engine.authoring.candidates
+    expected = author_response_inputs(engine, record)
+    key = record['consumer']['initial_resolution_repair'] + '/author-result'
+    writer_key = 'candidate-initial-repair-writer/' + updated.id
+    with store.connect() as db:
+        db.execute('BEGIN')
+        proof = require_author_response(engine, rid, record, expected, db=db)
+        writer = store.checkpoint_get_db(db, rid, writer_key)
+        value = _author_result_value(store, db, rid, record, writer)
+        candidates.verify_seal(updated, updated.seal)
+        completed = store.checkpoint_get_db(db, rid, key)
+        if completed is not None:
+            if completed != value or store.checkpoint_get_db(db, rid, record['authoring_key']) != value['after']:
+                raise StateConflict('Completed initial resolver author result changed')
+            return AuthoringOutcome(ImplementationMetadata.model_validate(value['proposal']['metadata']), updated)
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if (store.checkpoint_get_db(db, rid, key) is not None
+                or store.checkpoint_get_db(db, rid, record['authoring_key']) != value['before']
+                or store.checkpoint_get_db(db, rid, writer_key) != writer
+                or _author_result_value(store, db, rid, record, writer) != value
+                or require_author_response(engine, rid, record, expected, db=db) != proof):
+            raise StateConflict('Initial resolver author result changed before journal publication')
+        candidates.verify_seal(updated, updated.seal)
+        store._put(db, rid, record['authoring_key'], value['after'])
+        store._put(db, rid, key, value)
+    return AuthoringOutcome(ImplementationMetadata.model_validate(value['proposal']['metadata']), updated)
+
+
+def resume_author_result(engine, spec, commit, context, parent, initialization):
+    """Known reserved calls cannot fall back to a fresh generic writer on resume."""
+    try:
+        anchor = spec.contracts.get(ANCHOR)
+        record = engine.store.get(spec.run, 'candidate-initial-repair-author/' + (anchor or ''))
+        if not record:
+            raise StateConflict('Initial resolver author request has no original reservation')
+        writer = engine.store.get(spec.run, 'candidate-initial-repair-writer/' + record['candidate']['id'])
+        if not writer or writer.get('phase') != 'call_reserved':
+            return None
+        original = engine.artifacts.json(record['initialization'])
+        if (parent is not None or record['spec'] != spec.model_dump() or record['inputs']['base'] != commit
+                or context != record['authoring']['context']
+                or initialization != {**original, 'receipt': record['initialization']}):
+            raise StateConflict('Initial resolver resumed author request differs from its frozen original')
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Initial resolver author completion evidence is missing or corrupt') from exc
+    return complete_author_result(engine, spec.run, record)
 
 
 @contextmanager

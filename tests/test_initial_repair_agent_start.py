@@ -32,7 +32,7 @@ async def test_actual_agent_start_freezes_request_schema_identity_and_refuses_lo
         return ImplementationMetadata(summary='Recorded response, no completion authority')
 
     monkeypatch.setattr(workflow.agent, 'invoke', completed)
-    with pytest.raises(StateConflict, match='typed completion handover'):
+    with pytest.raises(StateConflict, match='cleanup'):
         await workflow.authoring.generate(spec, base, consumer['request'],
             initialization=consumer['baseline_initialization'])
     assert len(calls) == 1

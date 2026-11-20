@@ -134,7 +134,7 @@ async def test_initial_author_result_cannot_enter_unwired_generic_finalization(t
     candidates = workflow.authoring.candidates
     ref = CandidateRef.model_validate(record['candidate'])
     spec = CandidateSpec.model_validate(record['spec'])
-    response = ImplementationMetadata(summary='Known response without a typed completion handover')
+    response = ImplementationMetadata(summary='Known response without managed author cleanup')
     hits, replacements = [], []
 
     async def returned(stage, context, schema, workspace, run, operation, fresh=False, *, access=None):
@@ -151,7 +151,7 @@ async def test_initial_author_result_cannot_enter_unwired_generic_finalization(t
         return response
 
     def forbidden(*args, **kwargs):
-        pytest.fail('Unwired completion must not publish a source lifecycle image, recreate or reinstall')
+        pytest.fail('Unproved response must not enter generic finalization, recreate or reinstall')
 
     monkeypatch.setattr(workflow.agent, 'invoke', returned)
     for component, name in ((candidates, 'quiesce'), (candidates, 'seal_author'),
@@ -166,7 +166,8 @@ async def test_initial_author_result_cannot_enter_unwired_generic_finalization(t
         with pytest.raises(InvalidStructuredResponse):
             await generate()
     else:
-        with pytest.raises(StateConflict, match='typed completion handover'):
+        expected = 'managed author cleanup' if result_kind == 'known' else 'lease afterimage'
+        with pytest.raises(StateConflict, match=expected):
             await generate()
     assert len(hits) == 1
     current = candidates.record(ref)

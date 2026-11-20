@@ -1,5 +1,6 @@
 """Return evidence remains separate from source quiescence/sealing authority."""
 import sys
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
@@ -14,6 +15,19 @@ from auto_agents_2.candidate_initial_repair import (
 from auto_agents_2.candidate_workspace import CandidateRef, CandidateSpec
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import Change, ImplementationResult
+
+
+@contextmanager
+def hold_completion(monkeypatch):
+    """Pause the real returned-response path before its typed completion stage."""
+    from auto_agents_2 import candidate_initial_repair
+
+    def pause(*args, **kwargs):
+        raise StateConflict('Test interruption before typed completion handover')
+
+    with monkeypatch.context() as boundary:
+        boundary.setattr(candidate_initial_repair, 'complete_author_result', pause)
+        yield
 
 
 async def written(tmp_path, monkeypatch):
@@ -32,7 +46,7 @@ async def written(tmp_path, monkeypatch):
         return await respond(stage, context, schema, work, run, operation, fresh)
 
     monkeypatch.setattr(workflow.agent, '_respond', edit)
-    with pytest.raises(StateConflict, match='typed completion handover'):
+    with hold_completion(monkeypatch), pytest.raises(StateConflict, match='typed completion handover'):
         await workflow.authoring.generate(CandidateSpec.model_validate(record['spec']), base,
             consumer['request'], initialization=consumer['baseline_initialization'])
     assert Path(ref.source, 'calc.py').read_text() == '# response proof fixture\n' + text
@@ -149,7 +163,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1,'output_toke
     consumer = reserve_author(workflow, rid, plan.tasks[0], base, plan, saved, {'specification': {}})
     record = workflow.store.get(rid, consumer['initial_resolution_repair'])
     ref = CandidateRef.model_validate(record['candidate'])
-    with pytest.raises(StateConflict, match='typed completion handover'):
+    with hold_completion(monkeypatch), pytest.raises(StateConflict, match='typed completion handover'):
         await workflow.authoring.generate(CandidateSpec.model_validate(record['spec']), base,
             consumer['request'], initialization=consumer['baseline_initialization'])
     assert Path(ref.source, 'calc.py').read_text().startswith('# controlled managed response\n')

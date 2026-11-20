@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 from test_candidate_initial_repair import dispatched
+from test_initial_repair_response import hold_completion
 
 from auto_agents_2.candidate_initial_repair import (
     require_author_owner,
@@ -35,7 +36,7 @@ async def test_actual_scoped_source_edit_keeps_strict_dispatch_and_post_call_con
         return await respond(stage, context, schema, work, run, operation, fresh)
 
     monkeypatch.setattr(workflow.agent, '_respond', actual_edit)
-    with pytest.raises(StateConflict, match='typed completion handover'):
+    with hold_completion(monkeypatch), pytest.raises(StateConflict, match='typed completion handover'):
         await workflow.authoring.generate(CandidateSpec.model_validate(record['spec']), base,
             consumer['request'], initialization=consumer['baseline_initialization'])
     data = candidates.record(ref)

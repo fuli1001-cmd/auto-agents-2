@@ -336,6 +336,15 @@ class AuthoringService:
             self.store.checkpoint(spec.run, key, saved)
         if saved.get("version") != 1:
             raise StateConflict("Unsupported authoring record")
+        from .candidate_initial_repair import ANCHOR as INITIAL_REPAIR_ANCHOR
+        initial_repair = bool(spec.contracts.get(INITIAL_REPAIR_ANCHOR))
+        if initial_repair:
+            from .candidate_initial_repair import resume_author_result
+            if not isinstance(self.agent, EngineAuthorAgent):
+                raise StateConflict('Initial resolver repair requires the existing Engine author bridge')
+            completed = resume_author_result(self.agent.engine, spec, commit, context, parent, initialization)
+            if completed is not None:
+                return completed
         ref = CandidateRef.model_validate(saved["candidate"])
         # Reconcile a committed source seal before updating the author consumer.
         # This is the one known transition, not permission to adopt arbitrary refs.
@@ -349,13 +358,11 @@ class AuthoringService:
             self.candidates.verify_seal(current, current.seal)
             ref = current
         data = self.candidates.record(ref)
-        from .candidate_initial_repair import ANCHOR as INITIAL_REPAIR_ANCHOR
-        initial_repair = bool(spec.contracts.get(INITIAL_REPAIR_ANCHOR))
         if initial_repair:
             from .candidate_initial_repair import require_author_initialization
             if not isinstance(self.agent, EngineAuthorAgent):
                 raise StateConflict('Initial resolver repair requires the existing Engine author bridge')
-            require_author_initialization(self.candidates, ref, spec, commit, initialization, saved)
+            initial_record = require_author_initialization(self.candidates, ref, spec, commit, initialization, saved)
         if saved["status"] == "sealed":
             self.candidates.verify_seal(ref, ref.seal)
             return AuthoringOutcome(schema.model_validate(saved["metadata"]), ref)
@@ -421,8 +428,8 @@ class AuthoringService:
                 saved.update(metadata=metadata.model_dump())
                 self.store.checkpoint(spec.run, key, saved)
         if initial_repair:
-            raise StateConflict('Initial resolver author result is retained; typed completion handover is not yet connected',
-                evidence_refs=['invocation/' + operation])
+            from .candidate_initial_repair import complete_author_result
+            return complete_author_result(self.agent.engine, spec.run, initial_record)
         cleanup = self.store.get(spec.run, "candidate-cleanup/" + saved["attempt"])
         if self.candidates.record(ref)["status"] == "WRITING":
             self.candidates.quiesce(access, cleanup or {})
