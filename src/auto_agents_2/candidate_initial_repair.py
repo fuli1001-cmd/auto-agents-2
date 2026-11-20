@@ -696,6 +696,11 @@ def reserve_author_call(candidates, access, operation):
             raise StateConflict('Initial resolver call differs from its actual dispatched source/request producer')
         candidates.verify_seal(ref, access.input_seal)
         require_author_owner(store, db, ref.run, binding, owner)
+        preparation = record['consumer']['initial_resolution_repair'] + '/call-preparation'
+        if store.checkpoint_get_db(db, ref.run, preparation) is not None:
+            raise StateConflict('Initial resolver call preparation already exists; do not recreate its boundary')
+        store._put(db, ref.run, preparation, {'version': 1, 'input_hash': digest(record),
+            'writer': writer, 'operation': operation})
         store._put(db, ref.run, key, {**writer, 'phase': 'call_reserved', 'operation': operation})
 
 
@@ -735,6 +740,63 @@ def validate_author_dispatch(engine, stage, context, schema, work, rid, operatio
     require_author_call(engine.authoring.candidates, access, operation)
 
 
+def record_agent_start(engine, stage, context, schema, work, rid, operation, access, identity):
+    """Freeze the actual final Engine input before its one agent entry.
+
+    No old call_reserved record is inferred to be unstarted. Only the new,
+    independently published preparation can create this immutable boundary.
+    """
+    from .evidence import invocation_identity
+    from .providers import ProviderRouter
+    if _dispatch.get() != (engine, access, operation):
+        raise StateConflict('Initial resolver agent start has no exact owning scope')
+    validate_author_dispatch(engine, stage, context, schema, work, rid, operation, access)
+    store = engine.store
+    writer_key = 'candidate-initial-repair-writer/' + access.candidate.id
+    writer = store.get(rid, writer_key)
+    if not isinstance(writer, dict) or writer.get('phase') != 'call_reserved':
+        raise StateConflict('Initial resolver agent start lost its reserved call')
+    record = store.get(rid, writer['author'])
+    if not isinstance(record, dict):
+        raise StateConflict('Initial resolver agent start lost its author reservation')
+    preparation_key = writer['author'] + '/call-preparation'
+    before = {key: value for key, value in writer.items() if key != 'operation'} | {'phase': 'lease_reserved'}
+    preparation = {'version': 1, 'input_hash': digest(record), 'writer': before, 'operation': operation}
+    cfg = engine.config.load()
+    native = isinstance(engine.agent, ProviderRouter)
+    execution = engine.agent.execution_identity(stage) if native else None
+    source = digest(access.input_seal)
+    if identity != invocation_identity(stage, context, schema, Path(work), cfg, source, execution):
+        raise StateConflict('Initial resolver final Engine identity changed during preparation')
+    transport = None
+    if native:
+        effective = engine.agent.effective(stage, cfg.active_provider)
+        transport = invocation_identity(stage, context, schema, Path(work), cfg, source,
+            digest(['selected-provider-v1', effective['provider'], effective['fingerprint']]))
+    start_key = writer['author'] + '/agent-start'
+    value = {'version': 1, 'input_hash': digest(record), 'preparation': digest(preparation),
+        'operation': operation, 'stage': stage, 'access': access.model_dump(),
+        'request': deepcopy(context), 'schema': schema.model_json_schema(), 'identity': identity,
+        'source_hash': source, 'provider': cfg.active_provider, 'execution_identity': execution,
+        'transport_identity': transport}
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        binding = record['inputs']['source']
+        owner = store.checkpoint_get_db(db, rid, binding['owner'])
+        if (not isinstance(owner, dict) or require_author_owner(store, db, rid, binding, owner) != record
+                or store.checkpoint_get_db(db, rid, writer_key) != writer
+                or store.checkpoint_get_db(db, rid, preparation_key) != preparation
+                or store.checkpoint_get_db(db, rid, start_key) is not None
+                or context != value['request'] or schema.model_json_schema() != value['schema']):
+            raise StateConflict('Initial resolver agent start lost its original preparation or already started; do not replay')
+        current_cfg = engine.config.load()
+        current_execution = engine.agent.execution_identity(stage) if native else None
+        if identity != invocation_identity(stage, context, schema, Path(work), current_cfg, source, current_execution):
+            raise StateConflict('Initial resolver agent profile changed before its start publication')
+        store._put(db, rid, start_key, value)
+    return value
+
+
 @contextmanager
 def dispatch_scope(engine, access, operation):
     require_author_call(engine.authoring.candidates, access, operation)
@@ -745,7 +807,7 @@ def dispatch_scope(engine, access, operation):
         _dispatch.reset(token)
 
 
-def require_dispatch(store, stage, context, schema, work, rid, operation, access):
+def require_dispatch(store, stage, context, schema, work, rid, operation, access, *, boundary='entry', identity=None):
     if access is None or access.mode != 'candidate_write':
         return
     ref = access.candidate if access is not None else None
@@ -762,3 +824,5 @@ def require_dispatch(store, stage, context, schema, work, rid, operation, access
         raise StateConflict('Initial resolver author dispatch has no exact owning call scope')
     engine = selected[0]
     validate_author_dispatch(engine, stage, context, schema, work, rid, operation, access)
+    if boundary == 'agent':
+        record_agent_start(engine, stage, context, schema, work, rid, operation, access, identity)

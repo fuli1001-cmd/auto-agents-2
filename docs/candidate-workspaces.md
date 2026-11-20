@@ -114,6 +114,13 @@ post-call reader grants no cleanup, result, sealing or acceptance authority.
 Both readers reconsume the original initialization and frozen skill input refs;
 lost initialization evidence at the actual last await blocks the agent call.
 
+The new logical-call preparation also has an immutable producer. At the actual
+Engine agent boundary, an independent start record freezes the complete outgoing
+request/schema, access, Engine/provider identities and original input hash under
+the same owner/budget CAS. It prevents another actual call after invocation-cache
+loss. Older calls without this preparation are unknown, not inferred unstarted.
+This start record is not native cleanup or completed-author evidence.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

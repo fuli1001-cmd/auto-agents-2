@@ -1347,6 +1347,8 @@ class WorkflowEngine:
         writing = workspace_access is not None and workspace_access.mode == "candidate_write"
         source_before = digest(workspace_access.input_seal) if writing else tree_hash(workspace)
         saved = self.store.get(rid, invocation_key, {})
+        if not isinstance(saved, dict):
+            raise StateConflict('Invocation receipt was cleared or has an unknown shape; preserve its original evidence before any call')
         from .output_limit_recovery import Incident
         historical = Incident(self.store, rid).replay_call(stage, context, schema, workspace, key, self.sandbox)
         if historical is not None:
@@ -1439,7 +1441,8 @@ class WorkflowEngine:
             from .recovery_policy import require_readonly_decision_dispatch
             require_readonly_decision_dispatch(stage, workspace, rid, key, workspace_access)
             from .candidate_initial_repair import require_dispatch as require_initial_repair_dispatch
-            require_initial_repair_dispatch(self.store, stage, context, schema, workspace, rid, key, workspace_access)
+            require_initial_repair_dispatch(self.store, stage, context, schema, workspace, rid, key, workspace_access,
+                boundary='agent', identity=identity)
             from .candidate_preparation_review import require_dispatch as require_preparation_review_dispatch
             require_preparation_review_dispatch(stage, workspace, rid, key, workspace_access,
                 context=context, schema=schema, boundary='engine')
