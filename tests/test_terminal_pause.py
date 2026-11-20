@@ -14,6 +14,7 @@ import pytest
 from auto_agents_2.store import Store
 
 SCRIPT = '''
+import faulthandler
 import sys
 from pathlib import Path
 from auto_agents_2 import cli
@@ -34,7 +35,24 @@ async def waiting(self, rid):
     interaction=choice_spec(["通过", "修改"]) if kind=="choice" else None
     await self._ask(rid, "provider/test" if kind=="confirm" else "fixture", "等待测试输入", "v1", interaction)
 cli.WorkflowEngine._execute=waiting
-cli.run(project=project, requirements="fixture" if sys.argv[3]=="new" else None, provider=None)
+# This child exercises terminal input, not Windows storage interoperability.
+# The real storage boundary is covered separately, and the outer pytest
+# preflight still runs. Refuse any non-startup use of this narrow test double.
+storage_checks=[]
+async def ready_storage(self, rid, phase, *, force=True):
+    assert phase == "startup" and force and self._execute.__func__ is waiting
+    storage_checks.append(rid)
+cli.WorkflowEngine._storage_boundary=ready_storage
+# Keep diagnostics outside the project input. A slow or stuck graceful exit
+# must retain its actual threads rather than turn into an opaque wait timeout.
+trace_path=project.parent/(project.name+'.terminal-'+sys.argv[2]+'-'+sys.argv[3]+'.trace')
+with trace_path.open('w') as trace:
+    faulthandler.dump_traceback_later(5, repeat=True, file=trace)
+    try:
+        cli.run(project=project, requirements="fixture" if sys.argv[3]=="new" else None, provider=None)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+assert storage_checks == [Store(project).current()["id"]]
 '''
 
 
@@ -63,7 +81,13 @@ def pause_once(project, kind, resume=False):
                 sent = True
             if process.poll() is not None:
                 break
-        process.wait(timeout=3)
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired as exc:
+            trace = project.parent / (project.name + '.terminal-' + kind + '-' + ('resume' if resume else 'new') + '.trace')
+            exc.add_note('Retained PTY output:\n' + output.decode(errors='replace'))
+            exc.add_note('Retained child thread stacks:\n' + (trace.read_text(errors='replace') if trace.is_file() else 'not produced'))
+            raise
         assert sent and process.returncode == 0, output.decode(errors="replace")
         assert "已暂停并保存检查点" in output.decode(errors="replace")
     finally:
