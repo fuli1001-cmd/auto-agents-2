@@ -137,6 +137,15 @@ This transition does not capture output files, advance the source seal or publis
 task results. The generic author-seal entry remains blocked for this input type
 until its separately guarded output-capture protocol is implemented.
 
+The explicit output collector now reserves that stopped-author input once and
+retains complete file objects, directory membership and modes using the existing
+descriptor-relative collector. Its final transaction rechecks the original owner,
+budgets, response/cleanup, candidate image, current source and every archived file.
+Completed consumption is readonly. A reservation without a completed observation
+remains unknown and cannot recapture a changed directory; missing completed file
+objects likewise cannot be regenerated. This observation advances no source seal,
+formal gate, task consumer or recovery outcome.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

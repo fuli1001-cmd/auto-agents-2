@@ -959,6 +959,79 @@ def quiesce_author(engine, rid, record):
     return value
 
 
+def _output_capture_current(engine, db, rid, record, expected, frozen):
+    key = record['consumer']['initial_resolution_repair']
+    proof = require_author_response(engine, rid, record, expected, db=db)
+    quiescence = engine.store.checkpoint_get_db(db, rid, key + '/quiescence')
+    if (not quiescence or quiescence['proof'] != proof
+            or frozen != {'version': 1, 'input_hash': digest(record), 'quiescence': quiescence,
+                'candidate': quiescence['after']}
+            or engine.store.checkpoint_get_db(db, rid, 'workspace-candidate/' + record['candidate']['id'])
+                != frozen['candidate']):
+        raise StateConflict('Initial resolver output capture lost its stopped-author beforeimage')
+
+
+def _require_output_entries(engine, record, entries):
+    ref = CandidateRef.model_validate(record['candidate'])
+    data = record['candidate_record']
+    try:
+        current = collect(Path(ref.source), sensitive_paths=data['spec']['sensitive_paths'],
+            placeholders=data['placeholders'], expected_root=[*ref.directory_identity, ref.directory_mode])
+        if _shape(current) != _shape(entries):
+            raise StateConflict('Initial resolver captured output bytes, members or modes changed')
+        for entry in entries.values():
+            if entry['kind'] == 'file':
+                raw = engine.artifacts.bytes(entry['object'])
+                if len(raw) != entry['size'] or digest(raw) != entry['hash']:
+                    raise StateConflict('Initial resolver captured output archive changed')
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Initial resolver captured output evidence is missing or corrupt') from exc
+
+
+def capture_author_output(engine, rid, record):
+    """Capture once after real cleanup; unknown captures cannot refresh source."""
+    store, artifacts = engine.store, engine.artifacts
+    quiescence = quiesce_author(engine, rid, record)
+    expected = author_response_inputs(engine, record)
+    key = record['consumer']['initial_resolution_repair'] + '/output-capture'
+    frozen = {'version': 1, 'input_hash': digest(record), 'quiescence': quiescence,
+        'candidate': quiescence['after']}
+    with store.connect() as db:
+        db.execute('BEGIN')
+        _output_capture_current(engine, db, rid, record, expected, frozen)
+        reserved = store.checkpoint_get_db(db, rid, key + '/input')
+        completed = store.checkpoint_get_db(db, rid, key + '/observation')
+        if reserved is not None or completed is not None:
+            if (reserved != frozen or not isinstance(completed, dict)
+                    or not isinstance(completed.get('entries'), dict)
+                    or completed != {'version': 1, 'input': frozen, 'entries': completed.get('entries')}):
+                raise StateConflict('Initial resolver output capture is unknown or changed; do not recapture')
+            _require_output_entries(engine, record, completed['entries'])
+            _output_capture_current(engine, db, rid, record, expected, frozen)
+            return completed
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        _output_capture_current(engine, db, rid, record, expected, frozen)
+        if any(store.checkpoint_get_db(db, rid, key + suffix) is not None for suffix in ('/input', '/observation')):
+            raise StateConflict('Initial resolver output capture was already reserved')
+        store._put(db, rid, key + '/input', frozen)
+    ref = CandidateRef.model_validate(record['candidate'])
+    data = frozen['candidate']
+    entries = collect(Path(ref.source), artifacts, sensitive_paths=data['spec']['sensitive_paths'],
+        placeholders=data['placeholders'], expected_root=[*ref.directory_identity, ref.directory_mode])
+    value = {'version': 1, 'input': frozen, 'entries': entries}
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        _output_capture_current(engine, db, rid, record, expected, frozen)
+        if (store.checkpoint_get_db(db, rid, key + '/input') != frozen
+                or store.checkpoint_get_db(db, rid, key + '/observation') is not None):
+            raise StateConflict('Initial resolver output capture reservation changed before publication')
+        _require_output_entries(engine, record, entries)
+        _output_capture_current(engine, db, rid, record, expected, frozen)
+        store._put(db, rid, key + '/observation', value)
+    return value
+
+
 @contextmanager
 def dispatch_scope(engine, access, operation):
     require_author_call(engine.authoring.candidates, access, operation)
