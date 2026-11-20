@@ -402,6 +402,26 @@ def require_author_owner(store, db, rid, binding, owner):
         raise StateConflict('Initial resolver reserved author proof is missing or corrupt') from exc
 
 
+def _quiescent_image(store, db, rid, key, record, writer, before):
+    value = store.checkpoint_get_db(db, rid, key + '/quiescence')
+    if value is None:
+        return before
+    if not isinstance(value, dict) or not isinstance(value.get('proof'), dict):
+        raise StateConflict('Initial resolver quiescence producer is missing or corrupt')
+    cleanup = value['proof'].get('cleanup')
+    if (not isinstance(cleanup, dict) or cleanup.get('status') != 'cleaned'
+            or cleanup.get('attempt') != record['authoring']['attempt']
+            or cleanup.get('lease') != before['writer']['lease']):
+        raise StateConflict('Initial resolver quiescence has no exact controlled cleanup')
+    after = {**before, 'status': 'QUIESCENT', 'cleanup': cleanup,
+        'writer': {**before['writer'], 'status': 'cleaned'}}
+    expected = {'version': 1, 'input_hash': digest(record), 'writer': writer,
+        'before': before, 'after': after, 'proof': value['proof']}
+    if value != expected:
+        raise StateConflict('Initial resolver quiescence changed its exact before/after image')
+    return after
+
+
 def _require_author_owner(store, db, rid, binding, owner):
     """Validate only this reservation's exact controlled round/consumer afterimage."""
     from .candidate_initial_resolution import require_diagnosis_source
@@ -433,10 +453,11 @@ def _require_author_owner(store, db, rid, binding, owner):
         if writer.get('phase') == 'call_reserved':
             expected_writer['operation'] = operation
         dispatched = {**record['authoring'], 'status': 'dispatched', 'access': access.model_dump()}
+        actual_candidate = _quiescent_image(store, db, rid, key, record, writer, expected_candidate)
         if (writer.get('phase') not in {'lease_reserved', 'call_reserved'} or writer != expected_writer
                 or access.candidate != ref or access.mode != 'candidate_write'
                 or access.purpose != 'task_repair' or access.input_seal != ref.seal or not access.lease
-                or raw_get('workspace-candidate/' + ref.id) != expected_candidate
+                or raw_get('workspace-candidate/' + ref.id) != actual_candidate
                 or raw_get(record['authoring_key']) not in (record['authoring'], dispatched)):
             raise StateConflict('Initial resolver writer lost its exact controlled lease afterimage')
         def get(name):
@@ -528,7 +549,8 @@ def require_post_call_controls(store, db, rid, binding, owner):
         ref = CandidateRef.model_validate(record['candidate'])
         data = candidates.record(ref)
         writer = store.checkpoint_get_db(db, rid, 'candidate-initial-repair-writer/' + ref.id)
-        if (not writer or writer.get('phase') != 'call_reserved' or data != writer['candidate_record']
+        if (not writer or writer.get('phase') != 'call_reserved'
+                or data != _quiescent_image(store, db, rid, writer['author'], record, writer, writer['candidate_record'])
                 or store.checkpoint_get_db(db, rid, record['authoring_key']) != {
                     **record['authoring'], 'status': 'dispatched', 'access': writer['access']}):
             raise StateConflict('Initial resolver post-call controls lost their exact reserved call')
@@ -902,6 +924,39 @@ def require_author_response(engine, rid, record, expected, *, db):
             'cleanup': cleanup, 'provider_cleanup': native_cleanup}
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise StateConflict('Initial resolver response/cleanup evidence is missing or corrupt') from exc
+
+
+def quiesce_author(engine, rid, record):
+    """Publish only a proven stopped-writer image, with its own immutable proof."""
+    store = engine.store
+    expected = author_response_inputs(engine, record)
+    key = record['consumer']['initial_resolution_repair'] + '/quiescence'
+    candidate_key = 'workspace-candidate/' + record['candidate']['id']
+    writer_key = 'candidate-initial-repair-writer/' + record['candidate']['id']
+    with store.connect() as db:
+        db.execute('BEGIN')
+        proof = require_author_response(engine, rid, record, expected, db=db)
+        writer = store.checkpoint_get_db(db, rid, writer_key)
+        before = writer['candidate_record']
+        after = {**before, 'status': 'QUIESCENT', 'cleanup': proof['cleanup'],
+            'writer': {**before['writer'], 'status': 'cleaned'}}
+        value = {'version': 1, 'input_hash': digest(record), 'writer': writer,
+            'before': before, 'after': after, 'proof': proof}
+        completed = store.checkpoint_get_db(db, rid, key)
+        if completed is not None:
+            if completed != value or store.checkpoint_get_db(db, rid, candidate_key) != after:
+                raise StateConflict('Initial resolver completed quiescence changed; do not repair its state')
+            return value
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if (store.checkpoint_get_db(db, rid, key) is not None
+                or store.checkpoint_get_db(db, rid, writer_key) != writer
+                or store.checkpoint_get_db(db, rid, candidate_key) != before
+                or require_author_response(engine, rid, record, expected, db=db) != proof):
+            raise StateConflict('Initial resolver response changed before quiescence publication')
+        store._put(db, rid, candidate_key, after)
+        store._put(db, rid, key, value)
+    return value
 
 
 @contextmanager

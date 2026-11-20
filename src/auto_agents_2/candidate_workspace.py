@@ -887,6 +887,8 @@ class CandidateWorkspace:
 
     def seal_author(self, ref):
         data = self.record(ref)
+        from .candidate_initial_repair import refuse_unadmitted
+        refuse_unadmitted(self, ref, data)
         if data["status"] != "QUIESCENT":
             raise StateConflict("Author seal requires confirmed writer cleanup")
         entries = collect(Path(ref.source), self.artifacts, sensitive_paths=data["spec"]["sensitive_paths"],

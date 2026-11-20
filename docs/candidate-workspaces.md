@@ -129,6 +129,14 @@ by PID absence. The reader remains readonly and does not quiesce or seal source.
 Its controlled local-CLI tests use explicit legacy fixture admission and are not
 installed Codex, live-model, skill-domain or provider qualification evidence.
 
+An explicit stopped-author transition now atomically publishes QUIESCENT and its
+immutable response/cleanup proof under the original source, lease, owner and full
+budget guards. Completed consumption revalidates those independent receipts and
+the exact candidate afterimage without rewriting state or invoking the author.
+This transition does not capture output files, advance the source seal or publish
+task results. The generic author-seal entry remains blocked for this input type
+until its separately guarded output-capture protocol is implemented.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current
