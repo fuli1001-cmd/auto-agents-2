@@ -52,29 +52,63 @@ def _historical_consumption(engine, rid, key, permit, previous, revision):
     """Validate the ORIGINAL grant in a separate read-only historical view."""
     if permit.get("resolution_diagnosis") or permit.get("recording") or permit.get("authority_patch"):
         return False  # Specialized recovery keeps its own reconciliation path.
+    from copy import copy
     from types import SimpleNamespace
 
     from .recovery_policy import RecoveryPolicy
     from .workflow_authority import WorkflowAuthority
 
-    class HistoricalStore:
-        def get(self, run_id, name, default=None):
-            if run_id == rid and name in {"plan", "plan_revision/current"}:
-                return previous if name == "plan" else revision
-            return engine.store.get(run_id, name, default)
+    with engine.store.connect() as snapshot:
+        snapshot.execute("BEGIN")
+        projection = {"plan": previous, "plan_revision/current": revision}
 
-        def authority_get(self, run_id, name):
-            if name in {"plan", "plan_revision/current"}:
+        class HistoricalStore:
+            def get(self, run_id, name, default=None):
+                if run_id == rid and name in projection:
+                    return projection[name]
+                return engine.store.checkpoint_get_db(snapshot, run_id, name, default)
+
+            def authority_get(self, run_id, name):
+                if name == "authority/submitted-answers":
+                    return engine.store._submitted_answers(snapshot, run_id)
                 return self.get(run_id, name)
-            return engine.store.authority_get(run_id, name)
 
-    historical = SimpleNamespace(store=HistoricalStore())
-    historical.authority = WorkflowAuthority(historical)
-    policy = SimpleNamespace(store=historical.store, engine=historical)
-    try:
-        RecoveryPolicy.validate_consumption(policy, rid, key, expected={"repair"})
-    except (AA2Error, KeyError, TypeError, ValueError):
-        return False
+            def checkpoint_get_db(self, db, run_id, name, default=None):
+                if db is not snapshot:
+                    raise StateConflict("Historical authority lost its original read snapshot")
+                return self.get(run_id, name, default)
+
+            def _submitted_answers(self, db, run_id):
+                if db is not snapshot:
+                    raise StateConflict("Historical answers lost their original read snapshot")
+                return engine.store._submitted_answers(snapshot, run_id)
+
+        # Keep the real readonly candidate/artifact services. The state view
+        # exposes no writer and never borrows today's plan acceptance marker.
+        historical = copy(engine)
+        historical.store = HistoricalStore()
+        historical.authority = WorkflowAuthority(historical)
+        policy = SimpleNamespace(store=historical.store, engine=historical)
+        try:
+            transition = permit.get("authority_transition")
+            if transition:
+                journal = historical.store.get(rid, transition["journal"], {})
+                raw = (journal.get("authority_reassessment") or journal).get("review", {})
+                proof = historical.authority.receipt(rid, raw)
+                if (journal.get("phase") != "activated" or journal.get("plan") != previous
+                        or journal.get("base_revision") + 1 != revision["revision"]
+                        or transition.get("after", {}).get("plan") != digest(previous)
+                        or transition.get("review_hash") != digest(raw)
+                        or not raw.get("approved") or proof.get("review") != raw):
+                    return False
+                # Replay the original controller's acceptance shape in memory;
+                # the original review and transition are still validated below.
+                projection["authority/accepted/plan"] = {"version": 1,
+                    "artifact_hash": digest(previous), "review_hash": digest(raw),
+                    "review_key": "authority/reviews/" + digest(raw)}
+            RecoveryPolicy.validate_consumption(policy, rid, key, expected={"repair"}, db=snapshot)
+        except (AA2Error, KeyError, TypeError, ValueError):
+            return False
     return True
 
 

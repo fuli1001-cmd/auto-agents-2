@@ -3152,6 +3152,9 @@ class WorkflowEngine:
         if (saved.get("phase") == "rejected" and "output_protocol" not in saved
                 and saved.get("workspace") and not saved.get("candidate")):
             if not self.recovery_policy.task_authorized(rid, saved, task):
+                permit = self.store.get(rid, saved.get("recovery_permit", ""), {})
+                if saved.get("recovery_permit") and permit.get("phase") != "completed":
+                    raise StateConflict("Rejected historical task lost its exact current permission; preserve the unconsumed action")
                 if not saved.get("source_hash") or tree_hash(Path(saved["workspace"])) != saved["source_hash"]:
                     raise StateConflict("Rejected historical source changed; preserve it before a new recovery decision")
                 # A terminal historical permit is evidence, never permission for

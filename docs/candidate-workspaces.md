@@ -919,9 +919,12 @@ substitution, historical document handoff interruptions, and user drift before
 activation or after Git. The full offline regression on b1a5566 completed with
 5835 passed, 456 failed and 115 skipped; it is a retained failure baseline, not
 release qualification. Subsequent targeted repairs do not reclassify that result.
-In particular, final-owner plan amendments following a rejected joint task repair
-remain blocked pending their exact source-bound continuation. Native qualification,
-provider smokes and resource retirement remain separate incomplete gates.
+The later sections record the implemented final-owner continuation and its
+remaining recovery boundaries. Native qualification, provider smokes and resource
+retirement remain separate incomplete gates. A later complete offline suite on
+1baab0e ran 7793 tests: 7698 passed, 93 failed and two installed-native opt-in
+checks were not selected. Its source was unchanged. These failed full results
+remain immutable evidence; later targeted repairs do not turn them into passes.
 
 A pending task carrying a repair permit now validates that exact started,
 unconsumed permit before reserving an author round. A dispatch made stale by an
@@ -932,6 +935,15 @@ bridge for one direct author. No diagnostic-time merge is invented when the
 historical source is unchanged; genuinely persisted old baseline merges retain
 their separate proof path. The original scopes, cumulative rounds, independent
 reviews and prototype consent remain mandatory.
+
+Historical grant validation uses one read-only state snapshot. It retains the
+real candidate/artifact readers while projecting the original plan, revision and
+acceptance from that grant's activated journal and exact independent review.
+Today's accepted-plan marker cannot stand in for the old approval. This view
+does not publish acceptance, consume a permit or change counters. Missing or
+substituted original review evidence refuses. An invalid referenced permit that
+is still nonterminal also refuses directly; it cannot be relabeled as an old
+terminal failure to obtain another diagnosis or writer.
 
 Candidate npm lock generation uses the same owned diagnostic directory and runtime
 identity evidence as the existing npm command path. A failed generator does not
