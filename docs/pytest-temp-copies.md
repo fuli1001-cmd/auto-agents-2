@@ -48,6 +48,17 @@ bind mount）以及同用户全部进程的 cwd/open-fd，包含重命名后路�
 命中自身进程引用时，先让 Python GC 释放不可达的循环对象（如未显式关闭的 SQLite
 上下文），再执行完全相同的引用检查；仍可达的文件句柄、自身 cwd 或其他进程引用不会忽略。
 
+proc 的 cwd/fd 不可读时，只有同一目录 FD 绑定的 PID/开始时间前后稳定、两次均为
+`Z`、线程数为 1 且 task 目录前后都只含该线程，才认定这个 Linux 任务不再持有引用。
+进程目录及 task 目录身份也必须保持一致。内核先释放 files/fs，再发布僵尸状态；
+但仅组长为僵尸、其他线程仍活跃时不能据此放行。
+参见 [Linux 退出顺序](https://github.com/torvalds/linux/blob/v6.18/kernel/exit.c) 与
+[主线程退出后的 proc/fd 限制](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html)。
+proc/stat 的 root 所有权只在这个固定、只读、同文件系统的 kernel 端点处理；普通
+身份标记/锁的当前用户、单链接及 no-follow 规则不变。活进程、线程组/身份漂移、
+缺失或不可解析观察仍保留。此判定不是 aa2 受管进程/后代的清理确认，也不以 PID
+消失替代清理回执，不触发旧全保留容器的删除。
+
 活跃或无法可靠判断的现场不计为可安全删除对象，可以暂时超过保留数量/时间；
 空间预检仍会阻断低空间下的新测试。文件系统删除错误会使会话非零退出，停止继续产生
 副本，并保留错误摘要；不会把清理失败报告为通过。不可读目录不会被递归粗暴改权限。
@@ -55,6 +66,10 @@ bind mount）以及同用户全部进程的 cwd/open-fd，包含重命名后路�
 本插件适用于仓库的 Linux/WSL pytest 8–9 环境，不引入新依赖。
 pytest-xdist 的 worker 生命周期尚未支持；请求 `-n` 会明确拒绝，不能静默与普通进程
 并发混用。绕过根 conftest（如 `--noconftest`）或直接操作 pytest 私有工厂属性不在此契约内。
+
+修改本插件时，源码证明还需覆盖根目录的 `pytest_support.py`、`conftest.py` 和
+pytest 配置，并核对实际报告的 `plugin_sha256`；只记录 `src/` 与 `tests/` 不足以
+证明插件未变化。测试前后指纹、JUnit 与退出码应一起保留。
 
 ## 宿主与 Linux 空间
 

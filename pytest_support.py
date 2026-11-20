@@ -106,6 +106,64 @@ def remove_directory(parent, name, device, expected=None, preserve=()):
         os.close(fd)
 
 
+def exited_single_thread(process):
+    """Prove a Linux task can no longer hold cwd/FD references.
+
+    do_exit drops files/fs before exit_notify sets EXIT_ZOMBIE. A zombie
+    group leader alone is insufficient: other threads may still be alive.
+    This is not confirmation of an aa2 process or descendant cleanup receipt.
+    """
+    process_fd = task_fd = None
+    try:
+        process_fd = directory(process)
+        identity = os.fstat(process_fd)
+        if identity.st_uid != os.getuid():
+            return False
+
+        def state():
+            # proc's kernel-owned stat inode may be root-owned even while the
+            # process/task directories belong to our UID. It is not a store
+            # metadata file: retain no-follow/type/link/filesystem checks here.
+            fd = os.open("stat", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=process_fd)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_uid not in {0, os.getuid()} or info.st_dev != identity.st_dev):
+                    return None
+                raw = os.read(fd, 8193)
+            finally:
+                os.close(fd)
+            head, separator, tail = raw.rpartition(b")")
+            fields = tail.split()
+            if (not separator or len(raw) > 8192
+                    or head.partition(b"(")[0].strip() != os.fsencode(process.name)
+                    or len(fields) < 20 or fields[0] != b"Z"
+                    or int(fields[17]) != 1 or int(fields[19]) <= 0):
+                return None
+            return int(fields[19])
+
+        before = state()
+        if before is None:
+            return False
+        task_fd = directory("task", parent=process_fd)
+        task_identity = os.fstat(task_fd)
+        if os.listdir(task_fd) != [process.name]:
+            return False
+        if state() != before or os.listdir(task_fd) != [process.name]:
+            return False
+        current = os.stat(process, follow_symlinks=False)
+        tasks = os.stat("task", dir_fd=process_fd, follow_symlinks=False)
+        return ((current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino)
+                and (tasks.st_dev, tasks.st_ino) == (task_identity.st_dev, task_identity.st_ino))
+    except (CleanupError, OSError, ValueError, IndexError):
+        return False
+    finally:
+        if task_fd is not None:
+            os.close(task_fd)
+        if process_fd is not None:
+            os.close(process_fd)
+
+
 def references(path, ignored_fds=(), *, collect_unreachable=True):
     """Return why deletion is unsafe; uncertainty is a reason to retain.
 
@@ -146,6 +204,10 @@ def references(path, ignored_fds=(), *, collect_unreachable=True):
                         continue  # Process/descriptor closed while inspected.
             except FileNotFoundError:
                 continue
+            except PermissionError:
+                if exited_single_thread(process):
+                    continue
+                raise
     except (OSError, ValueError, IndexError) as exc:
         return f"cannot verify process/mount references ({type(exc).__name__})"
     return None
