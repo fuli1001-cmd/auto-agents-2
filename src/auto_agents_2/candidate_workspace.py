@@ -530,6 +530,8 @@ class CandidateWorkspace:
         try:
             receipt = initialization.get("receipt", {})
             owned = self.store.get(spec.run, "candidate-baseline-merge/" + receipt.get("hash", ""), {})
+            if not isinstance(owned, dict):
+                raise StateConflict("Candidate initialization lacks its exact owned merge and repair purpose")
             conflict = bool(initialization.get("conflicts"))
             tree = initialization.get("conflict_tree") if conflict else initialization.get("tree")
             if (parent is None or parent.run != spec.run or initialization.get("kind") != "unaccepted_baseline_merge"

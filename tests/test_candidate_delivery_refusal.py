@@ -10,17 +10,23 @@ from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import Change, ImplementationResult
 
 
-async def refused(tmp_path, monkeypatch, *, stop_after_authorization=True, stop_after_reservation=True):
+async def refused(tmp_path, monkeypatch, *, stop_after_authorization=True, stop_after_reservation=True, conflict=False):
     class Agent(CodingAgent):
         repair_calls = 0
+        advanced = False
         async def _respond(self, stage, context, schema, workspace, rid, operation, fresh=False):
+            if conflict and operation == 'final-review' and not self.advanced:
+                self.advanced = True
+                (project / 'calc.py').write_text('# user comment\ndef add(a,b): return 0\n')
+                commit(project)
             if operation.startswith('delivery-repair/'):
                 self.repair_calls += 1
                 if self.repair_calls == 1:
                     return ImplementationResult(summary='actual outside-scope fixture edit',
                         changes=[Change(path='outside.py', content='retained illegal delta\n')])
                 return ImplementationResult(summary='valid scoped correction after independent new permission',
-                    changes=[Change(path='calc.py', content='# runtime corrected\ndef add(a,b): return a + b\n')])
+                    changes=[Change(path='calc.py', content=('# user comment\n' if conflict else '# runtime corrected\n')
+                        + 'def add(a,b): return a + b\n')])
             return await super()._respond(stage, context, schema, workspace, rid, operation, fresh)
     project = tmp_path / 'project'
     project.mkdir()
@@ -31,7 +37,12 @@ async def refused(tmp_path, monkeypatch, *, stop_after_authorization=True, stop_
         if len(calls) == 1:
             raise RuntimeVerificationError([{'failure': 'controlled completed published runtime observation'}])
         return await runtime(*args)
-    monkeypatch.setattr(workflow.delivery, 'runtime', fail_once)
+    if conflict:
+        from test_delivery import commit
+        (project / 'calc.py').write_text('def add(a,b): raise NotImplementedError\n')
+        commit(project)
+    else:
+        monkeypatch.setattr(workflow.delivery, 'runtime', fail_once)
     async def boundary(rid, error):
         raise error
     monkeypatch.setattr(workflow, '_wait_prerequisite', boundary)
@@ -39,7 +50,8 @@ async def refused(tmp_path, monkeypatch, *, stop_after_authorization=True, stop_
         await workflow.start(requirements_text='Addition')
     rid = workflow.store.current()['id']
     with workflow.store.connect() as db:
-        rows = workflow.store.checkpoint_rows_db(db, rid, prefix='candidate/delivery-runtime/')
+        rows = workflow.store.checkpoint_rows_db(db, rid,
+            prefix='candidate/delivery-recheck/' if conflict else 'candidate/delivery-runtime/')
     matches = [(key, value) for key, value in rows if value.get('phase') == 'rejected' and value.get('scope_refusal')]
     assert len(matches) == 1
     if stop_after_authorization:

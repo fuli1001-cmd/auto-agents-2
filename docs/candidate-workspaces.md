@@ -438,6 +438,13 @@ Implemented components:
   Permit completion and final consumer publication share a transaction. Writer,
   acceptance and publication interruptions reuse the retained outcome and round.
   Upstream contract/prototype conflicts remain with their original owners.
+  A whole-batch scope refusal can proceed only through a new normal scoped
+  permission. When the incoming target differs from the accepted parent, its
+  successor consumes the original owned delivery merge, including the exact
+  initialization receipt in the prepared author journal and lease guards. It
+  does not repeat the merge or inherit the refused author's illegal delta.
+  Missing merge evidence blocks before a new workspace or writer; the old source,
+  completed permit and cumulative rounds remain intact.
 - A known published runtime failure can select source repair through the existing
   recovery decision. Version 3 records that selection through the normal scoped
   permit API before reserving an implementation round. Its writer starts from the

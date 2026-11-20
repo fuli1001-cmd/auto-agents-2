@@ -13,6 +13,28 @@ from .workspace import tree_hash
 _execution = ContextVar("delivery_scope_successor_execution", default=None)
 
 
+def require_parent(candidates, repair):
+    """Reuse the original accepted parent and exact completed merge, never F."""
+    parent = CandidateRef.model_validate(repair['parent'])
+    data = candidates.execution_state(parent)
+    candidates.verify_seal(parent, parent.seal)
+    if not data.get('acceptance') or not data.get('commit'):
+        raise StateConflict('Delivery scope successor lost its accepted parent')
+    merge = repair.get('merge')
+    if merge is None:
+        if data['commit'] != repair['base']:
+            raise StateConflict('Delivery scope successor parent is not its true accepted baseline')
+    else:
+        if merge.get('ancestry', {}).get('kind') != 'accepted_delivery_common_ancestor':
+            raise StateConflict('Delivery scope successor lacks its original accepted delivery merge')
+        candidates.require_initialization(CandidateSpec.model_validate(repair['spec']),
+            repair['base'], parent, merge)
+        failed = candidates.record(CandidateRef.model_validate(repair['candidate']))
+        if failed.get('initialization') != merge['receipt'] or failed.get('parent') != parent.model_dump():
+            raise StateConflict('Delivery scope successor merge differs from the refused source initialization')
+    return parent
+
+
 def reserve(service, rid, owner_key, owner, repair_key, repair, authorization_key, authorization):
     engine, store = service.engine, service.store
     key = repair_key + '/scope-successor/' + digest(authorization['permit'])
@@ -32,11 +54,7 @@ def reserve(service, rid, owner_key, owner, repair_key, repair, authorization_ke
         raise ResourceBoundary('Published delivery repair budget exhausted', action='Review the retained failure and explicitly authorize the existing delivery budget.',
             condition='The configured delivery repair budget permits another scoped author attempt.', phase='runtime')
     after = {**before, 'round': before['round'] + 1}
-    parent = CandidateRef.model_validate(repair['parent'])
-    data = service.candidates.execution_state(parent)
-    service.candidates.verify_seal(parent, parent.seal)
-    if data.get('commit') != repair['base']:
-        raise StateConflict('Delivery scope successor parent is not its true accepted baseline')
+    parent = require_parent(service.candidates, repair)
     # The rejected author batch is retained in full. It grants no admitted changes
     # to the next candidate; the new permission starts from the verified accepted
     # parent and carries the rejected source as independent diagnostic evidence.
@@ -59,6 +77,7 @@ def reserve(service, rid, owner_key, owner, repair_key, repair, authorization_ke
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         require_authorized(service, rid, authorization_key, authorization, repair_key, repair, db)
+        require_parent(service.candidates, repair)
         if (store.checkpoint_get_db(db, rid, owner_key) != owner or store.checkpoint_get_db(db, rid, preparation_key) is not None):
             raise StateConflict('Delivery scope successor preparation is occupied or unknown; no second allocation')
         store._put(db, rid, preparation_key, preparing)
@@ -79,6 +98,7 @@ def reserve(service, rid, owner_key, owner, repair_key, repair, authorization_ke
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         require_authorized(service, rid, authorization_key, authorization, repair_key, repair, db)
+        require_parent(service.candidates, repair)
         if (store.checkpoint_get_db(db, rid, preparation_key) != preparing
                 or store.checkpoint_get_db(db, rid, key) is not None
                 or store.checkpoint_get_db(db, rid, owner_key) != owner or snapshot(engine, target, repair['base']) != target_scene):
@@ -160,6 +180,7 @@ def require_reserved(service, rid, key, record, *, db=None):
                 or get(value['cycle_key']) != {**value['cycle'], 'phase': 'completed', 'outcomes': outcome}
                 ):
             raise StateConflict('Delivery scope successor original terminal changed')
+        require_parent(service.candidates, previous)
         validate_consumer(service, rid, key, record, inputs, db)
         target = Path(record['integration'])
         if record.get('candidate'):
@@ -226,17 +247,21 @@ def begin_writer(candidates, ref, attempt):
     journal = store.get(rid, journal_key)
     context = author_context(spec, consumer['request'])
     wanted = [spec.model_dump(), consumer['base'], context, consumer['parent']]
+    initialization = inputs['consumer'].get('merge', {}).get('receipt')
+    if initialization is not None:
+        wanted.append(initialization)
     if data.get('skill_binding'):
         edit = candidates.artifacts.json(data['skill_binding']).get('edit_authority')
         if edit:
             wanted.append(edit)
     expected = {'version': 1, 'request': digest(wanted), 'candidate': ref.model_dump(),
-        'context': context, 'attempt': attempt, 'status': 'prepared'}
+        'context': context, 'attempt': attempt, 'status': 'prepared',
+        **({'initialization': initialization} if initialization is not None else {})}
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         require_reserved(service, rid, key, consumer, db=db)
         if (data['status'] != 'PREPARED' or data.get('writer') or data['spec'] != inputs['spec']
-                or data.get('parent') != inputs['parent'] or data.get('initialization')
+                or data.get('parent') != inputs['parent'] or data.get('initialization') != initialization
                 or journal != expected or store.checkpoint_get_db(db, rid, journal_key) != journal
                 or store.checkpoint_get_db(db, rid, candidates._key(ref.id)) != data
                 or store.checkpoint_get_db(db, rid, key + '/writer') is not None):
