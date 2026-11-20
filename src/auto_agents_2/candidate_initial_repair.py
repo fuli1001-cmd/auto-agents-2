@@ -230,6 +230,33 @@ def require_creation(candidates, spec, commit, initialization):
     selected[-1]['claimed'] = True
 
 
+def require_author_initialization(candidates, ref, spec, commit, initialization, journal):
+    """Consume the existing author reservation, not another creation context."""
+    try:
+        store, rid = candidates.store, ref.run
+        anchor = candidates.artifacts.json(ref.baseline).get('contracts', {}).get(ANCHOR)
+        with store.connect() as db:
+            db.execute('BEGIN')
+            record = store.checkpoint_get_db(db, rid, 'candidate-initial-repair-author/' + (anchor or ''))
+            if not record:
+                raise StateConflict('Initial resolver author has no original input reservation')
+            binding = record['inputs']['source']
+            owner = store.checkpoint_get_db(db, rid, binding['owner'])
+            if not isinstance(owner, dict) or require_author_owner(store, db, rid, binding, owner) != record:
+                raise StateConflict('Initial resolver author lost its current source owner')
+            original = candidates.artifacts.json(record['initialization'])
+            if (record['candidate'] != ref.model_dump() or record['spec'] != spec.model_dump()
+                    or record['inputs']['base'] != commit or spec.run != rid
+                    or anchor != record['initialization']['hash']
+                    or initialization != {**original, 'receipt': record['initialization']}
+                    or original.get('kind') != KIND
+                    or store.checkpoint_get_db(db, rid, record['authoring_key']) != journal):
+                raise StateConflict('Initial resolver author initialization/producer differs from its frozen input')
+        return record
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Initial resolver author initialization evidence is missing or corrupt') from exc
+
+
 def refuse_unadmitted(candidates, ref, data):
     try:
         baseline = candidates.artifacts.json(ref.baseline)
@@ -550,11 +577,15 @@ def reserve_author(engine, rid, task, base, plan, saved, context):
     return updated
 
 
-def reserve_writer(candidates, ref, *, attempt):
+def reserve_writer(candidates, ref, *, attempt, publish_authoring=False):
     """Issue one exact lease; this primitive does not authorize a model call."""
     from .candidate_workspace import WorkspaceAccess
     from .util import identifier
     store = candidates.store
+    contracts = candidates.artifacts.json(ref.baseline).get('contracts', {})
+    if (not contracts.get(ANCHOR) or any(name in contracts for name in (
+            'delivery_final_reentry', 'delivery_design_reentry', 'delivery_design_input', 'delivery_plan_reentry'))):
+        raise StateConflict('Initial resolver writer cannot replace an immutable source owner')
     association = store.get(ref.run, 'candidate-initial-repair-candidate/' + ref.id)
     if not association or association.get('candidate') != ref.model_dump():
         raise StateConflict('Initial resolver writer lost its immutable candidate association')
@@ -593,6 +624,9 @@ def reserve_writer(candidates, ref, *, attempt):
             'authoring_key': record['authoring_key'], 'authoring': record['authoring']}
         store._put(db, ref.run, candidates._key(ref.id), updated)
         store._put(db, ref.run, key, reservation)
+        if publish_authoring:
+            store._put(db, ref.run, record['authoring_key'], {
+                **record['authoring'], 'status': 'dispatched', 'access': access.model_dump()})
     return access
 
 

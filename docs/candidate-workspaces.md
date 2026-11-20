@@ -57,7 +57,7 @@ including when its mutable marker disappears. Normal recognized-failure diagnosi
 now reads this exact source with no lease, preserves its initial consumer/state
 and cumulative budgets, and uses the existing scoped action policy. Archived
 unaccepted responses remain proposals when referenced in diagnosis. The distinct
-replacement-source writer initialization and installation-recheck episode remain
+normal replacement-source task continuation and installation-recheck episode remain
 blocked. No installation retry is authorized by retaining or diagnosing failure.
 
 A distinct initial-resolver repair input helper consumes the genuine dispatched
@@ -65,14 +65,14 @@ task permit and preserves the complete sealed entries/root mode in a private
 tree receipt. It binds the repository, control parent and control identities;
 project HEAD, refs, shared index, old source and consumed rounds stay unchanged.
 Completed inputs are consumed read-only with exact object membership and receipt
-checks. Unknown private-Git preparation outcomes remain blocked. This helper is
+checks. Unknown private-Git preparation outcomes remain blocked. This helper
 now supports one distinct PREPARED candidate. Actual creation and its immutable
 creation witness publish in the same transaction; interruptions reuse that exact
 candidate, and later consumer publication compares its whole original postimage.
 The full source entries/root mode and original accepted baseline remain intact.
 No task consumer or implementation round advances during materialization. The
-immutable initialization type still blocks leases, precheck, execution and
-acceptance until its separate writer admission is implemented.
+immutable initialization type still blocks generic leases, precheck, execution
+and acceptance; it cannot bypass its separate typed author reservation.
 
 An initial resolver author-reservation helper now binds that single candidate to
 the original started task permit and atomically publishes the next cumulative
@@ -93,6 +93,19 @@ the actual Engine entry/cache/last-await and Router final preparation hooks
 consume that scope. These tests include no-edit synthetic responses and zero
 native spawn observations. They do not qualify a provider or complete normal
 author writing/cleanup/sealing, environment, verification or terminal acceptance.
+
+The shared AuthoringService can now consume that explicitly reserved initial
+repair input. It checks the complete original initialization body and author
+producer, then publishes the exact dispatched journal with the lease in one
+transaction. Its actual Engine call uses the existing owned semantic scope and
+one logical-call reservation. Known transaction rollback permits preparation to
+finish; an interrupted call cannot dispatch again or recharge the round. These
+are admission-boundary tests, without a model/native result. Normal task entry,
+known author-result/cleanup/seal handover and subsequent formal gates remain
+separate unfinished work. A returned response stays in its real invocation
+observation; it cannot use generic metadata publication/quiesce/seal to bypass
+that missing handover. Invalid responses likewise preserve the dispatched producer
+without enabling retry. No installer retry or native qualification follows.
 
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted

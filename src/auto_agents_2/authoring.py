@@ -1,6 +1,7 @@
 """Direct author dispatch and retained results; acceptance belongs to stage gates."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -348,16 +349,30 @@ class AuthoringService:
             self.candidates.verify_seal(current, current.seal)
             ref = current
         data = self.candidates.record(ref)
+        from .candidate_initial_repair import ANCHOR as INITIAL_REPAIR_ANCHOR
+        initial_repair = bool(spec.contracts.get(INITIAL_REPAIR_ANCHOR))
+        if initial_repair:
+            from .candidate_initial_repair import require_author_initialization
+            if not isinstance(self.agent, EngineAuthorAgent):
+                raise StateConflict('Initial resolver repair requires the existing Engine author bridge')
+            require_author_initialization(self.candidates, ref, spec, commit, initialization, saved)
         if saved["status"] == "sealed":
             self.candidates.verify_seal(ref, ref.seal)
             return AuthoringOutcome(schema.model_validate(saved["metadata"]), ref)
         operation = spec.operation + "/workspace/" + str(spec.generation)
         if data["status"] == "PREPARED":
-            if initialization is not None:
-                self.candidates.require_initialization(spec, commit, parent, initialization)
-            access = self.candidates.begin_write(ref, attempt=saved["attempt"])
-            saved.update(access=access.model_dump(), status="dispatched")
-            self.store.checkpoint(spec.run, key, saved)
+            if initial_repair:
+                from .candidate_initial_repair import reserve_writer
+                access = reserve_writer(self.candidates, ref, attempt=saved["attempt"], publish_authoring=True)
+                saved.update(access=access.model_dump(), status="dispatched")
+                if self.store.get(spec.run, key) != saved:
+                    raise StateConflict('Initial resolver dispatched author producer changed after lease publication')
+            else:
+                if initialization is not None:
+                    self.candidates.require_initialization(spec, commit, parent, initialization)
+                access = self.candidates.begin_write(ref, attempt=saved["attempt"])
+                saved.update(access=access.model_dump(), status="dispatched")
+                self.store.checkpoint(spec.run, key, saved)
         else:
             if not saved.get("access"):
                 raise StateConflict("Writer reservation lacks a durable launch binding; reconcile without dispatch")
@@ -374,6 +389,11 @@ class AuthoringService:
         else:
             # The transport owns durable launch/result reconciliation. A pending
             # attempt cannot become a new call merely by restarting this service.
+            call_scope = nullcontext()
+            if initial_repair:
+                from .candidate_initial_repair import dispatch_scope, reserve_author_call
+                reserve_author_call(self.candidates, access, operation)
+                call_scope = dispatch_scope(self.agent.engine, access, operation)
             if spec.contracts.get('delivery_scope_successor'):
                 from .candidate_delivery_successor import reserve_author_call
                 reserve_author_call(self.candidates, access, operation)
@@ -384,17 +404,25 @@ class AuthoringService:
                 from .candidate_environment_repair import reserve_author_call
                 reserve_author_call(self.candidates, access, operation)
             try:
-                metadata = await self.agent.invoke(spec.stage, context, schema, Path(ref.source), spec.run,
-                                                   operation, fresh=True, access=access)
+                with call_scope:
+                    metadata = await self.agent.invoke(spec.stage, context, schema, Path(ref.source), spec.run,
+                                                       operation, fresh=True, access=access)
             except InvalidStructuredResponse:
+                if initial_repair:
+                    # The transport's observation remains durable. This owner
+                    # has not yet admitted the post-response lifecycle image.
+                    raise
                 saved.update(status="invalid_metadata")
                 self.store.checkpoint(spec.run, key, saved)
                 if not hasattr(self.agent, "correct_metadata"):
                     raise
                 metadata = None
-            if metadata is not None:
+            if metadata is not None and not initial_repair:
                 saved.update(metadata=metadata.model_dump())
                 self.store.checkpoint(spec.run, key, saved)
+        if initial_repair:
+            raise StateConflict('Initial resolver author result is retained; typed completion handover is not yet connected',
+                evidence_refs=['invocation/' + operation])
         cleanup = self.store.get(spec.run, "candidate-cleanup/" + saved["attempt"])
         if self.candidates.record(ref)["status"] == "WRITING":
             self.candidates.quiesce(access, cleanup or {})
