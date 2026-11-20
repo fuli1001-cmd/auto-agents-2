@@ -392,7 +392,12 @@ def materialize(engine, rid, task, base, plan, saved):
 
 def require_author_owner(store, db, rid, binding, owner):
     try:
-        return _require_author_owner(store, db, rid, binding, owner)
+        record = _require_author_owner(store, db, rid, binding, owner)
+        from .candidate_workspace import CandidateWorkspace
+        candidates = CandidateWorkspace(store, None)
+        ref = CandidateRef.model_validate(record['candidate'])
+        candidates.verify_seal(ref, ref.seal)
+        return record
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise StateConflict('Initial resolver reserved author proof is missing or corrupt') from exc
 
@@ -495,10 +500,50 @@ def _require_author_owner(store, db, rid, binding, owner):
         raise StateConflict('Initial resolver authoring producer differs from its exact reserved request')
     candidates = CandidateWorkspace(store, None)
     require_diagnosis_source(candidates, binding)
-    candidates.verify_seal(ref, ref.seal)
+    initialization = candidates.artifacts.json(record['initialization'])
+    if initialization.get('kind') != KIND or initialization.get('source') != binding['candidate']['seal']:
+        raise StateConflict('Initial resolver author initialization archive changed')
     if candidates.artifacts.json(ref.baseline) != record['candidate_record']['baseline']:
         raise StateConflict('Initial resolver reserved candidate baseline archive changed')
+    if record['candidate_record'].get('skill_binding'):
+        candidates.artifacts.json(record['candidate_record']['skill_binding'])
+        policy = record['candidate_record']['skill_policy_ref']
+        if get('skills/policy') != policy or policy['hash'] != record['spec']['contracts'].get('task_skill_policy'):
+            raise StateConflict('Initial resolver author frozen skill input changed')
+        candidates.artifacts.json(policy)
     return record
+
+
+def require_post_call_controls(store, db, rid, binding, owner):
+    """Control-only proof after permitted writes; no result/cleanup authority.
+
+    The dispatch validator above still requires the physical input seal. Here
+    only the new writer's file bytes can differ: all controls, original inputs,
+    root identity and archived input evidence remain exact. This grants no gate.
+    """
+    try:
+        record = _require_author_owner(store, db, rid, binding, owner)
+        from .candidate_workspace import CandidateWorkspace
+        candidates = CandidateWorkspace(store, None)
+        ref = CandidateRef.model_validate(record['candidate'])
+        data = candidates.record(ref)
+        writer = store.checkpoint_get_db(db, rid, 'candidate-initial-repair-writer/' + ref.id)
+        if (not writer or writer.get('phase') != 'call_reserved' or data != writer['candidate_record']
+                or store.checkpoint_get_db(db, rid, record['authoring_key']) != {
+                    **record['authoring'], 'status': 'dispatched', 'access': writer['access']}):
+            raise StateConflict('Initial resolver post-call controls lost their exact reserved call')
+        original = SourceSeal.model_validate(candidates.artifacts.json(ref.seal))
+        if (original.candidate != ref.id or original.source != ref.source
+                or original.directory_identity != ref.directory_identity or original.root_mode != ref.directory_mode):
+            raise StateConflict('Initial resolver post-call input archive has a different source identity')
+        for entry in original.entries.values():
+            if entry['kind'] == 'file':
+                body = candidates.artifacts.bytes(entry['object'])
+                if len(body) != entry['size'] or digest(body) != entry['hash']:
+                    raise StateConflict('Initial resolver post-call input archive changed')
+        return record
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Initial resolver post-call control evidence is missing or corrupt') from exc
 
 
 def reserve_author(engine, rid, task, base, plan, saved, context):

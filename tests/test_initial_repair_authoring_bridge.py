@@ -16,7 +16,7 @@ from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import ImplementationMetadata
 
 
-@pytest.mark.parametrize('boundary', ['call_interrupted', 'initialization', 'await', 'journal_publication'])
+@pytest.mark.parametrize('boundary', ['call_interrupted', 'initialization', 'await', 'journal_publication', 'initialization_lost'])
 async def test_shared_initial_repair_author_bridge_preserves_input_and_single_call(tmp_path, monkeypatch, boundary):
     workflow, rid, plan, base, saved = await dispatched(tmp_path, monkeypatch)
     consumer = candidate_initial_repair.reserve_author(
@@ -32,7 +32,7 @@ async def test_shared_initial_repair_author_bridge_preserves_input_and_single_ca
     hits = []
 
     async def before_response(stage, context, schema, workspace, run, operation, fresh=False, *, access=None):
-        if boundary in {'initialization', 'await'}:
+        if boundary in {'initialization', 'await', 'initialization_lost'}:
             pytest.fail('Drift must reject before the actual agent call')
         assert stage == 'implement' and schema is ImplementationMetadata and fresh
         assert run == rid and Path(workspace) == Path(ref.source)
@@ -52,12 +52,16 @@ async def test_shared_initial_repair_author_bridge_preserves_input_and_single_ca
     monkeypatch.setattr(workflow.environments, '_command', forbidden)
     if boundary == 'initialization':
         initialization['root_mode'] ^= 0o100
-    elif boundary == 'await':
+    elif boundary in {'await', 'initialization_lost'}:
         storage = workflow._storage_boundary
 
         async def external_change(*args, **kwargs):
             await storage(*args, **kwargs)
-            workflow.store.checkpoint(rid, 'rounds/another-origin', {'round': 9, 'stalled': 7})
+            if boundary == 'await':
+                workflow.store.checkpoint(rid, 'rounds/another-origin', {'round': 9, 'stalled': 7})
+            else:
+                sha = record['initialization']['hash']
+                (workflow.artifacts.root / sha[:2] / sha).unlink()
 
         monkeypatch.setattr(workflow, '_storage_boundary', external_change)
 
@@ -70,10 +74,14 @@ async def test_shared_initial_repair_author_bridge_preserves_input_and_single_ca
         assert candidates.record(ref) == record['candidate_record']
         assert workflow.store.get(rid, record['authoring_key']) == record['authoring']
         assert workflow.store.get(rid, 'candidate-initial-repair-writer/' + ref.id) is None
-    elif boundary == 'await':
+    elif boundary in {'await', 'initialization_lost'}:
         with pytest.raises(StateConflict):
             await generate()
-        assert workflow.store.get(rid, 'rounds/another-origin') == {'round': 9, 'stalled': 7}
+        if boundary == 'await':
+            assert workflow.store.get(rid, 'rounds/another-origin') == {'round': 9, 'stalled': 7}
+        else:
+            sha = record['initialization']['hash']
+            assert not (workflow.artifacts.root / sha[:2] / sha).exists()
     else:
         if boundary == 'journal_publication':
             put, cuts = workflow.store._put, []

@@ -107,6 +107,13 @@ observation; it cannot use generic metadata publication/quiesce/seal to bypass
 that missing handover. Invalid responses likewise preserve the dispatched producer
 without enabling retry. No installer retry or native qualification follows.
 
+A separate readonly post-call reader checks exact controller/permit/budget state,
+root identity and archived input while permitting the writer's output bytes to
+differ. The dispatch reader continues to require the physical input seal. The
+post-call reader grants no cleanup, result, sealing or acceptance authority.
+Both readers reconsume the original initialization and frozen skill input refs;
+lost initialization evidence at the actual last await blocks the agent call.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current
