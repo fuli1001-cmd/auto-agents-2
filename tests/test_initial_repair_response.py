@@ -200,6 +200,7 @@ print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1,'output_toke
     data = workflow.authoring.candidates.record(ref)
     assert data['status'] == 'WRITING' and not data.get('author_seal') and not data.get('acceptance')
     assert workflow.store.get(rid, 'rounds/T1')['round'] == 2
+    return workflow, rid, consumer, record, ref
 
 
 async def test_controlled_cli_response_reads_real_managed_cleanup_after_record_removal(tmp_path, monkeypatch):

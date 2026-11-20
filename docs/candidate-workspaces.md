@@ -169,6 +169,19 @@ reservations lacking required independent ownership evidence remain blocked,
 without synthesizing that evidence or resetting their history. This shared
 author completion is not yet the ordinary task execution/acceptance continuation.
 
+The same candidate can now receive the normal source precheck through a typed
+publisher. CandidateWorkspace exposes the unchanged scope, mode, skill and
+protected-path assessment as a readonly observation; the ordinary precheck still
+publishes its usual receipt. The initial-repair publisher freezes that exact body,
+completed author consumer and candidate beforeimage, then atomically publishes
+PRECHECKED and its immutable producer. Cached consumption recomputes the actual
+observation and validates the original artifact rather than trusting a mutable
+protected-path flag. Publication interruptions reuse the registered original;
+outside-scope output, proof loss, budget drift and completed downgrade remain
+refused. Generic execution authorization, execution bindings, gate publication
+and acceptance for this input type stay blocked pending the typed protection and
+task continuation. Precheck itself grants none of those permissions.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

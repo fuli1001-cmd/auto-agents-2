@@ -1000,11 +1000,25 @@ class CandidateWorkspace:
         return {row["path"] for row in seal.delta}
 
     def precheck(self, ref, *, publication=None):
-        from .stage_responsibilities import validate_stage_writes
-        from .workspace import path_allowed, protected_change_path
         data = self.record(ref)
         from .candidate_initial_repair import refuse_unadmitted
         refuse_unadmitted(self, ref, data)
+        body = self.precheck_observation(ref)
+        if self.record(ref) != data:
+            raise StateConflict('Candidate controls changed during precheck')
+        receipt = self.artifacts.put(body, 'candidate_precheck')
+        data.update(status='PRECHECKED', precheck=receipt)
+        if publication is None:
+            self._save(ref, data)
+        else:
+            publication(ref, data, receipt)
+        return receipt
+
+    def precheck_observation(self, ref):
+        """Read the actual source contract without publishing a receipt or gate."""
+        from .stage_responsibilities import validate_stage_writes
+        from .workspace import path_allowed, protected_change_path
+        data = self.record(ref)
         if data["status"] not in {"AUTHOR_SEALED", "INITIALIZED", "PRECHECKED"}:
             raise StateConflict("Precheck requires an author seal")
         if data.get("initialization_observation"):
@@ -1078,20 +1092,13 @@ class CandidateWorkspace:
         protected_paths = [c["path"] for c in writes if protected_change_path(c["path"])
                            or Path(c["path"]).name in {".gitignore", ".gitattributes"}]
         protected_paths = sorted(set(protected_paths) | set(skill_changes))
-        receipt = self.artifacts.put({"version": 1, "candidate": ref.id, "seal": ref.seal,
+        return {"version": 1, "candidate": ref.id, "seal": ref.seal,
             "spec": digest(spec.model_dump()), "protected_paths": protected_paths,
             "delta": seal.delta, **({"accepted_merge": data["initialization"]}
                 if spec.purpose in {"delivery_recheck", "delivery_repair"} and data.get("initialization") else {}),
             **({"generated_scope": {"derivations": data["derivations"],
                 "intents": [self.artifacts.json(item)["intent"] for item in data["derivations"]
-                            if self.artifacts.json(item).get("intent") is not None]}} if generated else {})},
-            "candidate_precheck")
-        data.update(status="PRECHECKED", precheck=receipt)
-        if publication is None:
-            self._save(ref, data)
-        else:
-            publication(ref, data, receipt)
-        return receipt
+                            if self.artifacts.json(item).get("intent") is not None]}} if generated else {})}
 
     def _require_generated_scope(self, ref, data, seal):
         precheck = self.artifacts.json(data["precheck"])
@@ -1131,6 +1138,8 @@ class CandidateWorkspace:
         from .candidate_environment_prerequisite import forbid_readiness_mutation
         forbid_readiness_mutation()
         data = self.record(ref)
+        from .candidate_initial_repair import refuse_unadmitted
+        refuse_unadmitted(self, ref, data)
         if name in {"formal_checks", "final_review"}:
             from .delivery_design_reentry import require_final_acceptance_owner
             require_final_acceptance_owner(self, ref, publication=publication, gate=name)
@@ -1158,6 +1167,8 @@ class CandidateWorkspace:
 
     def accept(self, ref, metadata, *, publication=None):
         data = self.record(ref)
+        from .candidate_initial_repair import refuse_unadmitted
+        refuse_unadmitted(self, ref, data)
         from .candidate_initial_resolution import refuse
         refuse(self, ref, data)
         from .candidate_environment_prerequisite import require_no_failure
@@ -1250,6 +1261,8 @@ class CandidateWorkspace:
                 and publication is None):
             raise StateConflict("Design-impact plan execution requires its original precheck publication guard")
         data = self.record(ref)
+        from .candidate_initial_repair import refuse_unadmitted
+        refuse_unadmitted(self, ref, data)
         from .candidate_environment_prerequisite import require_no_failure
         require_no_failure(self, ref, data)
         if data["status"] not in {"PRECHECKED", "EXECUTION_AUTHORIZED"}:
@@ -1318,6 +1331,8 @@ class CandidateWorkspace:
     def execution_state(self, ref):
         """Inspection may revisit accepted bytes; it cannot reopen source mutation."""
         data = self.record(ref)
+        from .candidate_initial_repair import refuse_unadmitted
+        refuse_unadmitted(self, ref, data)
         from .candidate_initial_resolution import refuse
         refuse(self, ref, data)
         from .candidate_environment_prerequisite import require_no_failure

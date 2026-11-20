@@ -436,7 +436,7 @@ def _author_candidate_image(store, db, rid, key, record, writer, before):
             or not _registered_author_seal(candidates.artifacts, db, rid, value['seal'], frozen['body'])):
         raise StateConflict('Initial resolver author seal lost its exact immutable producer')
     _require_output_entries(candidates, record, capture['entries'])
-    return value['after']
+    return _prechecked_author_image(candidates, db, rid, record, value['after'])
 
 
 def _author_result_value(store, db, rid, record, writer):
@@ -452,6 +452,31 @@ def _author_result_value(store, db, rid, record, writer):
     return {'version': 1, 'input_hash': digest(record), 'seal_hash': digest(sealed),
         'response_hash': digest(quiescence['proof']), 'before': before, 'after': after,
         'proposal': {'metadata': metadata}}
+
+
+def _precheck_value(candidates, db, rid, record, before):
+    key = record['consumer']['initial_resolution_repair']
+    author = candidates.store.checkpoint_get_db(db, rid, key + '/author-result')
+    if not author or author.get('after', {}).get('candidate') != before['ref']:
+        raise StateConflict('Initial resolver precheck requires its original completed author journal')
+    ref = CandidateRef.model_validate(before['ref'])
+    body = candidates.precheck_observation(ref)
+    pointer = candidates.artifacts.reference(body, 'candidate_precheck')
+    frozen = {'version': 1, 'input_hash': digest(record), 'author_result_hash': digest(author),
+        'before': before, 'body': body, 'artifact': pointer}
+    return frozen, {**frozen, 'after': {**before, 'status': 'PRECHECKED', 'precheck': pointer}}
+
+
+def _prechecked_author_image(candidates, db, rid, record, before):
+    key = record['consumer']['initial_resolution_repair'] + '/precheck'
+    completed = candidates.store.checkpoint_get_db(db, rid, key)
+    if completed is None:
+        return before
+    frozen, value = _precheck_value(candidates, db, rid, record, before)
+    if (completed != value or candidates.store.checkpoint_get_db(db, rid, key + '/input') != frozen
+            or not _registered_author_seal(candidates.artifacts, db, rid, frozen['artifact'], frozen['body'])):
+        raise StateConflict('Initial resolver precheck lost its exact source/input/artifact producer')
+    return value['after']
 
 
 def _author_journal_image(store, db, rid, record, writer):
@@ -1142,7 +1167,8 @@ def seal_author_output(engine, rid, record):
         started = store.checkpoint_get_db(db, rid, key + '/input')
         completed = store.checkpoint_get_db(db, rid, key)
         if completed is not None:
-            if (started != frozen or completed != value or candidates.record(updated) != value['after']
+            actual = _prechecked_author_image(candidates, db, rid, record, value['after'])
+            if (started != frozen or completed != value or candidates.record(updated) != actual
                     or not _registered_author_seal(candidates.artifacts, db, rid, value['seal'], frozen['body'])):
                 raise StateConflict('Completed initial resolver author seal changed')
             return updated
@@ -1207,6 +1233,52 @@ def complete_author_result(engine, rid, record):
         store._put(db, rid, record['authoring_key'], value['after'])
         store._put(db, rid, key, value)
     return AuthoringOutcome(ImplementationMetadata.model_validate(value['proposal']['metadata']), updated)
+
+
+def precheck_author_output(engine, rid, record):
+    """Publish existing normal precheck semantics, without execution authority."""
+    outcome = complete_author_result(engine, rid, record)
+    store, candidates = engine.store, engine.authoring.candidates
+    expected = author_response_inputs(engine, record)
+    key = record['consumer']['initial_resolution_repair'] + '/precheck'
+    with store.connect() as db:
+        db.execute('BEGIN')
+        proof = require_author_response(engine, rid, record, expected, db=db)
+        sealed = store.checkpoint_get_db(db, rid, record['consumer']['initial_resolution_repair'] + '/source-seal')
+        frozen, value = _precheck_value(candidates, db, rid, record, sealed['after'])
+        started, completed = (store.checkpoint_get_db(db, rid, key + suffix) for suffix in ('/input', ''))
+        if completed is not None:
+            if (started != frozen or completed != value or candidates.record(outcome.candidate_ref) != value['after']
+                    or not _registered_author_seal(candidates.artifacts, db, rid, frozen['artifact'], frozen['body'])):
+                raise StateConflict('Completed initial resolver precheck changed')
+            return frozen['artifact']
+        if started is not None and started != frozen:
+            raise StateConflict('Initial resolver precheck changed its original input')
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if (require_author_response(engine, rid, record, expected, db=db) != proof
+                or store.checkpoint_get_db(db, rid, key + '/input') != started
+                or store.checkpoint_get_db(db, rid, key) is not None
+                or candidates.record(outcome.candidate_ref) != value['before']
+                or _precheck_value(candidates, db, rid, record, value['before']) != (frozen, value)):
+            raise StateConflict('Initial resolver precheck source or owner changed before reservation')
+        if started is None:
+            store._put(db, rid, key + '/input', frozen)
+        registered = _registered_author_seal(candidates.artifacts, db, rid, frozen['artifact'], frozen['body'])
+    if not registered and candidates.artifacts.put(frozen['body'], 'candidate_precheck') != frozen['artifact']:
+        raise StateConflict('Initial resolver precheck artifact differs from its fixed observation')
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if (require_author_response(engine, rid, record, expected, db=db) != proof
+                or store.checkpoint_get_db(db, rid, key + '/input') != frozen
+                or store.checkpoint_get_db(db, rid, key) is not None
+                or candidates.record(outcome.candidate_ref) != value['before']
+                or _precheck_value(candidates, db, rid, record, value['before']) != (frozen, value)
+                or not _registered_author_seal(candidates.artifacts, db, rid, frozen['artifact'], frozen['body'])):
+            raise StateConflict('Initial resolver precheck changed before atomic publication')
+        store._put(db, rid, candidates._key(outcome.candidate_ref.id), value['after'])
+        store._put(db, rid, key, value)
+    return frozen['artifact']
 
 
 def resume_author_result(engine, spec, commit, context, parent, initialization):
