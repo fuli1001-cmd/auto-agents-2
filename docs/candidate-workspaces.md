@@ -2415,6 +2415,13 @@ preservation/refusal of a new user file. Scheduler refusal-order probes isolate
 the callback from actual task authority; normal non-owner delivery, review
 restart and independent multitask budget tests remain compatible.
 
+A failed task does not enter the batch tail's success/anchor consumers. Only
+preparation tasks whose exact successful handoff was verified enter that set.
+The complete integration scene is still checked before the batch propagates its
+original failure, including when no preparation task succeeded. This preserves
+the actual refusal, candidate and cumulative budget instead of replacing the
+failure with a missing success receipt or an unrelated acceptance error.
+
 This single-task proof does not establish historical continuity after unrelated
 tasks or plan transitions advance the original preparation owner's frozen
 global epoch. That continuation must consume genuine controller receipts rather

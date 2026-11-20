@@ -2800,6 +2800,7 @@ class WorkflowEngine:
                 integration_image = integration_snapshot(self, integration, base)
             outcomes = await collect_batch([self._observed_task(rid, task, base, plan, context) for task in batch])
             failures = []
+            integrated_preparations = {}
             for task, outcome in zip(batch, outcomes):
                 if isinstance(outcome, BaseException):
                     failures.append(outcome)
@@ -2833,6 +2834,7 @@ class WorkflowEngine:
                         )
                         if require_preparation_completed(self, rid, task, plan, current, original_context) != outcome:
                             raise StateConflict('Preparation handoff evidence changed after integration returned')
+                        integrated_preparations[task.id] = preparations[task.id]
                     else:
                         if integration_image is not None and integration_snapshot(self, integration, integration_image['head']) != integration_image:
                             raise StateConflict('Integration source changed during its controlled batch')
@@ -2864,7 +2866,7 @@ class WorkflowEngine:
             if design_owner is not None:
                 design_owner.finish_task_batch(rid, design_key)
             elif preparations:
-                self._finish_preparation_batch(rid, integration, plan, preparations, integration_image)
+                self._finish_preparation_batch(rid, integration, plan, integrated_preparations, integration_image)
             else:
                 self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/integration", "aa2: integrated tasks")
             if failures:
