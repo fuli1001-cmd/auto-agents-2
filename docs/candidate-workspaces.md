@@ -121,6 +121,14 @@ the same owner/budget CAS. It prevents another actual call after invocation-cach
 loss. Older calls without this preparation are unknown, not inferred unstarted.
 This start record is not native cleanup or completed-author evidence.
 
+A separate response reader compares the original normalized request/schema and
+Engine identity, exact response artifact and access, and actual independent
+transport/provider-result/managed-cleanup chain. Normal supervisor-record removal
+does not erase its durable cleanup receipt; missing receipts cannot be replaced
+by PID absence. The reader remains readonly and does not quiesce or seal source.
+Its controlled local-CLI tests use explicit legacy fixture admission and are not
+installed Codex, live-model, skill-domain or provider qualification evidence.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

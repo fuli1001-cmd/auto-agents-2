@@ -797,6 +797,113 @@ def record_agent_start(engine, stage, context, schema, work, rid, operation, acc
     return value
 
 
+def author_response_inputs(engine, record):
+    """Prepare normalization outside any response-publication transaction."""
+    from .authoring import AUTHOR_SCHEMAS
+    from .candidate_workspace import WorkspaceAccess, source_identity_scope
+    from .evidence import invocation_identity
+    from .providers import ProviderRouter
+    ref = CandidateRef.model_validate(record['candidate'])
+    writer = engine.store.get(ref.run, 'candidate-initial-repair-writer/' + ref.id)
+    if not writer or writer.get('phase') != 'call_reserved':
+        raise StateConflict('Initial resolver response has no reserved author call')
+    access = WorkspaceAccess.model_validate(writer['access'])
+    schema = AUTHOR_SCHEMAS[(record['spec']['stage'], record['spec']['purpose'])]
+    operation = record['spec']['operation'] + '/workspace/' + str(record['spec']['generation'])
+    with source_identity_scope(ref, record['spec']['sensitive_paths'], record['candidate_record']['placeholders']):
+        request, actual_schema = engine._prepare_invocation_context(record['spec']['stage'],
+            record['authoring']['context'], schema, Path(ref.source), ref.run, operation, access)
+    cfg = engine.config.load()
+    native = isinstance(engine.agent, ProviderRouter)
+    execution = engine.agent.execution_identity(record['spec']['stage']) if native else None
+    source = digest(access.input_seal)
+    effective = engine.agent.effective(record['spec']['stage'], cfg.active_provider) if native else None
+    return {'request': request, 'schema': actual_schema.model_json_schema(),
+        'identity': invocation_identity(record['spec']['stage'], request, actual_schema, Path(ref.source), cfg, source, execution),
+        'source_hash': source, 'provider': cfg.active_provider, 'execution_identity': execution,
+        'transport_identity': invocation_identity(record['spec']['stage'], request, actual_schema, Path(ref.source),
+            cfg, source, digest(['selected-provider-v1', effective['provider'], effective['fingerprint']])) if native else None,
+        'config_hash': digest(cfg.model_dump(mode='json')), 'effective': {
+            name: effective[name] for name in ('provider', 'model', 'effort', 'fingerprint')} if effective else None,
+        'access': access.model_dump()}
+
+
+def require_author_response(engine, rid, record, expected, *, db):
+    """Read a bound response and cleanup; this reader publishes no source state."""
+    from .models import ImplementationMetadata
+    from .provider_cleanup import require as require_cleanup
+    from .providers import ProviderRouter
+    store, artifacts = engine.store, engine.artifacts
+    try:
+        binding = record['inputs']['source']
+        owner = store.checkpoint_get_db(db, rid, binding['owner'])
+        if not isinstance(owner, dict) or require_post_call_controls(store, db, rid, binding, owner) != record:
+            raise StateConflict('Initial resolver response control owner changed')
+        key = record['consumer']['initial_resolution_repair']
+        ref = CandidateRef.model_validate(record['candidate'])
+        writer = store.checkpoint_get_db(db, rid, 'candidate-initial-repair-writer/' + ref.id)
+        operation = record['spec']['operation'] + '/workspace/' + str(record['spec']['generation'])
+        before = {name: value for name, value in writer.items() if name != 'operation'} | {'phase': 'lease_reserved'}
+        preparation = {'version': 1, 'input_hash': digest(record), 'writer': before, 'operation': operation}
+        start = {name: expected[name] for name in ('request', 'schema', 'identity', 'source_hash', 'provider',
+            'execution_identity', 'transport_identity', 'access')} | {
+            'version': 1, 'input_hash': digest(record), 'preparation': digest(preparation),
+            'operation': operation, 'stage': record['spec']['stage']}
+        current = store.checkpoint_get_db(db, rid, 'invocation/' + operation)
+        if (digest(engine.config.load().model_dump(mode='json')) != expected['config_hash']
+                or store.checkpoint_get_db(db, rid, key + '/call-preparation') != preparation
+                or store.checkpoint_get_db(db, rid, key + '/agent-start') != start
+                or not isinstance(current, dict) or current.get('identity') != start['identity']
+                or current.get('workspace_access') != digest(expected['access'])
+                or current.get('execution_provider', current.get('provider', expected['provider'])) != expected['provider']):
+            raise StateConflict('Initial resolver response differs from its original request/schema/source/provider')
+        metadata = ImplementationMetadata.model_validate(current['result']).model_dump(mode='json')
+        if metadata != current['result'] or artifacts.json(current['artifact']) != metadata:
+            raise StateConflict('Initial resolver response artifact differs from its metadata')
+        cleanup = store.checkpoint_get_db(db, rid, 'candidate-cleanup/' + record['authoring']['attempt'])
+        provider_result = store.checkpoint_get_db(db, rid, 'provider-result/' + operation)
+        receipt = current.get('provider_receipt')
+        native_cleanup = None
+        if isinstance(engine.agent, ProviderRouter):
+            if (not isinstance(receipt, dict) or receipt.get('version') != 1
+                    or not receipt.get('attempt') or not receipt.get('cleanup_record')
+                    or receipt.get('identity') != expected['transport_identity']
+                    or receipt.get('artifact') != current['artifact'] or not isinstance(provider_result, dict)
+                    or provider_result.get('attempt') != receipt['attempt']
+                    or provider_result.get('artifact') != current['artifact']):
+                raise StateConflict('Initial resolver response lost its native transport completion')
+            native_cleanup = require_cleanup(store, rid, {'attempt': receipt['attempt'], 'operation': operation,
+                'stage': record['spec']['stage'], 'provider': expected['provider'],
+                'config_hash': expected['effective']['fingerprint']}, db=db)
+            if (native_cleanup['input_identity'] != expected['transport_identity']
+                    or native_cleanup['supervisor'] != receipt['cleanup_record']
+                    or native_cleanup['outcome'] != 'success'):
+                raise StateConflict('Initial resolver response native cleanup belongs to another call')
+            process_record = Path(native_cleanup['supervisor'])
+            if process_record.exists():
+                from .process_records import read_record
+                if read_record(process_record).get('status') != 'cleaned':
+                    raise StateConflict('Initial resolver response still awaits managed cleanup')
+            wanted = {'version': 1, 'attempt': record['authoring']['attempt'], 'transport_attempt': receipt['attempt'],
+                'status': 'cleaned', 'supervisor': native_cleanup['supervisor'],
+                'lease': expected['access']['lease'], 'outcome': 'success'}
+            mode = 'native_transport'
+        else:
+            if receipt is not None or provider_result is not None:
+                raise StateConflict('Synthetic initial author cannot borrow a native completion')
+            wanted = {'version': 1, 'status': 'cleaned', 'attempt': record['authoring']['attempt'],
+                'supervisor': 'controlled-workflow-author', 'lease': expected['access']['lease']}
+            mode = 'synthetic_shared_adapter'
+        if cleanup != wanted:
+            raise StateConflict('Initial resolver response has no exact managed author cleanup')
+        return {'version': 1, 'input_hash': digest(record), 'operation': operation, 'mode': mode,
+            'start_key': key + '/agent-start', 'start_hash': digest(start),
+            'proposal': {'invocation': current, 'provider_result': provider_result},
+            'cleanup': cleanup, 'provider_cleanup': native_cleanup}
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Initial resolver response/cleanup evidence is missing or corrupt') from exc
+
+
 @contextmanager
 def dispatch_scope(engine, access, operation):
     require_author_call(engine.authoring.candidates, access, operation)
