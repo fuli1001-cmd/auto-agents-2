@@ -493,7 +493,15 @@ async def test_conflict_fix_is_reviewed_and_never_applied_in_primary_workdir(tmp
                 assert (project / "calc.py").read_text().endswith("return 0\n")
                 return ImplementationResult(summary="retain user comment and accepted addition", changes=[
                     Change(path="calc.py", content="# user comment\ndef add(a, b):\n    return a + b\n")])
-            return await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
+            response = await super()._respond(stage, context, schema, workspace, run_id, operation, fresh)
+            if (boundary == "out_of_scope" and context.get("review_kind") == "recovery_diagnosis"
+                    and context.get("failure", {}).get("evidence", {}).get("candidate_scope_refusal")):
+                # The negative scenario supplies no new writer recommendation.
+                # A real readonly diagnosis is allowed; rechecking cannot admit
+                # the refused test edit. The repair-positive is covered separately.
+                return response.model_copy(update={"action": "recheck",
+                    "reason": "Inspect the retained scope refusal without another source edit"})
+            return response
 
     workflow = engine(project, ConflictAgent())
     from auto_agents_2.sandbox import SandboxRunner
@@ -564,9 +572,56 @@ async def test_conflict_fix_is_reviewed_and_never_applied_in_primary_workdir(tmp
         assert len(authored) == int(boundary == "out_of_scope") and not reviewed and not preparations
         assert (project / "calc.py").read_text() == "# user comment\ndef add(a, b):\n    return 0\n"
         calls = list(workflow.agent.calls)
+        if boundary == "out_of_scope":
+            from auto_agents_2.candidate_workspace import CandidateRef, source_identity_scope
+            from auto_agents_2.workspace import tree_hash
+            with workflow.store.connect() as db:
+                rows = workflow.store.checkpoint_rows_db(db, rid, prefix="candidate/delivery-recheck/")
+                permits_before = dict(workflow.store.checkpoint_rows_db(db, rid, prefix="recovery/permits/"))
+            refusals = [(key, value) for key, value in rows if value.get("scope_refusal")]
+            assert len(refusals) == 1
+            refused_key, refused_consumer = refusals[0]
+            bad = CandidateRef.model_validate(refused_consumer["candidate"])
+            bad_record = workflow.authoring.candidates.record(bad)
+            old_permit = workflow.store.get(rid, refused_consumer["permit"])
+            old_cycle_key = "recovery/cycles/" + old_permit["cycle_id"]
+            old_cycle = workflow.store.get(rid, old_cycle_key)
+            diagnosis_before = workflow.store.get(rid, "recovery/budgets/diagnosis/delivery", {"round": 0})
+            public_head = git(project, "rev-parse", "HEAD")
+            public_index = (project / ".git/index").read_bytes()
         with pytest.raises(HumanIntervention):
             await workflow.start()
-        assert workflow.agent.calls == calls and workflow.store.get(rid, "rounds/delivery") == count
+        if boundary == "out_of_scope":
+            # The typed refusal introduces one genuinely new diagnosis input;
+            # its completed result, not the previous writer, is then replayed.
+            assert workflow.agent.calls == [*calls, ("recovery_diagnosis", True)]
+            with workflow.store.connect() as db:
+                permits_after = dict(workflow.store.checkpoint_rows_db(db, rid, prefix="recovery/permits/"))
+            issued = [row for key, row in permits_after.items() if key not in permits_before]
+            assert issued and all(row["action"]["action"] in {"diagnose", "recheck"} for row in issued)
+            diagnoses = [row for row in issued if row["action"]["action"] == "diagnose"]
+            assert len(diagnoses) == 1 and diagnoses[0]["outcome"]["status"] == "validated"
+            assert diagnoses[0]["outcome"]["diagnosis"]["action"] == "recheck"
+            with source_identity_scope(bad, bad_record["spec"]["sensitive_paths"], bad_record["placeholders"]):
+                assert diagnoses[0]["source_hash"] == tree_hash(Path(bad.source))
+            diagnosis_after = workflow.store.get(rid, "recovery/budgets/diagnosis/delivery")
+            assert diagnosis_after["round"] == diagnosis_before["round"] + 1
+            assert workflow.store.get(rid, refused_key + "/scope-successor-authorization/issued") is None
+            calls = list(workflow.agent.calls)
+            with pytest.raises(HumanIntervention):
+                await workflow.start()
+            assert workflow.agent.calls == calls
+            assert workflow.store.get(rid, "recovery/budgets/diagnosis/delivery") == diagnosis_after
+            assert workflow.store.get(rid, "recovery/delivery-action") == refused_consumer["permit"]
+            assert workflow.store.get(rid, refused_consumer["permit"]) == old_permit
+            assert workflow.store.get(rid, old_cycle_key) == old_cycle
+            assert workflow.store.get(rid, refused_key) == refused_consumer
+            assert workflow.authoring.candidates.record(bad) == bad_record
+            assert git(project, "rev-parse", "HEAD") == public_head
+            assert (project / ".git/index").read_bytes() == public_index
+        else:
+            assert workflow.agent.calls == calls
+        assert workflow.store.get(rid, "rounds/delivery") == count
         assert len(authored) == int(boundary == "out_of_scope") and not preparations
         if boundary == "source":
             assert (changed_sources[0] / "operator.txt").read_text() == "Preserve original candidate change\n"

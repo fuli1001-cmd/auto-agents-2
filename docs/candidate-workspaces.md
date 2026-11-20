@@ -445,6 +445,9 @@ Implemented components:
   does not repeat the merge or inherit the refused author's illegal delta.
   Missing merge evidence blocks before a new workspace or writer; the old source,
   completed permit and cumulative rounds remain intact.
+  A new readonly diagnosis of that refusal is accounted separately from replaying
+  its author. A recheck proposal cannot authorize edits or make the illegal batch
+  executable; repeated consumption preserves the recorded decision and budgets.
 - A known published runtime failure can select source repair through the existing
   recovery decision. Version 3 records that selection through the normal scoped
   permit API before reserving an implementation round. Its writer starts from the
