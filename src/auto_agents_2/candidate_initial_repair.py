@@ -1312,6 +1312,8 @@ def dispatch_scope(engine, access, operation):
 
 
 def require_dispatch(store, stage, context, schema, work, rid, operation, access, *, boundary='entry', identity=None):
+    from .candidate_initial_protection import require_dispatch as require_protection_dispatch
+    require_protection_dispatch(store, stage, context, schema, work, rid, operation, access, boundary=boundary)
     if access is None or access.mode != 'candidate_write':
         return
     ref = access.candidate if access is not None else None

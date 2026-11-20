@@ -182,6 +182,25 @@ refused. Generic execution authorization, execution bindings, gate publication
 and acceptance for this input type stay blocked pending the typed protection and
 task continuation. Precheck itself grants none of those permissions.
 
+An independent test-change observation can now use the same prechecked directory
+through the normal review request/schema and authority machinery. Its immutable
+input binds complete original source-history producer/artifacts, request, access,
+precheck and owner; actual Engine and Router hooks compare the outgoing semantic
+request and recheck full budgets immediately before a call. Unknown starts cannot
+be repeated. Known returned reviews can finish only their deterministic controller
+observation after interruption; missing result/history evidence cannot trigger a
+new review or history collection. This observation leaves the candidate, task
+consumer and execution gate unchanged. Recording/preview-specific review contracts,
+protection-gate publication and formal task continuation remain separate work.
+
+The new native observation has no legacy-policy fallback. Missing run policy or
+the existing Router's unqualified normal v2 invocation blocks before review
+dispatch. Existing enabled skills/plugins are preserved. Synthetic review tests
+and the local managed author-script boundary do not prove installed native
+readonly cwd/tool/plugin closure, a qualified v2 projection or dual-provider smoke.
+Native cold-material preparation before this new scope's launch likewise remains
+unverified behind that admission gate.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

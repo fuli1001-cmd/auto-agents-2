@@ -935,7 +935,7 @@ class ProviderRouter:
                 require_readonly_decision_dispatch(stage, semantic_workspace, run_id, operation, selected_access)
                 from .candidate_initial_repair import require_dispatch as require_initial_repair_dispatch
                 require_initial_repair_dispatch(self.store, stage, semantic_context, schema,
-                    semantic_workspace, run_id, operation, access or selected_access)
+                    semantic_workspace, run_id, operation, access or selected_access, boundary='native')
                 from .candidate_preparation_review import (
                     require_dispatch as require_preparation_review_dispatch,
                 )
