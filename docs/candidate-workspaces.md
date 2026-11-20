@@ -201,6 +201,18 @@ readonly cwd/tool/plugin closure, a qualified v2 projection or dual-provider smo
 Native cold-material preparation before this new scope's launch likewise remains
 unverified behind that admission gate.
 
+The actual normal protection verdict can now publish its standard content-addressed
+receipt and exact candidate afterimage in one guarded transaction. Approvals add
+only the protection gate; refusals retain the observation and preserve the prior
+gate map. Completed reads verify the real invocation/authority, review artifact,
+original history and publication artifact. A registered object is reused after
+transaction rollback, while underlying review loss or budget drift prevents
+publication. Generic execution authorization remains blocked even after approval.
+Author recovery requests require their normal recovery handover before another
+protection call; recording tasks require the separate RecordingReview preservation
+contract and cannot borrow an ordinary verdict. Neither condition is converted to
+a new permit, implementation round, task acceptance or implicit prototype approval.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

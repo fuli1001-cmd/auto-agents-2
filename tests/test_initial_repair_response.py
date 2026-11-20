@@ -30,7 +30,7 @@ def hold_completion(monkeypatch):
         yield
 
 
-async def written(tmp_path, monkeypatch):
+async def written(tmp_path, monkeypatch, *, recovery_request=None):
     workflow, rid, plan, base, saved = await dispatched(tmp_path, monkeypatch)
     consumer = reserve_author(workflow, rid, plan.tasks[0], base, plan, saved, {'specification': {}})
     record = workflow.store.get(rid, consumer['initial_resolution_repair'])
@@ -42,7 +42,8 @@ async def written(tmp_path, monkeypatch):
         if stage == 'implement':
             workflow.agent.calls.append((stage, fresh))
             return ImplementationResult(summary='Actual reserved output, still unaccepted',
-                changes=[Change(path='calc.py', content='# response proof fixture\n' + text)])
+                changes=[Change(path='calc.py', content='# response proof fixture\n' + text)],
+                recovery_request=recovery_request)
         return await respond(stage, context, schema, work, run, operation, fresh)
 
     monkeypatch.setattr(workflow.agent, '_respond', edit)

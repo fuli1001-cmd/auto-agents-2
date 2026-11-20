@@ -476,7 +476,8 @@ def _prechecked_author_image(candidates, db, rid, record, before):
     if (completed != value or candidates.store.checkpoint_get_db(db, rid, key + '/input') != frozen
             or not _registered_author_seal(candidates.artifacts, db, rid, frozen['artifact'], frozen['body'])):
         raise StateConflict('Initial resolver precheck lost its exact source/input/artifact producer')
-    return value['after']
+    from .candidate_initial_protection import candidate_image
+    return candidate_image(candidates, db, rid, record, value['after'])
 
 
 def _author_journal_image(store, db, rid, record, writer):
@@ -1248,7 +1249,8 @@ def precheck_author_output(engine, rid, record):
         frozen, value = _precheck_value(candidates, db, rid, record, sealed['after'])
         started, completed = (store.checkpoint_get_db(db, rid, key + suffix) for suffix in ('/input', ''))
         if completed is not None:
-            if (started != frozen or completed != value or candidates.record(outcome.candidate_ref) != value['after']
+            actual = _prechecked_author_image(candidates, db, rid, record, value['before'])
+            if (started != frozen or completed != value or candidates.record(outcome.candidate_ref) != actual
                     or not _registered_author_seal(candidates.artifacts, db, rid, frozen['artifact'], frozen['body'])):
                 raise StateConflict('Completed initial resolver precheck changed')
             return frozen['artifact']

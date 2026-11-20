@@ -64,7 +64,7 @@ def _require_input(engine, db, rid, record, expected, value):
     normalized, schema = engine._prepare_invocation_context('review', request, ReviewResult,
         Path(ref.source), rid, value['operation'], access)
     if (value['version'] != 1 or value['input_hash'] != digest(record)
-            or value['precheck'] != precheck or data != precheck['after']
+            or value['precheck'] != precheck or data != candidate_image(candidates, db, rid, record, precheck['after'])
             or ref.model_dump() != precheck['after']['ref']
             or value['operation'] != 'candidate-protection/' + ref.id + '/' + ref.seal['hash']
             or value['request'] != request or value['normalized'] != normalized
@@ -92,6 +92,14 @@ def prepare(engine, rid, record):
     repair.precheck_author_output(engine, rid, record)
     expected = repair.author_response_inputs(engine, record)
     store, candidates = engine.store, engine.authoring.candidates
+    from .models import ImplementationMetadata
+    from .recording_recovery import task_record
+    from .recovery import request_from
+    author = store.get(rid, record['authoring_key'])
+    if request_from(ImplementationMetadata.model_validate(author['metadata'])):
+        raise StateConflict('Initial repair author requested recovery; protection dispatch requires its normal recovery handover')
+    if task_record(engine, rid, record['consumer'], TaskSpec.model_validate(record['inputs']['task'])) is not None:
+        raise StateConflict('initial_repair_recording_protection_not_connected: require the normal RecordingReview preservation contract')
     key = record['consumer']['initial_resolution_repair'] + '/protection'
     existing = store.get(rid, key + '/input')
     if existing is not None:
@@ -234,3 +242,104 @@ async def observe(engine, rid, record):
             elif known != observed:
                 raise StateConflict('Completed initial repair protection observation changed')
     return observed
+
+
+def publication_value(candidates, db, rid, record, before):
+    try:
+        return _publication_value(candidates, db, rid, record, before)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Initial protection publication evidence is missing or corrupt') from exc
+
+
+def _publication_value(candidates, db, rid, record, before):
+    """Derive only the ordinary protection observation/gate afterimage."""
+    store = candidates.store
+    key = record['consumer']['initial_resolution_repair'] + '/protection'
+    value, observed = (store.checkpoint_get_db(db, rid, key + suffix) for suffix in ('/input', '/result'))
+    if (not value or not observed or value['precheck']['after'] != before
+            or observed['input_hash'] != digest(value) or observed['invocation']['result'] != observed['review']
+            or type(observed['review']['approved']) is not bool
+            or store.checkpoint_get_db(db, rid, key + '/launch') != _launch(value)
+            or store.checkpoint_get_db(db, rid, 'invocation/' + value['operation']) != observed['invocation']
+            or store.checkpoint_get_db(db, rid, 'authority/reviews/' + digest(observed['review'])) != observed['authority']
+            or store.checkpoint_get_db(db, rid, 'provider-result/' + value['operation']) != observed['provider_result']
+            or candidates.artifacts.json(observed['invocation']['artifact']) != observed['review']
+            or observed['authority']['operation'] != value['operation']
+            or observed['authority']['basis'] != value['normalized']['controller_review_basis']):
+        raise StateConflict('Initial repair protection publication lost its real operation/result/authority')
+    history = value['history']
+    if (store.checkpoint_get_db(db, rid, history['producer']) != history['record']
+            or candidates.artifacts.json(history['record']['artifact']) != history['manifest']):
+        raise StateConflict('Initial repair protection publication lost its original history')
+    for pointer in [*_objects(value['request']), *history['objects']]:
+        candidates.artifacts.bytes(pointer)
+    ref = CandidateRef.model_validate(before['ref'])
+    body = {'version': 1, 'candidate': ref.id, 'seal': ref.seal, 'request': digest(value['request']),
+        'operation': value['operation'], 'invocation': observed['invocation'], 'approved': observed['review']['approved']}
+    pointer = candidates.artifacts.reference(body, 'candidate_protection_review')
+    frozen = {'version': 1, 'input_hash': digest(record), 'preparation_hash': digest(value),
+        'observation_hash': digest(observed), 'before': before, 'body': body, 'artifact': pointer}
+    after = {**before, 'protection_request': body['request'], 'protection_observation': pointer}
+    if body['approved']:
+        after['gates'] = {**before.get('gates', {}), 'protection': pointer}
+    return frozen, {**frozen, 'after': after}
+
+
+def candidate_image(candidates, db, rid, record, before):
+    """Project a known publication; this is not execution authorization."""
+    key = record['consumer']['initial_resolution_repair'] + '/protection/publication'
+    completed = candidates.store.checkpoint_get_db(db, rid, key)
+    if completed is None:
+        return before
+    try:
+        frozen, value = publication_value(candidates, db, rid, record, before)
+        if (completed != value or candidates.store.checkpoint_get_db(db, rid, key + '/input') != frozen
+                or not repair._registered_author_seal(candidates.artifacts, db, rid, frozen['artifact'], frozen['body'])):
+            raise StateConflict('Initial repair protection publication changed its original candidate image')
+        return value['after']
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Initial repair protection publication evidence is missing or corrupt') from exc
+
+
+async def publish(engine, rid, record):
+    """Retain an actual verdict atomically; no execution or task acceptance."""
+    await observe(engine, rid, record)
+    expected, value = prepare(engine, rid, record)
+    store, candidates = engine.store, engine.authoring.candidates
+    key = record['consumer']['initial_resolution_repair'] + '/protection/publication'
+    with store.connect() as db:
+        db.execute('BEGIN')
+        require_input(engine, db, rid, record, expected, value)
+        frozen, published = publication_value(candidates, db, rid, record, value['precheck']['after'])
+        started, completed = (store.checkpoint_get_db(db, rid, key + suffix) for suffix in ('/input', ''))
+        if completed is not None:
+            if (started != frozen or completed != published
+                    or candidates.record(CandidateRef.model_validate(value['candidate'])) != published['after']):
+                raise StateConflict('Completed initial protection publication changed')
+            return published
+        if started is not None and started != frozen:
+            raise StateConflict('Initial protection publication input changed')
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        require_input(engine, db, rid, record, expected, value)
+        if (store.checkpoint_get_db(db, rid, key + '/input') != started
+                or store.checkpoint_get_db(db, rid, key) is not None
+                or publication_value(candidates, db, rid, record, value['precheck']['after']) != (frozen, published)):
+            raise StateConflict('Initial protection publication changed before reservation')
+        if started is None:
+            store._put(db, rid, key + '/input', frozen)
+        registered = repair._registered_author_seal(candidates.artifacts, db, rid, frozen['artifact'], frozen['body'])
+    if not registered and candidates.artifacts.put(frozen['body'], 'candidate_protection_review') != frozen['artifact']:
+        raise StateConflict('Initial protection artifact differs from its frozen verdict')
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        require_input(engine, db, rid, record, expected, value)
+        if (db.execute('SELECT status FROM runs WHERE id=?', (rid,)).fetchone()[0] != 'RUNNING'
+                or store.checkpoint_get_db(db, rid, key + '/input') != frozen
+                or store.checkpoint_get_db(db, rid, key) is not None
+                or publication_value(candidates, db, rid, record, value['precheck']['after']) != (frozen, published)
+                or not repair._registered_author_seal(candidates.artifacts, db, rid, frozen['artifact'], frozen['body'])):
+            raise StateConflict('Initial protection verdict changed before atomic publication')
+        store._put(db, rid, candidates._key(value['candidate']['id']), published['after'])
+        store._put(db, rid, key, published)
+    return published
