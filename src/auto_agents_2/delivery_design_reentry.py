@@ -2487,7 +2487,7 @@ class DeliveryDesignReentry:
                 or value.get("repository") != {"path": str(controller.git_dir), "identity": directory_identity(controller.git_dir)}
                 or value.get("control") != {"path": str(controller.control), "identity": directory_identity(controller.control), "index": str(controller.index)}
                 or value.get("message") != "aa2: verified delivery after design continuation"):
-            raise StateConflict("Final Git projection lost its original accepted input/repository/control")
+            raise StateConflict("Final Git projection lost its original accepted input/repository/control/owner")
         journal = proposed if proposed is not None else actual
         if journal == {"version": 1, "phase": "reserved", "input": pointer}:
             return accepted

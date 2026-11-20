@@ -4711,7 +4711,13 @@ async def test_normal_develop_rechecks_affected_task_and_retains_independent_acc
                                 assert not actual.get("execution_gate") and workflow.store.run(rid)["data"]["replans"] == 47
                         else:
                             assert len(raced) == 1 and workflow.store.get(rid, raced[0][0]) == raced[0][1]
-                            assert candidates.record(ref)["ref"] == ref.model_dump()
+                            # Static preparation may already have completed an
+                            # owned derivation before the consumer CAS refuses.
+                            # Consume its exact chain; the original directory
+                            # identity and initialization input remain unchanged.
+                            advanced = candidates.derived_ref(ref)
+                            assert advanced.model_copy(update={"seal": ref.seal}) == ref
+                            assert candidates.record(advanced)["ref"] == advanced.model_dump()
                         assert workflow.store.task_origin_state(rid) == before_budget
                         raise asyncio.CancelledError("Final protection/pending CAS refused actual drift before environment")
                     if "_environment_published_" in final_input_drift:
