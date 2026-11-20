@@ -422,6 +422,23 @@ def _quiescent_image(store, db, rid, key, record, writer, before):
     return after
 
 
+def _author_candidate_image(store, db, rid, key, record, writer, before):
+    quiescent = _quiescent_image(store, db, rid, key, record, writer, before)
+    completed = store.checkpoint_get_db(db, rid, key + '/source-seal')
+    if completed is None:
+        return quiescent
+    from .candidate_workspace import CandidateWorkspace
+    candidates = CandidateWorkspace(store, None)
+    capture = store.checkpoint_get_db(db, rid, key + '/output-capture/observation')
+    frozen, value, ref = _author_seal_value(candidates, db, rid, record, capture)
+    if (store.checkpoint_get_db(db, rid, key + '/source-seal/input') != frozen
+            or completed != value or value['before'] != quiescent
+            or not _registered_author_seal(candidates.artifacts, db, rid, value['seal'], frozen['body'])):
+        raise StateConflict('Initial resolver author seal lost its exact immutable producer')
+    _require_output_entries(candidates, record, capture['entries'])
+    return value['after']
+
+
 def _require_author_owner(store, db, rid, binding, owner):
     """Validate only this reservation's exact controlled round/consumer afterimage."""
     from .candidate_initial_resolution import require_diagnosis_source
@@ -453,7 +470,7 @@ def _require_author_owner(store, db, rid, binding, owner):
         if writer.get('phase') == 'call_reserved':
             expected_writer['operation'] = operation
         dispatched = {**record['authoring'], 'status': 'dispatched', 'access': access.model_dump()}
-        actual_candidate = _quiescent_image(store, db, rid, key, record, writer, expected_candidate)
+        actual_candidate = _author_candidate_image(store, db, rid, key, record, writer, expected_candidate)
         if (writer.get('phase') not in {'lease_reserved', 'call_reserved'} or writer != expected_writer
                 or access.candidate != ref or access.mode != 'candidate_write'
                 or access.purpose != 'task_repair' or access.input_seal != ref.seal or not access.lease
@@ -547,13 +564,14 @@ def require_post_call_controls(store, db, rid, binding, owner):
         from .candidate_workspace import CandidateWorkspace
         candidates = CandidateWorkspace(store, None)
         ref = CandidateRef.model_validate(record['candidate'])
-        data = candidates.record(ref)
+        data = store.checkpoint_get_db(db, rid, 'workspace-candidate/' + ref.id)
         writer = store.checkpoint_get_db(db, rid, 'candidate-initial-repair-writer/' + ref.id)
         if (not writer or writer.get('phase') != 'call_reserved'
-                or data != _quiescent_image(store, db, rid, writer['author'], record, writer, writer['candidate_record'])
+                or data != _author_candidate_image(store, db, rid, writer['author'], record, writer, writer['candidate_record'])
                 or store.checkpoint_get_db(db, rid, record['authoring_key']) != {
                     **record['authoring'], 'status': 'dispatched', 'access': writer['access']}):
             raise StateConflict('Initial resolver post-call controls lost their exact reserved call')
+        candidates.record(CandidateRef.model_validate(data['ref']))
         original = SourceSeal.model_validate(candidates.artifacts.json(ref.seal))
         if (original.candidate != ref.id or original.source != ref.source
                 or original.directory_identity != ref.directory_identity or original.root_mode != ref.directory_mode):
@@ -944,7 +962,8 @@ def quiesce_author(engine, rid, record):
             'before': before, 'after': after, 'proof': proof}
         completed = store.checkpoint_get_db(db, rid, key)
         if completed is not None:
-            if completed != value or store.checkpoint_get_db(db, rid, candidate_key) != after:
+            current = _author_candidate_image(store, db, rid, key.removesuffix('/quiescence'), record, writer, before)
+            if completed != value or store.checkpoint_get_db(db, rid, candidate_key) != current:
                 raise StateConflict('Initial resolver completed quiescence changed; do not repair its state')
             return value
     with store.connect() as db:
@@ -966,12 +985,11 @@ def _output_capture_current(engine, db, rid, record, expected, frozen):
     if (not quiescence or quiescence['proof'] != proof
             or frozen != {'version': 1, 'input_hash': digest(record), 'quiescence': quiescence,
                 'candidate': quiescence['after']}
-            or engine.store.checkpoint_get_db(db, rid, 'workspace-candidate/' + record['candidate']['id'])
-                != frozen['candidate']):
+            or frozen['candidate'] != quiescence['after']):
         raise StateConflict('Initial resolver output capture lost its stopped-author beforeimage')
 
 
-def _require_output_entries(engine, record, entries):
+def _require_output_entries(candidates, record, entries):
     ref = CandidateRef.model_validate(record['candidate'])
     data = record['candidate_record']
     try:
@@ -981,7 +999,7 @@ def _require_output_entries(engine, record, entries):
             raise StateConflict('Initial resolver captured output bytes, members or modes changed')
         for entry in entries.values():
             if entry['kind'] == 'file':
-                raw = engine.artifacts.bytes(entry['object'])
+                raw = candidates.artifacts.bytes(entry['object'])
                 if len(raw) != entry['size'] or digest(raw) != entry['hash']:
                     raise StateConflict('Initial resolver captured output archive changed')
     except (KeyError, TypeError, ValueError, OSError) as exc:
@@ -1006,7 +1024,7 @@ def capture_author_output(engine, rid, record):
                     or not isinstance(completed.get('entries'), dict)
                     or completed != {'version': 1, 'input': frozen, 'entries': completed.get('entries')}):
                 raise StateConflict('Initial resolver output capture is unknown or changed; do not recapture')
-            _require_output_entries(engine, record, completed['entries'])
+            _require_output_entries(engine.authoring.candidates, record, completed['entries'])
             _output_capture_current(engine, db, rid, record, expected, frozen)
             return completed
     with store.connect() as db:
@@ -1026,10 +1044,97 @@ def capture_author_output(engine, rid, record):
         if (store.checkpoint_get_db(db, rid, key + '/input') != frozen
                 or store.checkpoint_get_db(db, rid, key + '/observation') is not None):
             raise StateConflict('Initial resolver output capture reservation changed before publication')
-        _require_output_entries(engine, record, entries)
+        _require_output_entries(engine.authoring.candidates, record, entries)
         _output_capture_current(engine, db, rid, record, expected, frozen)
         store._put(db, rid, key + '/observation', value)
     return value
+
+
+def _author_seal_value(candidates, db, rid, record, capture):
+    from .candidate_workspace import delta
+    key = record['consumer']['initial_resolution_repair']
+    quiescence = candidates.store.checkpoint_get_db(db, rid, key + '/quiescence')
+    frozen_capture = {'version': 1, 'input_hash': digest(record), 'quiescence': quiescence,
+        'candidate': quiescence['after'] if quiescence else None}
+    if (not quiescence or not isinstance(capture, dict) or not isinstance(capture.get('entries'), dict)
+            or capture != {'version': 1, 'input': frozen_capture, 'entries': capture['entries']}
+            or candidates.store.checkpoint_get_db(db, rid, key + '/output-capture/input') != frozen_capture
+            or candidates.store.checkpoint_get_db(db, rid, key + '/output-capture/observation') != capture):
+        raise StateConflict('Initial resolver author seal requires its exact completed output capture')
+    ref = CandidateRef.model_validate(record['candidate'])
+    before = quiescence['after']
+    original = SourceSeal.model_validate(candidates.artifacts.json(before['input_seal']))
+    body = SourceSeal(candidate=ref.id, source=ref.source, directory_identity=ref.directory_identity,
+        root_mode=ref.directory_mode, origin='author', predecessor=before['input_seal'], entries=capture['entries'],
+        cleanup=before['cleanup'], delta=delta(before['baseline']['accepted_entries'], capture['entries']),
+        author_delta=delta(original.entries, capture['entries'])).model_dump()
+    pointer = candidates.artifacts.reference(body, 'source_seal')
+    updated = ref.model_copy(update={'seal': pointer})
+    after = {**before, 'status': 'AUTHOR_SEALED', 'ref': updated.model_dump(), 'author_seal': pointer,
+        'seals': [*before['seals'], pointer]}
+    frozen = {'version': 1, 'input_hash': digest(record), 'capture_hash': digest(capture),
+        'before': before, 'body': body, 'seal': pointer}
+    return frozen, {**frozen, 'after': after}, updated
+
+
+def _registered_author_seal(artifacts, db, rid, pointer, body):
+    kinds = {row[0] for row in db.execute('SELECT kind FROM artifact_kinds WHERE hash=?', (pointer['hash'],))}
+    owners = {row[0] for row in db.execute('SELECT run_id FROM artifact_owners WHERE hash=?', (pointer['hash'],))}
+    if not kinds and not owners:
+        return False
+    try:
+        if pointer['kind'] not in kinds or rid not in owners or artifacts.json(pointer) != body:
+            raise StateConflict('Initial resolver author seal lost its exact registration/body')
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Registered initial resolver author seal is missing or corrupt; do not regenerate') from exc
+    return True
+
+
+def seal_author_output(engine, rid, record):
+    """Publish a fixed seal from the original capture, never recapturing output."""
+    capture = capture_author_output(engine, rid, record)
+    expected = author_response_inputs(engine, record)
+    candidates, store = engine.authoring.candidates, engine.store
+    key = record['consumer']['initial_resolution_repair'] + '/source-seal'
+    with store.connect() as db:
+        db.execute('BEGIN')
+        frozen, value, updated = _author_seal_value(candidates, db, rid, record, capture)
+        _output_capture_current(engine, db, rid, record, expected, capture['input'])
+        _require_output_entries(candidates, record, capture['entries'])
+        started = store.checkpoint_get_db(db, rid, key + '/input')
+        completed = store.checkpoint_get_db(db, rid, key)
+        if completed is not None:
+            if (started != frozen or completed != value or candidates.record(updated) != value['after']
+                    or not _registered_author_seal(candidates.artifacts, db, rid, value['seal'], frozen['body'])):
+                raise StateConflict('Completed initial resolver author seal changed')
+            return updated
+        if started is not None and started != frozen:
+            raise StateConflict('Initial resolver author seal input changed')
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        _output_capture_current(engine, db, rid, record, expected, capture['input'])
+        _require_output_entries(candidates, record, capture['entries'])
+        if (store.checkpoint_get_db(db, rid, key + '/input') != started
+                or store.checkpoint_get_db(db, rid, key) is not None
+                or store.checkpoint_get_db(db, rid, candidates._key(updated.id)) != value['before']):
+            raise StateConflict('Initial resolver author seal input changed before reservation')
+        if started is None:
+            store._put(db, rid, key + '/input', frozen)
+        registered = _registered_author_seal(candidates.artifacts, db, rid, value['seal'], frozen['body'])
+    if not registered and candidates.artifacts.put(frozen['body'], 'source_seal') != value['seal']:
+        raise StateConflict('Initial resolver author seal differs from its fixed body')
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        _output_capture_current(engine, db, rid, record, expected, capture['input'])
+        _require_output_entries(candidates, record, capture['entries'])
+        if (store.checkpoint_get_db(db, rid, key + '/input') != frozen
+                or store.checkpoint_get_db(db, rid, key) is not None
+                or store.checkpoint_get_db(db, rid, candidates._key(updated.id)) != value['before']
+                or not _registered_author_seal(candidates.artifacts, db, rid, value['seal'], frozen['body'])):
+            raise StateConflict('Initial resolver author seal changed before atomic publication')
+        store._put(db, rid, candidates._key(updated.id), value['after'])
+        store._put(db, rid, key, value)
+    return updated
 
 
 @contextmanager

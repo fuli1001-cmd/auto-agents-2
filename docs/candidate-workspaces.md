@@ -146,6 +146,16 @@ remains unknown and cannot recapture a changed directory; missing completed file
 objects likewise cannot be regenerated. This observation advances no source seal,
 formal gate, task consumer or recovery outcome.
 
+A typed seal publisher now derives the author's seal solely from that completed
+capture and the original accepted/input seals. Its deterministic body is reserved
+before artifact publication; an already registered object must be consumed intact.
+The exact AUTHOR_SEALED candidate and independent producer publish atomically.
+Recovery after artifact publication or transaction rollback does not recapture or
+reauthor. Completed replay rechecks original response/cleanup, all archived output,
+the actual source and candidate postimage; missing objects or downgraded state
+cannot be repaired by replay. Normal authoring consumer publication and task
+environment/checks/review/acceptance remain separate unfinished integration.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current
