@@ -123,29 +123,61 @@ async def test_invalid_plan_selector_replans_before_review_and_development(tmp_p
 
 @pytest.mark.asyncio
 async def test_repairing_saved_selector_resumes_applied_task_without_new_implementation(tmp_path):
+    from copy import deepcopy
+
+    from auto_agents_2.models import ImplementationResult
+    from auto_agents_2.workspace import apply_prepared, prepare_changes, tree_hash
+
     agent = CodingAgent()
     workflow = engine(tmp_path, agent)
     rid = workflow.store.admit("addition", {})["id"]
     seed_original(workflow, rid)
     proposal = plan(environment_file="dependencies:\n  - python=3.12\n")
-    workflow.store.checkpoint(rid, "plan", proposal.model_dump())
+    task = proposal.tasks[0]
+    store = workflow.store
+    base = workflow.workspaces.committed_baseline(rid, "main")
+    work = workflow.workspaces.allocate(rid, "T1-p0", base)
+    context = {"specification": {"description": "addition"}}
+    task_key = "develop/task/T1"
+
+    # Seed a real pre-protocol applied task. Asking the current entry point to
+    # start from nothing would exercise its direct-edit candidate route instead.
+    prior_proposal = await agent._respond("implement", {"task": task.model_dump()}, ImplementationResult,
+        work, rid, task_key)
+    prepared = prepare_changes(work, prior_proposal.changes, task.allowed_paths, protected=False)
+    apply_prepared(work, prepared)
+    counters = {"round": 1, "stalled": 0, "failure": ""}
+    saved = {"phase": "applied", "workspace": str(work), "source_hash": tree_hash(work),
+             "implementation": prior_proposal.model_dump(), "patch": prepared,
+             "authority_sources": workflow.authority.identity(rid), "observation_id": ["implementation", "T1", 1]}
+    store.checkpoints(rid, {"plan": proposal.model_dump(), task_key: deepcopy(saved), "rounds/T1": counters,
+                           "task_state/T1": {"version": 1, "revision": 1, "implementation": "in_progress",
+                                             "evidence": "absent"}})
     prepare = workflow._environment
+    installed = []
 
     async def validate_environment(work, run_id, current_plan):
         validate_plan(current_plan, {"R1"})
+        installed.append(current_plan.environment_file)
         return await prepare(work, run_id, current_plan)
 
     workflow._environment = validate_environment
-    base = workflow.workspaces.committed_baseline(rid, "main")
-    context = {"specification": {"description": "addition"}}
     with pytest.raises(AA2Error, match="environment_file"):
-        await workflow._task(rid, proposal.tasks[0], base, proposal, context)
-    saved = workflow.store.get(rid, "develop/task/T1")
-    assert saved["phase"] == "applied"
-    counters = workflow.store.get(rid, "rounds/T1")
+        await workflow._task(rid, task, base, proposal, context)
+    before = store.get(rid, task_key)
+    assert before["phase"] == "applied" and before["source_hash"] == saved["source_hash"]
+    assert before["patch"] == prepared and not installed
+    assert store.get(rid, "rounds/T1") == counters
+
     corrected = proposal.model_copy(update={"environment_file": "environment.yml"})
-    workflow.store.checkpoint(rid, "plan", corrected.model_dump())
-    await workflow._task(rid, corrected.tasks[0], base, corrected, context)
+    validate_plan(corrected, {"R1"})
+    store.checkpoint(rid, "plan", corrected.model_dump())
+    await workflow._task(rid, task, base, corrected, context)
+    assert installed == ["environment.yml"]
     assert sum(stage == "implement" for stage, _ in agent.calls) == 1
-    assert workflow.store.get(rid, "rounds/T1") == counters
-    assert workflow.store.get(rid, "develop/task/T1")["commit"]
+    assert store.get(rid, "rounds/T1") == counters
+    accepted = store.get(rid, task_key)
+    assert accepted["commit"] and accepted["phase"] == "tested"  # Historical task wire keeps its verified phase.
+    assert store.get(rid, "task_state/T1")["implementation"] == "accepted"
+    assert accepted["source_hash"] == saved["source_hash"]
+    assert accepted["checks"] and all(row["exit_code"] == 0 for row in accepted["checks"])
