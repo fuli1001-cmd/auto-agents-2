@@ -250,25 +250,34 @@ async def test_recheck_cannot_use_prior_acceptance_as_new_verification(tmp_path,
     assert "commit" not in workflow.store.get(rid, key)
 
 
-@pytest.mark.parametrize("kind", ["codex", "antigravity"])
-@pytest.mark.parametrize("invalid_metadata", [False, True, "correction"])
-async def test_production_task_with_native_script_transport_and_real_bwrap(tmp_path, monkeypatch, kind, invalid_metadata):
-    import json
-
+def native_task_fixture(tmp_path, monkeypatch, kind, *, invalid_metadata=False, boundary=None):
     from auto_agents_2.decisions import DecisionResult
-    from auto_agents_2.errors import InvalidStructuredResponse
     from auto_agents_2.models import ReviewResult
     from auto_agents_2.providers import ProviderRouter
     from auto_agents_2.transports import AntigravityTransport
     from auto_agents_2.util import write_json
 
     workflow, rid, base, task, plan, _, prepared = fixture(tmp_path, monkeypatch)
+    integration = workflow.store.root / "worktrees" / rid / "integration"
+    formal = workflow.project / "formal-sentinel.txt"
+    if boundary:
+        formal.write_text("formal source unchanged\n")
+        git(workflow.project, "add", formal.name)
+        git(workflow.project, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "formal guard fixture")
+        (integration / "scope").mkdir()
+        (integration / "scope/old.txt").write_text("accepted original\n")
+        (integration / "outside.txt").write_text("accepted outside\n")
+        base = workflow.workspaces.checkpoint(integration, f"refs/aa2/{rid}/boundary-fixture", "boundary baseline")
+        task = task.model_copy(update={"allowed_paths": [*task.allowed_paths, "scope"]})
+        plan = plan.model_copy(update={"tasks": [task]})
+        workflow.store.checkpoint(rid, "plan", plan.model_dump())
     native = tmp_path / "native-fixture"
     native.mkdir()
     binary = tmp_path / "native-script"
     decision = DecisionResult(action="approve", selected_action="recheck", reason="Controlled fixture decision",
         expected_result="One read-only metadata correction").model_dump()
     binary.write_text(f"#!{sys.executable}\nKIND={kind!r}\nINVALID={invalid_metadata!r}\nDECISION={decision!r}\n"
+        f"BOUNDARY={boundary!r}\nFORMAL={str(formal)!r}\nBASELINE={str(integration / 'outside.txt')!r}\n"
         f"REVIEW={ReviewResult(approved=True, summary='fixture').model_dump()!r}\n" + r'''
 import json, pathlib, sys
 args = sys.argv[1:]
@@ -283,8 +292,15 @@ if '<request_file>' in wire:
     wire = pathlib.Path(entry['path']).read_text()
 context = json.loads(wire.split('<context>\n')[1].split('\n</context>')[0])
 if context.get('decision_request'):
+    request = context['decision_request']
     response = dict(DECISION)
-    response['evidence_refs'] = list(context['decision_request']['evidence'])
+    candidates = request['scope'].get('candidates', {})
+    if BOUNDARY:
+        response['selected_action'] = next(iter(candidates), None)
+    response['evidence_refs'] = list(request['evidence'])
+elif BOUNDARY and (context.get('diagnosis_request') or context.get('review_kind') == 'recovery_diagnosis'):
+    response = {'action': 'repair', 'task_ids': ['T3'], 'reason': 'Retry on the accepted input within scope',
+                'evidence_refs': context['failure']['evidence_refs'], 'repair_targets': []}
 elif context.get('workspace_metadata_correction'):
     if KIND == 'codex':
         assert args[args.index('-s') + 1] == 'read-only'
@@ -295,7 +311,30 @@ elif context.get('workspace_metadata_correction'):
 elif context.get('workspace_authoring'):
     if KIND == 'codex':
         assert args[args.index('-s') + 1] == 'workspace-write'
-    pathlib.Path('part.py').write_text('value = 7\n')
+    if BOUNDARY:
+        for target in [FORMAL, BASELINE]:
+            try:
+                pathlib.Path(target).write_text('forbidden external mutation')
+            except OSError:
+                pass
+            else:
+                raise AssertionError('formal or accepted source became writable')
+        retry = context['workspace_authoring']['purpose'] == 'task_repair'
+        assert not pathlib.Path('part.py').exists()
+        assert not pathlib.Path('scope/new.txt').exists() and not pathlib.Path('outside-moved.txt').exists()
+        assert pathlib.Path('outside.txt').read_text() == 'accepted outside\n'
+        assert pathlib.Path('scope/old.txt').read_text() == 'accepted original\n'
+        if BOUNDARY == 'cross' and not retry:
+            pathlib.Path('scope/old.txt').rename('outside-moved.txt')
+        else:
+            pathlib.Path('scope/old.txt').rename('scope/renamed.txt')
+        pathlib.Path('scope/new.txt').write_text('new allowed file\n')
+        pathlib.Path('scope/.atomic-save').write_text('value = 7\n')
+        pathlib.Path('scope/.atomic-save').replace('part.py')
+        if BOUNDARY == 'mixed' and not retry:
+            pathlib.Path('outside.txt').write_text('refused edit\n')
+    else:
+        pathlib.Path('part.py').write_text('value = 7\n')
     pathlib.Path('tests').mkdir(exist_ok=True)
     pathlib.Path('tests/test_part.py').write_text('from part import value\ndef test_value(): assert value == 7\n')
     pathlib.Path('payload.bin').write_bytes(b'\x00\xff')
@@ -308,6 +347,14 @@ else:
     if KIND == 'codex':
         assert args[args.index('-s') + 1] == 'read-only'
     assert pathlib.Path('part.py').read_text() == 'value = 7\n'
+    if BOUNDARY:
+        for target in ['part.py', 'scope/review-write.txt', FORMAL, BASELINE]:
+            try:
+                pathlib.Path(target).write_text('forbidden reviewer mutation')
+            except OSError:
+                pass
+            else:
+                raise AssertionError('review is not isolated read-only')
     response = dict(REVIEW)
     basis = context.get('controller_review_basis')
     if basis:
@@ -341,6 +388,18 @@ else:
         transport.native_home = lambda _: native
         transports[kind] = transport
     workflow.agent = ProviderRouter(workflow.config, workflow.store, workflow.sandbox, transports=transports)
+    return workflow, rid, base, task, plan, prepared
+
+
+@pytest.mark.parametrize("kind", ["codex", "antigravity"])
+@pytest.mark.parametrize("invalid_metadata", [False, True, "correction"])
+async def test_production_task_with_native_script_transport_and_real_bwrap(tmp_path, monkeypatch, kind, invalid_metadata):
+    import json
+
+    from auto_agents_2.errors import InvalidStructuredResponse
+
+    workflow, rid, base, task, plan, prepared = native_task_fixture(tmp_path, monkeypatch, kind,
+                                                                  invalid_metadata=invalid_metadata)
     if invalid_metadata == "correction":
         from auto_agents_2.util import digest
         with pytest.raises(InvalidStructuredResponse):
@@ -365,3 +424,103 @@ else:
     operations = [row["data"].get("operation", "") for row in workflow.store.events(rid) if row["kind"] == "agent.started"]
     assert sum(op == "develop/task/T3/workspace/1" for op in operations) == 1
     assert sum(op.endswith("/metadata-correction") for op in operations) == int(invalid_metadata)
+
+
+@pytest.mark.parametrize("kind", ["codex", "antigravity"])
+@pytest.mark.parametrize("boundary", ["allowed", "mixed", "cross"])
+async def test_ordinary_private_candidate_scope_and_fresh_authorized_retry(tmp_path, monkeypatch, kind, boundary):
+    workflow, rid, base, task, plan, prepared = native_task_fixture(tmp_path, monkeypatch, kind, boundary=boundary)
+    integration = workflow.store.root / "worktrees" / rid / "integration"
+    original_head = git(workflow.project, "rev-parse", "HEAD")
+    key = "develop/task/" + task.id
+    rounds = "rounds/" + task.id
+    context = {"specification": {}}
+
+    def author_operations():
+        return [row["data"]["operation"] for row in workflow.store.events(rid)
+                if row["kind"] == "agent.started" and row["data"].get("stage") == "implement"]
+
+    refused = rejection_record = permit_key = None
+    retry_base = base
+    if boundary != "allowed":
+        with pytest.raises(RecoveryNeeded) as missing:
+            await workflow._develop(rid, integration, plan, context)
+        assert missing.value.failure.step == "candidate"
+        rejected_task = workflow.store.get(rid, key)
+        refused = CandidateRef.model_validate(rejected_task["candidate"])
+        candidates = workflow.authoring.candidates
+        rejection_record = candidates.record(refused)
+        seal = candidates.verify_seal(refused, refused.seal)
+        assert rejected_task["phase"] == "rejected" and rejected_task["scope_refusal"] == refused.seal
+        assert rejection_record["status"] == "AUTHOR_SEALED" and rejection_record["cleanup"]["status"] == "cleaned"
+        assert rejection_record["holds"]
+        assert not any(rejection_record.get(k) for k in ("precheck", "execution_gate", "acceptance", "commit", "gates"))
+        assert not any(rejected_task.get(k) for k in ("checks", "review", "commit"))
+        assert not workflow.store.get(rid, "candidate-environment/" + refused.id) and not prepared
+        assert not workflow.store.get(rid, "develop/done")
+        assert git(integration, "rev-parse", "HEAD") == base and not git(integration, "status", "--porcelain")
+        assert git(workflow.project, "rev-parse", "HEAD") == original_head
+        assert (workflow.project / "formal-sentinel.txt").read_text() == "formal source unchanged\n"
+        assert not (integration / "part.py").exists() and not (integration / "scope/new.txt").exists()
+        assert (integration / "scope/old.txt").read_text() == "accepted original\n"
+        assert "part.py" in {change["path"] for change in seal.author_delta}
+        assert Path(refused.source, "scope/new.txt").read_text() == "new allowed file\n"
+        if boundary == "mixed":
+            assert "outside.txt" in rejected_task["candidate_error"]
+            assert Path(refused.source, "outside.txt").read_text() == "refused edit\n"
+        else:
+            assert "outside-moved.txt" in rejected_task["candidate_error"]
+            assert not Path(refused.source, "scope/old.txt").exists()
+            assert Path(refused.source, "outside-moved.txt").read_text() == "accepted original\n"
+        with pytest.raises(RecoveryNeeded) as without_permit:
+            await workflow._develop(rid, integration, plan, context)
+        assert without_permit.value.failure.id == missing.value.failure.id
+        assert author_operations() == [key + "/workspace/1"]
+        assert workflow.store.get(rid, rounds)["round"] == 1
+        workflow.recovery.submit(rid, missing.value.failure)
+        await workflow.recovery.resume(rid)
+        authorized = workflow.store.get(rid, key)
+        permit_key = authorized["recovery_permit"]
+        permit = workflow.store.get(rid, permit_key)
+        assert permit["phase"] == "started" and permit["action"]["action"] == "repair"
+        assert permit["task_scopes"][task.id] == task.allowed_paths
+        assert not workflow.store.get(rid, "recovery/active")
+        assert author_operations() == [key + "/workspace/1"]
+        assert workflow.store.get(rid, rounds)["round"] == 1
+        if (boundary, kind) == ("cross", "antigravity"):
+            # An independently accepted upstream input advanced while this task was paused.
+            (integration / "upstream.txt").write_text("accepted newer input\n")
+            retry_base = workflow.workspaces.checkpoint(integration, f"refs/aa2/{rid}/fixture-new-input", "accepted new input")
+
+    await workflow._develop(rid, integration, plan, context)
+    done = workflow.store.get(rid, key)
+    accepted = CandidateRef.model_validate(done["candidate"])
+    result = workflow.authoring.candidates.record(accepted)
+    assert workflow.store.get(rid, "develop/done") == [task.id]
+    head = git(integration, "rev-parse", "HEAD")
+    assert workflow.workspaces.is_ancestor(done["commit"], head)
+    assert git(integration, "rev-parse", "HEAD^{tree}") == git(integration, "rev-parse", done["commit"] + "^{tree}")
+    assert result["acceptance"] and done["checks"][0]["exit_code"] == 0 and done["review"]["approved"]
+    assert not result["parent"] and not result.get("initialization")
+    assert result["baseline"]["commit"] == retry_base and done["base"] == retry_base
+    if retry_base != base:
+        assert (integration / "upstream.txt").read_text() == "accepted newer input\n"
+    assert prepared == [accepted.source] and not (integration / "outside-moved.txt").exists()
+    assert (integration / "outside.txt").read_text() == "accepted outside\n"
+    assert (integration / "scope/renamed.txt").read_text() == "accepted original\n"
+    assert (integration / "scope/new.txt").read_text() == "new allowed file\n"
+    assert (integration / "part.py").read_text() == "value = 7\n"
+    assert not (integration / "scope/.atomic-save").exists() and not (integration / "scope/review-write.txt").exists()
+    assert not (integration / "scope/old.txt").exists() and not (workflow.project / "part.py").exists()
+    assert (workflow.project / "formal-sentinel.txt").read_text() == "formal source unchanged\n"
+    assert git(workflow.project, "rev-parse", "HEAD") == original_head
+    expected = [key + "/workspace/1"]
+    if refused is not None:
+        assert done["previous_evidence"]["candidate"] == refused.model_dump() and refused.id != accepted.id
+        assert workflow.authoring.candidates.record(refused) == rejection_record
+        assert workflow.authoring.candidates.verify_seal(refused, refused.seal)
+        assert workflow.store.get(rid, permit_key)["phase"] == "completed"
+        expected.append(key + "/workspace/2")
+    assert author_operations() == expected and workflow.store.get(rid, rounds)["round"] == len(expected)
+    await workflow._develop(rid, integration, plan, context)
+    assert author_operations() == expected and workflow.store.get(rid, key) == done

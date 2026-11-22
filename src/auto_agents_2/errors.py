@@ -334,6 +334,10 @@ class PolicyViolation(AA2Error):
     code = "POLICY_VIOLATION"
 
 
+class CandidatePathScopeViolation(PolicyViolation):
+    """An actual sealed candidate delta crossed its permitted source scope."""
+
+
 class ReplacementMismatch(PolicyViolation):
     """A replace anchor failed validation before any files were written."""
 

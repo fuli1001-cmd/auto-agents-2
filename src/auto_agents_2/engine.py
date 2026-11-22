@@ -3937,11 +3937,15 @@ class WorkflowEngine:
             execution_scope,
             source_identity_scope,
         )
+        from .errors import CandidatePathScopeViolation
         from .models import ImplementationMetadata
         from .task_feedback import author_input, selected_feedback
         candidates = self.authoring.candidates
         key = "develop/task/" + task.id
         saved = self.store.get(rid, key, {})
+        scope_refusal = saved.get("scope_refusal")
+        if scope_refusal is not None and (saved.get("phase") != "rejected" or saved.get("commit")):
+            raise StateConflict("Scope-rejected task source cannot be reused by inspection or acceptance")
         from .candidate_initial_terminal import reenter as reenter_initial_repair
         repaired_commit = reenter_initial_repair(self, rid, task, base, plan, context, saved)
         if repaired_commit is not None:
@@ -4092,6 +4096,8 @@ class WorkflowEngine:
                 raise RecoveryNeeded(failure)
         if saved.get("output_protocol") == "workspace-files-v1":
             if saved["contracts"] != contracts:
+                if scope_refusal is not None:
+                    raise StateConflict("Scope-rejected source cannot initialize a changed task contract")
                 if saved.get("phase") == "reverify":
                     from .plan_task_recheck import prepare
                     saved = prepare(self, rid, task, base, plan, saved, contracts, context)
@@ -4104,7 +4110,7 @@ class WorkflowEngine:
             elif saved.get("phase") == "reverify" and saved["base"] == base:
                 from .task_rechecks import prepare_recheck
                 saved = prepare_recheck(self, rid, task, saved, base)
-            if saved["base"] != base:
+            if saved["base"] != base and scope_refusal is None:
                 from .task_baselines import prepare_candidate_recheck, prepare_candidate_repair
                 if saved.get("phase") == "sealed" and not saved.get("recovery_permit"):
                     from .task_pending_baseline import prepare
@@ -4136,7 +4142,27 @@ class WorkflowEngine:
                 return saved["commit"]
         if saved.get("phase") == "rejected":
             if not self.recovery_policy.task_authorized(rid, saved, task):
-                raise RecoveryNeeded(self._task_failure(rid, task, saved))
+                raise RecoveryNeeded(self._task_failure(rid, task, saved,
+                    step="candidate" if scope_refusal is not None else "checks"))
+            if scope_refusal is not None:
+                refused = CandidateRef.model_validate(saved["candidate"])
+                rejected = candidates.record(refused)
+                if (saved.get("baseline_initialization") or scope_refusal != refused.seal
+                        or rejected["status"] != "AUTHOR_SEALED" or rejected.get("precheck")
+                        or rejected.get("acceptance") or rejected["baseline"]["commit"] != saved["base"]
+                        or saved["workspace"] != refused.source or refused.run != rid
+                        or rejected["spec"]["task"] != task.id or rejected["spec"]["contracts"] != contracts):
+                    raise StateConflict("Scope refusal no longer matches its exact unaccepted author source")
+                try:
+                    candidates.precheck_observation(refused)
+                except CandidatePathScopeViolation as exc:
+                    if str(exc) != saved.get("candidate_error"):
+                        raise StateConflict("Sealed scope refusal changed; preserve its original evidence") from exc
+                else:
+                    raise StateConflict("Sealed scope refusal is missing; do not reuse the rejected source")
+                if base != saved["base"]:
+                    from .task_baselines import require_accepted_lineage
+                    require_accepted_lineage(self, rid, saved["base"], base)
             if saved.get("baseline_initialization", {}).get("kind") == "legacy_source_initialization":
                 candidates.require_initialization(CandidateSpec(run=rid, operation=key, stage="implement", purpose="task_repair",
                     task=task.id, origin=task.origin_id or task.id, allowed_paths=task.allowed_paths,
@@ -4144,7 +4170,8 @@ class WorkflowEngine:
                     permits=[saved["recovery_permit"]], sensitive_paths=self.config.load().sensitive_paths,
                     contracts=contracts), base, None, saved["baseline_initialization"])
             self.store.checkpoint(rid, "candidate/task-history/" + task.id + "/" + digest(saved), saved)
-            parent = saved.get("candidate")
+            # A scope refusal is history and feedback, never source ancestry.
+            parent = saved.get("candidate") if scope_refusal is None else None
             saved = {"parent_candidate": parent, "previous_evidence": saved,
                      **({"plan_successor": saved["plan_successor"]} if saved.get("plan_successor") else {}),
                      **({"baseline_initialization": saved["baseline_initialization"]} if saved.get("baseline_initialization") else {}),
@@ -4198,8 +4225,9 @@ class WorkflowEngine:
                 if scope.endswith(("package-lock.json", "next-env.d.ts")):
                     generated.append(scope)
             purpose = ("merge_repair" if saved.get("baseline_initialization", {}).get("conflicts") else
-                       "task_repair" if saved.get("parent_candidate") or saved.get("baseline_initialization", {}).get("kind") in {
-                           "legacy_source_initialization", "failed_generator_repair_input"}
+                       "task_repair" if (saved.get("parent_candidate") or saved.get("previous_evidence", {}).get("scope_refusal")
+                                         or saved.get("baseline_initialization", {}).get("kind") in {
+                           "legacy_source_initialization", "failed_generator_repair_input"})
                        else "implementation")
             spec = CandidateSpec.for_run(self.store, run=rid, operation=key, stage="implement", purpose=purpose,
                 generation=saved["generation"], task=task.id, origin=task.origin_id or task.id,
@@ -4231,7 +4259,11 @@ class WorkflowEngine:
                 from . import recording_recovery
                 recording_binding = recording_recovery.candidate_binding(self, rid, saved, task, plan, ref)
                 if data["status"] in {"AUTHOR_SEALED", "INITIALIZED"}:
-                    candidates.precheck(ref)
+                    try:
+                        candidates.precheck(ref)
+                    except CandidatePathScopeViolation:
+                        saved["scope_refusal"] = ref.seal
+                        raise
                 if candidates.record(ref)["status"] == "PRECHECKED":
                     history_key = "candidate-protection-history/" + ref.id + "/" + ref.seal["hash"]
                     history = self.store.get(rid, history_key)

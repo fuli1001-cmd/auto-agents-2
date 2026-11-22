@@ -7,6 +7,15 @@ from .util import digest
 from .workspace import git, path_allowed, tree_hash
 
 
+def require_accepted_lineage(engine, rid, previous, base):
+    from .faults import StateConflict
+    integration = engine.store.root / "worktrees" / rid / "integration"
+    if (not integration.is_dir() or git(integration, "rev-parse", "HEAD") != base
+            or git(integration, "status", "--porcelain", "--untracked-files=all")
+            or not engine.workspaces.is_ancestor(previous, base)):
+        raise StateConflict("Candidate repair baseline is not the current accepted integration lineage")
+
+
 def prepare_candidate_repair(engine, rid, task, saved, base, *, recheck=False):
     """Carry a sealed rejected source into an already authorized repair attempt."""
     from pathlib import Path
@@ -22,11 +31,7 @@ def prepare_candidate_repair(engine, rid, task, saved, base, *, recheck=False):
             raise StateConflict("Candidate baseline recheck lacks its exact unused inspection permit")
     elif saved.get("phase") != "rejected" or not engine.recovery_policy.task_authorized(rid, saved, task):
         raise StateConflict("Candidate baseline change requires the existing scoped repair authorization")
-    integration = engine.store.root / "worktrees" / rid / "integration"
-    if (not integration.is_dir() or git(integration, "rev-parse", "HEAD") != base
-            or git(integration, "status", "--porcelain", "--untracked-files=all")
-            or not engine.workspaces.is_ancestor(saved["base"], base)):
-        raise StateConflict("Candidate repair baseline is not the current accepted integration lineage")
+    require_accepted_lineage(engine, rid, saved["base"], base)
     ref = CandidateRef.model_validate(saved["candidate"])
     candidates = engine.authoring.candidates
     data = candidates.record(ref)

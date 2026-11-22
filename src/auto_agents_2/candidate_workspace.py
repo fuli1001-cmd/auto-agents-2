@@ -17,7 +17,7 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from .artifacts import ArtifactStore
-from .errors import PolicyViolation
+from .errors import CandidatePathScopeViolation, PolicyViolation
 from .faults import StateConflict
 from .models import Record
 from .readview import sensitive
@@ -1040,7 +1040,7 @@ class CandidateWorkspace:
         for path, entry in seal.entries.items():
             if any(path == other or path.startswith(other + "/") or other.startswith(path + "/")
                    and entry["kind"] != "directory" for other in inherited):
-                raise PolicyViolation("Author path conflicts with an inherited nonpublic baseline entry")
+                raise CandidatePathScopeViolation("Author path conflicts with an inherited nonpublic baseline entry")
             if entry["kind"] not in {"directory", "file"}:
                 raise PolicyViolation("Candidate contains a link, hardlink or special file; preserve it")
             if entry["mode"] not in ({0o755} if entry["kind"] == "directory" else {0o644, 0o755}):
@@ -1059,11 +1059,11 @@ class CandidateWorkspace:
                     from .skill_development import require_authority
                     authority = skill_binding.get("edit_authority")
                     if not authority:
-                        raise PolicyViolation("Skill source change requires an exact development authority; ordinary scope is insufficient")
+                        raise CandidatePathScopeViolation("Skill source change requires an exact development authority; ordinary scope is insufficient")
                     grant = require_authority(self, spec, data["skill_policy_ref"], authority)
                     if not any(path == row["path"] or row["kind"] == "directory" and path.startswith(row["path"] + "/")
                                for row in grant["targets"]):
-                        raise PolicyViolation("Skill source delta exceeds its exact development authority")
+                        raise CandidatePathScopeViolation("Skill source delta exceeds its exact development authority")
                     skill_changes.append(path)
         generated = self._completed_generated_paths(ref, data, seal, spec)
         accepted_merge = self._delivery_recheck_paths(ref, data, spec)
@@ -1075,7 +1075,7 @@ class CandidateWorkspace:
             if all(item["kind"] == "directory" for item in entries):
                 return  # Descendant membership and directory modes checked above.
             if not path_allowed(path, spec.allowed_paths):
-                raise PolicyViolation("Candidate changed a path outside its accepted scope: " + path)
+                raise CandidatePathScopeViolation("Candidate changed a path outside its accepted scope: " + path)
             if spec.stage == "clarify":
                 if path != f"docs/requirements/{spec.run}.md":
                     raise PolicyViolation("Clarification can only edit its requirement document")
@@ -1086,7 +1086,10 @@ class CandidateWorkspace:
                 if path != "docs/aa2/plan.md":
                     raise PolicyViolation("Plan author can only edit its plan document")
             else:
-                validate_stage_writes(spec.stage, [change], spec.allowed_paths)
+                try:
+                    validate_stage_writes(spec.stage, [change], spec.allowed_paths)
+                except PolicyViolation as exc:
+                    raise CandidatePathScopeViolation(str(exc)) from exc
         for change in seal.author_delta:
             author_scope(change)
         writes = []
