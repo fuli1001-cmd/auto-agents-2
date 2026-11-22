@@ -115,9 +115,9 @@ def agy_observation_launch(prepared, *, router, context, request_schema, access,
     if not args or args[:-1] != ['--sandbox', '--disable-slash-commands', '--settings']:
         raise PolicyViolation('AGY observation does not accept extra native argument overrides')
     settings = json.loads(args[-1])
-    permission = 'proceed-in-sandbox' if role == 'author' else 'request-review'
     if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}', policy.model)
-            or settings.get('toolPermission') != permission or settings.get('enableTerminalSandbox') is not True
+            or settings.get('toolPermission') != 'proceed-in-sandbox' or settings.get('agentMode') != ''
+            or settings.get('enableTerminalSandbox') is not True
             or settings.get('disableSlashCommands') is not True or settings.get('allowNonWorkspaceAccess') is not False
             or settings.get('model', policy.model) != policy.model or settings.get('effort', policy.effort) != policy.effort):
         raise PolicyViolation('AGY observation native settings differ from the protected role or model')
@@ -346,7 +346,8 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     if value.kind == 'codex' and type(transport) is CodexTransport:
         codex_layer = transport.policy_layer(native_settings, value, tool_environment)
     elif value.kind == 'antigravity' and type(transport) is AntigravityTransport:
-        agy_arguments = transport.policy_arguments(effective, native_settings, value)
+        agy_arguments = transport.policy_arguments(effective, native_settings, value,
+            sandboxed_reviewer=dedicated_keyring and owner['role'] == 'read_only')
     else:
         raise PolicyViolation('Local native compilation has no exact selected adapter')
     current, current_effective = selection()

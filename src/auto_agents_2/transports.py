@@ -241,7 +241,7 @@ class AntigravityTransport:
     def encode_prompt(self, prompt):
         return (json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n").encode()
 
-    def policy_settings(self, native, policy):
+    def policy_settings(self, native, policy, *, sandboxed_reviewer=False):
         """Prepare only a per-invocation settings layer, pending native proof."""
         import copy
 
@@ -262,6 +262,17 @@ class AntigravityTransport:
                        for rows in old.values())):
             raise PolicyViolation('Antigravity native permission constraints are not understood')
         allow, deny = [], list(old.get('deny', []))
+        if sandboxed_reviewer:
+            from .agy_keyring import MARKERS
+
+            protected = [row for row in policy.mounts if row.purpose == 'source' or row.purpose.startswith('skill_')]
+            if (policy.version != 2 or policy.role != 'read_only' or not policy.skill_projection
+                    or not MARKERS <= policy.native_identity.keys()
+                    or sum(row.purpose == 'source' for row in protected) != 1
+                    or any(row.permission != 'read' for row in protected)):
+                raise PolicyViolation('Antigravity sandboxed reviewer requires its exact read-only source and skill projection')
+            if native.get('toolPermission') not in (None, 'proceed-in-sandbox'):
+                raise PolicyViolation('Antigravity sandboxed reviewer cannot override an inherited terminal permission')
         if (policy.version == 2 and any(row.purpose == 'skill_source' for row in policy.mounts)
                 and (old.get('deny') or old.get('ask'))):
             raise PolicyViolation('Antigravity skill aliases require proven native deny/ask intersection')
@@ -282,12 +293,15 @@ class AntigravityTransport:
                 else:
                     deny.append('write_file(' + path + ')')
         result = copy.deepcopy(native)
+        # The verified ordinary reviewer may run only sandbox-contained commands.
+        # Its source/skills are still kernel read-only; never auto-approve outside commands.
+        permission = 'proceed-in-sandbox' if policy.role == 'author' or sandboxed_reviewer else 'request-review'
         result.update(agentMode='', enableTerminalSandbox=True, allowNonWorkspaceAccess=False,
-            disableSlashCommands=True, toolPermission='proceed-in-sandbox' if policy.role == 'author' else 'request-review',
+            disableSlashCommands=True, toolPermission=permission,
             permissions={'allow': sorted(set(allow)), 'ask': list(old.get('ask', [])), 'deny': sorted(set(deny))})
         return result
 
-    def policy_arguments(self, effective, native, policy):
+    def policy_arguments(self, effective, native, policy, *, sandboxed_reviewer=False):
         """Preserve public billing selection in one canonical private settings argument."""
         from .config import validate_extra_args
         from .errors import PolicyViolation
@@ -306,7 +320,7 @@ class AntigravityTransport:
             else:
                 args.append(arg)
             index += 1
-        settings = self.policy_settings(native, policy)
+        settings = self.policy_settings(native, policy, sandboxed_reviewer=sandboxed_reviewer)
         if 'useG1Credits' in settings and type(settings['useG1Credits']) is not bool:
             raise PolicyViolation('Antigravity native billing setting is not a strict boolean')
         if billing is not None:

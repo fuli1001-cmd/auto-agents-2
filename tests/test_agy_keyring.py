@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from native_qualification_fixture import RESULT, output
 from test_native_qualification_fixture import require_ordinary_closed, reserve_author, reserve_review, setup_lab
 from test_provider_permissions import policy as make_policy
 from test_skill_policy import source as source_fixture
@@ -255,8 +256,12 @@ async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, mo
     service, spec, lab = setup_lab(source, 'antigravity')
     phase_spec, case = await reserve_author(lab, service, spec, source.base, 'first')
     if role == 'read_only':
-        completed = await lab.observe(case, lab.reserve(case))
-        case = reserve_review(lab, service, phase_spec, case, completed)
+        ref = case.access.candidate
+        (Path(ref.source) / RESULT).write_bytes(output('antigravity', 'first'))
+        case = reserve_review(lab, service, phase_spec, case, {
+            'binding': {'attempt': service.record(ref)['writer']['attempt']},
+            'supervisor': 'offline-controller-seeded-no-author-process',
+        })
     await require_ordinary_closed(lab, case)
     fixture_reservation = lab.reserve(case)  # existing exact synthetic scope and single-use CAS
     assert fixture_reservation['role'] == role and fixture_reservation['authority'] == 'synthetic_fixture_only'
@@ -305,13 +310,37 @@ async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, mo
         fresh=True, access=case.access, policy=p, cwd=work, transport_attempt='closed-no-session',
         native_settings=native, cli_environment=env, tool_environment=tool)
     assert ADDRESS not in env and no_session.agy_arguments
+    assert json.loads(no_session.agy_arguments[-1])['toolPermission'] == (
+        'proceed-in-sandbox' if role == 'author' else 'request-review')
     kwargs = dict(router=lab.router, context=case.context, request_schema=case.schema, access=case.access,
                   cwd=work, schema=schema_file, cli_environment=cli_env, logical_owner=digest(owner),
                   role=role, transport_attempt=start_attempt)
     launch = agy_observation_launch(result, **kwargs)
     assert launch.argv[0] == executable.path and '--conversation' not in launch.argv
-    assert json.loads(launch.argv[-1])['toolPermission'] == (
-        'proceed-in-sandbox' if role == 'author' else 'request-review')
+    settings = json.loads(launch.argv[-1])
+    assert settings['toolPermission'] == 'proceed-in-sandbox' and settings['agentMode'] == ''
+    assert settings['enableTerminalSandbox'] is True and settings['allowNonWorkspaceAccess'] is False
+    assert not any(x.startswith(('command(', 'unsandboxed(')) for x in settings['permissions']['allow'])
+    if role == 'read_only':
+        protected = [row for row in result.policy.mounts if row.purpose == 'source' or row.purpose.startswith('skill_')]
+        assert all(row.permission == 'read' and 'write_file(' + row.target + ')' in settings['permissions']['deny']
+                   for row in protected)
+        wrong = result.policy.model_copy(update={'mounts': [
+            row.model_copy(update={'permission': 'write'}) if row.purpose == 'source' else row
+            for row in result.policy.mounts]})
+        with pytest.raises(PolicyViolation, match='exact read-only source and skill projection'):
+            lab.router.transports['antigravity'].policy_settings(native, wrong, sandboxed_reviewer=True)
+        with pytest.raises(PolicyViolation, match='exact read-only source and skill projection'):
+            lab.router.transports['antigravity'].policy_settings(native,
+                result.policy.model_copy(update={'native_identity': p.native_identity}), sandboxed_reviewer=True)
+        for permission in ('request-review', 'always-proceed', 'unrecognized'):
+            inherited = {**native, 'toolPermission': permission}
+            with pytest.raises(PolicyViolation, match='cannot override an inherited terminal permission'):
+                lab.router.transports['antigravity'].policy_settings(inherited,
+                    result.policy.model_copy(update={'constraints_hash': digest(inherited)}), sandboxed_reviewer=True)
+        compatible = {**native, 'toolPermission': 'proceed-in-sandbox'}
+        assert lab.router.transports['antigravity'].policy_settings(compatible,
+            result.policy.model_copy(update={'constraints_hash': digest(compatible)}), sandboxed_reviewer=True) == settings
     assert launch.continuation is None and '--sandbox' in launch.argv
 
     resumed = compile_local(lab.router, case.stage, case.context, case.schema, work, lab.run, case.operation,
