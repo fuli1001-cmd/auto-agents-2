@@ -3968,11 +3968,19 @@ class WorkflowEngine:
                 raise RecoveryNeeded(retained_failure)
         from . import candidate_initial_task
         if candidate_initial_task.eligible(saved):
+            from .candidate_initial_checks import run as formal_checks
             from .candidate_initial_environment_runtime import acquire
+            from .candidate_initial_review import observe as independent_review
             sealed = await candidate_initial_task.prepare(self, rid, task, base, plan, saved, context)
             owner = self.store.get(rid, sealed['initial_resolution_repair'])
-            await acquire(self, rid, owner)
-            raise StateConflict('Initial resolver repair runtime is ready; exact formal task continuation is not yet connected')
+            _, runtime = await acquire(self, rid, owner)
+            checked = await formal_checks(self, rid, owner, runtime)
+            if not checked['passed']:
+                raise StateConflict('Initial resolver repair checks failed; exact task failure continuation is not yet connected')
+            reviewed = await independent_review(self, rid, owner, runtime, context, checked)
+            if not reviewed['review']['approved']:
+                raise StateConflict('Initial resolver repair review rejected; exact task failure continuation is not yet connected')
+            raise StateConflict('Initial resolver repair independently reviewed; exact task terminal continuation is not yet connected')
         if saved.get('candidate_environment_failure') and saved.get('phase') in {'rejected', 'reverify'}:
             if saved['phase'] != 'rejected':
                 from .candidate_generator_acceptance import accept as accept_inspection

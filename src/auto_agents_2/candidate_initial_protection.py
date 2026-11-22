@@ -156,6 +156,9 @@ class ProtectionCall:
 def require_dispatch(store, stage, context, schema, work, rid, operation, access, *, boundary):
     active = _dispatch.get()
     if active is None:
+        from .candidate_initial_review import require_dispatch as require_implementation_review
+        if require_implementation_review(store, stage, context, schema, work, rid, operation, access, boundary=boundary):
+            return
         if access is not None and access.mode == 'read_only' and access.candidate is not None:
             from .artifacts import ArtifactStore
             if ArtifactStore(store.root).json(access.candidate.baseline).get('contracts', {}).get(repair.ANCHOR):
