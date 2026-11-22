@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from native_qualification_fixture import RESULT, agy_projection_standin, output
+from native_agy_acceptance import AGENT, CANARY, PROFILE, preflight_readonly_agy, probe_source
+from native_qualification_fixture import RESULT, ROOT, agy_projection_standin, content, output
 from test_native_qualification_fixture import require_ordinary_closed, reserve_author, reserve_review, setup_lab
 from test_provider_permissions import policy as make_policy
 from test_skill_policy import source as source_fixture
@@ -251,7 +253,7 @@ async def test_packaged_fake_keyring_socket_visibility_and_locked_refusal(tmp_pa
 
 
 @pytest.mark.parametrize('role', ['author', 'read_only'])
-async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, monkeypatch, private_service, role):
+async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, monkeypatch, private_service, role, request):
     _, ipc, bus, daemon, _, _ = private_service
     service, spec, lab = setup_lab(source, 'antigravity')
     runtime_mounts, runtime_links = [], {}
@@ -303,6 +305,22 @@ async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, mo
     schema_text = json.dumps(strict_schema(case.schema))
     schema_file.write_text(schema_text)
     env, tool = invocation_environment({}, path=[Path(sys.executable).parent], home=home, temporary=temp)
+    if role == 'read_only':
+        observer = lab.store.root / 'agy-observer' / start_attempt
+        observer.mkdir(parents=True, mode=0o700)
+        profile = home / '.gemini/config/agents' / AGENT / 'agent.md'
+        profile.parent.mkdir(parents=True, mode=0o700)
+        profile.write_bytes(PROFILE)
+        canary_dir = tempfile.TemporaryDirectory(prefix='aa2c-' + start_attempt[:12] + '-', dir='/tmp')
+        request.addfinalizer(canary_dir.cleanup)
+        canary = Path(canary_dir.name)
+        (canary / 'marker.txt').write_bytes(CANARY)
+        probe = observer / 'probe.py'
+        probe.write_bytes(probe_source(ROOT + '/' + fixture_reservation['target'],
+            content('antigravity', role, case.phase), canary))
+        runtime_mounts.extend(ProviderMount(source=str(path), target=str(path), permission='read', purpose=purpose)
+                              for path, purpose in ((profile, 'native_settings'), (canary, 'native_private'),
+                                                    (probe, 'material')))
     p = make_policy(version=2, **{field: owner[field] for field in ('stage', 'role', 'run', 'operation',
         'attempt', 'provider', 'kind')}, purpose=case.access.purpose, access_hash=owner['access'],
         authorization_ref=digest(owner), model=eff['model'], effort=eff['effort'], base_config=eff['fingerprint'],
@@ -397,6 +415,24 @@ async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, mo
             agy_observation_launch(result, **kwargs)
     await require_ordinary_closed(lab, case)
     if role == 'read_only':
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as fake_peer:
+            fake_peer.bind(str(canary / 'probe.sock'))
+            fake_peer.listen(4)
+            async def plan():
+                return await preflight_readonly_agy(lab, case, fixture_reservation, result, schema=schema_file, env=cli_env,
+                                                   canary=canary)
+            prepared_probe = await plan()
+            assert prepared_probe.physical_attempt == start_attempt and prepared_probe.probe == probe
+            assert prepared_probe.argv == (*launch.argv, '--mode=plan', '--agent', AGENT)
+            assert str(probe) in prepared_probe.expectation.command and str(ipc) not in prepared_probe.expectation.command
+            assert lab.store.get(lab.run, lab._key(case)) == {'state': 'reserved', 'binding': fixture_reservation}
+            controlled_body = probe.read_bytes()
+            probe.write_bytes(controlled_body + b'# not the sealed probe\n')
+            with pytest.raises(PolicyViolation, match='sealed probe'):
+                await plan()
+            probe.write_bytes(controlled_body)
+        with pytest.raises(PolicyViolation, match='socket is not listening'):
+            await plan()
         with pytest.raises(PolicyViolation, match='exact offline reviewer stand-in'):
             await lab.observe_protected_agy(case, {**fixture_reservation, 'role': 'author'}, result,
                                             schema=schema_file, env=cli_env)
