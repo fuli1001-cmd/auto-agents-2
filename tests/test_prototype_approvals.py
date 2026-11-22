@@ -393,9 +393,25 @@ async def test_legacy_consent_cannot_bypass_fresh_automated_gates(tmp_path, monk
 
 
 async def test_delivery_repair_supplies_approval_to_implementation_and_review(tmp_path, monkeypatch):
+    from test_patch_repair_workflow import retain_legacy_delivery_proposal
+
     workflow, rid, _, question, contexts, _ = approval_fixture(tmp_path, monkeypatch, legacy=False)
-    await workflow._ensure_prototype_approval(rid, tmp_path)
-    await workflow._delivery_repair(rid, tmp_path, {"runtime_failure": "repair"}, ["calc.py", "tests"])
-    assert [stage for stage, _ in contexts] == ["recovery_diagnosis", "implement", "review"]
+    accepted = await workflow._ensure_prototype_approval(rid, tmp_path)
+    feedback, scopes = {"runtime_failure": "repair"}, ["calc.py", "tests"]
+    # Produce the actual prior legacy author response under the same verified
+    # human consent, then exercise diagnosis and independently reviewed resume.
+    proposal = await workflow._invoke("implement", {
+        "feedback": feedback, "prototype_approval": accepted}, ImplementationResult,
+        tmp_path, rid, "delivery-repair/1")
+    identity = retain_legacy_delivery_proposal(workflow, rid, tmp_path, feedback, scopes, proposal)
+    assert [stage for stage, _ in contexts] == ["implement"]
+    assert contexts[0][1]["prototype_approval"]["human"]["question_id"] == question["id"]
+    contexts.clear()
+
+    await workflow._delivery_repair(rid, tmp_path, feedback, scopes)
+    assert [stage for stage, _ in contexts] == ["recovery_diagnosis", "review"]
     assert contexts[0][1]["review_kind"] == "recovery_diagnosis"
     assert all(c["prototype_approval"]["human"]["question_id"] == question["id"] for _, c in contexts)
+    assert workflow.store.get(rid, "candidate/delivery-repair")["commit"]
+    archived = workflow.store.get(rid, "legacy-delivery-operation/" + identity)
+    assert workflow.artifacts.json(archived["wires"]["consumer"])["proposal"] == proposal.model_dump()
