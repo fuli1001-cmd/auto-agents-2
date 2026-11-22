@@ -84,7 +84,8 @@ class ArchitectureAdvancingAgent(ApprovingAgent):
                         {**row, "disposition": "retain", "reason": "Independently inspected unchanged full task/obligation"}
                         for row in transition[name]] for name in ("tasks", "globals")}},
                     "proposed_impact_hash": context["proposed_design_impact_hash"]})
-        owner_final = self.owner_continuation and operation.startswith("delivery/design-reentry/") and operation.endswith("/final-review")
+        owner_final = (self.owner_continuation and operation.startswith("delivery/design-reentry/")
+                       and operation.endswith(("/final-review", "/final-review/response-retry/1")))
         if operation.startswith("reintegration-review/") or owner_final:
             assert fresh
             assert (work / ARCHITECTURE).read_text() == INCOMING
@@ -155,15 +156,37 @@ async def test_architecture_change_and_target_advance_require_current_reintegrat
         assert not (project / "calc.py").exists()  # No candidate was published.
         journal = workflow.store.get(rid, "delivery/journal")
         assert journal["phase"] == "reintegrating" and journal["reintegrations"] == 1
-        retained_work = Path(journal["work"])
-        assert retained_work.is_dir()
+        # Reentry freezes the private merged scene before its read-only final
+        # review. The normal journal still owns the preceding checkout and must
+        # not be advanced to either the merged or an unapproved final source.
+        original_work = Path(journal["work"])
+        assert git(original_work, "rev-parse", "HEAD") == journal["candidate"]
+        assert (original_work / ARCHITECTURE).read_text() == ORIGINAL
+        assert not git(original_work, "status", "--porcelain")
+        identity = digest([journal["candidate_binding"], journal["incoming"]])
+        owner = "delivery/design-reentry/" + identity
+        frozen = workflow.artifacts.json(workflow.store.get(rid, owner + "/final-input"))
+        pending = workflow.store.get(rid, "candidate/delivery-recheck/" + identity)
+        retained_work = Path(frozen["scene"]["path"])
+        assert retained_work.is_dir() and retained_work != original_work
+        assert str(retained_work) == pending["integration"]
+        assert workflow.store.get(rid, owner + "/final-review") is None
+        assert workflow.store.get(rid, owner + "/final-verified") is None
         retained_head = git(retained_work, "rev-parse", "HEAD")
+        assert retained_head == frozen["scene"]["head"]
+        assert not git(retained_work, "status", "--porcelain")
         assert git(retained_work, "cat-file", "-t", retained_head) == "commit"
         assert workflow.workspaces.is_ancestor(journal["candidate"], retained_head)
         assert workflow.workspaces.is_ancestor(agent.incoming_commit, retained_head)
         assert (retained_work / "calc.py").is_file()
         assert (retained_work / ARCHITECTURE).read_text() == INCOMING
-        assert workflow.store.get(rid, "verify/review") == agent.original_review
+        # Superseded approval is retained as immutable history, not left in
+        # the active slot of the newly reviewed source.
+        assert workflow.store.get(rid, "verify/review") is None
+        archived = workflow.artifacts.json(workflow.store.get(rid, owner + "/input")["input"])
+        prior = workflow.store.get(rid, "invocation/final-review")
+        assert archived["guards"]["verify/review"] == prior["result"] == agent.original_review
+        assert workflow.artifacts.json(prior["artifact"]) == agent.original_review
     else:
         assert result["status"] == "SUCCEEDED" and result["data"]["outcome"] == "DELIVERED"
         assert len(agent.reintegrated_contexts) == 1 and not invalid

@@ -84,6 +84,14 @@ class ProposalRecovery:
 
     async def invoke(self, stage, context, schema, work, rid, operation, fresh, *,
                      workspace_access=None, interactive_retry=True):
+        from .delivery_review_correction import (
+            authorization_publication,
+            dispatch_scope,
+            finish_attempt,
+            retry_request,
+            start_publication,
+        )
+
         engine, store = self.engine, self.engine.store
         if workspace_access is not None and workspace_access.mode != "read_only":
             raise StateConflict("Proposal correction cannot reopen a candidate writer")
@@ -109,8 +117,10 @@ class ProposalRecovery:
                 return engine._validate_stage_response(schema.model_validate(engine.artifacts.json(state["result"])), stage, context, rid)
             if state.get("phase") == "rejected":
                 if state.get("permit"):
-                    engine.recovery_policy.complete(rid, state["permit"], {"status": "invalid_structured_response"})
-                    engine.recovery_policy.finish_cycle(rid, state["permit_active"], {"status": "invalid_structured_response"})
+                    outcome = {"status": "invalid_structured_response"}
+                    if not finish_attempt(engine, rid, stage, operation, workspace_access, state, outcome):
+                        engine.recovery_policy.complete(rid, state["permit"], outcome)
+                        engine.recovery_policy.finish_cycle(rid, state["permit_active"], outcome)
                 if state.get("authority_rejections", 0) >= 2:
                     raise RecoveryPathExhausted({owner: {"evidence": key}},
                         "The same frozen review authority request failed after its format correction. "
@@ -119,30 +129,31 @@ class ProposalRecovery:
                 suggested = RecoveryDecision(failure_id=failure.id, action="recheck", budget_owner=owner,
                     evidence_refs=["failure.evidence.response_contract"],
                     reason="当前阶段响应未通过结构校验；评估是否按同一任务与 schema 重新生成提案，不执行源码修改或验收。")
-                _, permit = await engine.recovery_policy.authorize(rid, failure, state["active"], work, None, suggested,
-                    operation="proposal-response", candidates={"recheck": suggested}, force_decision=True,
-                    supersede_keys=state.get("legacy_question_keys", []),
-                    **({"workspace_access": workspace_access.model_copy(update={"purpose": "decision"})}
-                       if workspace_access is not None else {}))
+                publication = authorization_publication(engine, rid, stage, operation, context, schema,
+                    work, workspace_access, key, state)
+                with dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, 'decision'):
+                    _, permit = await engine.recovery_policy.authorize(rid, failure, state["active"], work, None, suggested,
+                        operation="proposal-response", candidates={"recheck": suggested}, force_decision=True,
+                        supersede_keys=state.get("legacy_question_keys", []),
+                        **({"publication": publication} if publication is not None else {}),
+                        **({"workspace_access": workspace_access.model_copy(update={"purpose": "decision"})}
+                           if workspace_access is not None else {}))
                 state.update(phase="authorized", permit=permit, permit_active=state["active"],
                              attempt=state["active"]["attempt"])
                 store.checkpoint(rid, key, state)
             attempt = state.get("attempt", 0)
-            request = context if not attempt else {**context, "validation_feedback": {
-                "code": "invalid_structured_response", "schema": schema.__name__, "attempt": attempt,
-                "instruction": "Return one complete result satisfying the supplied schema. Preserve the original task, "
-                               "constraints and evidence; this retry does not approve any gate.",
-                "previous_feedback": context.get("validation_feedback"),
-                **({"authority_validation": state["authority_validation"]} if state.get("authority_validation") else {}),
-            }}
+            request = context if not attempt else retry_request(context, schema, state, attempt)
             call_key = operation if not attempt else f"{operation}/response-retry/{attempt}"
-            engine.recovery_policy.start(rid, state.get("permit"))
+            publication = start_publication(engine, rid, stage, operation, workspace_access, key, state)
+            engine.recovery_policy.start(rid, state.get("permit"),
+                **({"publication": publication} if publication is not None else {}))
             if workspace_access is not None:
                 engine.authoring.candidates.verify_seal(workspace_access.candidate, workspace_access.input_seal)
             try:
-                result = await engine._invoke_once(stage, request, schema, work, rid, call_key, fresh,
-                    logical_operation=operation, logical_context=context,
-                    workspace_access=workspace_access, interactive_retry=interactive_retry)
+                with dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, 'retry'):
+                    result = await engine._invoke_once(stage, request, schema, work, rid, call_key, fresh,
+                        logical_operation=operation, logical_context=context,
+                        workspace_access=workspace_access, interactive_retry=interactive_retry)
             except InvalidStructuredResponse as exc:
                 if tree_hash(work) != source:
                     raise StateConflict("Proposal source changed after an invalid response; preserve user edits") from None
@@ -180,8 +191,9 @@ class ProposalRecovery:
                 continue
             if state:
                 outcome = {"status": "response_validated", "response_hash": digest(result.model_dump())}
-                engine.recovery_policy.complete(rid, state["permit"], outcome)
-                engine.recovery_policy.finish_cycle(rid, state["permit_active"], outcome)
+                if not finish_attempt(engine, rid, stage, operation, workspace_access, state, outcome):
+                    engine.recovery_policy.complete(rid, state["permit"], outcome)
+                    engine.recovery_policy.finish_cycle(rid, state["permit_active"], outcome)
                 state.update(phase="completed", result=engine.artifacts.put(result.model_dump(), "recovered_proposal"))
                 store.checkpoint(rid, key, state)
             return result

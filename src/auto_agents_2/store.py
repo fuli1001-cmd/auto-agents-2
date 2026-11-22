@@ -190,6 +190,7 @@ class Store:
             if previous is not None and previous != value:
                 raise StateConflict('Initial resolver candidate ownership is immutable')
         if key.startswith('delivery/design-reentry/') and (('/task-handoff/' in key and key.endswith('/intent')) or any(part in key for part in (
+                '/final-review/correction/',
                 "/task-prepared/", "/task-phase/", "/task-terminal/", "/task-progress/", "/final-preparation/", "/final-acceptance/")) or key.endswith((
                 '/input', '/design-permission', '/design-start', '/design-git-input', '/design-git-intent',
                 '/design-handoff-input', '/design-publication', '/plan-permission', '/plan-start',

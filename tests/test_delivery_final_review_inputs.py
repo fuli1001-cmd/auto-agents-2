@@ -270,3 +270,115 @@ def test_final_review_preserves_normal_frontend_clarification_and_browser_gate(t
             assert caught.value.stage == "clarify"
         assert workflow.store.checkpoint_get_db(db, rid, key + "/final-review/input") is None
         assert workflow.store.checkpoint_get_db(db, rid, key + "/final-acceptance/input") is None
+
+
+
+@pytest.mark.parametrize("case", ["corrected", "stale_again", "unknown_dispatch"])
+async def test_exact_owned_final_review_correction_uses_current_authority_and_no_more_than_one_retry(
+        candidate, monkeypatch, case):
+    import asyncio
+
+    from authority_review_fixtures import authority_review, seed_original
+    from test_decisions import ApprovingAgent
+
+    from auto_agents_2.candidate_workspace import source_identity_scope
+    from auto_agents_2.delivery_review_correction import project_controls
+    from auto_agents_2.errors import RecoveryPathExhausted
+
+    service, ref, project = candidate
+    agent = ApprovingAgent()
+    workflow, rid = engine(project, agent), ref.run
+    seed_original(workflow, rid)
+    data = service.record(ref)
+    work = Path(ref.source)
+    access = workflow._final_review_access(ref)
+    operation = "delivery/design-reentry/owned-correction-fixture/final-review"
+    raw = {"project": workflow.contexts.build(work)}
+    calls = []
+    original = agent.invoke
+
+    async def invoke(stage, request, schema, path, run, key, fresh=False, *, access=None):
+        assert path == work and run == rid and fresh
+        calls.append((stage, key))
+        if stage == "decision":
+            assert access.purpose == "decision" and access.candidate == ref
+            return await original(stage, request, schema, path, run, key, fresh=fresh, access=access)
+        if key != operation and case == "unknown_dispatch":
+            raise asyncio.CancelledError("fixture interrupted an actual guarded correction")
+        verdict = authority_review(request)
+        if key == operation or case == "stale_again":
+            response = verdict.model_dump()
+            response["authority"]["basis_hash"] = "0" * 64
+            return schema.model_validate(response)
+        assert access.purpose == "final_review" and access.candidate == ref
+        assert request["validation_feedback"]["attempt"] == 1
+        return schema.model_validate(verdict.model_dump())
+
+    monkeypatch.setattr(agent, "invoke", invoke)
+    owner = DeliveryDesignReentry(workflow)
+    with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+        request, schema = workflow._prepare_invocation_context("verify", raw, ReviewResult, work, rid, operation, access)
+
+        inputs = workflow.artifacts.put({"version": 1, "candidate": ref.model_dump(),
+            "operation": operation, "request": request}, "delivery_final_review_input")
+        workflow.store.checkpoint(rid, operation + "/input", inputs)
+        design_owner = operation.removesuffix("/final-review")
+        with workflow.store.connect() as db:
+            db.execute("BEGIN")
+            baseline_guards = owner._guards(db, rid, ())
+
+        def guard(db=None):
+            service.verify_seal(ref, ref.seal)
+            if db is None:
+                with workflow.store.connect() as connection:
+                    connection.execute("BEGIN")
+                    return guard(connection)
+            expected, extra = {}, []
+            project_controls(workflow, db, rid, design_owner, expected, extra)
+            assert owner._final_input_guards(db, rid, design_owner) == baseline_guards
+            actual = {item: value for prefix in ("recovery/permits/", "recovery/cycles/")
+                      for item, value in workflow.store.checkpoint_rows_db(db, rid, prefix=prefix)}
+            assert actual == expected and set(extra) == expected.keys()
+
+        guard.request = request, schema.model_json_schema()
+        token = _final_review_dispatch.set((guard, rid, ref, access, operation))
+        try:
+            if case == "unknown_dispatch":
+                with pytest.raises(asyncio.CancelledError):
+                    await workflow._invoke("verify", raw, ReviewResult, work, rid, operation, True,
+                        interactive_retry=False, workspace_access=access)
+                assert workflow.store.get(rid, operation + "/correction/launch")
+                with pytest.raises(StateConflict, match="without exact completed response; do not replay"):
+                    await workflow._invoke("verify", raw, ReviewResult, work, rid, operation, True,
+                        interactive_retry=False, workspace_access=access)
+                assert workflow.store.get(rid, "invocation/" + operation) is None
+            elif case == "stale_again":
+                with pytest.raises(RecoveryPathExhausted):
+                    await workflow._invoke("verify", raw, ReviewResult, work, rid, operation, True,
+                        interactive_retry=False, workspace_access=access)
+                assert workflow.store.get(rid, "invocation/" + operation) is None
+            else:
+                result = await workflow._invoke("verify", raw, ReviewResult, work, rid, operation, True,
+                    interactive_retry=False, workspace_access=access)
+                saved = owner.invocation_receipt(rid, "verify", operation, ref, access, request, schema)
+                assert result.approved and saved["recovered_from"] == operation + "/response-retry/1"
+                assert saved["result"] == result.model_dump()
+        finally:
+            _final_review_dispatch.reset(token)
+
+    assert [stage for stage, _ in calls] == ["verify", "decision", "verify"]
+    assert calls[-1][1] == operation + "/response-retry/1"
+    assert not workflow.store.pending(rid)
+    guard()
+    finished = workflow.store.get(rid, operation + "/correction/finish")
+    # A genuine foreign budget produces a different snapshot; only the two
+    # exact correction rows are projected, never arbitrary control changes.
+    workflow.store.checkpoint(rid, "rounds/unrelated-fixture", {"round": 9})
+    with workflow.store.connect() as db:
+        db.execute("BEGIN")
+        assert owner._final_input_guards(db, rid, design_owner) == {
+            **baseline_guards, "rounds/unrelated-fixture": {"round": 9}}
+    if case == "unknown_dispatch":
+        assert finished is None
+    else:
+        assert finished["outcome"]["status"] == ("invalid_structured_response" if case == "stale_again" else "response_validated")

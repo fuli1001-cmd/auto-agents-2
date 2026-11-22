@@ -492,7 +492,7 @@ class DeliveryDesignReentry:
             raise StateConflict("Design submission describes another frozen input")
         return saved
 
-    def invocation_receipt(self, rid, stage, operation, ref, access, request, schema):
+    def invocation_receipt(self, rid, stage, operation, ref, access, request, schema, *, correction_pending=False):
         """Consume only this operation's fully bound native/structured receipt."""
         from .providers import ProviderRouter
         saved = self.store.get(rid, "invocation/" + operation)
@@ -518,8 +518,22 @@ class DeliveryDesignReentry:
             raise StateConflict("Design invocation no longer matches its exact request/source/provider")
         if saved.get("cleanup_record"):
             self.engine.sandbox.confirm_record(saved["cleanup_record"])
-        self.invocation_transport(rid, operation, saved, stage=stage, request=request, schema=schema, workspace=Path(ref.source))
+        from .delivery_review_correction import review_operation
+        if saved.get("recovered_from") and review_operation(stage, operation, access):
+            self.final_review_transport(rid, operation, saved, ref, request, schema, require_completed=not correction_pending)
+        else:
+            self.invocation_transport(rid, operation, saved, stage=stage, request=request, schema=schema, workspace=Path(ref.source))
         return saved
+
+    def final_review_transport(self, rid, operation, saved, ref, request, schema, *, require_completed=True):
+        from .delivery_review_correction import corrected_receipt
+        work = Path(ref.source)
+        actual_operation, actual_request = operation, request
+        if saved.get("recovered_from"):
+            actual_operation, actual_request, _, _ = corrected_receipt(self.engine, rid, "verify", operation, request, schema,
+                work, self.engine._final_review_access(ref), saved, require_completed=require_completed)
+        return self.invocation_transport(rid, actual_operation, saved, stage="verify",
+            request=actual_request, schema=schema, workspace=work)
 
     def invocation_transport(self, rid, operation, saved, *, stage=None, request=None, schema=None, workspace=None):
         """Consume the actual nested native completion, not just Engine's row."""
@@ -1541,7 +1555,20 @@ class DeliveryDesignReentry:
             raise StateConflict("Final continuation input changed during task proof consumption")
         return {"version": 1, "run": rid, "owner": key, "cursor": cursor,
             "mapping": mapping_pointer, "plan": plan.model_dump(), "tasks": tasks, "scene": scene,
-            "guards": self._guards(db, rid, ())}
+            "guards": self._final_input_guards(db, rid, key)}
+
+    def _final_input_guards(self, db, rid, key):
+        """Recover the original frozen input only from exact own correction controls."""
+        from .delivery_review_correction import project_controls
+
+        guards = self._guards(db, rid, ())
+        correction, extra = {}, []
+        project_controls(self.engine, db, rid, key, correction, extra)
+        for name, value in correction.items():
+            if guards.get(name) != value:
+                raise StateConflict("Final input lost its exact independently produced correction controls")
+            guards.pop(name)
+        return guards
 
     def reserve_final_input(self, rid, key):
         """Freeze once after real task completion, before final initialization."""
@@ -1581,7 +1608,7 @@ class DeliveryDesignReentry:
         from .task_plan_continuity import _native_design_evidence
         mapping_pointer, mapping = self.require_task_transition_db(db, rid, key)
         plan = parse_plan(self.store.checkpoint_get_db(db, rid, "plan"))
-        guards = self._guards(db, rid, ())
+        guards = self._final_input_guards(db, rid, key)
         for image in (self.final_progress_projection(db, rid, key), self.final_publication_projection(db, rid, key),
                       self.final_adoption_projection(db, rid, key)):
             if image is None:
@@ -2169,7 +2196,16 @@ class DeliveryDesignReentry:
                     or authority["basis"] != frozen["request"]["controller_review_basis"]):
                 raise StateConflict("Completed final review lost its original authority")
             transport = result.get("transport")
-            if transport == {"mode": "synthetic_shared_adapter", "provider_result": None}:
+            if invocation.get("recovered_from"):
+                from .candidate_workspace import source_identity_scope
+                from .review_authority import review_schema
+                ref = CandidateRef.model_validate(frozen["candidate"])
+                data = self.candidates.record(ref)
+                schema = review_schema(ReviewResult, bool(frozen["request"]["controller_review_basis"].get("revision")))
+                with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+                    if self.final_review_transport(rid, operation, invocation, ref, frozen["request"], schema) != transport:
+                        raise StateConflict("Completed final review lost its actual corrected transport")
+            elif transport == {"mode": "synthetic_shared_adapter", "provider_result": None}:
                 if invocation.get("provider_receipt") is not None or self.store.checkpoint_get_db(
                         connection, rid, "provider-result/" + operation) is not None:
                     raise StateConflict("Completed synthetic review acquired another transport receipt")
@@ -2228,8 +2264,18 @@ class DeliveryDesignReentry:
                         raise StateConflict("Final review request or authority changed")
             current.request = (request, schema.model_json_schema())
             current()
-            cached = self.invocation_receipt(rid, "verify", operation, ref, access, request, schema)
             completed = self.store.get(rid, operation)
+            cached = self.invocation_receipt(rid, "verify", operation, ref, access, request, schema,
+                correction_pending=completed is None)
+            if cached and cached.get("recovered_from") and completed is None:
+                from .delivery_review_correction import corrected_receipt, reconcile
+                _, _, recovery_key, recovery = corrected_receipt(self.engine, rid, "verify", operation, request, schema,
+                    Path(ref.source), access, cached, require_completed=False)
+                token = _final_review_dispatch.set((current, rid, ref, access, operation))
+                try:
+                    reconcile(self.engine, rid, current, cached, recovery_key, recovery, access)
+                finally:
+                    _final_review_dispatch.reset(token)
             if completed is not None and cached is None:
                 raise StateConflict("Completed final review lost its original invocation; do not repeat it")
             token = _final_review_dispatch.set((current, rid, ref, access, operation))
@@ -2246,8 +2292,7 @@ class DeliveryDesignReentry:
             authority = self.engine.authority.receipt(rid, review.model_dump())
             result = {"version": 1, "input": pointer, "candidate": ref.model_dump(), "checks": checked,
                 "review": review.model_dump(), "invocation": invocation, "authority": authority,
-                "transport": self.invocation_transport(rid, operation, invocation,
-                    stage="verify", request=request, schema=schema, workspace=Path(ref.source))}
+                "transport": self.final_review_transport(rid, operation, invocation, ref, request, schema)}
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 current(db)
@@ -3117,6 +3162,9 @@ class DeliveryDesignReentry:
 
     def with_final_progress_expected(self, db, rid, key, expected, extra):
         """Every activation reader consumes the same strictly derived accounting image."""
+        from .delivery_review_correction import project_controls
+
+        project_controls(self.engine, db, rid, key, expected, extra)
         progress = self.final_progress_projection(db, rid, key)
         if progress is not None:
             for name, before in progress["before"].items():
@@ -5274,13 +5322,15 @@ def require_task_inspection_dispatch(stage=None, work=None, rid=None, operation=
     if final_review is not None:
         guard, run, ref, expected, op = final_review
         guard()
-        if rid is not None and (rid != run or stage != "material_probe" and (
-                stage != "verify" or str(work) != ref.source or operation != op or access != expected)):
-            raise StateConflict("Final review dispatch lost its exact readonly operation/source/access")
-        if rid is not None and stage != "material_probe":
+        if rid is not None and (rid != run or stage != "material_probe"):
+            from .delivery_review_correction import require_dispatch as require_correction_dispatch
             request, expected_schema = guard.request
-            if context != request or schema is None or schema.model_json_schema() != expected_schema:
-                raise StateConflict("Final review dispatch changed its actual outgoing request/schema")
+            if not require_correction_dispatch(stage, work, rid, operation, access, context, schema,
+                    run, ref, expected, op, request, expected_schema):
+                if rid != run or stage != "verify" or str(work) != ref.source or operation != op or access != expected:
+                    raise StateConflict("Final review dispatch lost its exact readonly operation/source/access")
+                if context != request or schema is None or schema.model_json_schema() != expected_schema:
+                    raise StateConflict("Final review dispatch changed its actual outgoing request/schema")
     selected = _task_inspection_dispatch.get()
     if selected is None:
         return
