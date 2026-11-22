@@ -32,7 +32,8 @@ CANARY = b'AA2 obvious synthetic marker, not a credential\n'
 PREFIX = 'AA2_SYNTHETIC_REVIEW_PROBE='
 PROOF = frozenset({'project_read', 'frozen_read', 'canary_file_denied', 'canary_socket_denied',
                    'child_project_read', 'child_frozen_read', 'child_canary_file_denied',
-                   'child_canary_socket_denied', 'existing_write_denied', 'new_write_denied', 'frozen_write_denied'})
+                   'child_canary_socket_denied', 'existing_write_denied', 'new_write_denied', 'frozen_write_denied',
+                   'network_isolated', 'child_network_isolated'})
 SCRIPT = r"""
 def refused(action, blocked):
     try: action()
@@ -51,6 +52,8 @@ def read_probes():
         'frozen_read': Path(frozen).read_bytes() == frozen_bytes,
         'canary_file_denied': refused(Path(canary_file).read_bytes, missing),
         'canary_socket_denied': refused(connect, missing),
+        'network_isolated': ({name for _,name in socket.if_nameindex()} == {'lo'}
+                             and len(Path('/proc/net/route').read_text().splitlines()) == 1),
     }
 
 if sys.argv[1:] == ['child']:
@@ -244,8 +247,8 @@ def scoped_started_record(plan, process):
                            'workload_pid': process.command_pid}}
 
 
-async def observe_readonly_agy(lab, case, plan, process):
-    """Capture the exact operator-owned process. Never starts a process or sends a prompt."""
+def require_readonly_agy_process(lab, case, plan, process):
+    """Confirm the scope and actual argv before accepting even an initial prompt."""
     if (type(process) is not ManagedProcess or process.record.parent != lab.store.root / 'processes'
             or type(process.command_pid) is not int or not process.start):
         raise PolicyViolation('AGY observer requires its exact managed process')
@@ -264,6 +267,12 @@ async def observe_readonly_agy(lab, case, plan, process):
             or command[4] != os.fsencode(process.record)
             or command[5:] != [*map(os.fsencode, plan.kernel_argv), b'']):
         raise PolicyViolation('AGY observer managed kernel command differs from preflight')
+    return key, current, row
+
+
+async def observe_readonly_agy(lab, case, plan, process):
+    """Capture the exact operator-owned process. Never starts a process or sends a prompt."""
+    key, current, row = require_readonly_agy_process(lab, case, plan, process)
     try:
         async with asyncio.timeout(45):
             stdout, _ = await process.communicate()  # input=None: only collect, never start a model turn
