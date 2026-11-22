@@ -1,16 +1,23 @@
 """Build a local ordinary v2 projection and private layer, never admission."""
 
-from dataclasses import dataclass, field
+import json
+import tomllib
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import UUID
 
 from .candidate_workspace import CandidateWorkspace
-from .errors import PolicyViolation
+from .errors import ConfigurationError, PolicyViolation
+from .models import strict_schema
 from .native_executable import ExecutableObservation
 from .native_ordinary_owner import ordinary_owner
-from .provider_permissions import ProviderInvocationPolicy, ProviderMount, validate_mounts
+from .provider_permissions import ProviderInvocationPolicy, ProviderMount, canonical_path, validate_mounts
 from .resources import ResourceManager
 from .skill_policy import SkillPolicyService
 from .skill_projection import prepare_projection, require_projection
-from .transports import AntigravityTransport, CodexTransport
+from .transports import AntigravityTransport, CodexTransport, native_input_bytes
 from .util import digest
 
 
@@ -25,6 +32,130 @@ class LocalNativeCompilation:
     # The private layer/argument values must not enter diagnostics or artifacts.
     codex_layer: dict | None = field(default=None, repr=False)
     agy_arguments: list[str] | None = field(default=None, repr=False)
+    codex_fixture_binding: str | None = field(default=None, repr=False)
+    codex_fixture_schema: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class CodexFixtureLaunch:
+    """A no-spawn recipe. Neither this record nor a fixture can authorize production."""
+
+    argv: tuple[str, ...]
+    config_sha256: str
+    binding: str
+
+
+def _fixture_binding(prepared):
+    exe = prepared.executable
+    return digest([prepared.policy.model_dump(), prepared.logical_owner, prepared.transport_attempt,
+                   [exe.path, exe.sha256, exe.identity], prepared.codex_layer, prepared.codex_fixture_schema])
+
+
+def codex_fixture_config(prepared):
+    """Return only the projected, credential-free loopback test configuration."""
+    if (type(prepared) is not LocalNativeCompilation or prepared.codex_layer is None
+            or prepared.policy.kind != 'codex' or prepared.policy.version != 2
+            or not prepared.policy.skill_projection or prepared.codex_fixture_binding is None
+            or prepared.codex_fixture_binding != _fixture_binding(prepared)):
+        raise PolicyViolation('Codex fixture needs the original typed compilation and owner')
+    layer = deepcopy(prepared.codex_layer)
+    providers = layer.get('model_providers')
+    provider = providers.get('aa2_fixture') if isinstance(providers, dict) else None
+    transport = dict(name='AA2 offline fixture', wire_api='responses', requires_openai_auth=False,
+                     supports_websockets=False, request_max_retries=0, stream_max_retries=0)
+    try:
+        endpoint = urlsplit(provider['base_url'])
+        loopback = (endpoint.scheme == 'http' and endpoint.netloc == f'127.0.0.1:{endpoint.port}'
+                    and bool(endpoint.port) and endpoint.path == '/v1' and not endpoint.query
+                    and not endpoint.fragment)
+        exact_provider = digest(provider) == digest({**transport, 'base_url': provider['base_url']})
+    except (AttributeError, KeyError, TypeError, ValueError):
+        loopback = exact_provider = False
+    policy = prepared.policy
+    if (layer.get('model_provider') != 'aa2_fixture' or not isinstance(providers, dict) or set(providers) != {'aa2_fixture'}
+            or not loopback or not exact_provider or layer.get('mcp_servers')
+            or not policy.model or not policy.effort or layer.get('model', policy.model) != policy.model
+            or layer.get('model_reasoning_effort', policy.effort) != policy.effort):
+        raise PolicyViolation('Codex fixture requires its exact account-free loopback selection')
+    catalog = canonical_path(policy.native_identity.get('fixture_catalog', ''))
+    layer.update(model=policy.model, model_reasoning_effort=policy.effort, approval_policy='never',
+                 model_catalog_json=str(catalog))
+    # Native model metadata can require Code Mode and pick V2 even with the
+    # simple feature toggles off. Preserve the exact standalone host, without
+    # fallback, and suppress the native V2 handlers rather than only their flag.
+    layer['features']['code_mode_host'] = {'enabled': True, 'disable_in_process_fallback': True}
+    layer['features']['multi_agent_v2'] = {'enabled': False, 'disable_native_tools': True}
+    return layer
+
+
+def codex_fixture_launch(prepared, *, cwd, schema, output, cli_environment, logical_owner, role,
+                         transport_attempt, prior_thread=None, prior_binding=None):
+    """Construct exact local-only argv; only the synthetic test launcher may consume it."""
+    settings = codex_fixture_config(prepared)
+    policy = prepared.policy
+    if ((logical_owner, role, transport_attempt) != (prepared.logical_owner, policy.role, prepared.transport_attempt)
+            or logical_owner != policy.authorization_ref or digest(cli_environment) != policy.cli_environment_hash
+            or set(cli_environment) - {'PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'GIT_CONFIG_NOSYSTEM',
+                                       'GIT_CONFIG_GLOBAL', 'CODEX_HOME'}):
+        raise PolicyViolation('Codex fixture owner, role, attempt or private environment changed')
+    cwd, schema, output = (canonical_path(str(path)) for path in (cwd, schema, output))
+    projected = {(row.purpose, row.permission, row.target): row for row in policy.mounts}
+    permission = 'write' if role == 'author' else 'read'
+    sources = [row for row in policy.mounts if row.purpose == 'source']
+    if (len(sources) != 1 or sources[0].source != str(cwd) or sources[0].target != str(cwd)
+            or sources[0].permission != permission
+            or settings['default_permissions'] != 'aa2-invocation'
+            or settings['permissions']['aa2-invocation']['filesystem'].get(str(cwd)) != permission):
+        raise PolicyViolation('Codex fixture named profile differs from the exact role and source')
+    material = projected.get(('material', 'read', str(schema)))
+    if (material is None or not any(
+            kind == 'output' and access == 'write' and output.is_relative_to(target)
+            and output != Path(target) for kind, access, target in projected)):
+        raise PolicyViolation('Codex fixture schema and output must have exact private projections')
+
+    try:
+        private_home = canonical_path(cli_environment['CODEX_HOME'])
+        config = projected[('native_settings', 'read', str(private_home / 'config.toml'))]
+        catalog = private_home / 'bundled-model.json'
+        if (str(catalog) != settings['model_catalog_json']
+                or not policy.native_identity.get('fixture_catalog_sha256')):
+            raise ValueError
+        catalog_raw = native_input_bytes(Path(projected[('native_settings', 'read', str(catalog))].source))
+        catalog_row, = json.loads(catalog_raw)['models']
+        if (digest(catalog_raw) != policy.native_identity['fixture_catalog_sha256']
+                or not isinstance(catalog_row, dict) or catalog_row.get('slug') != policy.model
+                or catalog_row.get('tool_mode') != 'code_mode_only'
+                or catalog_row.get('apply_patch_tool_type') != 'freeform'):
+            raise PolicyViolation('Codex fixture selected Code Mode catalog drifted or lacks the required tools')
+        if digest(json.loads(native_input_bytes(Path(material.source)))) != prepared.codex_fixture_schema:
+            raise PolicyViolation('Codex fixture output schema changed from its exact owner')
+        raw = native_input_bytes(Path(config.source))
+        if digest(tomllib.loads(raw.decode())) != digest(settings):
+            raise ValueError
+    except (ConfigurationError, KeyError, TypeError, ValueError, OSError) as exc:
+        raise PolicyViolation('Codex fixture projected configuration missing, malformed or changed') from exc
+    exe = ExecutableObservation.read(prepared.executable.path)
+    if exe != prepared.executable:
+        raise PolicyViolation('Codex fixture executable changed after compilation')
+    host_path = Path(exe.path).with_name('codex-code-mode-host')
+    host_mount = projected.get(('runtime', 'read', str(host_path)))
+    if (host_mount is None or host_mount.source != str(host_path)
+            or policy.native_identity.get('code_mode_host') != str(host_path)
+            or ExecutableObservation.read(host_path).sha256 != policy.native_identity.get('code_mode_host_sha256')):
+        raise PolicyViolation('Codex fixture needs its exact observed Code Mode host')
+
+    config_sha = digest(raw)
+    binding = digest([prepared.codex_fixture_binding, config_sha, [str(cwd), str(schema), str(output)]])
+    args = [exe.path, 'exec', '--skip-git-repo-check', '-C', str(cwd), '--json',
+            '--output-schema', str(schema), '-o', str(output)]
+    if prior_thread is not None or prior_binding is not None:
+        try:
+            if prior_binding != binding or str(UUID(prior_thread)) != prior_thread:
+                raise ValueError
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise PolicyViolation('Codex fixture resume needs its original frozen launch binding') from exc
+        args += ['resume', prior_thread]
+    return CodexFixtureLaunch(tuple(args + ['-']), config_sha, binding)
 
 
 def compile_local(router, stage, context, schema, workspace, run, operation, *, fresh, access,
@@ -89,4 +220,14 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
             or ExecutableObservation.read(current_effective.get('binary')) != executable):
         raise PolicyViolation('Local native compilation owner, provider or executable changed before use')
     require_projection(candidates, value, workspace, cwd=cwd)
-    return LocalNativeCompilation(value, owner_hash, transport_attempt, executable, codex_layer, agy_arguments)
+    prepared = LocalNativeCompilation(value, owner_hash, transport_attempt, executable, codex_layer, agy_arguments)
+    # The protected fixture cannot silently omit selection overrides or replace
+    # an inherited explicit Code Mode denial. This does not admit any launch.
+    if (codex_layer is not None and native_settings.get('model_provider') == 'aa2_fixture'
+            and isinstance(transport_attempt, str) and not effective.get('args')
+            and not effective.get('native_profile')
+            and all(native_settings.get('features', {}).get(key) is not False
+                    for key in ('code_mode', 'code_mode_host'))):
+        prepared = replace(prepared, codex_fixture_schema=digest(strict_schema(schema)))
+        prepared = replace(prepared, codex_fixture_binding=_fixture_binding(prepared))
+    return prepared

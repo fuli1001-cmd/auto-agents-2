@@ -242,6 +242,7 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
     assert snapshot.permission == "read" and (Path(snapshot.source) / "demo/SKILL.md").is_file()
     assert all(m.permission == "read" for m in result.policy.mounts if m.purpose.startswith("skill_")) or role == "author"
     if kind == "codex":
+        _exercise_protected_codex_fixture(source, runner, case_args, standard, fixture_executable, work)
         assert result.agy_arguments is None and result.codex_layer["features"]["plugins"] is False
         assert result.codex_layer["permissions"]["aa2-invocation"]["filesystem"][str(work)] == p.mounts[0].permission
         with pytest.raises(AA2Error, match="enabled or unknown plugin"):
@@ -251,7 +252,11 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
     else:
         import json
 
+        from auto_agents_2.native_ordinary_prepare import codex_fixture_config
+
         assert result.codex_layer is None
+        with pytest.raises(AA2Error, match="original typed compilation"):
+            codex_fixture_config(result)
         settings = json.loads(result.agy_arguments[-1])
         assert settings["useG1Credits"] is False
         assert "custom-deny" in settings["permissions"]["deny"] and settings["permissions"]["ask"] == ["custom-ask"]
@@ -284,3 +289,113 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
     # A successful local compilation must not change the ordinary launch refusal.
     with pytest.raises(AA2Error, match=blocked):
         await router.invoke(bound["stage"], context, schema, work, rid, operation, fresh=True, access=access)
+
+
+
+def _exercise_protected_codex_fixture(source, runner, case_args, standard, executable, work):
+    import json
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from auto_agents_2.native_executable import ExecutableObservation
+    from auto_agents_2.native_ordinary_prepare import codex_fixture_config, codex_fixture_launch, compile_local
+    from auto_agents_2.provider_permissions import ProviderMount
+
+    def toml(value):
+        if isinstance(value, dict):
+            return "{ " + ", ".join(json.dumps(key) + " = " + toml(item)
+                                      for key, item in value.items()) + " }"
+        if type(value) is list:
+            return "[" + ", ".join(map(toml, value)) + "]"
+        return json.dumps(value)
+
+    host = executable.with_name("codex-code-mode-host")
+    host.write_text("unexecutable test content; never invoke this file\n")
+    host.chmod(0o700)
+    helper = ExecutableObservation.read(host)
+    scratch = source.store.root / "protected-codex-fixture"
+    private, output_dir = scratch / "private-home", scratch / "output"
+    private.mkdir(parents=True)
+    output_dir.mkdir()
+    config, schema_file, output = private / "config.toml", scratch / "schema.json", output_dir / "result.json"
+    catalog = private / "bundled-model.json"
+    config.touch()
+    catalog_body = json.dumps({"models": [{"slug": standard["policy"].model, "tool_mode": "code_mode_only",
+                                          "apply_patch_tool_type": "freeform"}]})
+    catalog.write_text(catalog_body)
+    schema_file.write_text(json.dumps(strict_schema(case_args[3])))
+    def mount(path, permission, purpose):
+        return ProviderMount(source=str(path), target=str(path), permission=permission, purpose=purpose)
+
+    env = {"CODEX_HOME": str(private), "PATH": "/fixture-bin"}
+    p = standard["policy"]
+    native = {**standard["native_settings"], "model_provider": "aa2_fixture", "model_providers": {
+        "aa2_fixture": {"name": "AA2 offline fixture", "base_url": "http://127.0.0.1:18881/v1",
+                        "wire_api": "responses", "requires_openai_auth": False, "supports_websockets": False,
+                        "request_max_retries": 0, "stream_max_retries": 0}}}
+    p = p.model_copy(update={"cli_environment_hash": digest(env), "constraints_hash": digest(native),
+        "native_identity": {**p.native_identity, "code_mode_host": helper.path, "code_mode_host_sha256": helper.sha256,
+                            "fixture_catalog": str(catalog), "fixture_catalog_sha256": digest(catalog_body)},
+        "mounts": [*p.mounts, mount(executable, "read", "runtime"), mount(host, "read", "runtime"),
+                   mount(private, "write", "native_private"), mount(config, "read", "native_settings"),
+                   mount(catalog, "read", "native_settings"),
+                   mount(output_dir, "write", "output"), mount(schema_file, "read", "material")]})
+    selected = {**standard, "native_settings": native, "policy": p, "cli_environment": env}
+    prepared = compile_local(*case_args, **selected)
+    expected = codex_fixture_config(prepared)
+    doc = "".join(json.dumps(key) + " = " + toml(value) + "\n" for key, value in expected.items())
+    config.write_text(doc)
+    assert prepared.codex_layer["features"]["code_mode_host"] is False
+    assert expected["model_catalog_json"] == str(catalog)
+    assert expected["features"]["code_mode_host"] == {"enabled": True, "disable_in_process_fallback": True}
+    assert expected["features"]["multi_agent_v2"] == {"enabled": False, "disable_native_tools": True}
+    assert expected["permissions"]["aa2-invocation"]["filesystem"][str(work)] == (
+        "write" if p.role == "author" else "read")
+    call = dict(cwd=work, schema=schema_file, output=output, cli_environment=env,
+                logical_owner=prepared.logical_owner, role=p.role, transport_attempt=prepared.transport_attempt)
+    launch = codex_fixture_launch(prepared, **call)
+    assert launch.argv == (str(executable), "exec", "--skip-git-repo-check", "-C", str(work), "--json",
+                           "--output-schema", str(schema_file), "-o", str(output), "-")
+    assert launch.config_sha256 == digest(doc)
+    outer = runner.provider_command(launch.argv, work, prepared.policy, forbidden=[source.project / "README.md"])
+    assert tuple(outer[-len(launch.argv):]) == launch.argv
+    assert ["--ro-bind", str(config), str(config)] == outer[outer.index(str(config))-1:outer.index(str(config))+2]
+
+    session = str(uuid4())
+    resume = codex_fixture_launch(prepared, **call, prior_thread=session, prior_binding=launch.binding)
+    assert resume.argv == (*launch.argv[:-1], "resume", session, "-") and resume.binding == launch.binding
+    for change in ({"role": "read_only" if p.role == "author" else "author"},
+                   {"logical_owner": "other"}, {"transport_attempt": "other"},
+                   {"cli_environment": {**env, "CODEX_HOME": str(scratch)}}):
+        with pytest.raises(AA2Error, match="owner, role, attempt or private environment changed"):
+            codex_fixture_launch(prepared, **{**call, **change})
+    with pytest.raises(AA2Error, match="original frozen launch binding"):
+        codex_fixture_launch(prepared, **call, prior_thread=session, prior_binding="other")
+    with pytest.raises(AA2Error, match="original typed compilation"):
+        codex_fixture_launch(replace(prepared, policy=prepared.policy.model_copy(update={"provider": "different"})), **call)
+    with pytest.raises(AA2Error, match="exact account-free loopback selection"):
+        different = {**native, "model_providers": {"aa2_fixture": {
+            **native["model_providers"]["aa2_fixture"], "base_url": "https://example.invalid/v1"}}}
+        codex_fixture_config(compile_local(*case_args, **{**selected, "native_settings": different,
+            "policy": p.model_copy(update={"constraints_hash": digest(different)})}))
+    disallowed = {**native, "features": {**native["features"], "code_mode_host": False}}
+    with pytest.raises(AA2Error, match="original typed compilation"):
+        codex_fixture_config(compile_local(*case_args, **{**selected, "native_settings": disallowed,
+            "policy": p.model_copy(update={"constraints_hash": digest(disallowed)})}))
+    for malformed in ("[", doc.replace("aa2-invocation", "unexpected-profile")):
+        config.write_text(malformed)
+        with pytest.raises(AA2Error, match="projected configuration missing, malformed or changed"):
+            codex_fixture_launch(prepared, **call)
+    config.write_text(doc)
+    schema_file.write_text("{}")
+    with pytest.raises(AA2Error, match="output schema changed"):
+        codex_fixture_launch(prepared, **call)
+    schema_file.write_text(json.dumps(strict_schema(case_args[3])))
+    catalog.write_text(catalog_body.replace("code_mode_only", "direct"))
+    with pytest.raises(AA2Error, match="selected Code Mode catalog drifted"):
+        codex_fixture_launch(prepared, **call)
+    catalog.write_text(catalog_body)
+    host.write_text("different test content\n")
+    with pytest.raises(AA2Error, match="exact observed Code Mode host"):
+        codex_fixture_launch(prepared, **call)
+    host.write_text("unexecutable test content; never invoke this file\n")
