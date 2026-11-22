@@ -782,7 +782,10 @@ class WorkspaceManager:
         """Commit an already accepted same-source candidate through a private index."""
         from datetime import datetime, timezone
 
+        from .candidate_initial_commit import require_own_close
         from .candidate_workspace import AcceptanceReceipt
+
+        require_own_close(candidates, ref, publication=publication, before_tree=before_tree, before_commit=before_commit)
         def persist(data):
             if publication is None:
                 candidates._save(ref, data)

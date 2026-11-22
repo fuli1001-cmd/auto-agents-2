@@ -7,6 +7,7 @@ from test_initial_repair_environment_runtime import managed_runtime_fixture
 
 from auto_agents_2 import candidate_initial_review as review
 from auto_agents_2.faults import StateConflict
+from auto_agents_2.workspace import CandidateGit, git
 
 
 @pytest.mark.parametrize('drift', [False, True])
@@ -47,7 +48,16 @@ async def test_initial_repair_runs_the_actual_independent_readonly_review_once(t
         assert called == [] and store.get(rid, key + '/input') is not None
         assert store.get(rid, key + '/launch') is None and store.get(rid, key + '/result') is None
     else:
-        with pytest.raises(StateConflict, match='repair accepted; exact task terminal continuation'):
+        target = git(workflow.project, 'rev-parse', 'HEAD')
+        real_commit = CandidateGit.commit
+        recorded = []
+
+        def interrupt(git_controller, intent):
+            recorded.append(real_commit(git_controller, intent))
+            raise InterruptedError('injected transport loss after actual private ref CAS')
+
+        monkeypatch.setattr(CandidateGit, 'commit', interrupt)
+        with pytest.raises(InterruptedError, match='after actual private ref CAS'):
             await workflow._task(rid, task, base, plan, context)
         data = candidates.record(ref)
         acceptance = candidates.artifacts.json(data['acceptance'])
@@ -56,6 +66,12 @@ async def test_initial_repair_runs_the_actual_independent_readonly_review_once(t
         assert candidates.artifacts.json(acceptance['metadata'])['output_protocol'] == 'workspace-files-v1'
         with pytest.raises(StateConflict, match='writer admission'):
             candidates.retain_gate(ref, 'implementation_review', [data['acceptance']], passed=True)
+        assert data['commit_intent']['parents'] == [base] and recorded
+        private_ref = data['commit_intent']['ref']
+        assert git(workflow.project, 'rev-parse', private_ref) == recorded[0]
+        assert git(workflow.project, 'rev-parse', 'HEAD') == target
+        with pytest.raises(StateConflict, match='exact owned private Git handoff'):
+            workflow.workspaces.accept_candidate(candidates, ref, data['acceptance'], 'unowned')
         result = store.get(rid, key + '/result')
         assert result['review']['approved'] is True and called == [store.get(rid, key + '/launch')['operation']]
         assert result['invocation'] == store.get(rid, 'invocation/' + called[0])
@@ -66,10 +82,15 @@ async def test_initial_repair_runs_the_actual_independent_readonly_review_once(t
         monkeypatch.setattr(workflow.agent, 'invoke', forbidden)
         monkeypatch.setattr(workflow, '_run_checks', forbidden)
         monkeypatch.setattr(workflow.environments, '_command', forbidden)
-        with pytest.raises(StateConflict, match='repair accepted; exact task terminal continuation'):
+        def forbid_git(*args, **kwargs):
+            pytest.fail('An exact already-published private Git ref must be observed, not rerun')
+
+        monkeypatch.setattr(CandidateGit, 'commit', forbid_git)
+        with pytest.raises(StateConflict, match='privately committed; exact task terminal continuation'):
             await workflow._task(rid, task, base, plan, context)
         assert store.get(rid, key + '/result') == result and store.task_origin_state(rid) == origin
-        assert candidates.record(ref) == data
+        assert candidates.record(ref) == {**data, 'status': 'COMMITTED', 'commit': recorded[0]}
+        assert git(workflow.project, 'rev-parse', 'HEAD') == target
     assert store.get(rid, 'develop/task/T1') == saved
     assert bool(candidates.record(ref).get('acceptance')) is (not drift)
     assert candidates.record(failed_ref) == failed_candidate

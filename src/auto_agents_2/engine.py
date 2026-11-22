@@ -3970,6 +3970,7 @@ class WorkflowEngine:
         if candidate_initial_task.eligible(saved):
             from .candidate_initial_acceptance import retain as retain_initial_acceptance
             from .candidate_initial_checks import run as formal_checks
+            from .candidate_initial_commit import commit as commit_initial_repair
             from .candidate_initial_environment_runtime import acquire
             from .candidate_initial_review import observe as independent_review
             sealed = await candidate_initial_task.prepare(self, rid, task, base, plan, saved, context)
@@ -3981,8 +3982,9 @@ class WorkflowEngine:
             reviewed = await independent_review(self, rid, owner, runtime, context, checked)
             if not reviewed['review']['approved']:
                 raise StateConflict('Initial resolver repair review rejected; exact task failure continuation is not yet connected')
-            retain_initial_acceptance(self, rid, owner, runtime, context, checked, reviewed)
-            raise StateConflict('Initial resolver repair accepted; exact task terminal continuation is not yet connected')
+            acceptance = retain_initial_acceptance(self, rid, owner, runtime, context, checked, reviewed)
+            commit_initial_repair(self, rid, owner, runtime, context, checked, reviewed, acceptance)
+            raise StateConflict('Initial resolver repair privately committed; exact task terminal continuation is not yet connected')
         if saved.get('candidate_environment_failure') and saved.get('phase') in {'rejected', 'reverify'}:
             if saved['phase'] != 'rejected':
                 from .candidate_generator_acceptance import accept as accept_inspection

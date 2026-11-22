@@ -1,4 +1,5 @@
 """Publish the normal acceptance of one independently reviewed repaired task."""
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 
@@ -74,7 +75,7 @@ def _require_artifacts(candidates, db, rid, inputs, step, body, value):
         raise StateConflict('Initial repair acceptance evidence has no exact artifact registration')
 
 
-def candidate_image(candidates, db, rid, record, before):
+def candidate_image(candidates, db, rid, record, before, *, include_git=True):
     """Reconstruct only this candidate's durable gate and acceptance images."""
     store, key = candidates.store, _key(record)
     inputs = store.checkpoint_get_db(db, rid, key + '/input')
@@ -95,6 +96,9 @@ def candidate_image(candidates, db, rid, record, before):
                 raise StateConflict('Initial repair acceptance changed its exact candidate postimage')
             _require_artifacts(candidates, db, rid, inputs, step, body, value)
             data = value['after']
+        if include_git:
+            from .candidate_initial_commit import candidate_image as commit_image
+            return commit_image(candidates, db, rid, record, data)
         return data
     except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
         raise StateConflict('Initial repair acceptance evidence is missing or corrupt') from exc
@@ -112,9 +116,10 @@ def permits(candidates, ref, data, publication, gate):
     return True
 
 
-def retain(engine, rid, record, environment, context, checks, reviewed):
+@contextmanager
+def reviewed_scope(engine, rid, record, environment, context, checks, reviewed):
     frame = ReviewFrame(engine, rid, record, environment, context, checks)
-    store, candidates, ref, key = frame.store, engine.authoring.candidates, frame.ref, _key(record)
+    store, candidates, ref = frame.store, engine.authoring.candidates, frame.ref
     candidate_key = candidates._key(ref.id)
     execution = store.get(rid, record['consumer']['initial_resolution_repair'] + '/execution-authorization')['after']
     data = candidates.record(ref)
@@ -139,6 +144,14 @@ def retain(engine, rid, record, environment, context, checks, reviewed):
                 raise StateConflict('Initial repair acceptance lost its exact current candidate')
             return current
 
+        yield frame, guard
+
+
+def retain(engine, rid, record, environment, context, checks, reviewed):
+    with reviewed_scope(engine, rid, record, environment, context, checks, reviewed) as (frame, guard):
+        store, candidates, ref, key = frame.store, engine.authoring.candidates, frame.ref, _key(record)
+        candidate_key = candidates._key(ref.id)
+        execution = store.get(rid, record['consumer']['initial_resolution_repair'] + '/execution-authorization')['after']
         with store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             guard(db)
