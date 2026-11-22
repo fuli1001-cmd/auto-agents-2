@@ -225,6 +225,17 @@ use this path to skip their own handoffs. This transition does not yet connect
 the normal task consumer, authorize a generic spawn, prepare a validation
 environment, or complete formal checks, acceptance or delivery.
 
+The ordinary task entry now selects this exact initial-resolver repair owner
+instead of the failed-generator route. It consumes the frozen candidate spec
+and existing author response, applies the typed protection/authorization stages,
+and hands the normal sealed-task consumer and independent producer over in one
+transaction. Re-entry reads the archived input and original controlled output
+rather than incorrectly requiring the pre-author source seal on edited bytes.
+A genuinely unknown author response remains blocked without another call.
+Read-only completion and interruption tests retain the failed source, current
+task permit/cycle and all budgets; they do not permit generic environment/check
+execution, acceptance, integration, or another recovery decision.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

@@ -509,6 +509,7 @@ def _require_author_owner(store, db, rid, binding, owner):
     ref = CandidateRef.model_validate(record['candidate'])
     writer_key = 'candidate-initial-repair-writer/' + ref.id
     writer = raw_get(writer_key)
+    actual_candidate = record['candidate_record']
     first_writer = raw_get(key + '/writer-reservation')
     if writer is None and (first_writer is not None or any(raw_get(key + suffix) is not None for suffix in (
             '/call-preparation', '/agent-start', '/quiescence', '/output-capture/input', '/source-seal', '/author-result'))):
@@ -555,6 +556,8 @@ def _require_author_owner(store, db, rid, binding, owner):
     materialization = record['materialization']
     creating = {name: value for name, value in materialization.items()
         if name not in {'candidate', 'candidate_record', 'phase'}} | {'phase': 'creating'}
+    from .candidate_initial_task import consumer_image
+    consumer = consumer_image(store, db, rid, record, actual_candidate)
     if (key != 'candidate-initial-repair-author/' + record['initialization']['hash']
             or frozen['source'] != binding or binding['candidate']['run'] != rid
             or record['spec'] != materialization['spec'] or materialization.get('phase') != 'prepared'
@@ -572,7 +575,7 @@ def _require_author_owner(store, db, rid, binding, owner):
             or record['consumer'].get('initial_resolution_repair') != key
             or record['consumer'].get('previous_evidence') != frozen['consumer']
             or owner != {**frozen['previous_owner'], 'phase': 'initial_author_reserved', 'handoff': key}
-            or get(binding['task_key']) != record['consumer'] or get(binding['state_key']) != record['state']
+            or get(binding['task_key']) != consumer or get(binding['state_key']) != record['state']
             or get(frozen['permit_key']) != frozen['permit'] or get(frozen['cycle_key']) != frozen['cycle']
             or any(get(name) != value for name, value in frozen['previous_owner'].get('controls', {}).items())
             or source_identity(get) != binding['authority_sources'] or origins != record['origin_state']
@@ -657,10 +660,22 @@ def reserve_author(engine, rid, task, base, plan, saved, context):
         binding = saved['previous_evidence']['candidate_environment_failure']
         with engine.store.connect() as db:
             db.execute('BEGIN')
-            owner = engine.store.checkpoint_get_db(db, rid, binding['owner'])
-            record = require_author_owner(engine.store, db, rid, binding, owner)
-            if existing != owner['handoff']:
+            store = engine.store
+            owner = store.checkpoint_get_db(db, rid, binding['owner'])
+            if not isinstance(owner, dict) or existing != owner.get('handoff'):
                 raise StateConflict('Initial resolver consumer points to another author reservation')
+            reservation = store.checkpoint_get_db(db, rid, existing)
+            if not isinstance(reservation, dict) or not isinstance(reservation.get('candidate'), dict):
+                raise StateConflict('Initial resolver consumer lost its original author reservation')
+            ref = CandidateRef.model_validate(reservation['candidate'])
+            writer = store.checkpoint_get_db(db, rid, 'candidate-initial-repair-writer/' + ref.id)
+            if isinstance(writer, dict) and writer.get('phase') == 'call_reserved':
+                # A known reservation may already have changed its physical
+                # output. Revalidate archived input and exact controlled phase;
+                # AuthoringService still needs the actual response to finish.
+                record = require_post_call_controls(store, db, rid, binding, owner)
+            else:
+                record = require_author_owner(store, db, rid, binding, owner)
         return record['consumer']
     ref = materialize(engine, rid, task, base, plan, saved)
     frozen = inputs(engine, rid, task, base, plan, saved)
