@@ -840,13 +840,13 @@ async def replay(engine, ref):
     raise engine._environment_boundary(body['wait'])
 
 
-def require_no_failure(candidates, ref, data, *, execution=False):
+def require_no_failure(candidates, ref, data, *, execution=False, publication=None):
     from .candidate_initial_checks import require_execution as require_initial_checks
     from .candidate_initial_environment_runtime import require_execution as require_initial_runtime
     from .candidate_initial_repair import refuse_unadmitted
     if not execution or not (require_initial_runtime(candidates, ref, data)
                              or require_initial_checks(candidates, ref, data)):
-        refuse_unadmitted(candidates, ref, data)
+        refuse_unadmitted(candidates, ref, data, publication=publication)
     frame = _readiness_scope.get()
     if frame is not None and not execution:
         raise StateConflict('Readiness-only scope cannot authorize or accept a candidate')

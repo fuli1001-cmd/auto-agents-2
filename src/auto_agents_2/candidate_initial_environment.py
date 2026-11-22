@@ -52,8 +52,7 @@ def _value(engine, db, rid, record, expected):
         new = CandidateRef.model_validate(handoff['after']['candidate'])
         data = candidates.record(new)
         if (task_consumer.consumer_image(store, db, rid, record, data) != handoff['after']
-                or store.checkpoint_get_db(db, rid, old['task_key']) != handoff['after']
-                or data['status'] != 'EXECUTION_AUTHORIZED'):
+                or store.checkpoint_get_db(db, rid, old['task_key']) != handoff['after']):
             raise StateConflict('Initial repair environment task, gate or evidence changed')
         before = CandidateRef.model_validate(old['candidate'])
         old_data = candidates.record(before)

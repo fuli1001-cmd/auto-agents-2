@@ -257,13 +257,17 @@ def require_author_initialization(candidates, ref, spec, commit, initialization,
         raise StateConflict('Initial resolver author initialization evidence is missing or corrupt') from exc
 
 
-def refuse_unadmitted(candidates, ref, data):
+def refuse_unadmitted(candidates, ref, data, *, publication=None, gate=None):
     try:
         baseline = candidates.artifacts.json(ref.baseline)
     except (KeyError, ValueError, TypeError, OSError) as exc:
         raise StateConflict('Candidate baseline evidence is unavailable before writer admission') from exc
     if (baseline.get('contracts', {}).get(ANCHOR)
             or candidates.store.get(ref.run, 'candidate-initial-repair-candidate/' + ref.id) is not None):
+        if publication is not None:
+            from .candidate_initial_acceptance import permits
+            if permits(candidates, ref, data, publication, gate):
+                return
         raise StateConflict('Initial resolver repair writer admission is not yet connected; preserve the prepared source')
 
 
@@ -476,10 +480,12 @@ def _prechecked_author_image(candidates, db, rid, record, before):
     if (completed != value or candidates.store.checkpoint_get_db(db, rid, key + '/input') != frozen
             or not _registered_author_seal(candidates.artifacts, db, rid, frozen['artifact'], frozen['body'])):
         raise StateConflict('Initial resolver precheck lost its exact source/input/artifact producer')
+    from .candidate_initial_acceptance import candidate_image as acceptance_image
     from .candidate_initial_execution import candidate_image as execution_image
     from .candidate_initial_protection import candidate_image as protection_image
     protected = protection_image(candidates, db, rid, record, value['after'])
-    return execution_image(candidates, db, rid, record, value['after'], protected)
+    executed = execution_image(candidates, db, rid, record, value['after'], protected)
+    return acceptance_image(candidates, db, rid, record, executed)
 
 
 def _author_journal_image(store, db, rid, record, writer):

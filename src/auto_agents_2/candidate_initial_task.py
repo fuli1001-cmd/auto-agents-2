@@ -4,7 +4,7 @@ from pathlib import Path
 from . import candidate_initial_execution as execution
 from . import candidate_initial_protection as protection
 from . import candidate_initial_repair as repair
-from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
+from .candidate_workspace import CandidateRef, CandidateSpec, CandidateWorkspace, source_identity_scope
 from .faults import StateConflict
 from .models import ImplementationMetadata
 from .recovery import request_from
@@ -28,8 +28,10 @@ def _value(store, db, rid, record, data):
         key = record['consumer']['initial_resolution_repair']
         author = store.checkpoint_get_db(db, rid, key + '/author-result')
         gate = store.checkpoint_get_db(db, rid, key + '/execution-authorization')
+        from .candidate_initial_acceptance import candidate_image
         ref = CandidateRef.model_validate(data['ref'])
-        if (data['status'] != 'EXECUTION_AUTHORIZED' or gate['after'] != data
+        if (gate['after']['status'] != 'EXECUTION_AUTHORIZED'
+                or candidate_image(CandidateWorkspace(store, None), db, rid, record, gate['after']) != data
                 or gate['artifact'] != data['execution_gate'] or author['after']['candidate'] != ref.model_dump()):
             raise StateConflict('Initial repair task consumer lost its exact completed author and execution images')
         metadata = ImplementationMetadata.model_validate(author['proposal']['metadata'])

@@ -47,8 +47,15 @@ async def test_initial_repair_runs_the_actual_independent_readonly_review_once(t
         assert called == [] and store.get(rid, key + '/input') is not None
         assert store.get(rid, key + '/launch') is None and store.get(rid, key + '/result') is None
     else:
-        with pytest.raises(StateConflict, match='independently reviewed; exact task terminal continuation'):
+        with pytest.raises(StateConflict, match='repair accepted; exact task terminal continuation'):
             await workflow._task(rid, task, base, plan, context)
+        data = candidates.record(ref)
+        acceptance = candidates.artifacts.json(data['acceptance'])
+        assert data['status'] == 'ACCEPTED' and acceptance['seal'] == ref.seal and not data.get('commit')
+        assert {'formal_checks', 'implementation_review'} <= acceptance['gates'].keys()
+        assert candidates.artifacts.json(acceptance['metadata'])['output_protocol'] == 'workspace-files-v1'
+        with pytest.raises(StateConflict, match='writer admission'):
+            candidates.retain_gate(ref, 'implementation_review', [data['acceptance']], passed=True)
         result = store.get(rid, key + '/result')
         assert result['review']['approved'] is True and called == [store.get(rid, key + '/launch')['operation']]
         assert result['invocation'] == store.get(rid, 'invocation/' + called[0])
@@ -59,9 +66,11 @@ async def test_initial_repair_runs_the_actual_independent_readonly_review_once(t
         monkeypatch.setattr(workflow.agent, 'invoke', forbidden)
         monkeypatch.setattr(workflow, '_run_checks', forbidden)
         monkeypatch.setattr(workflow.environments, '_command', forbidden)
-        with pytest.raises(StateConflict, match='independently reviewed; exact task terminal continuation'):
+        with pytest.raises(StateConflict, match='repair accepted; exact task terminal continuation'):
             await workflow._task(rid, task, base, plan, context)
         assert store.get(rid, key + '/result') == result and store.task_origin_state(rid) == origin
-    assert store.get(rid, 'develop/task/T1') == saved and not candidates.record(ref).get('acceptance')
+        assert candidates.record(ref) == data
+    assert store.get(rid, 'develop/task/T1') == saved
+    assert bool(candidates.record(ref).get('acceptance')) is (not drift)
     assert candidates.record(failed_ref) == failed_candidate
     assert log.read_text().splitlines() == ['old', 'new']

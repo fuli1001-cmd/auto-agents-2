@@ -1147,7 +1147,7 @@ class CandidateWorkspace:
         forbid_readiness_mutation()
         data = self.record(ref)
         from .candidate_initial_repair import refuse_unadmitted
-        refuse_unadmitted(self, ref, data)
+        refuse_unadmitted(self, ref, data, publication=publication, gate=name)
         if name in {"formal_checks", "final_review"}:
             from .delivery_design_reentry import require_final_acceptance_owner
             require_final_acceptance_owner(self, ref, publication=publication, gate=name)
@@ -1176,11 +1176,11 @@ class CandidateWorkspace:
     def accept(self, ref, metadata, *, publication=None):
         data = self.record(ref)
         from .candidate_initial_repair import refuse_unadmitted
-        refuse_unadmitted(self, ref, data)
+        refuse_unadmitted(self, ref, data, publication=publication)
         from .candidate_initial_resolution import refuse
         refuse(self, ref, data)
         from .candidate_environment_prerequisite import require_no_failure
-        require_no_failure(self, ref, data)
+        require_no_failure(self, ref, data, publication=publication)
         seal = self.verify_seal(ref, ref.seal)
         from .delivery_design_reentry import require_final_acceptance_owner
         require_final_acceptance_owner(self, ref, publication=publication)
