@@ -96,3 +96,95 @@ def test_agy_cannot_move_native_constraints_out_of_reach_through_skill_alias(sou
     with pytest.raises(AA2Error, match="proven native deny/ask intersection"):
         AntigravityTransport().policy_settings(native, policy)
     assert digest(native) == before
+
+
+
+@pytest.mark.parametrize("kind", ["codex", "antigravity"])
+@pytest.mark.parametrize("role", ["author", "read_only"])
+async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(source, monkeypatch, kind, role):
+    from test_candidate_workspace import sealed
+
+    from auto_agents_2.authoring import AuthoringService
+    from auto_agents_2.review_evidence import ReviewEvidence
+    from auto_agents_2.util import write_json
+
+    service, spec, policy = candidate(source)
+    spec = spec.model_copy(update={"operation": "develop/task/T1", "revision": "1"})
+    rid, store = spec.run, source.store
+    store.update(rid, status="RUNNING")
+    config = ConfigStore(source.project)
+    raw = config.load().model_dump(mode="json")
+    provider, = [name for name, row in raw["providers"].items() if row["kind"] == kind]
+    raw["active_provider"] = provider
+    write_json(config.path, raw)
+    runner = SandboxRunner(store.root)
+    router = ProviderRouter(config, store, runner)
+    request = {"task": {"id": "T1"}}
+    saved = {"output_protocol": spec.protocol, "phase": "authoring",
+             "generation": spec.generation, "contracts": spec.contracts, "request": request}
+    store.checkpoints(rid, {spec.operation: saved, "task_state/T1": {
+        "revision": int(spec.revision), "implementation": "in_progress"}})
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("policy without observed qualification may not start any provider, material probe or spawn")
+
+    def no_native_discovery(*args, **kwargs):
+        pytest.fail("owner qualification cannot inspect an unqualified native adapter")
+
+    monkeypatch.setattr(router, "effective", no_native_discovery)
+    monkeypatch.setattr(router, "_call", forbidden)
+    monkeypatch.setattr(router, "_ensure_material_read", forbidden)
+    monkeypatch.setattr(runner, "spawn", forbidden)
+    monkeypatch.setattr(runner, "spawn_provider", forbidden)
+    blocked = "normal_native_policy_dispatch_unqualified"
+    if role == "author":
+        authority = AuthoringService(store, service.resources, router)
+        with pytest.raises(AA2Error, match=blocked):
+            await authority.generate(spec, source.base, request)
+        owner_key = "authoring/" + digest([spec.operation, spec.generation])
+        producer = store.get(rid, owner_key)
+        access = WorkspaceAccess.model_validate(producer["access"])
+        operation = spec.operation + "/workspace/" + str(spec.generation)
+        bad_operation = operation + "-wrong"
+        with pytest.raises(AA2Error):
+            await router.invoke("implement", producer["context"], ImplementationMetadata,
+                                Path(access.candidate.source), rid, bad_operation, fresh=True, access=access)
+        attempt = producer["attempt"]
+    else:
+        ref = service.create(spec, source.base)
+        ref = sealed(service, ref, lambda _: None)
+        service.precheck(ref)
+        service.authorize_execution(ref)
+        access = WorkspaceAccess(mode="read_only", purpose="implementation_review", candidate=ref, input_seal=ref.seal)
+        checks = [{"exit_code": 0, "argv": ["controlled-fixture-check"]}]
+        observation = "fixture-current-check"
+        metadata = ImplementationMetadata(summary="retained source").model_dump()
+        owner_key = "develop/review-evidence/T1"
+        saved.update(phase="tested", checks=checks, candidate=ref.model_dump(), source_hash=observation,
+                     observation_id=["implementation", "T1", 7], implementation=metadata)
+        assert ReviewEvidence(store).retain(rid, owner_key, checks, updates={spec.operation: saved})
+        context = {**request, "checks": checks, "review_kind": "implementation", "source_hash": observation,
+                   "candidate_seal": ref.seal, "implementation": metadata,
+                   "verification_observation": {"checks_hash": digest(checks), "source_hash": observation}}
+        operation = spec.operation + "/candidate-review/" + digest([ref.seal, saved["observation_id"], None])
+        with pytest.raises(AA2Error, match=blocked):
+            await router.invoke("review", context, ReviewResult, Path(ref.source), rid, operation, fresh=True, access=access)
+        # Neither a new operation nor a review that attempts native session reuse
+        # may borrow the original verification consumer.
+        with pytest.raises(AA2Error, match=blocked):
+            await router.invoke("review", context, ReviewResult, Path(ref.source), rid, operation + "-wrong",
+                                fresh=False, access=access)
+        producer = store.get(rid, owner_key)
+        attempt = digest([operation, producer["observation"]])
+    assert store.get(rid, "skills/policy") == policy
+    assert store.get(rid, "rounds/T1") == {"round": 7}
+    with store.connect() as db:
+        rows = [record for _, record in store.checkpoint_rows_db(db, rid, prefix="skills/dispatch-blocked/")]
+        for prefix in ("candidate-dispatch/", "infra/", "provider-result/", "materials/"):
+            assert not store.checkpoint_rows_db(db, rid, prefix=prefix)
+    bound, = [row["ordinary_owner"] for row in rows if "ordinary_owner" in row]
+    assert bound["role"] == role and bound["kind"] == kind and bound["provider"] == provider
+    assert bound["source_seal"] == access.input_seal and bound["operation"] == operation
+    assert bound["producer"] == owner_key and bound["producer_hash"] == digest(producer)
+    assert bound["attempt"] == attempt and bound["access"] == digest(access.model_dump())
+    assert all(row["status"] == "not_dispatched" for row in rows)
