@@ -90,8 +90,7 @@ class CodexTransport:
 
         from .errors import PolicyViolation
         from .util import digest
-        if (policy.kind != 'codex' or policy.native_identity.get('cli_version') != '0.167.0'
-                or digest(native) != policy.constraints_hash
+        if (policy.kind != 'codex' or digest(native) != policy.constraints_hash
                 or digest(tool_environment) != policy.tool_environment_hash):
             raise PolicyViolation('Codex policy compiler inputs do not match the frozen invocation')
         known = {'model', 'model_provider', 'model_providers', 'model_reasoning_effort', 'service_tier',
@@ -248,8 +247,7 @@ class AntigravityTransport:
 
         from .errors import PolicyViolation
         from .util import digest
-        if (policy.kind != 'antigravity' or policy.native_identity.get('cli_version') != '1.5.4'
-                or digest(native) != policy.constraints_hash):
+        if policy.kind != 'antigravity' or digest(native) != policy.constraints_hash:
             raise PolicyViolation('Antigravity settings do not match the frozen native input')
         known = {'model', 'effort', 'toolPermission', 'agentMode', 'permissions', 'enableTerminalSandbox',
                  'allowNonWorkspaceAccess', 'disableSlashCommands', 'useG1Credits', 'colorScheme',

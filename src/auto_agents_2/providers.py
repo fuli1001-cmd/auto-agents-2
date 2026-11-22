@@ -25,6 +25,7 @@ from .prompt_rules import is_review
 from .prompts import PROMPT_VERSION, PromptCompiler
 from .provider_failure import (
     COMMAND_DENIAL_DIAGNOSTIC,
+    NativeProtocolIncompatible,
     ProviderFailureFacts,
     denial_diagnostic,
     failure_evidence,
@@ -502,6 +503,9 @@ class ProviderRouter:
                     self.store.checkpoint(run_id, key, state)
                 if state.get("error_kind") == "review_material_changed" and state.get("error_input") == logical_input:
                     raise ReviewMaterialChanged("Saved review material failure requires repaired inputs or a normal recovery grant").bind_failure(key, state)
+                if state.get("error_kind") == "native_protocol_incompatible" and state.get("error_input") == logical_input:
+                    raise NativeProtocolIncompatible("Retained native protocol refusal requires normal recovery; no redispatch",
+                        evidence=failure_evidence(state.get("provider_failure_refs", [])))
                 if state.get("error_kind") == "invalid_structured_response" and state.get("error_input") == logical_input:
                     errors.append(f"{candidate}: saved response failed schema validation")
                     error_kinds[candidate] = "invalid_structured_response"
@@ -561,7 +565,8 @@ class ProviderRouter:
                     completed = self.store.get(run_id, f"provider-result/{operation}")
                     if completed and completed != previous:
                         raise PostCommitError("Provider result saved; reconcile completion without failover") from exc
-                    kind = "invalid_structured_response" if isinstance(exc, InvalidStructuredResponse) else "unavailable"
+                    kind = ("native_protocol_incompatible" if isinstance(exc, NativeProtocolIncompatible) else
+                            "invalid_structured_response" if isinstance(exc, InvalidStructuredResponse) else "unavailable")
                     state.update(pending=False, failures=state["failures"] + 1, error_kind=kind, error_input=logical_input)
                     refs = exc.evidence.get("provider_failures", [])
                     if refs:
@@ -571,8 +576,8 @@ class ProviderRouter:
                     error_kinds[candidate] = kind
                     self.store.checkpoint(run_id, key, state)
                     errors.append(f"{candidate}: {exc}")
-                    if scope is not None:
-                        raise  # A required acceptance failure cannot authorize another model call.
+                    if scope is not None or isinstance(exc, NativeProtocolIncompatible):
+                        raise  # An exact capability refusal cannot authorize a different provider or retry.
                     if stage == "decision" or stage == "recovery_diagnosis" and isinstance(exc, InvalidStructuredResponse):
                         raise
                     if not exc.retryable or retry == retries:
@@ -1010,6 +1015,11 @@ class ProviderRouter:
                         retryable=diagnostic not in {INPUT_LIMIT_DIAGNOSTIC, CONTEXT_LIMIT_DIAGNOSTIC, MODEL_UNAVAILABLE_DIAGNOSTIC, MOUNT_LIMIT_DIAGNOSTIC}
                         and any(t in message.lower() for t in
                             ("timeout", "timed out", "429", "503", "connection", "rate limit", "capacity", "overloaded")))
+                if (access or read_access or selected_access is not None
+                        and selected_access.mode == "read_only" and selected_access.candidate is not None
+                        and selected_access.purpose == "implementation_review"):
+                    failure_facts.require_compatible_protocol(decoder, returncode=process.returncode,
+                                                               expected_session=previous or None)
                 failure_phase = "structured_response"
                 from .safe_files import read_regular
                 try:

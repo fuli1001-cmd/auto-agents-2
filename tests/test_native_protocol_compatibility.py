@@ -1,0 +1,121 @@
+"""Controller-observed protocol facts, not native/provider qualification."""
+
+import pytest
+
+from auto_agents_2.errors import ProviderError
+from auto_agents_2.provider_failure import ProviderFailureFacts
+from auto_agents_2.providers import EventDecoder
+
+
+def events(kind, session=None):
+    if kind == "codex":
+        return ([{"type": "thread.started", "thread_id": session}] if session else []) + [
+            {"type": "turn.completed", "usage": {"input_tokens": 2, "output_tokens": 3}}]
+    return [{"event": "result", "result": {"status": "SUCCESS",
+        **({"conversation_id": session} if session else {}),
+        "structured_output": {"ok": True}}}]
+
+
+def observe(kind, frames):
+    facts, decoder = ProviderFailureFacts(kind), EventDecoder(kind)
+    for frame in frames:
+        facts.event(frame)
+        decoder.feed(frame)
+    return facts, decoder
+
+
+@pytest.mark.parametrize("kind", ["codex", "antigravity"])
+@pytest.mark.parametrize("session", [None, "exact-original-session"])
+def test_protocol_is_independently_observed_from_each_selected_adapter(kind, session):
+    facts, parser = observe(kind, events(kind, session))
+    facts.require_compatible_protocol(parser, returncode=0, expected_session=session)
+
+
+@pytest.mark.parametrize("kind", ["codex", "antigravity"])
+@pytest.mark.parametrize("problem", ["claim-only", "missing-resume", "wrong-resume",
+                                     "duplicate-terminal", "lost-bytes", "wrong-selected-adapter"])
+def test_missing_operation_capability_does_not_borrow_another_or_accept_claim(kind, problem):
+    frames = events(kind)
+    expected_session = None
+    if problem == "claim-only":
+        frames = [{"type": "capability", "event": "capability", "status": "passed",
+                   "terminal": "SUCCESS", "resume": True, "version": "999.9"}]
+    elif problem == "duplicate-terminal":
+        frames += frames
+    elif problem == "missing-resume":
+        expected_session = "exact-original-session"
+    elif problem == "wrong-resume":
+        expected_session = "exact-original-session"
+        frames = events(kind, "silently-replaced")
+    elif problem == "wrong-selected-adapter":
+        frames = events("antigravity" if kind == "codex" else "codex")
+    facts, parser = observe(kind, frames)
+    if problem == "lost-bytes":
+        facts.stream("stdout_non_json", b"partial")
+    message = "required native session" if expected_session else "complete structured protocol"
+    with pytest.raises(ProviderError, match=message):
+        facts.require_compatible_protocol(parser, returncode=0, expected_session=expected_session)
+    other = "antigravity" if kind == "codex" else "codex"
+    unaffected, parser = observe(other, events(other))
+    unaffected.require_compatible_protocol(parser, returncode=0)
+
+
+def test_agy_success_label_is_not_evidence_if_native_report_includes_error():
+    frames = events("antigravity")
+    frames[0]["result"]["error"] = {"code": "forbidden"}
+    facts, parser = observe("antigravity", frames)
+    assert parser.finished
+    with pytest.raises(ProviderError, match="complete structured protocol"):
+        facts.require_compatible_protocol(parser, returncode=0)
+
+
+def test_agy_cannot_rehabilitate_a_different_session_by_echoing_expected_at_terminal():
+    expected = "exact-original-session"
+    frames = [{"event": "step_update", "conversation_id": "different-session"},
+              *events("antigravity", expected)]
+    facts, parser = observe("antigravity", frames)
+    assert parser.session == expected
+    with pytest.raises(ProviderError, match="required native session"):
+        facts.require_compatible_protocol(parser, returncode=0, expected_session=expected)
+
+
+
+@pytest.mark.parametrize("kind", ["codex", "antigravity"])
+async def test_observed_protocol_incompatibility_cannot_fallback_or_replay(tmp_path, monkeypatch, kind):
+    from test_runtime import configured
+
+    from auto_agents_2.models import ReviewResult
+    from auto_agents_2.provider_failure import NativeProtocolIncompatible
+    from auto_agents_2.providers import ProviderRouter
+    from auto_agents_2.sandbox import SandboxRunner
+    from auto_agents_2.util import write_json
+
+    config, store = configured(tmp_path)
+    body = config.load().model_dump(mode="json")
+    body["active_provider"] = kind
+    body["execution"]["infra_retries"] = 2
+    write_json(config.path, body)
+    run = store.admit("offline protocol rejection", {})["id"]
+    router = ProviderRouter(config, store, SandboxRunner(store.root))
+    selected = []
+
+    def effective(stage, provider):
+        selected.append(provider)
+        assert provider == kind
+        return {"provider": provider}
+
+    async def observed_rejection(*args):
+        facts, parser = observe(kind, events(kind))
+        facts.require_compatible_protocol(parser, returncode=0, expected_session="required-id")
+
+    monkeypatch.setattr(router, "effective", effective)
+    monkeypatch.setattr(router, "_call", observed_rejection)
+    for _ in range(2):
+        with pytest.raises(NativeProtocolIncompatible):
+            await router.invoke("review", {}, ReviewResult, tmp_path, run, "exact-current-operation")
+    assert selected == [kind] and config.load().active_provider == kind
+    key = "infra/exact-current-operation/" + kind
+    saved = store.get(run, key)
+    assert saved["error_kind"] == "native_protocol_incompatible" and saved["failures"] == 1
+    assert saved["pending"] is False
+    assert store.get(run, "provider-result/exact-current-operation") is None

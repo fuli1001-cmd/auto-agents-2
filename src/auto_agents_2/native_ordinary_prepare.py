@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 from .candidate_workspace import CandidateWorkspace
 from .errors import PolicyViolation
+from .native_executable import ExecutableObservation
 from .native_ordinary_owner import ordinary_owner
 from .provider_permissions import ProviderInvocationPolicy, ProviderMount, validate_mounts
 from .resources import ResourceManager
@@ -20,6 +21,7 @@ class LocalNativeCompilation:
     policy: ProviderInvocationPolicy
     logical_owner: str
     transport_attempt: str
+    executable: ExecutableObservation
     # The private layer/argument values must not enter diagnostics or artifacts.
     codex_layer: dict | None = field(default=None, repr=False)
     agy_arguments: list[str] | None = field(default=None, repr=False)
@@ -61,6 +63,8 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
             or policy.tool_environment_hash != digest(tool_environment)
             or policy.constraints_hash != digest(native_settings)):
         raise PolicyViolation('Local native compilation inputs differ from the exact selected provider and owner')
+    executable = ExecutableObservation.read(effective.get('binary'))
+    executable.require(policy.native_identity)
     frozen = SkillPolicyService(store).require_policy(run, policy_ref)
     if frozen.provider_bindings.get(policy.provider, {}).get('kind') != policy.kind:
         raise PolicyViolation('Local native compilation needs the original selected provider binding')
@@ -80,7 +84,9 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
         agy_arguments = transport.policy_arguments(effective, native_settings, value)
     else:
         raise PolicyViolation('Local native compilation has no exact selected adapter')
-    if owner_now() != owner or selection()[0] != selected:
-        raise PolicyViolation('Local native compilation owner or provider changed before use')
+    current, current_effective = selection()
+    if (owner_now() != owner or current != selected
+            or ExecutableObservation.read(current_effective.get('binary')) != executable):
+        raise PolicyViolation('Local native compilation owner, provider or executable changed before use')
     require_projection(candidates, value, workspace, cwd=cwd)
-    return LocalNativeCompilation(value, owner_hash, transport_attempt, codex_layer, agy_arguments)
+    return LocalNativeCompilation(value, owner_hash, transport_attempt, executable, codex_layer, agy_arguments)

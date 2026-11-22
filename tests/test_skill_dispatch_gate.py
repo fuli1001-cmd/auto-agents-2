@@ -197,10 +197,15 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
     # identity, not an observation, CapabilityReceipt or fake approval.
     from test_provider_permissions import policy as policy_fixture
 
+    from auto_agents_2.native_executable import ExecutableObservation
     from auto_agents_2.native_ordinary_prepare import compile_local
     from auto_agents_2.provider_permissions import ProviderMount
 
-    effective = {"provider": provider, "kind": kind, "level": bound["level"],
+    fixture_executable = source.project.parent / "offline-native-shape"
+    fixture_executable.write_text("no execution allowed in this fixture\n")
+    fixture_executable.chmod(0o700)
+    executable = ExecutableObservation.read(fixture_executable)
+    effective = {"provider": provider, "kind": kind, "level": bound["level"], "binary": str(fixture_executable),
                  "model": "test", "effort": "high", "fingerprint": "offline-selected-config",
                  "args": ["--settings", '{"useG1Credits": false}'] if kind == "antigravity" else []}
 
@@ -218,7 +223,8 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
         run=rid, operation=operation, attempt=attempt, access_hash=bound["access"],
         authorization_ref=digest(bound), provider=provider, kind=kind, model=effective["model"],
         effort=effective["effort"], base_config=effective["fingerprint"],
-        native_identity={"cli_version": "0.167.0" if kind == "codex" else "1.5.4", "core": "offline-only"},
+        native_identity={"cli_version": "0.167.0" if kind == "codex" else "1.5.4", "core": "offline-only",
+                         "executable": executable.path, "executable_sha256": executable.sha256},
         cli_environment_hash=digest(cli_environment), tool_environment_hash=digest(tool_environment),
         constraints_hash=digest(native),
         mounts=[ProviderMount(source=str(work), target=str(work),
@@ -251,9 +257,30 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
         assert "custom-deny" in settings["permissions"]["deny"] and settings["permissions"]["ask"] == ["custom-ask"]
     with pytest.raises(AA2Error, match="differ from the exact selected"):
         compile_local(*case_args, **{**standard, "policy": p.model_copy(update={"attempt": "another-logical-attempt"})})
-    with pytest.raises(AA2Error, match="do not match|do not match the frozen"):
-        compile_local(*case_args, **{**standard, "policy": p.model_copy(update={
-            "native_identity": {**p.native_identity, "cli_version": "999.0"}})})
+    for label in ("999.0-next", ""):
+        identity = {k: v for k, v in p.native_identity.items() if k != "cli_version"}
+        if label:
+            identity["cli_version"] = label
+        unchanged = compile_local(*case_args, **{**standard, "policy": p.model_copy(update={
+            "native_identity": identity})})
+        assert unchanged.executable == executable
+        assert unchanged.codex_layer == result.codex_layer and unchanged.agy_arguments == result.agy_arguments
+    absent = {k: v for k, v in p.native_identity.items() if k != "executable_sha256"}
+    with pytest.raises(AA2Error, match="executable observation is missing or changed"):
+        compile_local(*case_args, **{**standard, "policy": p.model_copy(update={"native_identity": absent})})
+    fixture_executable.write_text("changed executable after the plan\n")
+    with pytest.raises(AA2Error, match="executable observation is missing or changed"):
+        compile_local(*case_args, **standard)
+    # Bind a genuinely changed local fixture image before a fresh preparation.
+    # No executable/version probe or previous native receipt is involved.
+    upgraded = ExecutableObservation.read(fixture_executable)
+    assert upgraded.sha256 != executable.sha256
+    effective["fingerprint"] = "offline-upgraded-config"
+    current = p.model_copy(update={"base_config": effective["fingerprint"], "native_identity": {
+        **p.native_identity, "cli_version": "999.0-next", "executable_sha256": upgraded.sha256}})
+    prepared_current = compile_local(*case_args, **{**standard, "policy": current})
+    assert prepared_current.executable == upgraded
+    assert prepared_current.codex_layer == result.codex_layer and prepared_current.agy_arguments == result.agy_arguments
     # A successful local compilation must not change the ordinary launch refusal.
     with pytest.raises(AA2Error, match=blocked):
         await router.invoke(bound["stage"], context, schema, work, rid, operation, fresh=True, access=access)

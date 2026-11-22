@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timezone
 from email.utils import format_datetime, parsedate_to_datetime
 
+from .errors import ProviderError
 from .util import digest
 
 # Exact identifiers only. Unknown strings may contain prompts, arguments or secrets.
@@ -175,6 +176,10 @@ def native_error(value):
     return result
 
 
+class NativeProtocolIncompatible(ProviderError):
+    """An observed capability refusal, never transport retry or failover authority."""
+
+
 class ProviderFailureFacts:
     """Observe protocol facts independently of the decoder's acceptance decisions."""
 
@@ -184,6 +189,8 @@ class ProviderFailureFacts:
         self.projection_complete = True
         self.terminal_count = 0
         self.last_terminal = None
+        self._protocol_session = None
+        self._protocol_session_drift = False
         self.failures = []
         self.failure_count = 0
         self.errors = []
@@ -207,6 +214,10 @@ class ProviderFailureFacts:
             self.errors.append({"source": source, **native_error(value)})
 
     def event(self, event):
+        session = (event.get("thread_id") if self.kind == "codex" and event.get("type") == "thread.started"
+                   else event.get("conversation_id") if self.kind == "antigravity" else None)
+        if session:
+            self._observe_protocol_session(session)
         if self.kind == "antigravity" and event.get("event") == "step_update":
             step = event.get("step_update")
             if type(step) is not dict or step.get("step_type") != "tool":
@@ -227,6 +238,8 @@ class ProviderFailureFacts:
             if type(result) is not dict:
                 self._error("result.structure", result)
                 return
+            if result.get("conversation_id"):
+                self._observe_protocol_session(result["conversation_id"])
             denied = result.get("denied_actions")
             terminal = {"event": "result", "status": code(result.get("status")),
                         "denied_actions_present": bool(denied)}
@@ -257,6 +270,14 @@ class ProviderFailureFacts:
             elif typ == "error":
                 self._error("error", event.get("error", event.get("message")))
 
+    def _observe_protocol_session(self, session):
+        if type(session) is not str:
+            self._protocol_session_drift = True
+        elif self._protocol_session is None:
+            self._protocol_session = session
+        elif session != self._protocol_session:
+            self._protocol_session_drift = True
+
     def _terminal(self, terminal, failed):
         self.terminal_count += 1
         self.last_terminal = terminal
@@ -264,6 +285,27 @@ class ProviderFailureFacts:
             self.failure_count += 1
             if len(self.failures) < LIMIT:
                 self.failures.append(terminal)
+
+
+
+    def require_compatible_protocol(self, decoder, *, returncode, expected_session=None):
+        """Evaluate current native events, not a version label or capability claim.
+
+        This is only a parser/terminal check. It does not prove a native tool
+        permission, isolation, cleanup, or any previous session's capability.
+        """
+        terminal = self.last_terminal or {}
+        success = (terminal == {"event": "turn.completed"} if self.kind == "codex" else
+                   terminal == {"event": "result", "status": code("SUCCESS"), "denied_actions_present": False}
+                   if self.kind == "antigravity" else False)
+        if (decoder.kind != self.kind or returncode != 0 or not self.result_seen
+                or not self.projection_complete or self.terminal_count != 1 or self.failure_count
+                or not success or not decoder.finished or decoder.error
+                or "stdout_non_json" in self.sources):
+            raise NativeProtocolIncompatible("Selected provider operation did not demonstrate a complete structured protocol")
+        if expected_session is not None and (not expected_session or self._protocol_session_drift
+                or self._protocol_session != expected_session or decoder.session != expected_session):
+            raise NativeProtocolIncompatible("Selected provider did not demonstrate continuation of the required native session")
 
     def record(self, *, run_id, attempt, stage, operation, provider, input_identity,
                process, decoder, phase, error):
