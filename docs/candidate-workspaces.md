@@ -236,6 +236,17 @@ Read-only completion and interruption tests retain the failed source, current
 task permit/cycle and all budgets; they do not permit generic environment/check
 execution, acceptance, integration, or another recovery decision.
 
+A sealed task can now reserve its subsequent resolver input without dispatch.
+The reservation keeps the archived failure and configuration, exact old/new
+candidate seals and current execution-authorization witness. Its normal dependency
+parser sees only a sealed selector. The resolved Conda recipe must differ from
+the failed one; a display-name, prefix or formatting edit alone is insufficient.
+Completed reservations revalidate without rewriting; budget/configuration drift,
+unowned selectors and unknown prior preparation remain blocked. The initial
+validation-input seal still equals the author seal. Runtime placeholders,
+controller derivations, managed launch/cleanup and the terminal path remain
+separate work and are not authorized by this reservation.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current
