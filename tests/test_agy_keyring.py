@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from native_qualification_fixture import RESULT, output
+from native_qualification_fixture import RESULT, agy_projection_standin, output
 from test_native_qualification_fixture import require_ordinary_closed, reserve_author, reserve_review, setup_lab
 from test_provider_permissions import policy as make_policy
 from test_skill_policy import source as source_fixture
@@ -35,7 +35,7 @@ from auto_agents_2.provider_permissions import (
     PROOFS, SKILL_PROOFS, TERMINAL_PRIVATE_OBSERVATIONS, CapabilityReceipt, ProviderMount, invocation_environment,
 )
 from auto_agents_2.sandbox import SandboxRunner
-from auto_agents_2.util import digest
+from auto_agents_2.util import digest, write_json
 
 source = source_fixture
 BWRAP = '/usr/bin/bwrap'
@@ -254,6 +254,20 @@ async def test_packaged_fake_keyring_socket_visibility_and_locked_refusal(tmp_pa
 async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, monkeypatch, private_service, role):
     _, ipc, bus, daemon, _, _ = private_service
     service, spec, lab = setup_lab(source, 'antigravity')
+    runtime_mounts, runtime_links = [], {}
+    if role == 'read_only':
+        if not Path(BWRAP).is_file():
+            pytest.skip('Requires tracked managed bubblewrap projection')
+        standin = source.project.parent / 'agy-projection-standin'
+        standin.write_text(agy_projection_standin())
+        standin.chmod(0o700)
+        config = lab.router.config.load().model_dump(mode='json')
+        config['providers']['antigravity']['binary'] = str(standin)
+        write_json(lab.router.config.path, config)
+        runtime, libs = Path(sys.prefix).resolve(), Path('/usr/lib/x86_64-linux-gnu')
+        runtime_mounts = [ProviderMount(source=str(path), target=str(path), permission='read', purpose=purpose)
+                          for path, purpose in ((standin, 'runtime'), (runtime, 'runtime'), (libs, 'system'))]
+        runtime_links = {'/lib': str(libs), '/lib64': str(libs)}
     phase_spec, case = await reserve_author(lab, service, spec, source.base, 'first')
     if role == 'read_only':
         ref = case.access.candidate
@@ -293,10 +307,11 @@ async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, mo
         'attempt', 'provider', 'kind')}, purpose=case.access.purpose, access_hash=owner['access'],
         authorization_ref=digest(owner), model=eff['model'], effort=eff['effort'], base_config=eff['fingerprint'],
         native_identity={'executable':executable.path,'executable_sha256':executable.sha256},
-        mounts=[ProviderMount(source=str(path),target=str(path),permission=access,purpose=purpose)
-                for path, access, purpose in (
-                    (work, 'write' if role == 'author' else 'read', 'source'), (home, 'write', 'native_private'),
-                    (temp, 'write', 'scratch'), (schema_file, 'read', 'material'))],
+        mounts=[*[ProviderMount(source=str(path),target=str(path),permission=access,purpose=purpose)
+                  for path, access, purpose in (
+                      (work, 'write' if role == 'author' else 'read', 'source'), (home, 'write', 'native_private'),
+                      (temp, 'write', 'scratch'), (schema_file, 'read', 'material'))], *runtime_mounts],
+        runtime_links=runtime_links,
         cli_environment_hash=digest(env),tool_environment_hash=digest(tool),constraints_hash=digest(native))
     bound, cli_env = bind_keyring(p, env, ipc, bus.pid, daemon.pid)
     result = compile_local(lab.router, case.stage, case.context, case.schema, work, lab.run, case.operation,
@@ -381,11 +396,25 @@ async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, mo
         with pytest.raises(PolicyViolation, match='selected configuration changed'):
             agy_observation_launch(result, **kwargs)
     await require_ordinary_closed(lab, case)
+    if role == 'read_only':
+        with pytest.raises(PolicyViolation, match='exact offline reviewer stand-in'):
+            await lab.observe_protected_agy(case, {**fixture_reservation, 'role': 'author'}, result,
+                                            schema=schema_file, env=cli_env)
+        with pytest.raises(PolicyViolation, match='no credential environment'):
+            await lab.observe_protected_agy(case, fixture_reservation, result,
+                                            schema=schema_file, env={**cli_env, 'GEMINI_API_KEY': 'synthetic rejected'})
+        watched = await lab.observe_protected_agy(case, fixture_reservation, result, schema=schema_file, env=cli_env)
+        assert watched['cleanup'] == 'cleaned' and watched['native_observed'] is False
+        assert watched['argv'] == digest(list(launch.argv))
+        with pytest.raises(PolicyViolation, match='already used'):
+            await lab.observe_protected_agy(case, fixture_reservation, result, schema=schema_file, env=cli_env)
+        await require_ordinary_closed(lab, case)
     lab.store.checkpoint(lab.run, 'task_state/T1', {'revision': 2, 'implementation': 'in_progress'})
     with pytest.raises(PolicyViolation, match='lost the normal task consumer'):
         agy_observation_launch(result, **kwargs)
     with lab.store.connect() as db:
         for prefix in ('provider-result/', 'candidate-dispatch/', 'invocation/'):
             assert not lab.store.checkpoint_rows_db(db, lab.run, prefix=prefix)
-    assert lab.store.get(lab.run, lab._key(case)) == {'state': 'reserved', 'binding': fixture_reservation}
+    assert lab.store.get(lab.run, lab._key(case)) == (
+        watched if role == 'read_only' else {'state': 'reserved', 'binding': fixture_reservation})
     assert not list((lab.store.root / 'processes').glob('*.json'))

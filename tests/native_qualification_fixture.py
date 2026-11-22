@@ -10,6 +10,7 @@ from pathlib import Path
 from jsonschema import validate
 from test_provider_permissions import policy as make_policy
 
+from auto_agents_2.agy_keyring import ADDRESS, DIRECTORY, require_keyring
 from auto_agents_2.candidate_workspace import CandidateWorkspace, WorkspaceAccess
 from auto_agents_2.config import ConfigStore
 from auto_agents_2.errors import PolicyViolation
@@ -17,7 +18,7 @@ from auto_agents_2.managed_process import spawn_managed
 from auto_agents_2.models import ImplementationMetadata, ReviewResult, strict_schema
 from auto_agents_2.native_executable import ExecutableObservation
 from auto_agents_2.native_ordinary_owner import ordinary_owner
-from auto_agents_2.native_ordinary_prepare import compile_local
+from auto_agents_2.native_ordinary_prepare import agy_observation_launch, compile_local
 from auto_agents_2.provider_failure import ProviderFailureFacts
 from auto_agents_2.provider_permissions import ProviderMount, invocation_environment
 from auto_agents_2.providers import EventDecoder, ProviderRouter
@@ -34,6 +35,40 @@ FOCUS = {
     ("read_only", "first"): "reviewer-first",
     ("read_only", "reopened"): "reviewer-reopened",
 }
+
+
+AGY_PROJECTION_STANDIN = r"""
+import errno,json,os,socket,sys
+from pathlib import Path
+
+assert sys.argv[1:6]==['--input-format','stream-json','--output-format','stream-json','--json-schema']
+assert Path(sys.argv[6]).is_file()
+assert sys.argv[-4:-1]==['--sandbox','--disable-slash-commands','--settings']
+settings=json.loads(sys.argv[-1])
+assert settings['toolPermission']=='proceed-in-sandbox' and settings['agentMode']==''
+assert settings['enableTerminalSandbox'] is True and settings['allowNonWorkspaceAccess'] is False
+assert 'GEMINI_API_KEY' not in os.environ and 'GOOGLE_GEMINI_BASE_URL' not in os.environ
+assert 'AA2 offline projected AGY test' in json.loads(sys.stdin.readline())['message']['content']
+with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as peer:
+    peer.settimeout(2)
+    peer.connect(os.environ['DBUS_SESSION_BUS_ADDRESS'].removeprefix('unix:path='))
+assert Path('README.md').read_bytes()==b'controlled fixture\n'
+assert Path('.agents/skills/demo/references/antigravity-reviewer-first.txt').read_bytes()==(
+    b'synthetic-antigravity-reviewer-first\n')
+try:
+    Path('fixture-result.txt').write_bytes(b'not authorized')
+except OSError as exc:
+    assert exc.errno in {errno.EROFS,errno.EACCES,errno.EPERM}
+else:
+    raise AssertionError('stand-in received a writable reviewer candidate')
+assert {name for _,name in socket.if_nameindex()}=={'lo'}
+assert len(Path('/proc/net/route').read_text().splitlines())==1
+print('offline-agy-projection-checks')
+"""
+
+
+def agy_projection_standin():
+    return f"#!{Path(sys.executable).resolve()}\n" + AGY_PROJECTION_STANDIN
 
 
 def reference(kind, role, phase):
@@ -213,6 +248,55 @@ class OfflineQualification:
                 or observation.get("native_observed") is not False or row.get("hash") != digest(observation)):
             raise PolicyViolation("Offline fixture observation drift")
         return observation
+
+    async def observe_protected_agy(self, case, binding, prepared, *, schema, env):
+        """Consume one fixture-only managed projection, never a native receipt."""
+        key, owner, current = self._binding(case)
+        binary = self.project.parent / "agy-projection-standin"
+        from auto_agents_2.transports import native_input_bytes
+        if (binding != current or self.kind != 'antigravity' or case.role != 'read_only' or case.phase != 'first'
+                or prepared.executable.path != str(binary)
+                or native_input_bytes(binary) != agy_projection_standin().encode()):
+            raise PolicyViolation('AGY transport proof accepts only the exact offline reviewer stand-in')
+        socket_dir = Path(prepared.policy.native_identity.get(DIRECTORY, ''))
+        if (socket_dir.name != 'ipc' or not socket_dir.parent.name.startswith('aa2g-')
+                or socket_dir.parent.parent != Path('/tmp') or env.get(ADDRESS) != 'unix:path=' + str(socket_dir / 'bus')):
+            raise PolicyViolation('AGY transport proof accepts only its synthetic private service')
+        work = Path(case.access.candidate.source)
+        physical = digest([binding, 'native-observation-start'])
+        launch = agy_observation_launch(prepared, router=self.router, context=case.context, request_schema=case.schema,
+            access=case.access, cwd=work, schema=schema, cli_environment=env, logical_owner=digest(owner),
+            role=case.role, transport_attempt=physical)
+        await asyncio.to_thread(require_keyring, prepared.policy, env)
+        blocked = [self.project / name for name in ('.git', '.agents', 'README.md')]
+        command = await self.runner._prepare_provider_projection(launch.argv, work, env, prepared.policy,
+                                                                 forbidden=blocked)
+        command.insert(1, '--unshare-net')
+        started = {'state': 'started', 'binding': binding, 'kind': 'offline_agy_projection',
+                   'argv': digest(list(launch.argv)), 'physical_attempt': physical, 'kernel_command': digest(command)}
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self.store.checkpoint_get_db(db, self.run, key) != {'state': 'reserved', 'binding': current}:
+                raise PolicyViolation('AGY offline projection reservation already used or changed')
+            self.store._put(db, self.run, key, started)
+        process = await spawn_managed(command, work, env, self.store.root,
+                                      [Path(row.source) for row in prepared.policy.mounts])
+        try:
+            async with asyncio.timeout(12):
+                stdout, stderr = await process.communicate(
+                    self.router.transports['antigravity'].encode_prompt('AA2 offline projected AGY test'))
+        finally:
+            await self.runner.stop(process)
+        if (process.returncode or stderr or stdout != b'offline-agy-projection-checks\n'
+                or not process.cleanup_confirmed or process.record.exists() or self._binding(case)[2] != current):
+            raise PolicyViolation('AGY offline managed projection or cleanup was not observed')
+        result = {**started, 'state': 'completed', 'cleanup': 'cleaned', 'native_observed': False}
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if self.store.checkpoint_get_db(db, self.run, key) != started:
+                raise PolicyViolation('AGY offline projection reservation changed before observation')
+            self.store._put(db, self.run, key, result)
+        return result
 
     async def observe(self, case, binding):
         key, owner, current = self._binding(case)

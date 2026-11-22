@@ -244,8 +244,6 @@ class SandboxRunner:
 
     async def spawn_provider(self, argv, cwd, env, policy, capability, *, forbidden=(), transport_attempt=None):
         """Launch only with matching, fully observed native capability evidence."""
-        from .native_executable import ExecutableObservation
-        from .util import digest
         capability.require(policy)
         if policy.version == 2:
             capability.require_terminal_binding(policy, argv, transport_attempt)
@@ -257,18 +255,25 @@ class SandboxRunner:
             # to native terminal events. A caller's record (even a structurally
             # complete one) must not open a managed v2 launch or a resume.
             raise PolicyViolation('Native v2 terminal isolation has no trusted ordinary observer; no dispatch')
+        command = await self._prepare_provider_projection(argv, cwd, env, policy, forbidden=forbidden)
+        from .managed_process import spawn_managed
+        return await spawn_managed(command, cwd, env, self.root, [Path(row.source) for row in policy.mounts])
+
+    async def _prepare_provider_projection(self, argv, cwd, env, policy, *, forbidden=()):
+        """Check the selected image and construct arguments only; never start a process."""
+        from .native_executable import ExecutableObservation
+        from .util import digest
         if digest(env) != policy.cli_environment_hash:
             raise PolicyViolation('Provider transport environment changed after policy freeze')
         executable = await asyncio.to_thread(ExecutableObservation.read, argv[0])
         executable.require(policy.native_identity)
         command = await asyncio.to_thread(self.provider_command, argv, cwd, policy, forbidden=forbidden)
-        from .managed_process import spawn_managed
         if ExecutableObservation.read(argv[0]) != executable:
             raise PolicyViolation('Selected native executable changed during launch preparation')
         # This early refusal is an additional check, not proof that path-based
         # execution pins the image across subprocess launch. The ordinary gate
         # remains closed until the actual enforcement and native evidence agree.
-        return await spawn_managed(command, cwd, env, self.root, [Path(row.source) for row in policy.mounts])
+        return command
 
     def probe(self) -> tuple[bool, str]:
         if self.test_unconfined:
