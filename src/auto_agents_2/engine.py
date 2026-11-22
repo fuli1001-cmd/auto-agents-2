@@ -3942,6 +3942,10 @@ class WorkflowEngine:
         candidates = self.authoring.candidates
         key = "develop/task/" + task.id
         saved = self.store.get(rid, key, {})
+        from .candidate_initial_terminal import reenter as reenter_initial_repair
+        repaired_commit = reenter_initial_repair(self, rid, task, base, plan, context, saved)
+        if repaired_commit is not None:
+            return repaired_commit
         from .legacy_report_author import require_task_binding
         if require_task_binding(self, rid, saved):
             from .legacy_report_failure import finish as report_failure
@@ -3983,8 +3987,9 @@ class WorkflowEngine:
             if not reviewed['review']['approved']:
                 raise StateConflict('Initial resolver repair review rejected; exact task failure continuation is not yet connected')
             acceptance = retain_initial_acceptance(self, rid, owner, runtime, context, checked, reviewed)
-            commit_initial_repair(self, rid, owner, runtime, context, checked, reviewed, acceptance)
-            raise StateConflict('Initial resolver repair privately committed; exact task terminal continuation is not yet connected')
+            commit = commit_initial_repair(self, rid, owner, runtime, context, checked, reviewed, acceptance)
+            from .candidate_initial_terminal import success as finish_initial_repair
+            return finish_initial_repair(self, rid, task, owner, runtime, context, checked, reviewed, commit)
         if saved.get('candidate_environment_failure') and saved.get('phase') in {'rejected', 'reverify'}:
             if saved['phase'] != 'rejected':
                 from .candidate_generator_acceptance import accept as accept_inspection

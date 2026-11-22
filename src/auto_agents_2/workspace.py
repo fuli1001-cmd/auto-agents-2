@@ -785,13 +785,13 @@ class WorkspaceManager:
         from .candidate_initial_commit import require_own_close
         from .candidate_workspace import AcceptanceReceipt
 
-        require_own_close(candidates, ref, publication=publication, before_tree=before_tree, before_commit=before_commit)
         def persist(data):
             if publication is None:
                 candidates._save(ref, data)
             else:
                 publication(ref, data)
         data = candidates.record(ref)
+        require_own_close(candidates, ref, publication=publication, before_tree=before_tree, before_commit=before_commit)
         receipt = AcceptanceReceipt.model_validate(candidates.artifacts.json(acceptance))
         if (data.get("acceptance") != acceptance or receipt.candidate != ref.id or receipt.seal != ref.seal
                 or receipt.spec_hash != digest(data["spec"]) or data["status"] not in {"ACCEPTED", "COMMITTED", "INTEGRATED"}):

@@ -47,6 +47,8 @@ async def test_initial_repair_runs_the_actual_independent_readonly_review_once(t
             await workflow._task(rid, task, base, plan, context)
         assert called == [] and store.get(rid, key + '/input') is not None
         assert store.get(rid, key + '/launch') is None and store.get(rid, key + '/result') is None
+        assert store.get(rid, 'develop/task/T1') == saved
+        assert store.get(rid, owner + '/terminal-success') is None
     else:
         target = git(workflow.project, 'rev-parse', 'HEAD')
         real_commit = CandidateGit.commit
@@ -86,12 +88,27 @@ async def test_initial_repair_runs_the_actual_independent_readonly_review_once(t
             pytest.fail('An exact already-published private Git ref must be observed, not rerun')
 
         monkeypatch.setattr(CandidateGit, 'commit', forbid_git)
-        with pytest.raises(StateConflict, match='privately committed; exact task terminal continuation'):
-            await workflow._task(rid, task, base, plan, context)
-        assert store.get(rid, key + '/result') == result and store.task_origin_state(rid) == origin
+        assert await workflow._task(rid, task, base, plan, context) == recorded[0]
+        assert store.get(rid, key + '/result') == result
         assert candidates.record(ref) == {**data, 'status': 'COMMITTED', 'commit': recorded[0]}
+        accepted = store.get(rid, 'develop/task/T1')
+        checked = store.get(rid, owner + '/formal-checks/result')
+        assert accepted == {**saved, 'checks': checked['checks'], 'review': result['review'],
+                            'phase': 'accepted', 'commit': recorded[0]}
+        terminal = store.get(rid, owner + '/terminal-success')
+        assert terminal['updates']['develop/task/T1'] == accepted
+        assert store.get(rid, 'task_state/T1')['evidence'] == 'valid'
+        permit_key, cycle_key = (record['inputs'][name] for name in ('permit_key', 'cycle_key'))
+        permit, cycle = store.get(rid, permit_key), store.get(rid, cycle_key)
+        assert permit['phase'] == cycle['phase'] == 'completed'
+        assert permit['outcome']['tasks']['T1']['commit'] == recorded[0]
+        assert cycle['outcomes'] == permit['outcome']
+        assert store.get(rid, 'develop/review-evidence/T1')['phase'] == 'consumed'
+        assert store.task_origin_state(rid)['budgets']['T1']['round'] == origin['budgets']['T1']['round']
+        assert store.get(rid, 'automation/progress/T1')['last']
+        assert await workflow._task(rid, task, base, plan, context) == recorded[0]
+        assert store.get(rid, owner + '/terminal-success') == terminal
         assert git(workflow.project, 'rev-parse', 'HEAD') == target
-    assert store.get(rid, 'develop/task/T1') == saved
     assert bool(candidates.record(ref).get('acceptance')) is (not drift)
     assert candidates.record(failed_ref) == failed_candidate
     assert log.read_text().splitlines() == ['old', 'new']
