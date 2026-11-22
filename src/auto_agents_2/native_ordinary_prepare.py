@@ -1,6 +1,7 @@
 """Build a local ordinary v2 projection and private layer, never admission."""
 
 import json
+import os
 import tomllib
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -15,6 +16,7 @@ from .native_executable import ExecutableObservation
 from .native_ordinary_owner import ordinary_owner
 from .provider_permissions import ProviderInvocationPolicy, ProviderMount, canonical_path, validate_mounts
 from .resources import ResourceManager
+from .safe_files import directory_fd, regular_file
 from .skill_policy import SkillPolicyService
 from .skill_projection import prepare_projection, require_projection
 from .transports import AntigravityTransport, CodexTransport, native_input_bytes
@@ -51,6 +53,38 @@ def _fixture_binding(prepared):
                    [exe.path, exe.sha256, exe.identity], prepared.codex_layer, prepared.codex_fixture_schema])
 
 
+def _compact_fixture_private_denies(layer, policy, catalog):
+    # The outer config/catalog read-only mounts remain exact. Codex's native
+    # bubblewrap orders explicit deny masks parent-first; the directory hides
+    # both files and is already remounted read-only before a child mask runs.
+    # Emit the equivalent ancestor alone only for this exact private geometry.
+    filesystem = layer['permissions']['aa2-invocation']['filesystem']
+    private = catalog.parent
+    key = str(private)
+    parents = [row for row in policy.mounts if row.target == key]
+    if (catalog.name != 'bundled-model.json' or len(parents) != 1
+            or (parents[0].source, parents[0].permission, parents[0].purpose) != (key, 'write', 'native_private')
+            or filesystem.get(key) != 'deny'
+            or any(access != 'deny' and Path(path).is_relative_to(private)
+                   for path, access in filesystem.items())):
+        raise PolicyViolation('Codex fixture needs an exact fully denied native private directory')
+    files = {str(private / 'config.toml'), str(catalog)}
+    mounted = {row.target for row in policy.mounts
+               if row.purpose == 'native_settings' and row.permission == 'read' and row.source == row.target}
+    if not files <= mounted or any(filesystem.get(path) != 'deny' for path in files):
+        raise PolicyViolation('Codex fixture needs exact protected private settings and catalog mounts')
+    try:
+        with directory_fd(private) as parent:
+            for path in files:
+                with regular_file(parent, Path(path).name) as stream:
+                    if os.fstat(stream.fileno()).st_nlink != 1:
+                        raise ValueError('linked fixture input')
+    except (OSError, ValueError) as exc:
+        raise PolicyViolation('Codex fixture private inputs are missing, linked or changed') from exc
+    for path in files:
+        del filesystem[path]
+
+
 def codex_fixture_config(prepared):
     """Return only the projected, credential-free loopback test configuration."""
     if (type(prepared) is not LocalNativeCompilation or prepared.codex_layer is None
@@ -78,6 +112,7 @@ def codex_fixture_config(prepared):
             or layer.get('model_reasoning_effort', policy.effort) != policy.effort):
         raise PolicyViolation('Codex fixture requires its exact account-free loopback selection')
     catalog = canonical_path(policy.native_identity.get('fixture_catalog', ''))
+    _compact_fixture_private_denies(layer, policy, catalog)
     layer.update(model=policy.model, model_reasoning_effort=policy.effort, approval_policy='never',
                  model_catalog_json=str(catalog))
     # Native model metadata can require Code Mode and pick V2 even with the

@@ -319,6 +319,10 @@ def _exercise_protected_codex_fixture(source, runner, case_args, standard, execu
     output_dir.mkdir()
     config, schema_file, output = private / "config.toml", scratch / "schema.json", output_dir / "result.json"
     catalog = private / "bundled-model.json"
+    # A common string prefix is not a descendant directory.
+    sibling = scratch / "private-home-sibling" / "bundled-model.json"
+    sibling.parent.mkdir()
+    sibling.write_text("separate synthetic protected leaf")
     config.touch()
     catalog_body = json.dumps({"models": [{"slug": standard["policy"].model, "tool_mode": "code_mode_only",
                                           "apply_patch_tool_type": "freeform"}]})
@@ -338,7 +342,7 @@ def _exercise_protected_codex_fixture(source, runner, case_args, standard, execu
                             "fixture_catalog": str(catalog), "fixture_catalog_sha256": digest(catalog_body)},
         "mounts": [*p.mounts, mount(executable, "read", "runtime"), mount(host, "read", "runtime"),
                    mount(private, "write", "native_private"), mount(config, "read", "native_settings"),
-                   mount(catalog, "read", "native_settings"),
+                   mount(catalog, "read", "native_settings"), mount(sibling, "read", "native_settings"),
                    mount(output_dir, "write", "output"), mount(schema_file, "read", "material")]})
     selected = {**standard, "native_settings": native, "policy": p, "cli_environment": env}
     prepared = compile_local(*case_args, **selected)
@@ -349,8 +353,23 @@ def _exercise_protected_codex_fixture(source, runner, case_args, standard, execu
     assert expected["model_catalog_json"] == str(catalog)
     assert expected["features"]["code_mode_host"] == {"enabled": True, "disable_in_process_fallback": True}
     assert expected["features"]["multi_agent_v2"] == {"enabled": False, "disable_native_tools": True}
-    assert expected["permissions"]["aa2-invocation"]["filesystem"][str(work)] == (
-        "write" if p.role == "author" else "read")
+    fs = expected["permissions"]["aa2-invocation"]["filesystem"]
+    legacy_fs = prepared.codex_layer["permissions"]["aa2-invocation"]["filesystem"]
+    assert fs[str(work)] == ("write" if p.role == "author" else "read")
+    assert fs[str(private)] == fs[str(sibling)] == "deny"
+    assert set(legacy_fs) - set(fs) == {str(config), str(catalog)}
+    assert legacy_fs[str(config)] == legacy_fs[str(catalog)] == "deny"
+    # An intervening writable or readable grant invalidates equivalence;
+    # neither a substituted outer private mount nor a partial config may launch.
+    unexpected = private / "not-client-private"
+    unexpected.write_text("ambiguous protected fixture file")
+    for mounts in ([*p.mounts, mount(unexpected, "read", "material")],
+                   [row.model_copy(update={"purpose": "scratch"}) if row.target == str(private) else row
+                    for row in p.mounts]):
+        changed = compile_local(*case_args, **{**selected, "policy": p.model_copy(update={"mounts": mounts})})
+        with pytest.raises(AA2Error, match="fully denied native private directory"):
+            codex_fixture_config(changed)
+    unexpected.unlink()
     call = dict(cwd=work, schema=schema_file, output=output, cli_environment=env,
                 logical_owner=prepared.logical_owner, role=p.role, transport_attempt=prepared.transport_attempt)
     launch = codex_fixture_launch(prepared, **call)
@@ -359,7 +378,10 @@ def _exercise_protected_codex_fixture(source, runner, case_args, standard, execu
     assert launch.config_sha256 == digest(doc)
     outer = runner.provider_command(launch.argv, work, prepared.policy, forbidden=[source.project / "README.md"])
     assert tuple(outer[-len(launch.argv):]) == launch.argv
-    assert ["--ro-bind", str(config), str(config)] == outer[outer.index(str(config))-1:outer.index(str(config))+2]
+    for path in (config, catalog, sibling):
+        start = outer.index(str(path))
+        assert outer[start - 1:start + 2] == ["--ro-bind", str(path), str(path)]
+    assert json.loads(catalog.read_text())["models"][0]["slug"] == p.model
 
     session = str(uuid4())
     resume = codex_fixture_launch(prepared, **call, prior_thread=session, prior_binding=launch.binding)
@@ -387,6 +409,14 @@ def _exercise_protected_codex_fixture(source, runner, case_args, standard, execu
         with pytest.raises(AA2Error, match="projected configuration missing, malformed or changed"):
             codex_fixture_launch(prepared, **call)
     config.write_text(doc)
+    for path in (config, catalog):
+        backing = path.with_suffix(".temporary-backup")
+        path.rename(backing)
+        path.symlink_to(backing)
+        with pytest.raises(AA2Error, match="linked or changed|free of aliases"):
+            codex_fixture_launch(prepared, **call)
+        path.unlink()
+        backing.rename(path)
     schema_file.write_text("{}")
     with pytest.raises(AA2Error, match="output schema changed"):
         codex_fixture_launch(prepared, **call)
