@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from .agy_keyring import ADDRESS, MARKERS, require_keyring
 from .candidate_workspace import CandidateWorkspace
 from .errors import ConfigurationError, PolicyViolation
 from .models import strict_schema
@@ -217,8 +218,15 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     fields = {name: owner[name] for name in ('stage', 'run', 'operation', 'role', 'attempt', 'provider', 'kind')}
     fields.update(purpose=access.purpose, access_hash=owner['access'], authorization_ref=owner_hash)
 
+    dedicated_keyring = ADDRESS in cli_environment or bool(MARKERS.intersection(policy.native_identity))
+    if dedicated_keyring:
+        require_keyring(policy, cli_environment)
+
     def selection():
-        selected = router.effective(stage, owner['provider'])
+        # The dedicated route must never inspect, hash or copy the legacy OAuth
+        # file. Its exact settings are the controller's frozen private input.
+        selected = (router.config.resolve(stage, owner['provider']) if policy.kind == 'antigravity'
+                    else router.effective(stage, owner['provider']))
         return {name: selected[name] for name in ('provider', 'kind', 'level', 'model', 'effort', 'fingerprint')}, selected
 
     selected, effective = selection()
@@ -255,6 +263,8 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
             or ExecutableObservation.read(current_effective.get('binary')) != executable):
         raise PolicyViolation('Local native compilation owner, provider or executable changed before use')
     require_projection(candidates, value, workspace, cwd=cwd)
+    if dedicated_keyring:
+        require_keyring(value, cli_environment)
     prepared = LocalNativeCompilation(value, owner_hash, transport_attempt, executable, codex_layer, agy_arguments)
     # The protected fixture cannot silently omit selection overrides or replace
     # an inherited explicit Code Mode denial. This does not admit any launch.

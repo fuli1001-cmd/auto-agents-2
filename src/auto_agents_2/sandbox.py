@@ -249,6 +249,10 @@ class SandboxRunner:
         capability.require(policy)
         if policy.version == 2:
             capability.require_terminal_binding(policy, argv, transport_attempt)
+            if policy.kind == 'antigravity':
+                from .agy_keyring import require_keyring
+
+                await asyncio.to_thread(require_keyring, policy, env)
             # No approved ordinary issuer can yet resolve these artifact refs
             # to native terminal events. A caller's record (even a structurally
             # complete one) must not open a managed v2 launch or a resume.

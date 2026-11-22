@@ -162,7 +162,7 @@ async def test_v2_managed_launch_needs_trusted_terminal_private_evidence(tmp_pat
     receipt.evidence['private_inputs']['terminal'] = {'binding': row, 'artifacts': proof}
     # Exact artifacts are structural fixture data, not records from a native
     # observer. Never allow them to open the actual supervisor.
-    await check('no trusted ordinary observer')
+    await check('no trusted ordinary observer' if kind == 'codex' else 'dedicated keyring')
     await check('observations are absent', command=launch if resuming else [*launch, *resume])
     await check('observations are absent', attempt=physical + '-other')
     await check('exact private projection', attempt=None)

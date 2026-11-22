@@ -240,7 +240,10 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
         constraints_hash=digest(native),
         mounts=[ProviderMount(source=str(work), target=str(work),
                              permission="write" if role == "author" else "read", purpose="source")])
-    monkeypatch.setattr(router, "effective", offline_effective)
+    if kind == "antigravity":
+        monkeypatch.setattr(router.config, "resolve", offline_effective)
+    else:
+        monkeypatch.setattr(router, "effective", offline_effective)
     standard = {"policy": p, "cwd": work, "transport_attempt": "offline-physical-attempt", "fresh": True,
                 "access": access, "native_settings": native, "cli_environment": cli_environment,
                 "tool_environment": tool_environment}

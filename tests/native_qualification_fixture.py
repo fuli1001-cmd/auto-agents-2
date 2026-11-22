@@ -234,10 +234,12 @@ class OfflineQualification:
                       (work.parent / "public-git", work / ".git", "read", "public_git"),
                       (scratch, scratch, "write", "scratch"),
                       (runtime, runtime, "read", "runtime"), (libraries, libraries, "read", "system"))]
+        selected = (self.router.config.resolve(case.stage, self.kind) if self.kind == "antigravity"
+                    else self.router.effective(case.stage, self.kind))
         policy = make_policy(**{field: owner[field] for field in ("stage", "role", "run", "operation",
             "attempt", "provider", "kind")}, version=2, purpose=case.access.purpose, access_hash=owner["access"],
-            authorization_ref=digest(owner), model="synthetic-stand-in", effort="high", mounts=mounts,
-            runtime_links={"/lib": str(libraries), "/lib64": str(libraries)}, base_config=digest(["offline-fixture", self.kind, case.stage]),
+            authorization_ref=digest(owner), model=selected["model"], effort=selected["effort"], mounts=mounts,
+            runtime_links={"/lib": str(libraries), "/lib64": str(libraries)}, base_config=selected["fingerprint"],
             native_identity={"core": "deterministic-offline-fixture", "executable": executable.path,
                              "executable_sha256": executable.sha256},
             cli_environment_hash=digest(env), tool_environment_hash=digest(tools), constraints_hash=digest(settings))
