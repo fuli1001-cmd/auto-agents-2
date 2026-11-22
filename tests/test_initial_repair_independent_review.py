@@ -7,6 +7,7 @@ from test_initial_repair_environment_runtime import managed_runtime_fixture
 
 from auto_agents_2 import candidate_initial_review as review
 from auto_agents_2.faults import StateConflict
+from auto_agents_2.recovery import RecoveryNeeded
 from auto_agents_2.workspace import CandidateGit, git
 
 
@@ -111,4 +112,57 @@ async def test_initial_repair_runs_the_actual_independent_readonly_review_once(t
         assert git(workflow.project, 'rev-parse', 'HEAD') == target
     assert bool(candidates.record(ref).get('acceptance')) is (not drift)
     assert candidates.record(failed_ref) == failed_candidate
+    assert log.read_text().splitlines() == ['old', 'new']
+
+
+@pytest.mark.parametrize('mode', ['formal_failure', 'review_rejection'])
+async def test_initial_repair_unpassed_task_records_only_exact_terminal_failure(tmp_path, monkeypatch, mode):
+    workflow, rid, plan, base, failed_ref, failed_candidate, log, task, saved, owner, record, ref = (
+        await managed_runtime_fixture(tmp_path, monkeypatch, mode))
+    store, candidates = workflow.store, workflow.authoring.candidates
+    context = {'specification': {}}
+    origin = store.task_origin_state(rid)
+    approvals = []
+    current = workflow.agent.invoke
+
+    async def reject(stage, request, schema, work, run, operation, fresh=False, *, access=None):
+        if request.get('review_kind') == 'implementation':
+            assert access.mode == 'read_only' and access.candidate == ref
+            approvals.append(operation)
+            return schema.model_validate(authority_review(request, approved=False).model_dump())
+        return await current(stage, request, schema, work, run, operation, fresh, access=access)
+
+    monkeypatch.setattr(workflow.agent, 'invoke', reject)
+    with pytest.raises(RecoveryNeeded) as first:
+        await workflow._task(rid, task, base, plan, context)
+    checked = store.get(rid, owner + '/formal-checks/result')
+    assert checked['passed'] is (mode == 'review_rejection')
+    assert len(approvals) == (1 if mode == 'review_rejection' else 0)
+    assert first.value.failure.kind == ('review' if approvals else 'checks')
+    terminal = store.get(rid, owner + '/terminal-failure')
+    assert terminal['failure'] == first.value.failure.model_dump()
+    assert store.get(rid, owner + '/terminal-success') is None
+    rejected = store.get(rid, 'develop/task/T1')
+    assert terminal['updates']['develop/task/T1'] == rejected
+    assert rejected['phase'] == 'rejected' and not rejected.get('commit')
+    assert rejected['candidate'] == saved['candidate'] and rejected['checks'] == checked['checks']
+    permit_key, cycle_key = (record['inputs'][name] for name in ('permit_key', 'cycle_key'))
+    permit, cycle = store.get(rid, permit_key), store.get(rid, cycle_key)
+    assert permit['phase'] == cycle['phase'] == 'completed'
+    assert permit['outcome']['tasks']['T1']['status'] == 'failed' and cycle['outcomes'] == permit['outcome']
+    assert store.get(rid, 'develop/review-evidence/T1')['phase'] == 'consumed'
+    assert store.task_origin_state(rid)['budgets']['T1']['round'] == origin['budgets']['T1']['round']
+    assert not candidates.record(ref).get('acceptance') and not candidates.record(ref).get('commit_intent')
+    assert candidates.record(failed_ref) == failed_candidate
+
+    async def forbid(*args, **kwargs):
+        pytest.fail('An exact terminal failure is evidence, not authority to repeat the task or any command')
+
+    monkeypatch.setattr(workflow.agent, 'invoke', forbid)
+    monkeypatch.setattr(workflow.environments, '_command', forbid)
+    monkeypatch.setattr(workflow, '_run_checks', forbid)
+    with pytest.raises(RecoveryNeeded) as again:
+        await workflow._task(rid, task, base, plan, context)
+    assert again.value.failure == first.value.failure
+    assert store.get(rid, owner + '/terminal-failure') == terminal
     assert log.read_text().splitlines() == ['old', 'new']

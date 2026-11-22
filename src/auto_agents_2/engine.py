@@ -3977,15 +3977,16 @@ class WorkflowEngine:
             from .candidate_initial_commit import commit as commit_initial_repair
             from .candidate_initial_environment_runtime import acquire
             from .candidate_initial_review import observe as independent_review
+            from .candidate_initial_terminal import failure as finish_initial_failure
             sealed = await candidate_initial_task.prepare(self, rid, task, base, plan, saved, context)
             owner = self.store.get(rid, sealed['initial_resolution_repair'])
             _, runtime = await acquire(self, rid, owner)
             checked = await formal_checks(self, rid, owner, runtime)
             if not checked['passed']:
-                raise StateConflict('Initial resolver repair checks failed; exact task failure continuation is not yet connected')
+                raise RecoveryNeeded(finish_initial_failure(self, rid, task, owner, runtime, context, checked))
             reviewed = await independent_review(self, rid, owner, runtime, context, checked)
             if not reviewed['review']['approved']:
-                raise StateConflict('Initial resolver repair review rejected; exact task failure continuation is not yet connected')
+                raise RecoveryNeeded(finish_initial_failure(self, rid, task, owner, runtime, context, checked, reviewed))
             acceptance = retain_initial_acceptance(self, rid, owner, runtime, context, checked, reviewed)
             commit = commit_initial_repair(self, rid, owner, runtime, context, checked, reviewed, acceptance)
             from .candidate_initial_terminal import success as finish_initial_repair

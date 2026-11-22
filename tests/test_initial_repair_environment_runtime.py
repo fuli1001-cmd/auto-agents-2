@@ -83,8 +83,10 @@ async def managed_runtime_fixture(tmp_path, monkeypatch, case='success'):
 
     async def respond(stage, context, schema, *args, **kwargs):
         if stage == 'implement':
-            return ImplementationResult(summary='Distinct source authorized by the existing scoped repair',
-                changes=[Change(path='environment.yml', content='dependencies:\n  - python=3.11\n')])
+            changes = [Change(path='environment.yml', content='dependencies:\n  - python=3.11\n')]
+            if case == 'formal_failure':
+                changes.append(Change(path='calc.py', content='def add(a, b):\n    return 0\n'))
+            return ImplementationResult(summary='Distinct source authorized by the existing scoped repair', changes=changes)
         return schema.model_validate(authority_review(context, approved=True).model_dump())
 
     monkeypatch.setattr(workflow.agent, '_respond', respond)
