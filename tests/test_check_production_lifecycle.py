@@ -195,7 +195,7 @@ async def test_real_prepared_patch_rebinds_mapping_without_reopening_unrelated_i
 async def test_final_postreview_gate_keeps_originals_and_nochange_preserves_admission_source(tmp_path, monkeypatch, advance):
     from test_delivery import commit, fixture
 
-    from auto_agents_2.models import PlanResult
+    from auto_agents_2.models import parse_plan
     from auto_agents_2.review_evidence import consumer_key, review_consumer
     project, requirements = fixture(tmp_path)
     class FilesAgent(CodingAgent):
@@ -204,7 +204,7 @@ async def test_final_postreview_gate_keeps_originals_and_nochange_preserves_admi
         async def invoke(self, stage, context, schema, *args, **kwargs):
             result = await super().invoke(stage, context, schema, *args, **kwargs)
             if getattr(result, 'evidence_assessment', None):
-                plan = PlanResult.model_validate(context['plan'])
+                plan = parse_plan(context['plan'])
                 for row in result.evidence_assessment.check_production.bindings:
                     row.kind, row.attachment_formats = 'attachments', ['json']
                     if row.target == 'acceptance':
@@ -239,7 +239,7 @@ async def test_final_postreview_gate_keeps_originals_and_nochange_preserves_admi
     gate = workflow._require_candidate_evidence
     observed = []
     def final_gate(rid, *args, **kwargs):
-        if agent.final_returned and kwargs.get('phase') in {'final', 'reuse'}:
+        if agent.final_returned and kwargs.get('phase') in {'final', 'reintegration', 'reuse'}:
             owner = workflow.store.get(rid, consumer_key())
             assert owner['phase'] == 'pending'
             workflow.resources.collect_artifacts()
@@ -248,7 +248,7 @@ async def test_final_postreview_gate_keeps_originals_and_nochange_preserves_admi
     monkeypatch.setattr(workflow, '_require_candidate_evidence', final_gate)
     first = await workflow.start(str(requirements))
     assert first['data']['outcome'] == 'DELIVERED' and 'final' in observed
-    assert ('reintegration' in phases) == advance
+    assert ('reintegration' in phases) == ('reintegration' in observed) == advance
     receipt = workflow.store.get(first['id'], ACTIVE_KEY)
     agent.final_returned = False
     second = await workflow.start(str(requirements))

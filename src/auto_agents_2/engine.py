@@ -2550,6 +2550,11 @@ class WorkflowEngine:
     async def _verify_final(self, rid, work, plan, context, result, assessment, verification_only,
                             candidate, candidate_hash, environment, *, candidate_ref=None, review_operation="final-review",
                             defer_task_states=False, inspection_episode=None):
+        evidence_phase = "final"
+        if candidate_ref is not None and review_operation.startswith("reintegration-review/"):
+            purpose = self.authoring.candidates.record(candidate_ref)["spec"]["purpose"]
+            if purpose in {"delivery_recheck", "delivery_repair"}:
+                evidence_phase = "reintegration"
         verify_key = digest([candidate_hash, environment.fingerprint, plan.model_dump(), assessment,
                              self.store.get(rid, "prototype_approval", {}), context.get("provider_research", {}),
                              *([candidate_ref.model_dump()] if candidate_ref is not None else []),
@@ -2573,7 +2578,7 @@ class WorkflowEngine:
             self._final_progress(rid, plan, observation_round, frontend=result.frontend, complete_action=candidate_ref is None)
             raise RecoveryNeeded(check_failure(commands, evidence, step="final_checks", evidence_ref="verify/checks"))
         self._require_candidate_evidence(rid, commands, evidence, work, environment,
-                                         phase="final", expected_source=candidate_hash)
+                                         phase=evidence_phase, expected_source=candidate_hash)
         visuals = []
         if ProjectProfile.detect(work, self.config.load().project_profile).has_frontend and not result.frontend:
             raise Replan("clarify", "Implementation introduced a frontend without a prototype and browser verification contract")
@@ -2600,7 +2605,7 @@ class WorkflowEngine:
             self._replan_evidence(rid, "application-browser", browser_criteria(plan.preview.actions, visuals),
                                   source_hash=tree_hash(work))
         context["verification_observation"] = self._require_candidate_evidence(
-            rid, commands, evidence, work, environment, phase="final", expected_source=candidate_hash)
+            rid, commands, evidence, work, environment, phase=evidence_phase, expected_source=candidate_hash)
         context.update(self._task_design_context(rid, work))
         context["source_history"] = SourceHistory(self).collect_plan(rid, work, plan)
         context["preview_contracts"] = PreviewEvidence(self).contracts(rid, plan)
@@ -2634,7 +2639,7 @@ class WorkflowEngine:
                 or git(work, "diff", "--name-only", "HEAD")):
             raise StateConflict("Candidate changed during verification")
         self._require_candidate_evidence(rid, commands, evidence, work, environment,
-                                         phase="final", expected_source=candidate_hash)
+                                         phase=evidence_phase, expected_source=candidate_hash)
         if candidate_ref is not None:
             return {"review": review.model_dump(), "checks": [r.model_dump() for r in evidence],
                     "review_identity": review_key, "verification_identity": verify_key,
