@@ -247,6 +247,14 @@ validation-input seal still equals the author seal. Runtime placeholders,
 controller derivations, managed launch/cleanup and the terminal path remain
 separate work and are not authorized by this reservation.
 
+A normal candidate verifier distinguishes an actual pre-spawn report preparation
+refusal from an unknown or partial check batch. The outer verification and
+inner batch retain the same immutable no-start proof atomically. An exact
+continuation may reopen only that known check preparation, without editing its
+accepted command plan or advancing a round. A prior spawn attempt, partial
+results, cancellation, missing proof or different inputs remain blocked; no
+check results or acceptance evidence are invented.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

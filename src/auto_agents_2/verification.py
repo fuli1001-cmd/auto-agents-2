@@ -36,6 +36,7 @@ from .util import SECRET, contained, digest, scrub_text
 from .workspace import tree_hash
 
 verification_operation = ContextVar("verification_operation", default=None)
+_candidate_verification_attempt = ContextVar("candidate_verification_attempt", default=None)
 
 
 class VerificationRefreshNeeded(VerificationPreparationError):
@@ -54,6 +55,42 @@ MAX_REPORT_BYTES = 32 * 1024 * 1024
 def report_bytes(directory: Path) -> bytes:
     """Read the sandbox's report once, without privileged symlink traversal."""
     return read_regular(directory / "junit.xml", MAX_REPORT_BYTES)
+
+
+def _preparation_proof(store, db, rid, key, saved):
+    from .faults import StateConflict
+    pointer = saved.get("preparation")
+    proof = store.checkpoint_get_db(db, rid, key + "/preparation/" + pointer) if isinstance(pointer, str) else None
+    if (not isinstance(proof, dict) or digest(proof) != pointer or proof.get("version") != 1
+            or proof.get("operation") != key or proof.get("kind") != "report_preparation_not_started"):
+        raise StateConflict("Candidate verification lost its proven pre-spawn refusal; do not replay commands")
+    candidate, batch = proof["candidate"], proof["batch"]
+    batch_key = "verification/batches/" + key
+    if (candidate.get("status") != "started" or batch.get("phase") != "started" or batch.get("checks") != []
+            or saved != {**candidate, "status": "preparation_refused", "preparation": pointer}
+            or store.checkpoint_get_db(db, rid, batch_key)
+                != {**batch, "phase": "preparation_refused", "preparation": pointer}):
+        raise StateConflict("Candidate verification pre-spawn refusal changed; do not replay commands")
+    return pointer, proof
+
+
+def _publish_preparation_refusal(store, attempt, error):
+    from .faults import StateConflict
+    rid, key, candidate, batch = (attempt[name] for name in ("run", "key", "candidate", "batch"))
+    proof = {"version": 1, "operation": key, "kind": "report_preparation_not_started",
+             "candidate": candidate, "batch": batch, "reason": digest(str(error))}
+    pointer, batch_key = digest(proof), "verification/batches/" + key
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if (batch is None or batch.get("checks") != [] or attempt["spawn_attempted"]
+                or attempt["error"] is not error
+                or store.checkpoint_get_db(db, rid, key) != candidate
+                or store.checkpoint_get_db(db, rid, batch_key) != batch
+                or store.checkpoint_get_db(db, rid, key + "/preparation/" + pointer) is not None):
+            raise StateConflict("Verification changed before proven pre-spawn refusal publication")
+        store._put(db, rid, key + "/preparation/" + pointer, proof)
+        store._put(db, rid, key, {**candidate, "status": "preparation_refused", "preparation": pointer})
+        store._put(db, rid, batch_key, {**batch, "phase": "preparation_refused", "preparation": pointer})
 
 
 class VerificationService:
@@ -91,21 +128,44 @@ class VerificationService:
         key = "candidate-verification/" + digest([binding.model_dump(), verification_operation.get()])
         store = self.resources.store
         saved = store.get(ref.run, key)
-        if saved:
-            if saved.get("status") != "completed":
-                raise StateConflict("Candidate verification has no durable completion; do not replay commands")
+        if saved and saved.get("status") == "completed":
             candidates.verify_seal(ref, binding.seal)
             consumer = review_consumer.get()
             if consumer and not ReviewEvidence(store).retain(ref.run, consumer, saved["checks"]):
                 raise VerificationRefreshNeeded(saved["checks"], "retired_diagnostics")
             return [CheckResult.model_validate(row) for row in saved["checks"]]
-        store.checkpoint(ref.run, key, {"version": 1, "status": "started", "binding": binding.model_dump()})
+        started = {"version": 1, "status": "started", "binding": binding.model_dump()}
+        retry = None
+        if saved:
+            if saved.get("status") != "preparation_refused" or saved.get("binding") != started["binding"]:
+                raise StateConflict("Candidate verification has no durable completion; do not replay commands")
+            with store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if store.checkpoint_get_db(db, ref.run, key) != saved:
+                    raise StateConflict("Verification preparation reservation changed")
+                pointer, proof = _preparation_proof(store, db, ref.run, key, saved)
+                started["previous_preparation"] = pointer
+                retry = {**proof["batch"], "phase": "preparation_refused", "preparation": pointer}
+                store._put(db, ref.run, key, started)
+        else:
+            store.checkpoint(ref.run, key, started)
         token = verification_operation.set(key)
+        attempt = {"run": ref.run, "key": key, "candidate": started, "retry": retry,
+                   "batch": None, "spawn_attempted": False, "error": None}
+        attempt_token = _candidate_verification_attempt.set(attempt)
         try:
             with execution_scope(binding, candidates):
                 results = await self.run([Command.model_validate(row) for row in binding.commands],
                                          Path(ref.source), environment)
+        except VerificationPreparationError as error:
+            if attempt["batch"] is not None and not attempt["spawn_attempted"] and attempt["error"] is error:
+                candidates.verify_seal(ref, binding.seal)
+                if candidates.execution_inputs(binding.candidate, binding.mounts) != binding.input_identities:
+                    raise StateConflict("Dependency inputs changed before the preparation refusal")
+                _publish_preparation_refusal(store, attempt, error)
+            raise
         finally:
+            _candidate_verification_attempt.reset(attempt_token)
             verification_operation.reset(token)
         # A success-shaped legacy CheckResult cannot hide an ignored file/mode
         # drift: complete collector identity is checked again before publication.
@@ -129,7 +189,12 @@ class VerificationService:
         operation = verification_operation.get()
         batch_key = "verification/batches/" + operation if operation and run else None
         batch = store.get(run["id"], batch_key) if batch_key else None
-        if batch:
+        attempt = _candidate_verification_attempt.get()
+        if attempt is not None and (not run or attempt["run"] != run["id"] or attempt["key"] != operation):
+            from .faults import StateConflict
+            raise StateConflict("Verification preparation borrowed another candidate reservation")
+        restart = attempt is not None and attempt["retry"] is not None
+        if batch and not restart:
             from .faults import StateConflict
             if batch["source_hash"] != baseline:
                 raise StateConflict("Verification source changed; preserve its reserved observation")
@@ -149,7 +214,21 @@ class VerificationService:
             batch = {"phase": "started", "source_hash": baseline,
                      "environment_hash": environment.fingerprint if environment else "host",
                      "commands": [c.model_dump() for c in commands], "checks": []}
-            store.checkpoint(run["id"], batch_key, batch)
+            if restart:
+                from .faults import StateConflict
+                with store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    previous = attempt["retry"]
+                    if ({**batch, "phase": "preparation_refused",
+                            "preparation": previous["preparation"]} != previous
+                            or store.checkpoint_get_db(db, run["id"], batch_key) != previous
+                            or store.checkpoint_get_db(db, run["id"], operation) != attempt["candidate"]):
+                        raise StateConflict("Retry changed its original pre-spawn inputs")
+                    store._put(db, run["id"], batch_key, batch)
+            else:
+                store.checkpoint(run["id"], batch_key, batch)
+            if attempt is not None:
+                attempt["batch"] = batch
         activity = Activity(store, run["id"] if run else None, f"执行检查（{workspace.name}）", total=len(commands))
         failed_outputs, unsafe_source = set(), False
         try:
@@ -243,11 +322,17 @@ class VerificationService:
             if not Path(argv[0]).is_file():
                 raise PolicyViolation("Verification interpreter is missing from the selected environment")
         runner = test_runner(command.argv, cwd)
-        if executable == "npm" and command.expected_tests and not runner:
-            raise VerificationPreparationError(
-                "Unsupported npm test script for report collection; use a simple Vitest/Playwright script or direct runner command")
-        report_file = scratch / "junit.xml"
-        argv, report_env = report_command(argv, runner, report_file, cwd=cwd)
+        try:
+            if executable == "npm" and command.expected_tests and not runner:
+                raise VerificationPreparationError(
+                    "Unsupported npm test script for report collection; use a simple Vitest/Playwright script or direct runner command")
+            report_file = scratch / "junit.xml"
+            argv, report_env = report_command(argv, runner, report_file, cwd=cwd)
+        except VerificationPreparationError as error:
+            attempt = _candidate_verification_attempt.get()
+            if attempt is not None and type(error) is VerificationPreparationError and not attempt["spawn_attempted"]:
+                attempt["error"] = error
+            raise
         env.update(report_env)
         generated = scratch / "generated"
         overlays = []
@@ -286,6 +371,9 @@ class VerificationService:
                 before_check(CandidateWorkspace(self.resources.store, self.resources), current_execution())
             from .delivery_design_reentry import require_task_inspection_dispatch
             require_task_inspection_dispatch()
+            attempt = _candidate_verification_attempt.get()
+            if attempt is not None:
+                attempt["spawn_attempted"] = True
             process = await self.sandbox.spawn(argv, cwd, env, outputs,
                 [workspace, environment.prefix, *self.sandbox.execution_reads(workspace)] if environment else [workspace], overlays=overlays)
         except BaseException:

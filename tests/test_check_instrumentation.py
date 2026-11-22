@@ -145,25 +145,40 @@ def test_unsafe_or_conflicting_instrumentation_stops_before_execution(tmp_path, 
         report_command(["npm", "test", "--", *args], "vitest", tmp_path / "junit.xml", cwd=tmp_path)
 
 
-async def test_preparation_error_preserves_applied_task_and_round_for_retry(tmp_path):
+async def test_preparation_error_preserves_applied_task_and_round_for_retry(tmp_path, monkeypatch):
+    from auto_agents_2 import verification
     from auto_agents_2.recovery import RecoveryNeeded
+
     agent = CodingAgent()
     workflow = engine(tmp_path, agent)
     rid = workflow.store.admit("addition", {})["id"]
     seed_original(workflow, rid)
     proposal = plan()
-    proposal.tasks[0].checks[0].argv.extend(["-p", "no:junitxml"])
+    approved_plan = proposal.model_dump()
+    workflow.store.checkpoint(rid, "plan", approved_plan)
     base = workflow.workspaces.committed_baseline(rid, "main")
-    with pytest.raises(RecoveryNeeded) as raised:
-        await workflow._task(rid, proposal.tasks[0], base, proposal, {"specification": {}})
+
+    def plugin_unavailable(argv, runner, report, **options):
+        # Exercise the real plugin rejection at preparation, without silently
+        # editing the accepted plan between failure and resume.
+        return report_command([*argv, "-p", "no:junitxml"], runner, report, **options)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(verification, "report_command", plugin_unavailable)
+        with pytest.raises(RecoveryNeeded) as raised:
+            await workflow._task(rid, proposal.tasks[0], base, proposal, {"specification": {}})
     assert raised.value.failure.component == "verification_preparation"
     assert "JUnit plugin" in raised.value.failure.evidence["error"]
-    assert workflow.store.get(rid, "develop/task/T1")["phase"] == "applied"
+    retained = workflow.store.get(rid, "develop/task/T1")
+    assert retained["phase"] == "execution_ready" and not retained.get("checks") and not retained.get("commit")
     assert workflow.store.get(rid, "rounds/T1")["round"] == 1
     assert workflow.store.get(rid, "replanning/pending") is None
     assert not list((workflow.store.root / "processes").glob("*.json"))
-    proposal.tasks[0].checks[0].argv = proposal.tasks[0].checks[0].argv[:-2]
     await workflow._task(rid, proposal.tasks[0], base, proposal, {"specification": {}})
+    passed = workflow.store.get(rid, "develop/task/T1")
+    assert passed["candidate"] == retained["candidate"] and passed["commit"]
+    assert all(row["exit_code"] == 0 and row["tests"] > 0 for row in passed["checks"])
+    assert workflow.store.get(rid, "plan") == proposal.model_dump() == approved_plan
     assert sum(stage == "implement" for stage, _ in agent.calls) == 1
     assert workflow.store.get(rid, "rounds/T1")["round"] == 1
 
@@ -194,3 +209,43 @@ def test_repeated_parametrized_titles_have_conservative_group_identity(statuses)
     assert reordered.ids == cases.ids
     changed = read_junit(b"<testsuite tests='1'><testcase classname='suite' name='same'/></testsuite>")
     assert not set(changed.ids).intersection(cases.ids)
+
+
+async def test_preparation_failure_after_a_real_check_does_not_reopen_batch(tmp_path, monkeypatch):
+    from auto_agents_2 import verification
+    from auto_agents_2.faults import StateConflict
+    from auto_agents_2.recovery import RecoveryNeeded
+
+    agent = CodingAgent()
+    workflow = engine(tmp_path, agent)
+    rid = workflow.store.admit("addition", {})["id"]
+    seed_original(workflow, rid)
+    proposal = plan()
+    original = proposal.tasks[0].checks[0]
+    proposal.tasks[0].checks.append(original.model_copy(update={"argv": [*original.argv, "-k", "add"]}))
+    workflow.store.checkpoint(rid, "plan", proposal.model_dump())
+    base = workflow.workspaces.committed_baseline(rid, "main")
+    checks = []
+    spawn = workflow.sandbox.spawn
+
+    async def observe_spawn(argv, *args, **kwargs):
+        if "pytest" in argv:
+            checks.append(argv)
+        return await spawn(argv, *args, **kwargs)
+
+    def fail_only_second(argv, runner, report, **options):
+        if "-k" in argv:
+            return report_command([*argv, "-p", "no:junitxml"], runner, report, **options)
+        return report_command(argv, runner, report, **options)
+
+    monkeypatch.setattr(workflow.sandbox, "spawn", observe_spawn)
+    with monkeypatch.context() as failure:
+        failure.setattr(verification, "report_command", fail_only_second)
+        with pytest.raises(RecoveryNeeded) as raised:
+            await workflow._task(rid, proposal.tasks[0], base, proposal, {"specification": {}})
+    assert raised.value.failure.component == "verification_preparation"
+    assert len(checks) == 1 and "-k" not in checks[0]
+    with pytest.raises(StateConflict, match="no durable completion"):
+        await workflow._task(rid, proposal.tasks[0], base, proposal, {"specification": {}})
+    assert len(checks) == 1 and sum(stage == "implement" for stage, _ in agent.calls) == 1
+    assert workflow.store.get(rid, "rounds/T1")["round"] == 1
