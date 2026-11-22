@@ -114,8 +114,10 @@ async def test_initial_repair_runtime_observes_ordinary_managed_launch_and_clean
             assert result['failure'] == failure.value.command_completion
             assert result['failure']['returncode'] == 1
         else:
-            result_ref, environment = await runtime.acquire(workflow, rid, record)
+            with pytest.raises(StateConflict, match='runtime is ready; exact formal task continuation'):
+                await workflow._task(rid, task, base, plan, {'specification': {}})
             result = store.get(rid, start + '/result')
+            result_ref, environment = await runtime.acquire(workflow, rid, record)
             assert result_ref == ref and result['status'] == 'completed'
             assert result['result'] == store.get(rid, 'candidate-environment/' + ref.id)
             assert workflow.artifacts.json(environment.resolution)['environment_hash'] == environment.fingerprint

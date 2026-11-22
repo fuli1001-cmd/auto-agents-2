@@ -5,6 +5,7 @@ import pytest
 from authority_review_fixtures import authority_review
 from test_candidate_initial_repair import dispatched
 
+from auto_agents_2 import candidate_initial_environment_runtime as runtime
 from auto_agents_2.candidate_workspace import CandidateRef
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import Change, ImplementationResult
@@ -42,6 +43,14 @@ async def test_initial_repair_uses_ordinary_entry_and_exact_task_consumer(tmp_pa
 
     monkeypatch.setattr(workflow.environments, '_command', no_command)
     monkeypatch.setattr(workflow, '_candidate_environment', no_command)
+
+    async def stop_at_runtime(engine, run, owner):
+        assert engine is workflow and run == rid
+        exact = store.get(rid, task_key)
+        assert exact['phase'] == 'sealed' and owner['consumer']['initial_resolution_repair'] == exact['initial_resolution_repair']
+        raise StateConflict('Stop before the formal task continuation fixture boundary')
+
+    monkeypatch.setattr(runtime, 'acquire', stop_at_runtime)
     if cut:
         put = store._put
 

@@ -3963,8 +3963,11 @@ class WorkflowEngine:
                 raise RecoveryNeeded(retained_failure)
         from . import candidate_initial_task
         if candidate_initial_task.eligible(saved):
-            await candidate_initial_task.prepare(self, rid, task, base, plan, saved, context)
-            raise StateConflict('Initial resolver repair formally sealed; exact formal task continuation is not yet connected')
+            from .candidate_initial_environment_runtime import acquire
+            sealed = await candidate_initial_task.prepare(self, rid, task, base, plan, saved, context)
+            owner = self.store.get(rid, sealed['initial_resolution_repair'])
+            await acquire(self, rid, owner)
+            raise StateConflict('Initial resolver repair runtime is ready; exact formal task continuation is not yet connected')
         if saved.get('candidate_environment_failure') and saved.get('phase') in {'rejected', 'reverify'}:
             if saved['phase'] != 'rejected':
                 from .candidate_generator_acceptance import accept as accept_inspection

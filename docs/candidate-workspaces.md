@@ -264,6 +264,9 @@ is not dispatched again. An intact completion can be read without re-running
 the environment or author. Node/frontend, runtime mount, and source derivation
 cases still require their own exact handoff. The ordinary task's whole formal
 verification and terminal continuation are not enabled by this role.
+The ordinary task entry now calls this exact runtime role after the sealed
+consumer handoff, not a generic retry. Completed runtime is read without
+dispatch; the formal task still stops before verification and acceptance.
 
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
