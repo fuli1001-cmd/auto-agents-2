@@ -166,3 +166,52 @@ async def test_initial_repair_unpassed_task_records_only_exact_terminal_failure(
     assert again.value.failure == first.value.failure
     assert store.get(rid, owner + '/terminal-failure') == terminal
     assert log.read_text().splitlines() == ['old', 'new']
+
+
+async def test_initial_repair_scheduler_reconciles_actual_git_integration_before_done(tmp_path, monkeypatch):
+    """The existing develop loop must consume, not repeat, an accepted repair."""
+    import asyncio
+
+    from auto_agents_2.engine import WorkflowEngine
+
+    workflow, rid, plan, base, failed_ref, failed_candidate, log, task, saved, owner, record, ref = (
+        await managed_runtime_fixture(tmp_path, monkeypatch))
+    store = workflow.store
+    integration = workflow.workspaces.allocate(rid, 'integration', base)
+    original_integrate = workflow.workspaces.integrate
+    cuts = []
+
+    def cut_after_git(target, commit):
+        assert target == integration and git(target, 'rev-parse', 'HEAD') == base
+        original_integrate(target, commit)
+        assert workflow.workspaces.is_ancestor(commit, git(target, 'rev-parse', 'HEAD'))
+        cuts.append(commit)
+        raise asyncio.CancelledError('Synthetic interruption after actual accepted Git merge, before done')
+
+    with monkeypatch.context() as cut:
+        cut.setattr(workflow.workspaces, 'integrate', cut_after_git)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow._develop(rid, integration, plan, {'specification': {}})
+
+    terminal = store.get(rid, owner + '/terminal-success')
+    task_slot = 'develop/task/' + task.id
+    assert terminal['updates'][task_slot] == store.get(rid, task_slot)
+    assert cuts == [store.get(rid, task_slot)['commit']] and not store.get(rid, 'develop/done')
+    integrated = git(integration, 'rev-parse', 'HEAD')
+    assert integrated != base and log.read_text().splitlines() == ['old', 'new']
+
+    async def no_worker(*args, **kwargs):
+        pytest.fail('Restart must use the already accepted source, never another provider or managed child')
+
+    restart = WorkflowEngine(workflow.project, agent=workflow.agent, sandbox=workflow.sandbox)
+    monkeypatch.setattr(restart.agent, 'invoke', no_worker)
+    monkeypatch.setattr(restart.environments, '_command', no_worker)
+    monkeypatch.setattr(restart, '_run_checks', no_worker)
+    await restart._develop(rid, integration, plan, {'specification': {}})
+
+    assert store.get(rid, 'develop/done') == [task.id]
+    assert git(integration, 'rev-parse', 'HEAD') == integrated
+    assert git(integration, 'status', '--porcelain') == ''
+    assert store.get(rid, owner + '/terminal-success') == terminal
+    assert restart.authoring.candidates.record(failed_ref) == failed_candidate
+    assert log.read_text().splitlines() == ['old', 'new']
