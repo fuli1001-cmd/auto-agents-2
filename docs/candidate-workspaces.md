@@ -268,6 +268,14 @@ The ordinary task entry now calls this exact runtime role after the sealed
 consumer handoff, not a generic retry. Completed runtime is read without
 dispatch; the formal task still stops before verification and acceptance.
 
+The standalone formal-check producer now consumes that exact completed runtime
+and frozen command list through the ordinary verifier. It retains genuine
+managed command launch/cleanup receipts, standard check reports, and both
+ordinary verifier producers; a source, runtime or owner drift at the last
+managed spawn boundary cannot dispatch. An intact result is read without
+repeating checks. This component does not yet open routine review, integration,
+acceptance or the terminal continuation on the ordinary task route.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

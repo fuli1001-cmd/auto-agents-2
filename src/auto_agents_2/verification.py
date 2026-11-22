@@ -374,8 +374,12 @@ class VerificationService:
             attempt = _candidate_verification_attempt.get()
             if attempt is not None:
                 attempt["spawn_attempted"] = True
+            from .candidate_initial_checks import before_command as initial_check_launch
+            launch = initial_check_launch(self, command, argv, cwd)
+            managed_options = {'_incident_launch': launch} if launch is not None else {}
             process = await self.sandbox.spawn(argv, cwd, env, outputs,
-                [workspace, environment.prefix, *self.sandbox.execution_reads(workspace)] if environment else [workspace], overlays=overlays)
+                [workspace, environment.prefix, *self.sandbox.execution_reads(workspace)] if environment else [workspace],
+                overlays=overlays, **managed_options)
         except BaseException:
             await finalize_async(*(log.close for log in logs), original=sys.exception())
             raise
@@ -403,6 +407,8 @@ class VerificationService:
                 outcomes.extend(await asyncio.gather(*readers, return_exceptions=True))
             await finalize_async(lambda: self.sandbox.stop(process), stop_readers,
                                  *(log.close for log in logs), original=sys.exception())
+            if launch is not None:
+                launch.observe(process)
         if not timed_out:
             for outcome in outcomes:
                 if isinstance(outcome, BaseException):

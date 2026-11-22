@@ -56,9 +56,11 @@ def scoped_source_manifest(root):
 @contextmanager
 def execution_scope(binding, candidates):
     from .candidate_environment_prerequisite import require_readiness_binding
+    from .candidate_initial_checks import require_binding as require_initial_checks
     from .candidate_initial_environment_runtime import require_binding as require_initial_runtime
     require_readiness_binding(candidates, binding)
     require_initial_runtime(binding)
+    require_initial_checks(binding)
     data = candidates.execution_state(binding.candidate)
     token = _execution_scope.set(binding)
     try:

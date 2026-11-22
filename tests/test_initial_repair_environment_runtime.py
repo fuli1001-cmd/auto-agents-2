@@ -23,6 +23,11 @@ if args[:2] == ["-m", "pip"]:
         print("fixture==1.0")
     elif args[2:] != ["check"]:
         sys.exit(2)
+elif args[:2] == ["-m", "pytest"]:
+    import runpy
+    sys.argv = ["pytest", *args[2:]]
+    sys.path.insert(0, str(Path.cwd()))
+    runpy.run_module("pytest", run_name="__main__")
 elif args[:2] == ["-c", "import sys; print(sys.prefix)"]:
     print(prefix)
 elif args[:2] == ["-I", "-c"]:
@@ -57,8 +62,7 @@ else:
 """
 
 
-@pytest.mark.parametrize('case', ['success', 'known_failure', 'prespawn_budget'])
-async def test_initial_repair_runtime_observes_ordinary_managed_launch_and_cleanup(tmp_path, monkeypatch, case):
+async def managed_runtime_fixture(tmp_path, monkeypatch, case='success'):
     log = tmp_path / 'fixture-conda-calls'
     original = fixture.prepared
 
@@ -88,6 +92,14 @@ async def test_initial_repair_runtime_observes_ordinary_managed_launch_and_clean
     key = saved['initial_resolution_repair']
     record = store.get(rid, key)
     ref = CandidateRef.model_validate(saved['candidate'])
+    return workflow, rid, plan, base, failed_ref, failed_candidate, log, task, saved, key, record, ref
+
+
+@pytest.mark.parametrize('case', ['success', 'known_failure', 'prespawn_budget'])
+async def test_initial_repair_runtime_observes_ordinary_managed_launch_and_cleanup(tmp_path, monkeypatch, case):
+    workflow, rid, plan, base, failed_ref, failed_candidate, log, task, saved, key, record, ref = (
+        await managed_runtime_fixture(tmp_path, monkeypatch, case))
+    store, candidates = workflow.store, workflow.authoring.candidates
     start = key + '/environment-runtime'
     if case == 'prespawn_budget':
         original_command = workflow.sandbox.command

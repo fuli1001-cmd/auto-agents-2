@@ -16,6 +16,8 @@ _scope = ContextVar('initial_repair_environment_runtime', default=None)
 
 
 class _Frame:
+    stop_after_failed = True
+
     def __init__(self, engine, rid, record, frozen):
         self.engine, self.rid, self.record, self.frozen = engine, rid, record, frozen
         self.store = engine.store
@@ -50,15 +52,21 @@ class _Frame:
             db.execute('BEGIN')
             self.require_active(db, started=False)
 
+    def in_scope(self):
+        return _scope.get() is self
+
     def commands(self, db):
-        records = dict(self.store.checkpoint_rows_db(db, self.rid, prefix=self.command_prefix))
+        return self.checked_commands(db, self.command_prefix, self.reserved)
+
+    def checked_commands(self, db, command_prefix, reservation):
+        records = dict(self.store.checkpoint_rows_db(db, self.rid, prefix=command_prefix))
         pairs = []
         for serial in range(1, len(records) // 2 + 1):
-            key = self.command_prefix + f'{serial:06d}'
+            key = command_prefix + f'{serial:06d}'
             started = records.get(key, {})
             finished = records.get(key + '/cleanup', {})
             if (started.get('version') != 1 or started.get('sequence') != serial
-                    or started.get('operation') != digest(self.reserved) or finished.get('version') != 1
+                    or started.get('operation') != digest(reservation) or finished.get('version') != 1
                     or finished.get('status') != 'cleaned' or finished.get('start') != digest(started)
                     or finished.get('process') != started.get('process') or type(finished.get('exit_code')) is not int):
                 raise StateConflict('Initial repair environment has an unknown managed command; do not replay it')
@@ -93,6 +101,27 @@ class _Frame:
                 or not self.engine.environments.valid(prefix, environment.fingerprint) or not has_installation_record(prefix)
                 or self.engine.artifacts.json(environment.resolution).get('environment_hash') != environment.fingerprint):
             raise StateConflict('Initial repair managed environment lost its actual owned material/resolution')
+
+    def require_completed(self, db, environment=None):
+        start = self.store.checkpoint_get_db(db, self.rid, self.key)
+        existing = self.store.checkpoint_get_db(db, self.rid, self.result_key)
+        if start != self.reserved or not existing or existing.get('status') != 'completed':
+            raise StateConflict('Initial repair managed environment is incomplete or failed; do not replay it')
+        rows = self.commands(db)
+        receipt = self.store.checkpoint_get_db(db, self.rid, self.env_key)
+        if (not receipt or not rows or any(row['completion']['exit_code'] for _, row in rows)
+                or existing != {'version': 1, 'status': 'completed', 'start': digest(self.reserved),
+                                'result': receipt, 'commands': digest(rows)}):
+            raise StateConflict('Completed initial repair environment lost its exact result or command trace')
+        if environment is None:
+            environment = self.environment_from(receipt)
+        self.require_environment(environment, receipt)
+        return existing
+
+    @staticmethod
+    def environment_from(receipt):
+        raw = receipt['environment']
+        return Environment(Path(raw['prefix']), raw['fingerprint'], raw['resolution'], raw['candidate_source'])
 
     def known_failure(self, error):
         completion = getattr(error, 'command_completion', None)
@@ -135,27 +164,29 @@ def require_binding(binding):
 
 
 class _Launch:
-    def __init__(self, frame, binding, argv, workspace):
+    def __init__(self, frame, binding, argv, workspace, *, subject=None):
         self.frame, self.binding = frame, binding
-        self.argv, self.workspace = digest(list(argv)), str(workspace)
+        self.argv, self.workspace, self.subject = digest(list(argv)), str(workspace), subject
         self.key = self.start = None
 
     def claim(self, command, cwd, env, process):
         frame, store, rid = self.frame, self.frame.store, self.frame.rid
-        if (self.key is not None or _scope.get() is not frame or current_execution() != self.binding
+        if (self.key is not None or not frame.in_scope() or current_execution() != self.binding
                 or str(cwd) != self.workspace or process.parent != store.root / 'processes'):
             raise StateConflict('Initial repair managed environment launch changed its exact scope')
         with store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             frame.require_active(db)
             previous = frame.commands(db)
-            if previous and previous[-1][1]['completion']['exit_code'] != 0:
+            if frame.stop_after_failed and previous and previous[-1][1]['completion']['exit_code'] != 0:
                 raise StateConflict('Initial repair environment cannot launch after a failed command')
             seq = len(previous) + 1
             key = frame.command_prefix + f'{seq:06d}'
             start = {'version': 1, 'sequence': seq, 'operation': digest(frame.reserved),
                 'binding': digest(self.binding.model_dump()), 'argv': self.argv, 'compiled': digest(list(command)),
                 'cwd': self.workspace, 'process': str(process)}
+            if self.subject is not None:
+                start['subject'] = self.subject
             if store.checkpoint_get_db(db, rid, key) is not None:
                 raise StateConflict('Initial repair environment launch is already reserved')
             store._put(db, rid, key, start)
@@ -203,18 +234,8 @@ async def acquire(engine, rid, record):
         start = store.checkpoint_get_db(db, rid, frame.key)
         existing = store.checkpoint_get_db(db, rid, frame.result_key)
         if start is not None or existing is not None:
-            if start != frame.reserved or not existing or existing.get('status') != 'completed':
-                raise StateConflict('Initial repair managed environment is incomplete or failed; do not replay it')
-            rows = frame.commands(db)
-            receipt = store.checkpoint_get_db(db, rid, frame.env_key)
-            if (not rows or any(row['completion']['exit_code'] for _, row in rows)
-                    or existing != {'version': 1, 'status': 'completed', 'start': digest(frame.reserved),
-                                    'result': receipt, 'commands': digest(rows)}):
-                raise StateConflict('Completed initial repair environment lost its exact result or command trace')
-            raw = receipt['environment']
-            observed = Environment(Path(raw['prefix']), raw['fingerprint'], raw['resolution'], raw['candidate_source'])
-            frame.require_environment(observed, receipt)
-            return frame.ref, observed
+            completed = frame.require_completed(db)
+            return frame.ref, frame.environment_from(completed['result'])
         if (store.checkpoint_get_db(db, rid, frame.env_key) is not None or _scope.get() is not None
                 or store.checkpoint_rows_db(db, rid, prefix=frame.command_prefix)):
             raise StateConflict('Initial repair environment has an unowned or nested preparation')
