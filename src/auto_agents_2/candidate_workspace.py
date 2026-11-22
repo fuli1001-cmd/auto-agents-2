@@ -1016,11 +1016,15 @@ class CandidateWorkspace:
 
     def precheck_observation(self, ref):
         """Read the actual source contract without publishing a receipt or gate."""
-        from .stage_responsibilities import validate_stage_writes
-        from .workspace import path_allowed, protected_change_path
         data = self.record(ref)
         if data["status"] not in {"AUTHOR_SEALED", "INITIALIZED", "PRECHECKED"}:
             raise StateConflict("Precheck requires an author seal")
+        return self._precheck_observation(ref, data)
+
+    def _precheck_observation(self, ref, data):
+        """Read scope/mode/protection from a caller-validated exact phase image."""
+        from .stage_responsibilities import validate_stage_writes
+        from .workspace import path_allowed, protected_change_path
         if data.get("initialization_observation"):
             self.require_initialization_observation(ref, data)
         seal = self.verify_seal(ref, ref.seal)

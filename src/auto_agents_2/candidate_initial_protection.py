@@ -7,7 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from . import candidate_initial_repair as repair
-from .authoring import protection_request
+from .authoring import protection_context, protection_request
 from .candidate_workspace import CandidateRef, WorkspaceAccess, source_identity_scope
 from .diagnostics import references
 from .faults import StateConflict
@@ -59,12 +59,16 @@ def _require_input(engine, db, rid, record, expected, value):
     ref = CandidateRef.model_validate(value['candidate'])
     access = WorkspaceAccess(mode='read_only', purpose='protection_review', candidate=ref, input_seal=ref.seal)
     history = value['history']
-    data, _, request = protection_request(candidates, ref,
-        {**record['consumer']['request'], 'source_history': history['record']})
+    from .candidate_initial_execution import candidate_image as execution_image
+    data = candidates.record(ref)
+    before = precheck['after']
+    protected = candidate_image(candidates, db, rid, record, before)
+    request = protection_context(ref, {**record['consumer']['request'], 'source_history': history['record']},
+        candidates.verify_seal(ref, ref.seal), before['precheck'])
     normalized, schema = engine._prepare_invocation_context('review', request, ReviewResult,
         Path(ref.source), rid, value['operation'], access)
     if (value['version'] != 1 or value['input_hash'] != digest(record)
-            or value['precheck'] != precheck or data != candidate_image(candidates, db, rid, record, precheck['after'])
+            or value['precheck'] != precheck or data != execution_image(candidates, db, rid, record, before, protected)
             or ref.model_dump() != precheck['after']['ref']
             or value['operation'] != 'candidate-protection/' + ref.id + '/' + ref.seal['hash']
             or value['request'] != request or value['normalized'] != normalized
@@ -313,8 +317,10 @@ async def publish(engine, rid, record):
         frozen, published = publication_value(candidates, db, rid, record, value['precheck']['after'])
         started, completed = (store.checkpoint_get_db(db, rid, key + suffix) for suffix in ('/input', ''))
         if completed is not None:
+            from .candidate_initial_execution import candidate_image as execution_image
+            current = execution_image(candidates, db, rid, record, value['precheck']['after'], published['after'])
             if (started != frozen or completed != published
-                    or candidates.record(CandidateRef.model_validate(value['candidate'])) != published['after']):
+                    or candidates.record(CandidateRef.model_validate(value['candidate'])) != current):
                 raise StateConflict('Completed initial protection publication changed')
             return published
         if started is not None and started != frozen:

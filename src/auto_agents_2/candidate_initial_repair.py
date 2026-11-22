@@ -460,7 +460,7 @@ def _precheck_value(candidates, db, rid, record, before):
     if not author or author.get('after', {}).get('candidate') != before['ref']:
         raise StateConflict('Initial resolver precheck requires its original completed author journal')
     ref = CandidateRef.model_validate(before['ref'])
-    body = candidates.precheck_observation(ref)
+    body = candidates._precheck_observation(ref, before)
     pointer = candidates.artifacts.reference(body, 'candidate_precheck')
     frozen = {'version': 1, 'input_hash': digest(record), 'author_result_hash': digest(author),
         'before': before, 'body': body, 'artifact': pointer}
@@ -476,8 +476,10 @@ def _prechecked_author_image(candidates, db, rid, record, before):
     if (completed != value or candidates.store.checkpoint_get_db(db, rid, key + '/input') != frozen
             or not _registered_author_seal(candidates.artifacts, db, rid, frozen['artifact'], frozen['body'])):
         raise StateConflict('Initial resolver precheck lost its exact source/input/artifact producer')
-    from .candidate_initial_protection import candidate_image
-    return candidate_image(candidates, db, rid, record, value['after'])
+    from .candidate_initial_execution import candidate_image as execution_image
+    from .candidate_initial_protection import candidate_image as protection_image
+    protected = protection_image(candidates, db, rid, record, value['after'])
+    return execution_image(candidates, db, rid, record, value['after'], protected)
 
 
 def _author_journal_image(store, db, rid, record, writer):

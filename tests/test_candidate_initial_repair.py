@@ -13,12 +13,14 @@ from auto_agents_2.util import digest
 from auto_agents_2.workspace import CandidateGit, git
 
 
-async def dispatched(tmp_path, monkeypatch):
+async def dispatched(tmp_path, monkeypatch, *, protected_fixture=True):
     workflow, rid, plan, base = prepared(tmp_path, manifest_scope=True)
     respond = workflow.agent._respond
 
     async def source_with_directory(stage, context, schema, work, run, operation, fresh=False):
         result = await respond(stage, context, schema, work, run, operation, fresh)
+        if stage == 'implement' and not protected_fixture:
+            return result.model_copy(update={'changes': [row for row in result.changes if row.path == 'calc.py']})
         if stage == 'implement':
             directory = work / 'tests/nested'
             directory.mkdir(parents=True)

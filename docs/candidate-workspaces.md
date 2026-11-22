@@ -213,6 +213,18 @@ protection call; recording tasks require the separate RecordingReview preservati
 contract and cannot borrow an ordinary verdict. Neither condition is converted to
 a new permit, implementation round, task acceptance or implicit prototype approval.
 
+A separate typed execution authorization now consumes the same exact original
+owner, source, precheck, task permit/cycle and complete budget frame. Protected
+output requires the known independent approval and its real publication; a
+verified no-protected-delta source needs no review call. The gate and exact
+candidate afterimage publish in one transaction with a frozen reservation.
+Replay validates the stored artifact and source chain without calling,
+archiving or writing again. Rejected verdict, drift and missing evidence remain
+blocking. Recovery proposals, RecordingReview and preview obligations cannot
+use this path to skip their own handoffs. This transition does not yet connect
+the normal task consumer, authorize a generic spawn, prepare a validation
+environment, or complete formal checks, acceptance or delivery.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current

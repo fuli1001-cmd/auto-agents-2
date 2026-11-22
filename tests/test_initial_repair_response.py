@@ -30,8 +30,8 @@ def hold_completion(monkeypatch):
         yield
 
 
-async def written(tmp_path, monkeypatch, *, recovery_request=None):
-    workflow, rid, plan, base, saved = await dispatched(tmp_path, monkeypatch)
+async def written(tmp_path, monkeypatch, *, recovery_request=None, protected_fixture=True):
+    workflow, rid, plan, base, saved = await dispatched(tmp_path, monkeypatch, protected_fixture=protected_fixture)
     consumer = reserve_author(workflow, rid, plan.tasks[0], base, plan, saved, {'specification': {}})
     record = workflow.store.get(rid, consumer['initial_resolution_repair'])
     ref = CandidateRef.model_validate(record['candidate'])
