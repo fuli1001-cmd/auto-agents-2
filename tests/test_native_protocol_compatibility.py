@@ -119,3 +119,16 @@ async def test_observed_protocol_incompatibility_cannot_fallback_or_replay(tmp_p
     assert saved["error_kind"] == "native_protocol_incompatible" and saved["failures"] == 1
     assert saved["pending"] is False
     assert store.get(run, "provider-result/exact-current-operation") is None
+
+
+@pytest.mark.parametrize("after_terminal", [False, True])
+def test_agy_known_protocol_activity_must_precede_unique_terminal(after_terminal):
+    step = {"event": "step_update", "step_update": {"step_type": "tool",
+              "tool_name": "read_file", "tool_info": {"name": "read_file"}}}
+    terminal = events("antigravity")
+    facts, parser = observe("antigravity", [*terminal, step] if after_terminal else [step, *terminal])
+    if after_terminal:
+        with pytest.raises(ProviderError, match="complete structured protocol"):
+            facts.require_compatible_protocol(parser, returncode=0)
+    else:
+        facts.require_compatible_protocol(parser, returncode=0)

@@ -191,6 +191,7 @@ class ProviderFailureFacts:
         self.last_terminal = None
         self._protocol_session = None
         self._protocol_session_drift = False
+        self._protocol_activity_after_terminal = False
         self.failures = []
         self.failure_count = 0
         self.errors = []
@@ -219,6 +220,8 @@ class ProviderFailureFacts:
         if session:
             self._observe_protocol_session(session)
         if self.kind == "antigravity" and event.get("event") == "step_update":
+            if self.result_seen:
+                self._protocol_activity_after_terminal = True
             step = event.get("step_update")
             if type(step) is not dict or step.get("step_type") != "tool":
                 return
@@ -300,7 +303,7 @@ class ProviderFailureFacts:
                    if self.kind == "antigravity" else False)
         if (decoder.kind != self.kind or returncode != 0 or not self.result_seen
                 or not self.projection_complete or self.terminal_count != 1 or self.failure_count
-                or not success or not decoder.finished or decoder.error
+                or self._protocol_activity_after_terminal or not success or not decoder.finished or decoder.error
                 or "stdout_non_json" in self.sources):
             raise NativeProtocolIncompatible("Selected provider operation did not demonstrate a complete structured protocol")
         if expected_session is not None and (not expected_session or self._protocol_session_drift
