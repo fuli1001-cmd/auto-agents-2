@@ -170,3 +170,90 @@ async def test_initial_repair_runtime_observes_ordinary_managed_launch_and_clean
     assert store.get(rid, 'develop/task/T1') == saved and not saved.get('checks') and not saved.get('commit')
     with pytest.raises(StateConflict, match='writer admission is not yet connected'):
         candidates.execution_binding(ref, [])
+
+
+@pytest.mark.parametrize('interruption', [False, True])
+async def test_initial_repair_known_conda_failure_closes_exact_task_once(tmp_path, monkeypatch, interruption):
+    """A managed nonzero exit is terminal evidence, not authority to retry."""
+    from auto_agents_2.engine import WorkflowEngine
+    from auto_agents_2.recovery import RecoveryNeeded
+    from auto_agents_2.util import digest
+
+    workflow, rid, plan, base, old_ref, old_data, log, task, saved, key, record, ref = (
+        await managed_runtime_fixture(tmp_path, monkeypatch, 'known_failure'))
+    store = workflow.store
+    runtime_key, terminal_key = key + '/environment-runtime/result', key + '/terminal-failure'
+    task_key = 'develop/task/T1'
+    origin = store.task_origin_state(rid)
+
+    async def no_call(*args, **kwargs):
+        pytest.fail('Known failed resolver cannot dispatch any native provider or check')
+
+    def resume():
+        engine = WorkflowEngine(workflow.project, agent=workflow.agent, sandbox=workflow.sandbox)
+        monkeypatch.setattr(engine.environments, '_command', no_call)
+        monkeypatch.setattr(engine, '_run_checks', no_call)
+        return engine
+
+    monkeypatch.setattr(workflow.agent, 'invoke', no_call)
+    monkeypatch.setattr(workflow, '_run_checks', no_call)
+    if interruption:
+        # The exact real process/cleanup completed but its normal task consumer
+        # was not yet entered; rebuild the Engine from existing project state.
+        with pytest.raises(DependencyResolutionError):
+            await runtime.acquire(workflow, rid, record)
+        assert store.get(rid, runtime_key)['status'] == 'failed'
+        assert store.get(rid, terminal_key) is None and store.get(rid, task_key) == saved
+        workflow = resume()
+
+    context = {'specification': {}}
+    with pytest.raises(RecoveryNeeded) as first:
+        await workflow._task(rid, task, base, plan, context)
+    result = store.get(rid, runtime_key)
+    terminal, rejected = store.get(rid, terminal_key), store.get(rid, task_key)
+    assert first.value.failure.kind == 'environment'
+    assert result['status'] == 'failed' and result['failure']['returncode'] == 1
+    assert result['failure']['observation']['classification'] == 'declared_resolution'
+    assert terminal['failure'] == first.value.failure.model_dump()
+    assert terminal['updates'][task_key] == rejected
+    assert rejected['phase'] == 'rejected' and rejected['candidate'] == saved['candidate']
+    assert rejected['environment_failure'] == result['failure']['observation']
+    assert all(not rejected.get(k) for k in ('checks', 'review', 'commit'))
+    permit, cycle = (store.get(rid, record['inputs'][k]) for k in ('permit_key', 'cycle_key'))
+    assert permit['phase'] == cycle['phase'] == 'completed'
+    assert permit['outcome']['tasks']['T1']['status'] == 'failed' and cycle['outcomes'] == permit['outcome']
+    progress = store.get(rid, 'automation/observations/T1/' + digest(saved['observation_id']))
+    assert progress['approved'] is False and progress['phase'] == 'environment' and not progress['valid']
+    assert store.task_origin_state(rid) == origin
+    assert store.get(rid, key + '/terminal-success') is None
+    assert store.get(rid, key + '/formal-checks/result') is None
+    assert not workflow.authoring.candidates.record(ref).get('acceptance')
+    assert workflow.authoring.candidates.record(old_ref) == old_data
+    assert log.read_text().splitlines() == ['old', 'new']
+
+    restarted = resume()
+    with pytest.raises(RecoveryNeeded) as repeated:
+        await restarted._task(rid, task, base, plan, context)
+    assert repeated.value.failure == first.value.failure
+    assert store.get(rid, runtime_key) == result and store.get(rid, terminal_key) == terminal
+    assert log.read_text().splitlines() == ['old', 'new']
+
+    corrupt = {**result, 'commands': 'corrupt'}
+    with pytest.raises(StateConflict, match='candidate ownership is immutable'):
+        store.checkpoint(rid, runtime_key, corrupt)
+    assert store.get(rid, runtime_key) == result
+
+    # Model damaged storage at the consumer read boundary. Keep the real
+    # durable terminal and its write protection intact.
+    read = restarted.store.checkpoint_get_db
+
+    def damaged(db, run_id, name, *args, **kwargs):
+        if run_id == rid and name == runtime_key:
+            return corrupt
+        return read(db, run_id, name, *args, **kwargs)
+
+    monkeypatch.setattr(restarted.store, 'checkpoint_get_db', damaged)
+    with pytest.raises(StateConflict, match='exact declared Conda failure and cleanup'):
+        await restarted._task(rid, task, base, plan, context)
+    assert store.get(rid, terminal_key) == terminal and store.get(rid, task_key) == rejected
+    assert log.read_text().splitlines() == ['old', 'new']

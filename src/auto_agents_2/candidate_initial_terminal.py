@@ -196,6 +196,115 @@ def failure(engine, rid, task, record, environment, context, checked, reviewed=N
     return result
 
 
+def _runtime_terminal_source(engine, db, rid, record, frame):
+    store, candidates = engine.store, engine.authoring.candidates
+    root = _root(record)
+    ref = frame.ref
+    execution = store.checkpoint_get_db(db, rid, root + '/execution-authorization')['after']
+    handoff = store.checkpoint_get_db(db, rid, root + '/task-consumer')
+    if (execution != candidate_image(candidates, db, rid, record, execution)
+            or execution != candidates.record(ref) or execution.get('status') != 'EXECUTION_AUTHORIZED'
+            or execution.get('acceptance') or execution.get('commit_intent')
+            or handoff['after']['candidate'] != ref.model_dump() or digest(handoff) != frame.frozen['consumer']
+            or execution['execution_gate'] != frame.frozen['execution_gate']
+            or digest(engine.config.load().model_dump(mode='json')) != frame.frozen['configuration']
+            or any(value is not None
+                   for phase in ('formal-checks', 'independent-review', 'private-commit')
+                   for _, value in store.checkpoint_rows_db(db, rid, prefix=root + '/' + phase))):
+        raise StateConflict('Failed initial repair environment lost its author source or crossed a later gate')
+    candidates.verify_seal(ref, ref.seal)
+    return handoff['after']
+
+
+def environment_failure(engine, rid, task, record, context, error=None):
+    """Publish only an owned, classified runtime nonzero/cleanup, not a retry."""
+    from .candidate_initial_environment_runtime import declared_failure
+
+    store, root = engine.store, _root(record)
+    controls = record['inputs']
+    task_key, state_key = controls['source']['task_key'], controls['source']['state_key']
+    with store.connect() as db:
+        db.execute('BEGIN')
+        observed = declared_failure(engine, rid, record, db, active=True)
+        if observed is None:
+            return None
+        frame, runtime = observed
+        current = _runtime_terminal_source(engine, db, rid, record, frame)
+    if error is not None and getattr(error, 'command_completion', None) != runtime['failure']:
+        raise StateConflict('Initial repair failure does not match the original managed command')
+    observation = runtime['failure']['observation']
+    after = {**current, 'phase': 'rejected',
+             'environment_error': 'Managed Conda dependency resolution failed',
+             'environment_failure': observation}
+    result = engine._task_failure(rid, task, after, kind='environment', step='environment', record_outcome=False)
+    result = result.model_copy(update={'evidence_refs': [task_key, frame.result_key]})
+    outcome = {'status': 'failed', 'kind': result.kind, 'evidence': task_key, 'observation': digest(result.evidence)}
+    permits = _finished_permit(engine, rid, task, record, after, outcome)
+    updates = {task_key: after, state_key: record['state'], **permits}
+    origin = record['spec']['origin']
+    budget = record['origin_state']['budgets'][origin]
+    token = current['observation_id']
+    proof = {'initial_resolution_repair': root, 'environment_runtime': digest(runtime)}
+
+    def publication(db, progress):
+        again = declared_failure(engine, rid, record, db, active=True)
+        frame_now, runtime_now = again or (None, None)
+        def get(name):
+            return store.checkpoint_get_db(db, rid, name)
+
+        if (runtime_now != runtime or _runtime_terminal_source(engine, db, rid, record, frame_now) != current
+                or get(task_key) != current or get(state_key) != record['state']
+                or task.model_dump() != controls['task'] or progress['budget_before'] != budget
+                or progress['budget_after'] != budget or get(root + '/terminal-success') is not None
+                or get(root + '/terminal-failure') is not None):
+            raise StateConflict('Initial repair environment failure changed before terminal publication')
+        terminal = {**_identity(record, context, updates, None, None, None),
+                    'runtime': digest(runtime), 'failure': result.model_dump(), 'progress': digest(progress)}
+        return {**updates, root + '/terminal-failure': terminal}
+
+    engine.convergence.observe(rid, origin, token, approved=False, phase='environment',
+        budget=budget, receipt_context=proof, publication=publication)
+    if not store.get(rid, root + '/terminal-failure'):
+        raise StateConflict('Initial repair environment failure has no atomic terminal publication')
+    return result
+
+
+def _require_failed_environment(engine, db, rid, task, base, plan, context, saved, record, terminal):
+    from .candidate_initial_environment_runtime import declared_failure
+
+    store, root, controls = engine.store, _root(record), record['inputs']
+    task_key, state_key = controls['source']['task_key'], controls['source']['state_key']
+
+    def get(name):
+        return store.checkpoint_get_db(db, rid, name)
+
+    observed = declared_failure(engine, rid, record, db, active=False)
+    if observed is None:
+        raise StateConflict('Initial repair terminal environment failure lost its producer')
+    frame, runtime = observed
+    original = _runtime_terminal_source(engine, db, rid, record, frame)
+    failure = FailureRecord.model_validate(terminal['failure'])
+    observation = runtime['failure']['observation']
+    after = {**original, 'phase': 'rejected', 'environment_error': 'Managed Conda dependency resolution failed',
+             'environment_failure': observation}
+    outcome = {'status': 'failed', 'kind': failure.kind, 'evidence': task_key, 'observation': digest(failure.evidence)}
+    permits = _finished_permit(engine, rid, task, record, after, outcome)
+    updates = {task_key: after, state_key: record['state'], **permits}
+    progress = get('automation/observations/' + record['spec']['origin'] + '/' + digest(original['observation_id']))
+    if (controls['task'] != task.model_dump() or controls['plan_hash'] != digest(plan.model_dump())
+            or controls['base'] != base or saved != after
+            or failure.kind != 'environment' or failure.step != 'environment' or failure.task_id != task.id
+            or failure.origin_id != record['spec']['origin'] or failure.evidence_refs != [task_key, frame.result_key]
+            or failure.evidence.get('environment_failure') != observation or not progress
+            or progress['approved'] is not False or progress['phase'] != 'environment'
+            or progress['context'] != {'initial_resolution_repair': root, 'environment_runtime': digest(runtime)}
+            or any(get(name) != value for name, value in updates.items())
+            or terminal != {**_identity(record, context, updates, None, None, None), 'runtime': digest(runtime),
+                            'failure': failure.model_dump(), 'progress': digest(progress)}):
+        raise StateConflict('Rejected initial repair changed its exact runtime failure or action outcome')
+    return failure
+
+
 def _require_failed(engine, db, rid, task, base, plan, context, saved, record, terminal):
     store, root = engine.store, _root(record)
     def get(name):
@@ -258,7 +367,8 @@ def reenter(engine, rid, task, base, plan, context, saved):
             if rejected is not None:
                 if terminal is not None or _root(record) != root:
                     raise StateConflict('Initial repair cannot publish both terminal outcomes')
-                raise RecoveryNeeded(_require_failed(engine, db, rid, task, base, plan, context, saved, record, rejected))
+                require = _require_failed_environment if 'runtime' in rejected else _require_failed
+                raise RecoveryNeeded(require(engine, db, rid, task, base, plan, context, saved, record, rejected))
             if (not terminal or _root(record) != root or record['inputs']['task'] != task.model_dump()
                     or record['inputs']['plan_hash'] != digest(plan.model_dump())
                     or record['inputs']['source']['task_key'] != task_key

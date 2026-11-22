@@ -3977,10 +3977,20 @@ class WorkflowEngine:
             from .candidate_initial_commit import commit as commit_initial_repair
             from .candidate_initial_environment_runtime import acquire
             from .candidate_initial_review import observe as independent_review
+            from .candidate_initial_terminal import environment_failure
             from .candidate_initial_terminal import failure as finish_initial_failure
             sealed = await candidate_initial_task.prepare(self, rid, task, base, plan, saved, context)
             owner = self.store.get(rid, sealed['initial_resolution_repair'])
-            _, runtime = await acquire(self, rid, owner)
+            retained_failure = environment_failure(self, rid, task, owner, context)
+            if retained_failure is not None:
+                raise RecoveryNeeded(retained_failure)
+            try:
+                _, runtime = await acquire(self, rid, owner)
+            except DependencyResolutionError as error:
+                failed_runtime = environment_failure(self, rid, task, owner, context, error)
+                if failed_runtime is None:
+                    raise
+                raise RecoveryNeeded(failed_runtime) from error
             checked = await formal_checks(self, rid, owner, runtime)
             if not checked['passed']:
                 raise RecoveryNeeded(finish_initial_failure(self, rid, task, owner, runtime, context, checked))

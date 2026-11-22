@@ -143,6 +143,43 @@ class _Frame:
                 'start': digest(self.reserved), 'failure': completion, 'commands': digest(rows)})
 
 
+    def require_declared_failure(self, db):
+        """Read the immutable known nonzero evidence, never open a launch."""
+        import os
+
+        from .installation_failure import CommandFailureObservation
+
+        def get(key):
+            return self.store.checkpoint_get_db(db, self.rid, key)
+        try:
+            result = get(self.result_key)
+            completion = result['failure']
+            observation = CommandFailureObservation.model_validate(completion['observation']).model_dump()
+            rows = self.commands(db)
+            last = rows[-1][1]
+            cleanup = completion['cleanup_record']
+            if (get(self.key) != self.reserved or get(self.env_key) != self.env_started
+                    or result != {'version': 1, 'status': 'failed', 'start': digest(self.reserved),
+                                  'failure': completion, 'commands': digest(rows)}
+                    or completion != {'version': 1, 'observation': observation, 'cleanup_record': cleanup,
+                                      'cleanup_confirmed': True, 'returncode': observation['exit_code']}
+                    or observation['classification'] != 'declared_resolution' or observation['outcome'] != 'nonzero_exit'
+                    or observation['capture_status'] != 'complete' or not observation['exit_code']
+                    or observation['argv'][1:3] != ['env', 'create'] or digest(observation['argv']) != last['started']['argv']
+                    or observation['cwd'] != self.ref.source or last['started']['cwd'] != self.ref.source
+                    or last['completion']['process'] != cleanup
+                    or last['completion']['exit_code'] != observation['exit_code']
+                    or any(row['completion']['exit_code'] for _, row in rows[:-1])
+                    or Path(cleanup).parent != self.store.root / 'processes' or os.path.lexists(cleanup)
+                    or not observation['logs']):
+                raise StateConflict('Initial repair lost its exact declared Conda failure and cleanup')
+            for pointer in observation['logs']:
+                self.engine.artifacts.bytes(pointer)
+            return result
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, OSError) as exc:
+            raise StateConflict('Initial repair declared environment failure is missing or corrupt') from exc
+
+
 def require_execution(candidates, ref, data):
     frame = _scope.get()
     if frame is None:
@@ -216,6 +253,26 @@ def before_command(manager, argv, workspace):
         raise StateConflict('Initial repair environment command is outside its owned preparation scope')
     require_binding(binding)
     return _Launch(frame, binding, argv, workspace)
+
+
+def declared_failure(engine, rid, record, db, *, active):
+    """Only a classified, completely observed and cleaned command is terminal."""
+    store = engine.store
+    owner = record['consumer']['initial_resolution_repair']
+    result = store.checkpoint_get_db(db, rid, owner + '/environment-runtime/result')
+    try:
+        if (not result or result.get('status') != 'failed'
+                or result['failure']['observation']['classification'] != 'declared_resolution'):
+            return None
+        frozen = store.checkpoint_get_db(db, rid, owner + '/environment-input')
+        if not frozen:
+            raise StateConflict('Initial repair declared failure was not bound to its exact runtime recipe')
+        frame = _Frame(engine, rid, record, frozen)
+        if active:
+            frame._require_recipe(db)
+        return frame, frame.require_declared_failure(db)
+    except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+        raise StateConflict('Initial repair declared failure has incomplete source or command evidence') from exc
 
 
 async def acquire(engine, rid, record):
