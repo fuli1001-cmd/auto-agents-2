@@ -9,8 +9,7 @@ from test_runtime import configured
 from test_workflow import CodingAgent, engine
 
 from auto_agents_2.environment import EnvironmentManager
-from auto_agents_2.errors import AA2Error, DependencyResolutionError, Waiting
-from auto_agents_2.models import Change, ImplementationResult
+from auto_agents_2.errors import AA2Error, DependencyResolutionError
 from auto_agents_2.recovery import RecoveryNeeded
 from auto_agents_2.sandbox import SandboxRunner
 from auto_agents_2.util import atomic_write, write_json
@@ -131,72 +130,61 @@ async def test_dependency_failure_scrubs_credentials_and_keeps_stdout(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interrupt", [False, True])
-async def test_resolution_failure_is_repaired_and_verified_after_resume(tmp_path, interrupt):
-    class RepairAgent(CodingAgent):
-        attempts = 0
-        interrupted = False
+async def test_resolution_failure_is_repaired_and_verified_after_resume(tmp_path, monkeypatch, interrupt):
+    """Exercise the tracked direct-edit and managed resolver path, not a legacy JSON patch."""
+    from test_initial_repair_environment_runtime import managed_runtime_fixture
 
-        async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False):
-            if stage == "implement":
-                if self.attempts:
-                    assert "nodejs=22.20" in context["feedback"]["environment_error"]
-                    assert (workspace / "calc.py").is_file()
-                    if interrupt and not self.interrupted:
-                        self.interrupted = True
-                        raise asyncio.CancelledError()
-                    self.attempts += 1
-                    return ImplementationResult(summary="repair manifest", changes=[
-                        Change(path="environment.yml", content="dependencies:\n  - python=3.12\n  - nodejs=22\n")])
-                self.attempts += 1
-                result = await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
-                result.changes.append(Change(path="environment.yml", content="dependencies:\n  - nodejs=22.20\n"))
-                return result
-            return await super().invoke(stage, context, schema, workspace, run_id, operation, fresh)
+    from auto_agents_2 import candidate_initial_checks
 
-    agent = RepairAgent()
-    workflow = engine(tmp_path, agent)
-    rid = workflow.store.admit("addition", {})["id"]
-    seed_original(workflow, rid)
-    proposal = plan(environment_file="environment.yml")
-    proposal.tasks[0].allowed_paths.append("environment.yml")
-    base = workflow.workspaces.committed_baseline(rid, "main")
-    context = {"specification": {"description": "addition"}}
-    attempts = []
-    original_environment = workflow._environment
+    workflow, rid, proposal, base, failed_ref, failed_data, launches, task, before, owner, record, ref = (
+        await managed_runtime_fixture(tmp_path, monkeypatch))
+    store, candidates = workflow.store, workflow.authoring.candidates
+    context = {"specification": {}}
+    failure_key = failed_data["failed_initial_resolution"]["key"]
+    failure = store.get(rid, failure_key)
+    assert failure["phase"] == "completed" and failure["input"]["input"]["candidate"] == failed_ref.model_dump()
+    assert workflow.artifacts.json(failure["receipt"]) == failure["input"]
+    assert failure["input"]["completion"]["cleanup_confirmed"] is True
+    assert not failed_data.get("acceptance") and not failed_data.get("commit")
+    assert (Path(failed_ref.source) / "environment.yml").read_text() == "dependencies:\n  - python=3.12\n"
+    assert (Path(ref.source) / "environment.yml").read_text() == "dependencies:\n  - python=3.11\n"
 
-    async def environment(work, *args):
-        text = (work / "environment.yml").read_text()
-        attempts.append(text)
-        if "22.20" in text:
-            raise DependencyResolutionError("Conda manifest environment.yml: ResolvePackageNotFound: nodejs=22.20")
-        return await original_environment(work, *args)
-
-    workflow._environment = environment
-    workflow.store.checkpoint(rid, "plan", proposal.model_dump())
-    with pytest.raises(RecoveryNeeded) as caught:
-        await workflow._task(rid, proposal.tasks[0], base, proposal, context)
-    workflow.recovery.submit(rid, caught.value.failure)
-    await workflow.recovery.resume(rid)
     if interrupt:
-        with pytest.raises(asyncio.CancelledError):
-            await workflow._task(rid, proposal.tasks[0], base, proposal, context)
-        assert workflow.store.get(rid, "rounds/T1")["round"] == 2
-        workflow = engine(tmp_path, agent)
-        workflow._environment = environment
-    await workflow._task(rid, proposal.tasks[0], base, proposal, context)
-    assert len(attempts) == agent.attempts == 2
-    assert workflow.store.get(rid, "rounds/T1")["round"] == 2
-    saved = workflow.store.get(rid, "develop/task/T1")
-    assert saved["commit"] and saved["checks"][0]["exit_code"] == 0 and saved["checks"][0]["tests"] > 0
-    failure_key = "candidate/environment-failures/T1/p0/r1"
-    failure = workflow.store.get(rid, failure_key)
-    assert failure["phase"] == "rejected" and failure["implementation"] and failure["patch"]
-    assert not failure.get("checks") and not failure.get("commit")
-    assert failure["source_hash"] != saved["source_hash"]
-    workflow.store.prepare_replan(rid, "plan", "exercise recovery retention")
-    workflow.store.complete_replan(rid, ["plan", "develop"], [])
-    assert workflow.store.get(rid, failure_key) == failure
+        async def stop_after_complete_runtime(*args, **kwargs):
+            assert store.get(rid, owner + "/environment-runtime/result")["status"] == "completed"
+            raise asyncio.CancelledError("fixture interrupt after exact managed runtime receipt, before checks")
 
+        with monkeypatch.context() as interruption:
+            interruption.setattr(candidate_initial_checks, "run", stop_after_complete_runtime)
+            with pytest.raises(asyncio.CancelledError):
+                await workflow._task(rid, task, base, proposal, context)
+        assert store.get(rid, "rounds/T1")["round"] == 2
+        assert store.get(rid, "develop/task/T1") == before
+        assert launches.read_text().splitlines() == ["old", "new"]
+
+        async def forbidden(*args, **kwargs):
+            pytest.fail("A complete runtime cannot be started again during exact resume")
+
+        # Recreate the same controller against the persisted state, not a new run.
+        workflow = engine(workflow.project, workflow.agent)
+        workflow.environments = EnvironmentManager(workflow.config, workflow.sandbox)
+        monkeypatch.setattr(workflow.environments, "_command", forbidden)
+    commit = await workflow._task(rid, task, base, proposal, context)
+    assert store.get(rid, "rounds/T1")["round"] == 2
+    assert launches.read_text().splitlines() == ["old", "new"]
+    repaired_data = workflow.authoring.candidates.record(ref)
+    assert repaired_data["writer"]["status"] == failed_data["writer"]["status"] == "cleaned"
+    assert repaired_data["writer"]["attempt"] != failed_data["writer"]["attempt"]
+    with store.connect() as db:
+        assert len(store.checkpoint_rows_db(db, rid, prefix="authoring/")) == 2
+    saved = store.get(rid, "develop/task/T1")
+    assert saved["commit"] == commit and saved["candidate"] == ref.model_dump()
+    assert saved["source_hash"] != record["inputs"]["source"]["source_hash"]
+    assert all(row["exit_code"] == 0 for row in saved["checks"]) and any(row["tests"] for row in saved["checks"])
+    assert candidates.record(failed_ref) == failed_data
+    store.prepare_replan(rid, "plan", "exercise recovery retention")
+    store.complete_replan(rid, ["plan", "develop"], [])
+    assert store.get(rid, failure_key) == failure
 
 @pytest.mark.asyncio
 async def test_infrastructure_failure_keeps_applied_candidate_for_retry(tmp_path):
@@ -239,29 +227,36 @@ async def test_infrastructure_failure_keeps_applied_candidate_for_retry(tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("max_rounds,expected,rounds", [(4, RecoveryNeeded, 1), (2, RecoveryNeeded, 1)])
-async def test_dependency_repair_preserves_round_and_stall_budgets(tmp_path, max_rounds, expected, rounds):
-    agent = CodingAgent()
-    workflow = engine(tmp_path, agent)
+async def test_dependency_repair_preserves_round_and_stall_budgets(tmp_path, monkeypatch, max_rounds, expected, rounds):
+    from test_candidate_initial_resolution import prepared
+
+    from auto_agents_2.decisions import DecisionResult
+
+    workflow, rid, proposal, base = prepared(tmp_path, manifest_scope=True)
     body = workflow.config.load().model_dump(mode="json")
     body["execution"]["max_rounds"] = max_rounds
     write_json(workflow.config.path, body)
-    rid = workflow.store.admit("addition", {})["id"]
-    seed_original(workflow, rid)
-    proposal = plan()
-    base = workflow.workspaces.committed_baseline(rid, "main")
+    task, agent = proposal.tasks[0], workflow.agent
+    invoke = agent.invoke
+    choices = []
 
-    async def unresolved(*args):
-        raise DependencyResolutionError("ResolvePackageNotFound: nodejs=22.20")
+    async def choose(stage, context, schema, work, run, operation, fresh=False, *, access=None):
+        if stage == "decision":
+            request = context["decision_request"]
+            assert request["scope"]["candidates"]["repair"]["action"] == "repair"
+            choices.append(operation)
+            return DecisionResult(action="approve", reason="Choose the independently observed existing scoped repair",
+                selected_action="repair", expected_result="Verify an exact new resolver recipe; never replay the retained command",
+                evidence_refs=list(request["evidence"]))
+        return await invoke(stage, context, schema, work, run, operation, fresh, access=access)
 
-    async def wait(*args):
-        raise Waiting("round budget")
-
-    workflow._environment = unresolved
-    workflow.store.checkpoint(rid, "plan", proposal.model_dump())
-    workflow._ask = wait
+    monkeypatch.setattr(agent, "invoke", choose)
     with pytest.raises(expected) as caught:
-        await workflow._task(rid, proposal.tasks[0], base, proposal, {"specification": {}})
-    assert workflow.store.get(rid, "rounds/T1")["round"] == rounds
+        await workflow._task(rid, task, base, proposal, {"specification": {}})
+    assert caught.value.failure.kind == "environment"
+    assert caught.value.failure.evidence["candidate_environment_failure"]["failure_kind"] == "initial_resolution"
+    counters = workflow.store.get(rid, "rounds/T1")
+    assert counters["round"] == rounds
     saved = workflow.store.get(rid, "develop/task/T1")
     assert not saved.get("commit") and not saved.get("checks")
     assert workflow.convergence.state(rid, "T1")["missing"] == 0
@@ -269,5 +264,9 @@ async def test_dependency_repair_preserves_round_and_stall_budgets(tmp_path, max
     before = len(agent.calls)
     workflow.recovery.submit(rid, caught.value.failure)
     await workflow.recovery.resume(rid)
-    assert len(agent.calls) > before
+    assert len(agent.calls) > before or choices
     assert workflow.store.get(rid, "recovery/active") is None
+    assert workflow.store.get(rid, "rounds/T1") == counters
+    after = workflow.store.get(rid, "develop/task/T1")
+    assert after["candidate"] == saved["candidate"] and after["phase"] == "rejected"
+    assert workflow.store.get(rid, after["recovery_permit"])["phase"] == "started"
