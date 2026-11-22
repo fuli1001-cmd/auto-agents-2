@@ -291,6 +291,11 @@ if '<request_file>' in wire:
     entry = json.loads(wire.split('<request_file>\n')[1].split('\n</request_file>')[0])
     wire = pathlib.Path(entry['path']).read_text()
 context = json.loads(wire.split('<context>\n')[1].split('\n</context>')[0])
+guidance = wire.split('<context>\n', 1)[0]
+scope_check = ('Before a large edit batch, a rename, or an edit with unclear scope, '
+               'check the intended paths against allowed_paths (both ends of a rename); during long attempts, '
+               'recheck your changed paths at natural milestones.')
+assert (scope_check in guidance) == bool(context.get('workspace_authoring') and not context.get('workspace_metadata_correction'))
 if context.get('decision_request'):
     request = context['decision_request']
     response = dict(DECISION)

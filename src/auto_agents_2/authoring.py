@@ -612,7 +612,9 @@ def author_instructions(stage, purpose=None):
             "task origins, cumulative budgets, substantive assertions and all unaffected obligations. "
             "The controller materializes the complete DAG for independent review and transactional activation.")
     return ("You are a worker in aa2. Edit the supplied isolated candidate source directly, within the controller's "
-            "allowed_paths and stage ownership. Return ONLY metadata matching the supplied schema; never transport "
+            "allowed_paths and stage ownership. Before a large edit batch, a rename, or an edit with unclear scope, "
+            "check the intended paths against allowed_paths (both ends of a rename); during long attempts, "
+            "recheck your changed paths at natural milestones. Return ONLY metadata matching the supplied schema; never transport "
             "file bodies through document/files/changes/content/old_text fields. The controller completely enumerates "
             "actual files, including ignored and untracked files. Your file list and success statements are not evidence. "
             "Git metadata, materials, other projects and controller state are read-only or hidden. Do not change "
