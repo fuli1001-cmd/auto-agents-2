@@ -108,6 +108,8 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
     from auto_agents_2.review_evidence import ReviewEvidence
     from auto_agents_2.util import write_json
 
+    source.bindings = {"codex": {"kind": "codex", "status": "unqualified"},
+                       "antigravity": {"kind": "antigravity", "status": "unqualified"}}
     service, spec, policy = candidate(source)
     spec = spec.model_copy(update={"operation": "develop/task/T1", "revision": "1"})
     rid, store = spec.run, source.store
@@ -150,6 +152,7 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
             await router.invoke("implement", producer["context"], ImplementationMetadata,
                                 Path(access.candidate.source), rid, bad_operation, fresh=True, access=access)
         attempt = producer["attempt"]
+        context, schema = producer["context"], ImplementationMetadata
     else:
         ref = service.create(spec, source.base)
         ref = sealed(service, ref, lambda _: None)
@@ -176,6 +179,7 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
                                 fresh=False, access=access)
         producer = store.get(rid, owner_key)
         attempt = digest([operation, producer["observation"]])
+        schema = ReviewResult
     assert store.get(rid, "skills/policy") == policy
     assert store.get(rid, "rounds/T1") == {"round": 7}
     with store.connect() as db:
@@ -188,3 +192,68 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
     assert bound["producer"] == owner_key and bound["producer_hash"] == digest(producer)
     assert bound["attempt"] == attempt and bound["access"] == digest(access.model_dump())
     assert all(row["status"] == "not_dispatched" for row in rows)
+
+    # Exercise the identical local production preparer using declared fixture
+    # identity, not an observation, CapabilityReceipt or fake approval.
+    from test_provider_permissions import policy as policy_fixture
+
+    from auto_agents_2.native_ordinary_prepare import compile_local
+    from auto_agents_2.provider_permissions import ProviderMount
+
+    effective = {"provider": provider, "kind": kind, "level": bound["level"],
+                 "model": "test", "effort": "high", "fingerprint": "offline-selected-config",
+                 "args": ["--settings", '{"useG1Credits": false}'] if kind == "antigravity" else []}
+
+    def offline_effective(stage, selected):
+        assert stage == bound["stage"] and selected == provider
+        return effective
+
+    native = ({"sandbox_mode": "workspace-write", "approval_policy": "on-request",
+               "features": {"plugins": False}} if kind == "codex" else
+              {"permissions": {"deny": ["custom-deny"], "ask": ["custom-ask"]}})
+    work = Path(access.candidate.source)
+    tool_environment = {"PATH": "/offline-tool-path"}
+    cli_environment = dict(tool_environment)
+    p = policy_fixture(version=2, role=role, stage=bound["stage"], purpose=access.purpose,
+        run=rid, operation=operation, attempt=attempt, access_hash=bound["access"],
+        authorization_ref=digest(bound), provider=provider, kind=kind, model=effective["model"],
+        effort=effective["effort"], base_config=effective["fingerprint"],
+        native_identity={"cli_version": "0.167.0" if kind == "codex" else "1.5.4", "core": "offline-only"},
+        cli_environment_hash=digest(cli_environment), tool_environment_hash=digest(tool_environment),
+        constraints_hash=digest(native),
+        mounts=[ProviderMount(source=str(work), target=str(work),
+                             permission="write" if role == "author" else "read", purpose="source")])
+    monkeypatch.setattr(router, "effective", offline_effective)
+    standard = {"policy": p, "cwd": work, "transport_attempt": "offline-physical-attempt", "fresh": True,
+                "access": access, "native_settings": native, "cli_environment": cli_environment,
+                "tool_environment": tool_environment}
+    case_args = (router, bound["stage"], context, schema, work, rid, operation)
+    result = compile_local(*case_args, **standard)
+    assert result.policy.version == 2 and result.policy.skill_projection
+    assert result.policy.provider == provider and result.policy.role == role and result.logical_owner == digest(bound)
+    assert result.transport_attempt == standard["transport_attempt"]
+    snapshot, = [row for row in result.policy.mounts if row.purpose == "skill_snapshot"]
+    assert snapshot.permission == "read" and (Path(snapshot.source) / "demo/SKILL.md").is_file()
+    assert all(m.permission == "read" for m in result.policy.mounts if m.purpose.startswith("skill_")) or role == "author"
+    if kind == "codex":
+        assert result.agy_arguments is None and result.codex_layer["features"]["plugins"] is False
+        assert result.codex_layer["permissions"]["aa2-invocation"]["filesystem"][str(work)] == p.mounts[0].permission
+        with pytest.raises(AA2Error, match="enabled or unknown plugin"):
+            enabled = {**native, "features": {"plugins": True}}
+            compile_local(*case_args, **{**standard, "native_settings": enabled,
+                "policy": p.model_copy(update={"constraints_hash": digest(enabled)})})
+    else:
+        import json
+
+        assert result.codex_layer is None
+        settings = json.loads(result.agy_arguments[-1])
+        assert settings["useG1Credits"] is False
+        assert "custom-deny" in settings["permissions"]["deny"] and settings["permissions"]["ask"] == ["custom-ask"]
+    with pytest.raises(AA2Error, match="differ from the exact selected"):
+        compile_local(*case_args, **{**standard, "policy": p.model_copy(update={"attempt": "another-logical-attempt"})})
+    with pytest.raises(AA2Error, match="do not match|do not match the frozen"):
+        compile_local(*case_args, **{**standard, "policy": p.model_copy(update={
+            "native_identity": {**p.native_identity, "cli_version": "999.0"}})})
+    # A successful local compilation must not change the ordinary launch refusal.
+    with pytest.raises(AA2Error, match=blocked):
+        await router.invoke(bound["stage"], context, schema, work, rid, operation, fresh=True, access=access)
