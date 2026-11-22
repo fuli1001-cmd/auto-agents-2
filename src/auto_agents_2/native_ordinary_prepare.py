@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import tomllib
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -35,6 +36,8 @@ class LocalNativeCompilation:
     # The private layer/argument values must not enter diagnostics or artifacts.
     codex_layer: dict | None = field(default=None, repr=False)
     agy_arguments: list[str] | None = field(default=None, repr=False)
+    agy_schema: str | None = field(default=None, repr=False)
+    agy_preparation: str | None = field(default=None, repr=False)
     codex_fixture_binding: str | None = field(default=None, repr=False)
     codex_fixture_schema: str | None = field(default=None, repr=False)
 
@@ -46,6 +49,94 @@ class CodexFixtureLaunch:
     argv: tuple[str, ...]
     config_sha256: str
     binding: str
+
+
+@dataclass(frozen=True)
+class AgyObservationLaunch:
+    """An exact proposed invocation, not permission to execute or resume it."""
+
+    argv: tuple[str, ...] = field(repr=False)
+    boundary: str
+    physical_attempt: str
+    continuation: str | None = field(default=None, repr=False)
+
+
+def _agy_preparation(prepared):
+    exe = prepared.executable
+    return digest([prepared.policy.model_dump(), prepared.logical_owner, prepared.transport_attempt,
+                   [exe.path, exe.sha256, exe.identity], prepared.agy_arguments, prepared.agy_schema])
+
+
+def agy_observation_launch(prepared, *, router, context, request_schema, access, cwd, schema,
+                           cli_environment, logical_owner, role, transport_attempt, prior=None, conversation=None):
+    """Build a closed AGY observation recipe using the existing ordinary adapter.
+
+    A prior recipe only binds the shape of a proposed resume. It is not proof
+    of a native session, cleanup, admission or permission to consume a turn.
+    """
+    if (type(prepared) is not LocalNativeCompilation or not prepared.agy_schema
+            or type(prepared.transport_attempt) is not str or not prepared.transport_attempt
+            or not prepared.agy_preparation or prepared.agy_preparation != _agy_preparation(prepared)):
+        raise PolicyViolation('AGY observation requires its original dedicated ordinary compilation')
+    policy = prepared.policy
+    if (policy.kind != 'antigravity' or policy.version != 2 or not policy.skill_projection
+            or (logical_owner, role, transport_attempt) !=
+            (prepared.logical_owner, policy.role, prepared.transport_attempt)
+            or logical_owner != policy.authorization_ref):
+        raise PolicyViolation('AGY observation owner, role or physical attempt changed')
+    cwd, schema = (canonical_path(str(path)) for path in (cwd, schema))
+    current = ordinary_owner(router, policy.stage, context, request_schema, cwd, policy.run, policy.operation,
+                             True, access, router.store.get(policy.run, 'skills/policy'))
+    if not current or digest(current) != logical_owner:
+        raise PolicyViolation('AGY observation ordinary owner changed after preparation')
+    source = [row for row in policy.mounts if row.purpose == 'source']
+    if source != [ProviderMount(source=str(cwd), target=str(cwd),
+                                permission='write' if role == 'author' else 'read', purpose='source')]:
+        raise PolicyViolation('AGY observation source differs from its exact role')
+    if ProviderMount(source=str(schema), target=str(schema), permission='read',
+                     purpose='material') not in policy.mounts:
+        raise PolicyViolation('AGY observation schema has no exact read-only material projection')
+    try:
+        if digest(json.loads(native_input_bytes(schema))) != prepared.agy_schema:
+            raise ValueError
+    except (ConfigurationError, ValueError, UnicodeError, OSError) as exc:
+        raise PolicyViolation('AGY observation schema changed from its exact ordinary owner') from exc
+    selected = router.config.resolve(policy.stage, policy.provider)
+    if any(selected[key] != value for key, value in (
+            ('fingerprint', policy.base_config), ('kind', policy.kind), ('provider', policy.provider),
+            ('model', policy.model), ('effort', policy.effort))):
+        raise PolicyViolation('AGY observation selected configuration changed after preparation')
+    exe = ExecutableObservation.read(selected['binary'])
+    if exe != prepared.executable:
+        raise PolicyViolation('AGY observation selected executable changed after preparation')
+    require_projection(CandidateWorkspace(router.store, None), policy, cwd, cwd=cwd)
+    require_keyring(policy, cli_environment)
+    args = prepared.agy_arguments
+    if not args or args[:-1] != ['--sandbox', '--disable-slash-commands', '--settings']:
+        raise PolicyViolation('AGY observation does not accept extra native argument overrides')
+    settings = json.loads(args[-1])
+    permission = 'proceed-in-sandbox' if role == 'author' else 'request-review'
+    if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}', policy.model)
+            or settings.get('toolPermission') != permission or settings.get('enableTerminalSandbox') is not True
+            or settings.get('disableSlashCommands') is not True or settings.get('allowNonWorkspaceAccess') is not False
+            or settings.get('model', policy.model) != policy.model or settings.get('effort', policy.effort) != policy.effort):
+        raise PolicyViolation('AGY observation native settings differ from the protected role or model')
+    boundary = digest([policy.model_dump(), logical_owner, [exe.path, exe.sha256, exe.identity],
+                       str(cwd), str(schema), prepared.agy_schema, args])
+    launch = {'binary': exe.path, 'model': policy.model, 'effort': policy.effort, 'args': args}
+    transport = AntigravityTransport()
+    start_argv = tuple(transport.argv(launch, cwd, schema, None, '', None, []))
+    continuation = None
+    if prior is not None or conversation is not None:
+        if (type(prior) is not AgyObservationLaunch or prior.boundary != boundary
+                or prior.continuation is not None or prior.argv != start_argv
+                or type(prior.physical_attempt) is not str or not prior.physical_attempt
+                or prior.physical_attempt == transport_attempt
+                or type(conversation) is not str or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', conversation)):
+            raise PolicyViolation('AGY observation resume requires its exact prior start and a separate attempt')
+        continuation = digest([prior.physical_attempt, prior.argv, conversation])
+    argv = transport.argv(launch, cwd, schema, None, '', conversation, []) if continuation else start_argv
+    return AgyObservationLaunch(tuple(argv), boundary, transport_attempt, continuation)
 
 
 def _fixture_binding(prepared):
@@ -266,6 +357,9 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     if dedicated_keyring:
         require_keyring(value, cli_environment)
     prepared = LocalNativeCompilation(value, owner_hash, transport_attempt, executable, codex_layer, agy_arguments)
+    if dedicated_keyring:
+        prepared = replace(prepared, agy_schema=digest(strict_schema(schema)))
+        prepared = replace(prepared, agy_preparation=_agy_preparation(prepared))
     # The protected fixture cannot silently omit selection overrides or replace
     # an inherited explicit Code Mode denial. This does not admit any launch.
     if (codex_layer is not None and native_settings.get('model_provider') == 'aa2_fixture'

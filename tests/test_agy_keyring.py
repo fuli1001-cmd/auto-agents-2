@@ -6,10 +6,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from test_native_qualification_fixture import reserve_author, setup_lab
+from test_native_qualification_fixture import require_ordinary_closed, reserve_author, reserve_review, setup_lab
 from test_provider_permissions import policy as make_policy
 from test_skill_policy import source as source_fixture
 
@@ -23,11 +24,12 @@ from auto_agents_2.agy_keyring import (
     private_bus_config,
     require_keyring,
 )
-from auto_agents_2.errors import PolicyViolation
+from auto_agents_2.errors import AA2Error, PolicyViolation
 from auto_agents_2.managed_process import spawn_managed
+from auto_agents_2.models import strict_schema
 from auto_agents_2.native_executable import ExecutableObservation
 from auto_agents_2.native_ordinary_owner import ordinary_owner
-from auto_agents_2.native_ordinary_prepare import compile_local
+from auto_agents_2.native_ordinary_prepare import agy_observation_launch, compile_local
 from auto_agents_2.provider_permissions import (
     PROOFS, SKILL_PROOFS, TERMINAL_PRIVATE_OBSERVATIONS, CapabilityReceipt, ProviderMount, invocation_environment,
 )
@@ -247,10 +249,21 @@ async def test_packaged_fake_keyring_socket_visibility_and_locked_refusal(tmp_pa
     await require_managed_refusal('unavailable')
 
 
-async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, monkeypatch, private_service):
+@pytest.mark.parametrize('role', ['author', 'read_only'])
+async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, monkeypatch, private_service, role):
     _, ipc, bus, daemon, _, _ = private_service
     service, spec, lab = setup_lab(source, 'antigravity')
-    _, case = await reserve_author(lab, service, spec, source.base, 'first')
+    phase_spec, case = await reserve_author(lab, service, spec, source.base, 'first')
+    if role == 'read_only':
+        completed = await lab.observe(case, lab.reserve(case))
+        case = reserve_review(lab, service, phase_spec, case, completed)
+    await require_ordinary_closed(lab, case)
+    fixture_reservation = lab.reserve(case)  # existing exact synthetic scope and single-use CAS
+    assert fixture_reservation['role'] == role and fixture_reservation['authority'] == 'synthetic_fixture_only'
+    with pytest.raises(PolicyViolation, match='already reserved'):
+        lab.reserve(case)
+    start_attempt = digest([fixture_reservation, 'native-observation-start'])
+    resume_attempt = digest([fixture_reservation, 'native-observation-resume'])
     work = Path(case.access.candidate.source)
     owner = ordinary_owner(lab.router, case.stage, case.context, case.schema, work, lab.run,
         case.operation, True, case.access, lab.store.get(lab.run, 'skills/policy'))
@@ -267,17 +280,22 @@ async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, mo
     home, temp = lab.store.root / 'fake-client-home', lab.store.root / 'fake-client-tmp'
     for p in (home, temp):
         p.mkdir(mode=0o700)
+    schema_file = temp.parent / 'fixture-observation-schema.json'
+    schema_text = json.dumps(strict_schema(case.schema))
+    schema_file.write_text(schema_text)
     env, tool = invocation_environment({}, path=[Path(sys.executable).parent], home=home, temporary=temp)
     p = make_policy(version=2, **{field: owner[field] for field in ('stage', 'role', 'run', 'operation',
         'attempt', 'provider', 'kind')}, purpose=case.access.purpose, access_hash=owner['access'],
         authorization_ref=digest(owner), model=eff['model'], effort=eff['effort'], base_config=eff['fingerprint'],
         native_identity={'executable':executable.path,'executable_sha256':executable.sha256},
-        mounts=[ProviderMount(source=str(path),target=str(path),permission='write',purpose=purpose)
-                for path, purpose in ((work, 'source'), (home, 'native_private'), (temp, 'scratch'))],
+        mounts=[ProviderMount(source=str(path),target=str(path),permission=access,purpose=purpose)
+                for path, access, purpose in (
+                    (work, 'write' if role == 'author' else 'read', 'source'), (home, 'write', 'native_private'),
+                    (temp, 'write', 'scratch'), (schema_file, 'read', 'material'))],
         cli_environment_hash=digest(env),tool_environment_hash=digest(tool),constraints_hash=digest(native))
     bound, cli_env = bind_keyring(p, env, ipc, bus.pid, daemon.pid)
     result = compile_local(lab.router, case.stage, case.context, case.schema, work, lab.run, case.operation,
-        fresh=True, access=case.access, policy=bound, cwd=work, transport_attempt='fixture-attempt',
+        fresh=True, access=case.access, policy=bound, cwd=work, transport_attempt=start_attempt,
         native_settings=native, cli_environment=cli_env, tool_environment=tool)
     assert 'read_file(' + str(ipc) + ')' in json.loads(result.agy_arguments[-1])['permissions']['deny']
     assert result.policy.native_identity == bound.native_identity
@@ -287,3 +305,58 @@ async def test_dedicated_agy_compile_never_reads_legacy_native_inputs(source, mo
         fresh=True, access=case.access, policy=p, cwd=work, transport_attempt='closed-no-session',
         native_settings=native, cli_environment=env, tool_environment=tool)
     assert ADDRESS not in env and no_session.agy_arguments
+    kwargs = dict(router=lab.router, context=case.context, request_schema=case.schema, access=case.access,
+                  cwd=work, schema=schema_file, cli_environment=cli_env, logical_owner=digest(owner),
+                  role=role, transport_attempt=start_attempt)
+    launch = agy_observation_launch(result, **kwargs)
+    assert launch.argv[0] == executable.path and '--conversation' not in launch.argv
+    assert json.loads(launch.argv[-1])['toolPermission'] == (
+        'proceed-in-sandbox' if role == 'author' else 'request-review')
+    assert launch.continuation is None and '--sandbox' in launch.argv
+
+    resumed = compile_local(lab.router, case.stage, case.context, case.schema, work, lab.run, case.operation,
+        fresh=True, access=case.access, policy=bound, cwd=work, transport_attempt=resume_attempt,
+        native_settings=native, cli_environment=cli_env, tool_environment=tool)
+    resumed_kwargs = {**kwargs, 'transport_attempt': resume_attempt, 'prior': launch,
+                      'conversation': 'synthetic-native-session'}
+    second = agy_observation_launch(resumed, **resumed_kwargs)
+    i = second.argv.index('--conversation')
+    assert second.argv[i + 1] == 'synthetic-native-session'
+    assert second.boundary == launch.boundary and second.continuation
+    assert second.physical_attempt != launch.physical_attempt
+    for update in ({'logical_owner': 'other'}, {'role': 'not-the-role'}, {'transport_attempt': 'another'},
+                   {'cli_environment': {**cli_env, 'GEMINI_API_KEY': 'synthetic'}}):
+        with pytest.raises(PolicyViolation):
+            agy_observation_launch(result, **{**kwargs, **update})
+    for update in ({'conversation': '--sandbox'}, {'prior': replace(launch, boundary='wrong-role-boundary')},
+                   {'prior': replace(launch, argv=(*launch.argv, '--settings'))},
+                   {'prior': replace(launch, physical_attempt=resume_attempt)}):
+        with pytest.raises(PolicyViolation, match='exact prior start'):
+            agy_observation_launch(resumed, **{**resumed_kwargs, **update})
+    with pytest.raises(PolicyViolation, match='original dedicated'):
+        agy_observation_launch(no_session, **kwargs)
+    with pytest.raises(PolicyViolation, match='original dedicated'):
+        agy_observation_launch(replace(result, agy_arguments=['--sandbox']), **kwargs)
+    schema_file.write_text('{}')
+    with pytest.raises(PolicyViolation, match='schema changed'):
+        agy_observation_launch(result, **kwargs)
+    schema_file.write_text(schema_text)
+    projection = service.artifacts.json(result.policy.skill_projection)
+    key = 'skills/projection/' + digest([projection['access'], projection['snapshot']])
+    lab.store.checkpoint(lab.run, key, {'fixture': 'wrong projection'})
+    with pytest.raises(AA2Error, match='skill_projection_invocation_binding_changed'):
+        agy_observation_launch(result, **kwargs)
+    lab.store.checkpoint(lab.run, key, result.policy.skill_projection)
+    with monkeypatch.context() as current:
+        current.setattr(lab.router.config, 'resolve', lambda *_: {**eff, 'fingerprint': 'changed'})
+        with pytest.raises(PolicyViolation, match='selected configuration changed'):
+            agy_observation_launch(result, **kwargs)
+    await require_ordinary_closed(lab, case)
+    lab.store.checkpoint(lab.run, 'task_state/T1', {'revision': 2, 'implementation': 'in_progress'})
+    with pytest.raises(PolicyViolation, match='lost the normal task consumer'):
+        agy_observation_launch(result, **kwargs)
+    with lab.store.connect() as db:
+        for prefix in ('provider-result/', 'candidate-dispatch/', 'invocation/'):
+            assert not lab.store.checkpoint_rows_db(db, lab.run, prefix=prefix)
+    assert lab.store.get(lab.run, lab._key(case)) == {'state': 'reserved', 'binding': fixture_reservation}
+    assert not list((lab.store.root / 'processes').glob('*.json'))
