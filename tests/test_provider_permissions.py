@@ -12,6 +12,8 @@ from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.provider_permissions import (
     PROOFS,
     READ_PURPOSES,
+    SKILL_PROOFS,
+    TERMINAL_PRIVATE_OBSERVATIONS,
     CapabilityReceipt,
     ProviderInvocationPolicy,
     ProviderMount,
@@ -124,6 +126,60 @@ def test_unknown_or_missing_native_capability_never_authorizes_dispatch(missing)
     receipt.provider_observed = False
     with pytest.raises(PolicyViolation):
         receipt.require(p)
+
+
+@pytest.mark.parametrize('kind', ['codex', 'antigravity'])
+@pytest.mark.parametrize('role', ['author', 'read_only'])
+@pytest.mark.parametrize('resuming', [False, True])
+async def test_v2_managed_launch_needs_trusted_terminal_private_evidence(tmp_path, monkeypatch, kind, role, resuming):
+    private = str(tmp_path / 'private')
+    p = policy(version=2, kind=kind, provider=kind, role=role, tool_environment_hash=digest({'HOME': 'tool'}),
+               mounts=[ProviderMount(source=private, target=private, permission='write', purpose='native_private')])
+    launch = ['/synthetic/cli', 'exec'] if kind == 'codex' else ['/synthetic/cli', '--sandbox']
+    resume = ['resume', 'fixture-session'] if kind == 'codex' else ['--conversation', 'fixture-session']
+    argv = [*launch, *resume] if resuming else launch
+    physical = 'fixture-physical-resume' if resuming else 'fixture-physical-start'
+    required = PROOFS | SKILL_PROOFS
+    receipt = CapabilityReceipt(policy_hash=digest(p.model_dump()), roles=[role], cleanup='cleaned',
+        provider_observed=True, observations=dict.fromkeys(required, 'passed'),
+        evidence={key: {'fixture-only': key} for key in required})
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail('An unverified managed invocation reached a native subprocess')
+
+    monkeypatch.setattr('auto_agents_2.managed_process.spawn_managed', forbidden)
+    runner = SandboxRunner(tmp_path)
+    async def check(message, *, command=argv, attempt=physical):
+        with pytest.raises(PolicyViolation, match=message):
+            await runner.spawn_provider(command, tmp_path, {}, p, receipt, transport_attempt=attempt)
+
+    await check('observations are absent')
+    proof = {key: digest(['fixture-only', key]) for key in TERMINAL_PRIVATE_OBSERVATIONS}
+    row = {'policy': receipt.policy_hash, 'argv': digest(argv), 'attempt': p.attempt,
+           'transport_attempt': physical, 'role': role, 'provider': kind,
+           'private_projection': digest([mount.model_dump() for mount in p.mounts]),
+           'tool_environment': p.tool_environment_hash}
+    receipt.evidence['private_inputs']['terminal'] = {'binding': row, 'artifacts': proof}
+    # Exact artifacts are structural fixture data, not records from a native
+    # observer. Never allow them to open the actual supervisor.
+    await check('no trusted ordinary observer')
+    await check('observations are absent', command=launch if resuming else [*launch, *resume])
+    await check('observations are absent', attempt=physical + '-other')
+    await check('exact private projection', attempt=None)
+    for changed, value in {'role': 'other', 'attempt': 'other', 'provider': 'other',
+                           'tool_environment': 'other', 'private_projection': 'other'}.items():
+        receipt.evidence['private_inputs']['terminal']['binding'] = {**row, changed: value}
+        await check('observations are absent')
+    receipt.evidence['private_inputs']['terminal']['binding'] = row
+    for name in TERMINAL_PRIVATE_OBSERVATIONS:
+        receipt.evidence['private_inputs']['terminal']['artifacts'] = {**proof, name: True}
+        await check('observations are absent')
+        receipt.evidence['private_inputs']['terminal']['artifacts'] = {k: v for k, v in proof.items() if k != name}
+        await check('observations are absent')
+    receipt.evidence['private_inputs']['terminal']['artifacts'] = proof
+    receipt.provider_observed = False
+    await check('capability unavailable')
+    assert not list((tmp_path / 'processes').glob('*.json'))
 
 
 def test_environment_filters_injections_and_preserves_cli_proxy_only(tmp_path):

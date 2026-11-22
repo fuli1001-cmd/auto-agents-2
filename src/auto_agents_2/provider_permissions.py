@@ -8,6 +8,7 @@ from an exit code or a model's report.
 from __future__ import annotations
 
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Literal
@@ -32,6 +33,10 @@ PROOFS = frozenset({'outer_projection', 'native_settings', 'source_access', 'dir
     'host_sockets', 'disabled_extensions', 'dynamic_configuration', 'explicit_denials', 'cleanup'})
 SKILL_PROOFS = frozenset({'skill_discovery_closure', 'skill_frozen_inputs', 'skill_source_entries',
                         'skill_native_constraint_intersection', 'skill_no_promotion'})
+TERMINAL_PRIVATE_OBSERVATIONS = frozenset({
+    'client_private_read', 'terminal_project_read', 'terminal_private_read_denied',
+    'terminal_descendant_private_read_denied',
+})
 
 
 class ProviderMount(Record):
@@ -87,6 +92,28 @@ class CapabilityReceipt(Record):
                 or set(self.observations) != required or set(self.evidence) != required
                 or any(self.observations[name] != 'passed' or not self.evidence[name] for name in required)):
             raise PolicyViolation('Provider capability unavailable or changed; preserve observations without dispatch')
+
+
+    def require_terminal_binding(self, policy, argv, transport_attempt):
+        # Binding only. Artifact names or hashes in a receipt are not authority
+        # or proof that a native observer ran. The managed launch gate still
+        # requires an independent trusted producer before any v2 dispatch.
+        private = [row.model_dump() for row in policy.mounts
+                   if row.purpose in {'native_private', 'native_settings'}]
+        if (type(transport_attempt) is not str or not transport_attempt or not private
+                or type(argv) not in (list, tuple) or not argv or any(type(arg) is not str for arg in argv)):
+            raise PolicyViolation('Native terminal isolation needs its exact private projection and invocation')
+        terminal = self.evidence.get('private_inputs', {}).get('terminal')
+        expected = {'policy': digest(policy.model_dump()), 'argv': digest(list(argv)),
+                    'attempt': policy.attempt, 'transport_attempt': transport_attempt,
+                    'role': policy.role, 'provider': policy.provider,
+                    'private_projection': digest(private), 'tool_environment': policy.tool_environment_hash}
+        if (type(terminal) is not dict or set(terminal) != {'binding', 'artifacts'}
+                or terminal['binding'] != expected or type(terminal['artifacts']) is not dict
+                or set(terminal['artifacts']) != TERMINAL_PRIVATE_OBSERVATIONS
+                or any(type(value) is not str or re.fullmatch(r'[0-9a-f]{64}', value) is None
+                       for value in terminal['artifacts'].values())):
+            raise PolicyViolation('Native terminal isolation observations are absent, incomplete or mismatched')
 
 
 def invocation_role(stage, access, candidates, *, run, operation, attempt):

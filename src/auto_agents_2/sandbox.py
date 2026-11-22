@@ -242,11 +242,17 @@ class SandboxRunner:
         cmd += ['--remount-ro', '/', '--chdir', str(cwd), '--', *argv]
         return cmd
 
-    async def spawn_provider(self, argv, cwd, env, policy, capability, *, forbidden=()):
+    async def spawn_provider(self, argv, cwd, env, policy, capability, *, forbidden=(), transport_attempt=None):
         """Launch only with matching, fully observed native capability evidence."""
         from .native_executable import ExecutableObservation
         from .util import digest
         capability.require(policy)
+        if policy.version == 2:
+            capability.require_terminal_binding(policy, argv, transport_attempt)
+            # No approved ordinary issuer can yet resolve these artifact refs
+            # to native terminal events. A caller's record (even a structurally
+            # complete one) must not open a managed v2 launch or a resume.
+            raise PolicyViolation('Native v2 terminal isolation has no trusted ordinary observer; no dispatch')
         if digest(env) != policy.cli_environment_hash:
             raise PolicyViolation('Provider transport environment changed after policy freeze')
         executable = await asyncio.to_thread(ExecutableObservation.read, argv[0])

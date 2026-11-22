@@ -192,6 +192,17 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
     assert bound["producer"] == owner_key and bound["producer_hash"] == digest(producer)
     assert bound["attempt"] == attempt and bound["access"] == digest(access.model_dump())
     assert all(row["status"] == "not_dispatched" for row in rows)
+    if role == "author":
+        from auto_agents_2.authoring import author_instructions
+
+        instructions = author_instructions(bound["stage"], access.purpose)
+    else:
+        from auto_agents_2.prompts import PromptCompiler
+
+        model = "gpt-6.2-sol" if kind == "codex" else "gemini-fixture"
+        prompt, _ = PromptCompiler().compile(bound["stage"], context, model=model)
+        instructions = prompt.split("</context>", 1)[1]
+    assert instructions.count("不得读取、输出或复制登录凭据。") == 1
 
     # Exercise the identical local production preparer using declared fixture
     # identity, not an observation, CapabilityReceipt or fake approval.

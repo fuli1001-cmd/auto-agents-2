@@ -296,6 +296,12 @@ scope_check = ('Before a large edit batch, a rename, or an edit with unclear sco
                'check the intended paths against allowed_paths (both ends of a rename); during long attempts, '
                'recheck your changed paths at natural milestones.')
 assert (scope_check in guidance) == bool(context.get('workspace_authoring') and not context.get('workspace_metadata_correction'))
+login_reminder = '不得读取、输出或复制登录凭据。'
+ordinary_writer = (context.get('workspace_authoring', {}).get('purpose') == 'implementation'
+                   and not context.get('workspace_metadata_correction'))
+ordinary_reviewer = context.get('review_kind') == 'implementation' and context.get('candidate_seal')
+assert (login_reminder in guidance) == bool(ordinary_writer)
+assert (login_reminder in wire.split('</context>', 1)[1]) == bool(ordinary_reviewer)
 if context.get('decision_request'):
     request = context['decision_request']
     response = dict(DECISION)

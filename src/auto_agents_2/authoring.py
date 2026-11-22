@@ -605,6 +605,10 @@ def author_instructions(stage, purpose=None):
     }
     if stage not in roles:
         raise StateConflict("Unknown direct author stage")
+    if (stage, purpose) == ("implement", "implementation"):
+        from .prompts import LOGIN_CREDENTIAL_REMINDER
+
+        roles[stage] += "\n" + LOGIN_CREDENTIAL_REMINDER
     if stage == "plan" and purpose == "plan_amendment":
         roles[stage] = (
             "Edit the complete resulting docs/aa2/plan.md. Return the scoped plan amendment metadata, "
