@@ -475,8 +475,13 @@ class EnvironmentManager:
         metadata_launch = readiness_command(self, argv, workspace, env, writes, reads,
             {'timeout': timeout, 'machine': machine, 'conda_manifest': conda_manifest,
              'npm_resolution': npm_resolution, 'cache_writes': list(cache_writes)})
-        if metadata_launch is not None:
-            options['_incident_launch'] = metadata_launch
+        from .candidate_initial_environment_runtime import before_command as initial_repair_command
+        initial_launch = initial_repair_command(self, argv, workspace)
+        if metadata_launch is not None and initial_launch is not None:
+            from .faults import StateConflict
+            raise StateConflict('Environment command cannot borrow another preparation owner')
+        if metadata_launch is not None or initial_launch is not None:
+            options['_incident_launch'] = metadata_launch or initial_launch
         logs = []
         secrets = [v for k, v in env.items() if SECRET.search(k)] + sensitive_values(workspace, self.config.load().sensitive_paths)
         artifacts = ArtifactStore(self.root)
@@ -550,6 +555,8 @@ class EnvironmentManager:
             await self.sandbox.stop(process)
             if metadata_launch is not None:
                 metadata_launch.observe(process, stdout, stderr, secrets)
+            if initial_launch is not None:
+                initial_launch.observe(process)
             if observed_failure is not None and process.cleanup_confirmed:
                 # Controller-only handoff, separate from the public v2 failure
                 # wire. A caller may durably bind it to its own preparation

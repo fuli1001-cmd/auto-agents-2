@@ -56,7 +56,9 @@ def scoped_source_manifest(root):
 @contextmanager
 def execution_scope(binding, candidates):
     from .candidate_environment_prerequisite import require_readiness_binding
+    from .candidate_initial_environment_runtime import require_binding as require_initial_runtime
     require_readiness_binding(candidates, binding)
+    require_initial_runtime(binding)
     data = candidates.execution_state(binding.candidate)
     token = _execution_scope.set(binding)
     try:
@@ -1335,8 +1337,6 @@ class CandidateWorkspace:
     def execution_state(self, ref):
         """Inspection may revisit accepted bytes; it cannot reopen source mutation."""
         data = self.record(ref)
-        from .candidate_initial_repair import refuse_unadmitted
-        refuse_unadmitted(self, ref, data)
         from .candidate_initial_resolution import refuse
         refuse(self, ref, data)
         from .candidate_environment_prerequisite import require_no_failure

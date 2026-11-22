@@ -255,6 +255,16 @@ accepted command plan or advancing a round. A prior spawn attempt, partial
 results, cancellation, missing proof or different inputs remain blocked; no
 check results or acceptance evidence are invented.
 
+The exact environment role can now use the ordinary managed Conda preparation
+and metadata path for an unchanged author seal with no runtime placeholders.
+It rechecks ownership after command compilation and before actual managed spawn.
+The environment start, each command start, each observed cleanup and the final
+runtime result have separate immutable records. A failed or unknown operation
+is not dispatched again. An intact completion can be read without re-running
+the environment or author. Node/frontend, runtime mount, and source derivation
+cases still require their own exact handoff. The ordinary task's whole formal
+verification and terminal continuation are not enabled by this role.
+
 Historical rejected tasks with an exact unused repair permit may initialize a
 direct-edit successor from their completely captured actual source. If accepted
 dependencies advanced, the controller merges the captured tree with the current
