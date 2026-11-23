@@ -161,6 +161,11 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
             if new_iteration:
                 raise IncompleteIteration(f"项目已有控制进程。请先执行：aa2 run --project {project}")
             if provider:
+                if getattr(engine, "_startup_login", None) is not None:
+                    from .provider_login_readiness import StartupLoginBlocked
+                    # An attachment does not own the controller lock needed to
+                    # validate (or switch) an isolated provider selection.
+                    raise StartupLoginBlocked("当前控制进程仍在运行；未切换 AA2 专用 provider。")
                 engine.config.resolve("clarify", provider)
                 old, new = engine.config.activate(provider)
                 store.event(None, "provider.changed", {"from": old, "to": new, "reason": "explicit"})

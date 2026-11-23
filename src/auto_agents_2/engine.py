@@ -95,6 +95,7 @@ from .prototype_review import (
     review_valid,
     validate_review,
 )
+from .provider_login_readiness import ArmedStartupLogin, LoginState, StartupLoginBlocked, StartupLoginStatus
 from .providers import Agent, ProviderRouter
 from .recovery import (
     ExecutionContract,
@@ -161,8 +162,12 @@ class Replan(AA2Error):
 class WorkflowEngine:
     def __init__(self, project: Path, *, agent: Agent | None = None,
                  sandbox: SandboxRunner | None = None,
-                 question_handler: Callable[[dict], Awaitable[str]] | None = None):
+                 question_handler: Callable[[dict], Awaitable[str]] | None = None,
+                 startup_login: ArmedStartupLogin | None = None):
         self.project = project.resolve()
+        if startup_login is not None and type(startup_login) is not ArmedStartupLogin:
+            raise PolicyViolation("Invalid isolated startup login authority")
+        self._startup_login = startup_login
         self.config = ConfigStore(self.project)
         self.store = Store(self.project)
         cfg = self.config.load()
@@ -217,6 +222,18 @@ class WorkflowEngine:
                 attached = self.store.run(run_id) if run_id else self.store.current()
                 if attached and (attached["status"] == "PAUSED" or self.store.get(attached["id"], "control/cancel")):
                     return attached
+            if self._startup_login is not None:
+                if not new_iteration:
+                    requested = self.store.run(run_id) if run_id else self.store.current()
+                    if not requested:
+                        raise AA2Error("尚无可恢复迭代，请通过 --requirements 提供原始需求")
+                    if requested["status"] in {"SUCCEEDED", "CANCELLED"}:
+                        return requested
+                startup_config = self.config.load()
+                self._startup_login.require(startup_config, provider)
+                if self.config.load() != startup_config:
+                    status = StartupLoginStatus(self._startup_login.kind, LoginState.UNKNOWN)
+                    raise StartupLoginBlocked(status.message() + "配置已变化，未启动或恢复任务。")
             self.store.migrate()
             self.sandbox.reap_orphans()
             self.resources.recover_disposable()

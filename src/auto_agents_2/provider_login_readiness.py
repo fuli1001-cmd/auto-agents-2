@@ -1,9 +1,4 @@
-"""Status only: never authenticate, probe the network, or issue dispatch authority.
-
-A future, explicitly armed isolated binding must be checked inside
-WorkflowEngine.start's nonblocking controller lock, before migrate, provider
-activation, admission or checkpoint writes. No isolated mode is wired here.
-"""
+"""Readiness only, never authentication, network probing, or dispatch authority."""
 from __future__ import annotations
 
 import os
@@ -11,9 +6,10 @@ import stat
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import Callable
 
 from .config import Config
-from .errors import ConfigurationError
+from .errors import AA2Error, ConfigurationError
 from .safe_files import directory_fd
 
 
@@ -22,6 +18,8 @@ class LoginState(str, Enum):
     ABSENT = "absent"
     PRESENT_UNVALIDATED = "present_unvalidated"
     UNKNOWN = "unknown"
+    UNAVAILABLE = "unavailable"
+    VERIFIED = "verified"
 
 
 _LABELS = {"codex": "Codex", "antigravity": "AGY"}
@@ -30,6 +28,8 @@ _MESSAGES = {
     LoginState.ABSENT: "未发现专用登录记录。请等待 AA2 提供经验证的独立终端登录指引。",
     LoginState.PRESENT_UNVALIDATED: "专用存储文件存在；未验证登录或网络。",
     LoginState.UNKNOWN: "无法安全确认专用登录状态；这不意味着需要重新登录。",
+    LoginState.UNAVAILABLE: "专用登录验证暂不可用；这不意味着需要重新登录。",
+    LoginState.VERIFIED: "已通过受信任的登录就绪验证；这不授予任务启动权限。",
 }
 
 
@@ -44,12 +44,51 @@ class StartupLoginStatus:
         return f"{label}｜AA2 专用登录：{_MESSAGES[self.state]}"
 
 
-def startup_login_status(config: Config, explicit: str | None) -> StartupLoginStatus:
-    """Use the configured selection without resolving any native auth inputs."""
-    selected = config.providers.get(explicit or config.active_provider)
+def _selection(config: Config, explicit: str | None) -> tuple[str, str]:
+    name = explicit or config.active_provider
+    selected = config.providers.get(name)
     if selected is None:
         raise ConfigurationError("指定的 provider 未在项目配置中定义；未检查登录。")
-    return StartupLoginStatus(selected.kind, LoginState.UNBOUND)
+    return name, selected.kind
+
+
+def startup_login_status(config: Config, explicit: str | None) -> StartupLoginStatus:
+    """Use the configured selection without resolving any native auth inputs."""
+    _, kind = _selection(config, explicit)
+    return StartupLoginStatus(kind, LoginState.UNBOUND)
+
+
+class StartupLoginBlocked(AA2Error):
+    code = "PROVIDER_LOGIN_NOT_READY"
+
+
+@dataclass(frozen=True)
+class ArmedStartupLogin:
+    """In-process boundary for a trusted, already-validated isolated provider.
+
+    Not made from project config, CLI arguments, automations or provider output.
+    No production issuer or selector is wired yet. A future issuer owns real
+    native observations; the authentication and dispatch gates are separate.
+    """
+
+    provider: str
+    kind: str
+    revision: int
+    observe: Callable[[], LoginState]
+
+    def require(self, config: Config, explicit: str | None) -> None:
+        name, kind = _selection(config, explicit)
+        state = LoginState.UNKNOWN
+        if (name, kind, config.config_revision) == (self.provider, self.kind, self.revision) and kind in _LABELS:
+            try:
+                observed = self.observe()
+            except Exception:
+                # Report only a bounded local state, never arbitrary native output.
+                observed = LoginState.UNKNOWN
+            if type(observed) is LoginState:
+                state = observed
+        if state is not LoginState.VERIFIED:
+            raise StartupLoginBlocked(StartupLoginStatus(kind, state).message() + "未启动或恢复任务。")
 
 
 def observe_dedicated_file(parent: Path, filename: str) -> LoginState:
