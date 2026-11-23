@@ -47,8 +47,11 @@ def scope(tmp_path, monkeypatch):
     return config, project_state, binding, home, private, leaf
 
 
-async def test_issued_agy_binding_reports_only_metadata_and_still_blocks_startup(scope, monkeypatch):
-    config, project_state, binding, _, _, leaf = scope
+@pytest.mark.parametrize("native_mode", [0o700, 0o755])
+async def test_issued_agy_binding_reports_only_metadata_and_still_blocks_startup(scope, monkeypatch, native_mode):
+    config, project_state, binding, _, private, leaf = scope
+    private.parent.chmod(native_mode)
+    private.chmod(native_mode)
     before = leaf.stat()
     os_open, os_stat = os.open, os.stat
     leaves = []
@@ -96,7 +99,8 @@ def test_unissued_stale_wrong_provider_or_wrong_project_never_looks_at_root(scop
 
 
 @pytest.mark.parametrize("drift", ["absent-leaf", "absent-native-config", "unsafe-mode", "hardlink", "symlink",
-                                  "replaced-backing", "ancestor-symlink", "wrong-controller"])
+                                  "replaced-backing", "ancestor-symlink", "writable-ancestor",
+                                  "writable-native-config", "wrong-controller"])
 def test_unprepared_or_unsafe_bound_agy_file_never_suggests_login_missing(scope, drift, monkeypatch):
     config, project_state, binding, home, private, leaf = scope
     if drift == "absent-leaf":
@@ -116,6 +120,10 @@ def test_unprepared_or_unsafe_bound_agy_file_never_suggests_login_missing(scope,
     elif drift == "ancestor-symlink":
         other = private.parent.rename(home / "linked-gemini")
         private.parent.symlink_to(other, target_is_directory=True)
+    elif drift == "writable-ancestor":
+        private.parent.chmod(0o775)
+    elif drift == "writable-native-config":
+        private.chmod(0o757)
     elif drift == "wrong-controller":
         state = project_state.parent.parent / "other" / "aa2-controller-private"
         state.mkdir(mode=0o700, parents=True)

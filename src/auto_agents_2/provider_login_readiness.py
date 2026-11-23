@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shlex
 import stat
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -87,6 +88,23 @@ def agy_file_readiness_ref(provider: str, revision: int, project_state: Path) ->
     return digest(["agy-dedicated-file-readiness-v1", provider, revision, str(project)])
 
 
+def _agy_dedicated_file_present(home: Path, identity: tuple[int, int, int]) -> bool:
+    # The outer directory is owner-only, but native AGY creates nested config
+    # directories with mode 0755 before umask. Require the same pinned root
+    # and exact owner-controlled, non-writable-by-others descendants.
+    with directory_fd(home) as parent, ExitStack() as nested:
+        info = os.fstat(parent)
+        if (info.st_dev, info.st_ino, info.st_uid) != identity or stat.S_IMODE(info.st_mode) != 0o700:
+            return False
+        for component in (".gemini", "antigravity-cli"):
+            parent = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            nested.callback(os.close, parent)
+            info = os.fstat(parent)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o022:
+                return False
+        return _dedicated_leaf_metadata(parent, "antigravity-oauth-token") is LoginState.PRESENT_UNVALIDATED
+
+
 def _agy_file_metadata(config, provider, project_state, backing):
     # There is no installed issuer. In particular, a login file existing
     # anywhere is not authority to inspect the dedicated or daily profile.
@@ -110,8 +128,7 @@ def _agy_file_metadata(config, provider, project_state, backing):
         # Installed ordinary print CLI uses this path under its own HOME.
         # Do not read the file, probe any service, inspect keyring or fall back
         # to other storage. An absent or unsafe path does not imply re-login.
-        if observe_dedicated_file(home / ".gemini/antigravity-cli",
-                                  "antigravity-oauth-token") is LoginState.PRESENT_UNVALIDATED:
+        if _agy_dedicated_file_present(home, backing.identities[1]):
             bound_home()
             return LoginState.PRESENT_UNVALIDATED
     except (PolicyViolation, KeyError, ImportError, OSError, TypeError, ValueError):
@@ -315,13 +332,17 @@ def observe_dedicated_file(parent: Path, filename: str) -> LoginState:
             info = os.fstat(fd)
             if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
                 return LoginState.UNKNOWN
-            try:
-                info = os.stat(filename, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                return LoginState.ABSENT
-            if (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
-                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1):
-                return LoginState.PRESENT_UNVALIDATED
+            return _dedicated_leaf_metadata(fd, filename)
     except (OSError, ValueError):
-        pass
+        return LoginState.UNKNOWN
+
+
+def _dedicated_leaf_metadata(parent: int, filename: str) -> LoginState:
+    try:
+        info = os.stat(filename, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return LoginState.ABSENT
+    if (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1):
+        return LoginState.PRESENT_UNVALIDATED
     return LoginState.UNKNOWN
