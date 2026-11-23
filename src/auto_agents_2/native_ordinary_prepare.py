@@ -315,8 +315,7 @@ def codex_fixture_launch(prepared, *, cwd, schema, output, cli_environment, logi
 
     config_sha = digest(raw)
     binding = digest([prepared.codex_fixture_binding, config_sha, [str(cwd), str(schema), str(output)]])
-    args = [exe.path, 'exec', '--skip-git-repo-check', '-C', str(cwd), '--json',
-            '--output-schema', str(schema), '-o', str(output)]
+    args = _codex_exec_args(exe.path, cwd, schema, output)
     if prior_thread is not None or prior_binding is not None:
         try:
             if prior_binding != binding or str(UUID(prior_thread)) != prior_thread:
@@ -325,6 +324,124 @@ def codex_fixture_launch(prepared, *, cwd, schema, output, cli_environment, logi
             raise PolicyViolation('Codex fixture resume needs its original frozen launch binding') from exc
         args += ['resume', prior_thread]
     return CodexFixtureLaunch(tuple(args + ['-']), config_sha, binding)
+
+
+def _codex_exec_args(executable, cwd, schema, output):
+    return [executable, 'exec', '--skip-git-repo-check', '-C', str(cwd), '--json',
+            '--output-schema', str(schema), '-o', str(output)]
+
+
+@dataclass(frozen=True)
+class CodexReviewPreparation:
+    """A non-executable result, not a native observation or launch capability."""
+
+    binding: str
+    status: str = field(default='not_dispatched', init=False)
+    reason: str = field(default='codex_readonly_transport_unavailable', init=False)
+
+
+def prepare_codex_review(router, context, schema, workspace, run, operation, *, access, policy,
+                         transport_attempt, native_settings, cli_environment, tool_environment,
+                         private_backing, controller_state, forbidden=()):
+    """Prepare one first ordinary isolated Codex review without admitting a turn.
+
+    The caller must already own the invocation inputs. This does not enroll,
+    start AA2, stage invocation I/O, reserve an attempt, or return a runnable command.
+    """
+    from .codex_local_status import _approved_executable
+    from .provider_login_readiness import LoginState, observe_dedicated_file
+
+    store = router.store
+    policy_ref = store.get(run, 'skills/policy')
+
+    def current_owner():
+        return ordinary_owner(router, 'review', context, schema, workspace, run, operation,
+                              True, access, policy_ref)
+
+    owner = current_owner()
+    cfg = router.config.load()
+    if (not owner or owner['kind'] != 'codex' or not cfg.isolated_provider_login
+            or not isinstance(policy, ProviderInvocationPolicy)
+            or (policy.version, policy.role, policy.kind, policy.authorization_ref) !=
+               (2, 'read_only', 'codex', digest(owner))
+            or policy.tools or type(transport_attempt) is not str
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', transport_attempt)
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', run)):
+        raise PolicyViolation('Codex review plan needs the exact first ordinary isolated reviewer')
+    if (type(native_settings) is not dict or set(native_settings) != {'approval_policy', 'features'}
+            or native_settings['approval_policy'] != 'never' or type(native_settings['features']) is not dict
+            or set(native_settings['features']) != {'plugins'} or native_settings['features']['plugins'] is not False):
+        raise PolicyViolation('Codex review plan does not accept native route, authentication or tool overrides')
+
+    provider = owner['provider']
+
+    def require_unused():
+        if any(store.get(run, key) is not None for key in (
+                f'invocation/{operation}', f'provider-result/{operation}', f'infra/{operation}/{provider}')):
+            raise PolicyViolation('Codex review plan does not retry or resume a prior native attempt')
+
+    require_unused()
+    controller_state = require_controller_backing_state(controller_state, store.root)
+    forbidden = tuple(forbidden)
+    private, _ = prepare_invocation_backing(
+        private_backing, policy, state=store.root, workspace=workspace, transport_attempt=transport_attempt,
+        cli_environment=cli_environment, tool_environment=tool_environment, forbidden=forbidden,
+        controller_state=controller_state)
+    selected = Path(private.source)
+    if observe_dedicated_file(selected, 'auth.json') is not LoginState.PRESENT_UNVALIDATED:
+        raise PolicyViolation('Codex review plan needs the protected dedicated file metadata')
+    executable = _approved_executable(controller_state, cfg.providers[provider].binary, store.root)
+    if executable is None:
+        raise PolicyViolation('Codex review plan needs the trusted selected executable')
+    runtime = [row for row in policy.mounts if Path(executable.path).is_relative_to(row.target)]
+    if (len(runtime) != 1 or runtime[0].source != runtime[0].target
+            or runtime[0].permission != 'read' or runtime[0].purpose not in {'runtime', 'system'}):
+        raise PolicyViolation('Codex review plan needs the exact trusted executable projection')
+
+    # Use only the existing controller staging layout, not caller-picked I/O,
+    # and check its exact schema before the compiler builds the skill projection.
+    attempt_dir = canonical_path(str(store.root / 'attempts' / run / transport_attempt))
+    schema_file, out = attempt_dir / 'schema.json', canonical_path(str(attempt_dir / 'out'))
+    output = out / 'result.json'
+    if (ProviderMount(source=str(schema_file), target=str(schema_file), permission='read',
+                      purpose='material') not in policy.mounts
+            or [row for row in policy.mounts if row.purpose == 'output'] != [
+                ProviderMount(source=str(out), target=str(out), permission='write', purpose='output')]):
+        raise PolicyViolation('Codex review plan needs its exact staged schema and private output')
+
+    def schema_bytes():
+        expected = (json.dumps(strict_schema(schema), ensure_ascii=True, indent=2) + '\n').encode()
+        try:
+            canonical_path(str(schema_file))
+            if (not out.is_dir() or output.exists() or output.is_symlink()
+                    or native_input_bytes(schema_file) != expected):
+                raise ValueError
+        except (ConfigurationError, ValueError, OSError) as exc:
+            raise PolicyViolation('Codex review plan needs the unchanged schema and an empty output slot') from exc
+        return expected
+
+    schema_hash = digest(schema_bytes())
+    prepared = compile_local(router, 'review', context, schema, workspace, run, operation,
+        fresh=True, access=access, policy=policy, cwd=workspace, transport_attempt=transport_attempt,
+        native_settings=native_settings, cli_environment=cli_environment, tool_environment=tool_environment,
+        forbidden=forbidden, private_backing=private_backing, controller_state=controller_state)
+    if (prepared.executable != executable or current_owner() != owner
+            or not router.config.load().isolated_provider_login
+            or _approved_executable(controller_state, executable.path, store.root) != executable
+            or observe_dedicated_file(selected, 'auth.json') is not LoginState.PRESENT_UNVALIDATED):
+        raise PolicyViolation('Codex review plan owner, executable or backing changed after preparation')
+    require_unused()
+    schema_bytes()
+
+    # Keep a non-executable commitment to the exact first-party account
+    # recipe. Effective native settings and terminal isolation are unobserved.
+    argv = [*_codex_exec_args(executable.path, workspace, schema_file, output), '-']
+    require_offline_backing(prepared, state=store.root, controller_state=controller_state,
+                            argv=argv, cwd=workspace, env=cli_environment)
+    layer = {**prepared.codex_layer, 'model': policy.model, 'model_reasoning_effort': policy.effort,
+             'model_provider': 'openai', 'forced_login_method': 'chatgpt'}
+    return CodexReviewPreparation(digest(['codex-first-ordinary-review-v1', prepared.controller_binding,
+                                         schema_hash, layer, argv]))
 
 
 def compile_local(router, stage, context, schema, workspace, run, operation, *, fresh, access,
