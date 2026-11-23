@@ -81,13 +81,52 @@ def _configured_codex_backing(provider: str, project_state: Path, authorization_
     return state, backing
 
 
-def _startup_metadata(config: Config, explicit: str | None, project_state: Path | None):
+def agy_file_readiness_ref(provider: str, revision: int, project_state: Path) -> str:
+    """Bind an externally authorized AGY file observation; issue no authority."""
+    project = canonical_path(str(project_state))
+    return digest(["agy-dedicated-file-readiness-v1", provider, revision, str(project)])
+
+
+def _agy_file_metadata(config, provider, project_state, backing):
+    # There is no installed issuer. In particular, a login file existing
+    # anywhere is not authority to inspect the dedicated or daily profile.
+    if backing is None:
+        return LoginState.UNAVAILABLE
+    if type(backing) is not PrivateProviderBacking or project_state is None:
+        return LoginState.UNKNOWN
+    try:
+        project_state = canonical_path(str(project_state))
+        nonce = agy_file_readiness_ref(provider, config.config_revision, project_state)
+        if ((backing.provider, backing.kind, backing.authorization_ref) != (provider, "antigravity", nonce)
+                or project_state.parent not in backing.forbidden):
+            return LoginState.UNKNOWN
+        state = require_controller_backing_state(_installed_controller_state(), project_state)
+
+        def bound_home():
+            return require_backing_path(backing, state=state, provider=provider, kind="antigravity",
+                                        authorization_ref=nonce)
+
+        home = bound_home()
+        # Installed ordinary print CLI uses this path under its own HOME.
+        # Do not read the file, probe any service, inspect keyring or fall back
+        # to other storage. An absent or unsafe path does not imply re-login.
+        if observe_dedicated_file(home / ".gemini/antigravity-cli",
+                                  "antigravity-oauth-token") is LoginState.PRESENT_UNVALIDATED:
+            bound_home()
+            return LoginState.PRESENT_UNVALIDATED
+    except (PolicyViolation, KeyError, ImportError, OSError, TypeError, ValueError):
+        pass
+    return LoginState.UNKNOWN
+
+
+def _startup_metadata(config: Config, explicit: str | None, project_state: Path | None, *,
+                      agy_file_backing: PrivateProviderBacking | None = None):
     """Metadata only for the configured isolated provider; never inspect a daily profile."""
     provider, kind = _selection(config, explicit)
     if not config.isolated_provider_login:
         return StartupLoginStatus(kind, LoginState.UNBOUND), None
-    # No authenticated ordinary AGY file backend or issuer is approved. Do
-    # not inspect a prior enrollment, old keyring, or another provider instead.
+    if kind == "antigravity":
+        return StartupLoginStatus(kind, _agy_file_metadata(config, provider, project_state, agy_file_backing)), None
     if kind != "codex":
         return StartupLoginStatus(kind, LoginState.UNAVAILABLE), None
     if project_state is None:
@@ -103,14 +142,16 @@ def _startup_metadata(config: Config, explicit: str | None, project_state: Path 
     return StartupLoginStatus(kind, result), (provider, state, binding, private, nonce)
 
 
-def startup_login_status(config: Config, explicit: str | None, *, project_state: Path | None = None) -> StartupLoginStatus:
-    return _startup_metadata(config, explicit, project_state)[0]
+def startup_login_status(config: Config, explicit: str | None, *, project_state: Path | None = None,
+                         agy_file_backing: PrivateProviderBacking | None = None) -> StartupLoginStatus:
+    return _startup_metadata(config, explicit, project_state, agy_file_backing=agy_file_backing)[0]
 
 
 async def configured_startup_report(config: Config, explicit: str | None, *,
-                                    project_state: Path, cwd: Path | None = None):
-    status, scope = _startup_metadata(config, explicit, project_state)
-    if status.state is LoginState.PRESENT_UNVALIDATED and scope is not None:
+                                    project_state: Path, cwd: Path | None = None,
+                                    agy_file_backing: PrivateProviderBacking | None = None):
+    status, scope = _startup_metadata(config, explicit, project_state, agy_file_backing=agy_file_backing)
+    if status.kind == "codex" and status.state is LoginState.PRESENT_UNVALIDATED and scope is not None:
         from .codex_local_status import codex_local_session_recognized
 
         provider, state, binding, private, nonce = scope
@@ -124,10 +165,12 @@ async def configured_startup_report(config: Config, explicit: str | None, *,
     return status, _codex_startup_guidance(config, explicit, status, scope, project_state=project_state, cwd=cwd)
 
 
-async def require_configured_startup_login(config: Config, explicit: str | None, *, project_state: Path) -> NoReturn:
+async def require_configured_startup_login(config: Config, explicit: str | None, *, project_state: Path,
+                                           agy_file_backing: PrivateProviderBacking | None = None) -> NoReturn:
     # No live login/qualification issuer is installed. Even positive metadata
     # can never open dispatch, fall through to daily auth, or switch providers.
-    status, guide = await configured_startup_report(config, explicit, project_state=project_state)
+    status, guide = await configured_startup_report(config, explicit, project_state=project_state,
+                                                     agy_file_backing=agy_file_backing)
     raise StartupLoginBlocked(status.message() + "未启动或恢复任务，也未尝试其他 provider。", guidance=guide)
 
 
