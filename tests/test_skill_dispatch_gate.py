@@ -360,7 +360,10 @@ def _exercise_controller_private_backing(source, runner, case_args, standard, ef
             pytest.fail("a backed preparation must not discover or fingerprint default native inputs")
 
         isolated.setattr(router, "effective", no_legacy_fingerprint)
-        isolated.setattr(router.config, "resolve", lambda stage, provider: enabled)
+        def resolve_inline(stage, provider, *, isolated_native=False):
+            assert isolated_native
+            return enabled
+        isolated.setattr(router.config, "resolve", resolve_inline)
         prepared = compile_local(*case_args, **ready)
         native_mount, = [row for row in prepared.policy.mounts if row.purpose == "native_private"]
         assert native_mount == projection(selected, "write", "native_private")

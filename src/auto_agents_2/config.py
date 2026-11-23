@@ -256,7 +256,7 @@ class ConfigStore:
         except (OSError, ValueError, TypeError):
             raise ConfigurationError("Cannot validate or update configuration") from None
 
-    def resolve(self, stage: str, provider: str | None = None) -> dict:
+    def resolve(self, stage: str, provider: str | None = None, *, isolated_native=False) -> dict:
         cfg = self.load()
         name = provider or cfg.active_provider
         if name not in cfg.providers:
@@ -265,13 +265,17 @@ class ConfigStore:
         level = cfg.efforts.get(stage, cfg.efforts.get("review", "balanced"))
         if level not in spec.profile_map:
             raise ConfigurationError(f"{name}: no profile for level {level}")
-        environment = dict(os.environ)
+        profile = spec.profile_map[level]
+        if isolated_native and (not isinstance(profile, Profile) or profile.file or profile.environment
+                or profile.extra_args or spec.environment or spec.extra_args or not Path(spec.binary).is_absolute()
+                or Path(spec.binary).resolve() != Path(spec.binary)):
+            raise ConfigurationError("Isolated provider preparation needs its exact executable and inline profile")
+        environment = {} if isolated_native else dict(os.environ)
         for key, value in spec.environment.items():
             if value is None:
                 environment.pop(key, None)
             else:
                 environment[key] = os.path.expanduser(value)
-        profile = spec.profile_map[level]
         native_profile = ""
         model = ""
         fingerprints = []
@@ -342,10 +346,13 @@ class ConfigStore:
                   "prompt_profile": profile.prompt_profile}
         from .workspace import file_digest
         try:
-            native = Path(environment.get("CODEX_HOME", "~/.codex")).expanduser() / "config.toml"
-            from .transports import native_input_bytes
-            native_hash = digest(native_input_bytes(native, optional=True)) if spec.kind == "codex" else ""
-            public["fingerprint"] = digest(["provider-execution-v3", public, str(Path(binary).resolve()),
+            native_hash = ""
+            if spec.kind == "codex" and not isolated_native:
+                from .transports import native_input_bytes
+                native = Path(environment.get("CODEX_HOME", "~/.codex")).expanduser() / "config.toml"
+                native_hash = digest(native_input_bytes(native, optional=True))
+            tag = "provider-isolated-inline-v1" if isolated_native else "provider-execution-v3"
+            public["fingerprint"] = digest([tag, public, str(Path(binary).resolve()),
                 file_digest(Path(binary)), environment, native_hash])
         except OSError as exc:
             raise ConfigurationError("Cannot establish provider execution identity") from exc

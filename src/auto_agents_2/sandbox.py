@@ -190,11 +190,18 @@ class SandboxRunner:
         return SharedCache(config).browser_reads(workspace)
 
     def provider_command(self, argv, cwd, policy, *, forbidden=()):
-        """Minimal provider projection, separate from formal execution mounts.
+        """Normal projection never permits a writable backing outside project state."""
+        return self._provider_command(argv, cwd, policy, forbidden=forbidden)
 
-        This only constructs the outer CLI view. Native tool isolation is a
-        separate prerequisite enforced by spawn_provider, not inferred here.
-        """
+    def prepare_offline_backed_projection(self, argv, cwd, env, prepared, *, controller_state, forbidden=()):
+        """No-network argument preparation only, never ordinary dispatch."""
+        from .native_ordinary_prepare import LocalNativeCompilation
+        if type(prepared) is not LocalNativeCompilation:
+            raise PolicyViolation("Offline provider projection needs its exact controller backing preparation")
+        return self._provider_command(argv, cwd, prepared.policy, forbidden=forbidden,
+                                      offline_backing=(prepared, env, controller_state))
+
+    def _provider_command(self, argv, cwd, policy, *, forbidden, offline_backing=None):
         from .candidate_workspace import current_execution
         from .provider_permissions import canonical_path, validate_mounts
         if self.test_unconfined or not Path(self.binary).is_file():
@@ -202,6 +209,12 @@ class SandboxRunner:
         if current_execution() is not None:
             raise PolicyViolation('Provider projection cannot inherit a formal execution binding')
         cwd = canonical_path(str(cwd))
+        scoped_external = None
+        if offline_backing is not None:
+            from .native_ordinary_prepare import require_offline_backing
+            prepared, env, controller_state = offline_backing
+            scoped_external = require_offline_backing(prepared, state=self.root, controller_state=controller_state,
+                                                       argv=argv, cwd=cwd, env=env)
         source = cwd
         skill_mounts = []
         if policy.skill_projection is not None:
@@ -217,7 +230,7 @@ class SandboxRunner:
                                  skill_mounts=skill_mounts)
         for row in mounts:
             backing = Path(row.source)
-            if row.permission == 'write' and not backing.is_relative_to(self.root):
+            if row.permission == 'write' and not backing.is_relative_to(self.root) and row != scoped_external:
                 raise PolicyViolation('Provider writes require invocation-owned state subdirectories')
             if row.purpose in {'runtime', 'system'} and (backing == self.root.parent
                     or backing.is_relative_to(self.root.parent) or self.root.parent.is_relative_to(backing)):
@@ -228,6 +241,8 @@ class SandboxRunner:
             raise PolicyViolation('Provider executable is outside its selected runtime projection')
         cmd = [self.binary, '--die-with-parent', '--new-session', '--unshare-pid', '--unshare-ipc',
                '--tmpfs', '/', '--dev', '/dev', '--proc', '/proc']
+        if scoped_external is not None:
+            cmd.append('--unshare-net')
         for row in mounts:
             cmd += ['--bind' if row.permission == 'write' else '--ro-bind', row.source, row.target]
         for link, destination in policy.runtime_links.items():

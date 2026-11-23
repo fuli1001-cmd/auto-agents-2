@@ -20,7 +20,11 @@ from .private_provider_backing import (
     CODEX_AUTH_STORE,
     CODEX_AUTH_STORE_KEY,
     INVOCATION_BACKING,
+    PrivateProviderBacking,
+    invocation_backing_ref,
     prepare_invocation_backing,
+    require_backing_path,
+    require_controller_backing_state,
 )
 from .provider_permissions import ProviderInvocationPolicy, ProviderMount, canonical_path, validate_mounts
 from .resources import ResourceManager
@@ -46,6 +50,38 @@ class LocalNativeCompilation:
     agy_preparation: str | None = field(default=None, repr=False)
     codex_fixture_binding: str | None = field(default=None, repr=False)
     codex_fixture_schema: str | None = field(default=None, repr=False)
+    controller_backing: tuple[Path, Path, PrivateProviderBacking] | None = field(default=None, repr=False)
+    controller_binding: str | None = field(default=None, repr=False)
+
+
+def _controller_binding(prepared):
+    project_state, controller_state, backing = prepared.controller_backing
+    exe = prepared.executable
+    return digest([prepared.policy.model_dump(), prepared.logical_owner, prepared.transport_attempt,
+                   str(project_state), str(controller_state), backing.identities, exe.path, exe.sha256, exe.identity])
+
+
+def require_offline_backing(prepared, *, state, controller_state, argv, cwd, env):
+    """Revalidate one controller-compiled external mount for the offline runner."""
+    if (type(prepared) is not LocalNativeCompilation or prepared.controller_backing is None
+            or prepared.controller_binding is None or prepared.controller_binding != _controller_binding(prepared)
+            or prepared.controller_backing[:2] != (state, controller_state)):
+        raise PolicyViolation("Offline provider projection needs its exact controller backing preparation")
+    policy = prepared.policy
+    bound = prepared.controller_backing[2]
+    scope = require_controller_backing_state(controller_state, state)
+    reference = invocation_backing_ref(prepared.logical_owner, prepared.transport_attempt)
+    selected = require_backing_path(bound, state=scope, provider=policy.provider, kind=policy.kind,
+                                    authorization_ref=reference)
+    mount = ProviderMount(source=str(selected), target=str(selected), permission="write", purpose="native_private")
+    private_env = "CODEX_HOME" if policy.kind == "codex" else "HOME"
+    if (policy.version != 2 or policy.skill_projection is None or prepared.logical_owner != policy.authorization_ref
+            or [row for row in policy.mounts if row.purpose == "native_private"] != [mount]
+            or [row.target for row in policy.mounts if row.purpose == "source"] != [str(cwd)]
+            or env.get(private_env) != str(selected) or digest(env) != policy.cli_environment_hash
+            or not argv or argv[0] != prepared.executable.path or ExecutableObservation.read(argv[0]) != prepared.executable):
+        raise PolicyViolation("Offline provider projection differs from its exact owner, executable, or environment")
+    return mount
 
 
 @dataclass(frozen=True)
@@ -293,7 +329,7 @@ def codex_fixture_launch(prepared, *, cwd, schema, output, cli_environment, logi
 
 def compile_local(router, stage, context, schema, workspace, run, operation, *, fresh, access,
                   policy, cwd, transport_attempt, native_settings, cli_environment,
-                  tool_environment, forbidden=(), private_backing=None):
+                  tool_environment, forbidden=(), private_backing=None, controller_state=None):
     """Compile verified local structure; native identity is a declared input only.
 
     There is deliberately no capability/observation producer or spawn here.
@@ -317,7 +353,8 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     fields.update(purpose=access.purpose, access_hash=owner['access'], authorization_ref=owner_hash)
 
     dedicated_keyring = ADDRESS in cli_environment or bool(MARKERS.intersection(policy.native_identity))
-    if INVOCATION_BACKING in policy.native_identity or (dedicated_keyring and private_backing is not None):
+    if (INVOCATION_BACKING in policy.native_identity or (dedicated_keyring and private_backing is not None)
+            or (controller_state is not None and private_backing is None)):
         raise PolicyViolation('Local native private scope needs one controller-owned binding')
     if dedicated_keyring:
         require_keyring(policy, cli_environment)
@@ -325,8 +362,12 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     def selection():
         # Neither the dedicated AGY route nor a backed preparation may inspect
         # or fingerprint legacy native inputs. The controller supplies settings.
-        selected = (router.config.resolve(stage, owner['provider']) if policy.kind == 'antigravity' or private_backing is not None
-                    else router.effective(stage, owner['provider']))
+        if private_backing is not None:
+            selected = router.config.resolve(stage, owner['provider'], isolated_native=True)
+        elif policy.kind == 'antigravity':
+            selected = router.config.resolve(stage, owner['provider'])
+        else:
+            selected = router.effective(stage, owner['provider'])
         return {name: selected[name] for name in ('provider', 'kind', 'level', 'model', 'effort', 'fingerprint')}, selected
 
     selected, effective = selection()
@@ -345,7 +386,7 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     def private_selection():
         return prepare_invocation_backing(private_backing, policy, state=store.root, workspace=workspace,
             transport_attempt=transport_attempt, cli_environment=cli_environment,
-            tool_environment=tool_environment, forbidden=forbidden)
+            tool_environment=tool_environment, forbidden=forbidden, controller_state=controller_state)
 
     base_mounts = list(policy.mounts)
     native_identity = dict(policy.native_identity)
@@ -387,6 +428,9 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     if dedicated_keyring:
         require_keyring(value, cli_environment)
     prepared = LocalNativeCompilation(value, owner_hash, transport_attempt, executable, codex_layer, agy_arguments)
+    if controller_state is not None:
+        prepared = replace(prepared, controller_backing=(store.root, controller_state, private_backing))
+        prepared = replace(prepared, controller_binding=_controller_binding(prepared))
     if dedicated_keyring:
         prepared = replace(prepared, agy_schema=digest(strict_schema(schema)))
         prepared = replace(prepared, agy_preparation=_agy_preparation(prepared))

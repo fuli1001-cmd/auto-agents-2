@@ -21,6 +21,7 @@ INVOCATION_BACKING = "native_private_backing"
 CODEX_AUTH_STORE_KEY = "cli_auth_credentials_store"
 CODEX_AUTH_STORE = "file"
 _INVOCATION_ROOT = "native-private-backing"
+_CONTROLLER_DIRECTORY = "aa2-controller-private"
 
 
 def _overlaps(left: Path, right: Path) -> bool:
@@ -78,6 +79,19 @@ class PrivateProviderBacking:
                 or _identities(root, kind) != self.identities):
             raise PolicyViolation("Private provider backing or protected path identity changed")
 
+def require_controller_backing_state(state: Path, project_state: Path) -> Path:
+    """Explicit controller namespace, never derived from project or provider settings."""
+    state = canonical_path(str(state))
+    if state.name != _CONTROLLER_DIRECTORY or _overlaps(state, project_state.parent):
+        raise PolicyViolation("Provider backing needs its separate controller namespace")
+    try:
+        with directory_fd(state) as fd:
+            _private_stat(fd)
+    except (OSError, ValueError):
+        raise PolicyViolation("Provider controller backing state is absent or unsafe") from None
+    return state
+
+
 def require_backing_path(backing, *, state, provider, kind, authorization_ref) -> Path:
     if type(backing) is not PrivateProviderBacking:
         raise PolicyViolation("Invocation private backing requires its exact controller authorization")
@@ -93,12 +107,13 @@ def invocation_backing_ref(owner: str, transport_attempt: str) -> str:
 
 
 def prepare_invocation_backing(backing, policy, *, state, workspace, transport_attempt,
-                               cli_environment, tool_environment, forbidden):
+                               cli_environment, tool_environment, forbidden, controller_state=None):
     """Bind one preapproved private directory, without authorizing a spawn."""
     if type(transport_attempt) is not str or not transport_attempt:
         raise PolicyViolation("Invocation private backing requires its exact controller authorization")
     ref = invocation_backing_ref(policy.authorization_ref, transport_attempt)
-    selected = require_backing_path(backing, state=state, provider=policy.provider, kind=policy.kind,
+    scope = state if controller_state is None else require_controller_backing_state(controller_state, state)
+    selected = require_backing_path(backing, state=scope, provider=policy.provider, kind=policy.kind,
                                     authorization_ref=ref)
     root = selected.parent
     if any(_overlaps(root, canonical_path(str(p))) for p in (workspace, *forbidden)):
