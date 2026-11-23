@@ -324,3 +324,46 @@ def test_configured_busy_and_completed_paths_do_not_probe_or_switch(startup, mon
     before = snapshot(cfg, store)
     res = CliRunner().invoke(cli.app, args)
     assert res.exit_code == 0 and snapshot(cfg, store) == before
+
+@pytest.mark.parametrize("entry", ["run", "resume", "check"])
+def test_native_local_status_enriches_only_selected_cli_and_never_grants_ready(startup, tmp_path, monkeypatch, entry):
+    from auto_agents_2 import codex_local_status as native_status
+    from auto_agents_2 import provider_login_readiness as readiness
+
+    project, cfg, store = startup
+    enable_configured_isolation(cfg)
+    state, selected = empty_configured_codex_root(tmp_path)
+    leaf = selected / "auth.json"
+    leaf.write_text("strictly synthetic marker, never read")
+    leaf.chmod(0o600)
+    monkeypatch.setattr(readiness, "_installed_controller_state", lambda: state)
+    calls = []
+
+    async def recognize(controller, private, binary, project_state):
+        assert (controller, private, binary, project_state) == (state, selected, "codex", store.root)
+        if entry != "check":
+            with pytest.raises(BusyProject):
+                with file_lock(store.root / "controller.lock", blocking=False):
+                    pass
+        calls.append(True)
+        return True
+
+    monkeypatch.setattr(native_status, "codex_local_session_recognized", recognize)
+    monkeypatch.setattr(Store, "migrate", no_side_effects)
+    args = [entry if entry != "check" else "run", "--project", str(project)]
+    if entry == "resume":
+        run = store.admit("retained synthetic work", {})["id"]
+        args += ["--run", run]
+    elif entry == "run":
+        args += ["--requirements", "unused-unread-source.txt"]
+    else:
+        args += ["--check-login"]
+    before = snapshot(cfg, store)
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == (0 if entry == "check" else 2), result.output
+    body = result.output.replace("\n", "")
+    assert "本机已识别专用登录" in body and "尚未验证服务端" in body
+    assert "已通过受信任" not in body and str(selected) not in body
+    if entry != "check":
+        assert "PROVIDER_LOGIN_NOT_READY" in body
+    assert calls == [True] and snapshot(cfg, store) == before

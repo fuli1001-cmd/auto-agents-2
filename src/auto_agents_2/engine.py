@@ -237,7 +237,7 @@ class WorkflowEngine:
                     if requested["status"] in {"SUCCEEDED", "CANCELLED"}:
                         return requested
                 if startup_config.isolated_provider_login:
-                    require_configured_startup_login(startup_config, provider, project_state=self.store.root)
+                    await require_configured_startup_login(startup_config, provider, project_state=self.store.root)
                 self._startup_login.require(startup_config, provider)
                 if self.config.load() != startup_config:
                     status = StartupLoginStatus(self._startup_login.kind, LoginState.UNKNOWN)

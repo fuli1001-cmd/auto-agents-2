@@ -29,6 +29,7 @@ class LoginState(str, Enum):
     UNBOUND = "unbound"
     ABSENT = "absent"
     PRESENT_UNVALIDATED = "present_unvalidated"
+    LOCAL_RECOGNIZED = "local_recognized"
     UNKNOWN = "unknown"
     UNAVAILABLE = "unavailable"
     VERIFIED = "verified"
@@ -39,6 +40,7 @@ _MESSAGES = {
     LoginState.UNBOUND: "尚未绑定专用存储，无法验证；未检查日常登录。",
     LoginState.ABSENT: "未发现专用登录记录。请等待 AA2 提供经验证的独立终端登录指引。",
     LoginState.PRESENT_UNVALIDATED: "专用存储文件存在；未验证登录或网络。",
+    LoginState.LOCAL_RECOGNIZED: "本机已识别专用登录；尚未验证服务端或凭据刷新。",
     LoginState.UNKNOWN: "无法安全确认专用登录状态；这不意味着需要重新登录。",
     LoginState.UNAVAILABLE: "专用登录验证暂不可用；这不意味着需要重新登录。",
     LoginState.VERIFIED: "已通过受信任的登录就绪验证；这不授予任务启动权限。",
@@ -79,17 +81,17 @@ def _configured_codex_backing(provider: str, project_state: Path, authorization_
     return state, backing
 
 
-def startup_login_status(config: Config, explicit: str | None, *, project_state: Path | None = None) -> StartupLoginStatus:
+def _startup_metadata(config: Config, explicit: str | None, project_state: Path | None):
     """Metadata only for the configured isolated provider; never inspect a daily profile."""
     provider, kind = _selection(config, explicit)
     if not config.isolated_provider_login:
-        return StartupLoginStatus(kind, LoginState.UNBOUND)
+        return StartupLoginStatus(kind, LoginState.UNBOUND), None
     # No authenticated ordinary AGY file backend or issuer is approved. Do
     # not inspect a prior enrollment, old keyring, or another provider instead.
     if kind != "codex":
-        return StartupLoginStatus(kind, LoginState.UNAVAILABLE)
+        return StartupLoginStatus(kind, LoginState.UNAVAILABLE), None
     if project_state is None:
-        return StartupLoginStatus(kind, LoginState.UNKNOWN)
+        return StartupLoginStatus(kind, LoginState.UNKNOWN), None
     try:
         nonce = digest(["codex-readiness-metadata", provider, config.config_revision, str(project_state)])
         state, binding = _configured_codex_backing(provider, project_state, nonce)
@@ -97,14 +99,33 @@ def startup_login_status(config: Config, explicit: str | None, *, project_state:
         result = observe_dedicated_file(private, "auth.json")
         require_backing_path(binding, state=state, provider=provider, kind=kind, authorization_ref=nonce)
     except (PolicyViolation, ImportError, AttributeError, KeyError, OSError, ValueError):
-        result = LoginState.UNKNOWN
-    return StartupLoginStatus(kind, result)
+        return StartupLoginStatus(kind, LoginState.UNKNOWN), None
+    return StartupLoginStatus(kind, result), (provider, state, binding, private, nonce)
 
 
-def require_configured_startup_login(config: Config, explicit: str | None, *, project_state: Path) -> NoReturn:
+def startup_login_status(config: Config, explicit: str | None, *, project_state: Path | None = None) -> StartupLoginStatus:
+    return _startup_metadata(config, explicit, project_state)[0]
+
+
+async def observe_startup_login_status(config: Config, explicit: str | None, *, project_state: Path) -> StartupLoginStatus:
+    status, scope = _startup_metadata(config, explicit, project_state)
+    if status.state is not LoginState.PRESENT_UNVALIDATED or scope is None:
+        return status
+    from .codex_local_status import codex_local_session_recognized
+    provider, state, binding, private, nonce = scope
+    if await codex_local_session_recognized(state, private, config.providers[provider].binary, project_state):
+        try:
+            require_backing_path(binding, state=state, provider=provider, kind="codex", authorization_ref=nonce)
+        except PolicyViolation:
+            return StartupLoginStatus("codex", LoginState.UNKNOWN)
+        return StartupLoginStatus("codex", LoginState.LOCAL_RECOGNIZED)
+    return status
+
+
+async def require_configured_startup_login(config: Config, explicit: str | None, *, project_state: Path) -> NoReturn:
     # No live login/qualification issuer is installed. Even positive metadata
     # can never open dispatch, fall through to daily auth, or switch providers.
-    status = startup_login_status(config, explicit, project_state=project_state)
+    status = await observe_startup_login_status(config, explicit, project_state=project_state)
     raise StartupLoginBlocked(status.message() + "未启动或恢复任务，也未尝试其他 provider。")
 
 

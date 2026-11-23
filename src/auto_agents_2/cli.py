@@ -250,9 +250,10 @@ async def run_session(project, requirements=None, provider=None):
 
 
 def show_startup_login(project: Path, provider: str | None):
-    from .provider_login_readiness import startup_login_status
+    from .provider_login_readiness import observe_startup_login_status
 
-    status = startup_login_status(configuration(project).load(), provider, project_state=project / ".aa2")
+    status = asyncio.run(observe_startup_login_status(configuration(project).load(), provider,
+                                                         project_state=project / ".aa2"))
     console.print(Text(status.message()))
 
 
