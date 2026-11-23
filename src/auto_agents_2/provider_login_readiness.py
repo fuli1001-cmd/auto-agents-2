@@ -7,12 +7,19 @@ import stat
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NoReturn
 
 from .config import Config
 from .errors import AA2Error, ConfigurationError, PolicyViolation
 from .native_executable import ExecutableObservation
-from .private_provider_backing import CODEX_AUTH_STORE, CODEX_AUTH_STORE_KEY, require_backing_path
+from .private_provider_backing import (
+    CODEX_AUTH_STORE,
+    CODEX_AUTH_STORE_KEY,
+    PrivateProviderBacking,
+    backing_root,
+    require_backing_path,
+    require_controller_backing_state,
+)
 from .provider_permissions import canonical_path
 from .safe_files import directory_fd
 from .util import digest
@@ -57,10 +64,48 @@ def _selection(config: Config, explicit: str | None) -> tuple[str, str]:
     return name, selected.kind
 
 
-def startup_login_status(config: Config, explicit: str | None) -> StartupLoginStatus:
-    """Use the configured selection without resolving any native auth inputs."""
-    _, kind = _selection(config, explicit)
-    return StartupLoginStatus(kind, LoginState.UNBOUND)
+def _installed_controller_state() -> Path:
+    # A project, its environment, or an advertised native home must not pick
+    # an arbitrary host location. Use the local account's fixed AA2 namespace.
+    import pwd
+    home = canonical_path(pwd.getpwuid(os.geteuid()).pw_dir)
+    return home / ".local/state/aa2-controller-private"
+
+
+def _configured_codex_backing(provider: str, project_state: Path, authorization_ref: str):
+    state = require_controller_backing_state(_installed_controller_state(), project_state)
+    backing = PrivateProviderBacking.observe(provider=provider, kind="codex",
+        approved_root=backing_root(state), authorization_ref=authorization_ref, forbidden=(project_state.parent,))
+    return state, backing
+
+
+def startup_login_status(config: Config, explicit: str | None, *, project_state: Path | None = None) -> StartupLoginStatus:
+    """Metadata only for the configured isolated provider; never inspect a daily profile."""
+    provider, kind = _selection(config, explicit)
+    if not config.isolated_provider_login:
+        return StartupLoginStatus(kind, LoginState.UNBOUND)
+    # No authenticated ordinary AGY file backend or issuer is approved. Do
+    # not inspect a prior enrollment, old keyring, or another provider instead.
+    if kind != "codex":
+        return StartupLoginStatus(kind, LoginState.UNAVAILABLE)
+    if project_state is None:
+        return StartupLoginStatus(kind, LoginState.UNKNOWN)
+    try:
+        nonce = digest(["codex-readiness-metadata", provider, config.config_revision, str(project_state)])
+        state, binding = _configured_codex_backing(provider, project_state, nonce)
+        private = require_backing_path(binding, state=state, provider=provider, kind=kind, authorization_ref=nonce)
+        result = observe_dedicated_file(private, "auth.json")
+        require_backing_path(binding, state=state, provider=provider, kind=kind, authorization_ref=nonce)
+    except (PolicyViolation, ImportError, AttributeError, KeyError, OSError, ValueError):
+        result = LoginState.UNKNOWN
+    return StartupLoginStatus(kind, result)
+
+
+def require_configured_startup_login(config: Config, explicit: str | None, *, project_state: Path) -> NoReturn:
+    # No live login/qualification issuer is installed. Even positive metadata
+    # can never open dispatch, fall through to daily auth, or switch providers.
+    status = startup_login_status(config, explicit, project_state=project_state)
+    raise StartupLoginBlocked(status.message() + "未启动或恢复任务，也未尝试其他 provider。")
 
 
 def codex_enrollment_ref(provider: str, revision: int, executable: ExecutableObservation, cwd: Path) -> str:
@@ -101,6 +146,17 @@ def prepare_codex_enrollment(config: Config, explicit: str | None, *, state: Pat
             (("sign_in", []), ("check_local_status", ["status"]), ("device_sign_in", ["--device-auth"]))}
 
 
+def prepare_configured_codex_enrollment(config: Config, explicit: str | None, *, project_state: Path,
+                                          executable: ExecutableObservation, cwd: Path) -> dict[str, str]:
+    """For an authorized local operator; return an owner command, never execute it."""
+    provider, kind = _selection(config, explicit)
+    if not config.isolated_provider_login or kind != "codex" or type(executable) is not ExecutableObservation:
+        raise PolicyViolation("No configured isolated Codex enrollment is authorized")
+    ref = codex_enrollment_ref(provider, config.config_revision, executable, cwd)
+    state, backing = _configured_codex_backing(provider, project_state, ref)
+    return prepare_codex_enrollment(config, explicit, state=state, backing=backing, executable=executable, cwd=cwd)
+
+
 class StartupLoginBlocked(AA2Error):
     code = "PROVIDER_LOGIN_NOT_READY"
 
@@ -110,8 +166,8 @@ class ArmedStartupLogin:
     """In-process boundary for a trusted, already-validated isolated provider.
 
     Not made from project config, CLI arguments, automations or provider output.
-    No production issuer or selector is wired yet. A future issuer owns real
-    native observations; the authentication and dispatch gates are separate.
+    No production Ready issuer exists. The configured metadata-only selector
+    must never manufacture a Ready observation or authorize ordinary dispatch.
     """
 
     provider: str
@@ -137,8 +193,8 @@ class ArmedStartupLogin:
 def observe_dedicated_file(parent: Path, filename: str) -> LoginState:
     """Classify only an already-authorized private directory and leaf by metadata.
 
-    No callers select a real directory in this increment. A missing or unsafe
-    parent is not evidence the user needs to log in.
+    A missing or unsafe parent is not evidence the user needs to log in.
+    The recognized leaf is inspected only with stat, not opened.
     """
     if (not parent.is_absolute() or ".." in parent.parts or not filename
             or Path(filename).name != filename or filename in {".", ".."}):

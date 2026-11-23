@@ -95,7 +95,13 @@ from .prototype_review import (
     review_valid,
     validate_review,
 )
-from .provider_login_readiness import ArmedStartupLogin, LoginState, StartupLoginBlocked, StartupLoginStatus
+from .provider_login_readiness import (
+    ArmedStartupLogin,
+    LoginState,
+    StartupLoginBlocked,
+    StartupLoginStatus,
+    require_configured_startup_login,
+)
 from .providers import Agent, ProviderRouter
 from .recovery import (
     ExecutionContract,
@@ -222,14 +228,16 @@ class WorkflowEngine:
                 attached = self.store.run(run_id) if run_id else self.store.current()
                 if attached and (attached["status"] == "PAUSED" or self.store.get(attached["id"], "control/cancel")):
                     return attached
-            if self._startup_login is not None:
+            startup_config = self.config.load()
+            if self._startup_login is not None or startup_config.isolated_provider_login:
                 if not new_iteration:
                     requested = self.store.run(run_id) if run_id else self.store.current()
                     if not requested:
                         raise AA2Error("尚无可恢复迭代，请通过 --requirements 提供原始需求")
                     if requested["status"] in {"SUCCEEDED", "CANCELLED"}:
                         return requested
-                startup_config = self.config.load()
+                if startup_config.isolated_provider_login:
+                    require_configured_startup_login(startup_config, provider, project_state=self.store.root)
                 self._startup_login.require(startup_config, provider)
                 if self.config.load() != startup_config:
                     status = StartupLoginStatus(self._startup_login.kind, LoginState.UNKNOWN)

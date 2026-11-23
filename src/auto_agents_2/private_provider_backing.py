@@ -92,10 +92,14 @@ def require_controller_backing_state(state: Path, project_state: Path) -> Path:
     return state
 
 
+def backing_root(state: Path) -> Path:
+    return canonical_path(str(state / _INVOCATION_ROOT))
+
+
 def require_backing_path(backing, *, state, provider, kind, authorization_ref) -> Path:
     if type(backing) is not PrivateProviderBacking:
         raise PolicyViolation("Invocation private backing requires its exact controller authorization")
-    root = canonical_path(str(state / _INVOCATION_ROOT))
+    root = backing_root(state)
     selected = root / kind
     backing.require(provider=provider, kind=kind, root=root, backing=selected,
                     authorization_ref=authorization_ref)

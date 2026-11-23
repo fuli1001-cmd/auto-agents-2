@@ -7,7 +7,7 @@ from auto_agents_2.engine import WorkflowEngine
 from auto_agents_2.errors import AA2Error, BusyProject
 from auto_agents_2.provider_login_readiness import ArmedStartupLogin, LoginState
 from auto_agents_2.store import Store
-from auto_agents_2.util import file_lock
+from auto_agents_2.util import file_lock, write_json
 
 
 def no_side_effects(*args, **kwargs):
@@ -186,3 +186,141 @@ async def test_paused_attach_noop_does_not_probe_armed_provider(startup, monkeyp
     monkeypatch.setattr(Store, "migrate", no_side_effects)
     result = await engine.start(run_id=run, allow_resume=False)
     assert result["status"] == "PAUSED" and snapshot(cfg, store) == stored
+
+def enable_configured_isolation(cfg):
+    selected = cfg.load()
+    assert "isolated_provider_login" not in selected.model_dump()
+    selected.isolated_provider_login = True
+    write_json(cfg.path, selected.model_dump(mode="json"))
+    assert cfg.load().isolated_provider_login
+
+
+def empty_configured_codex_root(tmp_path):
+    state = tmp_path / "aa2-controller-private"
+    state.mkdir(mode=0o700)
+    root = state / "native-private-backing"
+    root.mkdir(mode=0o700)
+    codex = root / "codex"
+    codex.mkdir(mode=0o700)
+    return state, codex
+
+
+@pytest.mark.parametrize(("entry", "explicit", "file_state", "message"), [
+    ("run", None, "absent", "经验证的独立终端登录指引"),
+    ("resume", None, "present", "未验证登录或网络"),
+    ("resume", "antigravity", "present", "暂不可用"),
+    ("resume", None, "symlink", "无法安全确认"),
+    ("run", None, "unbound", "无法安全确认"),
+])
+def test_configured_preflight_real_cli_blocks_before_mutation(startup, tmp_path, monkeypatch,
+                                                            entry, explicit, file_state, message):
+    from pathlib import Path
+    from auto_agents_2 import provider_login_readiness as readiness
+    from auto_agents_2.providers import ProviderRouter
+
+    project, cfg, store = startup
+    enable_configured_isolation(cfg)
+    state, selected = empty_configured_codex_root(tmp_path)
+    leaf = selected / "auth.json"
+    if file_state == "present":
+        leaf.write_text("synthetic-readiness-content-never-read")
+        leaf.chmod(0o600)
+    elif file_state == "symlink":
+        decoy = tmp_path / "synthetic-unselected"
+        decoy.write_text("synthetic-readiness-content-never-read")
+        leaf.symlink_to(decoy)
+    elif file_state == "unbound":
+        selected.rmdir()
+    calls = []
+
+    def state_for_current_provider_only():
+        if explicit == "antigravity":
+            pytest.fail("AGY must not probe a store or fall back to Codex")
+        with pytest.raises(BusyProject):
+            with file_lock(store.root / "controller.lock", blocking=False):
+                pass
+        calls.append("selected")
+        return state
+
+    monkeypatch.setattr(readiness, "_installed_controller_state", state_for_current_provider_only)
+    real_open = Path.open
+
+    def refuse_bytes(path, *args, **kwargs):
+        if path == leaf:
+            pytest.fail("readiness must not open an auth file")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", refuse_bytes)
+    monkeypatch.setattr(Store, "migrate", no_side_effects)
+    monkeypatch.setattr(ConfigStore, "activate", no_side_effects)
+    monkeypatch.setattr(ProviderRouter, "invoke", no_side_effects)
+    args = [entry, "--project", str(project)]
+    if entry == "resume":
+        rid = store.admit("retained-synthetic-source", {})["id"]
+        store.update(rid, status="PAUSED", pause_reason="fixture paused")
+        store.checkpoint(rid, "fixture/kept", {"retained": True})
+        args += ["--run", rid]
+    else:
+        args += ["--requirements", "unread-synthetic-requirements"]
+    if explicit:
+        args += ["--provider", explicit]
+    before = snapshot(cfg, store)
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 2 and "PROVIDER_LOGIN_NOT_READY" in result.output, result.output
+    reflowed = result.output.replace("\n", "")
+    assert message in reflowed and "未尝试其他 provider" in reflowed
+    assert ("AGY" if explicit else "Codex") in result.output
+    assert str(selected) not in result.output and "synthetic-readiness-content" not in result.output
+    assert calls == ([] if explicit else ["selected"]) and snapshot(cfg, store) == before
+
+
+def test_configured_check_only_and_owner_handoff_agree_on_exact_store(startup, tmp_path, monkeypatch):
+    import tempfile
+    from pathlib import Path
+    from auto_agents_2 import provider_login_readiness as readiness
+    from auto_agents_2.native_executable import ExecutableObservation
+
+    project, cfg, store = startup
+    enable_configured_isolation(cfg)
+    state, selected = empty_configured_codex_root(tmp_path)
+    monkeypatch.setattr(readiness, "_installed_controller_state", lambda: state)
+    binary = tmp_path / "negative-executable-stand-in"
+    binary.write_text("synthetic file; cannot run")
+    binary.chmod(0o700)
+    cfg_snapshot = cfg.load()
+    cfg_snapshot.providers["codex"].binary = str(binary)
+    write_json(cfg.path, cfg_snapshot.model_dump(mode="json"))
+    exe = ExecutableObservation.read(binary)
+    before = snapshot(cfg, store)
+    result = CliRunner().invoke(cli.app, ["run", "--project", str(project), "--check-login"])
+    assert result.exit_code == 0 and "未发现专用登录记录" in result.output
+    monkeypatch.setattr(cli, "Store", no_side_effects)
+    monkeypatch.setattr(cli, "WorkflowEngine", no_side_effects)
+    with tempfile.TemporaryDirectory(prefix="aa2-configured-codex-fake-", dir="/tmp") as name:
+        commands = readiness.prepare_configured_codex_enrollment(cfg_snapshot, None, project_state=store.root,
+                                                               executable=exe, cwd=Path(name))
+        assert f"CODEX_HOME={selected}" in commands["sign_in"]
+        assert "exec /usr/bin/env -i " in commands["sign_in"] and f"{binary} login -c" in commands["sign_in"]
+        assert 'cli_auth_credentials_store="file"' in commands["sign_in"]
+        assert commands["device_sign_in"].endswith("--device-auth)") and commands["check_local_status"].endswith("status)")
+        assert not list(selected.iterdir()) and not list(Path(name).iterdir())
+    assert snapshot(cfg, store) == before
+
+
+def test_configured_busy_and_completed_paths_do_not_probe_or_switch(startup, monkeypatch):
+    from auto_agents_2 import provider_login_readiness as readiness
+
+    project, cfg, store = startup
+    enable_configured_isolation(cfg)
+    rid = store.admit("synthetic", {})["id"]
+    args = ["resume", "--project", str(project), "--run", rid, "--provider", "antigravity"]
+    monkeypatch.setattr(readiness, "_installed_controller_state", no_side_effects)
+    monkeypatch.setattr(ConfigStore, "activate", no_side_effects)
+    before = snapshot(cfg, store)
+    with file_lock(store.root / "controller.lock", blocking=False):
+        res = CliRunner().invoke(cli.app, args)
+    assert res.exit_code == 2 and "未切换" in res.output and snapshot(cfg, store) == before
+    store.update(rid, status="SUCCEEDED")
+    before = snapshot(cfg, store)
+    res = CliRunner().invoke(cli.app, args)
+    assert res.exit_code == 0 and snapshot(cfg, store) == before

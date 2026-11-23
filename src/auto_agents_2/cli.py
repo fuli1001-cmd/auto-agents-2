@@ -161,7 +161,8 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
             if new_iteration:
                 raise IncompleteIteration(f"项目已有控制进程。请先执行：aa2 run --project {project}")
             if provider:
-                if getattr(engine, "_startup_login", None) is not None:
+                if (getattr(engine, "_startup_login", None) is not None
+                        or engine.config.load().isolated_provider_login):
                     from .provider_login_readiness import StartupLoginBlocked
                     # An attachment does not own the controller lock needed to
                     # validate (or switch) an isolated provider selection.
@@ -251,7 +252,7 @@ async def run_session(project, requirements=None, provider=None):
 def show_startup_login(project: Path, provider: str | None):
     from .provider_login_readiness import startup_login_status
 
-    status = startup_login_status(configuration(project).load(), provider)
+    status = startup_login_status(configuration(project).load(), provider, project_state=project / ".aa2")
     console.print(Text(status.message()))
 
 

@@ -7,7 +7,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, ValidationError, model_serializer, model_validator
+from pydantic import Field, StrictBool, ValidationError, model_serializer, model_validator
 
 from .errors import ConfigurationError
 from .models import Command, Record
@@ -140,6 +140,7 @@ class Config(Record):
     schema_version: Literal[1] = 1
     config_revision: int = 0
     active_provider: str = "codex"
+    isolated_provider_login: StrictBool = False
     providers: dict[str, ProviderConfig]
     efforts: dict[str, str] = DEFAULT_EFFORTS
     execution: Execution = Execution()
@@ -160,6 +161,8 @@ class Config(Record):
     @model_serializer(mode="wrap")
     def omit_disabled_research_resolver(self, handler):
         value = handler(self)
+        if not self.isolated_provider_login:
+            value.pop("isolated_provider_login", None)
         if self.research_resolver is None:
             value.pop("research_resolver", None)
         if not self.research_document_authorizations:
