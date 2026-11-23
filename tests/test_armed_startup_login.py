@@ -367,3 +367,110 @@ def test_native_local_status_enriches_only_selected_cli_and_never_grants_ready(s
     if entry != "check":
         assert "PROVIDER_LOGIN_NOT_READY" in body
     assert calls == [True] and snapshot(cfg, store) == before
+
+@pytest.fixture
+def guidance_fixture(startup, tmp_path, monkeypatch):
+    from auto_agents_2 import codex_local_status as native
+    from auto_agents_2 import provider_login_readiness as readiness
+
+    project, cfg, store = startup
+    state = tmp_path / "isolated-test-owner/.local/state/aa2-controller-private"
+    backing = state / "native-private-backing"
+    selected = backing / "codex"
+    selected.mkdir(parents=True, mode=0o700)
+    state.chmod(0o700)
+    backing.chmod(0o700)
+    package = state.parents[2] / "official-install-test/node_modules/@openai/codex-linux-x64"
+    program = package / "vendor/x86_64-unknown-linux-musl/bin/codex"
+    program.parent.mkdir(parents=True)
+    program.write_text("This synthetic fixture cannot be executed")
+    program.chmod(0o700)
+    authority = state / native.EXECUTABLE_RECORD
+    write_json(authority, {"version": 1, "package_root": str(package)})
+    authority.chmod(0o600)
+    setup = cfg.load()
+    setup.isolated_provider_login = True
+    setup.providers["codex"].binary = str(program)
+    write_json(cfg.path, setup.model_dump(mode="json"))
+    monkeypatch.setattr(readiness, "_installed_controller_state", lambda: state)
+    monkeypatch.setattr(Store, "migrate", no_side_effects)
+    return project, cfg, store, selected, authority, program
+
+
+def test_startup_and_explicit_display_reuse_the_selected_verified_recipe(guidance_fixture, monkeypatch):
+    import shlex
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    from auto_agents_2 import codex_local_status as native
+
+    project, cfg, store, selected, _, program = guidance_fixture
+    before = snapshot(cfg, store)
+    monkeypatch.setattr(native, "spawn_managed", no_side_effects)
+    args = ["run", "--project", str(project), "--provider", "codex"]
+    initial = CliRunner().invoke(cli.app, [*args, "--requirements", "unused-synthetic-source"])
+    assert initial.exit_code == 2 and "PROVIDER_LOGIN_NOT_READY" in initial.output
+    prepare, = [line for line in initial.output.splitlines() if line.startswith("(umask 077;")]
+    expected = shlex.join(["aa2", *args, "--check-login", "--login-command-cwd"])
+    assert f'&& {expected} "$aa2_login_tmp")' in prepare
+    assert "/usr/bin/mktemp -d /tmp/aa2-codex-owner-enrollment." in prepare and " login -c" not in prepare
+    assert "只显示独立登录指引" in initial.output
+    with tempfile.TemporaryDirectory(prefix="aa2-synthetic-enrollment-guide-", dir="/tmp") as cwd:
+        output = CliRunner().invoke(cli.app, [*args, "--check-login", "--login-command-cwd", cwd])
+        assert output.exit_code == 0, output.output
+        login, = [line for line in output.output.splitlines() if line.startswith("(cd --")]
+        assert f"CODEX_HOME={selected}" in login and f"{program} login -c" in login
+        assert 'cli_auth_credentials_store="file"' in login and "&& umask 077 && exec /usr/bin/env -i" in login
+        for shown in (prepare, login):
+            result = subprocess.run(["/usr/bin/bash", "--noprofile", "--norc", "-n"], input=shown+"\n",
+                                    env={"PATH":"/usr/bin:/bin"}, capture_output=True, text=True, timeout=5)
+            assert result.returncode == 0 and not result.stdout and not result.stderr
+        assert not list(Path(cwd).iterdir()) and not list(selected.iterdir())
+    assert snapshot(cfg, store) == before
+
+
+@pytest.mark.parametrize("state", ["no_authority", "no_backing", "unexpected_file", "present", "local_recognized",
+                                   "invalid_cwd", "unselected_agy"])
+def test_no_signin_advice_outside_the_verified_absent_scope(guidance_fixture, monkeypatch, state):
+    import tempfile
+    from pathlib import Path
+    from auto_agents_2 import codex_local_status as native
+
+    project, cfg, store, selected, authority, _ = guidance_fixture
+    if state=="no_authority":
+        authority.unlink()
+    elif state=="no_backing":
+        selected.rmdir()
+    elif state=="unexpected_file":
+        (selected/"noncredential-placeholder").write_text("no content may be read")
+    elif state in {"present", "local_recognized"}:
+        fake=selected/"auth.json"
+        fake.write_text("noncredential synthetic marker")
+        fake.chmod(0o600)
+        async def observation(*args):
+            return state=="local_recognized"
+        monkeypatch.setattr(native, "codex_local_session_recognized", observation)
+    monkeypatch.setattr(native,"spawn_managed",no_side_effects)
+    original=snapshot(cfg,store)
+    with tempfile.TemporaryDirectory(prefix="aa2-synthetic-enrollment-guide-",dir="/tmp") as cwd:
+        if state=="invalid_cwd":
+            (Path(cwd)/"sentinel").touch()
+        arg_provider="antigravity" if state=="unselected_agy" else "codex"
+        result=CliRunner().invoke(cli.app,["run","--project",str(project),"--provider",arg_provider,"--check-login",
+                                           "--login-command-cwd",cwd])
+        assert result.exit_code==0 and " login -c" not in result.output and "mktemp" not in result.output
+        output=result.output.replace("\n","")
+        if state in {"no_authority", "no_backing", "unexpected_file", "invalid_cwd"}:
+            assert "没有生成登录命令" in output
+        else:
+            assert "独立登录指令" not in output
+    assert snapshot(cfg,store)==original
+
+
+def test_login_cwd_flag_cannot_be_used_for_a_workload(guidance_fixture, monkeypatch):
+    project, cfg, store, *_ = guidance_fixture
+    monkeypatch.setattr(cli, "run_session", no_side_effects)
+    before = snapshot(cfg,store)
+    result = CliRunner().invoke(cli.app, ["run","--project",str(project),"--login-command-cwd","/tmp/test-only"])
+    assert result.exit_code==2 and "只能与 --check-login 同时使用" in result.output
+    assert snapshot(cfg,store)==before

@@ -45,6 +45,10 @@ def configuration(project: Path):
 
 def fail(exc: Exception):
     console.print(f"[red]{getattr(exc, 'code', 'ERROR')}[/red]: {exc}", markup=True)
+    from .provider_login_readiness import StartupLoginBlocked
+
+    if isinstance(exc, StartupLoginBlocked):
+        show_login_guidance(exc.guidance)
     raise typer.Exit(2)
 
 
@@ -249,24 +253,37 @@ async def run_session(project, requirements=None, provider=None):
     return await execute(project, provider=provider, requirements_text=text)
 
 
-def show_startup_login(project: Path, provider: str | None):
-    from .provider_login_readiness import observe_startup_login_status
+def show_login_guidance(guide):
+    if guide is not None:
+        message, command = guide
+        console.print(Text(message))
+        if command:
+            console.print(Text(command), soft_wrap=True)
 
-    status = asyncio.run(observe_startup_login_status(configuration(project).load(), provider,
-                                                         project_state=project / ".aa2"))
+
+def show_startup_login(project: Path, provider: str | None, login_command_cwd: Path | None = None):
+    from .provider_login_readiness import configured_startup_report
+
+    status, guide = asyncio.run(configured_startup_report(configuration(project).load(), provider,
+                                                         project_state=project / ".aa2", cwd=login_command_cwd))
     console.print(Text(status.message()))
+    show_login_guidance(guide)
 
 
 @app.command()
 def run(project: Project = Path("."), requirements: Annotated[str | None, typer.Option("--requirements")] = None,
         provider: Annotated[str | None, typer.Option("--provider")] = None,
-        check_login: Annotated[bool, typer.Option("--check-login", help="仅检查所选 provider 的 AA2 专用登录状态，不启动任务")] = False):
+        check_login: Annotated[bool, typer.Option("--check-login", help="仅检查所选 provider 的 AA2 专用登录状态，不启动任务")] = False,
+        login_command_cwd: Annotated[Path | None, typer.Option("--login-command-cwd",
+            help="仅与 --check-login 同用；确认 Codex 专用登录缺失且验证目录后，只显示独立登录指令")] = None):
     """带 --requirements 开启新迭代；省略时续跑，已完成项目可交互输入新需求。"""
     try:
+        if login_command_cwd is not None and not check_login:
+            raise AA2Error("--login-command-cwd 只能与 --check-login 同时使用")
         if check_login:
             if requirements is not None:
                 raise AA2Error("--check-login 不能与 --requirements 同时使用")
-            show_startup_login(project.resolve(), provider)
+            show_startup_login(project.resolve(), provider, login_command_cwd)
             return
         asyncio.run(run_session(project.resolve(), requirements, provider))
     except AA2Error as exc:

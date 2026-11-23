@@ -38,7 +38,7 @@ class LoginState(str, Enum):
 _LABELS = {"codex": "Codex", "antigravity": "AGY"}
 _MESSAGES = {
     LoginState.UNBOUND: "尚未绑定专用存储，无法验证；未检查日常登录。",
-    LoginState.ABSENT: "未发现专用登录记录。请等待 AA2 提供经验证的独立终端登录指引。",
+    LoginState.ABSENT: "未发现专用登录记录。仅使用经验证的独立终端登录指引。",
     LoginState.PRESENT_UNVALIDATED: "专用存储文件存在；未验证登录或网络。",
     LoginState.LOCAL_RECOGNIZED: "本机已识别专用登录；尚未验证服务端或凭据刷新。",
     LoginState.UNKNOWN: "无法安全确认专用登录状态；这不意味着需要重新登录。",
@@ -107,26 +107,28 @@ def startup_login_status(config: Config, explicit: str | None, *, project_state:
     return _startup_metadata(config, explicit, project_state)[0]
 
 
-async def observe_startup_login_status(config: Config, explicit: str | None, *, project_state: Path) -> StartupLoginStatus:
+async def configured_startup_report(config: Config, explicit: str | None, *,
+                                    project_state: Path, cwd: Path | None = None):
     status, scope = _startup_metadata(config, explicit, project_state)
-    if status.state is not LoginState.PRESENT_UNVALIDATED or scope is None:
-        return status
-    from .codex_local_status import codex_local_session_recognized
-    provider, state, binding, private, nonce = scope
-    if await codex_local_session_recognized(state, private, config.providers[provider].binary, project_state):
-        try:
-            require_backing_path(binding, state=state, provider=provider, kind="codex", authorization_ref=nonce)
-        except PolicyViolation:
-            return StartupLoginStatus("codex", LoginState.UNKNOWN)
-        return StartupLoginStatus("codex", LoginState.LOCAL_RECOGNIZED)
-    return status
+    if status.state is LoginState.PRESENT_UNVALIDATED and scope is not None:
+        from .codex_local_status import codex_local_session_recognized
+
+        provider, state, binding, private, nonce = scope
+        if await codex_local_session_recognized(state, private, config.providers[provider].binary, project_state):
+            try:
+                require_backing_path(binding, state=state, provider=provider, kind="codex", authorization_ref=nonce)
+            except PolicyViolation:
+                status = StartupLoginStatus("codex", LoginState.UNKNOWN)
+            else:
+                status = StartupLoginStatus("codex", LoginState.LOCAL_RECOGNIZED)
+    return status, _codex_startup_guidance(config, explicit, status, scope, project_state=project_state, cwd=cwd)
 
 
 async def require_configured_startup_login(config: Config, explicit: str | None, *, project_state: Path) -> NoReturn:
     # No live login/qualification issuer is installed. Even positive metadata
     # can never open dispatch, fall through to daily auth, or switch providers.
-    status = await observe_startup_login_status(config, explicit, project_state=project_state)
-    raise StartupLoginBlocked(status.message() + "未启动或恢复任务，也未尝试其他 provider。")
+    status, guide = await configured_startup_report(config, explicit, project_state=project_state)
+    raise StartupLoginBlocked(status.message() + "未启动或恢复任务，也未尝试其他 provider。", guidance=guide)
 
 
 def codex_enrollment_ref(provider: str, revision: int, executable: ExecutableObservation, cwd: Path) -> str:
@@ -178,8 +180,53 @@ def prepare_configured_codex_enrollment(config: Config, explicit: str | None, *,
     return prepare_codex_enrollment(config, explicit, state=state, backing=backing, executable=executable, cwd=cwd)
 
 
+_CODEX_GUIDANCE_UNAVAILABLE = ("AA2 的专用目录或可信安装尚未准备好或无法验证；没有生成登录命令。", None)
+
+
+def _codex_startup_guidance(config: Config, explicit: str | None, status: StartupLoginStatus, scope, *,
+                            project_state: Path, cwd: Path | None = None) -> tuple[str, str | None] | None:
+    """Show only trusted, confirmed-absent owner guidance. Never create paths or log in."""
+    if not config.isolated_provider_login or status.kind != "codex":
+        return None
+    if status.state is LoginState.UNKNOWN:
+        return _CODEX_GUIDANCE_UNAVAILABLE
+    if status.state is not LoginState.ABSENT:
+        return None
+
+    from .codex_local_status import _approved_executable
+
+    if scope is None:
+        return _CODEX_GUIDANCE_UNAVAILABLE
+    provider, state, binding, private, nonce = scope
+    executable = _approved_executable(state, config.providers[provider].binary, project_state)
+    if executable is None:
+        return _CODEX_GUIDANCE_UNAVAILABLE
+    try:
+        if cwd is not None:
+            command = prepare_configured_codex_enrollment(config, explicit, project_state=project_state,
+                                                          executable=executable, cwd=cwd)["sign_in"]
+            return "如需登录，请在本机 WSL 终端执行下面的独立命令；不要分享登录链接或验证码。", command
+        # The owner creates the private temp cwd only if they choose to request
+        # display of the login command. This process creates nothing.
+        with directory_fd(private) as folder:
+            if os.listdir(folder):
+                return _CODEX_GUIDANCE_UNAVAILABLE
+        require_backing_path(binding, state=state, provider=provider, kind="codex", authorization_ref=nonce)
+    except (PolicyViolation, OSError, ValueError):
+        return _CODEX_GUIDANCE_UNAVAILABLE
+    request = shlex.join(["aa2", "run", "--project", str(project_state.parent), "--provider", provider,
+                          "--check-login", "--login-command-cwd"])
+    command = ('(umask 077; aa2_login_tmp="$(/usr/bin/mktemp -d /tmp/aa2-codex-owner-enrollment.XXXXXXXX)"'
+               f' && {request} "$aa2_login_tmp")')
+    return "在本机 WSL 终端运行下面这条命令，只显示独立登录指引，不会登录：", command
+
+
 class StartupLoginBlocked(AA2Error):
     code = "PROVIDER_LOGIN_NOT_READY"
+
+    def __init__(self, message, *, guidance=None):
+        super().__init__(message)
+        self.guidance = guidance
 
 
 @dataclass(frozen=True)
