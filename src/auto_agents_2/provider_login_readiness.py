@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import stat
 from dataclasses import dataclass
 from enum import Enum
@@ -9,8 +10,12 @@ from pathlib import Path
 from typing import Callable
 
 from .config import Config
-from .errors import AA2Error, ConfigurationError
+from .errors import AA2Error, ConfigurationError, PolicyViolation
+from .native_executable import ExecutableObservation
+from .private_provider_backing import CODEX_AUTH_STORE, CODEX_AUTH_STORE_KEY, require_backing_path
+from .provider_permissions import canonical_path
 from .safe_files import directory_fd
+from .util import digest
 
 
 class LoginState(str, Enum):
@@ -56,6 +61,44 @@ def startup_login_status(config: Config, explicit: str | None) -> StartupLoginSt
     """Use the configured selection without resolving any native auth inputs."""
     _, kind = _selection(config, explicit)
     return StartupLoginStatus(kind, LoginState.UNBOUND)
+
+
+def codex_enrollment_ref(provider: str, revision: int, executable: ExecutableObservation, cwd: Path) -> str:
+    return digest(["codex-owner-enrollment-v1", provider, revision, executable.path, executable.sha256, str(cwd)])
+
+
+def prepare_codex_enrollment(config: Config, explicit: str | None, *, state: Path, backing,
+                             executable: ExecutableObservation, cwd: Path) -> dict[str, str]:
+    """Render owner-terminal instructions only. Do not create paths or run commands."""
+    provider, kind = _selection(config, explicit)
+    if (kind != "codex" or type(executable) is not ExecutableObservation
+            or config.providers[provider].binary != executable.path
+            or ExecutableObservation.read(executable.path) != executable):
+        raise PolicyViolation("Codex enrollment needs its exact selected executable")
+    cwd = canonical_path(str(cwd))
+    selected = require_backing_path(backing, state=state, provider=provider, kind=kind,
+        authorization_ref=codex_enrollment_ref(provider, config.config_revision, executable, cwd))
+    if (cwd.parent != Path("/tmp")
+            or any(cwd.is_relative_to(path) or path.is_relative_to(cwd) for path in (state, *backing.forbidden))):
+        raise PolicyViolation("Codex enrollment needs a disjoint private working directory")
+    try:
+        # Initial enrollment must not load templates/config from any old home.
+        # Never open native files or infer login from directory contents.
+        with directory_fd(cwd) as folder, directory_fd(selected) as native:
+            for fd in (folder, native):
+                info = os.fstat(fd)
+                if (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700
+                        or os.listdir(fd)):
+                    raise ValueError
+    except (OSError, ValueError):
+        raise PolicyViolation("Codex enrollment needs fresh owner-only directories") from None
+    env = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", f"HOME={cwd}", f"TMPDIR={cwd}",
+        f"XDG_CONFIG_HOME={cwd / 'config'}", f"XDG_DATA_HOME={cwd / 'data'}", f"XDG_CACHE_HOME={cwd / 'cache'}",
+        f"CODEX_HOME={selected}"]
+    login = [*env, executable.path, "login", "-c", f'{CODEX_AUTH_STORE_KEY}="{CODEX_AUTH_STORE}"']
+    prefix = f"(cd -- {shlex.quote(str(cwd))} && umask 077 && exec "
+    return {name: f"{prefix}{shlex.join([*login, *args])})" for name, args in
+            (("sign_in", []), ("check_local_status", ["status"]), ("device_sign_in", ["--device-auth"]))}
 
 
 class StartupLoginBlocked(AA2Error):

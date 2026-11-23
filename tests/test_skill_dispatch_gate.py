@@ -370,6 +370,7 @@ def _exercise_controller_private_backing(source, runner, case_args, standard, ef
                    for row in prepared.policy.mounts for path in (row.source, row.target))
         if policy.kind == "codex":
             assert prepared.codex_layer["permissions"]["aa2-invocation"]["filesystem"][str(selected)] == "deny"
+            assert prepared.codex_layer["cli_auth_credentials_store"] == "file"
             assert tools["HOME"] != cli["CODEX_HOME"] and "CODEX_HOME" not in tools
         else:
             settings = json.loads(prepared.agy_arguments[-1])

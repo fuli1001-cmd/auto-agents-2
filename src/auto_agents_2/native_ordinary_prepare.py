@@ -16,7 +16,12 @@ from .errors import ConfigurationError, PolicyViolation
 from .models import strict_schema
 from .native_executable import ExecutableObservation
 from .native_ordinary_owner import ordinary_owner
-from .private_provider_backing import INVOCATION_BACKING, prepare_invocation_backing
+from .private_provider_backing import (
+    CODEX_AUTH_STORE,
+    CODEX_AUTH_STORE_KEY,
+    INVOCATION_BACKING,
+    prepare_invocation_backing,
+)
 from .provider_permissions import ProviderInvocationPolicy, ProviderMount, canonical_path, validate_mounts
 from .resources import ResourceManager
 from .safe_files import directory_fd, regular_file
@@ -364,6 +369,9 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     codex_layer = agy_arguments = None
     if value.kind == 'codex' and type(transport) is CodexTransport:
         codex_layer = transport.policy_layer(native_settings, value, tool_environment)
+        if private_backing is not None:
+            # Match the owner-only enrollment recipe; never consult a daily keyring.
+            codex_layer[CODEX_AUTH_STORE_KEY] = CODEX_AUTH_STORE
     elif value.kind == 'antigravity' and type(transport) is AntigravityTransport:
         agy_arguments = transport.policy_arguments(effective, native_settings, value,
             sandboxed_reviewer=dedicated_keyring and owner['role'] == 'read_only')

@@ -18,6 +18,8 @@ from .util import digest
 
 _KINDS = frozenset({"codex", "antigravity"})
 INVOCATION_BACKING = "native_private_backing"
+CODEX_AUTH_STORE_KEY = "cli_auth_credentials_store"
+CODEX_AUTH_STORE = "file"
 _INVOCATION_ROOT = "native-private-backing"
 
 
@@ -76,6 +78,16 @@ class PrivateProviderBacking:
                 or _identities(root, kind) != self.identities):
             raise PolicyViolation("Private provider backing or protected path identity changed")
 
+def require_backing_path(backing, *, state, provider, kind, authorization_ref) -> Path:
+    if type(backing) is not PrivateProviderBacking:
+        raise PolicyViolation("Invocation private backing requires its exact controller authorization")
+    root = canonical_path(str(state / _INVOCATION_ROOT))
+    selected = root / kind
+    backing.require(provider=provider, kind=kind, root=root, backing=selected,
+                    authorization_ref=authorization_ref)
+    return selected
+
+
 def invocation_backing_ref(owner: str, transport_attempt: str) -> str:
     return digest([INVOCATION_BACKING, owner, transport_attempt])
 
@@ -83,13 +95,12 @@ def invocation_backing_ref(owner: str, transport_attempt: str) -> str:
 def prepare_invocation_backing(backing, policy, *, state, workspace, transport_attempt,
                                cli_environment, tool_environment, forbidden):
     """Bind one preapproved private directory, without authorizing a spawn."""
-    if type(backing) is not PrivateProviderBacking or type(transport_attempt) is not str or not transport_attempt:
+    if type(transport_attempt) is not str or not transport_attempt:
         raise PolicyViolation("Invocation private backing requires its exact controller authorization")
-    root = canonical_path(str(state / _INVOCATION_ROOT))
-    selected = root / policy.kind
     ref = invocation_backing_ref(policy.authorization_ref, transport_attempt)
-    backing.require(provider=policy.provider, kind=policy.kind, root=root,
-                    backing=selected, authorization_ref=ref)
+    selected = require_backing_path(backing, state=state, provider=policy.provider, kind=policy.kind,
+                                    authorization_ref=ref)
+    root = selected.parent
     if any(_overlaps(root, canonical_path(str(p))) for p in (workspace, *forbidden)):
         raise PolicyViolation("Invocation private backing overlaps a protected path")
     # The scope cannot carry a second private mount or disguise the selected
