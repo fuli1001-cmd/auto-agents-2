@@ -243,11 +243,24 @@ async def run_session(project, requirements=None, provider=None):
     return await execute(project, provider=provider, requirements_text=text)
 
 
+def show_startup_login(project: Path, provider: str | None):
+    from .provider_login_readiness import startup_login_status
+
+    status = startup_login_status(configuration(project).load(), provider)
+    console.print(Text(status.message()))
+
+
 @app.command()
 def run(project: Project = Path("."), requirements: Annotated[str | None, typer.Option("--requirements")] = None,
-        provider: Annotated[str | None, typer.Option("--provider")] = None):
+        provider: Annotated[str | None, typer.Option("--provider")] = None,
+        check_login: Annotated[bool, typer.Option("--check-login", help="仅检查所选 provider 的 AA2 专用登录状态，不启动任务")] = False):
     """带 --requirements 开启新迭代；省略时续跑，已完成项目可交互输入新需求。"""
     try:
+        if check_login:
+            if requirements is not None:
+                raise AA2Error("--check-login 不能与 --requirements 同时使用")
+            show_startup_login(project.resolve(), provider)
+            return
         asyncio.run(run_session(project.resolve(), requirements, provider))
     except AA2Error as exc:
         fail(exc)
@@ -258,9 +271,15 @@ def run(project: Project = Path("."), requirements: Annotated[str | None, typer.
 @app.command()
 def resume(project: Project = Path("."), run_id: Annotated[str | None, typer.Option("--run")] = None,
            provider: Annotated[str | None, typer.Option("--provider")] = None,
-           stop_after: Annotated[str | None, typer.Option("--stop-after", help="本次运行在 provider_research 正常接受后暂停；不保存为配置")] = None):
+           stop_after: Annotated[str | None, typer.Option("--stop-after", help="本次运行在 provider_research 正常接受后暂停；不保存为配置")] = None,
+           check_login: Annotated[bool, typer.Option("--check-login", help="仅检查所选 provider 的 AA2 专用登录状态，不恢复任务")] = False):
     """显式恢复入口，RUN_ID 可省略。"""
     try:
+        if check_login:
+            if run_id is not None or stop_after is not None:
+                raise AA2Error("--check-login 不能与 --run 或 --stop-after 同时使用")
+            show_startup_login(project.resolve(), provider)
+            return
         asyncio.run(execute(project.resolve(), provider=provider, run_id=run_id, stop_after=stop_after))
     except AA2Error as exc:
         fail(exc)
