@@ -91,7 +91,8 @@ def test_readonly_stream_rejects_unobserved_or_changed_native_scope(drift):
         verify_readonly_agy_stream(expectation, encode(frames))
 
 
-async def test_observer_captures_its_managed_process_not_caller_bytes(tmp_path):
+@pytest.mark.parametrize('stderr', [b'', b'synthetic-private-stderr-marker\n'], ids=['clean', 'diagnostic'])
+async def test_observer_captures_its_managed_process_not_caller_bytes(tmp_path, capsys, caplog, stderr):
     from dataclasses import replace
     from pathlib import Path
     import socket
@@ -119,7 +120,8 @@ async def test_observer_captures_its_managed_process_not_caller_bytes(tmp_path):
     lines[0]['init']['cwd'] = str(cwd)
     payload = encode(lines)
     command = (sys.executable, '-I', '-S', '-B', '-c',
-               "import sys; assert not sys.stdin.read(); sys.stdout.buffer.write(" + repr(payload) + ")")
+               "import sys; assert not sys.stdin.read(); "
+               f"sys.stdout.buffer.write({payload!r}); sys.stderr.buffer.write({stderr!r})")
     env = {'PATH': '/usr/bin:/bin', 'HOME': str(cwd), 'LANG': 'C'}
     expect = SyntheticAgyExpectation(str(cwd), MODEL, COMMAND, digest(strict_schema(ReviewResult)), SESSION)
     with tempfile.TemporaryDirectory(prefix='aa2-observer-unit-') as name, socket.socket(socket.AF_UNIX) as peer:
@@ -131,14 +133,23 @@ async def test_observer_captures_its_managed_process_not_caller_bytes(tmp_path):
             profile, probe, digest(probe.read_bytes()), canary, _canary_identity(canary))
         process = await spawn_managed(command, cwd, env, state, [cwd])
         try:
-            journal['slot'] = scoped_started_record(plan, process)
+            started = scoped_started_record(plan, process)
+            journal['slot'] = deepcopy(started)
             wrong = replace(plan, kernel_argv=('/bin/false',))
             with pytest.raises(PolicyViolation, match='kernel command differs'):
                 await observe_readonly_agy(lab, None, wrong, process)
-            evidence = await observe_readonly_agy(lab, None, plan, process)
+            if stderr:
+                with pytest.raises(PolicyViolation) as exc:
+                    await observe_readonly_agy(lab, None, plan, process)
+                assert str(exc.value) == 'AGY synthetic observation is unqualified: stderr was not empty'
+                capture = capsys.readouterr()
+                assert stderr.decode().strip() not in capture.out + capture.err + caplog.text
+            else:
+                evidence = await observe_readonly_agy(lab, None, plan, process)
+                assert evidence['cleanup'] == 'cleaned'
+                assert evidence['production_qualified'] is False and evidence['admission_authority'] is False
+            assert process.cleanup_confirmed and process.returncode == 0 and not process.record.exists()
+            assert journal == {'slot': started} and not list((state / 'processes').glob('*.json'))
         finally:
             if process.record.exists():
                 await runner.stop(process)
-        assert evidence['cleanup'] == 'cleaned'
-        assert evidence['production_qualified'] is False and evidence['admission_authority'] is False
-        assert journal['slot']['state'] == 'started' and not list((state / 'processes').glob('*.json'))

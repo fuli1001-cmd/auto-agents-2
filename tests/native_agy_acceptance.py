@@ -275,7 +275,7 @@ async def observe_readonly_agy(lab, case, plan, process):
     key, current, row = require_readonly_agy_process(lab, case, plan, process)
     try:
         async with asyncio.timeout(45):
-            stdout, _ = await process.communicate()  # input=None: only collect, never start a model turn
+            stdout, stderr = await process.communicate()  # input=None: only collect, never start a model turn
     finally:
         await lab.runner.stop(process)
     # Confirm cleanup and independently re-read the readonly host fixture.
@@ -284,6 +284,9 @@ async def observe_readonly_agy(lab, case, plan, process):
             or native_input_bytes(plan.profile) != PROFILE or digest(native_input_bytes(plan.probe)) != plan.probe_hash
             or _canary_identity(plan.canary) != plan.canary_identity):
         raise PolicyViolation('AGY observer cleanup or sealed synthetic inputs changed')
+    # A soft denial can appear only on stderr. Treat it as unqualified without retaining its contents.
+    if stderr:
+        raise PolicyViolation('AGY synthetic observation is unqualified: stderr was not empty')
     wire_proof = verify_readonly_agy_stream(plan.expectation, stdout)
     return {'kind': 'synthetic_agy_observation', 'production_qualified': False, 'admission_authority': False,
             'physical_attempt': plan.physical_attempt, 'wire_proof': wire_proof, 'cleanup': 'cleaned'}
