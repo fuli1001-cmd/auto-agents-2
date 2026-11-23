@@ -255,6 +255,7 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
     snapshot, = [row for row in result.policy.mounts if row.purpose == "skill_snapshot"]
     assert snapshot.permission == "read" and (Path(snapshot.source) / "demo/SKILL.md").is_file()
     assert all(m.permission == "read" for m in result.policy.mounts if m.purpose.startswith("skill_")) or role == "author"
+    _exercise_controller_private_backing(source, runner, case_args, standard, effective, monkeypatch)
     if kind == "codex":
         _exercise_protected_codex_fixture(source, runner, case_args, standard, fixture_executable, work)
         assert result.agy_arguments is None and result.codex_layer["features"]["plugins"] is False
@@ -304,6 +305,124 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
     with pytest.raises(AA2Error, match=blocked):
         await router.invoke(bound["stage"], context, schema, work, rid, operation, fresh=True, access=access)
 
+
+
+def _exercise_controller_private_backing(source, runner, case_args, standard, effective, monkeypatch):
+    import json
+
+    from auto_agents_2.native_ordinary_prepare import compile_local
+    from auto_agents_2.private_provider_backing import INVOCATION_BACKING, PrivateProviderBacking, invocation_backing_ref
+    from auto_agents_2.provider_permissions import ProviderMount, invocation_environment
+
+    router = case_args[0]
+    policy = standard["policy"]
+    root = source.store.root / "native-private-backing"
+    root.mkdir(mode=0o700)
+    selected = root / policy.kind
+    selected.mkdir(mode=0o700)
+    sibling = root / ("codex" if policy.kind == "antigravity" else "antigravity")
+    sibling.mkdir(mode=0o700)
+    daily = source.project.parent / "synthetic-unapproved-daily"
+    daily.mkdir(mode=0o700)
+    shaped_state = selected / ".gemini" / "antigravity-cli" if policy.kind == "antigravity" else selected
+    shaped_state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker = shaped_state / "dummy-private-file"
+    marker.touch(mode=0o600)
+    fake = b"strictly synthetic provider state"
+    marker.write_bytes(fake)
+    scratch = source.store.root / "controller-test-scratch"
+    scratch.mkdir(mode=0o700)
+    enabled = {**effective, "args": [], "native_profile": ""}
+    forbidden = (daily, source.package, source.project / "README.md")
+    binding_ref = invocation_backing_ref(policy.authorization_ref, standard["transport_attempt"])
+
+    def observe(root, kind, provider):
+        return PrivateProviderBacking.observe(provider=provider, kind=kind, approved_root=root,
+            authorization_ref=binding_ref, forbidden=forbidden)
+
+    def projection(path, permission, purpose, *, target=None):
+        return ProviderMount(source=str(path), target=str(path if target is None else target),
+                             permission=permission, purpose=purpose)
+
+    bound = observe(root, policy.kind, policy.provider)
+    cli, tools = invocation_environment({}, path=[Path("/usr/bin")], home=scratch, temporary=scratch,
+        native={"CODEX_HOME": str(selected)} if policy.kind == "codex" else None)
+    if policy.kind == "antigravity":
+        cli["HOME"] = str(selected)
+    executable = Path(effective["binary"])
+    rows = [*policy.mounts, projection(scratch, "write", "scratch"), projection(executable, "read", "runtime")]
+    private_policy = policy.model_copy(update={"cli_environment_hash": digest(cli), "tool_environment_hash": digest(tools),
+                                               "mounts": rows})
+    ready = {**standard, "policy": private_policy, "private_backing": bound, "forbidden": forbidden,
+             "cli_environment": cli, "tool_environment": tools}
+    with monkeypatch.context() as isolated:
+        def no_legacy_fingerprint(*args, **kwargs):
+            pytest.fail("a backed preparation must not discover or fingerprint default native inputs")
+
+        isolated.setattr(router, "effective", no_legacy_fingerprint)
+        isolated.setattr(router.config, "resolve", lambda stage, provider: enabled)
+        prepared = compile_local(*case_args, **ready)
+        native_mount, = [row for row in prepared.policy.mounts if row.purpose == "native_private"]
+        assert native_mount == projection(selected, "write", "native_private")
+        assert prepared.policy.native_identity[INVOCATION_BACKING] and not prepared.codex_fixture_binding
+        assert not prepared.agy_preparation and prepared.policy.mounts[0] == policy.mounts[0]
+        assert all(not any(Path(path).is_relative_to(p) for p in (daily, sibling))
+                   for row in prepared.policy.mounts for path in (row.source, row.target))
+        if policy.kind == "codex":
+            assert prepared.codex_layer["permissions"]["aa2-invocation"]["filesystem"][str(selected)] == "deny"
+            assert tools["HOME"] != cli["CODEX_HOME"] and "CODEX_HOME" not in tools
+        else:
+            settings = json.loads(prepared.agy_arguments[-1])
+            assert f"read_file({selected})" in settings["permissions"]["deny"]
+            assert settings["enableTerminalSandbox"] is True and not settings["allowNonWorkspaceAccess"]
+            if policy.role == "read_only":
+                assert settings["toolPermission"] == "request-review"  # No separate keyring grant.
+            assert tools["HOME"] != cli["HOME"] and prepared.codex_layer is None
+        command = runner.provider_command([str(executable)], standard["cwd"], prepared.policy, forbidden=forbidden)
+        assert command.count(str(selected)) == 2 and ["--bind", str(selected), str(selected)] == \
+            command[command.index(str(selected))-1:command.index(str(selected))+2]
+        assert marker.read_bytes() == fake
+
+        proposed = "CODEX_HOME" if policy.kind == "codex" else "HOME"
+        malformed_tools = {**tools, "PATH": None}
+        with pytest.raises(AA2Error, match="exact provider-only environment"):
+            compile_local(*case_args, **{**ready, "tool_environment": malformed_tools,
+                "policy": private_policy.model_copy(update={"tool_environment_hash": digest(malformed_tools)})})
+        for value in (str(daily), str(sibling), str(standard["cwd"]), str(source.package)):
+            changed = {**cli, proposed: value}
+            changed_policy = private_policy.model_copy(update={"cli_environment_hash": digest(changed)})
+            with pytest.raises(AA2Error, match="exact provider-only environment"):
+                compile_local(*case_args, **{**ready, "cli_environment": changed, "policy": changed_policy})
+        for extra in ({"DBUS_SESSION_BUS_ADDRESS": "synthetic-unsupported-socket"},
+                      {"XDG_CONFIG_HOME": str(daily)}, {"EXAMPLE_AUTH_INPUT": "not-a-real-credential"}):
+            changed = cli | extra
+            changed_policy = private_policy.model_copy(update={"cli_environment_hash": digest(changed)})
+            with pytest.raises(AA2Error, match="one controller-owned binding|exact provider-only environment"):
+                compile_local(*case_args, **{**ready, "cli_environment": changed, "policy": changed_policy})
+        for mount in (projection(sibling, "read", "runtime"), projection(scratch, "read", "material", target=selected),
+                      projection(marker, "read", "native_settings"), projection(daily, "read", "native_private")):
+            with pytest.raises(AA2Error, match="exactly one controlled projection"):
+                compile_local(*case_args, **{**ready, "policy": private_policy.model_copy(update={"mounts": [*rows, mount]})})
+        with pytest.raises(AA2Error, match="invocation-owned state subdirectories"):
+            outside = projection(daily, "write", "scratch")
+            compile_local(*case_args, **{**ready, "policy": private_policy.model_copy(update={"mounts": [*rows, outside]})})
+        wrong_kind = sibling.name
+        for wrong in (observe(root, wrong_kind, policy.provider), observe(root, policy.kind, "wrong-provider")):
+            with pytest.raises(AA2Error, match="exact approved selection"):
+                compile_local(*case_args, **{**ready, "private_backing": wrong})
+        with pytest.raises(AA2Error, match="exact approved selection"):
+            compile_local(*case_args, **{**ready, "transport_attempt": "different-physical-attempt"})
+        with pytest.raises(AA2Error, match="one controller-owned binding"):
+            compile_local(*case_args, **{**ready, "private_backing": None, "policy": private_policy.model_copy(update={
+                "native_identity": prepared.policy.native_identity})})
+        enabled["args"] = ["--unsupported-config-override"]
+        with pytest.raises(AA2Error, match="cannot substitute selected native overrides"):
+            compile_local(*case_args, **ready)
+        enabled["args"] = []
+        selected.rename(root / "retired-fake")
+        selected.mkdir(mode=0o700)
+        with pytest.raises(AA2Error, match="identity changed"):
+            compile_local(*case_args, **ready)
 
 
 def _exercise_protected_codex_fixture(source, runner, case_args, standard, executable, work):

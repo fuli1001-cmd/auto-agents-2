@@ -16,6 +16,7 @@ from .errors import ConfigurationError, PolicyViolation
 from .models import strict_schema
 from .native_executable import ExecutableObservation
 from .native_ordinary_owner import ordinary_owner
+from .private_provider_backing import INVOCATION_BACKING, prepare_invocation_backing
 from .provider_permissions import ProviderInvocationPolicy, ProviderMount, canonical_path, validate_mounts
 from .resources import ResourceManager
 from .safe_files import directory_fd, regular_file
@@ -287,7 +288,7 @@ def codex_fixture_launch(prepared, *, cwd, schema, output, cli_environment, logi
 
 def compile_local(router, stage, context, schema, workspace, run, operation, *, fresh, access,
                   policy, cwd, transport_attempt, native_settings, cli_environment,
-                  tool_environment, forbidden=()):
+                  tool_environment, forbidden=(), private_backing=None):
     """Compile verified local structure; native identity is a declared input only.
 
     There is deliberately no capability/observation producer or spawn here.
@@ -295,6 +296,7 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     authority supplies applicable, verified native evidence.
     """
     store = router.store
+    forbidden = tuple(forbidden)
     policy_ref = store.get(run, 'skills/policy')
 
     def owner_now():
@@ -310,13 +312,15 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     fields.update(purpose=access.purpose, access_hash=owner['access'], authorization_ref=owner_hash)
 
     dedicated_keyring = ADDRESS in cli_environment or bool(MARKERS.intersection(policy.native_identity))
+    if INVOCATION_BACKING in policy.native_identity or (dedicated_keyring and private_backing is not None):
+        raise PolicyViolation('Local native private scope needs one controller-owned binding')
     if dedicated_keyring:
         require_keyring(policy, cli_environment)
 
     def selection():
-        # The dedicated route must never inspect, hash or copy the legacy OAuth
-        # file. Its exact settings are the controller's frozen private input.
-        selected = (router.config.resolve(stage, owner['provider']) if policy.kind == 'antigravity'
+        # Neither the dedicated AGY route nor a backed preparation may inspect
+        # or fingerprint legacy native inputs. The controller supplies settings.
+        selected = (router.config.resolve(stage, owner['provider']) if policy.kind == 'antigravity' or private_backing is not None
                     else router.effective(stage, owner['provider']))
         return {name: selected[name] for name in ('provider', 'kind', 'level', 'model', 'effort', 'fingerprint')}, selected
 
@@ -333,11 +337,26 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     frozen = SkillPolicyService(store).require_policy(run, policy_ref)
     if frozen.provider_bindings.get(policy.provider, {}).get('kind') != policy.kind:
         raise PolicyViolation('Local native compilation needs the original selected provider binding')
+    def private_selection():
+        return prepare_invocation_backing(private_backing, policy, state=store.root, workspace=workspace,
+            transport_attempt=transport_attempt, cli_environment=cli_environment,
+            tool_environment=tool_environment, forbidden=forbidden)
+
+    base_mounts = list(policy.mounts)
+    native_identity = dict(policy.native_identity)
+    if private_backing is not None:
+        if effective.get('args') or effective.get('native_profile'):
+            raise PolicyViolation('Local native private scope cannot substitute selected native overrides')
+        private_mount, scope_hash = private_selection()
+        base_mounts.append(private_mount)
+        native_identity[INVOCATION_BACKING] = scope_hash
+
     candidates = CandidateWorkspace(store, ResourceManager(store, router.config.load().cleanup))
     receipt = prepare_projection(candidates, access)
     projection = candidates.artifacts.json(receipt)
     value = policy.model_copy(update={'skill_projection': receipt,
-        'mounts': [*policy.mounts, *[ProviderMount.model_validate(row) for row in projection['mounts']]]})
+        'native_identity': native_identity,
+        'mounts': [*base_mounts, *[ProviderMount.model_validate(row) for row in projection['mounts']]]})
     verified = require_projection(candidates, value, workspace, cwd=cwd)
     validate_mounts(value.mounts, role=owner['role'], source=workspace, forbidden=forbidden, skill_mounts=verified)
 
@@ -352,6 +371,8 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
         raise PolicyViolation('Local native compilation has no exact selected adapter')
     current, current_effective = selection()
     if (owner_now() != owner or current != selected
+            or (private_backing is not None and (current_effective.get('args') or current_effective.get('native_profile')
+                                                 or private_selection() != (private_mount, scope_hash)))
             or ExecutableObservation.read(current_effective.get('binary')) != executable):
         raise PolicyViolation('Local native compilation owner, provider or executable changed before use')
     require_projection(candidates, value, workspace, cwd=cwd)
@@ -363,7 +384,7 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
         prepared = replace(prepared, agy_preparation=_agy_preparation(prepared))
     # The protected fixture cannot silently omit selection overrides or replace
     # an inherited explicit Code Mode denial. This does not admit any launch.
-    if (codex_layer is not None and native_settings.get('model_provider') == 'aa2_fixture'
+    if (private_backing is None and codex_layer is not None and native_settings.get('model_provider') == 'aa2_fixture'
             and isinstance(transport_attempt, str) and not effective.get('args')
             and not effective.get('native_profile')
             and all(native_settings.get('features', {}).get(key) is not False

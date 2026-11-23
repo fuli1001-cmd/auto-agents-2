@@ -12,10 +12,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import PolicyViolation
-from .provider_permissions import canonical_path
+from .provider_permissions import ProviderMount, canonical_path, invocation_environment
 from .safe_files import directory_fd
+from .util import digest
 
 _KINDS = frozenset({"codex", "antigravity"})
+INVOCATION_BACKING = "native_private_backing"
+_INVOCATION_ROOT = "native-private-backing"
 
 
 def _overlaps(left: Path, right: Path) -> bool:
@@ -72,3 +75,50 @@ class PrivateProviderBacking:
         if (any(_overlaps(canonical_path(str(root)), canonical_path(str(path))) for path in self.forbidden)
                 or _identities(root, kind) != self.identities):
             raise PolicyViolation("Private provider backing or protected path identity changed")
+
+def invocation_backing_ref(owner: str, transport_attempt: str) -> str:
+    return digest([INVOCATION_BACKING, owner, transport_attempt])
+
+
+def prepare_invocation_backing(backing, policy, *, state, workspace, transport_attempt,
+                               cli_environment, tool_environment, forbidden):
+    """Bind one preapproved private directory, without authorizing a spawn."""
+    if type(backing) is not PrivateProviderBacking or type(transport_attempt) is not str or not transport_attempt:
+        raise PolicyViolation("Invocation private backing requires its exact controller authorization")
+    root = canonical_path(str(state / _INVOCATION_ROOT))
+    selected = root / policy.kind
+    ref = invocation_backing_ref(policy.authorization_ref, transport_attempt)
+    backing.require(provider=policy.provider, kind=policy.kind, root=root,
+                    backing=selected, authorization_ref=ref)
+    if any(_overlaps(root, canonical_path(str(p))) for p in (workspace, *forbidden)):
+        raise PolicyViolation("Invocation private backing overlaps a protected path")
+    # The scope cannot carry a second private mount or disguise the selected
+    # root, its sibling, or its children as another kind of projection.
+    if any(row.purpose == "native_private" or any(_overlaps(root, canonical_path(path))
+               for path in (row.source, row.target)) for row in policy.mounts):
+        raise PolicyViolation("Invocation private backing permits exactly one controlled projection")
+    if any(row.permission == "write" and not Path(row.source).is_relative_to(state)
+           for row in policy.mounts):
+        raise PolicyViolation("Provider writes require invocation-owned state subdirectories")
+    try:
+        home = canonical_path(tool_environment["HOME"])
+        temporary = canonical_path(tool_environment["TMPDIR"])
+        path = tool_environment["PATH"]
+        if not isinstance(path, str):
+            raise ValueError
+        tools = [canonical_path(p) for p in path.split(os.pathsep)]
+        if (any(not p.is_relative_to(state) or p == state for p in (home, temporary))
+                or any(_overlaps(root, p) for p in (home, temporary, *tools))):
+            raise ValueError
+        expected_cli, expected_tool = invocation_environment({}, path=tools, home=home, temporary=temporary,
+            native={"CODEX_HOME": str(selected)} if policy.kind == "codex" else None)
+        if policy.kind == "antigravity":
+            # The CLI discovers its own .gemini state below its private home.
+            # Do not resolve any host/user profile or carry a real session bus.
+            expected_cli["HOME"] = str(selected)
+        if expected_tool != tool_environment or expected_cli != cli_environment:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise PolicyViolation("Invocation private backing needs an exact provider-only environment") from None
+    return (ProviderMount(source=str(selected), target=str(selected), permission="write", purpose="native_private"),
+            digest([ref, policy.provider, policy.kind, backing.identities]))
