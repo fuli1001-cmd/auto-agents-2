@@ -5,11 +5,15 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
+from auto_agents_2 import cli
 from auto_agents_2 import provider_login_readiness as readiness
 from auto_agents_2.config import Config, ProviderConfig
 from auto_agents_2.private_provider_backing import PrivateProviderBacking, backing_root
 from auto_agents_2.provider_login_readiness import LoginState
+from auto_agents_2.store import Store
+from auto_agents_2.util import write_json
 
 
 def no_work(*args, **kwargs):
@@ -131,3 +135,121 @@ def test_unprepared_or_unsafe_bound_agy_file_never_suggests_login_missing(scope,
     status = readiness.startup_login_status(config, None, project_state=project_state, agy_file_backing=binding)
     assert status.state is LoginState.UNKNOWN
     assert "不意味着需要重新登录" in status.message()
+
+
+@pytest.fixture
+def enrolled(scope):
+    _, project_state, backing, _, _, _ = scope
+    state = backing.root.parent
+    realm = state.parent.parent.parent / ".aa2-agy-keyring"
+    home = realm / "enroll-home"
+    realm.mkdir(mode=0o700)
+    home.mkdir(mode=0o700)
+    private = home / ".gemini" / "antigravity-cli"
+    private.parent.mkdir(mode=0o755)
+    private.mkdir(mode=0o755)
+    leaf = private / "antigravity-oauth-token"
+    leaf.write_text("isolated synthetic marker, not credentials")
+    leaf.chmod(0o600)
+    record = state / readiness.AGY_NATIVE_FILE_RECORD
+
+    def identity(path):
+        info = path.stat()
+        return [info.st_dev, info.st_ino, info.st_uid]
+
+    row = {"version": 1, "provider": "antigravity", "backend": "native_file",
+           "realm_identity": identity(realm), "home_identity": identity(home)}
+    provider = ProviderConfig(kind="antigravity", binary="/synthetic/nonlaunchable-agy", profile_map={})
+    config = Config(active_provider="antigravity", providers={"antigravity": provider, "agy-other": provider},
+                    isolated_provider_login=True)
+    return config, project_state, record, row, realm, home, leaf
+
+
+async def test_installed_file_authority_connects_existing_startup_and_never_opens_the_token(enrolled, monkeypatch):
+    config, project_state, record, row, _, _, leaf = enrolled
+    write_json(record, row)
+    os_open = os.open
+    leaf_stat = leaf.stat()
+
+    def allowed_open(path, flags, *args, **kwargs):
+        assert flags & os.O_DIRECTORY or path == readiness.AGY_NATIVE_FILE_RECORD
+        return os_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "open", allowed_open)
+        scoped.setattr(Path, "open", no_work)
+        scoped.setattr("builtins.open", no_work)
+        status, guide = await readiness.configured_startup_report(config, None, project_state=project_state)
+        assert status.kind == "antigravity" and status.state is LoginState.PRESENT_UNVALIDATED
+        assert guide is None and "未验证登录或网络" in status.message()
+        with pytest.raises(readiness.StartupLoginBlocked, match="未启动或恢复任务") as stop:
+            await readiness.require_configured_startup_login(config, None, project_state=project_state)
+        assert str(leaf) not in str(stop.value)
+    assert leaf.stat() == leaf_stat
+
+
+def test_real_check_login_entry_uses_the_owner_record_without_starting_work(enrolled, monkeypatch):
+    config, project_state, record, row, _, _, leaf = enrolled
+    write_json(record, row)
+    Store(project_state.parent)
+    write_json(project_state / "config.json", config.model_dump(mode="json"))
+    monkeypatch.setattr(cli, "WorkflowEngine", no_work)
+    result = CliRunner().invoke(cli.app, ["run", "--project", str(project_state.parent), "--check-login"])
+    assert result.exit_code == 0, result.output
+    assert "AGY" in result.output and "未验证登录或网络" in result.output.replace("\n", "")
+    assert str(leaf) not in result.output
+
+
+@pytest.mark.parametrize("damage", ["missing", "alternate-backend", "record-mode", "record-symlink",
+                                   "record-hardlink", "extra-path", "wrong-realm", "wrong-home",
+                                   "realm-alias", "home-alias", "writable-realm", "writable-home"])
+def test_installed_file_authority_refuses_selection_or_path_drift_before_leaf(enrolled, damage, monkeypatch):
+    config, project_state, record, row, realm, home, _ = enrolled
+    if damage == "alternate-backend":
+        row["backend"] = "keyring"
+    elif damage == "extra-path":
+        row["home_path"] = str(home)
+    elif damage == "wrong-realm":
+        row["realm_identity"][1] += 1
+    elif damage == "wrong-home":
+        row["home_identity"][1] += 1
+    if damage != "missing":
+        write_json(record, row)
+    if damage == "record-mode":
+        record.chmod(0o644)
+    elif damage == "record-symlink":
+        record.symlink_to(record.rename(record.with_suffix(".other")))
+    elif damage == "record-hardlink":
+        os.link(record, record.with_suffix(".other"))
+    elif damage == "realm-alias":
+        realm.symlink_to(realm.rename(realm.with_suffix(".other")), target_is_directory=True)
+    elif damage == "home-alias":
+        home.symlink_to(home.rename(home.with_suffix(".other")), target_is_directory=True)
+    elif damage == "writable-realm":
+        realm.chmod(0o770)
+    elif damage == "writable-home":
+        home.chmod(0o770)
+
+    def no_leaf(parent, filename):
+        no_work()
+
+    monkeypatch.setattr(readiness, "_dedicated_leaf_metadata", no_leaf)
+    if damage in {"missing", "alternate-backend", "record-mode", "record-symlink", "record-hardlink", "extra-path"}:
+        open_dir = readiness.directory_fd
+
+        def no_realm(path, *args, **kwargs):
+            assert path == record.parent, "unapproved selection probed a provider directory"
+            return open_dir(path, *args, **kwargs)
+
+        monkeypatch.setattr(readiness, "directory_fd", no_realm)
+    status = readiness.startup_login_status(config, None, project_state=project_state)
+    assert status.state is (LoginState.UNAVAILABLE if damage == "missing" else LoginState.UNKNOWN)
+    assert "不意味着需要重新登录" in status.message()
+
+
+def test_other_alias_and_project_overlap_cannot_inherit_owner_selection(enrolled, monkeypatch):
+    config, project_state, record, row, realm, _, _ = enrolled
+    write_json(record, row)
+    monkeypatch.setattr(readiness, "_dedicated_leaf_metadata", no_work)
+    assert readiness.startup_login_status(config, "agy-other", project_state=project_state).state is LoginState.UNAVAILABLE
+    assert readiness.startup_login_status(config, None, project_state=realm / ".aa2").state is LoginState.UNKNOWN

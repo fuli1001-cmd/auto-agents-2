@@ -231,16 +231,16 @@ def test_configured_preflight_real_cli_blocks_before_mutation(startup, tmp_path,
         leaf.symlink_to(decoy)
     elif file_state == "unbound":
         selected.rmdir()
+    agy_state = tmp_path / "selected-owner/.local/state/aa2-controller-private"
+    agy_state.mkdir(parents=True, mode=0o700)
     calls = []
 
     def state_for_current_provider_only():
-        if explicit == "antigravity":
-            pytest.fail("AGY must not probe a store or fall back to Codex")
         with pytest.raises(BusyProject):
             with file_lock(store.root / "controller.lock", blocking=False):
                 pass
-        calls.append("selected")
-        return state
+        calls.append("agy-authority-only" if explicit == "antigravity" else "selected")
+        return agy_state if explicit == "antigravity" else state
 
     monkeypatch.setattr(readiness, "_installed_controller_state", state_for_current_provider_only)
     real_open = Path.open
@@ -271,7 +271,7 @@ def test_configured_preflight_real_cli_blocks_before_mutation(startup, tmp_path,
     assert message in reflowed and "未尝试其他 provider" in reflowed
     assert ("AGY" if explicit else "Codex") in result.output
     assert str(selected) not in result.output and "synthetic-readiness-content" not in result.output
-    assert calls == ([] if explicit else ["selected"]) and snapshot(cfg, store) == before
+    assert calls == (["agy-authority-only"] if explicit else ["selected"]) and snapshot(cfg, store) == before
 
 
 def test_configured_check_only_and_owner_handoff_agree_on_exact_store(startup, tmp_path, monkeypatch):

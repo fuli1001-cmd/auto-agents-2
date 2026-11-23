@@ -1,6 +1,7 @@
 """Readiness only, never authentication, network probing, or dispatch authority."""
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import stat
@@ -22,7 +23,7 @@ from .private_provider_backing import (
     require_controller_backing_state,
 )
 from .provider_permissions import canonical_path
-from .safe_files import directory_fd
+from .safe_files import directory_fd, regular_file
 from .util import digest
 
 
@@ -37,6 +38,10 @@ class LoginState(str, Enum):
 
 
 _LABELS = {"codex": "Codex", "antigravity": "AGY"}
+AGY_NATIVE_FILE_RECORD = "agy-native-file-readiness.json"
+_AGY_OWNER_REALM = ".aa2-agy-keyring"
+_AGY_ENROLLED_HOME = "enroll-home"
+_AGY_RECORD_LIMIT = 1024
 _MESSAGES = {
     LoginState.UNBOUND: "尚未绑定专用存储，无法验证；未检查日常登录。",
     LoginState.ABSENT: "未发现专用登录记录。仅使用经验证的独立终端登录指引。",
@@ -88,14 +93,20 @@ def agy_file_readiness_ref(provider: str, revision: int, project_state: Path) ->
     return digest(["agy-dedicated-file-readiness-v1", provider, revision, str(project)])
 
 
-def _agy_dedicated_file_present(home: Path, identity: tuple[int, int, int]) -> bool:
+def _private_directory_identity(folder: int) -> tuple[int, int, int] | None:
+    info = os.fstat(folder)
+    if info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700:
+        return info.st_dev, info.st_ino, info.st_uid
+    return None
+
+
+def _agy_dedicated_file_present(parent: int, identity: tuple[int, int, int]) -> bool:
     # The outer directory is owner-only, but native AGY creates nested config
     # directories with mode 0755 before umask. Require the same pinned root
     # and exact owner-controlled, non-writable-by-others descendants.
-    with directory_fd(home) as parent, ExitStack() as nested:
-        info = os.fstat(parent)
-        if (info.st_dev, info.st_ino, info.st_uid) != identity or stat.S_IMODE(info.st_mode) != 0o700:
-            return False
+    if _private_directory_identity(parent) != identity:
+        return False
+    with ExitStack() as nested:
         for component in (".gemini", "antigravity-cli"):
             parent = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             nested.callback(os.close, parent)
@@ -105,11 +116,66 @@ def _agy_dedicated_file_present(home: Path, identity: tuple[int, int, int]) -> b
         return _dedicated_leaf_metadata(parent, "antigravity-oauth-token") is LoginState.PRESENT_UNVALIDATED
 
 
-def _agy_file_metadata(config, provider, project_state, backing):
-    # There is no installed issuer. In particular, a login file existing
-    # anywhere is not authority to inspect the dedicated or daily profile.
-    if backing is None:
+def _configured_agy_file_metadata(provider: str, project_state: Path | None) -> LoginState:
+    # The controller's exact opt-in record may select only the original
+    # enrollment layout. Project config, env and record data cannot select a
+    # HOME path. No approved record means do not look at the enrollment realm.
+    if provider != "antigravity":
         return LoginState.UNAVAILABLE
+    if project_state is None:
+        return LoginState.UNKNOWN
+    try:
+        state = _installed_controller_state()
+        if (state.name, state.parent.name, state.parent.parent.name) != ("aa2-controller-private", "state", ".local"):
+            return LoginState.UNKNOWN
+        realm = state.parent.parent.parent / _AGY_OWNER_REALM
+        project = canonical_path(str(project_state)).parent
+        if any(root.is_relative_to(project) or project.is_relative_to(root) for root in (state, realm)):
+            return LoginState.UNKNOWN
+        with directory_fd(state) as folder:
+            if _private_directory_identity(folder) is None:
+                return LoginState.UNKNOWN
+            with regular_file(folder, AGY_NATIVE_FILE_RECORD) as stream:
+                info = os.fstat(stream.fileno())
+                if (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600
+                        or info.st_nlink != 1 or info.st_size > _AGY_RECORD_LIMIT):
+                    return LoginState.UNKNOWN
+                raw = stream.read(_AGY_RECORD_LIMIT + 1)
+            if len(raw) > _AGY_RECORD_LIMIT:
+                return LoginState.UNKNOWN
+    except FileNotFoundError:
+        return LoginState.UNAVAILABLE
+    except (PolicyViolation, ImportError, KeyError, OSError, TypeError, ValueError):
+        return LoginState.UNKNOWN
+
+    def valid_identity(identity):
+        return (type(identity) is list and len(identity) == 3
+                and all(type(part) is int and part >= 0 for part in identity) and identity[2] == os.geteuid())
+
+    try:
+        row = json.loads(raw)
+        if (type(row) is not dict or set(row) != {"version", "provider", "backend", "realm_identity", "home_identity"}
+                or type(row["version"]) is not int or row["version"] != 1
+                or row["provider"] != provider or row["backend"] != "native_file"
+                or not valid_identity(row["realm_identity"]) or not valid_identity(row["home_identity"])):
+            return LoginState.UNKNOWN
+        with directory_fd(realm) as parent:
+            if _private_directory_identity(parent) != tuple(row["realm_identity"]):
+                return LoginState.UNKNOWN
+            home = os.open(_AGY_ENROLLED_HOME, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                if _agy_dedicated_file_present(home, tuple(row["home_identity"])):
+                    return LoginState.PRESENT_UNVALIDATED
+            finally:
+                os.close(home)
+    except (OSError, TypeError, ValueError):
+        pass
+    return LoginState.UNKNOWN
+
+
+def _agy_file_metadata(config, provider, project_state, backing):
+    if backing is None:
+        return _configured_agy_file_metadata(provider, project_state)
     if type(backing) is not PrivateProviderBacking or project_state is None:
         return LoginState.UNKNOWN
     try:
@@ -128,7 +194,9 @@ def _agy_file_metadata(config, provider, project_state, backing):
         # Installed ordinary print CLI uses this path under its own HOME.
         # Do not read the file, probe any service, inspect keyring or fall back
         # to other storage. An absent or unsafe path does not imply re-login.
-        if _agy_dedicated_file_present(home, backing.identities[1]):
+        with directory_fd(home) as folder:
+            present = _agy_dedicated_file_present(folder, backing.identities[1])
+        if present:
             bound_home()
             return LoginState.PRESENT_UNVALIDATED
     except (PolicyViolation, KeyError, ImportError, OSError, TypeError, ValueError):
