@@ -514,8 +514,10 @@ def doctor(project: Project = Path("."), live: bool = False):
                   "conda": preflight["checks"]["conda"]["ok"], "providers": {}}
         for name in cfg.providers:
             try:
-                effective = config.resolve("review", name)
-                checks["providers"][name] = {k: v for k, v in effective.items() if k not in {"environment", "args"}}
+                effective = config.resolve_ordinary("review", name, config=cfg)
+                public_fields = ("provider", "kind", "level", "model", "effort", "native_profile",
+                                 "extra_args", "prompt_profile", "fingerprint", "binary")
+                checks["providers"][name] = {key: effective[key] for key in public_fields}
             except AA2Error as exc:
                 checks["providers"][name] = {"error": str(exc)}
         console.print_json(data=checks)

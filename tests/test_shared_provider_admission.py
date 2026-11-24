@@ -108,11 +108,48 @@ def test_paused_native_resume_stops_before_recovery_reads_or_mutation(project, m
         assert list(db.iterdump()) == snapshot
 
 
-def test_old_check_login_switch_is_gone(project):
+@pytest.mark.parametrize("command, option", [
+    ("run", "--check-login"), ("run", "--login-command-cwd"),
+    ("resume", "--check-login"), ("doctor", "--check-login"),
+])
+def test_old_check_login_switch_is_gone(project, command, option):
     root, cfg = project
     before = cfg.path.read_bytes()
-    result = CliRunner().invoke(cli.app, ["run", "--project", str(root), "--check-login"])
+    result = CliRunner().invoke(cli.app, [command, "--project", str(root), option])
     assert result.exit_code == 2 and "No such option" in result.output
+    assert cfg.path.read_bytes() == before
+
+
+def test_doctor_reports_ordinary_aliases_without_discovering_native_login(project, monkeypatch):
+    from pathlib import Path
+
+    from test_ordinary_provider_resolution import no_native_io
+    from auto_agents_2.providers import ProviderRouter
+
+    root, cfg = project
+    WorkflowEngine(root)  # Give the official CLI the initialized fixture store it requires.
+    body = cfg.load().model_dump(mode="json")
+    body["providers"]["primary"]["profile_map"]["balanced"] = "normal-profile-selector"
+    write_json(cfg.path, body)
+    before = cfg.path.read_bytes()
+    native = Path(body["providers"]["primary"]["environment"]["CODEX_HOME"])
+    no_native_io(monkeypatch, native)
+    monkeypatch.setattr(cli.ToolchainPreflight, "inspect", lambda *a: {
+        "ok": True, "checks": {"sandbox": {"ok": True}, "conda": {"ok": True}},
+    })
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("The ordinary doctor tried to dispatch or inspect an account")
+
+    monkeypatch.setattr(ProviderRouter, "invoke", forbidden)
+    result = CliRunner().invoke(cli.app, ["doctor", "--project", str(root)])
+    assert result.exit_code == 0, result.output
+    providers = json.loads(result.output)["providers"]
+    assert set(providers) == {"primary", "secondary"}
+    assert providers["primary"]["kind"] == "codex"
+    assert providers["primary"]["native_profile"] == "normal-profile-selector"
+    assert providers["secondary"]["kind"] == "antigravity"
+    assert all(not ({"environment", "args", "command_path"} & set(row)) for row in providers.values())
     assert cfg.path.read_bytes() == before
 
 
