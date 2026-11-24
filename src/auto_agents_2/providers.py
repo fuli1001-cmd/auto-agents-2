@@ -104,6 +104,15 @@ class EventDecoder:
         self._turn_started = False
         self._terminal_seen = False
         self.last_counter = 0
+        self._agy_native_result: tuple[str, dict] | None = None
+
+    def require_agy_native_result(self, facts: ProviderFailureFacts, *, returncode: int) -> tuple[str, dict]:
+        """Bind a fresh AGY terminal payload to this invocation's native conversation."""
+        if self.kind != "antigravity" or self._agy_native_result is None:
+            raise NativeProtocolIncompatible("Selected AGY operation did not return a native structured result and conversation")
+        conversation, result = self._agy_native_result
+        facts.require_compatible_protocol(self, returncode=returncode, expected_session=conversation)
+        return conversation, result
 
     def feed(self, event: dict):
         try:
@@ -181,6 +190,13 @@ class EventDecoder:
             if typ == "result":
                 result = mapping(event.get("result", event))
                 self.session = string(result.get("conversation_id", self.session))
+                conversation = result.get("conversation_id")
+                structured = result.get("structured_output")
+                # The shared fresh path must not infer these from legacy flat frames,
+                # an earlier init, or a free-form response.
+                self._agy_native_result = ((conversation, structured)
+                    if "result" in event and type(conversation) is str and conversation.strip()
+                    and type(structured) is dict else None)
                 response = result.get("structured_output", result.get("response", ""))
                 self.messages[:] = [json.dumps(response) if isinstance(response, dict) else str(response)]
                 u = mapping(result.get("usage", {}))

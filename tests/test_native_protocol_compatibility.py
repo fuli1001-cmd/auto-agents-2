@@ -3,7 +3,7 @@
 import pytest
 
 from auto_agents_2.errors import ProviderError
-from auto_agents_2.provider_failure import ProviderFailureFacts
+from auto_agents_2.provider_failure import NativeProtocolIncompatible, ProviderFailureFacts
 from auto_agents_2.providers import EventDecoder
 
 
@@ -85,7 +85,6 @@ async def test_observed_protocol_incompatibility_cannot_fallback_or_replay(tmp_p
     from test_runtime import configured
 
     from auto_agents_2.models import ReviewResult
-    from auto_agents_2.provider_failure import NativeProtocolIncompatible
     from auto_agents_2.providers import ProviderRouter
     from auto_agents_2.sandbox import SandboxRunner
     from auto_agents_2.util import write_json
@@ -131,4 +130,72 @@ def test_agy_known_protocol_activity_must_precede_unique_terminal(after_terminal
         with pytest.raises(ProviderError, match="complete structured protocol"):
             facts.require_compatible_protocol(parser, returncode=0)
     else:
+        facts.require_compatible_protocol(parser, returncode=0)
+
+
+
+def agy_native_frames():
+    conversation = "native-fixture-session"
+    return conversation, [
+        {"event": "init", "conversation_id": conversation},
+        {"event": "step_update", "step_update": {"conversation_id": conversation, "step_type": "agent_response"}},
+        *events("antigravity", conversation),
+    ]
+
+
+@pytest.mark.parametrize("announce_before_result", [False, True])
+def test_fresh_agy_reads_one_native_terminal_object(announce_before_result):
+    conversation, frames = agy_native_frames()
+    facts, parser = observe("antigravity", frames if announce_before_result else frames[-1:])
+    assert parser.require_agy_native_result(facts, returncode=0) == (conversation, {"ok": True})
+
+
+@pytest.mark.parametrize("problem", [
+    "missing-terminal", "missing-terminal-conversation", "blank-terminal-conversation",
+    "mismatched-conversation", "nested-step-conversation-drift", "nested-step-conversation-invalid",
+    "flat-event", "response-only", "string-output", "duplicate-terminal", "post-terminal-init",
+    "post-terminal-step", "denied-actions", "reported-error", "failure-status", "non-json", "nonzero-exit",
+])
+def test_fresh_agy_refuses_incomplete_ambiguous_or_refused_native_result(problem):
+    conversation, frames = agy_native_frames()
+    terminal = frames[-1]["result"]
+    if problem == "missing-terminal":
+        frames.pop()
+    elif problem == "missing-terminal-conversation":
+        del terminal["conversation_id"]
+    elif problem == "blank-terminal-conversation":
+        terminal["conversation_id"] = "  "
+    elif problem == "mismatched-conversation":
+        terminal["conversation_id"] = "different-session"
+    elif problem == "nested-step-conversation-drift":
+        frames[1]["step_update"]["conversation_id"] = "different-session"
+    elif problem == "nested-step-conversation-invalid":
+        frames[1]["step_update"]["conversation_id"] = None
+    elif problem == "flat-event":
+        frames[-1] = {"event": "result", **terminal}
+    elif problem == "response-only":
+        del terminal["structured_output"]
+        terminal["response"] = '{"ok": true}'
+    elif problem == "string-output":
+        terminal["structured_output"] = '{"ok": true}'
+    elif problem == "duplicate-terminal":
+        frames.append(frames[-1])
+    elif problem == "post-terminal-init":
+        frames.append(frames[0])
+    elif problem == "post-terminal-step":
+        frames.append(frames[1])
+    elif problem == "denied-actions":
+        terminal["denied_actions"] = [{"tool_name": "run_command"}]
+    elif problem == "reported-error":
+        terminal["error"] = {"code": "forbidden"}
+    elif problem == "failure-status":
+        terminal["status"] = "FAILED"
+    facts, parser = observe("antigravity", frames)
+    if problem == "non-json":
+        facts.stream("stdout_non_json", b"unparsed frame")
+    with pytest.raises(NativeProtocolIncompatible):
+        parser.require_agy_native_result(facts, returncode=1 if problem == "nonzero-exit" else 0)
+    if problem in {"missing-terminal-conversation", "flat-event", "response-only", "string-output"}:
+        # The stricter fresh-result boundary does not change legacy event decoding.
+        assert parser.session == conversation and parser.finished
         facts.require_compatible_protocol(parser, returncode=0)

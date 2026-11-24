@@ -219,10 +219,12 @@ class ProviderFailureFacts:
                    else event.get("conversation_id") if self.kind == "antigravity" else None)
         if session:
             self._observe_protocol_session(session)
+        if self.kind == "antigravity" and event.get("event") in ("init", "step_update") and self.result_seen:
+            self._protocol_activity_after_terminal = True
         if self.kind == "antigravity" and event.get("event") == "step_update":
-            if self.result_seen:
-                self._protocol_activity_after_terminal = True
             step = event.get("step_update")
+            if type(step) is dict and "conversation_id" in step:
+                self._observe_protocol_session(step["conversation_id"])
             if type(step) is not dict or step.get("step_type") != "tool":
                 return
             info = step.get("tool_info")
