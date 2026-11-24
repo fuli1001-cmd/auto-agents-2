@@ -1,4 +1,5 @@
 """Public provider selection, independent of stored native authentication."""
+import sys
 from dataclasses import dataclass
 
 from .errors import ConfigurationError, PolicyViolation
@@ -21,6 +22,12 @@ def select_provider(config, explicit=None):
 class SharedProviderUnqualified(PolicyViolation):
     code = "PROVIDER_RUNTIME_UNQUALIFIED"
 
+
+
+def require_supported_ordinary_selection(selection):
+    """Public startup guard, without provider state, profile or login inspection."""
+    if sys.platform != "linux" or selection.kind not in {"codex", "antigravity"}:
+        raise SharedProviderUnqualified("Ordinary provider startup requires a supported Linux adapter")
 
 def require_shared_runtime(selection, *, role, stage):
     """There is not yet a trusted ordinary issuer for either adapter."""

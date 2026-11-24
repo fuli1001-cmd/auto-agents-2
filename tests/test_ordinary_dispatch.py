@@ -1,5 +1,7 @@
 """Closed-route integration with inert offline native-shaped streams only."""
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -7,14 +9,14 @@ import pytest
 from test_ordinary_managed_launch import writer  # noqa: F401
 from test_ordinary_provider_ticket import make_spec, product, source  # noqa: F401
 
-from auto_agents_2 import ordinary_dispatch as dispatch, ordinary_managed_launch as launch
+from auto_agents_2 import ordinary_dispatch as dispatch, ordinary_managed_launch as launch, ordinary_native_runtime as native
 from auto_agents_2.authoring import author_context
 from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import IntakeMetadata
 from auto_agents_2.provider_admission import SharedProviderUnqualified
 from auto_agents_2.provider_failure import NativeProtocolIncompatible
-from auto_agents_2.util import digest
+from auto_agents_2.util import digest, write_json
 
 
 _FIXTURE_SESSION = "1e04a987-9d56-4e40-abc0-0a529ef8913e"
@@ -52,6 +54,43 @@ def mock_runtime_qualification(monkeypatch):
     monkeypatch.setattr(launch, "require_shared_runtime", lambda *_, **__: None)
 
 
+def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
+    """A synthetic bwrap stand-in consumes the real compiler argv; no native CLI."""
+    home = engine.project.parent / "synthetic-linux-home"
+    home.mkdir()
+    app = home / (".codex" if kind == "codex" else ".gemini")
+    app.mkdir(mode=0o700)
+    runtime = home / "bin"
+    runtime.mkdir()
+    selected = runtime / "synthetic-provider"
+    shutil.copyfile("/usr/bin/true", selected)
+    selected.chmod(0o700)
+    symlink = runtime / "selected-alias"
+    symlink.symlink_to(selected)
+    settings = engine.config.load().model_dump(mode="json")
+    settings["providers"][alias]["binary"] = str(symlink)
+    settings["providers"][alias]["extra_args"] = ["--model", "synthetic-selected-model"]
+    write_json(engine.config.path, settings)
+    monkeypatch.setattr(native, "_linux_login", lambda: (os.getuid(), home))
+    monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
+    substitute = engine.project.parent / "inert-bwrap"
+    script = (
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        "argv = sys.argv[1:]\n"
+        "assert '--tmpfs' in argv and '/tmp' in argv and '--remount-ro' in argv\n"
+        "provider = argv[argv.index('--') + 1:]\n"
+        f"assert provider[0] == {str(selected)!r}\n"
+        "schema_arg = '--output-schema' if provider[1] == 'exec' else '--json-schema'\n"
+        "output = pathlib.Path(provider[provider.index(schema_arg)+1]).parent / 'out/result.json'\n"
+        f"sys.argv = [sys.argv[0], {kind!r}, {response!r}, str(output), {case!r}, {_FIXTURE_SESSION!r}]\n"
+        + _INERT_PROCESS
+    )
+    substitute.write_text(script)
+    substitute.chmod(0o700)
+    monkeypatch.setattr(engine.sandbox, "binary", str(substitute))
+
+
 @pytest.mark.parametrize("case", ["success", "bad-native", "cancel-at-commit"])
 async def test_normal_router_uses_real_supervision_and_atomic_native_completion(writer, monkeypatch, case):
     engine, request, alias = writer
@@ -66,29 +105,20 @@ async def test_normal_router_uses_real_supervision_and_atomic_native_completion(
     for name in ("_legacy_effective", "_session_overlay", "_ensure_material_read"):
         monkeypatch.setattr(engine.agent, name, legacy_forbidden)
     monkeypatch.setattr("auto_agents_2.transports.native_input_bytes", legacy_forbidden)
-    prepared = []
+    fixture_runtime(engine, alias, kind, monkeypatch, response=expected.model_dump_json(), case=case)
+    built_in = dispatch._verified_adapter
 
-    def fixture_adapter(ticket, eff, policy, argv):
+    def checked_adapter(ticket, eff, policy, argv):
         assert ticket.provider == alias and kind == eff["kind"] and policy.role == "author"
+        assert eff["model"] == "synthetic-selected-model" and "--model" in argv
         assert policy.mounts[0].source == str(request["workspace"]) and policy.mounts[0].permission == "write"
         if kind == "codex":
-            assert argv[1] == "exec" and argv[argv.index("-s") + 1] == "workspace-write" and "-o" in argv
-            output = argv[argv.index("-o") + 1]
+            assert argv[1] == "exec" and "-s" not in argv and "-o" in argv
         else:
-            assert "--json-schema" in argv and "-o" not in argv and "--conversation" not in argv
-            output = str(Path(argv[argv.index("--json-schema") + 1]).parent / "out/result.json")
-        prepared.append(policy)
-        return dispatch._NativeAdapterPlan(tuple(argv), {}, policy)
+            assert "--json-schema" in argv and "--sandbox" in argv and "-o" not in argv and "--conversation" not in argv
+        return built_in(ticket, eff, policy, argv)
 
-    async def inert_command(argv, workspace, env, policy):
-        assert policy == prepared[0] and workspace == request["workspace"] and not env
-        schema = next(row.source for row in policy.mounts if row.source.endswith("/schema.json"))
-        output = Path(schema).parent / "out/result.json"
-        return [sys.executable, "-I", "-S", "-B", "-c", _INERT_PROCESS,
-                kind, expected.model_dump_json(), str(output), case, _FIXTURE_SESSION]
-
-    monkeypatch.setattr(dispatch, "_verified_adapter", fixture_adapter)
-    monkeypatch.setattr(engine.sandbox, "_prepare_provider_projection", inert_command)
+    monkeypatch.setattr(dispatch, "_verified_adapter", checked_adapter)
     if case == "cancel-at-commit":
         save = store.checkpoints
 
@@ -139,11 +169,13 @@ async def test_normal_router_uses_real_supervision_and_atomic_native_completion(
         assert cleanup["outcome"] == "error"
 
 
-async def test_unqualified_builtin_adapter_remains_closed_after_controller_preparation(writer, monkeypatch):
+async def test_built_in_projection_does_not_enable_production_managed_launch(writer, monkeypatch):
     engine, request, alias = writer
-    mock_runtime_qualification(monkeypatch)
+    kind = engine.config.load().providers[alias].kind
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="success")
+    monkeypatch.setattr("auto_agents_2.providers.require_shared_runtime", lambda *_, **__: None)
     with launch.controller_lock(engine.store.root):
-        with pytest.raises(SharedProviderUnqualified, match="verified ordinary native containment"):
+        with pytest.raises(SharedProviderUnqualified, match="no trusted shared provider runtime"):
             await call(engine.agent, request)
     assert engine.store.get(request["run"], "infra/" + request["operation"] + "/" + alias) is None
 
@@ -213,23 +245,19 @@ async def test_readonly_branch_requires_original_review_authority(product, monke
         if not valid_authority:
             response["authority"]["basis_hash"] = "0" * 64
 
-        def fixture_adapter(ticket, eff, policy, argv):
+        fixture_runtime(engine, alias, kind, monkeypatch, response=json.dumps(response), case="success")
+        built_in = dispatch._verified_adapter
+
+        def checked_adapter(ticket, eff, policy, argv):
             assert ticket.role == "read_only" and policy.mounts[0].permission == "read"
+            assert eff["model"] == "synthetic-selected-model" and "--model" in argv
             assert not any(row.permission == "write" and Path(row.source).is_relative_to(work)
                            for row in policy.mounts)
             if kind == "codex":
-                assert argv[argv.index("-s") + 1] == "read-only"
-            return dispatch._NativeAdapterPlan(tuple(argv), {}, policy)
+                assert "-s" not in argv  # Outer RO does not replace saved native policy.
+            return built_in(ticket, eff, policy, argv)
 
-        async def inert_command(argv, workspace, env, policy):
-            assert workspace == work
-            schema_file = next(row.source for row in policy.mounts if row.source.endswith("/schema.json"))
-            output = Path(schema_file).parent / "out/result.json"
-            return [sys.executable, "-I", "-S", "-B", "-c", _INERT_PROCESS,
-                    kind, json.dumps(response), str(output), "success", _FIXTURE_SESSION]
-
-        monkeypatch.setattr(dispatch, "_verified_adapter", fixture_adapter)
-        monkeypatch.setattr(engine.sandbox, "_prepare_provider_projection", inert_command)
+        monkeypatch.setattr(dispatch, "_verified_adapter", checked_adapter)
         req = {"stage": stage, "context": context, "schema": schema, "workspace": work, "run": run,
                "operation": operation, "fresh": True, "access": access}
         if valid_authority:

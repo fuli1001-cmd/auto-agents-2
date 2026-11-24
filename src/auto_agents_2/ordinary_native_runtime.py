@@ -7,12 +7,16 @@ Only directory metadata is checked; no native app-state entry is inspected.
 from __future__ import annotations
 
 import os
+import platform
+import stat
 import sys
+import sysconfig
+from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import PolicyViolation
+from .errors import PolicyViolation, ToolchainUnavailable
 from .native_executable import ExecutableObservation
-from .provider_permissions import canonical_path
+from .provider_permissions import ProviderMount, canonical_path, invocation_environment
 from .safe_files import directory_fd
 
 
@@ -52,6 +56,177 @@ def _configured_codex_home(home):
     if value.startswith("~/"):
         value = str(home / value[2:])
     return canonical_path(value)
+
+
+_RESOLVER = Path("/etc/resolv.conf")
+
+
+def _resolver():
+    try:
+        value = _RESOLVER.resolve(strict=True)
+        if value not in {_RESOLVER, Path("/mnt/wsl/resolv.conf")} or not stat.S_ISREG(value.lstat().st_mode):
+            raise ValueError
+        return value
+    except (OSError, RuntimeError, ValueError):
+        raise PolicyViolation("Ordinary native runtime has no supported Linux resolver") from None
+
+
+
+def is_linux_resolver_mount(row):
+    return (row.purpose == "system" and row.permission == "read" and row.target == str(_RESOLVER)
+            and row.source == str(_resolver()))
+
+def selected_linux_executable(selected):
+    """Resolve the selected symlink only, never fall back to another installation."""
+    try:
+        target = Path(selected).resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise PolicyViolation("Selected ordinary Linux executable is unavailable") from None
+    if any(_overlaps(target, root) for root in _HOST_INTERFACES):
+        raise PolicyViolation("Select the installed Linux provider, not an executable under a host mount")
+    observed = ExecutableObservation.read(str(target))
+    if Path(selected).resolve(strict=True) != target:
+        raise PolicyViolation("Selected ordinary Linux executable alias changed")
+    return observed
+
+
+def _linux_elf(path):
+    machine = {"x86_64": 62, "aarch64": 183}.get(platform.machine())
+    try:
+        with path.open("rb") as stream:
+            head = stream.read(20)
+        return (len(head) == 20 and head[:6] == b"\x7fELF\x02\x01" and machine is not None
+                and int.from_bytes(head[18:20], "little") == machine)
+    except OSError:
+        return False
+
+
+def _system_rows():
+    multiarch = sysconfig.get_config_var("MULTIARCH")
+    if multiarch not in {"x86_64-linux-gnu", "aarch64-linux-gnu"}:
+        raise PolicyViolation("Ordinary native provider has no supported Linux loader layout")
+    paths = [Path("/usr/bin"), Path("/usr/lib") / multiarch, Path("/etc/hosts"),
+             Path("/etc/nsswitch.conf"), Path("/etc/ssl/certs/ca-certificates.crt")]
+    links = {}
+    library_paths = {"/lib": Path("/usr/lib"), "/lib64": Path("/usr/lib64"), "/bin": Path("/usr/bin")}
+    for alias, target in library_paths.items():
+        path = Path(alias)
+        if not path.is_symlink():
+            continue
+        if path.resolve(strict=True) != target:
+            raise PolicyViolation("Ordinary native provider has an unsupported Linux runtime alias")
+        links[alias] = str(target)
+        if alias == "/lib64":
+            paths.append(target)
+    if any(not p.exists() or p != p.resolve() for p in paths):
+        raise PolicyViolation("Ordinary native provider has a missing or aliased Linux system input")
+    return [ProviderMount(source=str(p), target=str(p), permission="read", purpose="system") for p in paths
+            ] + [ProviderMount(source=str(_resolver()), target=str(_RESOLVER), permission="read", purpose="system")], links
+
+
+def prepare_adapter_inputs(ticket, effective, business, argv):
+    """Compile only built-in native runtime dependencies and scoped transport variables."""
+    if (ticket.kind not in {"codex", "antigravity"} or effective["kind"] != ticket.kind
+            or not argv or argv[0] != effective["binary"]):
+        raise PolicyViolation("Ordinary native projection requires the selected built-in executable")
+    _, home = _linux_login()
+    executable = selected_linux_executable(effective["binary"])
+    target = Path(executable.path)
+    app = _configured_codex_home(home) if ticket.kind == "codex" else home / ".gemini"
+    system, links = _system_rows()
+    runtime = []
+    path = [Path("/usr/bin")]
+    releases = app / "packages" / "standalone" / "releases"
+    if not _linux_elf(target):
+        from .toolchain import interpreter_requirement
+
+        nodes = home / ".nvm" / "versions" / "node"
+        if not target.is_relative_to(nodes) or len(target.relative_to(nodes).parts) < 2:
+            raise PolicyViolation("Ordinary provider wrapper has no supported exact Linux Node release")
+        version = nodes / target.relative_to(nodes).parts[0]
+        try:
+            interpreter = Path(interpreter_requirement(target, {"PATH": effective["command_path"]}) or "")
+        except ToolchainUnavailable:
+            raise PolicyViolation("Selected ordinary Node interpreter is unavailable") from None
+        if interpreter != version / "bin" / "node" or not _linux_elf(interpreter):
+            raise PolicyViolation("Ordinary provider wrapper does not use its selected Linux Node version")
+        # Only this exact Node release is projected, never other versions,
+        # .nvm, or user bin directories.
+        runtime.append(version)
+        path.insert(0, interpreter.parent)
+    elif ticket.kind == "codex" and target.is_relative_to(releases):
+        relative = target.relative_to(releases)
+        if len(relative.parts) < 2:
+            raise PolicyViolation("Ordinary Codex requires its own immutable executable release")
+        runtime.append(releases / relative.parts[0])
+    elif not any(target.is_relative_to(Path(row.source)) for row in system):
+        runtime.append(target)
+    scratch, = (Path(row.source) for row in business.mounts if row.purpose == "scratch")
+    env, _ = invocation_environment(os.environ, path=path, home=home, temporary=scratch,
+                                           native={"CODEX_HOME": str(app)} if ticket.kind == "codex" else None)
+    # Keep native saved approvals/sandbox settings; outer AA2 business mounts
+    # independently enforce writer vs reviewer access. Compiler grants no spawn.
+    mounts = [*business.mounts, *system, *(ProviderMount(source=str(p), target=str(p), permission="read",
+                       purpose="runtime") for p in runtime)]
+    return (str(target), *argv[1:]), env, business.model_copy(update={
+        "mounts": mounts, "runtime_links": links,
+        "native_identity": {"executable": executable.path, "executable_sha256": executable.sha256},
+        "backend": "ordinary-normal-linux",
+    })
+
+
+def _identity(path, *, dependency):
+    try:
+        info = canonical_path(str(path)).lstat()
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise ValueError
+        base = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid)
+        return base + ((info.st_size, info.st_mtime_ns, info.st_ctime_ns) if dependency else ())
+    except (OSError, RuntimeError, ValueError):
+        raise PolicyViolation("Selected ordinary projection input is unavailable or changed") from None
+
+
+@dataclass(frozen=True)
+class NativeProjectionBinding:
+    """Exact args-only compiler output and selected input identities, not launch authority."""
+    command: tuple[str, ...]
+    paths: tuple[Path, ...]
+    selected_binary: str
+    executable: ExecutableObservation
+    sandbox: ExecutableObservation
+    opaque_app: Path
+    kind: str
+    resolver: Path
+    rows: tuple[tuple[Path, bool, tuple], ...]
+
+    def require(self, runner, command, paths):
+        _, home = _linux_login()
+        app = _configured_codex_home(home) if self.kind == "codex" else home / ".gemini"
+        if (tuple(command) != self.command or tuple(paths) != self.paths or runner.test_unconfined
+                or runner.binary != self.command[0] or app != self.opaque_app or _resolver() != self.resolver
+                or selected_linux_executable(self.selected_binary) != self.executable
+                or ExecutableObservation.read(self.command[0]) != self.sandbox
+                or any(_identity(path, dependency=dep) != identity for path, dep, identity in self.rows)):
+            raise PolicyViolation("Ordinary native runtime or projection changed before subprocess creation")
+
+
+def bind_projection(runner, argv, cwd, env, policy, *, selected_binary):
+    """Use the normal app-state compiler and freeze the validated mount/dependency plan."""
+    argv = tuple(argv)
+    executable = selected_linux_executable(selected_binary)
+    if not argv or argv[0] != executable.path:
+        raise PolicyViolation("Ordinary native projection does not launch the selected executable")
+    _, home = _linux_login()
+    app = _configured_codex_home(home) if policy.kind == "codex" else home / ".gemini"
+    resolver = _resolver()
+    sources = tuple(dict.fromkeys((Path(row.source), row.purpose in {"runtime", "system"}) for row in policy.mounts))
+    rows = tuple((path, dep, _identity(path, dependency=dep)) for path, dep in (*sources, (app, False)))
+    command = tuple(runner.prepare_normal_native_projection(argv, cwd, env, policy))
+    if command[-len(argv)-1:] != ("--", *argv) or command[0] != runner.binary:
+        raise PolicyViolation("Normal native compiler returned a different executable command")
+    sandbox = ExecutableObservation.read(command[0])
+    return NativeProjectionBinding(command, tuple(dict.fromkeys(path for path, _ in sources)),
+                                   selected_binary, executable, sandbox, app, policy.kind, resolver, rows)
 
 
 def normal_app_state(policy, argv, env, *, state, cwd, mounts, forbidden):
@@ -105,8 +280,9 @@ def normal_app_state(policy, argv, env, *, state, cwd, mounts, forbidden):
                 or any(_overlaps(path, other_app) or path == login_home or login_home.is_relative_to(path)
                        for path in (backing, target))):
             raise PolicyViolation("Normal provider cannot open another app state or the whole Linux home")
-        if runtime and (backing != target or row.permission != "read"
-                        or any(_overlaps(backing, root) for root in _HOST_INTERFACES)):
+        resolver_alias = is_linux_resolver_mount(row)
+        if runtime and (row.permission != "read" or not resolver_alias and (backing != target
+                        or any(_overlaps(backing, root) for root in _HOST_INTERFACES))):
             raise PolicyViolation("Normal provider runtime must be same-path, read-only Linux inputs")
         if (any(_overlaps(path, app) for path in (backing, target))
                 and not (runtime and backing == target == release)):

@@ -95,7 +95,7 @@ from .prototype_review import (
     review_valid,
     validate_review,
 )
-from .provider_admission import require_shared_runtime, select_provider
+from .provider_admission import require_shared_runtime, require_supported_ordinary_selection, select_provider
 from .providers import ORDINARY_EXECUTION_PROTOCOL, Agent, ProviderRouter
 from .recovery import (
     ExecutionContract,
@@ -230,6 +230,7 @@ class WorkflowEngine:
                 if not new_iteration and requested is None:
                     raise AA2Error("尚无可恢复迭代，请通过 --requirements 提供原始需求")
                 selected = select_provider(startup_config, provider)
+                require_supported_ordinary_selection(selected)
                 require_shared_runtime(selected, role="author" if new_iteration else "resume",
                                        stage="clarify" if new_iteration else requested["stage"])
             if provider is not None and new_iteration:

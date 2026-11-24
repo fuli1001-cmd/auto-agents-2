@@ -158,7 +158,7 @@ def canonical_path(value):
     return path
 
 
-def validate_mounts(mounts, *, role, source, forbidden=(), skill_mounts=()):
+def validate_mounts(mounts, *, role, source, forbidden=(), skill_mounts=(), normal_resolver=False):
     """Validate final mounts, including intentional read-only child overlays."""
     source = canonical_path(str(source))
     prohibited = [canonical_path(str(p)) for p in forbidden]
@@ -168,7 +168,12 @@ def validate_mounts(mounts, *, role, source, forbidden=(), skill_mounts=()):
     if selected != list(skill_mounts):
         raise PolicyViolation('Skill mounts require the exact verified controller projection')
     for row in mounts:
-        backing, target = canonical_path(row.source), canonical_path(row.target)
+        resolver_alias = False
+        if normal_resolver and row.target == "/etc/resolv.conf":
+            from .ordinary_native_runtime import is_linux_resolver_mount
+            resolver_alias = is_linux_resolver_mount(row)
+        backing = canonical_path(row.source)
+        target = Path(row.target) if resolver_alias else canonical_path(row.target)
         if backing in set(map(Path, ('/', '/home', '/tmp', '/var', '/etc', '/opt', '/usr', '/usr/local', '/root'))):
             raise PolicyViolation('Provider projection cannot expose a broad host directory')
         if target == Path('/') or any(target == p or target.is_relative_to(p)

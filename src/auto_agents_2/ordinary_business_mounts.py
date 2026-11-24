@@ -24,11 +24,17 @@ def _overlaps(left, right):
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
-def require_adapter_outside_project(project, mounts):
+def require_adapter_outside_project(project, mounts, *, normal_resolver=False):
     """Adapter-specific mounts cannot expose or overlay the business namespace."""
     project = canonical_path(str(project))
     for row in mounts:
-        if any(_overlaps(canonical_path(side), project) for side in (row.source, row.target)):
+        resolver_alias = False
+        if normal_resolver and row.target == "/etc/resolv.conf":
+            from .ordinary_native_runtime import is_linux_resolver_mount
+            resolver_alias = is_linux_resolver_mount(row)
+        backing = canonical_path(row.source)
+        target = Path(row.target) if resolver_alias else canonical_path(row.target)
+        if any(_overlaps(path, project) for path in (backing, target)):
             raise PolicyViolation("Provider adapter mount overlaps the project or controller state")
 
 

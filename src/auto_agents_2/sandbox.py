@@ -235,7 +235,7 @@ class SandboxRunner:
             source = canonical_path(sources[0].source)
             skill_mounts = require_projection(CandidateWorkspace(Store(self.root.parent), None), policy, source, cwd=cwd)
         mounts = validate_mounts(policy.mounts, role=policy.role, source=source, forbidden=forbidden,
-                                 skill_mounts=skill_mounts)
+                                 skill_mounts=skill_mounts, normal_resolver=normal_native_env is not None)
         normal_app_state = None
         if normal_native_env is not None:
             from .ordinary_native_runtime import normal_app_state as select_normal_app_state
@@ -259,13 +259,19 @@ class SandboxRunner:
         if normal_app_state is not None:
             # Explicit normal app state is not a project ProviderMount. Put its
             # bind first so a selected immutable runtime release stays read-only.
-            cmd += ['--bind', str(normal_app_state), str(normal_app_state)]
+            cmd += ['--tmpfs', '/tmp', '--bind', str(normal_app_state), str(normal_app_state)]
         for row in mounts:
             cmd += ['--bind' if row.permission == 'write' else '--ro-bind', row.source, row.target]
         for link, destination in policy.runtime_links.items():
+            target = Path(destination)
+            # The exact normal /lib alias points at the implicit parent of the
+            # projected multiarch library subtree, not all of host /usr/lib.
+            partial_lib = normal_app_state is not None and (link, destination) == ('/lib', '/usr/lib')
             if (link not in {'/lib', '/lib64', '/bin'}
                     or not any(row.purpose in {'runtime', 'system'} and row.permission == 'read'
-                        and Path(destination).is_relative_to(Path(row.target)) for row in mounts)
+                        and (target.is_relative_to(row.target)
+                             or partial_lib and row.purpose == 'system' and Path(row.target).is_relative_to(target))
+                        for row in mounts)
                     or any(Path(row.target).is_relative_to(link) for row in mounts)):
                 raise PolicyViolation('Provider runtime link is not a selected immutable system alias')
             canonical_path(destination)

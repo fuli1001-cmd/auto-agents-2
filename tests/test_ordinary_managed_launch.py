@@ -85,6 +85,7 @@ async def test_durable_unique_claim_precedes_actual_subprocess_boundary(writer, 
     key, run = slot(request, alias), request["run"]
     seen = []
     monkeypatch.setattr(launch, "require_shared_runtime", lambda *a, **kwargs: None)
+    monkeypatch.setattr(launch, "_require_projection", lambda *a: None)  # isolated transaction fixture
 
     async def creation_refused(*argv, **kwargs):
         claim = Store(engine.project, readonly=True).get(run, key)
@@ -120,10 +121,22 @@ async def test_durable_unique_claim_precedes_actual_subprocess_boundary(writer, 
     assert list((engine.store.root / "processes").glob("*.json")) == []
 
 
+async def test_qualification_without_compiled_native_binding_does_not_authorize_spawn(writer, monkeypatch):
+    engine, request, alias = writer
+    forbid_spawn(monkeypatch)
+    monkeypatch.setattr(launch, "require_shared_runtime", lambda *a, **kwargs: None)
+    with launch.controller_lock(engine.store.root):
+        quote, values = prepared(engine, request)
+        with pytest.raises(PolicyViolation, match="trusted built-in native projection"):
+            await spawn_managed(*values, _ordinary_launch=quote)
+    assert engine.store.get(request["run"], slot(request, alias)) is None
+
+
 async def test_changed_inputs_writer_reservation_and_reacquired_lock_refuse_before_spawn(writer, monkeypatch):
     engine, request, alias = writer
     forbid_spawn(monkeypatch)
     monkeypatch.setattr(launch, "require_shared_runtime", lambda *a, **kwargs: None)
+    monkeypatch.setattr(launch, "_require_projection", lambda *a: None)  # isolated transaction fixture
     with launch.controller_lock(engine.store.root):
         quote, values = prepared(engine, request)
         changed = list(values)
@@ -147,6 +160,7 @@ async def test_atomic_claim_checks_ownership_after_revalidation(writer, monkeypa
     engine, request, alias = writer
     forbid_spawn(monkeypatch)
     monkeypatch.setattr(launch, "require_shared_runtime", lambda *a, **kwargs: None)
+    monkeypatch.setattr(launch, "_require_projection", lambda *a: None)  # isolated transaction fixture
     reserve = launch.reserve_owned_attempt
 
     def mutate_then_reserve(store, run, operation, *args, **kwargs):
@@ -177,6 +191,7 @@ async def test_atomic_claim_refuses_review_after_basis_changes(product, monkeypa
     engine, source, alias, _, _ = product
     forbid_spawn(monkeypatch)
     monkeypatch.setattr(launch, "require_shared_runtime", lambda *a, **kwargs: None)
+    monkeypatch.setattr(launch, "_require_projection", lambda *a: None)  # isolated transaction fixture
     candidates, store, run = engine.authoring.candidates, engine.store, source.run
     spec = make_spec(source)
     ref = sealed(candidates, candidates.create(spec, source.base), lambda _: None)

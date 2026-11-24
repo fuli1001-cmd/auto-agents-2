@@ -55,6 +55,14 @@ def _fd_identity(pins):
         raise PolicyViolation("Ordinary managed launch lost a pinned descriptor") from None
 
 
+def _require_projection(projection, runner, command, paths):
+    from .ordinary_native_runtime import NativeProjectionBinding
+
+    if type(projection) is not NativeProjectionBinding:
+        raise PolicyViolation("Ordinary provider launch requires a trusted built-in native projection")
+    projection.require(runner, command, paths)
+
+
 @dataclass(frozen=True)
 class OrdinaryManagedLaunch:
     router: object
@@ -69,6 +77,7 @@ class OrdinaryManagedLaunch:
     controller: MappingProxyType
     materials: object = field(repr=False, default=None)
     materials_hash: str = ""
+    projection: object = field(repr=False, default=None)
 
     def claim(self, command, cwd, env, state, paths, pinned_fds, record):
         ticket, store = self.ticket, self.router.store
@@ -85,6 +94,7 @@ class OrdinaryManagedLaunch:
             if self.materials.record()["hash"] != self.materials_hash:
                 raise PolicyViolation("Ordinary managed admitted materials changed before spawn")
             self.materials.verify()
+        _require_projection(self.projection, self.router.sandbox, self.command, self.paths)
         frozen_policy = store.get(ticket.run, "skills/policy")
         reserve_owned_attempt(store, ticket.run, ticket.operation, ticket.provider, self.reservation(record),
                               frozen_policy=frozen_policy, owns_db=lambda db: ticket.owns_db(store, db))
@@ -106,7 +116,7 @@ class OrdinaryManagedLaunch:
 
 
 def prepare(router, ticket, *, stage, context, schema, workspace, run, operation, fresh, access,
-            transport_attempt, command, env, paths, pinned_fds=(), materials=None):
+            transport_attempt, command, env, paths, pinned_fds=(), materials=None, projection=None):
     """Quote already-prepared managed inputs, without opening an adapter or committing a slot."""
     if (type(ticket) is not OrdinaryTicket or type(transport_attempt) is not str
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", transport_attempt) is None):
@@ -126,4 +136,4 @@ def prepare(router, ticket, *, stage, context, schema, workspace, run, operation
     return OrdinaryManagedLaunch(router, ticket, request, transport_attempt, command,
                                  MappingProxyType(dict(env)), paths, _fd_identity(pinned_fds),
                                  lease, MappingProxyType(owner), materials,
-                                 materials.record()["hash"] if materials is not None else "")
+                                 materials.record()["hash"] if materials is not None else "", projection)

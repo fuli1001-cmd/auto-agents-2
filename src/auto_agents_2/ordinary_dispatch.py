@@ -1,16 +1,15 @@
 """Shared business dispatch, with no qualified native adapter by default."""
+import asyncio
 import json
 from dataclasses import dataclass
-from pathlib import Path
 from uuid import UUID
 
-from . import ordinary_managed_launch
+from . import ordinary_managed_launch, ordinary_native_runtime
 from .candidate_workspace import CandidateWorkspace
 from .errors import PolicyViolation
 from .faults import StateConflict
 from .managed_process import ManagedProcess, spawn_managed
 from .ordinary_business_mounts import prepare_business_policy, require_adapter_outside_project
-from .provider_admission import SharedProviderUnqualified
 from .provider_cleanup import fact
 from .provider_failure import NativeProtocolIncompatible
 from .provider_permissions import ProviderInvocationPolicy
@@ -28,15 +27,9 @@ class _NativeAdapterPlan:
 
 
 def _verified_adapter(ticket, effective, policy, argv):
-    """Only an independently qualified built-in adapter may produce this plan.
-
-    The opaque application-state projection and effective native restrictions
-    are not qualified. A supplied capability/shape or a test runner cannot
-    enable this route.
-    """
-    raise SharedProviderUnqualified(
-        f"normal_native_policy_dispatch_unqualified: {ticket.kind} needs verified ordinary native containment"
-    )
+    """Build the built-in plan; layout compilation never grants native launch."""
+    argv, env, native = ordinary_native_runtime.prepare_adapter_inputs(ticket, effective, policy, argv)
+    return _NativeAdapterPlan(argv, env, native)
 
 
 async def prepare(router, ticket, effective, request, *, attempt, attempt_root, materials, argv, resources):
@@ -64,14 +57,14 @@ async def prepare(router, ticket, effective, request, *, attempt, attempt_root, 
             "tool_network"))
             or native.policy.mounts[:len(business.mounts)] != business.mounts):
         raise PolicyViolation("Native adapter changed the owned ordinary business policy")
-    require_adapter_outside_project(router.config.project, native.policy.mounts[len(business.mounts):])
-    command = await router.sandbox._prepare_provider_projection(
-        native.argv, workspace, native.env, native.policy)
-    paths = tuple(dict.fromkeys(Path(row.source) for row in native.policy.mounts))
+    require_adapter_outside_project(router.config.project, native.policy.mounts[len(business.mounts):],
+                                    normal_resolver=True)
+    projection = await asyncio.to_thread(ordinary_native_runtime.bind_projection,
+        router.sandbox, native.argv, workspace, native.env, native.policy, selected_binary=effective["binary"])
     return ordinary_managed_launch.prepare(
         router, ticket, stage=stage, context=context, schema=schema, workspace=workspace, run=run,
-        operation=operation, fresh=fresh, access=access, transport_attempt=attempt, command=command,
-        env=native.env, paths=paths, pinned_fds=native.pinned_fds, materials=materials)
+        operation=operation, fresh=fresh, access=access, transport_attempt=attempt, command=projection.command,
+        env=native.env, paths=projection.paths, pinned_fds=native.pinned_fds, materials=materials, projection=projection)
 
 
 async def spawn(launch):

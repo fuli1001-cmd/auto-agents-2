@@ -1,6 +1,7 @@
 """No client, actual account state, or network is used by these compiler tests."""
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -150,3 +151,106 @@ def test_app_state_is_not_a_generic_external_provider_mount(projection, tmp_path
         f.runner.provider_command(f.argv, projection.source, policy)
     with pytest.raises(PolicyViolation, match="another app state"):
         _compile(f, policy=policy)
+
+
+def test_built_in_uses_only_selected_node_release_and_public_system_mounts(projection, tmp_path, monkeypatch):
+    f = _fixture(projection, tmp_path, monkeypatch)
+    root = f.home / ".nvm" / "versions" / "node"
+    version = root / "v24-test"
+    version.mkdir(parents=True)
+    node_dir = version / "bin"
+    node_dir.mkdir()
+    interpreter = node_dir / "node"
+    shutil.copyfile("/usr/bin/true", interpreter)
+    interpreter.chmod(0o700)
+    script = node_dir / "codex"
+    script.write_text("#!/usr/bin/env node\n")
+    script.chmod(0o700)
+    (root / "v99-not-selected").mkdir()
+    alias = f.home / "selected-native-command"
+    alias.symlink_to(script)
+    base = business(projection)
+    effective = {"kind": "codex", "binary": str(alias), "command_path": str(node_dir)}
+    argv, env, policy = native.prepare_adapter_inputs(SimpleNamespace(kind="codex"), effective, base,
+                                                       (str(alias), "exec"))
+    assert argv == (str(script), "exec")
+    assert {Path(row.source) for row in policy.mounts if row.purpose == "runtime"} == {version}
+    assert env["PATH"].split(os.pathsep) == [str(node_dir), "/usr/bin"]
+    command = f.runner.prepare_normal_native_projection(argv, projection.source, env, policy)
+    assert ("--ro-bind", native._resolver(), Path("/etc/resolv.conf")) in _mounts(command)
+    assert ("--bind", f.app, f.app) in _mounts(command)
+    tmpfs = [command[i + 1] for i, arg in enumerate(command) if arg == "--tmpfs"]
+    assert tmpfs == ["/", "/tmp"]
+    assert not any(Path(arg).is_relative_to(Path("/mnt/wsl")) and arg != str(native._resolver()) for arg in command)
+
+
+@pytest.mark.parametrize("change", ["dependency", "alias", "app-directory", "resolver"])
+def test_bound_compiler_refuses_launch_drift_without_inspecting_app_contents(projection, tmp_path, monkeypatch, change):
+    f = _fixture(projection, tmp_path, monkeypatch)
+    dependency = tmp_path / "explicit-runtime-file"
+    dependency.write_text("immutable dependency")
+    policy = f.policy.model_copy(update={"mounts": [*f.policy.mounts, _row(dependency)]})
+    alias = f.release / "provider-alias"
+    alias.symlink_to(f.binary)
+    quote = native.bind_projection(f.runner, f.argv, projection.source, f.env, policy, selected_binary=str(alias))
+    # Native state is opaque and writable; a marker edit inside the same app
+    # directory must neither be read nor invalidate the selected mount identity.
+    (f.app / "ordinary-app-marker").write_text("synthetic concurrent settings change")
+    quote.require(f.runner, quote.command, quote.paths)
+    if change == "dependency":
+        dependency.write_text("changed explicit projected dependency")
+    elif change == "alias":
+        replacement = f.release / "replacement"
+        replacement.write_text("changed selected executable")
+        replacement.chmod(0o700)
+        alias.unlink()
+        alias.symlink_to(replacement)
+    elif change == "app-directory":
+        f.app.rename(f.home / "retained-original-app")
+        f.app.mkdir(mode=0o700)
+    else:
+        monkeypatch.setattr(native, "_resolver", lambda: tmp_path / "changed-resolver")
+    with pytest.raises(PolicyViolation, match="changed before subprocess"):
+        quote.require(f.runner, quote.command, quote.paths)
+
+
+@pytest.mark.parametrize("role", ["author", "read_only"])
+def test_actual_linux_projection_with_only_synthetic_app_state(projection, tmp_path, monkeypatch, role):
+    bwrap = shutil.which("bwrap")
+    if bwrap is None:
+        pytest.skip("bubblewrap is unavailable")
+    f = _fixture(projection, tmp_path, monkeypatch, role=role)
+    # Real CandidateWorkspace installs the mountpoint before sealing an input.
+    (projection.source / ".agents/skills").mkdir(parents=True)
+    shell = f.release / "synthetic-shell"
+    shutil.copyfile("/usr/bin/bash", shell)
+    shell.chmod(0o700)
+    base = business(projection, role=role)
+    runner = SandboxRunner(projection.state, binary=bwrap)
+    code = r"""
+        set -eu
+        printf app-ok > "$HOME/.codex/ordinary-app-marker"
+        printf scratch-ok > "$TMPDIR/ordinary-attempt-marker"
+        printf native-tmp-ok > "/tmp/aa2-native-private-fixture"
+        test ! -e "$HOME/ordinary-home-marker"
+        if (printf forbidden > .git/HEAD) 2>/dev/null; then exit 40; fi
+        if (printf forbidden > .agents/skills/SKILL.md) 2>/dev/null; then exit 41; fi
+        if (printf candidate-ok > scoped-fixture) 2>/dev/null; then
+            test "$1" = author
+        else
+            test "$1" = read_only
+        fi
+    """
+    eff = {"kind": "codex", "binary": str(shell), "command_path": str(f.release)}
+    argv = (str(shell), "-c", code, "fixture", role)
+    argv, env, policy = native.prepare_adapter_inputs(SimpleNamespace(kind="codex"), eff, base, argv)
+    command = runner.prepare_normal_native_projection(argv, projection.source, env, policy)
+    result = subprocess.run(command, cwd=projection.source, env=env, capture_output=True, timeout=15)
+    if result.returncode and b"Creating new namespace failed: Operation not permitted" in result.stderr:
+        pytest.skip("host cannot create bubblewrap namespaces")
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert (f.app / "ordinary-app-marker").read_text() == "app-ok"
+    assert (projection.attempt / "tmp/ordinary-attempt-marker").read_text() == "scratch-ok"
+    assert (projection.git / "HEAD").read_text() == "synthetic public Git data"
+    assert (projection.frozen / "SKILL.md").read_text() == "synthetic frozen skill"
+    assert (projection.source / "scoped-fixture").is_file() is (role == "author")

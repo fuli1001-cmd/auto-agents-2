@@ -167,13 +167,14 @@ class CodexTransport:
         writable = access is not None and access.mode == "candidate_write"
         if writable:
             self.require_candidate_capability(effective)
-        return self._argv(effective, workspace, schema, output, previous, images, writable=writable)
+        return self._argv(effective, workspace, schema, output, previous, images,
+                          sandbox_mode="workspace-write" if writable else "read-only")
 
-    def ordinary_argv(self, effective, workspace, schema, output, images, *, writable):
-        """Syntax only; actual use needs separately qualified provider containment."""
-        return self._argv(effective, workspace, schema, output, None, images, writable=writable)
+    def ordinary_argv(self, effective, workspace, schema, output, images):
+        """The outer role binds writes without replacing any saved native policy."""
+        return self._argv(effective, workspace, schema, output, None, images, sandbox_mode=None)
 
-    def _argv(self, effective, workspace, schema, output, previous, images, *, writable):
+    def _argv(self, effective, workspace, schema, output, previous, images, *, sandbox_mode):
         args = [effective["binary"], "exec"]
         if effective["native_profile"]:
             args += ["-p", effective["native_profile"]]
@@ -182,7 +183,9 @@ class CodexTransport:
                 args += ["-m", effective["model"]]
             if effective["effort"]:
                 args += ["-c", f"model_reasoning_effort={effective['effort']}"]
-        args += ["-s", "workspace-write" if writable else "read-only", "-C", str(workspace)]
+        if sandbox_mode is not None:
+            args += ["-s", sandbox_mode]
+        args += ["-C", str(workspace)]
         for asset in images:
             args += ["-i", str(asset)]
         args += effective["args"] + ["--json", "--output-schema", str(schema), "-o", str(output)]
@@ -346,6 +349,11 @@ class AntigravityTransport:
         if previous:
             args += ["--conversation", previous]
         return args + effective["args"]
+
+
+    def ordinary_argv(self, effective, workspace, schema, prompt, images, context_files):
+        args = self.argv(effective, workspace, schema, None, prompt, None, images, context_files)
+        return [*args, "--sandbox"]
 
 
 BUILTIN_TRANSPORTS: dict[str, CLITransport] = {"codex": CodexTransport(), "antigravity": AntigravityTransport()}

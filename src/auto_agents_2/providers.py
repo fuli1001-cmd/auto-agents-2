@@ -680,6 +680,11 @@ class ProviderRouter:
         role = {"candidate_write": "author", "read_only": "read_only"}.get(
             getattr(access, "mode", None), "ordinary")
         require_shared_runtime(selected, role=role, stage=stage)
+        if (type(shared) is not OrdinaryTicket or shared.selection != eff.get("fingerprint")
+                or shared.provider != selected.name or shared.kind != selected.kind or shared.role != role
+                or CALL.get() is not None or Incident(self.store, run_id).active()):
+            raise SharedProviderUnqualified("Ordinary provider dispatch requires its exact qualified shared ticket")
+        shared.require(self, stage, context, schema, workspace, run_id, operation, fresh, access)
         scope = current_call(self.store, run_id, stage, operation)
         previous = self.store.get(run_id, f"provider-result/{operation}")
         try:
@@ -925,9 +930,9 @@ class ProviderRouter:
             shared_launch = None
             if shared is not None:
                 from . import ordinary_dispatch
-                argv = (transport.ordinary_argv(eff, workspace, schema_file, out / "result.json", assets, writable=access is not None)
+                argv = (transport.ordinary_argv(eff, workspace, schema_file, out / "result.json", assets)
                         if eff["kind"] == "codex" else
-                        transport.argv(eff, workspace, schema_file, None, delivery.text, None, assets, context_files))
+                        transport.ordinary_argv(eff, workspace, schema_file, delivery.text, assets, context_files))
                 shared_launch = await ordinary_dispatch.prepare(
                     self, shared, eff, (stage, semantic_context, schema, workspace, run_id, operation, fresh, selected_access),
                     attempt=aid, attempt_root=root, materials=review_materials, argv=argv, resources=resource_manager)
