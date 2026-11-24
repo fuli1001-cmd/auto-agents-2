@@ -259,6 +259,19 @@ def validate_review(value, basis, source):
     return review
 
 
+def validate_provider_review(value, context, *, store, artifacts, run):
+    """Keep rejected prototype evidence without publishing it as an invocation result."""
+    basis = context.get("prototype_review_basis")
+    try:
+        return validate_review(value, basis, context.get("prototype_requirement_source", {}))
+    except InvalidPrototypeReview as exc:
+        ref = artifacts.put({"response": exc.response, "validation": exc.details, "basis": basis},
+                            "invalid-prototype-review")
+        exc.details = {**exc.details, "response_ref": ref}
+        store.event(run, "prototype.review_invalid", {"code": exc.details["code"], "artifact": ref})
+        raise
+
+
 def review_current(value, basis, source):
     try:
         return validate_review(value, basis, source).approved

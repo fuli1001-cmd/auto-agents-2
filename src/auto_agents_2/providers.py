@@ -1145,7 +1145,11 @@ class ProviderRouter:
                         raise
                 publication = ordinary_receipt = None
                 if shared_launch is not None:
-                    if shared.role == "read_only":
+                    if shared.role == "read_only" and shared.purpose == "prototype_review":
+                        from .prototype_review import validate_provider_review
+                        validate_provider_review(result, semantic_context, store=self.store,
+                                                 artifacts=artifact_store, run=run_id)
+                    elif shared.role == "read_only":
                         from types import SimpleNamespace
                         from .workflow_authority import WorkflowAuthority
                         WorkflowAuthority(SimpleNamespace(store=self.store, config=self.config, artifacts=artifact_store)).validate(

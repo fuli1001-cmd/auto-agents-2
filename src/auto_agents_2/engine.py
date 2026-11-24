@@ -88,12 +88,11 @@ from .proposal_recovery import ProposalRecovery
 from .prototype_contract import design_selection_feedback, prototype_context, prototype_output_contract
 from .prototype_reentry import PrototypeReentry
 from .prototype_review import (
-    InvalidPrototypeReview,
     PrototypeReview,
     rejection,
     review_basis,
     review_valid,
-    validate_review,
+    validate_provider_review,
 )
 from .provider_admission import require_supported_ordinary_selection, select_provider
 from .providers import ORDINARY_EXECUTION_PROTOCOL, Agent, ProviderRouter
@@ -1219,15 +1218,7 @@ class WorkflowEngine:
                     self.store.event(rid, "review.authority_invalid", {"code": exc.details["code"], "artifact": ref})
                     raise
             return result
-        try:
-            return validate_review(result, context.get("prototype_review_basis"),
-                                   context.get("prototype_requirement_source", {}))
-        except InvalidPrototypeReview as exc:
-            ref = self.artifacts.put({"response": exc.response, "validation": exc.details,
-                "basis": context.get("prototype_review_basis")}, "invalid-prototype-review")
-            exc.details = {**exc.details, "response_ref": ref}
-            self.store.event(rid, "prototype.review_invalid", {"code": exc.details["code"], "artifact": ref})
-            raise
+        return validate_provider_review(result, context, store=self.store, artifacts=self.artifacts, run=rid)
 
     def _prototype_rejection(self, review, *, product_replan=True):
         review = PrototypeReview.model_validate(review.model_dump() if hasattr(review, "model_dump") else review)
@@ -1337,6 +1328,9 @@ class WorkflowEngine:
         if workspace_access is not None and workspace_access.purpose == "protection_review":
             from .ordinary_provider_ticket import bind_protection_wire
             bind_protection_wire(self.store, stage, rid, key, workspace_access, raw_context, context, schema)
+        elif workspace_access is not None and workspace_access.purpose == "prototype_review":
+            from .ordinary_provider_ticket import bind_prototype_review_wire
+            bind_prototype_review_wire(self.store, stage, rid, key, workspace_access, raw_context, context, schema)
         from .candidate_initial_repair import require_dispatch as require_initial_repair_entry
         require_initial_repair_entry(self.store, stage, context, schema, workspace, rid, key, workspace_access)
         from .output_limit_recovery import Incident

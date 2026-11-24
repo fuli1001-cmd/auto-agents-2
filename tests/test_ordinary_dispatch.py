@@ -67,6 +67,34 @@ sys.argv[2] = json.dumps(result)
 """
 
 
+_PROTOTYPE_RESPONSE = r"""
+import json, pathlib, sys
+from auto_agents_2.models import BrowserAction, DocumentMetadata
+from prototype_review_fixtures import prototype_verdict
+workspace = pathlib.Path(argv[argv.index("--chdir") + 1])
+prompt = sys.stdin.read()
+if "-C" not in provider:
+    prompt = json.loads(prompt)["message"]["content"]
+context = json.loads(prompt.split("<context>\n", 1)[1].split("\n</context>", 1)[0])
+if "workspace_authoring" in context:
+    assert context["controller_prototype_output"]["version"] == 3
+    for name, text in {"design/prototypes/index.html": "<h1>Fixture</h1>",
+                       "docs/aa2/prototype.md": "# Complete prototype explanation"}.items():
+        path = workspace / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    result = DocumentMetadata(summary="Fixture UI", browser_actions=[BrowserAction(
+        route="/index.html", action="expect_text", selector="h1", value="Fixture")]).model_dump(mode="json")
+else:
+    assert context["review_kind"] == "prototype" and "controller_review_basis" not in context
+    assert (workspace / "design/prototypes/index.html").read_text() == "<h1>Fixture</h1>"
+    result = prototype_verdict(context).model_dump(mode="json")
+    if sys.argv[4] == "prototype-bad-basis":
+        result["basis_hash"] = "0" * 64
+sys.argv[2] = json.dumps(result)
+"""
+
+
 def call(router, req):
     return router.invoke(req["stage"], req["context"], req["schema"], req["workspace"],
                          req["run"], req["operation"], req["fresh"], access=req["access"])
@@ -105,7 +133,8 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
         + ((f"sys.path[:0] = {[str(Path(__file__).parent), str(Path(__file__).parents[1] / 'src')]!r}\n"
              "sys.excepthook = lambda t, v, tb: (pathlib.Path("
              + repr(str(engine.project.parent / "inert-driver-error")) + ").write_text(str(v)), "
-             "sys.__excepthook__(t, v, tb))\n" + _WORKFLOW_RESPONSE) if case == "workflow" else "")
+             "sys.__excepthook__(t, v, tb))\n" + (_WORKFLOW_RESPONSE if case == "workflow" else _PROTOTYPE_RESPONSE))
+           if case in {"workflow", "prototype", "prototype-bad-basis"} else "")
         + _INERT_PROCESS
     )
     substitute.write_text(script)
@@ -393,3 +422,123 @@ async def test_new_workflow_reaches_managed_author_and_independent_review_in_ord
     assert run["status"] == "PAUSED"
     assert store.get(run["id"], "clarify") is None and store.get(run["id"], "provider_research") is None
     assert git(project, "rev-parse", "HEAD") == baseline and (project / "README.md").read_bytes() == before
+
+
+@pytest.mark.parametrize("case", ["prototype", "prototype-bad-basis"])
+async def test_fresh_prototype_managed_review_needs_exact_browser_basis_and_still_needs_human(
+        product, monkeypatch, case):
+    from browser_fixtures import prototype_rows
+
+    from auto_agents_2.candidate_workspace import current_execution
+    from auto_agents_2.models import IntakeResult
+    from auto_agents_2.prototype_review import InvalidPrototypeReview, PrototypeReview
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    work = engine.workspaces.allocate(run, "integration", source.base)
+    specification = IntakeResult(summary="UI", document="Show the fixture.", frontend=True)
+    store.checkpoints(run, {"baseline": source.base, "clarify": specification.model_dump()})
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case=case)
+    operation = "prototype-review"
+    browser, human, observed = [], [], []
+    requests = []
+
+    class StopBeforeProposalRecovery(Exception):
+        pass
+
+    async def inspect_browser(directory, output, actions):
+        binding = current_execution()
+        assert binding and directory == Path(binding.candidate.source) / "design/prototypes"
+        browser.append(binding.candidate)
+        return prototype_rows(directory, actions, engine.artifacts)
+
+    async def ensure_browser(*args):
+        assert current_execution()
+
+    async def ask(question):
+        assert question["key"] == "prototype-approval"
+        assert browser and observed == ["author", "read_only"]
+        assert store.get(run, "prototype") is None
+        assert store.get(run, "prototype/pending")["review"]["approved"]
+        assert store.get(run, "invocation/" + operation)["result"]["approved"]
+        human.append(question["id"])
+        return "1"
+
+    monkeypatch.setattr(engine, "_ensure_browser", ensure_browser)
+    monkeypatch.setattr("auto_agents_2.engine.inspect_prototype", inspect_browser)
+    monkeypatch.setattr(engine, "question_handler", ask)
+    original_invoke = engine.agent.invoke
+
+    async def observe(stage, context, schema, workspace, rid, key, fresh, *, access):
+        args = (stage, context, schema, workspace, rid, key, fresh, access)
+        ticket = engine.agent.ordinary_ticket(*args)
+        observed.append(ticket.role)
+        if key == operation:
+            assert schema is PrototypeReview and ticket.producer == "prototype/pending"
+            assert browser and access.candidate == browser[0]
+            assert not access.lease and ticket.purpose == "prototype_review"
+            assert "controller_review_basis" not in context
+            assert ticket.source_seal == digest(access.candidate.seal)
+            assert store.get(run, "prototype") is None
+            with store.connect() as db:
+                assert ticket.owns_db(store, db)
+            for changed in ({**context, "controller_browser_report": None},
+                            {**context, "extra_input": "unowned"},
+                            {**context, "prototype_review_basis": {}}):
+                with pytest.raises(PolicyViolation):
+                    engine.agent.ordinary_ticket(stage, changed, schema, workspace, rid, key, fresh, access)
+            with pytest.raises(PolicyViolation):
+                engine.agent.ordinary_ticket(stage, context, schema, workspace, rid, key + "/refresh", fresh, access)
+            for checkpoint in ("ui_design/brief", "clarify_context", "prototype_browser_report"):
+                original = store.get(run, checkpoint)
+                store.checkpoint(run, checkpoint, {"fixture": "concurrent authority or browser evidence change"})
+                with store.connect() as db:
+                    assert not ticket.owns_db(store, db)
+                with pytest.raises(PolicyViolation):
+                    engine.agent.ordinary_ticket(*args)
+                store.checkpoint(run, checkpoint, original)
+            requests.append(args)
+        if key == operation and case == "prototype-bad-basis":
+            with pytest.raises(InvalidPrototypeReview, match="stale_review_binding") as failure:
+                await original_invoke(*args[:-1], access=access)
+            record = engine.artifacts.json(failure.value.details["response_ref"])
+            assert record["response"]["basis_hash"] == "0" * 64
+            assert record["basis"] == context["prototype_review_basis"]
+            raise StopBeforeProposalRecovery
+        return await original_invoke(*args[:-1], access=access)
+
+    monkeypatch.setattr(engine.agent, "invoke", observe)
+
+    async def prepare():
+        return await engine._prepare_prototype(run, work, specification, specification.model_dump(), {},
+                                               "Show the fixture.", frozen_design_candidates=[])
+
+    with launch.controller_lock(store.root):
+        if case == "prototype":
+            document, _ = await prepare()
+        else:
+            with pytest.raises(StopBeforeProposalRecovery):
+                await prepare()
+
+    assert observed == ["author", "read_only"] and len(browser) == 1
+    with pytest.raises(PolicyViolation):
+        engine.agent.ordinary_ticket(*requests[0])
+    for name, role in (("prototype/workspace/1", "author"), (operation, "read_only")):
+        claim = store.get(run, "infra/" + name + "/" + alias)
+        cleanup = store.get(run, "provider-cleanup/" + claim["attempt"])
+        assert claim["role"] == role and cleanup["command_pid"] > 0
+        assert not Path(cleanup["supervisor"]).exists()
+        success = role == "author" or case == "prototype"
+        inv = store.get(run, "invocation/" + name)
+        result = store.get(run, "provider-result/" + name)
+        if success:
+            assert not claim["pending"] and inv["provider_receipt"]["ordinary_transport"] == result["ordinary_transport"]
+        else:
+            assert claim["pending"] and inv is None and result is None
+    pending = store.get(run, "prototype/pending")
+    if case == "prototype":
+        assert human and document.output_protocol == "workspace-files-v1" and pending["integrated"]
+        assert store.get(run, "prototype_approval")["human"]["question_id"] == human[0]
+    else:
+        assert not human and "review" not in pending
+        assert store.get(run, "prototype") is None and store.get(run, "prototype_approval") is None

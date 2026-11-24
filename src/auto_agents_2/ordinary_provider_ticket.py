@@ -16,6 +16,7 @@ from .errors import PolicyViolation
 from .models import EvidencePlanReview, ReviewResult, strict_schema
 from .native_ordinary_owner import ordinary_owner
 from .provider_permissions import invocation_role
+from .prototype_review import PrototypeReview, context_basis_current
 from .review_authority import source_identity
 from .skill_policy import SkillPolicyService
 from .util import digest
@@ -25,6 +26,7 @@ from .workflow_authority import WorkflowAuthority
 _STAGE_WRITERS = {
     "clarify": ("specification", "candidate/clarify"),
     "provider_research": ("research", "candidate/provider_research"),
+    "prototype": ("prototype", "prototype/pending"),
     "design": ("architecture", "candidate/design"),
     "plan": ("initial_plan", "candidate/plan"),
     "readme": ("documentation", "candidate/readme"),
@@ -124,6 +126,53 @@ def bind_protection_wire(store, stage, run, operation, access, raw, context, sch
     _PROTECTION.set(replace(source, prepared_request=prepared))
 
 
+_PROTOTYPE_REVIEW_OPERATION = "prototype-review"
+_PROTOTYPE_REVIEW_INPUTS = (
+    "prototype_browser_report", "provider_research", "ui_design/brief",
+    "ui_design/sources", "ui_design/inheritance", "ui_design/source-inheritance",
+)
+
+
+@dataclass(frozen=True)
+class _PrototypeReviewSource:
+    state: Path
+    ref: str
+    pending: str
+    raw_request: str
+    inputs: tuple[tuple[str, str], ...]
+    prepared_request: str | None = None
+
+
+_PROTOTYPE_REVIEW = ContextVar("aa2_ordinary_prototype_review_source", default=None)
+
+
+@contextmanager
+def prototype_review_source(store, ref, pending, request):
+    """Only the fresh candidate producer enters after checking the browser report."""
+    source = _PrototypeReviewSource(store.root, digest(ref.model_dump()), digest(pending), digest(request),
+        tuple((key, digest(store.get(ref.run, key))) for key in _PROTOTYPE_REVIEW_INPUTS))
+    token = _PROTOTYPE_REVIEW.set(source)
+    try:
+        yield
+    finally:
+        _PROTOTYPE_REVIEW.reset(token)
+
+
+def bind_prototype_review_wire(store, stage, run, operation, access, raw, context, schema):
+    source = _PROTOTYPE_REVIEW.get()
+    if source is None or access is None or access.purpose != "prototype_review":
+        return
+    ref = access.candidate
+    if (ref is None or (stage, operation, ref.run) != ("review", _PROTOTYPE_REVIEW_OPERATION, run)
+            or store.root != source.state or digest(ref.model_dump()) != source.ref
+            or digest(raw) != source.raw_request or schema is not PrototypeReview):
+        raise PolicyViolation("Prototype review producer lost its original candidate or request")
+    prepared = digest([context, strict_schema(schema)])
+    if source.prepared_request not in (None, prepared):
+        raise PolicyViolation("Prototype review producer's prepared request changed")
+    _PROTOTYPE_REVIEW.set(replace(source, prepared_request=prepared))
+
+
 _COVERAGE = ContextVar("aa2_ordinary_coverage_source", default=None)
 
 
@@ -152,6 +201,61 @@ def _review_basis(router, stage, run, operation, workspace, context, schema, wir
             or any(context.get(key) != expected.get(key)
                    for key in ("controller_review_basis", "controller_review_reading"))):
         raise PolicyViolation("Ordinary review requires its exact controller-generated schema and review basis")
+
+
+def _prototype_review_owner(router, get, rows, context, schema, operation, access, data, request_hash):
+    source = _PROTOTYPE_REVIEW.get()
+    ref = access.candidate
+    phase_key = "prototype/pending"
+    pending = get(phase_key) or {}
+    spec = data["spec"]
+    if (source is None or source.state != router.store.root or source.ref != digest(ref.model_dump())
+            or source.pending != digest(pending) or source.prepared_request != request_hash
+            or operation != _PROTOTYPE_REVIEW_OPERATION or schema is not PrototypeReview
+            or access.mode != "read_only" or data["status"] != "EXECUTION_AUTHORIZED"
+            or (spec["stage"], spec["purpose"], spec["operation"]) != ("prototype", "prototype", "prototype")
+            or pending.get("output_protocol") != "workspace-files-v1" or pending.get("phase") != "sealed"
+            or pending.get("spec") != spec or pending.get("candidate") != ref.model_dump()
+            or pending.get("parent") or pending.get("refreshed_question_hash")
+            or pending.get("integrated") or "review" in pending
+            or context.get("review_kind") != "prototype"
+            or "controller_review_basis" in context or "controller_review_reading" in context):
+        raise PolicyViolation("Ordinary prototype review requires its exact current candidate producer")
+
+    document = pending.get("document") or {}
+    actions_hash = digest(document.get("browser_actions", []))
+    visuals = pending.get("visuals")
+    report_ref = pending.get("report")
+    binding = pending.get("browser_started") or {}
+    report = context.get("controller_browser_report") or {}
+    # The producer checked the live browser inputs. Invocation role verifies the
+    # same sealed workspace; do not re-scan prototype files for every ticket check.
+    fingerprint = pending.get("fingerprint")
+    if (not document or not visuals or not report_ref or not fingerprint
+            or report_ref != get("prototype_browser_report")
+            or report != ArtifactStore(router.store.root).json(report_ref)
+            or binding.get("candidate") != ref.model_dump() or binding.get("seal") != ref.seal
+            or binding.get("gate") != data.get("execution_gate")
+            or report.get("candidate") != ref.model_dump() or report.get("execution_binding") != digest(binding)
+            or report.get("version") != pending.get("browser_version") or report.get("error") != ""
+            or report.get("source_hash") != fingerprint or report.get("actions_hash") != actions_hash
+            or report.get("results") != visuals
+            or context.get("prototype") != document or context.get("design_evidence") != pending.get("retrieved")
+            or context.get("browser_evidence") != visuals):
+        raise PolicyViolation("Ordinary prototype review lost its exact browser observation and candidate seal")
+
+    basis = context.get("prototype_review_basis")
+    if not context_basis_current(basis, context) or basis["candidate_hash"] != digest([fingerprint, actions_hash]):
+        raise PolicyViolation("Ordinary prototype review lost its exact prototype review basis")
+    rows[phase_key] = pending
+    for key, fingerprint in source.inputs:
+        value = get(key)
+        if (digest(value) != fingerprint or
+                (key == "provider_research" and digest(value) != pending.get("research")) or
+                (key == "ui_design/brief" and digest(value) != pending.get("brief"))):
+            raise PolicyViolation("Ordinary prototype review source inputs changed after preparation")
+        rows[key] = value
+    return phase_key, digest([operation, ref.seal])
 
 
 def _phase_owner(router, get, rows, stage, context, schema, workspace, run, operation, access, data):
@@ -285,6 +389,9 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         if access.purpose == "protection_review":
             producer, attempt = _protection_owner(router, stage, context, schema, workspace, run, operation,
                                                   access, data, request_hash)
+        elif (stage, access.purpose) == ("review", "prototype_review"):
+            producer, attempt = _prototype_review_owner(router, get, rows, context, schema,
+                                                         operation, access, data, request_hash)
         elif not task_action:
             producer, attempt = _phase_owner(router, get, rows, stage, context, schema, workspace, run, operation,
                                              access, data)
@@ -301,7 +408,9 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         review_sources = ()
         if role == "read_only":
             review_sources = _review_sources(store, db, run, get)
-            if context["controller_review_basis"]["source_identity"] != dict(review_sources):
+            source_inputs = (rows[producer].get("authority_sources") if access.purpose == "prototype_review"
+                             else context["controller_review_basis"]["source_identity"])
+            if source_inputs != dict(review_sources):
                 raise PolicyViolation("Ordinary review authority inputs changed during ownership capture")
     return OrdinaryTicket(1, store.root, run, stage, operation, role, access.purpose, workspace,
                           selected["provider"], selected["kind"], selected["fingerprint"], attempt,
