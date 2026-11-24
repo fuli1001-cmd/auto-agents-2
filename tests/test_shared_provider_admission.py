@@ -1,0 +1,105 @@
+"""The interim shared ordinary route never consults an account or launches."""
+import json
+
+import pytest
+from typer.testing import CliRunner
+
+from auto_agents_2 import cli
+from auto_agents_2.config import ConfigStore, default_config
+from auto_agents_2.errors import ConfigurationError
+from auto_agents_2.engine import WorkflowEngine
+from auto_agents_2.provider_admission import SharedProviderUnqualified, select_provider
+from auto_agents_2.util import write_json
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "unused-home"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "unused-native-home"))
+    root = tmp_path / "project"
+    root.mkdir()
+    cfg = ConfigStore(root)
+    config = default_config()
+    config.providers = {"primary": config.providers["codex"], "secondary": config.providers["antigravity"]}
+    config.active_provider = "primary"
+    write_json(cfg.path, config.model_dump(mode="json"))
+    return root, cfg
+
+
+@pytest.mark.parametrize("name,kind", [("primary", "codex"), ("secondary", "antigravity")])
+async def test_normal_selection_refuses_before_native_inputs_and_run_admission(project, monkeypatch, name, kind):
+    root, config = project
+    workflow = WorkflowEngine(root)
+    def forbidden(*args, **kwargs):
+        pytest.fail("unqualified provider preparation touched native settings, storage or run state")
+    for callback in ("effective", "_native_inputs", "_session_overlay"):
+        monkeypatch.setattr(workflow.agent, callback, forbidden)
+    monkeypatch.setattr(workflow.store, "migrate", forbidden)
+    monkeypatch.setattr(workflow.store, "admit", forbidden)
+    monkeypatch.setattr(workflow.sandbox, "spawn", forbidden)
+    before = config.path.read_bytes()
+    assert select_provider(config.load(), name).kind == kind
+    assert workflow.agent.execution_identity("clarify")
+    with pytest.raises(SharedProviderUnqualified, match=kind + " author"):
+        await workflow.start(requirements_text="Add a local fixture document.", provider=name)
+    assert workflow.store.current() is None and config.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_retired_login_marker_is_inert_and_not_rewritten(project, legacy):
+    root, cfg = project
+    before = json.loads(cfg.path.read_bytes())
+    before["isolated_provider_login"] = legacy
+    write_json(cfg.path, before)
+    bytes_before = cfg.path.read_bytes()
+    parsed = cfg.load()
+    assert parsed.retired_dedicated_login is legacy
+    assert "isolated_provider_login" not in parsed.model_dump(mode="json")
+    engine = WorkflowEngine(root)
+    error = ConfigurationError if legacy else SharedProviderUnqualified
+    with pytest.raises(error, match="explicit migration" if legacy else "unqualified"):
+        await engine.start(requirements_text="Add a local reading fixture.")
+    assert cfg.path.read_bytes() == bytes_before and engine.store.current() is None
+    if legacy:
+        with pytest.raises(ConfigurationError, match="explicit migration"):
+            cfg.activate("secondary")
+        assert cfg.path.read_bytes() == bytes_before
+        old = engine.store.admit("unused-historical-source", {})
+        engine.store.update(old["id"], status="SUCCEEDED")
+        assert (await engine.start(run_id=old["id"]))["status"] == "SUCCEEDED"
+
+
+def test_old_check_login_switch_is_gone(project):
+    root, cfg = project
+    before = cfg.path.read_bytes()
+    result = CliRunner().invoke(cli.app, ["run", "--project", str(root), "--check-login"])
+    assert result.exit_code == 2 and "No such option" in result.output
+    assert cfg.path.read_bytes() == before
+
+
+async def test_old_runtime_cannot_launch_and_shared_attempt_is_durable(project):
+    from pathlib import Path
+
+    from auto_agents_2.errors import PolicyViolation
+    from auto_agents_2.provider_admission import reserve_owned_attempt
+    from auto_agents_2.sandbox import SandboxRunner
+    from auto_agents_2.store import Store
+
+    root, _ = project
+    runner = SandboxRunner(root / ".aa2")
+    with pytest.raises(PolicyViolation, match="Retired AA2 dedicated"):
+        await runner.spawn_provider((), Path(root), {}, None, None, ordinary_codex=object())
+
+    store = Store(root)
+    run = store.admit("unused-synthetic-source", {})["id"]
+    op = "fixture-proposal"
+    policy = {"fixture": "existing-frozen-policy"}
+    claim = {"pending": True, "attempt": "fixture-only"}
+    store.checkpoints(run, {"skills/policy": policy, "fixture/owner": True})
+    owns = lambda get: get("fixture/owner") is True
+    reserve_owned_attempt(store, run, op, "secondary", claim, frozen_policy=policy, owns=owns)
+    key = "infra/fixture-proposal/secondary"
+    assert Store(root, readonly=True).get(run, key) == claim
+    with pytest.raises(PolicyViolation, match="occupied"):
+        reserve_owned_attempt(store, run, op, "secondary", {"attempt": "other"}, frozen_policy=policy, owns=owns)
+    assert Store(root, readonly=True).get(run, key) == claim

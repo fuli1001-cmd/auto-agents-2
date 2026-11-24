@@ -208,7 +208,7 @@ def _startup_metadata(config: Config, explicit: str | None, project_state: Path 
                       agy_file_backing: PrivateProviderBacking | None = None):
     """Metadata only for the configured isolated provider; never inspect a daily profile."""
     provider, kind = _selection(config, explicit)
-    if not config.isolated_provider_login:
+    if not config.retired_dedicated_login:
         return StartupLoginStatus(kind, LoginState.UNBOUND), None
     if kind == "antigravity":
         return StartupLoginStatus(kind, _agy_file_metadata(config, provider, project_state, agy_file_backing)), None
@@ -301,7 +301,7 @@ def prepare_configured_codex_enrollment(config: Config, explicit: str | None, *,
                                           executable: ExecutableObservation, cwd: Path) -> dict[str, str]:
     """For an authorized local operator; return an owner command, never execute it."""
     provider, kind = _selection(config, explicit)
-    if not config.isolated_provider_login or kind != "codex" or type(executable) is not ExecutableObservation:
+    if not config.retired_dedicated_login or kind != "codex" or type(executable) is not ExecutableObservation:
         raise PolicyViolation("No configured isolated Codex enrollment is authorized")
     ref = codex_enrollment_ref(provider, config.config_revision, executable, cwd)
     state, backing = _configured_codex_backing(provider, project_state, ref)
@@ -314,7 +314,7 @@ _CODEX_GUIDANCE_UNAVAILABLE = ("AA2 的专用目录或可信安装尚未准备�
 def _codex_startup_guidance(config: Config, explicit: str | None, status: StartupLoginStatus, scope, *,
                             project_state: Path, cwd: Path | None = None) -> tuple[str, str | None] | None:
     """Show only trusted, confirmed-absent owner guidance. Never create paths or log in."""
-    if not config.isolated_provider_login or status.kind != "codex":
+    if not config.retired_dedicated_login or status.kind != "codex":
         return None
     if status.state is LoginState.UNKNOWN:
         return _CODEX_GUIDANCE_UNAVAILABLE

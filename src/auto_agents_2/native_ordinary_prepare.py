@@ -366,7 +366,7 @@ def prepare_codex_review(router, context, schema, workspace, run, operation, *, 
 
     owner = current_owner()
     cfg = router.config.load()
-    if (not owner or owner['kind'] != 'codex' or not cfg.isolated_provider_login
+    if (not owner or owner['kind'] != 'codex' or not cfg.retired_dedicated_login
             or not isinstance(policy, ProviderInvocationPolicy)
             or (policy.version, policy.role, policy.kind, policy.authorization_ref) !=
                (2, 'read_only', 'codex', digest(owner))
@@ -454,7 +454,7 @@ def prepare_codex_review(router, context, schema, workspace, run, operation, *, 
         native_settings=native_settings, cli_environment=cli_environment, tool_environment=tool_environment,
         forbidden=forbidden, private_backing=private_backing, controller_state=controller_state)
     if (prepared.executable != executable or current_owner() != owner
-            or not router.config.load().isolated_provider_login
+            or not router.config.load().retired_dedicated_login
             or _approved_executable(controller_state, executable.path, store.root) != executable
             or observe_dedicated_file(selected, 'auth.json') is not LoginState.PRESENT_UNVALIDATED):
         raise PolicyViolation('Codex review plan owner, executable or backing changed after preparation')
@@ -513,7 +513,7 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
         raise PolicyViolation('Local native compilation needs its normal owner and unprojected v2 policy')
     if isolated_codex and (private_backing is not None or owner['kind']!='codex'
             or not first_project and (owner['role'],owner['stage'])!=('read_only','review')
-            or not router.config.load().isolated_provider_login):
+            or not router.config.load().retired_dedicated_login):
         raise PolicyViolation('Only the ordinary isolated Codex reviewer may use this selection')
     owner_hash = digest(owner)
     fields = {name: owner[name] for name in ('stage', 'run', 'operation', 'role', 'attempt', 'provider', 'kind')}

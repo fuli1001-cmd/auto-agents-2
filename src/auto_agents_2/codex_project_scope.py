@@ -58,7 +58,7 @@ def _login_inputs(engine, cfg, selection):
 
 
 async def recognize(engine,cfg,provider,source):
-    if (not cfg.isolated_provider_login or cfg.providers[cfg.active_provider].kind!='codex'
+    if (not cfg.retired_dedicated_login or cfg.providers[cfg.active_provider].kind!='codex'
             or provider not in (None,cfg.active_provider) or source and source.startswith(('http://','https://'))
             or engine.store.current() is not None):
         return None

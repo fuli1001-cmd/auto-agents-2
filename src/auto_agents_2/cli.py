@@ -45,10 +45,6 @@ def configuration(project: Path):
 
 def fail(exc: Exception):
     console.print(f"[red]{getattr(exc, 'code', 'ERROR')}[/red]: {exc}", markup=True)
-    from .provider_login_readiness import StartupLoginBlocked
-
-    if isinstance(exc, StartupLoginBlocked):
-        show_login_guidance(exc.guidance)
     raise typer.Exit(2)
 
 
@@ -64,7 +60,11 @@ def init(project: Project = Path("."), from_config: Annotated[Path | None, typer
             try:
                 imported = json.loads(from_config.expanduser().read_text())
                 with file_lock(config.path.with_suffix(".lock")):
-                    body = (config.load() if config.path.exists() else default_config()).model_dump(mode="json")
+                    selected = config.load() if config.path.exists() else default_config()
+                    selected.require_current_provider_settings()
+                    if imported.get("isolated_provider_login") is True:
+                        raise AA2Error("The import uses retired isolated_provider_login=true; migrate it explicitly")
+                    body = selected.model_dump(mode="json")
                     fields = {"kind", "binary", "environment", "profile_map", "extra_args"}
                     body["providers"] = {name: {k: v for k, v in value.items() if k in fields}
                                          for name, value in imported["providers"].items()}
@@ -165,15 +165,7 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
             if new_iteration:
                 raise IncompleteIteration(f"项目已有控制进程。请先执行：aa2 run --project {project}")
             if provider:
-                if (getattr(engine, "_startup_login", None) is not None
-                        or engine.config.load().isolated_provider_login):
-                    from .provider_login_readiness import StartupLoginBlocked
-                    # An attachment does not own the controller lock needed to
-                    # validate (or switch) an isolated provider selection.
-                    raise StartupLoginBlocked("当前控制进程仍在运行；未切换 AA2 专用 provider。")
-                engine.config.resolve("clarify", provider)
-                old, new = engine.config.activate(provider)
-                store.event(None, "provider.changed", {"from": old, "to": new, "reason": "explicit"})
+                raise BusyProject("当前控制进程仍在运行；未切换 provider。")
             console.print("已连接当前控制进程；使用 aa2 respond 回复待处理问题。")
             while True:
                 await asyncio.sleep(1)
@@ -253,38 +245,12 @@ async def run_session(project, requirements=None, provider=None):
     return await execute(project, provider=provider, requirements_text=text)
 
 
-def show_login_guidance(guide):
-    if guide is not None:
-        message, command = guide
-        console.print(Text(message))
-        if command:
-            console.print(Text(command), soft_wrap=True)
-
-
-def show_startup_login(project: Path, provider: str | None, login_command_cwd: Path | None = None):
-    from .provider_login_readiness import configured_startup_report
-
-    status, guide = asyncio.run(configured_startup_report(configuration(project).load(), provider,
-                                                         project_state=project / ".aa2", cwd=login_command_cwd))
-    console.print(Text(status.message()))
-    show_login_guidance(guide)
-
 
 @app.command()
 def run(project: Project = Path("."), requirements: Annotated[str | None, typer.Option("--requirements")] = None,
-        provider: Annotated[str | None, typer.Option("--provider")] = None,
-        check_login: Annotated[bool, typer.Option("--check-login", help="仅检查所选 provider 的 AA2 专用登录状态，不启动任务")] = False,
-        login_command_cwd: Annotated[Path | None, typer.Option("--login-command-cwd",
-            help="仅与 --check-login 同用；确认 Codex 专用登录缺失且验证目录后，只显示独立登录指令")] = None):
+        provider: Annotated[str | None, typer.Option("--provider")] = None):
     """带 --requirements 开启新迭代；省略时续跑，已完成项目可交互输入新需求。"""
     try:
-        if login_command_cwd is not None and not check_login:
-            raise AA2Error("--login-command-cwd 只能与 --check-login 同时使用")
-        if check_login:
-            if requirements is not None:
-                raise AA2Error("--check-login 不能与 --requirements 同时使用")
-            show_startup_login(project.resolve(), provider, login_command_cwd)
-            return
         asyncio.run(run_session(project.resolve(), requirements, provider))
     except AA2Error as exc:
         fail(exc)
@@ -295,15 +261,9 @@ def run(project: Project = Path("."), requirements: Annotated[str | None, typer.
 @app.command()
 def resume(project: Project = Path("."), run_id: Annotated[str | None, typer.Option("--run")] = None,
            provider: Annotated[str | None, typer.Option("--provider")] = None,
-           stop_after: Annotated[str | None, typer.Option("--stop-after", help="本次运行在 provider_research 正常接受后暂停；不保存为配置")] = None,
-           check_login: Annotated[bool, typer.Option("--check-login", help="仅检查所选 provider 的 AA2 专用登录状态，不恢复任务")] = False):
+           stop_after: Annotated[str | None, typer.Option("--stop-after", help="本次运行在 provider_research 正常接受后暂停；不保存为配置")] = None):
     """显式恢复入口，RUN_ID 可省略。"""
     try:
-        if check_login:
-            if run_id is not None or stop_after is not None:
-                raise AA2Error("--check-login 不能与 --run 或 --stop-after 同时使用")
-            show_startup_login(project.resolve(), provider)
-            return
         asyncio.run(execute(project.resolve(), provider=provider, run_id=run_id, stop_after=stop_after))
     except AA2Error as exc:
         fail(exc)

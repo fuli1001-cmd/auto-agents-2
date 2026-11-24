@@ -95,13 +95,7 @@ from .prototype_review import (
     review_valid,
     validate_review,
 )
-from .provider_login_readiness import (
-    ArmedStartupLogin,
-    LoginState,
-    StartupLoginBlocked,
-    StartupLoginStatus,
-    require_configured_startup_login,
-)
+from .provider_admission import require_shared_runtime, select_provider
 from .providers import Agent, ProviderRouter
 from .recovery import (
     ExecutionContract,
@@ -168,12 +162,8 @@ class Replan(AA2Error):
 class WorkflowEngine:
     def __init__(self, project: Path, *, agent: Agent | None = None,
                  sandbox: SandboxRunner | None = None,
-                 question_handler: Callable[[dict], Awaitable[str]] | None = None,
-                 startup_login: ArmedStartupLogin | None = None):
+                 question_handler: Callable[[dict], Awaitable[str]] | None = None):
         self.project = project.resolve()
-        if startup_login is not None and type(startup_login) is not ArmedStartupLogin:
-            raise PolicyViolation("Invalid isolated startup login authority")
-        self._startup_login = startup_login
         self.config = ConfigStore(self.project)
         self.store = Store(self.project)
         cfg = self.config.load()
@@ -229,33 +219,18 @@ class WorkflowEngine:
                 if attached and (attached["status"] == "PAUSED" or self.store.get(attached["id"], "control/cancel")):
                     return attached
             startup_config = self.config.load()
-            codex_review = first_login = None
-            if self._startup_login is not None or startup_config.isolated_provider_login:
-                if not new_iteration:
-                    requested = self.store.run(run_id) if run_id else self.store.current()
-                    if not requested:
-                        raise AA2Error("尚无可恢复迭代，请通过 --requirements 提供原始需求")
-                    if requested["status"] in {"SUCCEEDED", "CANCELLED"}:
-                        return requested
-                if startup_config.isolated_provider_login:
-                    from .codex_ordinary_scope import validate_local
-                    if new_iteration and not stop_after and run_id is None and self._startup_login is None:
-                        from .codex_project_scope import recognize
-                        first_login = await recognize(self,startup_config,provider,source)
-                    elif not new_iteration and not stop_after:
-                        codex_review = await validate_local(self,startup_config,requested,provider)
-                    if codex_review is None and first_login is None:
-                        await require_configured_startup_login(startup_config, provider, project_state=self.store.root)
-                if codex_review is None and first_login is None:
-                    self._startup_login.require(startup_config, provider)
-                else:
-                    # The existing selected config was bound without re-activating it.
-                    provider = None
-                if self.config.load() != startup_config:
-                    status = StartupLoginStatus("codex" if codex_review is not None or first_login is not None
-                                                else self._startup_login.kind,
-                                                LoginState.UNKNOWN)
-                    raise StartupLoginBlocked(status.message() + "配置已变化，未启动或恢复任务。")
+            requested = None
+            if not new_iteration:
+                requested = self.store.run(run_id) if run_id else self.store.current()
+                if requested and requested["status"] in {"SUCCEEDED", "CANCELLED"}:
+                    return requested
+            startup_config.require_current_provider_settings()
+            if isinstance(self.agent, ProviderRouter):
+                if not new_iteration and requested is None:
+                    raise AA2Error("尚无可恢复迭代，请通过 --requirements 提供原始需求")
+                selected = select_provider(startup_config, provider)
+                require_shared_runtime(selected, role="author" if new_iteration else "resume",
+                                       stage="clarify" if new_iteration else requested["stage"])
             self.store.migrate()
             self.sandbox.reap_orphans()
             self.resources.recover_disposable()
@@ -292,8 +267,6 @@ class WorkflowEngine:
                 "count_limits_enforced": False,
                 "message": "生成及验收阶段的累计实现、诊断和停滞次数仅供决策参考；旧轮数上限不再触发停止。"})
             if self.store.get(rid, "control/cancel"):
-                if codex_review is not None or first_login is not None:
-                    raise PolicyViolation("The isolated Codex project or pending review was cancelled")
                 self.store.checkpoint(rid, "control/cancel", False)
             self.store.update(rid, status="RUNNING", pause_reason=None, incident_id=None)
             from .review_authority import VERSION as authority_version
@@ -308,25 +281,6 @@ class WorkflowEngine:
             collector.add_done_callback(supervise_monitor)
             preflight_complete = False
             try:
-                if codex_review is not None or first_login is not None:
-                    from .codex_ordinary_scope import ordinary_codex_scope, ReviewRecorded
-                    from .codex_project_scope import FirstProject, project_scope
-                    scope = (ordinary_codex_scope(codex_review) if codex_review is not None else
-                             project_scope(FirstProject(self.store.root,rid,*first_login)))
-                    try:
-                        await self._storage_boundary(rid,"startup",force=True)
-                        report = await self.toolchain.check()
-                        self.store.checkpoint(rid,"environment/preflight",report)
-                        self.store.event(rid,"environment.preflight_passed",report)
-                        with scope:
-                            await self._execute(rid)
-                        raise PolicyViolation("The original isolated Codex review was not reached")
-                    except ReviewRecorded:
-                        self.store.update(rid,status="PAUSED",pause_reason="isolated_codex_review_recorded")
-                        return self.store.run(rid)
-                    except Exception:
-                        self.store.update(rid,status="PAUSED",pause_reason="isolated_codex_review_not_recorded")
-                        raise
                 while True:
                     if stage_boundary_pending():
                         self.store.update(rid, status="PAUSED", pause_reason="requested_stage_boundary")

@@ -23,6 +23,7 @@ from .models import Usage, strict_schema
 from .output_limit_recovery import CALL, CORRECTION, Incident, current_call
 from .progress import capture_output
 from .prompt_rules import is_review
+from .provider_admission import require_shared_runtime, select_provider
 from .prompts import PROMPT_VERSION, PromptCompiler
 from .provider_failure import (
     COMMAND_DENIAL_DIAGNOSTIC,
@@ -233,17 +234,13 @@ class ProviderRouter:
         return {**effective, "fingerprint": digest([effective["fingerprint"], "native-inputs-v1", sources])}
 
     def execution_identity(self, stage):
-        # Native inputs are opened only for the selected provider. A fallback is
-        # resolved when its own attempt is actually admitted, never speculatively.
+        # Identity for an unqualified request must not open native settings or
+        # auth. Retained transport receipts remain versioned, not upgraded by
+        # recomputing identity from today's account files.
         cfg = self.config.load()
-        candidate = cfg.active_provider
-        try:
-            identity = (self.config.resolve(stage,candidate,isolated_native=True)
-                        if cfg.isolated_provider_login and cfg.providers[candidate].kind=="codex"
-                        else self.effective(stage,candidate))["fingerprint"]
-        except ConfigurationError:
-            identity = "unavailable"  # The router retains normal fallback handling.
-        return digest(["selected-provider-v1", candidate, identity])
+        selected = select_provider(cfg)
+        level = cfg.efforts.get(stage, cfg.efforts.get("review", "balanced"))
+        return digest(["ordinary-public-provider-v1", selected.name, selected.kind, stage, level, cfg.config_revision])
 
     async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
         from .candidate_workspace import provider_scope
@@ -263,6 +260,11 @@ class ProviderRouter:
                 _workspace_access.reset(token)
 
     def _require_skill_dispatch(self, stage, run_id, operation, access, *, request=None):
+        cfg = self.config.load()
+        cfg.require_current_provider_settings()
+        selected = select_provider(cfg)
+        role = {"candidate_write": "author", "read_only": "read_only"}.get(
+            getattr(access, "mode", None), "ordinary")
         from .codex_ordinary_scope import active as ordinary_codex
         ordinary = ordinary_codex(self.store.root)
         from .codex_project_scope import ProjectAction
@@ -270,7 +272,7 @@ class ProviderRouter:
             if request is None or stage != ordinary.stage or not request[3]:
                 raise StateConflict("First isolated Codex project requires its bound action")
             ordinary.require_call(self,run_id,operation,request[2],access)
-            return ordinary
+            require_shared_runtime(selected, role=role, stage=stage)
         if ordinary is not None and self.store.get(run_id,"skills/policy") is None:
             raise StateConflict("Ordinary isolated Codex lost its frozen skill policy")
         if self.store.get(run_id, "skills/policy") is not None:
@@ -302,13 +304,13 @@ class ProviderRouter:
                         or owner["provider"]!=ordinary.provider):
                     raise StateConflict("Only the exact existing Codex review may use isolated resume")
                 ordinary.require_call(self,run_id,operation,workspace,access)
-                return ordinary
+                require_shared_runtime(selected, role=role, stage=stage)
             if self.store.get(run_id, key) is None:
                 self.store.checkpoint(run_id, key, {"version": 1, "stage": stage, "operation": operation,
                     **({"ordinary_owner": owner} if owner else {}),
                     "policy": policy_ref, "qualification": policy.qualification,
                     "status": "not_dispatched", "reason": "normal_native_policy_dispatch_unqualified"})
-            raise StateConflict("normal_native_policy_dispatch_unqualified: preserve skill policy; no legacy transport fallback")
+        require_shared_runtime(selected, role=role, stage=stage)
 
     async def _invoke_access(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
         from .candidate_environment_failure import provider_read_binding
@@ -638,6 +640,16 @@ class ProviderRouter:
         raise failure
 
     async def _call(self, eff, stage, context, schema, workspace, run_id, operation, fresh):
+        # Material-probe and other direct calls must not reopen the old
+        # transport while the shared ordinary adapters are unqualified.
+        cfg = self.config.load()
+        cfg.require_current_provider_settings()
+        selected = select_provider(cfg, eff["provider"])
+        token = _workspace_access.get()
+        access = token[1] if token and token[0] == operation else None
+        role = {"candidate_write": "author", "read_only": "read_only"}.get(
+            getattr(access, "mode", None), "ordinary")
+        require_shared_runtime(selected, role=role, stage=stage)
         scope = current_call(self.store, run_id, stage, operation)
         previous = self.store.get(run_id, f"provider-result/{operation}")
         try:

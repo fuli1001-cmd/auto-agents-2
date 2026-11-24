@@ -7,7 +7,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, StrictBool, ValidationError, model_serializer, model_validator
+from pydantic import Field, PrivateAttr, ValidationError, model_serializer, model_validator
 
 from .errors import ConfigurationError
 from .models import Command, Record
@@ -140,7 +140,7 @@ class Config(Record):
     schema_version: Literal[1] = 1
     config_revision: int = 0
     active_provider: str = "codex"
-    isolated_provider_login: StrictBool = False
+    _retired_dedicated_login: bool = PrivateAttr(default=False)
     providers: dict[str, ProviderConfig]
     efforts: dict[str, str] = DEFAULT_EFFORTS
     execution: Execution = Execution()
@@ -158,11 +158,34 @@ class Config(Record):
     research_resolver: ResearchResolverConfig | None = None
     research_document_authorizations: list[ResearchDocumentAuthorization] = []
 
+    @model_validator(mode="wrap")
+    @classmethod
+    def read_retired_login_field(cls, value, handler):
+        if not isinstance(value, dict) or "isolated_provider_login" not in value:
+            return handler(value)
+        value = dict(value)
+        retired = value.pop("isolated_provider_login")
+        if type(retired) is not bool:
+            raise ValueError("The retired isolated_provider_login field must be boolean")
+        config = handler(value)
+        config._retired_dedicated_login = retired
+        return config
+
+    @property
+    def retired_dedicated_login(self):
+        """Historical marker only, never a launch setting or serialized field."""
+        return self._retired_dedicated_login
+
+    def require_current_provider_settings(self):
+        if self.retired_dedicated_login:
+            raise ConfigurationError(
+                "The retired isolated_provider_login=true setting needs explicit migration; "
+                "no automatic login, provider launch or config rewrite"
+            )
+
     @model_serializer(mode="wrap")
     def omit_disabled_research_resolver(self, handler):
         value = handler(self)
-        if not self.isolated_provider_login:
-            value.pop("isolated_provider_login", None)
         if self.research_resolver is None:
             value.pop("research_resolver", None)
         if not self.research_document_authorizations:
@@ -230,6 +253,7 @@ class ConfigStore:
         try:
             with file_lock(self.path.with_suffix(".lock")):
                 cfg = self.load()
+                cfg.require_current_provider_settings()
                 body = cfg.model_dump(mode="json")
                 body["delivery"]["target_branch"] = branch
                 body["config_revision"] = cfg.config_revision + 1
@@ -242,6 +266,7 @@ class ConfigStore:
         try:
             with file_lock(self.path.with_suffix(".lock")):
                 cfg = self.load()
+                cfg.require_current_provider_settings()
                 if provider not in cfg.providers:
                     raise ConfigurationError(f"Provider is not configured: {provider}")
                 old = cfg.active_provider
