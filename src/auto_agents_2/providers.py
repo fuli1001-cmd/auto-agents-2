@@ -667,8 +667,9 @@ class ProviderRouter:
             from .output_limit_runtime import require_binding
             require_binding(scope.incident)
         semantic_context, semantic_workspace = context, workspace
-        from .codex_ordinary_scope import active as ordinary_codex
+        from .codex_ordinary_scope import CodexMaterialRead, active as ordinary_codex
         ordinary = ordinary_codex(self.store.root)
+        material_probe = type(ordinary) is CodexMaterialRead
         if ordinary is not None:
             ordinary.require_call(self,run_id,operation,workspace,selected_access)
             if scope is not None or failed_read is not None or access is not None:
@@ -706,6 +707,8 @@ class ProviderRouter:
                 # Only the current public Git snapshot is immutable. The source
                 # itself is the writer's real candidate and is never duplicated.
                 review_materials = ReviewMaterials(workspace.parent / "public-git")
+            elif material_probe:
+                review_materials = ReviewMaterials(workspace)
             elif read_access or ordinary is not None:
                 # This is the actual retained directory, always mounted readonly.
                 # It has no writer lease and cannot inherit author overlays.
@@ -826,11 +829,9 @@ class ProviderRouter:
                 else:
                     await self._ensure_material_read(eff, workspace, run_id, image_read)
                 read_status = "observed_read"
-            elif ordinary is not None and (context_files or image_read or source_read or delivery.file):
-                # Reuse the pre-existing material gate, not a new challenge
-                # or a claimed observation derived from a mere RO mount.
-                from .codex_ordinary_runtime import require_retained_material
-                require_retained_material(self,ordinary,eff,run_id,image_read)
+            elif ordinary is not None and not material_probe and (context_files or image_read or source_read or delivery.file):
+                from .codex_ordinary_runtime import observe_material
+                await observe_material(self,ordinary,eff,run_id,workspace,selected_access,image_read)
                 read_status = "observed_read"
             material = bundle(prompt, strict_schema(schema), context_files, assets,
                               {"provider": eff["kind"], "profile": eff["fingerprint"], "view": VIEW_VERSION,
@@ -866,7 +867,7 @@ class ProviderRouter:
                     review_materials.admit_projection(projected, destination)
                 material["review_inputs"] = review_materials.record()
                 self.store.checkpoint(run_id, "materials/" + presentation_owner, material)
-            if access or read_access or ordinary is not None:
+            if access or read_access or ordinary is not None and not material_probe:
                 readonly_overlays.append((workspace.parent / "public-git", workspace / ".git"))
             ordinary_launch = None
             if ordinary is not None:
@@ -1118,8 +1119,9 @@ class ProviderRouter:
                         if (str(UUID(decoder.session))!=decoder.session or len(decoder.messages)!=1
                                 or json.loads(decoder.messages[0]) != json.loads(response)):
                             raise ValueError
-                        WorkflowAuthority(SimpleNamespace(store=self.store,config=self.config,artifacts=artifact_store)).validate(
-                            run_id,result,semantic_context)
+                        if not material_probe:
+                            WorkflowAuthority(SimpleNamespace(store=self.store,config=self.config,artifacts=artifact_store)).validate(
+                                run_id,result,semantic_context)
                     except (InvalidStructuredResponse,ValueError,TypeError) as exc:
                         raise PolicyViolation("Ordinary Codex result has no valid same-session authority") from exc
                     await self.sandbox.stop(process)
@@ -1132,15 +1134,19 @@ class ProviderRouter:
                     infra_key = f"infra/{operation}/{eff['provider']}"
                     claim = ordinary_launch.reservation()
                     cleanup_key = "provider-cleanup/"+aid
+                    material_result = {}
+                    if material_probe:
+                        material_result[ordinary.key] = {**confirm_read(result,ordinary.expected),
+                            "capability":ordinary.key.split('/')[-1],"scope":"text read; not task correctness"}
 
                     def publication(db, _):
                         get = lambda key: self.store.checkpoint_get_db(db,run_id,key)
                         if (cleanup is None or get("control/cancel") or get(infra_key)!=claim or get(cleanup_key) is not None
                                 or get("invocation/"+operation) is not None or get("provider-result/"+operation) is not None
-                                or get("develop/review-evidence/"+ordinary.task)!=ordinary.pending
+                                or not ordinary.owns(get)
                                 or get("skills/policy")!=ordinary_launch.owner["policy"]):
                             raise StateConflict("Ordinary Codex completion lost its managed attempt")
-                        return {infra_key:{**claim,"pending":False},cleanup_key:cleanup}
+                        return {infra_key:{**claim,"pending":False},cleanup_key:cleanup,**material_result}
                 artifact = ArtifactStore(self.store.root).put(result.model_dump(mode="json"), stage)
                 self.store.checkpoints(run_id, {
                     f"provider-result/{operation}": {"attempt": aid, "artifact": artifact, "usage": decoder.usage.model_dump()},

@@ -376,3 +376,76 @@ async def test_cancelled_ordinary_completion_reports_conflict_and_retains_cleanu
     assert not Path(receipt['supervisor']).exists()
     assert lab.store.get(lab.run,'provider-result/'+case.operation) is None
     assert lab.store.get(lab.run,'invocation/'+case.operation) is None
+
+
+@pytest.mark.parametrize('answers_correctly',[True,False])
+async def test_required_material_uses_one_managed_isolated_read(review,monkeypatch,answers_correctly):
+    import json
+    import shlex
+    from auto_agents_2 import capabilities, provider_login_readiness as readiness
+    from auto_agents_2.errors import ProviderError
+    from auto_agents_2.sandbox import SandboxRunner
+
+    lab,case,fake,_,_,engine,cfg=existing(review)
+    work=Path(case.access.candidate.source)
+    marker='aa2_harmless_material'
+    ref=engine.artifacts.put(marker,'read_challenge')
+    material=engine.artifacts.root/ref['hash'][:2]/ref['hash']
+
+    async def challenge(artifacts, directory, image_required):
+        assert not image_required
+        return {'context_files':[str(material)]},(marker,'')
+
+    response='{"text_token":"%s","image_token":""}'
+    frames=[
+        {'type':'thread.started','thread_id':'43d186cc-7e39-42ec-a8a4-464bbb10444b'},
+        {'type':'turn.started'},
+        {'type':'turn.completed'},
+    ]
+    fake.program.write_text('#!/usr/bin/bash\nset -eu\n'
+        'while [ "$1" != "-o" ]; do shift; done\n'
+        '[[ ! -e .git ]]\n'
+        'token=$(<'+shlex.quote(str(material))+')\n'
+        +('token=wrong\n' if not answers_correctly else '')
+        +'printf -v response '+shlex.quote(response)+' "$token"\n'
+        'printf "%s\\n" "$response" > "$2"\n'
+        'printf "%s\\n" '+' '.join(shlex.quote(json.dumps(x)) for x in frames[:2])+'\n'
+        'printf \'{"type":"item.completed","item":{"type":"agent_message","text":%s}}\\n\' '
+        '"$(printf %s "$response" | sed \'s/"/\\\\"/g;s/^/"/;s/$/"/\')"\n'
+        'printf "%s\\n" '+shlex.quote(json.dumps(frames[2]))+'\n')
+    fake.program.chmod(0o700)
+    monkeypatch.setattr(capabilities,'challenge_files',challenge)
+    monkeypatch.setattr(readiness,'_installed_controller_state',lambda: fake.state)
+
+    async def observe(*args,**kwargs):
+        return StartupLoginStatus('codex',LoginState.LOCAL_RECOGNIZED),None
+
+    monkeypatch.setattr(scoped,'configured_startup_report',observe)
+    binding=await scoped.validate_local(engine,cfg,lab.store.run(lab.run),None)
+    monkeypatch.setattr(runtime,'_RUNTIME_SHA256',(binding.executable.sha256,
+        packaged_bwrap(binding.executable).sha256,packaged_code_mode_host(binding.executable).sha256))
+    eff=engine.config.resolve('review','codex',isolated_native=True)
+    monkeypatch.setattr('auto_agents_2.managed_process.spawn_managed',real_spawn_managed)
+    monkeypatch.setattr(engine.agent,'sandbox',SandboxRunner(engine.store.root,binary='/usr/bin/bwrap'))
+    key=runtime._material_key(engine.agent,binding,eff,False)
+    operation='material-probe/'+key.split('/')[-1]
+    observe_args=(engine.agent,binding,eff,lab.run,work,case.access,False)
+    with scoped.ordinary_codex_scope(binding):
+        if answers_correctly:
+            await runtime.observe_material(*observe_args)
+            ref=lab.store.get(lab.run,key)
+            assert ref['status']=='observed_read'
+            await runtime.observe_material(*observe_args)
+            assert lab.store.get(lab.run,key)==ref
+        else:
+            with pytest.raises(ProviderError,match='material read challenge failed'):
+                await runtime.observe_material(*observe_args)
+            assert lab.store.get(lab.run,key) is None
+            with pytest.raises(PolicyViolation,match='occupied'):
+                await runtime.observe_material(*observe_args)
+    claimed=lab.store.get(lab.run,'infra/'+operation+'/codex')
+    cleanup=lab.store.get(lab.run,'provider-cleanup/'+claimed['attempt'])
+    assert cleanup['outcome']==('success' if answers_correctly else 'error')
+    assert not Path(cleanup['supervisor']).exists()
+    assert claimed['pending'] is not answers_correctly
+    assert lab.store.get(lab.run,'provider-result/'+case.operation) is None

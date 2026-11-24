@@ -37,6 +37,9 @@ class PendingCodexReview:
     leaf_stamp: tuple
     executable: object
 
+    def owns(self, get):
+        return get('develop/review-evidence/'+self.task)==self.pending
+
     def require_call(self, router, run, operation, workspace, access):
         if (router.store.root != self.state or run != self.run or operation != self.operation
                 or access is None or access.mode != 'read_only' or access.purpose != 'implementation_review'
@@ -46,6 +49,47 @@ class PendingCodexReview:
                 or router.store.get(run,'control/cancel')
                 or router.store.get(run,'develop/review-evidence/'+self.task) != self.pending):
             raise PolicyViolation('Configured isolated Codex is not authorized for this call')
+
+
+@dataclass(frozen=True)
+class CodexMaterialRead:
+    """The existing text challenge, bound to one pending isolated caller."""
+    parent: PendingCodexReview
+    state: Path
+    run: str
+    operation: str
+    workspace: Path
+    owner_workspace: Path
+    owner_access: object
+    context: dict
+    expected: tuple
+    key: str
+
+    @property
+    def provider(self):
+        return self.parent.provider
+
+    @property
+    def selection(self):
+        return self.parent.selection
+
+    @property
+    def leaf_stamp(self):
+        return self.parent.leaf_stamp
+
+    @property
+    def executable(self):
+        return self.parent.executable
+
+    def owns(self, get):
+        return self.parent.owns(get) and get(self.key) is None
+
+    def require_call(self, router, run, operation, workspace, access):
+        if (router.store.root != self.state or run != self.run or operation != self.operation
+                or workspace != self.workspace or access is not None or self.workspace.is_symlink()
+                or any(self.workspace.iterdir())):
+            raise PolicyViolation('Isolated material probe lost its controller-owned empty source')
+        self.parent.require_call(router,run,self.parent.operation,self.owner_workspace,self.owner_access)
 
 
 def active(state):

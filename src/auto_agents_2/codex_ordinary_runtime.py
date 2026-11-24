@@ -102,7 +102,7 @@ class OrdinaryCodexLaunch:
                                 stamp=self.leaf_stamp,frozen_files=self.frozen_files)
 
 
-def require_retained_material(router, scope, effective, run, image_read):
+def _material_key(router, scope, effective, image_read):
     from .prompts import PROMPT_VERSION
     from .readview import VIEW_VERSION
     # This fixed version string is the observed stdout of the *pinned* CLI.
@@ -111,18 +111,62 @@ def require_retained_material(router, scope, effective, run, image_read):
         raise PolicyViolation('No retained material observation is authorized for the selected Codex image')
     key = digest([effective['fingerprint'],scope.executable.sha256,digest(b'codex-cli 0.171.0\n'),
                   VIEW_VERSION,PROMPT_VERSION,router.config.load().sensitive_paths,image_read])
-    if router.store.get(run,'material-capability/'+key,{}).get('status')!='observed_read':
+    return 'material-capability/'+key
+
+
+def require_retained_material(router, scope, effective, run, image_read):
+    key = _material_key(router,scope,effective,image_read)
+    if router.store.get(run,key,{}).get('status')!='observed_read':
         raise PolicyViolation('Ordinary Codex requires its existing exact on-demand material-read evidence')
+
+
+async def observe_material(router, scope, effective, run, work, access, image_read):
+    """Use the ordinary existing nonce exchange, never a legacy native HOME."""
+    from .capabilities import ReadChallengeResult, challenge_files
+    from .codex_ordinary_scope import CodexMaterialRead, ordinary_codex_scope
+
+    key = _material_key(router,scope,effective,image_read)
+    if router.store.get(run,key,{}).get('status')=='observed_read':
+        return
+    if image_read:
+        raise PolicyViolation('The isolated Codex material route supports text only')
+    operation = 'material-probe/'+key.split('/')[-1]
+    if router.store.get(run,'infra/'+operation+'/'+scope.provider) is not None:
+        raise PolicyViolation('The isolated Codex material attempt is already occupied')
+    scope.require_call(router,run,scope.operation,work,access)
+    from .artifacts import ArtifactStore
+    from .resources import ResourceManager
+    artifacts = ArtifactStore(router.store.root)
+    resources = ResourceManager(router.store,router.config.load().cleanup)
+    with resources.temporary('isolated-codex-material') as directory:
+        workspace = _directory(directory/'source')
+        context, expected = await challenge_files(artifacts,directory,False)
+        probe = CodexMaterialRead(scope,router.store.root,run,operation,workspace,work,access,context,expected,key)
+        with ordinary_codex_scope(probe):
+            await router._call(effective,'material_probe',context,ReadChallengeResult,workspace,run,operation,True)
+    require_retained_material(router,scope,effective,run,image_read)
 
 
 
 def prepare(router, scope, context, schema, work, run, operation, access, attempt, root, out, schema_file,
             files, overlays, assets, eff):
-    owner = ordinary_owner(router,'review',context,schema,work,run,operation,True,access,
-                           router.store.get(run,'skills/policy'))
-    if not owner or owner['role']!='read_only' or owner['provider']!=scope.provider or owner['kind']!='codex':
-        raise PolicyViolation('No existing ordinary read-only Codex review owner')
+    from .codex_ordinary_scope import CodexMaterialRead
+    probe = type(scope) is CodexMaterialRead
+    policy_ref = router.store.get(run,'skills/policy')
     scope.require_call(router,run,operation,work,access)
+    if probe:
+        from .capabilities import ReadChallengeResult
+        from .transports import CodexTransport
+        if (context != scope.context or schema is not ReadChallengeResult or assets or not policy_ref
+                or type(router.transports.get('codex')) is not CodexTransport):
+            raise PolicyViolation('Isolated material launch requires its exact controller text challenge')
+        owner = {'stage':'material_probe','run':run,'operation':operation,'role':'read_only',
+                 'attempt':digest([run,operation]),'provider':scope.provider,'kind':'codex','policy':policy_ref,
+                 'access':digest(None),'request':digest([context,scope.key])}
+    else:
+        owner = ordinary_owner(router,'review',context,schema,work,run,operation,True,access,policy_ref)
+        if not owner or owner['role']!='read_only' or owner['provider']!=scope.provider or owner['kind']!='codex':
+            raise PolicyViolation('No existing ordinary read-only Codex review owner')
     controller, backing = _configured_codex_backing(scope.provider,router.store.root,scope.selection)
     private = require_backing_path(backing,state=controller,provider=scope.provider,kind='codex',
                                    authorization_ref=scope.selection)
@@ -171,16 +215,19 @@ def prepare(router, scope, context, schema, work, run, operation, access, attemp
     for source,dest in overlays:
         mount_rows.append(_mount(source,'public_git' if dest==work/'.git' else 'material',target=dest))
     fields={key:owner[key] for key in ('stage','run','operation','role','attempt','provider','kind')}
-    policy = ProviderInvocationPolicy(version=2, **fields, purpose='implementation_review',
+    policy = ProviderInvocationPolicy(version=2, **fields, purpose='material_probe' if probe else 'implementation_review',
         access_hash=owner['access'],authorization_ref=digest(owner),base_config=eff['fingerprint'],
         model=eff['model'],effort=eff['effort'],native_identity={'executable':exe.path,'executable_sha256':exe.sha256},
         mounts=mount_rows,cli_environment_hash=digest(cli),tool_environment_hash=digest({}),tools=[],
         backend='ordinary-isolated-codex',constraints_hash=digest(native))
     protected = (router.config.project/'.git',router.config.project/'.agents',router.config.project/'README.md')
-    compiled = compile_local(router,'review',context,schema,work,run,operation,fresh=True,access=access,
-        policy=policy,cwd=work,transport_attempt=attempt,native_settings=native,cli_environment=cli,
-        tool_environment={},forbidden=tuple(p for p in protected if p.exists()),isolated_codex=True)
-    layer = compiled.codex_layer
+    if probe:
+        layer = router.transports['codex'].policy_layer(native,policy,{})
+    else:
+        compiled = compile_local(router,'review',context,schema,work,run,operation,fresh=True,access=access,
+            policy=policy,cwd=work,transport_attempt=attempt,native_settings=native,cli_environment=cli,
+            tool_environment={},forbidden=tuple(p for p in protected if p.exists()),isolated_codex=True)
+        layer, policy = compiled.codex_layer, compiled.policy
     layer.update(model=eff['model'],model_reasoning_effort=eff['effort'],model_provider='openai',
         forced_login_method='chatgpt',cli_auth_credentials_store='file',check_for_update_on_startup=False,agents={'enabled':False})
     layer['features'] = code_mode_features({k:v for k,v in layer['features'].items() if k!='multi_agent'})
@@ -195,7 +242,7 @@ def prepare(router, scope, context, schema, work, run, operation, access, attemp
     config_target = home_target/'config.toml'
     # The covering deny on the native HOME is intentionally sufficient for the
     # two nested immutable inputs. A child deny cannot remount its masked parent.
-    outer = compiled.policy.model_copy(update={'mounts':[*compiled.policy.mounts,
+    outer = policy.model_copy(update={'mounts':[*policy.mounts,
         _mount(leaf,'native_settings',target=target),_mount(config,'native_settings',target=config_target)]})
     args = _codex_exec_args(exe.path,work,schema_file,out/'result.json')
     for asset in assets:
