@@ -1,6 +1,7 @@
 """Read the normal controller owner before considering a native-provider launch."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from .candidate_workspace import CandidateWorkspace
 from .errors import PolicyViolation
@@ -18,9 +19,15 @@ def ordinary_owner(router, stage, context, schema, workspace, run, operation, fr
             ('review', 'implementation_review'): 'read_only'}.get((stage, access.purpose))
     if role is None:
         return None
-    if not fresh or schema is not (ImplementationMetadata if role == 'author' else ReviewResult):
+    if not fresh or role == 'author' and schema is not ImplementationMetadata:
         raise PolicyViolation('Ordinary native owner requires its exact schema and a fresh session')
     store = router.store
+    authority_wire = role == 'read_only' and (schema is not ReviewResult or context.get('controller_review_basis') is not None)
+    if authority_wire:
+        from .review_authority import review_schema
+
+        if schema is not review_schema(ReviewResult, False) or context.get('review_kind') != 'implementation':
+            raise PolicyViolation('Ordinary native owner requires its exact controller-generated review schema')
     ref = access.candidate
     if workspace != Path(ref.source) or ref.run != run:
         raise PolicyViolation('Ordinary native owner changed the candidate workspace')
@@ -67,8 +74,6 @@ def ordinary_owner(router, stage, context, schema, workspace, run, operation, fr
                 raise PolicyViolation('Ordinary native author lost its registered writer request')
             attempt = record['attempt']
         else:
-            from types import SimpleNamespace
-
             key = consumer_key(SimpleNamespace(id=spec['task']))
             record = get(key)
             operation_key = task_key + '/candidate-review/' + digest([
@@ -89,6 +94,18 @@ def ordinary_owner(router, stage, context, schema, workspace, run, operation, fr
             attempt = digest([operation, record['observation']])
         if invocation_role(stage, access, candidates, run=run, operation=operation, attempt=attempt) != role:
             raise PolicyViolation('Ordinary native owner cannot use another role')
+        if authority_wire:
+            # Recompute after verifying the pending candidate and its seal.
+            # A caller-rehashed approximation of the basis is no authority.
+            from .artifacts import ArtifactStore
+            from .workflow_authority import WorkflowAuthority
+
+            authority = WorkflowAuthority(SimpleNamespace(store=store, config=router.config,
+                                                           artifacts=ArtifactStore(store.root)))
+            expected, expected_schema = authority.prepare(run, stage, context, ReviewResult, workspace, operation)
+            if expected_schema is not schema or any(context.get(key) != expected.get(key)
+                    for key in ('controller_review_basis', 'controller_review_reading')):
+                raise PolicyViolation('Ordinary native owner requires its exact controller-generated review basis')
         return {'version': 1, 'run': run, 'stage': stage, 'role': role, 'operation': operation,
                 'attempt': attempt, 'provider': selection, 'kind': selected.kind, 'level': level,
                 'policy': policy_ref, 'access': digest(access.model_dump()), 'source_seal': access.input_seal,
