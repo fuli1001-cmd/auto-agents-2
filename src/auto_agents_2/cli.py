@@ -493,7 +493,7 @@ def provider_use(name: str, project: Project = Path(".")):
         check_project_format(project)
         with migration_gate(project.resolve() / ".aa2"):
             config = configuration(project)
-            config.resolve("clarify", name)
+            config.resolve_ordinary("clarify", name)
             store = Store(project)  # format is checked before activate changes configuration
             old, new = config.activate(name)
             store.event(None, "provider.changed", {"from": old, "to": new, "reason": "explicit"})

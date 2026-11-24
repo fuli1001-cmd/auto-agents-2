@@ -46,6 +46,8 @@ MOUNT_LIMIT_DIAGNOSTIC = "provider 只读材料挂载超过沙箱参数上限"
 CONTEXT_LIMIT_DIAGNOSTIC = "provider 会话超过模型上下文容量"
 MODEL_UNAVAILABLE_DIAGNOSTIC = "provider 所选模型不可用或不受支持"
 
+ORDINARY_EXECUTION_PROTOCOL = "ordinary-public-provider-v2"
+
 _workspace_access = ContextVar("provider_workspace_access", default=None)
 
 
@@ -221,7 +223,11 @@ class ProviderRouter:
         return tuple(dict.fromkeys(file for pattern in transport.auth_patterns
                                    for file in native.glob(pattern) if file.is_file()))
 
-    def effective(self, stage, candidate):
+    def effective(self, stage, candidate=None):
+        return self.config.resolve_ordinary(stage, candidate)
+
+    def _legacy_effective(self, stage, candidate):
+        """Legacy native-compilation fixture inputs; never ordinary admission."""
         effective = self.config.resolve(stage, candidate)
         try:
             transport = self.transports[effective["kind"]]
@@ -234,10 +240,12 @@ class ProviderRouter:
         return {**effective, "fingerprint": digest([effective["fingerprint"], "native-inputs-v1", sources])}
 
     def execution_identity(self, stage):
-        # Identity for an unqualified request must not open native settings or
-        # auth. Retained transport receipts remain versioned, not upgraded by
-        # recomputing identity from today's account files.
-        cfg = self.config.load()
+        selected = self.effective(stage)
+        return digest([ORDINARY_EXECUTION_PROTOCOL, stage, selected["fingerprint"]])
+
+    @staticmethod
+    def historical_public_identity(stage, cfg):
+        """Recognize the interim public v1 logical receipt, with no native input I/O."""
         selected = select_provider(cfg)
         level = cfg.efforts.get(stage, cfg.efforts.get("review", "balanced"))
         return digest(["ordinary-public-provider-v1", selected.name, selected.kind, stage, level, cfg.config_revision])

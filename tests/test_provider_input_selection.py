@@ -28,7 +28,7 @@ def test_only_selected_codex_profile_participates_in_hash_and_overlay(tmp_path, 
         return original_stat(path, *args, **kwargs)
     monkeypatch.setattr(Path, "read_bytes", checked_read)
     monkeypatch.setattr(Path, "stat", checked_stat)
-    first = router.effective("review", "codex")["fingerprint"]
+    first = router._legacy_effective("review", "codex")["fingerprint"]
     from auto_agents_2.output_limit_runtime import native_inputs
     assert set(native_inputs(router, effective)) == {"config.toml", "auth.json", "balanced.config.toml"}
     rid = store.admit("fixture", {})["id"]
@@ -36,20 +36,24 @@ def test_only_selected_codex_profile_participates_in_hash_and_overlay(tmp_path, 
     assert {path.name for path in mounts[0][0].iterdir()} >= {"config.toml", "auth.json", "balanced.config.toml"}
     assert not any(path.name in {"max.config.toml", "unrelated.toml"} for path in mounts[0][0].iterdir())
     (native / "balanced.config.toml").write_text("changed selected fixture")
-    assert router.effective("review", "codex")["fingerprint"] != first
+    assert router._legacy_effective("review", "codex")["fingerprint"] != first
 
 
 def test_identity_resolves_only_active_provider(tmp_path, monkeypatch):
     config, store = configured(tmp_path)
     router = ProviderRouter(config, store, SandboxRunner(store.root))
+    from auto_agents_2.providers import ORDINARY_EXECUTION_PROTOCOL
+
     names = []
-    def effective(stage, candidate):
+
+    def ordinary(stage, candidate=None):
         names.append(candidate)
-        assert candidate == config.load().active_provider
+        assert candidate is None
         return {"fingerprint": "fixture"}
-    monkeypatch.setattr(router, "effective", effective)
-    assert router.execution_identity("review") == digest(["selected-provider-v1", "codex", "fixture"])
-    assert names == ["codex"]
+
+    monkeypatch.setattr(config, "resolve_ordinary", ordinary)
+    assert router.execution_identity("review") == digest([ORDINARY_EXECUTION_PROTOCOL, "review", "fixture"])
+    assert names == [None]
 
 
 @pytest.mark.parametrize("name", ["../max", "nested/profile", "..", "a\\b"])

@@ -284,6 +284,68 @@ class ConfigStore:
         except (OSError, ValueError, TypeError):
             raise ConfigurationError("Cannot validate or update configuration") from None
 
+    def resolve_ordinary(self, stage: str, provider: str | None = None, *, config: Config | None = None) -> dict:
+        """Resolve AA2's public launch selection; native account inputs belong to the CLI."""
+        from .provider_admission import select_provider
+
+        cfg = self.load() if config is None else config
+        selected = select_provider(cfg, provider)
+        spec = cfg.providers[selected.name]
+        if spec.kind not in {"codex", "antigravity"}:
+            raise ConfigurationError("The selected provider kind has no ordinary adapter")
+        level = cfg.efforts.get(stage, cfg.efforts.get("review", "balanced"))
+        if level not in spec.profile_map:
+            raise ConfigurationError(f"{selected.name}: no profile for level {level}")
+        profile = spec.profile_map[level]
+        native_profile = ""
+        if isinstance(profile, str):
+            if spec.kind == "codex":
+                if (not profile or Path(profile).name != profile or profile in {".", ".."}
+                        or "\\" in profile or "\x00" in profile):
+                    raise ConfigurationError("Native profile must be a single profile name")
+                native_profile = profile
+                profile = Profile()
+            else:
+                profile = Profile(file=profile)
+        profile = self._read_aa2_profile(profile)
+        extra = profile.extra_args + spec.extra_args
+        if any("\x00" in arg for arg in extra):
+            raise ConfigurationError("Unsupported provider argument or setting (value omitted)")
+        validate_extra_args(extra, kind=spec.kind)
+        model, effort = _argument_selection(profile, extra)
+        # Inspect only the effective command-search path, not an inherited shell
+        # snapshot. None has the same lookup semantics as an explicitly unset PATH.
+        path = profile.environment.get("PATH", spec.environment.get("PATH", os.environ.get("PATH")))
+        command = os.path.expanduser(spec.binary)
+        try:
+            binary = shutil.which(command, path=os.defpath if path is None else os.path.expanduser(path))
+            if not binary:
+                raise ConfigurationError("The selected provider executable was not found")
+            binary = str(Path(binary).absolute())
+            target = str(Path(binary).resolve(strict=True))
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ConfigurationError("Cannot resolve the selected provider executable") from exc
+        public = {"provider": selected.name, "kind": selected.kind, "level": level,
+                  "model": model, "effort": effort, "native_profile": native_profile,
+                  "extra_args": redact(extra),
+                  "prompt_profile": profile.prompt_profile}
+        return {**public, "binary": binary, "args": extra,
+                "fingerprint": digest(["ordinary-provider-selection-v1", public, binary, target])}
+
+    def _read_aa2_profile(self, profile: Profile) -> Profile:
+        if not profile.file:
+            return profile
+        path = Path(profile.file).expanduser()
+        if not path.is_absolute():
+            path = self.path.parent / path
+        try:
+            profile = Profile.model_validate_json(path.read_bytes())
+        except (OSError, ValueError):
+            raise ConfigurationError("Invalid AA2 provider profile file") from None
+        # Only public parsed settings feed ordinary identity. In particular, a
+        # JSON profile can contain environment overrides and is not hashed raw.
+        return profile
+
     def resolve(self, stage: str, provider: str | None = None, *, isolated_native=False) -> dict:
         cfg = self.load()
         name = provider or cfg.active_provider
@@ -346,25 +408,7 @@ class ConfigStore:
                 environment[key] = os.path.expanduser(value)
         extra = profile.extra_args + spec.extra_args
         validate_extra_args(extra, kind=spec.kind)
-        model = profile.model
-        effort = profile.effort
-        i = 0
-        while i < len(extra):
-            key, separator, value = extra[i].partition("=")
-            if not separator:
-                i += 1
-                value = extra[i]
-            if key in {"-m", "--model"}:
-                model = value
-            elif key == "--effort":
-                effort = value
-            elif key in {"-c", "--config"}:
-                setting, _, value = value.partition("=")
-                if setting == "model":
-                    model = value.strip().strip("\"'")
-                elif setting == "model_reasoning_effort":
-                    effort = value.strip().strip("\"'")
-            i += 1
+        model, effort = _argument_selection(profile, extra)
         binary = shutil.which(os.path.expanduser(spec.binary), path=environment.get("PATH", os.defpath))
         if not binary:
             raise ConfigurationError(f"Provider executable not found: {spec.binary}")
@@ -385,6 +429,29 @@ class ConfigStore:
         except OSError as exc:
             raise ConfigurationError("Cannot establish provider execution identity") from exc
         return {**public, "binary": binary, "environment": environment, "args": extra}
+
+
+def _argument_selection(profile: Profile, extra: list[str]) -> tuple[str, str]:
+    model = profile.model
+    effort = profile.effort
+    i = 0
+    while i < len(extra):
+        key, separator, value = extra[i].partition("=")
+        if not separator:
+            i += 1
+            value = extra[i]
+        if key in {"-m", "--model"}:
+            model = value
+        elif key == "--effort":
+            effort = value
+        elif key in {"-c", "--config"}:
+            setting, _, value = value.partition("=")
+            if setting == "model":
+                model = value.strip().strip("\"'")
+            elif setting == "model_reasoning_effort":
+                effort = value.strip().strip("\"'")
+        i += 1
+    return model, effort
 
 
 def _antigravity_billing_settings(pairs):

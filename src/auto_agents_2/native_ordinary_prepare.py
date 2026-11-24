@@ -534,7 +534,7 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
         elif policy.kind == 'antigravity':
             selected = router.config.resolve(stage, owner['provider'])
         else:
-            selected = router.effective(stage, owner['provider'])
+            selected = router._legacy_effective(stage, owner['provider'])
         return {name: selected[name] for name in ('provider', 'kind', 'level', 'model', 'effort', 'fingerprint')}, selected
 
     selected, effective = selection()

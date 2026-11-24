@@ -21,6 +21,11 @@ def project(tmp_path, monkeypatch):
     cfg = ConfigStore(root)
     config = default_config()
     config.providers = {"primary": config.providers["codex"], "secondary": config.providers["antigravity"]}
+    for instance in config.providers.values():
+        binary = tmp_path / instance.binary
+        binary.write_text("#!/bin/sh\nexit 97\n")
+        binary.chmod(0o700)
+        instance.binary = str(binary)
     config.active_provider = "primary"
     write_json(cfg.path, config.model_dump(mode="json"))
     return root, cfg
@@ -30,6 +35,8 @@ def project(tmp_path, monkeypatch):
 async def test_normal_selection_refuses_before_native_inputs_and_run_admission(project, monkeypatch, name, kind):
     root, config = project
     workflow = WorkflowEngine(root)
+    assert workflow.agent.execution_identity("clarify")
+
     def forbidden(*args, **kwargs):
         pytest.fail("unqualified provider preparation touched native settings, storage or run state")
     for callback in ("effective", "_native_inputs", "_session_overlay"):
@@ -39,7 +46,6 @@ async def test_normal_selection_refuses_before_native_inputs_and_run_admission(p
     monkeypatch.setattr(workflow.sandbox, "spawn", forbidden)
     before = config.path.read_bytes()
     assert select_provider(config.load(), name).kind == kind
-    assert workflow.agent.execution_identity("clarify")
     with pytest.raises(SharedProviderUnqualified, match=kind + " author"):
         await workflow.start(requirements_text="Add a local fixture document.", provider=name)
     assert workflow.store.current() is None and config.path.read_bytes() == before

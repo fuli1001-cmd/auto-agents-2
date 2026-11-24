@@ -96,7 +96,7 @@ from .prototype_review import (
     validate_review,
 )
 from .provider_admission import require_shared_runtime, select_provider
-from .providers import Agent, ProviderRouter
+from .providers import ORDINARY_EXECUTION_PROTOCOL, Agent, ProviderRouter
 from .recovery import (
     ExecutionContract,
     FailureRecord,
@@ -231,12 +231,12 @@ class WorkflowEngine:
                 selected = select_provider(startup_config, provider)
                 require_shared_runtime(selected, role="author" if new_iteration else "resume",
                                        stage="clarify" if new_iteration else requested["stage"])
+            if provider is not None and new_iteration:
+                self.config.resolve_ordinary("clarify", provider, config=startup_config)
             self.store.migrate()
             self.sandbox.reap_orphans()
             self.resources.recover_disposable()
             self.resources.finish_pending()
-            if provider:
-                self.config.resolve("clarify", provider)
             if requirements_text is not None:
                 source = str(save_interactive_requirements(self.store.root, requirements_text))
             if provider:
@@ -1372,6 +1372,13 @@ class WorkflowEngine:
             result = self._validate_stage_response(historical, stage, context, rid)
             self.authority.record(rid, result, context, logical_operation or key)
             return result
+        native = isinstance(self.agent, ProviderRouter)
+        protocol = saved.get("execution_protocol")
+        legacy_provider_receipt = native and bool(saved) and protocol is None
+        if native and protocol not in (None, ORDINARY_EXECUTION_PROTOCOL):
+            raise StateConflict("Unknown provider invocation receipt protocol; preserve the original evidence")
+
+
         logical = None
         if stage in {"decision", "recovery_diagnosis"}:
             logical_key = "recovery/invocation-inputs/" + digest([stage, key])
@@ -1388,11 +1395,17 @@ class WorkflowEngine:
                     if saved.get("cleanup_record"):
                         self.sandbox.confirm_record(saved["cleanup_record"])
                     return schema.model_validate(saved["result"])
-            else:
+            elif not legacy_provider_receipt:
                 logical = {"source_hash": source_before, "context": context, "previous_invocation": digest(saved)}
                 self.store.checkpoint(rid, logical_key, logical)
-        execution = self.agent.execution_identity(stage) if isinstance(self.agent, ProviderRouter) else None
         invocation_config = self.config.load()
+
+        def execution_for(group):
+            if legacy_provider_receipt:
+                return self.agent.historical_public_identity(group, invocation_config)
+            return self.agent.execution_identity(group) if native else None
+
+        execution = execution_for(stage)
         identity = invocation_identity(stage, context, schema, workspace, invocation_config, source_before, execution)
         compatible = self.authority.invocation_identities(stage, context, schema, workspace,
             invocation_config, source_before, execution, saved)
@@ -1414,7 +1427,7 @@ class WorkflowEngine:
                 else:
                     compatible.add(old_identity)
         if stage == "recovery_diagnosis":
-            old_execution = self.agent.execution_identity("review") if isinstance(self.agent, ProviderRouter) else None
+            old_execution = execution_for("review")
             compatible.add(invocation_identity("review", context, schema, workspace, self.config.load(), source_before, old_execution))
             # Older review receipts may predate either known guidance addition.
             # Each encoding still binds every factual input, source, schema,
@@ -1462,12 +1475,14 @@ class WorkflowEngine:
                             or cleanup["supervisor"]!=receipt.get("cleanup_record")
                             or receipt.get("attempt")!=attempt):
                         raise StateConflict("Ordinary Codex retained review lost its exact managed cleanup")
-                if not saved.get("provider_receipt"):
+                if not legacy_provider_receipt and not saved.get("provider_receipt"):
                     return self._record_invocation(rid,key,stage,context,schema,result,workspace,source_before,identity,
                                                    invocation_config,execution,workspace_access,logical_operation,
                                                    logical_context,logical_key if logical else None)
             self.authority.record(rid, result, context, logical_operation or key)
             return result
+        if legacy_provider_receipt and any(saved.get(field) for field in ("result", "attempt", "provider_receipt")):
+            raise StateConflict("Retained provider invocation does not match its historical public inputs; no redispatch")
         if _persisted_only:
             raise StateConflict("Persisted legacy invocation no longer matches its exact inputs; no new legacy author was dispatched")
         await self._storage_boundary(rid, "provider")
@@ -1532,6 +1547,7 @@ class WorkflowEngine:
             if workspace_access.candidate is not None and not writing:
                 record["candidate_seal"] = workspace_access.candidate.seal
         if isinstance(self.agent, ProviderRouter):
+            record["execution_protocol"] = ORDINARY_EXECUTION_PROTOCOL
             completion = self.store.get(rid, invocation_key)
             provider_result = self.store.get(rid, "provider-result/" + key)
             if (isinstance(completion, dict) and isinstance(provider_result, dict)
