@@ -1,0 +1,220 @@
+"""Prove the controller owner without starting a native provider or probe."""
+from pathlib import Path
+
+import pytest
+from authority_review_fixtures import seed_original
+from test_candidate_workspace import sealed
+from test_skill_policy import freeze, source  # noqa: F401
+
+from auto_agents_2.candidate_workspace import CandidateSpec, WorkspaceAccess, source_identity_scope
+from auto_agents_2.engine import WorkflowEngine
+from auto_agents_2.errors import PolicyViolation
+from auto_agents_2.models import ImplementationMetadata, IntakeMetadata, ReviewResult, strict_schema
+from auto_agents_2.ordinary_provider_ticket import coverage_source
+from auto_agents_2.provider_admission import SharedProviderUnqualified
+from auto_agents_2.util import digest, write_json
+
+
+class StopBeforeAnyTransport(Exception):
+    pass
+
+
+@pytest.fixture(params=["codex", "antigravity"])
+def product(source, monkeypatch, request):
+    engine = WorkflowEngine(source.project)
+    cfg = engine.config.load().model_dump(mode="json")
+    kind = request.param
+    alias = kind + "-ordinary-fixture"
+    cfg["providers"][alias] = cfg["providers"].pop(kind)
+    cfg["active_provider"] = alias
+    write_json(engine.config.path, cfg)
+    source.bindings = {name: {"kind": row["kind"], "status": "unqualified"} for name, row in cfg["providers"].items()}
+    policy_ref = freeze(source)
+    seed_original(engine, source.run)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a controller ownership ticket reached native input or transport execution")
+
+    async def storage_boundary(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(engine.sandbox, "spawn", forbidden)
+    monkeypatch.setattr(engine.sandbox, "spawn_provider", forbidden)
+    monkeypatch.setattr(engine.agent, "_native_inputs", forbidden)
+    monkeypatch.setattr(engine, "_storage_boundary", storage_boundary)
+    return engine, source, alias, kind, policy_ref
+
+
+def make_spec(source, *, implementation=False):
+    values = ({"stage": "implement", "purpose": "implementation", "operation": "develop/task/T1",
+               "task": "T1", "origin": "T1", "revision": "1"} if implementation else
+              {"stage": "clarify", "purpose": "specification", "operation": "clarify"})
+    return CandidateSpec.for_run(source.store, run=source.run, generation=1,
+                                 allowed_paths=["README.md", "tests"], **values)
+
+
+@pytest.mark.parametrize("action", ["phase", "implementation"])
+async def test_actual_author_producer_binds_exact_lease_and_owner(product, monkeypatch, action):
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    implementation = action == "implementation"
+    spec = make_spec(source, implementation=implementation)
+    context = {"task": {"id": "T1"}} if implementation else {"raw_requirements": "Preserve local behavior."}
+    if implementation:
+        owner_key = spec.operation
+        owner = {"output_protocol": spec.protocol, "phase": "authoring", "generation": spec.generation,
+                 "contracts": spec.contracts, "request": context}
+        store.checkpoint(run, "task_state/T1", {"revision": 1, "implementation": "in_progress"})
+    else:
+        owner_key = "candidate/clarify"
+        owner = {"spec": spec.model_dump(), "base": source.base, "request": context, "phase": "authoring"}
+    store.checkpoint(run, owner_key, owner)
+    real_invoke = engine.agent.invoke
+    observed = []
+
+    async def inspect(stage, prepared, schema, workspace, rid, operation, fresh, *, access):
+        args = (stage, prepared, schema, workspace, rid, operation, fresh, access)
+        ticket = engine.agent.ordinary_ticket(*args)
+        assert (ticket.provider, ticket.kind, ticket.role, ticket.purpose) == (alias, kind, "author", spec.purpose)
+        assert ticket.access_hash == digest(access.model_dump()) and ticket.source_seal == digest(access.input_seal)
+        assert ticket.schema_hash == digest(strict_schema(schema))
+        assert ticket.logical_attempt == store.get(run, ticket.producer)["attempt"]
+        ticket.require(engine.agent, *args)
+        with pytest.raises(PolicyViolation):
+            engine.agent.ordinary_ticket(stage, prepared, schema, workspace, rid, operation + "-wrong", fresh, access)
+        with pytest.raises(PolicyViolation):
+            engine.agent.ordinary_ticket(stage, prepared, schema, workspace, rid, operation, fresh,
+                                         access.model_copy(update={"lease": "other-writer"}))
+        observed.append((ticket, args))
+        with pytest.raises(SharedProviderUnqualified):
+            await real_invoke(stage, prepared, schema, workspace, rid, operation, fresh, access=access)
+        raise StopBeforeAnyTransport
+
+    monkeypatch.setattr(engine.agent, "invoke", inspect)
+    with pytest.raises(StopBeforeAnyTransport):
+        await engine.authoring.generate(spec, source.base, context)
+    ticket, args = observed[0]
+    assert ticket.owns(lambda key: store.get(run, key))
+    if implementation:
+        store.checkpoint(run, "task_state/T1", {"revision": 2, "implementation": "in_progress"})
+    else:
+        store.checkpoint(run, owner_key, {**owner, "integrated": True})
+    assert not ticket.owns(lambda key: store.get(run, key))
+    with pytest.raises(PolicyViolation):
+        ticket.require(engine.agent, *args)
+    assert store.get(run, f"infra/{ticket.operation}/{alias}") is None
+    assert store.get(run, "provider-result/" + ticket.operation) is None
+    assert store.get(run, "rounds/T1") == {"round": 7}
+
+
+def test_coverage_ticket_reconstructs_independent_basis(product):
+    engine, source, alias, kind, _ = product
+    candidates, run = engine.authoring.candidates, source.run
+    spec = make_spec(source)
+    ref = sealed(candidates, candidates.create(spec, source.base), lambda work: None)
+    candidates.precheck(ref)
+    candidates.authorize_execution(ref)
+    meta = IntakeMetadata(summary="retained assessment").model_dump()
+    engine.store.checkpoint(run, "candidate/clarify", {
+        "spec": spec.model_dump(), "candidate": ref.model_dump(), "metadata": meta, "phase": "sealed",
+    })
+    access = WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal)
+    work, operation, stage = Path(ref.source), "coverage-review/0", "coverage_review"
+    data = candidates.record(ref)
+    with (source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]),
+          coverage_source(engine.store, ref, operation)):
+        context, schema = engine._prepare_invocation_context(stage,
+            {"assessment": meta, "candidate_seal": ref.seal}, ReviewResult, work, run, operation, access)
+        ticket = engine.agent.ordinary_ticket(stage, context, schema, work, run, operation, True, access)
+        assert (ticket.role, ticket.provider, ticket.kind) == ("read_only", alias, kind)
+        with engine.store.connect() as db:
+            assert ticket.owns_db(engine.store, db)
+        engine.store.checkpoint(run, "clarify_context", {"fixture": "changed authority basis"})
+        with engine.store.connect() as db:
+            assert not ticket.owns_db(engine.store, db)
+        engine.store.checkpoint(run, "clarify_context", None)
+        with pytest.raises(PolicyViolation, match="independent review inputs"):
+            engine.agent.ordinary_ticket(stage, context, schema, work, run, "coverage-review/1", True, access)
+        bad = {**context, "controller_review_basis": {**context["controller_review_basis"], "scope": "test_changes"}}
+        with pytest.raises(PolicyViolation, match="review basis"):
+            engine.agent.ordinary_ticket(stage, bad, schema, work, run, operation, True, access)
+        engine.store.checkpoint(run, "provider-result/" + operation, {"fixture": "already observed"})
+        with pytest.raises(PolicyViolation, match="occupied"):
+            engine.agent.ordinary_ticket(stage, context, schema, work, run, operation, True, access)
+
+
+def test_implementation_review_needs_current_checked_source_and_strict_basis(product):
+    from auto_agents_2.review_evidence import ReviewEvidence
+    from auto_agents_2.workspace import tree_hash
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    candidates, spec = engine.authoring.candidates, make_spec(source, implementation=True)
+    ref = sealed(candidates, candidates.create(spec, source.base), lambda work: None)
+    candidates.precheck(ref)
+    candidates.authorize_execution(ref)
+    access = WorkspaceAccess(mode="read_only", purpose="implementation_review", candidate=ref, input_seal=ref.seal)
+    work, stage = Path(ref.source), "review"
+    data = candidates.record(ref)
+    with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+        checked_source = tree_hash(work)
+        checks = [{"exit_code": 0, "argv": ["controlled-fixture-check"]}]
+        request = {"task": {"id": "T1"}}
+        metadata = ImplementationMetadata(summary="retained source").model_dump()
+        observation = ["implementation", "T1", 7]
+        store.checkpoint(run, "task_state/T1", {"revision": 1, "implementation": "in_progress"})
+        assert ReviewEvidence(store).retain(run, "develop/review-evidence/T1", checks, updates={spec.operation: {
+            "output_protocol": spec.protocol, "phase": "tested", "generation": spec.generation,
+            "contracts": spec.contracts, "request": request, "checks": checks, "candidate": ref.model_dump(),
+            "source_hash": checked_source, "observation_id": observation, "implementation": metadata,
+        }})
+        operation = spec.operation + "/candidate-review/" + digest([ref.seal, observation, None])
+        raw = {**request, "checks": checks, "review_kind": "implementation", "source_hash": checked_source,
+               "candidate_seal": ref.seal, "implementation": metadata, "project": {"fixture": "original"},
+               "verification_observation": {"checks_hash": digest(checks), "source_hash": checked_source}}
+        with pytest.raises(PolicyViolation, match="review basis"):
+            engine.agent.ordinary_ticket(stage, raw, ReviewResult, work, run, operation, True, access)
+        context, schema = engine._prepare_invocation_context(stage, raw, ReviewResult, work, run, operation, access)
+        ticket = engine.agent.ordinary_ticket(stage, context, schema, work, run, operation, True, access)
+        assert (ticket.kind, ticket.provider, ticket.role) == (kind, alias, "read_only")
+        assert ticket.producer == "develop/review-evidence/T1"
+        wrong_checks = {**context, "checks": [{"exit_code": 1}]}
+        with pytest.raises(PolicyViolation, match="exact independent verification"):
+            engine.agent.ordinary_ticket(stage, wrong_checks, schema, work, run, operation, True, access)
+
+
+async def test_protected_change_only_issues_from_exact_prechecked_producer(product, monkeypatch):
+    engine, source, alias, kind, _ = product
+    candidates, run = engine.authoring.candidates, source.run
+    spec = make_spec(source, implementation=True)
+
+    def edit(work):
+        (work / "tests").mkdir()
+        (work / "tests/test_change.py").write_text("def test_placeholder():\n    assert True\n")
+    ref = sealed(candidates, candidates.create(spec, source.base), edit)
+    precheck = candidates.precheck(ref)
+    assert candidates.artifacts.json(precheck)["protected_paths"]
+    observed = []
+
+    async def inspect(stage, context, schema, work, rid, operation, fresh, *, access):
+        args = (stage, context, schema, work, rid, operation, fresh, access)
+        ticket = engine.agent.ordinary_ticket(*args)
+        assert (ticket.role, ticket.purpose, ticket.provider, ticket.kind) == (
+            "read_only", "protection_review", alias, kind)
+        assert ticket.producer == "workspace-candidate/" + ref.id
+        worse = {**context, "untrusted_extra_field": "must not widen the prepared request"}
+        with pytest.raises(PolicyViolation, match="protection producer"):
+            engine.agent.ordinary_ticket(stage, worse, schema, work, rid, operation, fresh, access)
+        observed.append((ticket, args))
+        raise StopBeforeAnyTransport
+
+    monkeypatch.setattr(engine.agent, "invoke", inspect)
+    with pytest.raises(StopBeforeAnyTransport):
+        await engine.authoring.review_protection(ref, {"project": {"fixture": "original"},
+                                                       "purpose": "preserve assertions"})
+    ticket, args = observed[0]
+    with pytest.raises(PolicyViolation, match="protection producer"):
+        engine.agent.ordinary_ticket(*args)
+    assert candidates.record(ref)["status"] == "PRECHECKED"
+    assert candidates.record(ref).get("protection_observation") is None
+    assert engine.store.get(run, "provider-result/" + ticket.operation) is None

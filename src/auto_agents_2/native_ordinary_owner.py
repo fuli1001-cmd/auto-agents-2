@@ -11,7 +11,7 @@ from .review_evidence import consumer_key
 from .util import digest
 
 
-def ordinary_owner(router, stage, context, schema, workspace, run, operation, fresh, access, policy_ref):
+def ordinary_owner(router, stage, context, schema, workspace, run, operation, fresh, access, policy_ref, *, rows=None):
     """Bind existing task, writer or independent review; issue no authority."""
     if access is None or access.candidate is None:
         return None
@@ -106,6 +106,9 @@ def ordinary_owner(router, stage, context, schema, workspace, run, operation, fr
             if expected_schema is not schema or any(context.get(key) != expected.get(key)
                     for key in ('controller_review_basis', 'controller_review_reading')):
                 raise PolicyViolation('Ordinary native owner requires its exact controller-generated review basis')
+        if rows is not None:
+            rows.update({candidates._key(ref.id): data, 'skills/policy': policy_ref,
+                         task_key: saved, 'task_state/' + spec['task']: state, key: record})
         return {'version': 1, 'run': run, 'stage': stage, 'role': role, 'operation': operation,
                 'attempt': attempt, 'provider': selection, 'kind': selected.kind, 'level': level,
                 'policy': policy_ref, 'access': digest(access.model_dump()), 'source_seal': access.input_seal,

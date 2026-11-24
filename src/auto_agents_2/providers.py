@@ -250,6 +250,11 @@ class ProviderRouter:
         level = cfg.efforts.get(stage, cfg.efforts.get("review", "balanced"))
         return digest(["ordinary-public-provider-v1", selected.name, selected.kind, stage, level, cfg.config_revision])
 
+    def ordinary_ticket(self, stage, context, schema, workspace, run_id, operation, fresh, access):
+        """Read the exact current controller owner without qualifying native dispatch."""
+        from .ordinary_provider_ticket import issue
+        return issue(self, stage, context, schema, workspace, run_id, operation, fresh, access)
+
     async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
         from .candidate_workspace import provider_scope
         token = _workspace_access.set((operation, access)) if access is not None else None

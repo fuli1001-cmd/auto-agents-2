@@ -150,6 +150,10 @@ class FixtureRouter(ProviderRouter):
                 "binary": str(Path(sys.executable).resolve()), "model": "synthetic-stand-in", "effort": "high",
                 "fingerprint": digest(["offline-fixture", selected, stage]), "args": []}
 
+    def _legacy_effective(self, stage, selected):
+        # The archived native compiler stays isolated from host-native inputs.
+        return self.effective(stage, selected)
+
 
 @dataclass(frozen=True)
 class FixtureCase:

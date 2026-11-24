@@ -254,7 +254,7 @@ class EngineAuthorAgent:
 
     def require_protection_invocation(self, ref, request, schema, saved):
         from .candidate_workspace import source_identity_scope
-        from .providers import ProviderRouter
+        from .providers import ORDINARY_EXECUTION_PROTOCOL, ProviderRouter
         from .workspace import tree_hash
         engine = self.engine
         candidates = engine.authoring.candidates
@@ -274,7 +274,15 @@ class EngineAuthorAgent:
                 "review", request, schema, Path(ref.source), ref.run, operation, access)
             source = tree_hash(Path(ref.source))
             config = engine.config.load()
-            execution = engine.agent.execution_identity("review") if isinstance(engine.agent, ProviderRouter) else None
+            execution = None
+            if isinstance(engine.agent, ProviderRouter):
+                protocol = saved.get("execution_protocol")
+                if protocol is None:
+                    execution = engine.agent.historical_public_identity("review", config)
+                elif protocol == ORDINARY_EXECUTION_PROTOCOL:
+                    execution = engine.agent.execution_identity("review")
+                else:
+                    raise StateConflict("Protected review invocation protocol is unknown")
             identities = engine.authority.invocation_identities(
                 'review', context, prepared_schema, Path(ref.source), config, source, execution, saved)
             receipt = validate_protection_authority(candidates, ref, request, operation, saved)
@@ -473,8 +481,10 @@ class AuthoringService:
             response = schema.model_validate(saved["result"])
         else:
             from .delivery_design_reentry import plan_protection_scope
+            from .ordinary_provider_ticket import protection_source
+            ordinary = protection_source(self.store, ref, operation, request) if recording_binding is None else nullcontext()
             with (source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]),
-                  plan_protection_scope(self, ref)):
+                  plan_protection_scope(self, ref), ordinary):
                 response = await self.agent.invoke("review", request, schema, Path(ref.source), ref.run,
                     operation, fresh=True, access=WorkspaceAccess(mode="read_only", purpose="protection_review",
                                                                   candidate=ref, input_seal=ref.seal))

@@ -1332,7 +1332,11 @@ class WorkflowEngine:
             if workspace_access not in (None, failed_access):
                 raise StateConflict("Failed environment diagnostic read binding changed")
             workspace_access = failed_access
-        context, schema = self._prepare_invocation_context(stage, context, schema, workspace, rid, key, workspace_access)
+        raw_context = context
+        context, schema = self._prepare_invocation_context(stage, raw_context, schema, workspace, rid, key, workspace_access)
+        if workspace_access is not None and workspace_access.purpose == "protection_review":
+            from .ordinary_provider_ticket import bind_protection_wire
+            bind_protection_wire(self.store, stage, rid, key, workspace_access, raw_context, context, schema)
         from .candidate_initial_repair import require_dispatch as require_initial_repair_entry
         require_initial_repair_entry(self.store, stage, context, schema, workspace, rid, key, workspace_access)
         from .output_limit_recovery import Incident
@@ -3395,10 +3399,13 @@ class WorkflowEngine:
             candidates.verify_seal(ref, ref.seal)
             if data["status"] == "PRECHECKED":
                 await self.authoring.review_protection(ref, context)
-            review = await self._invoke("coverage_review", {**context, "assessment": result.model_dump(),
-                "candidate_seal": ref.seal, "project": self.contexts.build(Path(ref.source))},
-                ReviewResult, Path(ref.source), rid, f"coverage-review/{turn}", fresh=True, interactive_retry=False,
-                workspace_access=WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal))
+            from .ordinary_provider_ticket import coverage_source
+            operation = f"coverage-review/{turn}"
+            with coverage_source(self.store, ref, operation):
+                review = await self._invoke("coverage_review", {**context, "assessment": result.model_dump(),
+                    "candidate_seal": ref.seal, "project": self.contexts.build(Path(ref.source))},
+                    ReviewResult, Path(ref.source), rid, operation, fresh=True, interactive_retry=False,
+                    workspace_access=WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal))
             self._require_intake_binding(rid, pending)
             pending.update(review=review.model_dump(), phase="sealed" if review.approved else "review_rejected")
             self.store.checkpoint(rid, "candidate/clarify", pending)
