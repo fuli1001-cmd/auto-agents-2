@@ -12,6 +12,13 @@ from uuid import UUID
 
 from .agy_keyring import ADDRESS, MARKERS, require_keyring
 from .candidate_workspace import CandidateWorkspace
+from .codex_packaged_runtime import (
+    code_mode_features,
+    packaged_bwrap,
+    packaged_code_mode_host,
+    registry_mount,
+    with_registry_mount,
+)
 from .errors import ConfigurationError, PolicyViolation
 from .models import strict_schema
 from .native_executable import ExecutableObservation
@@ -252,8 +259,7 @@ def codex_fixture_config(prepared):
     # Native model metadata can require Code Mode and pick V2 even with the
     # simple feature toggles off. Preserve the exact standalone host, without
     # fallback, and suppress the native V2 handlers rather than only their flag.
-    layer['features']['code_mode_host'] = {'enabled': True, 'disable_in_process_fallback': True}
-    layer['features']['multi_agent_v2'] = {'enabled': False, 'disable_native_tools': True}
+    layer['features'] = code_mode_features(layer['features'])
     return layer
 
 
@@ -394,9 +400,31 @@ def prepare_codex_review(router, context, schema, workspace, run, operation, *, 
     if executable is None:
         raise PolicyViolation('Codex review plan needs the trusted selected executable')
     runtime = [row for row in policy.mounts if Path(executable.path).is_relative_to(row.target)]
-    if (len(runtime) != 1 or runtime[0].source != runtime[0].target
+    if (len(runtime) != 1 or runtime[0].source != executable.path or runtime[0].target != executable.path
             or runtime[0].permission != 'read' or runtime[0].purpose not in {'runtime', 'system'}):
         raise PolicyViolation('Codex review plan needs the exact trusted executable projection')
+
+    def companions():
+        return packaged_bwrap(executable), packaged_code_mode_host(executable)
+
+    images = companions()
+    registry = registry_mount()
+    trusted_paths = tuple(Path(image.path) for image in images)
+    protected = (*trusted_paths, Path(registry[-1]),
+                 *(Path(directory) / 'bwrap' for directory in cli_environment['PATH'].split(os.pathsep)))
+
+    def overlaps(path, roots):
+        return any(path.is_relative_to(root) or root.is_relative_to(path) for root in roots)
+
+    # Do not allow a caller's parent mount, alternate PATH helper, or
+    # writable registry backing to replace these exact runtime inputs.
+    if (any(overlaps(Path(row.target), protected) or overlaps(Path(row.source), trusted_paths)
+            for row in policy.mounts)
+            or any(overlaps(Path(target), protected) for target in policy.runtime_links)):
+        raise PolicyViolation('Codex review runtime overlaps a caller-projected input')
+    runtime_mounts = [ProviderMount(source=image.path, target=image.path, permission='read', purpose='runtime')
+                      for image in images]
+    policy = policy.model_copy(update={'mounts': [*policy.mounts, *runtime_mounts]})
 
     # Use only the existing controller staging layout, not caller-picked I/O,
     # and check its exact schema before the compiler builds the skill projection.
@@ -436,12 +464,21 @@ def prepare_codex_review(router, context, schema, workspace, run, operation, *, 
     # Keep a non-executable commitment to the exact first-party account
     # recipe. Effective native settings and terminal isolation are unobserved.
     argv = [*_codex_exec_args(executable.path, workspace, schema_file, output), '-']
-    require_offline_backing(prepared, state=store.root, controller_state=controller_state,
-                            argv=argv, cwd=workspace, env=cli_environment)
+    offline_kernel = router.sandbox.prepare_offline_backed_projection(
+        argv, workspace, cli_environment, prepared, controller_state=controller_state, forbidden=forbidden)
+    offline_kernel = with_registry_mount(offline_kernel, argv, workspace, registry)
+    if companions() != images or registry_mount() != registry:
+        raise PolicyViolation('Codex review runtime changed during preparation')
     layer = {**prepared.codex_layer, 'model': policy.model, 'model_reasoning_effort': policy.effort,
              'model_provider': 'openai', 'forced_login_method': 'chatgpt'}
-    return CodexReviewPreparation(digest(['codex-first-ordinary-review-v1', prepared.controller_binding,
-                                         schema_hash, layer, argv]))
+    features = {key: value for key, value in layer['features'].items() if key != 'multi_agent'}
+    layer.update(features=code_mode_features(features), agents={'enabled': False})
+    # Include independent observations, not only path strings in the policy.
+    # The no-network scaffold validates actual mount geometry, but is sealed
+    # only here: callers receive neither an argv nor launch authority.
+    runtime_inputs = [[image.path, image.sha256, image.identity] for image in images]
+    return CodexReviewPreparation(digest(['codex-first-ordinary-review-v2', prepared.controller_binding,
+                                         schema_hash, layer, argv, runtime_inputs, offline_kernel]))
 
 
 def compile_local(router, stage, context, schema, workspace, run, operation, *, fresh, access,

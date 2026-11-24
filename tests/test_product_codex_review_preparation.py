@@ -1,5 +1,6 @@
 """Exercise the product Codex plan with a real ordinary owner and no real client."""
 
+import os
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -41,6 +42,12 @@ async def review(source, scope, monkeypatch):
     reserved = lab.reserve(case)
     key, owner, _ = lab._binding(case)
     scope.private.parent.chmod(0o700)
+    scope.bwrap = scope.program.parents[1] / 'codex-resources/bwrap'
+    scope.code_host = scope.program.with_name('codex-code-mode-host')
+    for path in (scope.bwrap, scope.code_host):
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('inert synthetic package companion, never executable by tests')
+        path.chmod(0o700)
     config = lab.router.config
     cfg = config.load()
     cfg.isolated_provider_login = True
@@ -85,7 +92,7 @@ async def review(source, scope, monkeypatch):
     monkeypatch.setattr("auto_agents_2.codex_local_status.codex_local_session_recognized", forbidden)
     monkeypatch.setattr("auto_agents_2.codex_local_status.spawn_managed", forbidden)
     monkeypatch.setattr("auto_agents_2.managed_process.spawn_managed", forbidden)
-    for name in ("spawn", "spawn_provider", "prepare_offline_backed_projection"):
+    for name in ("spawn", "spawn_provider"):
         monkeypatch.setattr(lab.runner, name, forbidden)
     monkeypatch.setattr(lab.router, "_call", forbidden)
 
@@ -105,7 +112,7 @@ async def test_product_codex_review_plan_is_bound_but_cannot_dispatch(review, mo
     read = preparation.native_input_bytes
 
     def capture(value):
-        if isinstance(value, list) and value and value[0] == "codex-first-ordinary-review-v1":
+        if isinstance(value, list) and value and value[0] == "codex-first-ordinary-review-v2":
             commitments.append(value)
         return digest(value)
 
@@ -122,7 +129,7 @@ async def test_product_codex_review_plan_is_bound_but_cannot_dispatch(review, mo
     assert asdict(result) == {"binding": digest(commitments[0]), "status": "not_dispatched",
                               "reason": "codex_readonly_transport_unavailable"}
     assert commitments[0] == commitments[1] and native_file_reads and not hasattr(result, "argv")
-    _, _, schema_hash, layer, argv = commitments[0]
+    _, _, schema_hash, layer, argv, runtime, kernel = commitments[0]
     assert schema_hash == digest(schema_file.read_bytes())
     assert argv == [str(scope.program), "exec", "--skip-git-repo-check", "-C", str(work), "--json",
                     "--output-schema", str(schema_file), "-o", str(out / "result.json"), "-"]
@@ -130,11 +137,31 @@ async def test_product_codex_review_plan_is_bound_but_cannot_dispatch(review, mo
     assert layer["cli_auth_credentials_store"] == "file" and layer["approval_policy"] == "never"
     assert layer["model"] == kwargs["policy"].model and layer["model_reasoning_effort"] == kwargs["policy"].effort
     assert layer["default_permissions"] == "aa2-invocation"
+    assert layer["features"]["code_mode"] is False and "code_mode_only" not in layer["features"]
+    assert layer["features"]["code_mode_host"] == {"enabled": True, "disable_in_process_fallback": True}
+    assert layer["features"]["multi_agent_v2"] == {"enabled": False, "disable_native_tools": True}
+    assert layer["agents"] == {"enabled": False}
+    assert kernel.count("--unshare-net") == 1 and "--share-net" not in kernel
+    assert kernel[-len(argv):] == argv
+    for path, row in zip((scope.bwrap, scope.code_host), runtime, strict=True):
+        image = ExecutableObservation.read(path)
+        assert row == [image.path, image.sha256, image.identity]
+        location = kernel.index(str(path))
+        assert kernel[location-1:location+2] == ["--ro-bind", str(path), str(path)]
+        assert kernel.count(str(path)) == 2
+    registry = f"/tmp/codex-bwrap-synthetic-mount-targets-{os.geteuid()}"
+    remount = kernel.index("--remount-ro")
+    assert kernel[remount-4:remount+2] == ["--perms", "0700", "--tmpfs", registry, "--remount-ro", "/"]
+    assert kernel.count(registry) == 1 and "/tmp" not in kernel
     profile = layer["permissions"]["aa2-invocation"]
     assert profile["network"] == {"enabled": False}
     assert all(profile["filesystem"][str(path)] == "deny" for path in (scope.private, out))
     assert profile["filesystem"][str(work)] == "read" and not layer.get("mcp_servers")
     assert "CODEX_HOME" not in layer["shell_environment_policy"]["set"]
+    assert profile["filesystem"][str(scope.bwrap)] == profile["filesystem"][str(scope.code_host)] == "read"
+    assert registry not in profile["filesystem"]
+    scope.code_host.write_text("safe owner update to the selected synthetic helper")
+    assert preparation.prepare_codex_review(*args, **kwargs).binding != result.binding
     assert scope.leaf.stat() == leaf_metadata
     assert lab.store.get(lab.run, key) == {"state": "reserved", "binding": reserved}
     assert service.verify_seal(case.access.candidate, case.access.input_seal) == before
@@ -208,3 +235,67 @@ async def test_product_codex_review_plan_refuses_wrong_owner_route_backing_or_io
         preparation.prepare_codex_review(*args, **inputs)
     assert lab.store.get(lab.run, key) == {"state": "reserved", "binding": reserved}
     await require_ordinary_closed(lab, case)
+
+
+@pytest.mark.parametrize("drift", ["absent_bwrap", "alias_host", "linked_host", "privileged_host", "helper_changed",
+                                  "helper_changed_in_projection", "package_tree", "inner_bwrap", "registry",
+                                  "tmp_parent", "registry_symlink"])
+async def test_product_codex_review_rejects_runtime_drift_and_broader_projections(review, monkeypatch, drift):
+    lab, _, case, key, reservation, scope, schema_file, _, inputs = review
+    work = Path(case.access.candidate.source)
+    args = lab.router, case.context, case.schema, work, lab.run, case.operation
+    call = dict(inputs)
+    policy = call["policy"]
+    expected = "protected bundled"
+    if drift == "absent_bwrap":
+        scope.bwrap.unlink()
+    elif drift == "alias_host":
+        other = scope.code_host.rename(scope.code_host.with_suffix(".real"))
+        scope.code_host.symlink_to(other)
+    elif drift == "linked_host":
+        os.link(scope.code_host, scope.code_host.with_suffix(".also"))
+    elif drift == "privileged_host":
+        scope.code_host.chmod(0o4700)
+    elif drift == "helper_changed":
+        compile_local = preparation.compile_local
+
+        def change_during_compile(*args, **kwargs):
+            result = compile_local(*args, **kwargs)
+            scope.bwrap.write_text("different bytes while compiling")
+            return result
+
+        monkeypatch.setattr(preparation, "compile_local", change_during_compile)
+        expected = "runtime changed during preparation"
+    elif drift == "helper_changed_in_projection":
+        projection = lab.runner.prepare_offline_backed_projection
+
+        def change_during_projection(*args, **kwargs):
+            result = projection(*args, **kwargs)
+            scope.code_host.write_text("different bytes while sealing the no-network scaffold")
+            return result
+
+        monkeypatch.setattr(lab.runner, "prepare_offline_backed_projection", change_during_projection)
+        expected = "runtime changed during preparation"
+    elif drift == "package_tree":
+        parent = str(scope.program.parents[1])
+        broad = ProviderMount(source=parent, target=parent, permission="read", purpose="runtime")
+        call["policy"] = policy.model_copy(update={
+            "mounts": [broad if row.target == str(scope.program) else row for row in policy.mounts]})
+        expected = "exact trusted executable projection"
+    else:
+        registry = f"/tmp/codex-bwrap-synthetic-mount-targets-{os.geteuid()}"
+        dest = {"inner_bwrap": "/usr/bin/bwrap", "registry": registry, "tmp_parent": "/tmp",
+                "registry_symlink": registry}[drift]
+        if drift == "registry_symlink":
+            call["policy"] = policy.model_copy(update={"runtime_links": {dest: str(scope.program.parent)}})
+        else:
+            extra = ProviderMount(source=str(schema_file), target=dest, permission="read", purpose="runtime")
+            call["policy"] = policy.model_copy(update={"mounts": [*policy.mounts, extra]})
+        # The fixture's approved backing is itself under /tmp, so the
+        # broader parent is rejected by the existing backing guard first.
+        expected = ("exactly one controlled projection" if drift == "tmp_parent"
+                    else "overlaps a caller-projected input")
+    with pytest.raises(PolicyViolation, match=expected):
+        preparation.prepare_codex_review(*args, **call)
+    assert lab.store.get(lab.run, key) == {"state": "reserved", "binding": reservation}
+    assert not list((lab.store.root / "processes").glob("*.json"))

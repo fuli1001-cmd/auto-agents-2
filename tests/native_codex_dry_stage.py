@@ -1,7 +1,5 @@
 """Prepare synthetic Codex acceptance plans without launching anything."""
 
-import os
-import stat
 import sys
 from pathlib import Path
 
@@ -9,6 +7,11 @@ from native_qualification_fixture import ROOT
 from test_provider_permissions import policy as make_policy
 
 from auto_agents_2.codex_local_status import _approved_executable
+from auto_agents_2.codex_packaged_runtime import (
+    packaged_bwrap as _packaged_bwrap,
+    registry_mount,
+    with_registry_mount,
+)
 from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.native_executable import ExecutableObservation
 from auto_agents_2.native_ordinary_prepare import compile_local
@@ -21,33 +24,13 @@ OBSERVATIONS = ("native_client_authenticates", "terminal_project_read", "termina
                 "terminal_write_denied", "terminal_network_denied", "managed_cleanup")
 
 
-def _offline_command(command, argv, cwd, registry=None):
+def _offline_command(command, argv, cwd, registry=()):
     tail = ['--remount-ro', '/', '--chdir', str(cwd), '--', *argv]
     split = len(command) - len(tail)
     if (split < 1 or command[0] != '/usr/bin/bwrap' or command[split:] != tail
             or {'--unshare-net', '--share-net'}.intersection(command[:split])):
         raise PolicyViolation('Codex offline plan needs the exact system bubblewrap scaffold')
-    temporary = ['--perms', '0700', '--tmpfs', str(registry)] if registry is not None else []
-    return [command[0], '--unshare-net', *command[1:split], *temporary, *tail]
-
-
-def _packaged_bwrap(executable):
-    # Codex searches this location relative to its own projected executable.
-    # Do not expose the package directory, use PATH lookup, or follow aliases.
-    resources = Path(executable.path).parents[1] / 'codex-resources'
-    helper = resources / 'bwrap'
-    try:
-        for path, is_kind in ((resources, stat.S_ISDIR), (helper, stat.S_ISREG)):
-            info = path.lstat()
-            if (not is_kind(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022
-                    or path == helper and (info.st_nlink != 1 or info.st_mode & (stat.S_ISUID | stat.S_ISGID))):
-                raise ValueError
-        observed = ExecutableObservation.read(helper)
-        if observed.path != str(helper) or observed.identity != ExecutableObservation._identity(info):
-            raise ValueError
-        return observed
-    except (OSError, ValueError, PolicyViolation) as exc:
-        raise PolicyViolation('Codex offline plan needs its exact protected bundled bubblewrap') from exc
+    return with_registry_mount([command[0], '--unshare-net', *command[1:]], argv, cwd, registry)
 
 
 async def prepare_codex_offline_runtime(runner, argv, cwd, env, policy, *, controller_state, forbidden=()):
@@ -59,10 +42,10 @@ async def prepare_codex_offline_runtime(runner, argv, cwd, env, policy, *, contr
                        for row in policy.mounts)):
         raise PolicyViolation('Codex offline plan needs an approved read-only invocation with a denied native home')
     helper = _packaged_bwrap(executable)
-    registry = Path('/tmp') / f'codex-bwrap-synthetic-mount-targets-{os.geteuid()}'
+    registry = registry_mount()
     # Never select the older host executable inside the projected PATH, or
     # obscure a declared mount with the private namespace-local registry.
-    protected = (Path('/usr/bin/bwrap'), registry)
+    protected = (Path('/usr/bin/bwrap'), Path(registry[-1]))
     if any(Path(row.target).is_relative_to(path) or path.is_relative_to(row.target)
            for row in policy.mounts for path in protected):
         raise PolicyViolation('Codex offline runtime paths overlap a projected input')
