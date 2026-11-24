@@ -803,7 +803,10 @@ class ProviderRouter:
                 prompt = author_instructions(stage, access.purpose) + "\n<context>\n" + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>"
                 family = "workspace-files-v1"
             else:
-                prompt, family = self.compiler.compile(stage, prompt_context, eff["model"], eff["prompt_profile"])
+                scoped_text = ({"isolated_codex_text": ordinary.context["context_files"][0]}
+                               if material_probe else {})
+                prompt, family = self.compiler.compile(stage, prompt_context, eff["model"], eff["prompt_profile"],
+                                                       **scoped_text)
             if scope is not None and scope.role == "correction":
                 prompt += "\n\n" + CORRECTION
             prompt_file = root / "prompt.txt"

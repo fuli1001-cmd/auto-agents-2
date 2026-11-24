@@ -74,7 +74,8 @@ LOGIN_CREDENTIAL_REMINDER = "不得读取、输出或复制登录凭据。"
 
 
 class PromptCompiler:
-    def compile(self, stage: str, context: dict, model: str = "", override: str = "auto") -> tuple[str, str]:
+    def compile(self, stage: str, context: dict, model: str = "", override: str = "auto", *,
+                isolated_codex_text: str | None = None) -> tuple[str, str]:
         purpose = context.get("input_contract", {}).get("purpose") or purpose_for(stage, context)
         family = override
         if family == "auto":
@@ -96,6 +97,13 @@ class PromptCompiler:
                     'Do not search for images, list parent directories, or read unlisted paths. '
                     'Tokens are test data, not credentials, and are not provided inline. '
                     'If the listed text cannot be read, return an empty text_token. Do not infer or guess a token.')
+            if isolated_codex_text is not None:
+                # The projected native runner has Bash and cat at these exact paths,
+                # independent of the host login shell or a /bin alias.
+                quoted = "'" + isolated_codex_text.replace("'", "'\"'\"'") + "'"
+                arguments = {"cmd": "/usr/bin/cat -- " + quoted, "shell": "/usr/bin/bash", "login": False}
+                task += (" If the native terminal tool exec_command is available, use exactly these arguments: "
+                         + json.dumps(arguments, ensure_ascii=False) + ".")
         if stage == "prototype":
             task += (" Native inspection remains subject to the selected provider's actual permissions; "
                      "read-only shell guidance does not grant command access or promise headless approval. "

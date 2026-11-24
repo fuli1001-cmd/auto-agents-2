@@ -425,7 +425,26 @@ async def test_required_material_uses_one_managed_isolated_read(review,monkeypat
     monkeypatch.setattr(runtime,'_RUNTIME_SHA256',(binding.executable.sha256,
         packaged_bwrap(binding.executable).sha256,packaged_code_mode_host(binding.executable).sha256))
     eff=engine.config.resolve('review','codex',isolated_native=True)
-    monkeypatch.setattr('auto_agents_2.managed_process.spawn_managed',real_spawn_managed)
+    expected_args={'cmd':"/usr/bin/cat -- '"+str(material)+"'",'shell':'/usr/bin/bash','login':False}
+    ordinary_prompt,_=engine.agent.compiler.compile('material_probe',{'context_files':[str(material)]},eff['model'])
+    assert json.dumps(expected_args) not in ordinary_prompt
+    observed=[]
+
+    async def check_prompt(command,cwd,env,state,paths,*,pinned_fds):
+        out=Path(command[command.index('-o')+1])
+        prompt=(out.parent.parent/'prompt.txt').read_text()
+        context=prompt.split('<context>\n',1)[1].split('\n</context>',1)[0]
+        assert json.loads(context)['context_files']==[str(material)]
+        assert 'If the native terminal tool exec_command is available, use exactly these arguments: ' + json.dumps(expected_args) in prompt
+        assert 'image_token must be an empty string' in prompt and 'Do not infer or guess a token' in prompt
+        artifact_root=engine.artifacts.root
+        overlay,= [Path(command[i+1]) for i in range(len(command)-2)
+                   if command[i]=='--ro-bind' and command[i+2]==str(artifact_root)]
+        assert (overlay/material.relative_to(artifact_root)).samefile(material)
+        observed.append(True)
+        return await real_spawn_managed(command,cwd,env,state,paths,pinned_fds=pinned_fds)
+
+    monkeypatch.setattr('auto_agents_2.managed_process.spawn_managed',check_prompt)
     monkeypatch.setattr(engine.agent,'sandbox',SandboxRunner(engine.store.root,binary='/usr/bin/bwrap'))
     key=runtime._material_key(engine.agent,binding,eff,False)
     operation='material-probe/'+key.split('/')[-1]
@@ -443,6 +462,9 @@ async def test_required_material_uses_one_managed_isolated_read(review,monkeypat
             assert lab.store.get(lab.run,key) is None
             with pytest.raises(PolicyViolation,match='occupied'):
                 await runtime.observe_material(*observe_args)
+    assert observed==[True]
+    with pytest.raises(ProviderError,match='material read challenge failed'):
+        capabilities.confirm_read(capabilities.ReadChallengeResult(text_token=marker,image_token='unexpected'),(marker,''))
     claimed=lab.store.get(lab.run,'infra/'+operation+'/codex')
     cleanup=lab.store.get(lab.run,'provider-cleanup/'+claimed['attempt'])
     assert cleanup['outcome']==('success' if answers_correctly else 'error')
