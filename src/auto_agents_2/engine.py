@@ -2803,12 +2803,16 @@ class WorkflowEngine:
 
     async def _develop(self, rid, integration, plan, context):
         cfg = self.config.load()
+        from .codex_ordinary_scope import active as ordinary_codex
+        scoped = ordinary_codex(self.store.root)
         from .delivery_design_reentry import (
             DeliveryDesignReentry,
             authority_read_snapshot,
             current_published_plan_consumer,
         )
         published = current_published_plan_consumer(self, rid)
+        if scoped is not None and published is not None:
+            raise PolicyViolation("Isolated Codex review cannot resume a design-plan task handoff")
         design_owner = DeliveryDesignReentry(self) if published is not None else None
         design_key = published["delivery_design_reentry"] if published is not None else None
         affected = set()
@@ -2831,7 +2835,21 @@ class WorkflowEngine:
                 design_owner.finish_task_batch(rid, design_key)
         from .candidate_preparation_success import entry as preparation_entry
         from .task_plan_continuity import retained_record
-        if design_owner is None:
+        if scoped is not None:
+            # Resume of a single pending reviewer is not permission to complete
+            # a sibling's prepared merge, done update or Git anchor.
+            done = set(self.store.get(rid, "develop/done", []))
+            for task in plan.tasks:
+                saved = self.store.get(rid, "develop/task/" + task.id, {})
+                if not saved.get("candidate"):
+                    continue
+                prefix = "candidate-environment-prerequisite/" + saved["candidate"]["id"]
+                journal = self.store.get(rid, prefix + "/task-integration")
+                if journal is not None and (not isinstance(journal, dict) or journal.get("phase") != "completed"
+                        or task.id not in done or not self.store.get(rid, prefix + "/task-integration-done")
+                        or not self.store.get(rid, prefix + "/task-integration-anchor")):
+                    raise PolicyViolation("Isolated Codex review cannot complete a pending task integration")
+        elif design_owner is None:
             from .candidate_preparation_handoff import finish_anchor as preparation_anchor
             from .candidate_preparation_handoff import integrate as preparation_integrate
             for task in plan.tasks:
@@ -2851,7 +2869,12 @@ class WorkflowEngine:
                 if preparation_entry(self, rid, task, plan, saved, original['context'] if original else context) is not None:
                     continue  # Exact same-authority completed proof; no new review/contract.
             if task.id in self.store.get(rid, "develop/done", []) or retained_record(saved):
-                self.authority.retain_task(rid, task, saved, work=integration)
+                if scoped is not None:
+                    retained_review = saved.get("review", {})
+                    if not retained_review.get("approved") or not self.authority.reusable(rid, retained_review):
+                        raise PolicyViolation("Isolated Codex review cannot re-audit another task")
+                else:
+                    self.authority.retain_task(rid, task, saved, work=integration)
         done = set(self.store.get(rid, "develop/done", []))
         positions = {task.id: index for index, task in enumerate(plan.tasks, 1)}
         safe_event(self.store, rid, "tasks.planned", {"total": len(plan.tasks), "done": len(done)})
@@ -2872,8 +2895,6 @@ class WorkflowEngine:
                 self.store.event(rid, "task.repair_prioritized", repair[1])
             else:
                 batch = ready_batch(plan.tasks, done, cfg.execution.max_parallel_tasks)
-            from .codex_ordinary_scope import active as ordinary_codex
-            scoped = ordinary_codex(self.store.root)
             if scoped is not None:
                 batch = [task for task in batch if task.id == scoped.task]
                 if len(batch) != 1:

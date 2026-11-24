@@ -276,3 +276,34 @@ printf "%s\n" SYNTHETIC_READONLY_LEAF_ONLY
             await runner.stop(proc)
     assert proc.cleanup_confirmed and not proc.record.exists()
     assert not lab.store.get(lab.run,'provider-result/'+case.operation)
+
+
+async def test_review_only_develop_leaves_pending_sibling_integration_untouched(review,monkeypatch):
+    from types import SimpleNamespace
+    from auto_agents_2 import candidate_preparation_handoff as handoff
+    from auto_agents_2 import provider_login_readiness as readiness
+    lab,case,fake,_,_,engine,cfg=existing(review)
+    monkeypatch.setattr(readiness,'_installed_controller_state',lambda: fake.state)
+
+    async def observe(*args,**kwargs):
+        return StartupLoginStatus('codex',LoginState.LOCAL_RECOGNIZED),None
+
+    monkeypatch.setattr(scoped,'configured_startup_report',observe)
+    binding=await scoped.validate_local(engine,cfg,lab.store.run(lab.run),None)
+    key='candidate-environment-prerequisite/synthetic-sibling/task-integration'
+    lab.store.checkpoints(lab.run,{
+      'develop/task/T2':{'candidate':{'id':'synthetic-sibling'},'phase':'accepted'},
+      key:{'phase':'prepared'},
+      key.replace('task-integration','task-review-input'):{'context':{}}})
+    def forbidden(*args,**kwargs):
+        pytest.fail('Pending sibling reached Git mutation or authority re-audit')
+    monkeypatch.setattr(handoff,'integrate',forbidden)
+    monkeypatch.setattr(handoff,'finish_anchor',forbidden)
+    monkeypatch.setattr(engine.authority,'retain_task',forbidden)
+    with scoped.ordinary_codex_scope(binding):
+        with pytest.raises(PolicyViolation,match='pending task integration'):
+            await engine._develop(lab.run,lab.project,SimpleNamespace(tasks=[
+                SimpleNamespace(id='T1'),SimpleNamespace(id='T2')]),{})
+    assert lab.store.get(lab.run,key)=={'phase':'prepared'}
+    assert lab.store.get(lab.run,'develop/done') is None
+    assert lab.store.get(lab.run,'invocation/'+case.operation) is None
