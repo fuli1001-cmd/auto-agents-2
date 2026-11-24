@@ -1378,6 +1378,17 @@ class WorkflowEngine:
             self.authority.record(rid, result, context, logical_operation or key)
             return result
         native = isinstance(self.agent, ProviderRouter)
+        if native:
+            ordinary = self._retained_ordinary_completion(stage, context, schema, workspace, rid, key,
+                                                         workspace_access, source_before, saved)
+            if ordinary is not None:
+                cfg, execution, identity, response, raw = ordinary
+                result = self._validate_stage_response(response, stage, context, rid)
+                if raw:
+                    return self._record_invocation(rid, key, stage, context, schema, result, workspace, source_before,
+                        identity, cfg, execution, workspace_access, logical_operation, logical_context, None)
+                self.authority.record(rid, result, context, logical_operation or key)
+                return result
         protocol = saved.get("execution_protocol")
         legacy_provider_receipt = native and bool(saved) and protocol is None
         if native and protocol not in (None, ORDINARY_EXECUTION_PROTOCOL):
@@ -1536,6 +1547,84 @@ class WorkflowEngine:
                                        invocation_config,execution,workspace_access,logical_operation,logical_context,
                                        logical_key if logical else None)
 
+    def _retained_ordinary_completion(self, stage, context, schema, workspace, rid, key, access, source, saved):
+        """Recover a committed ordinary result without looking up today's native runtime."""
+        from .models import strict_schema
+        from .provider_cleanup import require as require_cleanup
+
+        raw = "ordinary_transport" in saved
+        receipt = saved if raw else saved.get("provider_receipt")
+        has_receipt = isinstance(receipt, dict) and "ordinary_transport" in receipt
+        result_key = "provider-result/" + key
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            get = lambda name: self.store.checkpoint_get_db(db, rid, name)
+            published = get(result_key)
+            cfg = self.config.load()
+            if not (has_receipt or isinstance(published, dict) and "ordinary_transport" in published):
+                if any(isinstance(prior := get("infra/" + key + "/" + provider), dict)
+                       and prior.get("kind") == "ordinary_shared_provider" for provider in cfg.providers):
+                    raise StateConflict("Retained ordinary provider claim has no exact committed result; no redispatch")
+                return None
+            provider = saved.get("provider") if raw else saved.get("execution_provider")
+            selection = cfg.providers.get(provider) if isinstance(provider, str) else None
+            transport = receipt.get("ordinary_transport") if has_receipt else None
+            if (not isinstance(transport, dict) or set(transport) != {
+                    "version", "kind", "selection", "owner", "request", "schema", "access", "source_seal",
+                    "logical_attempt", "engine_identity"} or type(transport["version"]) is not int
+                    or transport["version"] != 1 or any(
+                    type(value) is not str or not value for name, value in transport.items() if name != "version")
+                    or not selection or provider != cfg.active_provider or transport["kind"] != selection.kind
+                    or not isinstance(published, dict) or published.get("ordinary_transport") != transport
+                    or get("invocation/" + key) != saved or access is None or access.candidate is None
+                    or access.candidate.run != rid or access.candidate.source != str(workspace) or access.input_seal is None
+                    or not raw and (saved.get("execution_protocol") != ORDINARY_EXECUTION_PROTOCOL
+                        or receipt.get("version") != 1 or saved.get("recovered_from"))):
+                raise StateConflict("Retained ordinary provider completion is incomplete or no longer owns this operation")
+            writing = access.mode == "candidate_write"
+            access_hash, schema_wire = digest(access.model_dump()), strict_schema(schema)
+            execution = digest([ORDINARY_EXECUTION_PROTOCOL, stage, transport["selection"]])
+            identity = invocation_identity(stage, context, schema, workspace, cfg, source, execution)
+            transport_identity = invocation_identity(stage, context, schema, workspace, cfg, source,
+                digest(["ordinary-shared-transport-v1", provider, transport["selection"]]))
+            if (transport["request"] != digest([context, schema_wire]) or transport["schema"] != digest(schema_wire)
+                    or transport["access"] != access_hash or transport["source_seal"] != digest(access.input_seal)
+                    or transport["engine_identity"] != identity or receipt.get("identity") != transport_identity
+                    or saved.get("workspace_access") != access_hash or not raw and saved.get("identity") != identity
+                    or not raw and not writing and saved.get("candidate_seal") != access.candidate.seal
+                    or any(type(receipt.get(field)) is not str or not receipt[field]
+                           for field in ("attempt", "cleanup_record"))
+                    or published.get("attempt") != receipt["attempt"] or not saved.get("artifact")
+                    or published.get("artifact") != saved["artifact"] or receipt.get("artifact") != saved["artifact"]):
+                raise StateConflict("Retained ordinary provider completion differs from the exact request, source, or artifact")
+            attempt, supervisor = receipt["attempt"], receipt["cleanup_record"]
+            claim = get("infra/" + key + "/" + provider)
+            expected_claim = {"version": 1, "kind": "ordinary_shared_provider", "status": "completed", "pending": False,
+                "run": rid, "stage": stage, "operation": key, "provider": provider,
+                "role": "author" if writing else "read_only", "attempt": attempt,
+                "logical_attempt": transport["logical_attempt"], "owner": transport["owner"],
+                "process_record": supervisor}
+            if not isinstance(claim, dict) or any(
+                    claim.get(field) != value for field, value in expected_claim.items()):
+                raise StateConflict("Retained ordinary provider completion lost its completed managed claim")
+            cleanup = require_cleanup(self.store, rid, {"attempt": attempt, "operation": key, "stage": stage,
+                "provider": provider, "config_hash": transport["selection"]}, db=db)
+            if (cleanup["outcome"] != "success" or cleanup["supervisor"] != supervisor
+                    or cleanup["input_identity"] != transport_identity
+                    or writing and get("candidate-cleanup/" + transport["logical_attempt"]) != {
+                        "version": 1, "attempt": transport["logical_attempt"], "transport_attempt": attempt,
+                        "status": "cleaned", "supervisor": supervisor, "lease": access.lease, "outcome": "success"}):
+                raise StateConflict("Retained ordinary provider completion lost its exact managed cleanup")
+            try:
+                response = self.artifacts.json(saved["artifact"])
+                if response != saved.get("result"):
+                    raise ValueError
+                result = schema.model_validate(response)
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                raise StateConflict("Retained ordinary provider completion artifact or schema changed") from exc
+        self.sandbox.confirm_record(supervisor)
+        return cfg, execution, identity, result, raw
+
     def _record_invocation(self,rid,key,stage,context,schema,result,workspace,source_before,identity,
                            invocation_config,execution,workspace_access,logical_operation,logical_context,logical_key):
         invocation_key = "invocation/" + key
@@ -1567,7 +1656,9 @@ class WorkflowEngine:
                 record["provider_receipt"] = {"version": 1, **{
                     field: completion[field] for field in ("attempt", "identity", "artifact", "cleanup_record")},
                     **({"incident_launch": completion["incident_launch"]} if "incident_launch" in completion else {}),
-                    **({"review_inputs_hash": completion["review_inputs_hash"]} if "review_inputs_hash" in completion else {})}
+                    **({"review_inputs_hash": completion["review_inputs_hash"]} if "review_inputs_hash" in completion else {}),
+                    **({"ordinary_transport": completion["ordinary_transport"]}
+                       if "ordinary_transport" in completion else {})}
         updates = {invocation_key: record}
         if logical_operation and logical_operation != key:
             updates["invocation/" + logical_operation] = {**record, "recovered_from": key,

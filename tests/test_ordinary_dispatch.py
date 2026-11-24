@@ -125,6 +125,15 @@ async def test_normal_router_uses_real_supervision_and_atomic_native_completion(
         assert inv["ordinary_transport"]["selection"] == cleanup["config_hash"]
         assert inv["cleanup_record"] == cleanup["supervisor"] and cleanup["outcome"] == "success"
         assert store.get(run, "candidate-cleanup/" + claim["logical_attempt"])["status"] == "cleaned"
+        # Simulate a controller crash after actual managed publication but before
+        # its Engine normalization. The provider was this fixture's inert child.
+        monkeypatch.setattr(engine.agent, "effective", legacy_forbidden)
+        monkeypatch.setattr(engine.agent, "invoke", legacy_forbidden)
+        recovered = await engine._invoke_once(request["stage"], request["context"], request["schema"],
+            request["workspace"], run, operation, workspace_access=request["access"], _persisted_only=True)
+        assert recovered == expected
+        normalized = store.get(run, "invocation/" + operation)
+        assert normalized["provider_receipt"]["ordinary_transport"] == inv["ordinary_transport"]
     else:
         assert claim["pending"] is True and inv is None and result_record is None
         assert cleanup["outcome"] == "error"
