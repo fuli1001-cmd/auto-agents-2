@@ -192,26 +192,28 @@ async def test_frozen_startup_ref_handoff_preserves_concurrent_postimages(tmp_pa
         assert ref_oid(workflow.project, pending["ref_intent"]["ref"]) == third
 
 
-async def test_completed_startup_does_not_release_native_dispatch_gate(tmp_path, monkeypatch):
-    from auto_agents_2.faults import StateConflict
+async def test_completed_skill_startup_is_not_an_ordinary_dispatch_ticket(tmp_path, monkeypatch):
+    from auto_agents_2.provider_admission import SharedProviderUnqualified
     from auto_agents_2.providers import ProviderRouter
     workflow = project_with_skills(tmp_path, "untracked")
+
     async def stop(*args, **kwargs):
         raise asyncio.CancelledError("stop before first author")
-    with monkeypatch.context() as patch:
-        patch.setattr(workflow.authoring, "generate", stop)
-        with pytest.raises(asyncio.CancelledError):
-            await workflow.start(requirements_text="Add two numbers")
+
+    monkeypatch.setattr(workflow.authoring, "generate", stop)
+    with pytest.raises(asyncio.CancelledError):
+        await workflow.start(requirements_text="Add two numbers")
     run = workflow.store.current()["id"]
     router = ProviderRouter(workflow.config, workflow.store, workflow.sandbox)
+
     async def forbidden(*args, **kwargs):
-        pytest.fail("startup content admission reached native transport")
-    monkeypatch.setattr(router, "_call", forbidden)
-    workflow.agent = router
-    with pytest.raises(StateConflict, match="normal_native_policy_dispatch_unqualified"):
-        await workflow._execute(run)
+        pytest.fail("startup content admission reached native material preparation")
+
+    monkeypatch.setattr(router, "_call_with_materials", forbidden)
+    with pytest.raises(SharedProviderUnqualified, match="exact shared ticket"):
+        await router._call({}, "clarify", {}, None, workflow.project, run, "fixture/no-ticket", True)
     assert workflow.store.get(run, "skills/startup")["phase"] == "completed"
     with workflow.store.connect() as db:
-        assert not workflow.store.checkpoint_rows_db(db, run, prefix="candidate-dispatch/")
-        assert workflow.store.checkpoint_rows_db(db, run, prefix="skills/dispatch-blocked/")
+        for prefix in ("candidate-dispatch/", "infra/", "materials/"):
+            assert not workflow.store.checkpoint_rows_db(db, run, prefix=prefix)
     assert not list((workflow.store.root / "processes").glob("*.json"))

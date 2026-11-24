@@ -1,4 +1,4 @@
-"""Closed-route integration with inert offline native-shaped streams only."""
+"""Production-route integration with inert offline native-shaped streams only."""
 import json
 import os
 import shutil
@@ -42,16 +42,34 @@ else:
 """
 
 
+_WORKFLOW_RESPONSE = r"""
+import json, pathlib, sys
+from authority_review_fixtures import authority_review
+from auto_agents_2.models import IntakeMetadata
+workspace = pathlib.Path(argv[argv.index("--chdir") + 1])
+prompt = sys.stdin.read()
+if "-C" not in provider:
+    prompt = json.loads(prompt)["message"]["content"]
+context = json.loads(prompt.split("<context>\n", 1)[1].split("\n</context>", 1)[0])
+if "workspace_authoring" in context:
+    path, = context["workspace_authoring"]["allowed_paths"]
+    doc = workspace / path
+    doc.parent.mkdir(parents=True, exist_ok=True)
+    doc.write_text("# Disposable local fixture requirement\n")
+    result = IntakeMetadata(summary="Fixture requirements", requirements=[{"id":"R1",
+        "description":"Preserve the committed README", "acceptance":["The fixture README remains present"]}],
+        coverage=[{"requirement_id":"R1", "status":"changed", "rationale":"Fixture deliberately needs a new document"}],
+        ui_changes=False).model_dump(mode="json")
+else:
+    assert context["controller_review_basis"]["scope"] == "coverage_review"
+    result = authority_review(context).model_dump(mode="json")
+sys.argv[2] = json.dumps(result)
+"""
+
+
 def call(router, req):
     return router.invoke(req["stage"], req["context"], req["schema"], req["workspace"],
                          req["run"], req["operation"], req["fresh"], access=req["access"])
-
-
-def mock_runtime_qualification(monkeypatch):
-    # Neither override exists in production. No caller-provided capability is
-    # consumed and the installed provider binary will never be executed.
-    monkeypatch.setattr("auto_agents_2.providers.require_shared_runtime", lambda *_, **__: None)
-    monkeypatch.setattr(launch, "require_shared_runtime", lambda *_, **__: None)
 
 
 def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
@@ -84,6 +102,10 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
         "schema_arg = '--output-schema' if provider[1] == 'exec' else '--json-schema'\n"
         "output = pathlib.Path(provider[provider.index(schema_arg)+1]).parent / 'out/result.json'\n"
         f"sys.argv = [sys.argv[0], {kind!r}, {response!r}, str(output), {case!r}, {_FIXTURE_SESSION!r}]\n"
+        + ((f"sys.path[:0] = {[str(Path(__file__).parent), str(Path(__file__).parents[1] / 'src')]!r}\n"
+             "sys.excepthook = lambda t, v, tb: (pathlib.Path("
+             + repr(str(engine.project.parent / "inert-driver-error")) + ").write_text(str(v)), "
+             "sys.__excepthook__(t, v, tb))\n" + _WORKFLOW_RESPONSE) if case == "workflow" else "")
         + _INERT_PROCESS
     )
     substitute.write_text(script)
@@ -97,7 +119,6 @@ async def test_normal_router_uses_real_supervision_and_atomic_native_completion(
     store, run, operation = engine.store, request["run"], request["operation"]
     kind = engine.config.load().providers[alias].kind
     expected = IntakeMetadata(summary="inert fixture proposal")
-    mock_runtime_qualification(monkeypatch)
 
     def legacy_forbidden(*args, **kw):
         pytest.fail("ordinary transport touched a legacy native input, overlay, or fallback")
@@ -169,14 +190,35 @@ async def test_normal_router_uses_real_supervision_and_atomic_native_completion(
         assert cleanup["outcome"] == "error"
 
 
-async def test_built_in_projection_does_not_enable_production_managed_launch(writer, monkeypatch):
+@pytest.mark.parametrize("damage", ["missing", "other-ticket", "changed-command"])
+async def test_router_refuses_missing_or_changed_ticket_before_material_or_legacy(writer, monkeypatch, damage):
+    from dataclasses import replace
+    from auto_agents_2.providers import _workspace_access
+
     engine, request, alias = writer
-    kind = engine.config.load().providers[alias].kind
-    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="success")
-    monkeypatch.setattr("auto_agents_2.providers.require_shared_runtime", lambda *_, **__: None)
-    with launch.controller_lock(engine.store.root):
-        with pytest.raises(SharedProviderUnqualified, match="no trusted shared provider runtime"):
-            await call(engine.agent, request)
+    router = engine.agent
+    args = [request[key] for key in ("stage", "context", "schema", "workspace", "run", "operation", "fresh")]
+    selected = router.effective(request["stage"], alias)
+    ticket = router.ordinary_ticket(*args, request["access"])
+    if damage == "missing":
+        ticket = None
+    elif damage == "other-ticket":
+        ticket = replace(ticket, selection="other")
+    else:
+        selected = {**selected, "args": ["--dangerously-bypass-approvals-and-sandbox"]}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid provider authority reached material, legacy transport or native inputs")
+
+    monkeypatch.setattr(router, "_call_with_materials", forbidden)
+    monkeypatch.setattr(router, "_ensure_material_read", forbidden)
+    monkeypatch.setattr(router, "_native_inputs", forbidden)
+    token = _workspace_access.set((request["operation"], request["access"]))
+    try:
+        with launch.controller_lock(engine.store.root), pytest.raises(SharedProviderUnqualified):
+            await router._call(selected, *args, shared=ticket)
+    finally:
+        _workspace_access.reset(token)
     assert engine.store.get(request["run"], "infra/" + request["operation"] + "/" + alias) is None
 
 
@@ -235,7 +277,6 @@ async def test_readonly_branch_requires_original_review_authority(product, monke
                                                 "metadata": metadata, "phase": "sealed"})
     access = WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal)
     work, stage, operation = Path(ref.source), "coverage_review", "coverage-review/0"
-    mock_runtime_qualification(monkeypatch)
     data = candidates.record(ref)
     with (launch.controller_lock(store.root), coverage_source(store, ref, operation),
           source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"])):
@@ -273,3 +314,82 @@ async def test_readonly_branch_requires_original_review_authority(product, monke
         assert claim["status"] == "completed" and inv["workspace_access"] == digest(access.model_dump())
     else:
         assert claim["pending"] is True and inv is None
+
+
+@pytest.mark.parametrize("kind", ["codex", "antigravity"])
+async def test_new_workflow_reaches_managed_author_and_independent_review_in_order(tmp_path, monkeypatch, kind):
+    import asyncio
+
+    from auto_agents_2.config import ConfigStore
+    from auto_agents_2.engine import WorkflowEngine
+    from auto_agents_2.workspace import WorkspaceManager, git
+
+    project = tmp_path / "disposable-project"
+    project.mkdir()
+    (project / "README.md").write_text("Baseline owned local fixture.")
+    config = ConfigStore(project)
+    config.initialize()
+    WorkspaceManager(project).initialize()
+    git(project, "add", "README.md")
+    git(project, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-m", "offline baseline")
+    live = WorkflowEngine(project)
+    baseline = git(project, "rev-parse", "HEAD")
+    before = (project / "README.md").read_bytes()
+    store = live.store
+    fixture_runtime(live, kind, kind, monkeypatch, response="{}", case="workflow")
+
+    async def synthetic_preflight(*args, **kwargs):
+        return {"version": 1, "ok": True, "checks": {}, "fixture": True}
+
+    async def no_storage_change(*args, **kwargs):
+        pass
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("ordinary startup or dispatch entered a legacy native path")
+
+    async def fail_on_prerequisite(run, error):
+        failure = project.parent / "inert-driver-error"
+        pytest.fail(f"Offline workflow hit an unexpected prerequisite: {error}; "
+                    + (failure.read_text() if failure.exists() else "no inert driver error"))
+
+    async def no_recovery_question(*args, **kwargs):
+        pytest.fail("Offline workflow unexpectedly asked for recovery")
+
+    monkeypatch.setattr(live, "_ask", no_recovery_question)
+    monkeypatch.setattr(live, "_wait_prerequisite", fail_on_prerequisite)
+    monkeypatch.setattr(live.toolchain, "check", synthetic_preflight)
+    monkeypatch.setattr(live, "_storage_boundary", no_storage_change)
+    for name in ("_legacy_effective", "_session_overlay", "_ensure_material_read"):
+        monkeypatch.setattr(live.agent, name, forbidden)
+    monkeypatch.setattr("auto_agents_2.transports.native_input_bytes", forbidden)
+    _retain = live.authoring.candidates.retain_gate
+    observed = []
+
+    def before_coverage_acceptance(ref, key, evidence, **kwargs):
+        if key != "coverage_review":
+            return _retain(ref, key, evidence, **kwargs)
+        run = ref.run
+        rows = ("clarify/workspace/1", "coverage-review/0")
+        for operation, role in zip(rows, ("author", "read_only")):
+            inv = store.get(run, "invocation/" + operation)
+            result = store.get(run, "provider-result/" + operation)
+            claim = store.get(run, "infra/" + operation + "/" + kind)
+            cleanup = store.get(run, "provider-cleanup/" + claim["attempt"])
+            assert inv["provider_receipt"]["ordinary_transport"] == result["ordinary_transport"]
+            assert claim["role"] == role and not claim["pending"] and claim["status"] == "completed"
+            assert cleanup["outcome"] == "success" and not Path(cleanup["supervisor"]).exists()
+            observed.append(operation)
+        assert kwargs["passed"] is True
+        assert store.get(run, "clarify") is None
+        raise asyncio.CancelledError("Offline fixture: stop before coverage acceptance")
+
+    monkeypatch.setattr(live.authoring.candidates, "retain_gate", before_coverage_acceptance)
+    with pytest.raises(asyncio.CancelledError, match="stop before coverage acceptance"):
+        await asyncio.wait_for(live.start(
+            requirements_text="Preserve the committed README in the disposable sample.", provider=kind), timeout=45)
+    assert observed == ["clarify/workspace/1", "coverage-review/0"]
+    run = store.current()
+    assert run["status"] == "PAUSED"
+    assert store.get(run["id"], "clarify") is None and store.get(run["id"], "provider_research") is None
+    assert git(project, "rev-parse", "HEAD") == baseline and (project / "README.md").read_bytes() == before

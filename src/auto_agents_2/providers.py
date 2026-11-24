@@ -23,7 +23,7 @@ from .models import Usage, strict_schema
 from .output_limit_recovery import CALL, CORRECTION, Incident, current_call
 from .progress import capture_output
 from .prompt_rules import is_review
-from .provider_admission import SharedProviderUnqualified, require_shared_runtime, select_provider
+from .provider_admission import SharedProviderUnqualified, require_supported_ordinary_selection, select_provider
 from .ordinary_provider_ticket import OrdinaryTicket
 from .prompts import PROMPT_VERSION, PromptCompiler
 from .provider_failure import (
@@ -296,52 +296,18 @@ class ProviderRouter:
 
     def _require_skill_dispatch(self, stage, run_id, operation, access, *, request=None):
         self._reject_retired_scope(run_id)
+        if CALL.get() is not None or Incident(self.store, run_id).active():
+            raise SharedProviderUnqualified("Ordinary dispatch cannot replace the retained native incident owner")
+        if request is None:
+            raise SharedProviderUnqualified("Ordinary dispatch needs its exact current controller action")
         cfg = self.config.load()
         cfg.require_current_provider_settings()
-        selected = select_provider(cfg)
-        role = {"candidate_write": "author", "read_only": "read_only"}.get(
-            getattr(access, "mode", None), "ordinary")
-        try:
-            require_shared_runtime(selected, role=role, stage=stage)
-        except SharedProviderUnqualified as exc:
-            blocked = exc  # Preserve the existing exact blocked observation, below.
-        else:
-            if CALL.get() is not None or Incident(self.store, run_id).active():
-                raise StateConflict("Ordinary dispatch cannot replace the retained native incident owner")
-            if request is None:
-                raise StateConflict("Ordinary dispatch needs its exact current controller action")
-            context, schema, workspace, fresh = request
-            return self.ordinary_ticket(stage, context, schema, workspace, run_id, operation, fresh, access)
-        if self.store.get(run_id, "skills/policy") is not None:
-            # A local kernel projection is not native admission. Until normal
-            # transport preparation can produce and consume its qualified v2
-            # invocation, do not fall through to the legacy sandbox.spawn path.
-            # This occurs before native dispatch/retry reservations; retained
-            # results are consumed by their existing controller journal owners.
-            from .skill_policy import SkillPolicyService
-            policy_ref = self.store.get(run_id, "skills/policy")
-            policy = SkillPolicyService(self.store).require_policy(run_id, policy_ref)
-            key = "skills/dispatch-blocked/" + digest([stage, operation, policy_ref,
-                access.model_dump() if access else None])
-            owner = None
-            if request is not None:
-                from .errors import AA2Error
-                from .native_ordinary_owner import ordinary_owner
-
-                context, schema, workspace, fresh = request
-                try:
-                    owner = ordinary_owner(self, stage, context, schema, workspace, run_id,
-                                           operation, fresh, access, policy_ref)
-                except (AA2Error, AttributeError, KeyError, OSError, TypeError, ValueError):
-                    # A normal-looking purpose without its exact existing owner
-                    # cannot qualify. Never surface native inputs in diagnostics.
-                    pass
-            if self.store.get(run_id, key) is None:
-                self.store.checkpoint(run_id, key, {"version": 1, "stage": stage, "operation": operation,
-                    **({"ordinary_owner": owner} if owner else {}),
-                    "policy": policy_ref, "qualification": policy.qualification,
-                    "status": "not_dispatched", "reason": "normal_native_policy_dispatch_unqualified"})
-        raise blocked
+        require_supported_ordinary_selection(select_provider(cfg))
+        context, schema, workspace, fresh = request
+        ticket = self.ordinary_ticket(stage, context, schema, workspace, run_id, operation, fresh, access)
+        if type(ticket) is not OrdinaryTicket:
+            raise SharedProviderUnqualified("Ordinary dispatch needs its exact current controller ticket")
+        return ticket
 
     async def _invoke_access(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
         from .candidate_environment_failure import provider_read_binding
@@ -669,28 +635,30 @@ class ProviderRouter:
         raise failure
 
     async def _call(self, eff, stage, context, schema, workspace, run_id, operation, fresh, *, shared=None):
-        # Material-probe and other direct calls must not reopen the old
-        # transport while the shared ordinary adapters are unqualified.
+        # Direct, specialized and historical calls must not enter materials
+        # preparation, native account helpers or the old transport.
         self._reject_retired_scope(run_id)
-        cfg = self.config.load()
-        cfg.require_current_provider_settings()
-        selected = select_provider(cfg, eff["provider"])
         token = _workspace_access.get()
         access = token[1] if token and token[0] == operation else None
         role = {"candidate_write": "author", "read_only": "read_only"}.get(
-            getattr(access, "mode", None), "ordinary")
-        require_shared_runtime(selected, role=role, stage=stage)
+            getattr(access, "mode", None))
         if (type(shared) is not OrdinaryTicket or shared.selection != eff.get("fingerprint")
-                or shared.provider != selected.name or shared.kind != selected.kind or shared.role != role
+                or shared.provider != eff.get("provider") or shared.kind != eff.get("kind") or shared.role != role
                 or CALL.get() is not None or Incident(self.store, run_id).active()):
-            raise SharedProviderUnqualified("Ordinary provider dispatch requires its exact qualified shared ticket")
+            raise SharedProviderUnqualified("Ordinary provider dispatch requires its exact shared ticket")
+        cfg = self.config.load()
+        cfg.require_current_provider_settings()
+        selected = select_provider(cfg)
+        require_supported_ordinary_selection(selected)
+        if eff != self.config.resolve_ordinary(stage, config=cfg):
+            raise SharedProviderUnqualified("Ordinary provider dispatch selection changed")
         shared.require(self, stage, context, schema, workspace, run_id, operation, fresh, access)
         scope = current_call(self.store, run_id, stage, operation)
         previous = self.store.get(run_id, f"provider-result/{operation}")
         try:
             with ArtifactStore(self.store.root).reading(context, run_id):
                 result = await self._call_with_materials(eff, stage, context, schema, workspace, run_id, operation, fresh,
-                                                        **({"shared": shared} if shared is not None else {}))
+                                                        shared=shared)
             if scope is not None:
                 scope.complete(result)
             return result
@@ -709,6 +677,8 @@ class ProviderRouter:
 
     async def _call_with_materials(self, eff, stage, context, schema, workspace, run_id, operation, fresh, *, shared=None):
         self._reject_retired_scope(run_id)
+        if type(shared) is not OrdinaryTicket or CALL.get() is not None or Incident(self.store, run_id).active():
+            raise SharedProviderUnqualified("Ordinary materials require their exact shared ticket")
         access = _writer_access(operation)
         failed_writer = False
         if access:

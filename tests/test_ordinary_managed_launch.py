@@ -13,7 +13,6 @@ from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.managed_process import spawn_managed
 from auto_agents_2.models import IntakeMetadata, ReviewResult
 from auto_agents_2.ordinary_provider_ticket import coverage_source
-from auto_agents_2.provider_admission import SharedProviderUnqualified
 from auto_agents_2.store import Store
 from auto_agents_2.util import digest
 
@@ -69,22 +68,10 @@ def slot(request, alias):
     return "infra/" + request["operation"] + "/" + alias
 
 
-async def test_product_gate_remains_closed_even_with_valid_owned_quote(writer, monkeypatch):
-    engine, request, alias = writer
-    forbid_spawn(monkeypatch)
-    with launch.controller_lock(engine.store.root):
-        quote, values = prepared(engine, request)
-        with pytest.raises(SharedProviderUnqualified):
-            await spawn_managed(*values, _ordinary_launch=quote)
-    assert engine.store.get(request["run"], slot(request, alias)) is None
-    assert list((engine.store.root / "processes").glob("*.json")) == []
-
-
 async def test_durable_unique_claim_precedes_actual_subprocess_boundary(writer, monkeypatch):
     engine, request, alias = writer
     key, run = slot(request, alias), request["run"]
     seen = []
-    monkeypatch.setattr(launch, "require_shared_runtime", lambda *a, **kwargs: None)
     monkeypatch.setattr(launch, "_require_projection", lambda *a: None)  # isolated transaction fixture
 
     async def creation_refused(*argv, **kwargs):
@@ -121,10 +108,9 @@ async def test_durable_unique_claim_precedes_actual_subprocess_boundary(writer, 
     assert list((engine.store.root / "processes").glob("*.json")) == []
 
 
-async def test_qualification_without_compiled_native_binding_does_not_authorize_spawn(writer, monkeypatch):
+async def test_ticket_without_compiled_native_binding_does_not_authorize_spawn(writer, monkeypatch):
     engine, request, alias = writer
     forbid_spawn(monkeypatch)
-    monkeypatch.setattr(launch, "require_shared_runtime", lambda *a, **kwargs: None)
     with launch.controller_lock(engine.store.root):
         quote, values = prepared(engine, request)
         with pytest.raises(PolicyViolation, match="trusted built-in native projection"):
@@ -135,7 +121,6 @@ async def test_qualification_without_compiled_native_binding_does_not_authorize_
 async def test_changed_inputs_writer_reservation_and_reacquired_lock_refuse_before_spawn(writer, monkeypatch):
     engine, request, alias = writer
     forbid_spawn(monkeypatch)
-    monkeypatch.setattr(launch, "require_shared_runtime", lambda *a, **kwargs: None)
     monkeypatch.setattr(launch, "_require_projection", lambda *a: None)  # isolated transaction fixture
     with launch.controller_lock(engine.store.root):
         quote, values = prepared(engine, request)
@@ -159,7 +144,6 @@ async def test_changed_inputs_writer_reservation_and_reacquired_lock_refuse_befo
 async def test_atomic_claim_checks_ownership_after_revalidation(writer, monkeypatch, mutation):
     engine, request, alias = writer
     forbid_spawn(monkeypatch)
-    monkeypatch.setattr(launch, "require_shared_runtime", lambda *a, **kwargs: None)
     monkeypatch.setattr(launch, "_require_projection", lambda *a: None)  # isolated transaction fixture
     reserve = launch.reserve_owned_attempt
 
@@ -190,7 +174,6 @@ async def test_atomic_claim_checks_ownership_after_revalidation(writer, monkeypa
 async def test_atomic_claim_refuses_review_after_basis_changes(product, monkeypatch):
     engine, source, alias, _, _ = product
     forbid_spawn(monkeypatch)
-    monkeypatch.setattr(launch, "require_shared_runtime", lambda *a, **kwargs: None)
     monkeypatch.setattr(launch, "_require_projection", lambda *a: None)  # isolated transaction fixture
     candidates, store, run = engine.authoring.candidates, engine.store, source.run
     spec = make_spec(source)

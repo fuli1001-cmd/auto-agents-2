@@ -132,10 +132,6 @@ async def test_new_explicit_start_validates_selection_before_mutation(ordinary, 
     body["providers"][name]["extra_args"] = args
     write_json(engine.config.path, body)
     before = engine.config.path.read_bytes()
-    # Only substitute the as-yet-unqualified admission boundary. The actual
-    # startup must reach its own resolver and stop before changing state.
-    monkeypatch.setattr("auto_agents_2.engine.require_shared_runtime", lambda *_, **__: None)
-
     def forbidden(*args, **kwargs):
         pytest.fail("invalid selection reached project migration, mutation or provider spawn")
 

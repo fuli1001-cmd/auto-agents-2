@@ -1,4 +1,4 @@
-"""Normal router must not bypass unfinished native admission via legacy launch."""
+"""Skill projection cannot grant a missing owner or reopen old native launch."""
 from pathlib import Path
 
 import pytest
@@ -19,7 +19,7 @@ source = source_fixture
 
 
 @pytest.mark.parametrize("role", ["author", "review", "diagnosis"])
-async def test_normal_router_blocks_unqualified_policy_before_dispatch_or_budget_change(source, monkeypatch, role):
+async def test_normal_router_blocks_unowned_skill_policy_before_dispatch_or_budget_change(source, monkeypatch, role):
     service, spec, policy = candidate(source)
     ref = service.create(spec, source.base)
     if role == "author":
@@ -38,7 +38,7 @@ async def test_normal_router_blocks_unqualified_policy_before_dispatch_or_budget
     monkeypatch.setattr(router, "_call", forbidden)
     original = service.record(ref)
     for _ in range(2):
-        with pytest.raises(AA2Error, match="normal_native_policy_dispatch_unqualified"):
+        with pytest.raises(AA2Error, match="exact fresh candidate action"):
             await router.invoke(stage, {}, schema, Path(ref.source), ref.run, operation, access=access)
     assert service.record(ref) == original
     assert source.store.get(ref.run, "skills/policy") == policy
@@ -46,8 +46,7 @@ async def test_normal_router_blocks_unqualified_policy_before_dispatch_or_budget
     with source.store.connect() as db:
         assert not source.store.checkpoint_rows_db(db, ref.run, prefix="provider/")
         assert not source.store.checkpoint_rows_db(db, ref.run, prefix="candidate-dispatch/")
-        rows = source.store.checkpoint_rows_db(db, ref.run, prefix="skills/dispatch-blocked/")
-    assert len(rows) == 1 and rows[0][1]["status"] == "not_dispatched"
+        assert not source.store.checkpoint_rows_db(db, ref.run, prefix="infra/")
     assert not list((source.store.root / "processes").glob("*.json"))
 
 
@@ -68,7 +67,7 @@ async def test_unqualified_metadata_correction_does_not_inspect_original_native_
             monkeypatch.setattr(target, method, forbidden)
     before = service.record(ref)
     operation = spec.operation + "/metadata-recovery"
-    with pytest.raises(SharedProviderUnqualified, match="codex read_only"):
+    with pytest.raises(SharedProviderUnqualified, match="exact current controller action"):
         await router.invoke("implement", {}, ImplementationMetadata, Path(ref.source), ref.run, operation,
                             fresh=True, access=access)
     assert service.record(ref) == before
@@ -127,11 +126,12 @@ def test_agy_cannot_move_native_constraints_out_of_reach_through_skill_alias(sou
 
 @pytest.mark.parametrize("kind", ["codex", "antigravity"])
 @pytest.mark.parametrize("role", ["author", "read_only"])
-async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(source, monkeypatch, kind, role):
+async def test_detached_legacy_compiler_is_bound_to_exact_historical_task_owner(source, monkeypatch, kind, role):
     from test_candidate_workspace import sealed
 
     from auto_agents_2.authoring import AuthoringService
     from auto_agents_2.review_evidence import ReviewEvidence
+    from auto_agents_2.native_ordinary_owner import ordinary_owner
     from auto_agents_2.util import write_json
 
     source.bindings = {"codex": {"kind": "codex", "status": "unqualified"},
@@ -153,30 +153,33 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
     store.checkpoints(rid, {spec.operation: saved, "task_state/T1": {
         "revision": int(spec.revision), "implementation": "in_progress"}})
 
-    async def forbidden(*args, **kwargs):
-        pytest.fail("policy without observed qualification may not start any provider, material probe or spawn")
+    def forbidden(*args, **kwargs):
+        pytest.fail("detached compiler tried to dispatch a process or resolve an account")
 
-    def no_native_discovery(*args, **kwargs):
-        pytest.fail("owner qualification cannot inspect an unqualified native adapter")
-
-    monkeypatch.setattr(router, "effective", no_native_discovery)
-    monkeypatch.setattr(router, "_call", forbidden)
+    monkeypatch.setattr(router, "_call_with_materials", forbidden)
     monkeypatch.setattr(router, "_ensure_material_read", forbidden)
     monkeypatch.setattr(runner, "spawn", forbidden)
     monkeypatch.setattr(runner, "spawn_provider", forbidden)
-    blocked = "normal_native_policy_dispatch_unqualified"
+    blocked = "stop after registering the detached fixture writer"
+
+    async def stop_before_transport(*args, **kwargs):
+        raise AA2Error(blocked)
+
     if role == "author":
         authority = AuthoringService(store, service.resources, router)
-        with pytest.raises(AA2Error, match=blocked):
-            await authority.generate(spec, source.base, request)
+        with monkeypatch.context() as fixture:
+            fixture.setattr(router, "invoke", stop_before_transport)
+            with pytest.raises(AA2Error, match=blocked):
+                await authority.generate(spec, source.base, request)
         owner_key = "authoring/" + digest([spec.operation, spec.generation])
         producer = store.get(rid, owner_key)
         access = WorkspaceAccess.model_validate(producer["access"])
         operation = spec.operation + "/workspace/" + str(spec.generation)
         bad_operation = operation + "-wrong"
-        with pytest.raises(AA2Error):
-            await router.invoke("implement", producer["context"], ImplementationMetadata,
-                                Path(access.candidate.source), rid, bad_operation, fresh=True, access=access)
+        from auto_agents_2.errors import PolicyViolation
+        with pytest.raises(PolicyViolation):
+            ordinary_owner(router, "implement", producer["context"], ImplementationMetadata,
+                           Path(access.candidate.source), rid, bad_operation, True, access, policy)
         attempt = producer["attempt"]
         context, schema = producer["context"], ImplementationMetadata
     else:
@@ -196,28 +199,26 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
                    "candidate_seal": ref.seal, "implementation": metadata,
                    "verification_observation": {"checks_hash": digest(checks), "source_hash": observation}}
         operation = spec.operation + "/candidate-review/" + digest([ref.seal, saved["observation_id"], None])
-        with pytest.raises(AA2Error, match=blocked):
-            await router.invoke("review", context, ReviewResult, Path(ref.source), rid, operation, fresh=True, access=access)
         # Neither a new operation nor a review that attempts native session reuse
         # may borrow the original verification consumer.
-        with pytest.raises(AA2Error, match=blocked):
-            await router.invoke("review", context, ReviewResult, Path(ref.source), rid, operation + "-wrong",
-                                fresh=False, access=access)
+        with pytest.raises(AA2Error):
+            ordinary_owner(router, "review", context, ReviewResult, Path(ref.source), rid, operation + "-wrong",
+                           False, access, policy)
         producer = store.get(rid, owner_key)
         attempt = digest([operation, producer["observation"]])
         schema = ReviewResult
     assert store.get(rid, "skills/policy") == policy
     assert store.get(rid, "rounds/T1") == {"round": 7}
     with store.connect() as db:
-        rows = [record for _, record in store.checkpoint_rows_db(db, rid, prefix="skills/dispatch-blocked/")]
         for prefix in ("candidate-dispatch/", "infra/", "provider-result/", "materials/"):
             assert not store.checkpoint_rows_db(db, rid, prefix=prefix)
-    bound, = [row["ordinary_owner"] for row in rows if "ordinary_owner" in row]
+    stage = "implement" if role == "author" else "review"
+    bound = ordinary_owner(router, stage, context, schema, Path(access.candidate.source),
+                           rid, operation, True, access, policy)
     assert bound["role"] == role and bound["kind"] == kind and bound["provider"] == provider
     assert bound["source_seal"] == access.input_seal and bound["operation"] == operation
     assert bound["producer"] == owner_key and bound["producer_hash"] == digest(producer)
     assert bound["attempt"] == attempt and bound["access"] == digest(access.model_dump())
-    assert all(row["status"] == "not_dispatched" for row in rows)
     if role == "author":
         from auto_agents_2.authoring import author_instructions
 
@@ -327,9 +328,11 @@ async def test_only_exact_ordinary_owner_is_bound_before_native_qualification(so
     prepared_current = compile_local(*case_args, **{**standard, "policy": current})
     assert prepared_current.executable == upgraded
     assert prepared_current.codex_layer == result.codex_layer and prepared_current.agy_arguments == result.agy_arguments
-    # A successful local compilation must not change the ordinary launch refusal.
-    with pytest.raises(AA2Error, match=blocked):
-        await router.invoke(bound["stage"], context, schema, work, rid, operation, fresh=True, access=access)
+    # Even an exact detached compilation cannot stand in for a current
+    # production ticket or reach the old material/launch paths.
+    with pytest.raises(AA2Error, match="exact shared ticket"):
+        await router._call(effective, bound["stage"], context, schema, work, rid, operation,
+                           True, shared=prepared_current)
 
 
 

@@ -50,7 +50,7 @@ def worktree(case):
 
 
 async def require_ordinary_closed(lab, case):
-    with pytest.raises(AA2Error, match="normal_native_policy_dispatch_unqualified"):
+    with pytest.raises(AA2Error, match="bound controller review basis"):
         await lab.router.invoke(case.stage, case.context, case.schema, worktree(case), lab.run, case.operation,
                                 fresh=True, access=case.access)
 
@@ -65,7 +65,7 @@ async def reserve_author(lab, service, spec, base, phase):
     lab.store.checkpoints(lab.run, {spec.operation: saved,
         "task_state/" + task: {"revision": 1, "implementation": "in_progress"}})
     authority = AuthoringService(lab.store, service.resources, lab.router)
-    with pytest.raises(AA2Error, match="normal_native_policy_dispatch_unqualified"):
+    with pytest.raises(AA2Error, match="exact shared ticket"):
         await authority.generate(spec, base, request)
     record = lab.store.get(lab.run, "authoring/" + digest([spec.operation, spec.generation]))
     return spec, FixtureCase("implement", "author", phase, spec.operation + "/workspace/" + str(spec.generation),

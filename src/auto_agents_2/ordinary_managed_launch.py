@@ -1,4 +1,4 @@
-"""One controller-owned managed claim; ordinary provider qualification stays closed."""
+"""One controller-owned managed claim for an exact built-in native projection."""
 import os
 import re
 from contextlib import contextmanager
@@ -9,7 +9,7 @@ from types import MappingProxyType
 
 from .errors import AA2Error, PolicyViolation
 from .ordinary_provider_ticket import OrdinaryTicket
-from .provider_admission import SelectedProvider, require_shared_runtime, reserve_owned_attempt
+from .provider_admission import reserve_owned_attempt
 from .util import digest, file_lock, identifier
 
 
@@ -86,9 +86,8 @@ class OrdinaryManagedLaunch:
                 or env != self.environment or tuple(paths) != self.paths or _fd_identity(pinned_fds) != self.pins):
             raise PolicyViolation("Ordinary managed launch inputs or controller changed before spawn")
         self.require_current_owner()
-        # Do not grant production execution from a controller ticket. The
-        # ordinary mount and adapter qualification is a separate prerequisite.
-        require_shared_runtime(SelectedProvider(ticket.provider, ticket.kind), role=ticket.role, stage=ticket.stage)
+        # A controller ticket alone is not enough. The exact built-in launch
+        # plan and admitted materials must still hold at the actual spawn.
         ticket.require(self.router, *self.request)
         if self.materials is not None:
             if self.materials.record()["hash"] != self.materials_hash:

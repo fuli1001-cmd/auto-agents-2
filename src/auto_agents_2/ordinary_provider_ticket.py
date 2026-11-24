@@ -25,7 +25,6 @@ from .workflow_authority import WorkflowAuthority
 _STAGE_WRITERS = {
     "clarify": ("specification", "candidate/clarify"),
     "provider_research": ("research", "candidate/provider_research"),
-    "prototype": ("prototype", "prototype/pending"),
     "design": ("architecture", "candidate/design"),
     "plan": ("initial_plan", "candidate/plan"),
     "readme": ("documentation", "candidate/readme"),
@@ -213,6 +212,10 @@ def _protection_owner(router, stage, context, schema, workspace, run, operation,
     source = _PROTECTION.get()
     ref = access.candidate
     expected_operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
+    source_action = data["spec"]["stage"], data["spec"]["purpose"]
+    if (source_action not in {(name, producer[0]) for name, producer in _STAGE_WRITERS.items()}
+            and source_action != ("implement", "implementation")):
+        raise PolicyViolation("Ordinary protection review cannot borrow an unsupported source action")
     if (source is None or access.mode != "read_only" or stage != "review"
             or (source.state, source.run, source.operation, source.candidate, source.seal_hash)
             != (router.store.root, run, operation, ref.id, digest(ref.seal))
@@ -245,7 +248,9 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
     candidates = CandidateWorkspace(store, None)
     data = candidates.record(ref)
     if (data.get("skill_policy_ref") != policy_ref or any(data.get(name) for name in
-            ("parent", "initialization", "inspection_owner", "pending_derivation"))):
+            ("parent", "initialization", "inspection_owner", "pending_derivation"))
+            or any(data["spec"]["contracts"].get(name) for name in
+                   ("delivery_scope_successor", "delivery_plan_reentry", "delivery_final_reentry"))):
         raise PolicyViolation("Ordinary provider request cannot borrow a specialized candidate")
     wire_schema = strict_schema(schema)
     schema_hash = digest(wire_schema)

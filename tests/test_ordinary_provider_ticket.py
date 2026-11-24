@@ -11,7 +11,6 @@ from auto_agents_2.engine import WorkflowEngine
 from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.models import ImplementationMetadata, IntakeMetadata, ReviewResult, strict_schema
 from auto_agents_2.ordinary_provider_ticket import coverage_source
-from auto_agents_2.provider_admission import SharedProviderUnqualified
 from auto_agents_2.util import digest, write_json
 
 
@@ -69,7 +68,6 @@ async def test_actual_author_producer_binds_exact_lease_and_owner(product, monke
         owner_key = "candidate/clarify"
         owner = {"spec": spec.model_dump(), "base": source.base, "request": context, "phase": "authoring"}
     store.checkpoint(run, owner_key, owner)
-    real_invoke = engine.agent.invoke
     observed = []
 
     async def inspect(stage, prepared, schema, workspace, rid, operation, fresh, *, access):
@@ -86,8 +84,8 @@ async def test_actual_author_producer_binds_exact_lease_and_owner(product, monke
             engine.agent.ordinary_ticket(stage, prepared, schema, workspace, rid, operation, fresh,
                                          access.model_copy(update={"lease": "other-writer"}))
         observed.append((ticket, args))
-        with pytest.raises(SharedProviderUnqualified):
-            await real_invoke(stage, prepared, schema, workspace, rid, operation, fresh, access=access)
+        assert engine.agent._require_skill_dispatch(stage, rid, operation, access,
+            request=(prepared, schema, workspace, fresh)) == ticket
         raise StopBeforeAnyTransport
 
     monkeypatch.setattr(engine.agent, "invoke", inspect)

@@ -1,4 +1,4 @@
-"""Shared business dispatch, with no qualified native adapter by default."""
+"""Controller-owned shared dispatch through the built-in native adapters."""
 import asyncio
 import json
 from dataclasses import dataclass

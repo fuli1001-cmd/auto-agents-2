@@ -29,14 +29,6 @@ def require_supported_ordinary_selection(selection):
     if sys.platform != "linux" or selection.kind not in {"codex", "antigravity"}:
         raise SharedProviderUnqualified("Ordinary provider startup requires a supported Linux adapter")
 
-def require_shared_runtime(selection, *, role, stage):
-    """There is not yet a trusted ordinary issuer for either adapter."""
-    raise SharedProviderUnqualified(
-        f"normal_native_policy_dispatch_unqualified: {selection.kind} {role} ({stage}); "
-        "no trusted shared provider runtime, no native launch or legacy fallback"
-    )
-
-
 def reserve_owned_attempt(store, run, operation, provider, claim, *, frozen_policy, owns=None, owns_db=None):
     """Commit the existing ordinary attempt slot; this does not authorize spawn."""
     from .store import Store
