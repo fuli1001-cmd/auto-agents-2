@@ -1,0 +1,238 @@
+"""Closed-route integration with inert offline native-shaped streams only."""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from test_ordinary_managed_launch import writer  # noqa: F401
+from test_ordinary_provider_ticket import make_spec, product, source  # noqa: F401
+
+from auto_agents_2 import ordinary_dispatch as dispatch, ordinary_managed_launch as launch
+from auto_agents_2.authoring import author_context
+from auto_agents_2.errors import PolicyViolation
+from auto_agents_2.faults import StateConflict
+from auto_agents_2.models import IntakeMetadata
+from auto_agents_2.provider_admission import SharedProviderUnqualified
+from auto_agents_2.provider_failure import NativeProtocolIncompatible
+from auto_agents_2.util import digest
+
+
+_FIXTURE_SESSION = "1e04a987-9d56-4e40-abc0-0a529ef8913e"
+_INERT_PROCESS = r"""
+import json, pathlib, sys
+kind, response, output, case, session = sys.argv[1:]
+result = json.loads(response)
+sys.stdin.buffer.read()
+if kind == "codex":
+    pathlib.Path(output).write_text(response if case != "bad-native" else '{"summary":"different response"}')
+    for frame in ({"type":"thread.started","thread_id":session}, {"type":"turn.started"},
+                  {"type":"item.completed","item":{"type":"agent_message","text":response}},
+                  {"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}):
+        print(json.dumps(frame))
+else:
+    # A valid Codex-style file must never rescue a non-native AGY result.
+    if case == "bad-native":
+        pathlib.Path(output).write_text(response)
+    payload={"conversation_id":session,"status":"SUCCESS","usage":{"input_tokens":1,"output_tokens":1}}
+    payload.update({"response":response} if case == "bad-native" else {"structured_output":result})
+    for frame in ({"event":"init","conversation_id":session},{"event":"result","result":payload}):
+        print(json.dumps(frame))
+"""
+
+
+def call(router, req):
+    return router.invoke(req["stage"], req["context"], req["schema"], req["workspace"],
+                         req["run"], req["operation"], req["fresh"], access=req["access"])
+
+
+def mock_runtime_qualification(monkeypatch):
+    # Neither override exists in production. No caller-provided capability is
+    # consumed and the installed provider binary will never be executed.
+    monkeypatch.setattr("auto_agents_2.providers.require_shared_runtime", lambda *_, **__: None)
+    monkeypatch.setattr(launch, "require_shared_runtime", lambda *_, **__: None)
+
+
+@pytest.mark.parametrize("case", ["success", "bad-native", "cancel-at-commit"])
+async def test_normal_router_uses_real_supervision_and_atomic_native_completion(writer, monkeypatch, case):
+    engine, request, alias = writer
+    store, run, operation = engine.store, request["run"], request["operation"]
+    kind = engine.config.load().providers[alias].kind
+    expected = IntakeMetadata(summary="inert fixture proposal")
+    mock_runtime_qualification(monkeypatch)
+
+    def legacy_forbidden(*args, **kw):
+        pytest.fail("ordinary transport touched a legacy native input, overlay, or fallback")
+
+    for name in ("_legacy_effective", "_session_overlay", "_ensure_material_read"):
+        monkeypatch.setattr(engine.agent, name, legacy_forbidden)
+    monkeypatch.setattr("auto_agents_2.transports.native_input_bytes", legacy_forbidden)
+    prepared = []
+
+    def fixture_adapter(ticket, eff, policy, argv):
+        assert ticket.provider == alias and kind == eff["kind"] and policy.role == "author"
+        assert policy.mounts[0].source == str(request["workspace"]) and policy.mounts[0].permission == "write"
+        if kind == "codex":
+            assert argv[1] == "exec" and argv[argv.index("-s") + 1] == "workspace-write" and "-o" in argv
+            output = argv[argv.index("-o") + 1]
+        else:
+            assert "--json-schema" in argv and "-o" not in argv and "--conversation" not in argv
+            output = str(Path(argv[argv.index("--json-schema") + 1]).parent / "out/result.json")
+        prepared.append(policy)
+        return dispatch._NativeAdapterPlan(tuple(argv), {}, policy)
+
+    async def inert_command(argv, workspace, env, policy):
+        assert policy == prepared[0] and workspace == request["workspace"] and not env
+        schema = next(row.source for row in policy.mounts if row.source.endswith("/schema.json"))
+        output = Path(schema).parent / "out/result.json"
+        return [sys.executable, "-I", "-S", "-B", "-c", _INERT_PROCESS,
+                kind, expected.model_dump_json(), str(output), case, _FIXTURE_SESSION]
+
+    monkeypatch.setattr(dispatch, "_verified_adapter", fixture_adapter)
+    monkeypatch.setattr(engine.sandbox, "_prepare_provider_projection", inert_command)
+    if case == "cancel-at-commit":
+        save = store.checkpoints
+
+        def cancel_before_completion(rid, values, **options):
+            if "invocation/" + operation in values:
+                store.checkpoint(run, "control/cancel", True)
+            return save(rid, values, **options)
+
+        monkeypatch.setattr(store, "checkpoints", cancel_before_completion)
+
+    with launch.controller_lock(store.root):
+        if case == "success":
+            result = await call(engine.agent, request)
+        elif case == "bad-native":
+            with pytest.raises(NativeProtocolIncompatible):
+                await call(engine.agent, request)
+        else:
+            with pytest.raises(StateConflict, match="lost its managed attempt"):
+                await call(engine.agent, request)
+    claim = store.get(run, "infra/" + operation + "/" + alias)
+    assert claim["kind"] == "ordinary_shared_provider"
+    cleanup = store.get(run, "provider-cleanup/" + claim["attempt"])
+    assert cleanup and cleanup["command_pid"] > 0 and cleanup["supervisor_pid"] > 0
+    assert cleanup["supervisor"] == claim["process_record"] and not Path(claim["process_record"]).exists()
+    inv = store.get(run, "invocation/" + operation)
+    result_record = store.get(run, "provider-result/" + operation)
+    with store.connect() as db:
+        assert not store.checkpoint_keys_db(db, run, prefix="session/")
+    if case == "success":
+        assert result == expected and claim["pending"] is False and claim["status"] == "completed"
+        assert inv["ordinary_transport"] == result_record["ordinary_transport"]
+        assert inv["ordinary_transport"]["kind"] == kind and inv["ordinary_transport"]["owner"] == claim["owner"]
+        assert inv["ordinary_transport"]["source_seal"] == digest(request["access"].input_seal)
+        assert inv["ordinary_transport"]["selection"] == cleanup["config_hash"]
+        assert inv["cleanup_record"] == cleanup["supervisor"] and cleanup["outcome"] == "success"
+        assert store.get(run, "candidate-cleanup/" + claim["logical_attempt"])["status"] == "cleaned"
+    else:
+        assert claim["pending"] is True and inv is None and result_record is None
+        assert cleanup["outcome"] == "error"
+
+
+async def test_unqualified_builtin_adapter_remains_closed_after_controller_preparation(writer, monkeypatch):
+    engine, request, alias = writer
+    mock_runtime_qualification(monkeypatch)
+    with launch.controller_lock(engine.store.root):
+        with pytest.raises(SharedProviderUnqualified, match="verified ordinary native containment"):
+            await call(engine.agent, request)
+    assert engine.store.get(request["run"], "infra/" + request["operation"] + "/" + alias) is None
+
+
+@pytest.mark.parametrize("location", ["raw", "normalized"])
+async def test_marked_retained_author_cannot_skip_engine_receipt_or_quiesce(product, monkeypatch, location):
+    engine, source, _, _, _ = product
+    store, run = engine.store, source.run
+    candidates, spec = engine.authoring.candidates, make_spec(source)
+    raw = {"raw_requirements": "Retain scoped fixture."}
+    ref = candidates.create(spec, source.base)
+    access = candidates.begin_write(ref, attempt="fixture-ordinary-retention")
+    operation = "clarify/workspace/1"
+    akey = "authoring/" + digest([spec.operation, spec.generation])
+    context = author_context(spec, raw)
+    recorded = {"workspace_access": digest(access.model_dump()),
+                "result": IntakeMetadata(summary="unverified fixture").model_dump()}
+    if location == "raw":
+        recorded["ordinary_transport"] = {"version": 1}
+    else:
+        recorded["provider_receipt"] = {"ordinary_transport": {"version": 1}}
+    store.checkpoints(run, {
+        akey: {"version": 1, "request": digest([spec.model_dump(), source.base, context, None]),
+               "candidate": ref.model_dump(), "access": access.model_dump(), "context": context,
+               "attempt": "fixture-ordinary-retention", "status": "dispatched"},
+        "invocation/" + operation: recorded,
+    })
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("ordinary retained result tried to dispatch or quiesce without its exact receipt")
+
+    monkeypatch.setattr(engine.agent, "invoke", forbidden)
+    monkeypatch.setattr(candidates, "quiesce", forbidden)
+    with pytest.raises(StateConflict):
+        await engine.authoring.generate(spec, source.base, raw)
+    assert candidates.record(ref)["status"] == "WRITING"
+
+
+@pytest.mark.parametrize("valid_authority", [True, False])
+async def test_readonly_branch_requires_original_review_authority(product, monkeypatch, valid_authority):
+    from authority_review_fixtures import authority_review
+    from test_candidate_workspace import sealed
+
+    from auto_agents_2.candidate_workspace import WorkspaceAccess, source_identity_scope
+    from auto_agents_2.models import ReviewResult
+    from auto_agents_2.ordinary_provider_ticket import coverage_source
+    from auto_agents_2.review_authority import InvalidAuthorityReview
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    candidates, spec = engine.authoring.candidates, make_spec(source)
+    ref = sealed(candidates, candidates.create(spec, source.base), lambda work: None)
+    candidates.precheck(ref)
+    candidates.authorize_execution(ref)
+    metadata = IntakeMetadata(summary="original review assessment").model_dump()
+    store.checkpoint(run, "candidate/clarify", {"spec": spec.model_dump(), "candidate": ref.model_dump(),
+                                                "metadata": metadata, "phase": "sealed"})
+    access = WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal)
+    work, stage, operation = Path(ref.source), "coverage_review", "coverage-review/0"
+    mock_runtime_qualification(monkeypatch)
+    data = candidates.record(ref)
+    with (launch.controller_lock(store.root), coverage_source(store, ref, operation),
+          source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"])):
+        context, schema = engine._prepare_invocation_context(stage,
+            {"assessment": metadata, "candidate_seal": ref.seal}, ReviewResult, work, run, operation, access)
+        response = authority_review(context).model_dump(mode="json")
+        if not valid_authority:
+            response["authority"]["basis_hash"] = "0" * 64
+
+        def fixture_adapter(ticket, eff, policy, argv):
+            assert ticket.role == "read_only" and policy.mounts[0].permission == "read"
+            assert not any(row.permission == "write" and Path(row.source).is_relative_to(work)
+                           for row in policy.mounts)
+            if kind == "codex":
+                assert argv[argv.index("-s") + 1] == "read-only"
+            return dispatch._NativeAdapterPlan(tuple(argv), {}, policy)
+
+        async def inert_command(argv, workspace, env, policy):
+            assert workspace == work
+            schema_file = next(row.source for row in policy.mounts if row.source.endswith("/schema.json"))
+            output = Path(schema_file).parent / "out/result.json"
+            return [sys.executable, "-I", "-S", "-B", "-c", _INERT_PROCESS,
+                    kind, json.dumps(response), str(output), "success", _FIXTURE_SESSION]
+
+        monkeypatch.setattr(dispatch, "_verified_adapter", fixture_adapter)
+        monkeypatch.setattr(engine.sandbox, "_prepare_provider_projection", inert_command)
+        req = {"stage": stage, "context": context, "schema": schema, "workspace": work, "run": run,
+               "operation": operation, "fresh": True, "access": access}
+        if valid_authority:
+            evidence = await call(engine.agent, req)
+            assert evidence.approved
+        else:
+            with pytest.raises(InvalidAuthorityReview):
+                await call(engine.agent, req)
+    claim = store.get(run, "infra/" + operation + "/" + alias)
+    inv = store.get(run, "invocation/" + operation)
+    assert store.get(run, "candidate-cleanup/fixture-attempt") is None
+    if valid_authority:
+        assert claim["status"] == "completed" and inv["workspace_access"] == digest(access.model_dump())
+    else:
+        assert claim["pending"] is True and inv is None

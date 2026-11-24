@@ -67,33 +67,46 @@ class OrdinaryManagedLaunch:
     pins: tuple
     lease: _ControllerLease
     controller: MappingProxyType
+    materials: object = field(repr=False, default=None)
+    materials_hash: str = ""
 
     def claim(self, command, cwd, env, state, paths, pinned_fds, record):
         ticket, store = self.ticket, self.router.store
         if (state != store.root or state != ticket.state or cwd != ticket.workspace
                 or record.parent != state / "processes" or tuple(command) != self.command
-                or env != self.environment or tuple(paths) != self.paths
-                or _fd_identity(pinned_fds) != self.pins or _owner(self.lease, state) != self.controller):
+                or env != self.environment or tuple(paths) != self.paths or _fd_identity(pinned_fds) != self.pins):
             raise PolicyViolation("Ordinary managed launch inputs or controller changed before spawn")
+        self.require_current_owner()
         # Do not grant production execution from a controller ticket. The
         # ordinary mount and adapter qualification is a separate prerequisite.
         require_shared_runtime(SelectedProvider(ticket.provider, ticket.kind), role=ticket.role, stage=ticket.stage)
         ticket.require(self.router, *self.request)
+        if self.materials is not None:
+            if self.materials.record()["hash"] != self.materials_hash:
+                raise PolicyViolation("Ordinary managed admitted materials changed before spawn")
+            self.materials.verify()
+        frozen_policy = store.get(ticket.run, "skills/policy")
+        reserve_owned_attempt(store, ticket.run, ticket.operation, ticket.provider, self.reservation(record),
+                              frozen_policy=frozen_policy, owns_db=lambda db: ticket.owns_db(store, db))
+
+    def require_current_owner(self):
+        if _owner(self.lease, self.ticket.state) != self.controller:
+            raise PolicyViolation("Ordinary managed launch controller identity changed")
+
+    def reservation(self, record):
+        ticket = self.ticket
         value = asdict(ticket)
         value.update(state=str(ticket.state), workspace=str(ticket.workspace))
-        claim = {"version": 1, "kind": "ordinary_shared_provider", "status": "reserved", "pending": True,
+        return {"version": 1, "kind": "ordinary_shared_provider", "status": "reserved", "pending": True,
                  "run": ticket.run, "stage": ticket.stage, "operation": ticket.operation,
                  "provider": ticket.provider, "role": ticket.role, "attempt": self.transport_attempt,
                  "logical_attempt": ticket.logical_attempt, "owner": digest(value),
                  "process_record": str(record), "command_hash": digest(list(self.command)),
                  "controller": dict(self.controller)}
-        frozen_policy = store.get(ticket.run, "skills/policy")
-        reserve_owned_attempt(store, ticket.run, ticket.operation, ticket.provider, claim, frozen_policy=frozen_policy,
-                              owns_db=lambda db: ticket.owns_db(store, db))
 
 
 def prepare(router, ticket, *, stage, context, schema, workspace, run, operation, fresh, access,
-            transport_attempt, command, env, paths, pinned_fds=()):
+            transport_attempt, command, env, paths, pinned_fds=(), materials=None):
     """Quote already-prepared managed inputs, without opening an adapter or committing a slot."""
     if (type(ticket) is not OrdinaryTicket or type(transport_attempt) is not str
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", transport_attempt) is None):
@@ -112,4 +125,5 @@ def prepare(router, ticket, *, stage, context, schema, workspace, run, operation
     # persist an ambient shell snapshot, credential identity, or env fingerprint.
     return OrdinaryManagedLaunch(router, ticket, request, transport_attempt, command,
                                  MappingProxyType(dict(env)), paths, _fd_identity(pinned_fds),
-                                 lease, MappingProxyType(owner))
+                                 lease, MappingProxyType(owner), materials,
+                                 materials.record()["hash"] if materials is not None else "")

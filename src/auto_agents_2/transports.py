@@ -167,6 +167,13 @@ class CodexTransport:
         writable = access is not None and access.mode == "candidate_write"
         if writable:
             self.require_candidate_capability(effective)
+        return self._argv(effective, workspace, schema, output, previous, images, writable=writable)
+
+    def ordinary_argv(self, effective, workspace, schema, output, images, *, writable):
+        """Syntax only; actual use needs separately qualified provider containment."""
+        return self._argv(effective, workspace, schema, output, None, images, writable=writable)
+
+    def _argv(self, effective, workspace, schema, output, previous, images, *, writable):
         args = [effective["binary"], "exec"]
         if effective["native_profile"]:
             args += ["-p", effective["native_profile"]]

@@ -65,13 +65,20 @@ class OrdinaryTicket:
         """Check checkpoint rows inside the caller's transaction, not a cached flag."""
         return all(digest(get(key)) == fingerprint for key, fingerprint in self.guards)
 
-    def owns_db(self, store, db):
-        """Use the caller's snapshot to bind run status and review authority, too."""
+    def owns_db(self, store, db, *, claim=None):
+        """Use one snapshot for the run, review sources and owned launch slot."""
         row = db.execute("SELECT status FROM runs WHERE id = ?", (self.run,)).fetchone()
         get = lambda key: store.checkpoint_get_db(db, self.run, key)
-        return (store.root == self.state and row is not None and row[0] == "RUNNING"
-                and self.owns(get) and (not self.review_sources
-                    or _review_sources(store, db, self.run, get) == self.review_sources))
+        if store.root != self.state or row is None or row[0] != "RUNNING":
+            return False
+        if claim is None:
+            owned = self.owns(get)
+        else:
+            infra = "infra/" + self.operation + "/" + self.provider
+            owned = (get(infra) == claim
+                     and all(digest(get(key)) == fingerprint for key, fingerprint in self.guards if key != infra))
+        return owned and (not self.review_sources
+                          or _review_sources(store, db, self.run, get) == self.review_sources)
 
     def require(self, router, stage, context, schema, workspace, run, operation, fresh, access):
         if issue(router, stage, context, schema, workspace, run, operation, fresh, access) != self:

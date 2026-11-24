@@ -240,7 +240,8 @@ class EngineAuthorAgent:
         self.engine = engine
         self.sandbox = engine.sandbox
 
-    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access):
+    async def invoke(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access,
+                     _persisted_only=False):
         from .candidate_environment_failure import require_plan_author_dispatch
         from .candidate_workspace import source_identity_scope
         require_plan_author_dispatch(stage, workspace, run_id, access)
@@ -250,7 +251,8 @@ class EngineAuthorAgent:
         data = candidates.record(access.candidate)
         with source_identity_scope(access.candidate, data["spec"]["sensitive_paths"], data["placeholders"]):
             return await self.engine._invoke(stage, context, schema, workspace, run_id, operation, fresh,
-                                             interactive_retry=False, workspace_access=access)
+                                             interactive_retry=False, workspace_access=access,
+                                             _persisted_only=_persisted_only)
 
     def require_protection_invocation(self, ref, request, schema, saved):
         from .candidate_workspace import source_identity_scope
@@ -393,7 +395,15 @@ class AuthoringService:
                 raise StateConflict("Writer reservation lacks a durable launch binding; reconcile without dispatch")
             access = WorkspaceAccess.model_validate(saved["access"])
         retained = self.store.get(spec.run, "invocation/" + operation)
-        if retained and retained.get("workspace_access") == digest(access.model_dump()) and retained.get("result"):
+        transport = retained.get("provider_receipt") if isinstance(retained, dict) else None
+        marked = isinstance(retained, dict) and ("ordinary_transport" in retained
+                  or isinstance(transport, dict) and "ordinary_transport" in transport)
+        if marked:
+            if not isinstance(self.agent, EngineAuthorAgent):
+                raise StateConflict("Retained ordinary writer requires its Engine and managed transport receipt")
+            metadata = await self.agent.invoke(spec.stage, context, schema, Path(ref.source), spec.run,
+                                               operation, fresh=True, access=access, _persisted_only=True)
+        elif retained and retained.get("workspace_access") == digest(access.model_dump()) and retained.get("result"):
             metadata = schema.model_validate(retained["result"])
         elif saved.get("metadata"):
             metadata = schema.model_validate(saved["metadata"])
