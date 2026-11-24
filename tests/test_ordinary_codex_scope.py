@@ -307,3 +307,72 @@ async def test_review_only_develop_leaves_pending_sibling_integration_untouched(
     assert lab.store.get(lab.run,key)=={'phase':'prepared'}
     assert lab.store.get(lab.run,'develop/done') is None
     assert lab.store.get(lab.run,'invocation/'+case.operation) is None
+
+
+async def test_cancelled_ordinary_completion_reports_conflict_and_retains_cleanup(review,monkeypatch):
+    """Cancellation lands after managed cleanup, immediately before result publication."""
+    import json
+    import shlex
+    from authority_review_fixtures import authority_review
+    from auto_agents_2 import provider_login_readiness as readiness
+    from auto_agents_2.faults import StateConflict
+    from auto_agents_2.prompts import PROMPT_VERSION
+    from auto_agents_2.readview import VIEW_VERSION
+    from auto_agents_2.sandbox import SandboxRunner
+    from auto_agents_2.util import digest
+
+    lab,case,fake,_,_,engine,cfg=existing(review)
+    work=Path(case.access.candidate.source)
+    context,schema=engine._prepare_invocation_context('review',case.context,ReviewResult,work,
+                                                       lab.run,case.operation,case.access)
+    response=authority_review(context).model_dump_json()
+    frames=[
+        {'type':'thread.started','thread_id':'43d186cc-7e39-42ec-a8a4-464bbb10444b'},
+        {'type':'turn.started'},
+        {'type':'item.completed','item':{'type':'agent_message','text':response}},
+        {'type':'turn.completed'},
+    ]
+    # Bash-only deterministic process, with no external program, account or connection.
+    fake.program.write_text('#!/usr/bin/bash\nset -eu\n'
+        'while [ "$1" != "-o" ]; do shift; done\n'
+        'printf "%s\\n" '+shlex.quote(response)+' > "$2"\n'
+        'printf "%s\\n" '+' '.join(shlex.quote(json.dumps(x)) for x in frames)+'\n')
+    fake.program.chmod(0o700)
+    monkeypatch.setattr(readiness,'_installed_controller_state',lambda: fake.state)
+
+    async def observe(*args,**kwargs):
+        return StartupLoginStatus('codex',LoginState.LOCAL_RECOGNIZED),None
+
+    monkeypatch.setattr(scoped,'configured_startup_report',observe)
+    binding=await scoped.validate_local(engine,cfg,lab.store.run(lab.run),None)
+    monkeypatch.setattr(runtime,'_RUNTIME_SHA256',(binding.executable.sha256,
+        packaged_bwrap(binding.executable).sha256,packaged_code_mode_host(binding.executable).sha256))
+    eff=engine.config.resolve('review','codex',isolated_native=True)
+    material_key=digest([eff['fingerprint'],binding.executable.sha256,digest(b'codex-cli 0.171.0\n'),
+                         VIEW_VERSION,PROMPT_VERSION,cfg.sensitive_paths,False])
+    lab.store.checkpoint(lab.run,'material-capability/'+material_key,{'status':'observed_read'})
+    monkeypatch.setattr('auto_agents_2.managed_process.spawn_managed',real_spawn_managed)
+    monkeypatch.setattr(engine.agent,'sandbox',SandboxRunner(engine.store.root,binary='/usr/bin/bwrap'))
+
+    infra='infra/'+case.operation+'/codex'
+    publication_cut=[]
+    checkpoints=engine.agent.store.checkpoints
+
+    def cancel_at_publication(rid,values,**kwargs):
+        if kwargs.get('publication') is not None:
+            publication_cut.append(engine.agent.store.get(rid,infra))
+            engine.agent.store.checkpoint(rid,'control/cancel',True)
+        return checkpoints(rid,values,**kwargs)
+
+    monkeypatch.setattr(engine.agent.store,'checkpoints',cancel_at_publication)
+    with scoped.ordinary_codex_scope(binding):
+        with pytest.raises(StateConflict,match='completion lost its managed attempt'):
+            await engine.agent.invoke('review',context,schema,work,lab.run,case.operation,True,
+                                      access=case.access)
+    claim,=publication_cut
+    assert claim['pending'] and lab.store.get(lab.run,infra)==claim
+    receipt=lab.store.get(lab.run,'provider-cleanup/'+claim['attempt'])
+    assert receipt['status']=='cleaned' and receipt['outcome']=='error'
+    assert not Path(receipt['supervisor']).exists()
+    assert lab.store.get(lab.run,'provider-result/'+case.operation) is None
+    assert lab.store.get(lab.run,'invocation/'+case.operation) is None

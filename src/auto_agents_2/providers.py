@@ -17,6 +17,7 @@ from .config import ConfigStore
 from .context_plan import CONTEXT_VERSION, ContextPlanner, PreparedContext, remap_references
 from .errors import ConfigurationError, InvalidStructuredResponse, PolicyViolation, PostCommitError, ProviderError
 from .evidence import invocation_identity
+from .faults import StateConflict
 from .materials import bundle, prepare_prompt, present_materials
 from .models import Usage, strict_schema
 from .output_limit_recovery import CALL, CORRECTION, Incident, current_call
@@ -265,7 +266,6 @@ class ProviderRouter:
             # invocation, do not fall through to the legacy sandbox.spawn path.
             # This occurs before native dispatch/retry reservations; retained
             # results are consumed by their existing controller journal owners.
-            from .faults import StateConflict
             from .skill_policy import SkillPolicyService
             policy_ref = self.store.get(run_id, "skills/policy")
             policy = SkillPolicyService(self.store).require_policy(run_id, policy_ref)
@@ -960,7 +960,6 @@ class ProviderRouter:
                     provider_read_binding(self.store, stage, workspace, run_id, read_access)
                 if read_access:
                     from .candidate_environment_failure import require_owner
-                    from .faults import StateConflict
                     reservation = 'failed-source-dispatch/' + digest([operation, failed_read['observation']])
                     with self.store.connect() as db:
                         db.execute('BEGIN IMMEDIATE')
