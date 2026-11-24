@@ -193,6 +193,14 @@ class SandboxRunner:
         """Normal projection never permits a writable backing outside project state."""
         return self._provider_command(argv, cwd, policy, forbidden=forbidden)
 
+    def prepare_normal_native_projection(self, argv, cwd, env, policy, *, forbidden=()):
+        """Compile only; normal app state grants neither a receipt nor dispatch."""
+        from collections.abc import Mapping
+        if (not isinstance(env, Mapping) or not isinstance(argv, (list, tuple)) or not argv
+                or any(type(arg) is not str or "\x00" in arg for arg in argv)):
+            raise PolicyViolation("Normal provider projection requires exact native arguments and environment")
+        return self._provider_command(argv, cwd, policy, forbidden=tuple(forbidden), normal_native_env=env)
+
     def prepare_offline_backed_projection(self, argv, cwd, env, prepared, *, controller_state, forbidden=()):
         """No-network argument preparation only, never ordinary dispatch."""
         from .native_ordinary_prepare import LocalNativeCompilation
@@ -201,7 +209,7 @@ class SandboxRunner:
         return self._provider_command(argv, cwd, prepared.policy, forbidden=forbidden,
                                       offline_backing=(prepared, env, controller_state))
 
-    def _provider_command(self, argv, cwd, policy, *, forbidden, offline_backing=None):
+    def _provider_command(self, argv, cwd, policy, *, forbidden, offline_backing=None, normal_native_env=None):
         from .candidate_workspace import current_execution
         from .provider_permissions import canonical_path, validate_mounts
         if self.test_unconfined or not Path(self.binary).is_file():
@@ -228,6 +236,11 @@ class SandboxRunner:
             skill_mounts = require_projection(CandidateWorkspace(Store(self.root.parent), None), policy, source, cwd=cwd)
         mounts = validate_mounts(policy.mounts, role=policy.role, source=source, forbidden=forbidden,
                                  skill_mounts=skill_mounts)
+        normal_app_state = None
+        if normal_native_env is not None:
+            from .ordinary_native_runtime import normal_app_state as select_normal_app_state
+            normal_app_state = select_normal_app_state(policy, argv, normal_native_env, state=self.root, cwd=cwd,
+                                                       mounts=mounts, forbidden=tuple(canonical_path(str(p)) for p in forbidden))
         for row in mounts:
             backing = Path(row.source)
             if row.permission == 'write' and not backing.is_relative_to(self.root) and row != scoped_external:
@@ -243,6 +256,10 @@ class SandboxRunner:
                '--tmpfs', '/', '--dev', '/dev', '--proc', '/proc']
         if scoped_external is not None:
             cmd.append('--unshare-net')
+        if normal_app_state is not None:
+            # Explicit normal app state is not a project ProviderMount. Put its
+            # bind first so a selected immutable runtime release stays read-only.
+            cmd += ['--bind', str(normal_app_state), str(normal_app_state)]
         for row in mounts:
             cmd += ['--bind' if row.permission == 'write' else '--ro-bind', row.source, row.target]
         for link, destination in policy.runtime_links.items():
