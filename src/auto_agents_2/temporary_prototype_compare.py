@@ -14,11 +14,12 @@ import signal
 import sqlite3
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 
+from . import skill_startup
 from .artifacts import ArtifactStore
 from .config import Config, ConfigStore
 from .diagnostics import references
@@ -28,6 +29,7 @@ from .models import parse_intake
 from .providers import ProviderRouter
 from .research_acquisition import CURRENT
 from .review_authority import source_identity
+from .skill_origin import observe_git, ref_oid
 from .state_codec import checkpoint_get_db
 from .state_connection import StateConnection, require_format
 from .store import Store
@@ -66,8 +68,8 @@ class SourceView:
 
 def frozen_input(project, rid):
     """Exact read-only source snapshot. This temporary importer supports this blank task only."""
-    with sqlite3.connect((project / ".aa2/state.sqlite").as_uri() + "?mode=ro", uri=True,
-                         factory=StateConnection) as db:
+    with closing(sqlite3.connect((project / ".aa2/state.sqlite").as_uri() + "?mode=ro", uri=True,
+                                 factory=StateConnection)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         require_format(db)
@@ -116,7 +118,7 @@ def copy_artifacts(source_project, source_run, target, data):
     pending = {ref["hash"] for ref in references(data)
                if isinstance(ref.get("kind"), str) and type(ref.get("bytes")) is int}
     seen, edges = set(), set()
-    with sqlite3.connect((source_project / ".aa2/state.sqlite").as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect((source_project / ".aa2/state.sqlite").as_uri() + "?mode=ro", uri=True)) as db, db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         while pending:
@@ -164,7 +166,19 @@ class StageConfig(ConfigStore):
         cfg = super().load()
         if digest(cfg.model_dump(mode="json")) != self.expected_hash:
             raise StateConflict("Frozen comparison configuration changed")
-        if self.stage.get() != "prototype":
+        cfg.require_current_provider_settings()
+        stage = self.stage.get()
+        if stage == skill_startup.KEY:
+            # This view only supplies the normal skill freeze. Keep every
+            # source alias/kind and leave the source selection untouched.
+            if "agy" in cfg.providers:
+                if cfg.providers["agy"].kind != self.agy["kind"]:
+                    raise StateConflict("AGY alias conflicts with a frozen comparison provider")
+                return cfg
+            body = cfg.model_dump(mode="json")
+            body["providers"]["agy"] = self.agy
+            return Config.model_validate(body)
+        if stage != "prototype":
             return cfg
         body = cfg.model_dump(mode="json")
         if self.arm == "codex":
@@ -182,13 +196,18 @@ class StageConfig(ConfigStore):
         body["active_provider"] = self.arm
         return Config.model_validate(body)
 
-    def resolve(self, stage, provider=None):
-        effective = super().resolve(stage, provider)  # Never bypass selected native input admission.
-        if self.stage.get() == "prototype":
-            expected = "gpt-6.1-sol" if self.arm == "codex" else "gemini-3.8-flash-high"
-            if (effective["provider"] != self.arm or effective["model"] != expected
-                    or self.arm == "agy" and effective["effort"] != "high"):
-                raise StateConflict("Prototype comparison resolved a different model or effort")
+    def resolve_ordinary(self, stage, provider=None, *, config=None):
+        if self.stage.get() != "prototype":
+            return super().resolve_ordinary(stage, provider, config=config)
+        selected = self.load()
+        if config is not None and config != selected:
+            raise StateConflict("Prototype comparison configuration no longer matches the selected arm")
+        effective = super().resolve_ordinary(stage, provider, config=selected)
+        expected = "gpt-6.1-sol" if self.arm == "codex" else "gemini-3.8-flash-high"
+        kind = "codex" if self.arm == "codex" else "antigravity"
+        if (effective["provider"] != self.arm or effective["kind"] != kind or effective["model"] != expected
+                or self.arm == "agy" and effective["effort"] != "high"):
+            raise StateConflict("Prototype comparison resolved a different model or effort")
         return effective
 
 
@@ -217,6 +236,7 @@ class ComparisonEngine(WorkflowEngine):
         # Reject retained out-of-scope re-entry before the ordinary loop can run
         # a legacy approval/build/task refresh. The original pending/permit stays.
         with file_lock(self.store.root / "controller.lock", blocking=False):
+            _needs_arm_startup(self.store, run_id, self.store.get(run_id, "comparison/input"), self.config.arm)
             pending = self.store.get(run_id, "replanning/pending")
             if pending and pending.get("stage") != "prototype":
                 self._pause_boundary(run_id, pending.get("stage"), pending.get("reason"))
@@ -250,6 +270,13 @@ class ComparisonEngine(WorkflowEngine):
             raise StateConflict("A new answer must be reconciled into both comparison arms")
         if self.store.get(rid, "prototype_approval") or self.store.get(rid, "prototype"):
             raise StateConflict("Comparison must not inherit or publish prototype approval")
+        if _needs_arm_startup(self.store, rid, source, self.config.arm):
+            imported = self.store.get(rid, "comparison/import")
+            if (observe_git(self.project, "symbolic-ref", "-q", "HEAD") != "refs/heads/main"
+                    or ref_oid(self.project, "refs/heads/main") != imported["initial_head"]):
+                raise StateConflict("Comparison arm's original requirements-only branch changed")
+            with self.config.at(skill_startup.KEY):
+                skill_startup.initialize(self, rid, "main")
         work = self.workspaces.allocate(rid, "integration", self.store.get(rid, "baseline"))
         self.resources.register(work, "worktree", rid)
         assessment = self.store.get(rid, "clarify")
@@ -302,14 +329,46 @@ def validate_frozen(source):
         raise StateConflict("Frozen comparison input changed")
 
 
+def _needs_arm_startup(store, rid, source, arm):
+    imported = store.get(rid, "comparison/import")
+    baseline = store.get(rid, "baseline")
+    if imported is None and isinstance(source, dict) and "source_project" not in source:
+        # Preserve the exact already-retained historical path; never give it a
+        # startup ticket or initialize it retrospectively.
+        historical = store.get(rid, "prototype/pending")
+        invocation = store.get(rid, "invocation/prototype", {})
+        if baseline and historical and "output_protocol" not in historical and invocation.get("result"):
+            return False
+    ticket = store.get(rid, skill_startup.PROJECT)
+    startup = store.get(rid, skill_startup.KEY)
+    if (not isinstance(source, dict) or not isinstance(imported, dict)
+            or any(imported.get(key) != source.get(key) for key in ("source_project", "source_run", "input_hash"))
+            or imported.get("arm") != arm or not imported.get("initial_head")
+            or not isinstance(ticket, dict) or ticket.get("project") != str(store.root.parent) or ticket.get("run") != rid
+            or (startup is not None and (not isinstance(startup, dict) or startup.get("project") != ticket
+                                       or startup.get("target") != "main"))):
+        raise StateConflict("Existing comparison arm has incompatible startup evidence; preserve it")
+    if startup and startup.get("phase") == "completed":
+        if baseline != startup.get("baseline") or baseline != imported["initial_head"]:
+            raise StateConflict("Existing comparison arm has incompatible startup baseline; preserve it")
+        return False
+    if baseline is not None or any(store.get(rid, key) is not None for key in (
+            "prototype/pending", "invocation/prototype", "comparison/result")):
+        raise StateConflict("Existing comparison arm started without completed startup; preserve it")
+    return True
+
+
 def initialize_arm(project, arm, source, cfg):
+    project = project.resolve()
     validate_frozen(source)
+    cfg.require_current_provider_settings()
     if project.exists():
         store = Store(project)
         run = store.current()
         if (not run or store.get(run["id"], "comparison/input") != source
                 or digest(ConfigStore(project).load().model_dump(mode="json")) != source["configuration_hash"]):
             raise StateConflict("Existing comparison arm does not match its frozen input; do not recreate it")
+        _needs_arm_startup(store, run["id"], source, arm)
         return run["id"]
     project.mkdir(parents=True)
     write_json(ConfigStore(project).path, cfg.model_dump(mode="json"))
@@ -319,11 +378,12 @@ def initialize_arm(project, arm, source, cfg):
     git(project, "add", "--", "requirements.md")
     git(project, "-c", "user.name=aa2", "-c", "user.email=aa2@localhost", "commit", "-m", "Import shared comparison requirements")
     store = Store(project)
-    rid = store.admit(str(project / "requirements.md"), cfg.model_dump(mode="json"))["id"]
+    rid = store.admit(str(project / "requirements.md"), cfg.model_dump(mode="json"), original_project=project)["id"]
     copied = copy_artifacts(Path(source["source_project"]), source["source_run"], ArtifactStore(store.root), source["checkpoints"])
-    store.checkpoints(rid, {**source["checkpoints"], "baseline": workspaces.committed_baseline(rid, "main"),
+    store.checkpoints(rid, {**source["checkpoints"],
         "comparison/input": source, "comparison/import": {"source_run": source["source_run"],
-        "source_project": source["source_project"], "input_hash": source["input_hash"], "artifacts": copied, "arm": arm}})
+        "source_project": source["source_project"], "input_hash": source["input_hash"], "artifacts": copied,
+        "arm": arm, "initial_head": ref_oid(project, "refs/heads/main")}})
     authority = WorkflowAuthority(SimpleNamespace(store=store))
     review_key = source["checkpoints"]["authority/accepted/provider_research"]["review_key"]
     if (not authority.accepted(rid, "provider_research", store.get(rid, "provider_research"))

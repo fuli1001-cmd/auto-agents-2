@@ -12,9 +12,9 @@ from test_prototype_recovery import prototype_fixture
 from test_workflow import engine, fixture_host_volume
 from visual_design_fixtures import visual_brief
 
+from auto_agents_2 import skill_startup
 from auto_agents_2.config import ConfigStore
 from auto_agents_2.engine import Replan
-from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import (
     BrowserAction,
@@ -28,6 +28,8 @@ from auto_agents_2.models import (
 from auto_agents_2.providers import ProviderRouter
 from auto_agents_2.research import ResearchService
 from auto_agents_2.sandbox import SandboxRunner
+from auto_agents_2.skill_origin import ref_oid
+from auto_agents_2.skill_policy import SkillPolicyService
 from auto_agents_2.storage_space import StorageMonitor
 from auto_agents_2.temporary_prototype_compare import (
     ComparisonEngine,
@@ -46,6 +48,8 @@ def provider_configs(project):
     body["providers"] = {"codex": body["providers"]["codex"]}
     body["active_provider"] = "codex"
     body["providers"]["codex"]["binary"] = sys.executable
+    body["providers"]["codex"]["profile_map"]["max"] = {"model": "unchanged-fixture-codex", "effort": "max"}
+    body["providers"]["codex"]["profile_map"]["balanced"] = {"model": "unchanged-fixture-review", "effort": "medium"}
     body["cleanup"]["min_free_bytes"] = 0
     write_json(config.path, body)
     agy = copy.deepcopy(body["providers"]["codex"])
@@ -74,59 +78,35 @@ async def test_stage_selection_is_concurrent_local_and_restored(tmp_path):
     assert ConfigStore(tmp_path).path.read_bytes() == original
 
 
-def test_codex_selection_preserves_native_profile_denial(tmp_path, monkeypatch):
+@pytest.mark.parametrize("arm,model,effort", [
+    ("codex", "gpt-6.1-sol", ""), ("agy", "gemini-3.8-flash-high", "high"),
+])
+def test_ordinary_selector_keeps_native_inputs_unread_by_aa2(tmp_path, monkeypatch, arm, model, effort):
     ConfigStore(tmp_path).initialize()
     _, agy = provider_configs(tmp_path)
     body = ConfigStore(tmp_path).load().model_dump(mode="json")
     body["providers"]["codex"]["profile_map"]["max"] = "max"
     write_json(ConfigStore(tmp_path).path, body)
-    calls = []
-    def denied(path, **kwargs):
-        calls.append(path.name)
-        if path.name == "max.config.toml":
-            raise PolicyViolation("EXAMPLE denied selected input")
-        return b""
-    monkeypatch.setattr("auto_agents_2.transports.native_input_bytes", denied)
-    cfg = StageConfig(tmp_path, "codex", agy, digest(ConfigStore(tmp_path).load().model_dump(mode="json")))
-    with cfg.at("prototype"), pytest.raises(PolicyViolation, match="denied selected input"):
-        cfg.resolve("prototype")
-    assert calls == ["config.toml", "max.config.toml"]
-    assert cfg.load().providers["codex"].profile_map["max"] == "max"
-
-
-def test_agy_selection_does_not_bypass_native_oauth_denial(tmp_path, monkeypatch):
-    ConfigStore(tmp_path).initialize()
-    _, agy = provider_configs(tmp_path)
-    home = tmp_path / "owned-home"
-    token = home / ".gemini/antigravity-cli/antigravity-oauth-token"
-    token.parent.mkdir(parents=True)
-    token.write_text("EXAMPLE_NOT_A_CREDENTIAL")
-    monkeypatch.setenv("HOME", str(home))
-    import os
-
-    from auto_agents_2 import safe_files, transports
-    original = safe_files.regular_exists
-    metadata, reads = [], []
-    expected = token.parent.stat()
-    def denied(parent, name):
-        current = os.fstat(parent)
-        if name == token.name and (current.st_dev, current.st_ino) == (expected.st_dev, expected.st_ino):
-            metadata.append(name)
-            raise PolicyViolation("EXAMPLE denied OAuth input metadata")
-        return original(parent, name)
-    read = transports.native_input_bytes
-    def observed_read(path, **kwargs):
-        reads.append(path)
-        assert path != token, 'denied native input must not be opened for content'
-        return read(path, **kwargs)
-    monkeypatch.setattr(safe_files, "regular_exists", denied)
-    monkeypatch.setattr(transports, "native_input_bytes", observed_read)
-    cfg = StageConfig(tmp_path, "agy", agy, digest(ConfigStore(tmp_path).load().model_dump(mode="json")))
+    base = ConfigStore(tmp_path).load()
+    cfg = StageConfig(tmp_path, arm, agy, digest(base.model_dump(mode="json")))
     workflow = engine(tmp_path, ApprovingAgent())
     router = ProviderRouter(cfg, workflow.store, workflow.sandbox)
-    with cfg.at("prototype"), pytest.raises(PolicyViolation, match="denied OAuth"):
-        router.effective("prototype", "agy")
-    assert metadata == [token.name] and token not in reads
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Ordinary comparison selection must not enter legacy native account reads")
+
+    monkeypatch.setattr(ConfigStore, "resolve", forbidden)
+    monkeypatch.setattr("auto_agents_2.transports.native_input_bytes", forbidden)
+    with cfg.at("prototype"):
+        selected = cfg.load()
+        effective = router.effective("prototype", arm)
+        assert effective == cfg.resolve_ordinary("prototype", config=selected)
+        assert (effective["provider"], effective["model"], effective["effort"]) == (arm, model, effort)
+        assert effective["native_profile"] == ("max" if arm == "codex" else "")
+        with pytest.raises(StateConflict, match="no longer matches"):
+            cfg.resolve_ordinary("prototype", config=base)
+    assert cfg.load() == base
+    assert cfg.resolve_ordinary("review", config=base) == ConfigStore(tmp_path).resolve_ordinary("review")
 
 
 @pytest.mark.parametrize("damage", [None, "review", "image", "actions"])
@@ -207,10 +187,14 @@ async def test_persisted_legacy_comparison_keeps_workspace_receipt_and_no_approv
 class ComparisonAgent(ApprovingAgent):
     def __init__(self, label="source"):
         super().__init__()
-        self.label, self.observed = label, []
+        self.label, self.observed, self.settings = label, [], []
 
     async def _respond(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         self.observed.append((stage, context))
+        if self.label in {"codex", "agy"} and stage in {"prototype", "review"}:
+            config = self.direct_engine.config
+            effective = config.resolve_ordinary(stage, config=config.load())
+            self.settings.append((stage, effective["provider"], effective["model"], effective["effort"]))
         if stage == "clarify":
             return IntakeResult(summary="Task UI", document="Create a simple task interface.", frontend=True,
                 ui_changes=True, prototype_paths=["design/prototypes/**", "DESIGN.md"], visual_brief=visual_brief(update="required"),
@@ -246,6 +230,10 @@ async def shared_source(tmp_path, monkeypatch):
     project.mkdir()
     workflow = engine(project, ComparisonAgent())
     cfg, agy = provider_configs(project)
+    body = cfg.model_dump(mode="json")
+    body["providers"]["retained-research-alias"] = copy.deepcopy(agy)
+    write_json(ConfigStore(project).path, body)
+    cfg = ConfigStore(project).load()
     (project / "requirements.md").write_text("Create a simple task-focused Chinese interface.\n")
     git(project, "add", "requirements.md")
     git(project, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-m", "requirements")
@@ -289,8 +277,21 @@ async def shared_source(tmp_path, monkeypatch):
 
 async def test_both_arms_import_one_input_run_normally_and_never_approve(tmp_path, monkeypatch):
     parent, original_rid, source, cfg, agy = await shared_source(tmp_path, monkeypatch)
+    from auto_agents_2.output_limit_runtime import controller_identity
+
     original_events = parent.store.events()
-    engines, runs = {}, {}
+    original_configs = {parent.project: ConfigStore(parent.project).path.read_bytes()}
+    engines, runs, bootstrapped = {}, {}, []
+    initialize = skill_startup.initialize
+
+    def observe_startup(current, rid, target):
+        controller_identity(current.store.root)  # Must own the actual ordinary controller flock.
+        assert current.store.get(rid, "baseline") is None and target == "main"
+        assert current.config.load().active_provider == cfg.active_provider
+        bootstrapped.append((current.config.arm, rid))
+        return initialize(current, rid, target)
+
+    monkeypatch.setattr(skill_startup, "initialize", observe_startup)
     for arm in ("codex", "agy"):
         project = tmp_path / arm
         rid = initialize_arm(project, arm, source, cfg)
@@ -298,6 +299,22 @@ async def test_both_arms_import_one_input_run_normally_and_never_approve(tmp_pat
         current = ComparisonEngine(project, arm, agy, agent=agent,
             sandbox=SandboxRunner(project / ".aa2", _test_unconfined=True))
         agent.direct_engine = current
+        original_configs[project] = ConfigStore(project).path.read_bytes()
+        assert current.store.get(rid, "baseline") is None
+        assert ref_oid(project, f"refs/aa2/{rid}/baseline") is None
+        assert current.store.get(rid, skill_startup.KEY) is None
+        assert current.store.get(rid, skill_startup.PROJECT)["project"] == str(project)
+        copied = current.store.get(rid, "comparison/import")["artifacts"]
+        assert source["checkpoints"]["capture"]["artifact"]["hash"] in copied
+        with current.store.connect() as db:
+            owned = {h for (h,) in db.execute("SELECT hash FROM artifact_owners WHERE run_id=?", (rid,))}
+        assert set(copied) == owned
+
+        def allocate(*args, current=current, original=current.workspaces.allocate, **kwargs):
+            assert current.store.get(args[0], skill_startup.KEY)["phase"] == "completed"
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(current.workspaces, "allocate", allocate)
         current.storage = StorageMonitor(current.store.root, backing_volume_reader=fixture_host_volume)
         async def preflight():
             return {"ok": True, "fixture": True}
@@ -324,17 +341,72 @@ async def test_both_arms_import_one_input_run_normally_and_never_approve(tmp_pat
         assert ready, current.store.get(rid, "comparison/blocked")
         assert ready["status"] == "ready_for_user_comparison" and ready["input_hash"] == source["input_hash"]
         assert current.store.get(rid, "prototype") is None and current.store.get(rid, "prototype_approval") is None
-        assert current.store.get(rid, "design") is None and current.store.get(rid, "plan") is None
-        assert current.store.get(rid, "provider_research") == source["checkpoints"]["provider_research"]
+        assert all(current.store.get(rid, key) is None for key in ("design", "plan", "delivery/journal"))
+        assert all(current.store.get(rid, key) == value for key, value in source["checkpoints"].items())
+        assert current.authority.accepted(rid, "provider_research", current.store.get(rid, "provider_research"))
+        policy = SkillPolicyService(current.store).require_policy(rid, current.store.get(rid, "skills/policy"))
+        assert policy.baseline == ref_oid(current.project, f"refs/aa2/{rid}/baseline")
+        assert not policy.packages and set(current.workspaces.entries(policy.baseline)) == {"requirements.md"}
+        assert {name: row["kind"] for name, row in policy.provider_bindings.items()} == {
+            "codex": "codex", "retained-research-alias": "antigravity", "agy": "antigravity"}
+        expected = ("gpt-6.1-sol", "max") if arm == "codex" else ("gemini-3.8-flash-high", "high")
+        assert current.agent.settings == [("prototype", arm, *expected),
+                                          ("review", "codex", "unchanged-fixture-review", "medium")]
+        assert not any(q["key"] == "prototype-approval" for q in current.store.pending(rid))
         assert not any(stage in {"clarify", "provider_research", "design", "plan", "implement"} for stage, _ in current.agent.observed)
         before = len(current.agent.observed)
         assert initialize_arm(current.project, arm, source, cfg) == rid
         browser_environment(current.store.root / "cache/browsers")
         await current.start(run_id=rid)
         assert len(current.agent.observed) == before
+    assert bootstrapped == list(runs.items())
     assert runs["codex"] != runs["agy"]
+    assert all(ConfigStore(project).path.read_bytes() == raw for project, raw in original_configs.items())
     assert parent.store.run(original_rid)["stage"] == "provider_research"
     assert parent.store.events() == original_events
+
+
+@pytest.mark.parametrize("damage", ["bare_baseline", "started_prototype", "missing_binding", "wrong_arm"])
+async def test_incompatible_imported_arm_keeps_its_exact_retained_state(tmp_path, monkeypatch, damage):
+    _, _, source, cfg, agy = await shared_source(tmp_path, monkeypatch)
+    project = tmp_path / "arm"
+    rid = initialize_arm(project, "codex", source, cfg)
+    current = ComparisonEngine(project, "agy" if damage == "wrong_arm" else "codex", agy, agent=ComparisonAgent())
+    if damage == "bare_baseline":
+        current.store.checkpoint(rid, "baseline", git(project, "rev-parse", "HEAD"))
+    elif damage == "started_prototype":
+        current.store.checkpoint(rid, "prototype/pending", {"identity": "retained-fixture"})
+    elif damage == "missing_binding":
+        current.store.invalidate(rid, [skill_startup.PROJECT])
+    before = current.store.events()
+    run = current.store.run(rid)
+    with pytest.raises(StateConflict, match="preserve it"):
+        initialize_arm(project, current.config.arm, source, cfg)
+    with pytest.raises(StateConflict, match="preserve it"):
+        await current.start(run_id=rid)
+    assert current.store.run(rid) == run and current.store.events() == before
+    assert ref_oid(project, f"refs/aa2/{rid}/baseline") is None
+
+
+@pytest.mark.parametrize("change", ["clean_branch_switch", "clean_head_change"])
+async def test_unstarted_arm_rejects_changed_import_branch(tmp_path, monkeypatch, change):
+    from auto_agents_2.ordinary_managed_launch import controller_lock
+
+    _, _, source, cfg, agy = await shared_source(tmp_path, monkeypatch)
+    project = tmp_path / "arm"
+    rid = initialize_arm(project, "codex", source, cfg)
+    if change == "clean_branch_switch":
+        git(project, "switch", "-c", "different")
+    else:
+        git(project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--allow-empty", "-m", "Previous import HEAD is no longer selected")
+    head = git(project, "rev-parse", "HEAD")
+    current = ComparisonEngine(project, "codex", agy, agent=ComparisonAgent())
+    with controller_lock(current.store.root), pytest.raises(StateConflict, match="original requirements-only branch changed"):
+        await current._execute(rid)
+    assert git(project, "rev-parse", "HEAD") == head
+    assert current.store.get(rid, skill_startup.KEY) is None
+    assert ref_oid(project, f"refs/aa2/{rid}/baseline") is None
 
 
 async def test_import_rejects_corrupt_source_and_changed_manifest(tmp_path, monkeypatch):
