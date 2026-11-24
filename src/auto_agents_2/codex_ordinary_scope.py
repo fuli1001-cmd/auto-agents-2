@@ -54,7 +54,7 @@ class PendingCodexReview:
 @dataclass(frozen=True)
 class CodexMaterialRead:
     """The existing text challenge, bound to one pending isolated caller."""
-    parent: PendingCodexReview
+    parent: object  # The exact ordinary reviewer or owner-bound first-project action.
     state: Path
     run: str
     operation: str

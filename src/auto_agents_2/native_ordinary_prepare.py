@@ -493,8 +493,17 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     store = router.store
     forbidden = tuple(forbidden)
     policy_ref = store.get(run, 'skills/policy')
+    from .codex_ordinary_scope import active
+    from .codex_project_scope import ProjectAction
+    action = active(store.root) if isolated_codex else None
+    first_project = type(action) is ProjectAction
 
     def owner_now():
+        if first_project:
+            action.require_call(router,run,operation,workspace,access)
+            if (stage!=action.stage or not fresh or action.owner['request']!=digest([context,strict_schema(schema)])):
+                raise PolicyViolation('First isolated Codex compile changed its owner request')
+            return action.owner
         return ordinary_owner(router, stage, context, schema, workspace, run, operation, fresh, access, policy_ref)
 
     owner = owner_now()
@@ -502,8 +511,9 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
             or policy.version != 2 or policy.skill_projection is not None
             or any(row.purpose.startswith('skill_') for row in policy.mounts)):
         raise PolicyViolation('Local native compilation needs its normal owner and unprojected v2 policy')
-    if isolated_codex and (private_backing is not None or (owner['kind'],owner['role'],owner['stage']) !=
-                          ('codex','read_only','review') or not router.config.load().isolated_provider_login):
+    if isolated_codex and (private_backing is not None or owner['kind']!='codex'
+            or not first_project and (owner['role'],owner['stage'])!=('read_only','review')
+            or not router.config.load().isolated_provider_login):
         raise PolicyViolation('Only the ordinary isolated Codex reviewer may use this selection')
     owner_hash = digest(owner)
     fields = {name: owner[name] for name in ('stage', 'run', 'operation', 'role', 'attempt', 'provider', 'kind')}

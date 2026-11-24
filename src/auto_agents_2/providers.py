@@ -250,6 +250,13 @@ class ProviderRouter:
         token = _workspace_access.set((operation, access)) if access is not None else None
         try:
             with provider_scope():
+                from .codex_project_scope import active as first_project, bind_action
+                project = first_project(self.store,run_id)
+                if project is not None:
+                    from .codex_ordinary_scope import ordinary_codex_scope
+                    action = bind_action(project,self,stage,context,schema,workspace,run_id,operation,fresh,access)
+                    with ordinary_codex_scope(action):
+                        return await self._invoke_access(stage,context,schema,workspace,run_id,operation,fresh,access=access)
                 return await self._invoke_access(stage, context, schema, workspace, run_id, operation, fresh, access=access)
         finally:
             if token is not None:
@@ -258,6 +265,12 @@ class ProviderRouter:
     def _require_skill_dispatch(self, stage, run_id, operation, access, *, request=None):
         from .codex_ordinary_scope import active as ordinary_codex
         ordinary = ordinary_codex(self.store.root)
+        from .codex_project_scope import ProjectAction
+        if type(ordinary) is ProjectAction:
+            if request is None or stage != ordinary.stage or not request[3]:
+                raise StateConflict("First isolated Codex project requires its bound action")
+            ordinary.require_call(self,run_id,operation,request[2],access)
+            return ordinary
         if ordinary is not None and self.store.get(run_id,"skills/policy") is None:
             raise StateConflict("Ordinary isolated Codex lost its frozen skill policy")
         if self.store.get(run_id, "skills/policy") is not None:
@@ -303,7 +316,7 @@ class ProviderRouter:
         ordinary = ordinary_codex(self.store.root)
         if ordinary is not None:
             ordinary.require_call(self,run_id,operation,workspace,access)
-            if stage!="review" or not fresh:
+            if stage!=getattr(ordinary,'stage','review') or not fresh:
                 raise StateConflict("Isolated Codex is limited to the selected fresh ordinary review")
         failed_read = provider_read_binding(self.store, stage, workspace, run_id, access)
         if failed_read is not None:
@@ -405,9 +418,10 @@ class ProviderRouter:
                     and self.store.get(run_id, "candidate-cleanup/" + data["writer"]["attempt"])):
                 return schema.model_validate(retained["result"])
             raise StateConflict("Candidate attempt already reserved or failed; preserve source, counts and refusal")
-        self._require_skill_dispatch(stage, run_id, operation, access, request=(context, schema, workspace, True))
+        ordinary=self._require_skill_dispatch(stage, run_id, operation, access, request=(context, schema, workspace, True))
         candidates.verify_seal(access.candidate, access.input_seal)
-        effective = self.effective(stage, cfg.active_provider)
+        effective = (self.config.resolve(stage,cfg.active_provider,isolated_native=True) if ordinary
+                     else self.effective(stage,cfg.active_provider))
         reservation = {"version": 1, "input": identity, "status": "reserved",
             "provider": effective["provider"], "model": effective["model"], "effort": effective["effort"],
             "config_hash": effective["fingerprint"], "attempt": data["writer"]["attempt"]}
@@ -668,11 +682,13 @@ class ProviderRouter:
             require_binding(scope.incident)
         semantic_context, semantic_workspace = context, workspace
         from .codex_ordinary_scope import CodexMaterialRead, active as ordinary_codex
+        from .codex_project_scope import ProjectAction
         ordinary = ordinary_codex(self.store.root)
         material_probe = type(ordinary) is CodexMaterialRead
         if ordinary is not None:
             ordinary.require_call(self,run_id,operation,workspace,selected_access)
-            if scope is not None or failed_read is not None or access is not None:
+            if (scope is not None or failed_read is not None or access is not None and
+                    (type(ordinary) is not ProjectAction or ordinary.owner['role']!='author')):
                 raise StateConflict("Protected ordinary Codex cannot inherit another execution scope")
         presentation_owner = (operation + "/output-limit/" + digest(scope.incident.record()["request"])
                               if scope is not None else operation)
@@ -1062,7 +1078,7 @@ class ProviderRouter:
                         retryable=diagnostic not in {INPUT_LIMIT_DIAGNOSTIC, CONTEXT_LIMIT_DIAGNOSTIC, MODEL_UNAVAILABLE_DIAGNOSTIC, MOUNT_LIMIT_DIAGNOSTIC}
                         and any(t in message.lower() for t in
                             ("timeout", "timed out", "429", "503", "connection", "rate limit", "capacity", "overloaded")))
-                if (access or read_access or selected_access is not None
+                if (ordinary is not None or access or read_access or selected_access is not None
                         and selected_access.mode == "read_only" and selected_access.candidate is not None
                         and selected_access.purpose == "implementation_review"):
                     failure_facts.require_compatible_protocol(decoder, returncode=process.returncode,
@@ -1119,7 +1135,7 @@ class ProviderRouter:
                         if (str(UUID(decoder.session))!=decoder.session or len(decoder.messages)!=1
                                 or json.loads(decoder.messages[0]) != json.loads(response)):
                             raise ValueError
-                        if not material_probe:
+                        if not material_probe and access is None:
                             WorkflowAuthority(SimpleNamespace(store=self.store,config=self.config,artifacts=artifact_store)).validate(
                                 run_id,result,semantic_context)
                     except (InvalidStructuredResponse,ValueError,TypeError) as exc:
@@ -1139,14 +1155,22 @@ class ProviderRouter:
                         material_result[ordinary.key] = {**confirm_read(result,ordinary.expected),
                             "capability":ordinary.key.split('/')[-1],"scope":"text read; not task correctness"}
 
+                    writer_cleanup = {}
+                    if access is not None:
+                        author_attempt=ordinary.owner['attempt']
+                        writer_cleanup['candidate-cleanup/'+author_attempt] = {
+                            "version":1,"attempt":author_attempt,"transport_attempt":aid,"status":"cleaned",
+                            "supervisor":str(process.record),"lease":access.lease,"outcome":"success"}
+
                     def publication(db, _):
                         get = lambda key: self.store.checkpoint_get_db(db,run_id,key)
                         if (cleanup is None or get("control/cancel") or get(infra_key)!=claim or get(cleanup_key) is not None
                                 or get("invocation/"+operation) is not None or get("provider-result/"+operation) is not None
-                                or not ordinary.owns(get)
+                                or not (ordinary.owns_launch(get) if type(ordinary) is ProjectAction else ordinary.owns(get))
+                                or any(get(name) is not None for name in writer_cleanup)
                                 or get("skills/policy")!=ordinary_launch.owner["policy"]):
                             raise StateConflict("Ordinary Codex completion lost its managed attempt")
-                        return {infra_key:{**claim,"pending":False},cleanup_key:cleanup,**material_result}
+                        return {infra_key:{**claim,"pending":False},cleanup_key:cleanup,**material_result,**writer_cleanup}
                 artifact = ArtifactStore(self.store.root).put(result.model_dump(mode="json"), stage)
                 self.store.checkpoints(run_id, {
                     f"provider-result/{operation}": {"attempt": aid, "artifact": artifact, "usage": decoder.usage.model_dump()},
@@ -1211,6 +1235,8 @@ class ProviderRouter:
                         raise ProviderError("Candidate cleanup lost its exact writer reservation")
                     if process is None or not process.cleanup_confirmed:
                         return  # Unknown remains occupied; no fabricated not-started proof.
+                    if ordinary_launch is not None and outcome=="success":
+                        return  # The exact writer cleanup was published atomically with completion.
                     self.store.checkpoint(run_id, "candidate-cleanup/" + data["writer"]["attempt"], {
                         "version": 1, "attempt": data["writer"]["attempt"], "transport_attempt": aid,
                         "status": "cleaned", "supervisor": str(process.record), "lease": access.lease,

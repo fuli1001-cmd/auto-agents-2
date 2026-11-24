@@ -229,7 +229,7 @@ class WorkflowEngine:
                 if attached and (attached["status"] == "PAUSED" or self.store.get(attached["id"], "control/cancel")):
                     return attached
             startup_config = self.config.load()
-            codex_review = None
+            codex_review = first_login = None
             if self._startup_login is not None or startup_config.isolated_provider_login:
                 if not new_iteration:
                     requested = self.store.run(run_id) if run_id else self.store.current()
@@ -239,17 +239,21 @@ class WorkflowEngine:
                         return requested
                 if startup_config.isolated_provider_login:
                     from .codex_ordinary_scope import validate_local
-                    if not new_iteration and not stop_after:
+                    if new_iteration and not stop_after and run_id is None and self._startup_login is None:
+                        from .codex_project_scope import recognize
+                        first_login = await recognize(self,startup_config,provider,source)
+                    elif not new_iteration and not stop_after:
                         codex_review = await validate_local(self,startup_config,requested,provider)
-                    if codex_review is None:
+                    if codex_review is None and first_login is None:
                         await require_configured_startup_login(startup_config, provider, project_state=self.store.root)
-                if codex_review is None:
+                if codex_review is None and first_login is None:
                     self._startup_login.require(startup_config, provider)
                 else:
                     # The existing selected config was bound without re-activating it.
                     provider = None
                 if self.config.load() != startup_config:
-                    status = StartupLoginStatus("codex" if codex_review is not None else self._startup_login.kind,
+                    status = StartupLoginStatus("codex" if codex_review is not None or first_login is not None
+                                                else self._startup_login.kind,
                                                 LoginState.UNKNOWN)
                     raise StartupLoginBlocked(status.message() + "配置已变化，未启动或恢复任务。")
             self.store.migrate()
@@ -288,8 +292,8 @@ class WorkflowEngine:
                 "count_limits_enforced": False,
                 "message": "生成及验收阶段的累计实现、诊断和停滞次数仅供决策参考；旧轮数上限不再触发停止。"})
             if self.store.get(rid, "control/cancel"):
-                if codex_review is not None:
-                    raise PolicyViolation("The pending isolated Codex review was cancelled")
+                if codex_review is not None or first_login is not None:
+                    raise PolicyViolation("The isolated Codex project or pending review was cancelled")
                 self.store.checkpoint(rid, "control/cancel", False)
             self.store.update(rid, status="RUNNING", pause_reason=None, incident_id=None)
             from .review_authority import VERSION as authority_version
@@ -304,14 +308,17 @@ class WorkflowEngine:
             collector.add_done_callback(supervise_monitor)
             preflight_complete = False
             try:
-                if codex_review is not None:
+                if codex_review is not None or first_login is not None:
                     from .codex_ordinary_scope import ordinary_codex_scope, ReviewRecorded
+                    from .codex_project_scope import FirstProject, project_scope
+                    scope = (ordinary_codex_scope(codex_review) if codex_review is not None else
+                             project_scope(FirstProject(self.store.root,rid,*first_login)))
                     try:
                         await self._storage_boundary(rid,"startup",force=True)
                         report = await self.toolchain.check()
                         self.store.checkpoint(rid,"environment/preflight",report)
                         self.store.event(rid,"environment.preflight_passed",report)
-                        with ordinary_codex_scope(codex_review):
+                        with scope:
                             await self._execute(rid)
                         raise PolicyViolation("The original isolated Codex review was not reached")
                     except ReviewRecorded:
@@ -2051,6 +2058,8 @@ class WorkflowEngine:
             await self.authority.reaudit_delivery(rid, journal)
             return await self.delivery.finish(rid)
         run = self.store.run(rid)
+        from .codex_project_scope import active as first_codex_project
+        first_project = first_codex_project(self.store,rid)
         raw = self.store.get(rid, "capture")
         if not raw:
             raw = await capture(run["data"]["source"], self.artifacts)
@@ -2074,6 +2083,8 @@ class WorkflowEngine:
         base = self.store.get(rid, "baseline")
         work = self.workspaces.allocate(rid, "integration", base)
         self.resources.register(work, "worktree", rid)
+        if first_project and ProjectProfile.detect(work,self.config.load().project_profile).has_frontend:
+            raise PolicyViolation("First isolated Codex project does not include UI work")
         if self.store.get(rid, "plan_revision/pending-handoff") and not stop_after:
             materialize_plan(self.store, rid, work, parse_plan(self.store.get(rid, "plan")))
         reuse = self.store.get(rid, "candidate/readme") or {}
@@ -2129,6 +2140,8 @@ class WorkflowEngine:
                 result = await reentry.refresh(rid, work, context) if turn == 0 else None
                 if result is None:
                     result = await self._candidate_intake(rid, work, context)
+                if first_project and (result.questions or result.frontend or result.ui_changes):
+                    raise PolicyViolation("First isolated Codex project requires complete non-UI requirements")
                 if result.questions:
                     if getattr(result, "output_protocol", None) == "workspace-files-v1":
                         self._require_intake_binding(rid, self.store.get(rid, "candidate/clarify"))
@@ -2150,6 +2163,9 @@ class WorkflowEngine:
                     raise Replan("clarify", "Restore the original request's acceptance criteria before assessing coverage")
                 if ProjectProfile.detect(work, self.config.load().project_profile).has_frontend:
                     result.frontend = True
+                if first_project and (not any(row.status=="changed" for row in result.coverage)
+                        or any(row.status=="unknown" for row in result.coverage)):
+                    raise PolicyViolation("First isolated Codex project requires an identified implementation change")
                 review = (await self._candidate_intake_review(rid, result, context, turn)
                           if getattr(result, "output_protocol", None) == "workspace-files-v1" else
                           await self._invoke("coverage_review", {**context, "assessment": result.model_dump()},
@@ -2157,6 +2173,8 @@ class WorkflowEngine:
                 if not review.approved:
                     context["review_feedback"] = review.model_dump()
                     self.store.checkpoint(rid, "clarify_context", context)
+                    if first_project:
+                        raise PolicyViolation("Independent coverage rejected the first isolated Codex project")
                     continue
                 assessment = result.model_dump()
                 brief_updates = UIDesign(self.store, self.artifacts).brief_updates(
@@ -2197,6 +2215,8 @@ class WorkflowEngine:
             except VisualBriefStale as exc:
                 raise Replan("clarify", str(exc)) from exc
         all_satisfied, problems = validate_coverage(result, work)
+        if first_project and (all_satisfied or any(row.status=="unknown" for row in result.coverage)):
+            raise PolicyViolation("First isolated Codex project requires an identified implementation change")
         self._replan_contract(rid, "coverage", not problems and all(c.status != "unknown" for c in result.coverage))
         if problems:
             raise Replan("clarify", "; ".join(problems))
@@ -2804,14 +2824,18 @@ class WorkflowEngine:
     async def _develop(self, rid, integration, plan, context):
         cfg = self.config.load()
         from .codex_ordinary_scope import active as ordinary_codex
+        from .codex_project_scope import active as first_codex_project
         scoped = ordinary_codex(self.store.root)
+        first_project = first_codex_project(self.store,rid)
+        if first_project and len(plan.tasks)!=1:
+            raise PolicyViolation("The first isolated Codex project must retain its single task")
         from .delivery_design_reentry import (
             DeliveryDesignReentry,
             authority_read_snapshot,
             current_published_plan_consumer,
         )
         published = current_published_plan_consumer(self, rid)
-        if scoped is not None and published is not None:
+        if (scoped is not None or first_project) and published is not None:
             raise PolicyViolation("Isolated Codex review cannot resume a design-plan task handoff")
         design_owner = DeliveryDesignReentry(self) if published is not None else None
         design_key = published["delivery_design_reentry"] if published is not None else None
@@ -2835,7 +2859,8 @@ class WorkflowEngine:
                 design_owner.finish_task_batch(rid, design_key)
         from .candidate_preparation_success import entry as preparation_entry
         from .task_plan_continuity import retained_record
-        if scoped is not None:
+        if scoped is not None or first_project:
+            # This limited isolated route cannot take another task's handoff.
             # Resume of a single pending reviewer is not permission to complete
             # a sibling's prepared merge, done update or Git anchor.
             done = set(self.store.get(rid, "develop/done", []))
@@ -2869,7 +2894,7 @@ class WorkflowEngine:
                 if preparation_entry(self, rid, task, plan, saved, original['context'] if original else context) is not None:
                     continue  # Exact same-authority completed proof; no new review/contract.
             if task.id in self.store.get(rid, "develop/done", []) or retained_record(saved):
-                if scoped is not None:
+                if scoped is not None or first_project:
                     retained_review = saved.get("review", {})
                     if not retained_review.get("approved") or not self.authority.reusable(rid, retained_review):
                         raise PolicyViolation("Isolated Codex review cannot re-audit another task")
@@ -2924,7 +2949,7 @@ class WorkflowEngine:
                 from .candidate_task_handoff import snapshot as integration_snapshot
                 integration_image = integration_snapshot(self, integration, base)
             outcomes = await collect_batch([self._observed_task(rid, task, base, plan, context) for task in batch])
-            if scoped is not None:
+            if scoped is not None or first_project:
                 if len(outcomes)==1 and isinstance(outcomes[0],BaseException):
                     raise outcomes[0]
                 raise PolicyViolation("Isolated Codex resume cannot proceed to task integration")
@@ -3594,6 +3619,9 @@ class WorkflowEngine:
             if self.authority.identity(rid) != pending["authority_sources"]:
                 raise StateConflict("Research authority changed while its author was running")
             recovery.validate(rid, document)
+            from .codex_project_scope import active as first_codex_project
+            if first_codex_project(self.store,rid) and (document.questions or document.sources):
+                raise PolicyViolation("First isolated Codex project cannot follow up or acquire external research")
             if document.questions:
                 answer = await self._questions(rid, "provider_research", document.questions, digest(document.model_dump()))
                 pending.update(phase="answered", followup_context={**pending["request"], "provider_research_answer": answer,
@@ -3712,6 +3740,9 @@ class WorkflowEngine:
             return document.model_dump()
         with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
             candidates.verify_seal(ref, ref.seal)
+            from .codex_project_scope import active as first_codex_project
+            if first_codex_project(self.store,rid) and document.questions:
+                raise PolicyViolation("First isolated Codex project cannot start architecture question re-entry")
             if document.questions:
                 from .design_documents import DesignQuestions
                 resolution = await self._invoke("design", {**pending["request"],
@@ -3796,6 +3827,11 @@ class WorkflowEngine:
             self.store.checkpoint(rid, key, pending)
         ref = CandidateRef.model_validate(pending["candidate"])
         document = PlanMetadata.model_validate(pending["metadata"])
+        from .codex_project_scope import active as first_codex_project
+        if first_codex_project(self.store,rid) and (document.mode!="implementation" or len(document.tasks)!=1
+                or document.tasks[0].depends_on or document.preview or document.runtime_prepare
+                or document.environment_file or document.requirements_file or verification_only or rebuilding):
+            raise PolicyViolation("First isolated Codex project requires one non-UI task without external dependencies")
         data, work = candidates.record(ref), Path(ref.source)
         candidates.verify_seal(ref, ref.seal)
         if pending.get("integrated"):
@@ -3944,10 +3980,17 @@ class WorkflowEngine:
             if completion_out is not None:
                 completion_out["receipt"] = saved
             return ref, environment
+        profile = ProjectProfile.detect(work, self.config.load().project_profile)
+        from .codex_project_scope import active as first_codex_project
+        if first_codex_project(self.store,rid):
+            from .environment import dependency_source_inputs
+            config = self.config.load()
+            conda, _, _, dependencies = dependency_source_inputs(work,config.environment,protected=config.sensitive_paths)
+            if conda or dependencies.requirements or dependencies.constraints or profile.node_roots or profile.has_frontend:
+                raise PolicyViolation("First isolated Codex project cannot prepare external project dependencies")
         started = {"version": 1, "status": "started", "input_seal": ref.seal, "plan_hash": contract_hash,
                    **({"inspection_owner": inspection_owner} if inspection_owner else {})}
         self.store.checkpoint(rid, key, started)
-        profile = ProjectProfile.detect(work, self.config.load().project_profile)
         mounts = []
         for directory in profile.node_roots:
             relative = directory.relative_to(work)
@@ -4538,7 +4581,8 @@ class WorkflowEngine:
                 self._task_approval_context(rid, work, context)
                 self._task_design_context(rid, work)
                 from .codex_ordinary_scope import active as ordinary_codex, ReviewRecorded
-                if ordinary_codex(self.store.root) is not None:
+                from .codex_project_scope import active as first_codex_project
+                if ordinary_codex(self.store.root) is not None or first_codex_project(self.store,rid):
                     # The normal invocation, issue, and task review are already
                     # recorded. Leave all downstream acceptance/recovery alone.
                     raise ReviewRecorded()

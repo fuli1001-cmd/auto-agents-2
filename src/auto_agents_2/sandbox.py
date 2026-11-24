@@ -263,16 +263,21 @@ class SandboxRunner:
         if ordinary_codex is not None:
             from .codex_ordinary_runtime import OrdinaryCodexLaunch
             from .codex_ordinary_scope import CodexMaterialRead, active
+            from .codex_project_scope import ProjectAction
             from .managed_process import spawn_managed
             from .store import Store
 
             scope = active(self.root)
             probe = type(scope) is CodexMaterialRead
-            expected = ('material_probe','material_probe') if probe else ('review','implementation_review')
+            project_action = type(scope) is ProjectAction
+            expected = (('read_only','material_probe','material_probe') if probe else
+                        (scope.owner['role'],scope.stage,scope.access.purpose) if project_action else
+                        ('read_only','review','implementation_review'))
             if (type(ordinary_codex) is not OrdinaryCodexLaunch or scope is None or capability is not None
                     or scope.run != ordinary_codex.run or scope.operation != ordinary_codex.operation
-                    or (policy.version,policy.kind,policy.role,policy.stage,policy.purpose) != (2,'codex','read_only',*expected)
-                    or policy.provider != scope.provider or cwd != (scope.workspace if probe else Path(scope.candidate.source))):
+                    or (policy.version,policy.kind,policy.role,policy.stage,policy.purpose) != (2,'codex',*expected)
+                    or policy.provider != scope.provider
+                    or cwd != (scope.workspace if probe or project_action else Path(scope.candidate.source))):
                 raise PolicyViolation('Only a locally recognized exact ordinary Codex reviewer may launch')
             store = Store(self.root.parent)
             with ordinary_codex.pinned(self,argv,cwd,env,policy,transport_attempt) as (command,fds):
@@ -281,7 +286,7 @@ class SandboxRunner:
                 with store.connect() as db:
                     db.execute('BEGIN IMMEDIATE')
                     get = lambda name: store.checkpoint_get_db(db,scope.run,name)
-                    if (get("control/cancel") or not scope.owns(get)
+                    if (get("control/cancel") or not (scope.owns_launch(get) if project_action else scope.owns(get))
                             or get("skills/policy")!=ordinary_codex.owner["policy"]
                             or any(get(name) is not None for name in
                                 (key,"invocation/"+scope.operation,"provider-result/"+scope.operation))):

@@ -151,7 +151,9 @@ async def observe_material(router, scope, effective, run, work, access, image_re
 def prepare(router, scope, context, schema, work, run, operation, access, attempt, root, out, schema_file,
             files, overlays, assets, eff):
     from .codex_ordinary_scope import CodexMaterialRead
+    from .codex_project_scope import ProjectAction
     probe = type(scope) is CodexMaterialRead
+    project_action = type(scope) is ProjectAction
     policy_ref = router.store.get(run,'skills/policy')
     scope.require_call(router,run,operation,work,access)
     if probe:
@@ -164,9 +166,14 @@ def prepare(router, scope, context, schema, work, run, operation, access, attemp
                  'attempt':digest([run,operation]),'provider':scope.provider,'kind':'codex','policy':policy_ref,
                  'access':digest(None),'request':digest([context,scope.key])}
     else:
-        owner = ordinary_owner(router,'review',context,schema,work,run,operation,True,access,policy_ref)
-        if not owner or owner['role']!='read_only' or owner['provider']!=scope.provider or owner['kind']!='codex':
-            raise PolicyViolation('No existing ordinary read-only Codex review owner')
+        owner = (scope.owner if project_action else
+                 ordinary_owner(router,'review',context,schema,work,run,operation,True,access,policy_ref))
+        if (not owner or owner['provider']!=scope.provider or owner['kind']!='codex'
+                or not project_action and owner['role']!='read_only'):
+            raise PolicyViolation('No existing exact ordinary Codex owner')
+    stage = owner['stage']
+    writing = owner['role']=='author'
+    purpose = 'material_probe' if probe else access.purpose
     controller, backing = _configured_codex_backing(scope.provider,router.store.root,scope.selection)
     private = require_backing_path(backing,state=controller,provider=scope.provider,kind='codex',
                                    authorization_ref=scope.selection)
@@ -192,19 +199,21 @@ def prepare(router, scope, context, schema, work, run, operation, access, attemp
     cli.update(HOME=str(home_target),TMPDIR=str(temporary_target),CODEX_HOME=str(home_target),
                LANG='C',LC_ALL='C',CODEX_REFRESH_TOKEN_URL_OVERRIDE='')
     native = {'approval_policy':'never','features':{'plugins':False}}
+    if writing:
+        native['sandbox_mode']='workspace-write'
     if os.path.lexists(_UNAPPROVED_SYSTEM_REQUIREMENTS):
         raise PolicyViolation('Host-managed Codex settings need an explicit projection')
     resolver_target = Path('/etc/resolv.conf')
     resolver = resolver_target.resolve(strict=True)
     if resolver not in {resolver_target, Path('/mnt/wsl/resolv.conf')}:
         raise PolicyViolation('Ordinary Codex requires the system or supported WSL resolver')
-    tools = tuple(Path('/usr/bin')/name for name in _READ_TOOLS)
+    tools = tuple(Path('/usr/bin')/name for name in (*_READ_TOOLS,*(['mkdir'] if writing else [])))
     sys_paths = tuple(map(Path,('/etc/hosts','/etc/nsswitch.conf','/etc/ssl/certs/ca-certificates.crt')))
     loader_source = _LOADER.resolve(strict=True)
     if loader_source != _LIBS/_LOADER.name:
         raise PolicyViolation('Ordinary Codex requires the exact protected Linux loader')
     observed = tuple((path,_system_input(path)) for path in (*sys_paths,*tools,resolver,loader_source,Path('/usr/bin/bwrap')))
-    mount_rows = [_mount(work,'source'),*(_mount(Path(image.path),'runtime') for image in images),
+    mount_rows = [_mount(work,'source','write' if writing else 'read'),*(_mount(Path(image.path),'runtime') for image in images),
         _mount(_LIBS,'system'),*(_mount(row,'system') for row in (*sys_paths,*tools)),
         _mount(home,'native_private','write',home_target),_mount(tmp,'scratch','write',temporary_target),
         _mount(daemon,'native_private','write',Path(f'/tmp/codex-daemon-{os.geteuid()}')),_mount(out,'output','write')]
@@ -215,7 +224,7 @@ def prepare(router, scope, context, schema, work, run, operation, access, attemp
     for source,dest in overlays:
         mount_rows.append(_mount(source,'public_git' if dest==work/'.git' else 'material',target=dest))
     fields={key:owner[key] for key in ('stage','run','operation','role','attempt','provider','kind')}
-    policy = ProviderInvocationPolicy(version=2, **fields, purpose='material_probe' if probe else 'implementation_review',
+    policy = ProviderInvocationPolicy(version=2, **fields, purpose=purpose,
         access_hash=owner['access'],authorization_ref=digest(owner),base_config=eff['fingerprint'],
         model=eff['model'],effort=eff['effort'],native_identity={'executable':exe.path,'executable_sha256':exe.sha256},
         mounts=mount_rows,cli_environment_hash=digest(cli),tool_environment_hash=digest({}),tools=[],
@@ -224,7 +233,7 @@ def prepare(router, scope, context, schema, work, run, operation, access, attemp
     if probe:
         layer = router.transports['codex'].policy_layer(native,policy,{})
     else:
-        compiled = compile_local(router,'review',context,schema,work,run,operation,fresh=True,access=access,
+        compiled = compile_local(router,stage,context,schema,work,run,operation,fresh=True,access=access,
             policy=policy,cwd=work,transport_attempt=attempt,native_settings=native,cli_environment=cli,
             tool_environment={},forbidden=tuple(p for p in protected if p.exists()),isolated_codex=True)
         layer, policy = compiled.codex_layer, compiled.policy
@@ -232,9 +241,9 @@ def prepare(router, scope, context, schema, work, run, operation, access, attemp
         forced_login_method='chatgpt',cli_auth_credentials_store='file',check_for_update_on_startup=False,agents={'enabled':False})
     layer['features'] = code_mode_features({k:v for k,v in layer['features'].items() if k!='multi_agent'})
     if (layer['permissions']['aa2-invocation']['filesystem'].get(str(home_target))!='deny'
-            or layer['permissions']['aa2-invocation']['filesystem'].get(str(work))!='read'
+            or layer['permissions']['aa2-invocation']['filesystem'].get(str(work))!=('write' if writing else 'read')
             or layer['permissions']['aa2-invocation']['network']!={'enabled':False}):
-        raise PolicyViolation('Ordinary Codex native child profile is not isolated/read-only')
+        raise PolicyViolation('Ordinary Codex native child profile differs from its exact owner permissions')
     config = home/'config.toml'
     raw_config = ''.join(json.dumps(k)+' = '+_table(v)+'\n' for k,v in layer.items()).encode()
     atomic_write(config,raw_config.decode())
