@@ -121,7 +121,13 @@ async def finish_supervisor(process, record):
         raise PolicyViolation("Supervisor exited without cleanup confirmation; resources retained")
 
 
-async def spawn_managed(command, cwd, env, state_root, paths, *, _incident_launch=None):
+async def spawn_managed(command, cwd, env, state_root, paths, *, _incident_launch=None, pinned_fds=()):
+    pinned_fds = tuple(pinned_fds)
+    if ((_incident_launch is not None and pinned_fds)
+            or any(type(fd) is not int or fd < 3 for fd in pinned_fds)
+            or len(pinned_fds) != len(set(pinned_fds)) or len(pinned_fds) > 12):
+        raise ValueError("Invalid managed launch input descriptors")
+    fd_argument = ["--aa2-pinned-fds=" + ",".join(map(str, pinned_fds))] if pinned_fds else []
     record = state_root / "processes" / (identifier("process") + ".json")
     write_json(record, {"version": 3, "status": "starting", "paths": [str(p) for p in paths], "cwd": str(cwd)})
     parent = child = process = managed = creation = None
@@ -130,9 +136,9 @@ async def spawn_managed(command, cwd, env, state_root, paths, *, _incident_launc
             _incident_launch.claim(command, cwd, env, record)
         parent, child = socket.socketpair()
         coroutine = asyncio.create_subprocess_exec(
-            sys.executable, "-I", str(Path(__file__).with_name("process_supervisor.py")), str(child.fileno()), str(record), *command,
+            sys.executable, "-I", str(Path(__file__).with_name("process_supervisor.py")), str(child.fileno()), str(record), *fd_argument, *command,
             cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, start_new_session=True, pass_fds=(child.fileno(),), limit=8 * 1024 * 1024)
+            stderr=asyncio.subprocess.PIPE, start_new_session=True, pass_fds=(child.fileno(), *pinned_fds), limit=8 * 1024 * 1024)
         try:
             creation = asyncio.create_task(coroutine)
         except BaseException:

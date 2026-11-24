@@ -1,0 +1,278 @@
+"""Targeted tests of normal scope and immutable preparation. No model or real login."""
+from pathlib import Path
+
+import pytest
+
+from test_product_codex_review_preparation import review, scope, source
+from auto_agents_2 import codex_ordinary_runtime as runtime, codex_ordinary_scope as scoped
+from auto_agents_2.codex_packaged_runtime import packaged_bwrap, packaged_code_mode_host
+from auto_agents_2.engine import WorkflowEngine
+from auto_agents_2.errors import PolicyViolation
+from auto_agents_2.managed_process import spawn_managed as real_spawn_managed
+from auto_agents_2.models import ReviewResult, strict_schema
+from auto_agents_2.native_executable import ExecutableObservation
+from auto_agents_2.provider_login_readiness import LoginState, StartupLoginStatus
+from auto_agents_2.util import write_json
+
+
+def existing(review):
+    lab, _, case, _, _, fake, schema, output, _ = review
+    engine = WorkflowEngine(lab.project,sandbox=lab.runner)
+    lab.store.update(lab.run,stage='develop')
+    cfg = engine.config.load()
+    captured = engine.artifacts.put('fixture reviewed requirement','original-input')
+    lab.store.checkpoint(lab.run,'capture',{'artifact':captured,'hash':captured['hash']})
+    case.context['project'] = engine.contexts.build(Path(case.access.candidate.source))
+    return lab,case,fake,schema,output,engine,cfg
+
+
+def test_startup_selects_the_exact_existing_pending_reviewer_only(review):
+    lab,case,_,_,_,engine,cfg=existing(review)
+    run=lab.store.run(lab.run)
+    target=scoped.existing_target(engine,cfg,run,None)
+    assert target[:4]==(lab.run,'T1',case.operation,case.access.candidate)
+    assert scoped.existing_target(engine,cfg,run,'antigravity') is None
+    assert scoped.existing_target(engine,cfg,{**run,'stage':'design'},None) is None
+    assert scoped.existing_target(engine,cfg,None,None) is None
+    lab.store.checkpoint(lab.run,'infra/'+case.operation+'/codex',{'pending':True})
+    with pytest.raises(PolicyViolation,match='without redispatch'):
+        scoped.existing_target(engine,cfg,run,None)
+
+
+@pytest.mark.parametrize('changes',['unchanged','changed','unvalidated'])
+async def test_local_recognition_cannot_promote_readiness_share_or_switch(review,monkeypatch,changes):
+    lab,case,fake,_,_,engine,cfg=existing(review)
+    from auto_agents_2 import provider_login_readiness as readiness
+    monkeypatch.setattr(readiness,'_installed_controller_state',lambda: fake.state)
+
+    async def observe(*args,**kwargs):
+        if changes=='changed':
+            replacement=fake.leaf.with_suffix('.swap')
+            replacement.write_bytes(b'other purely synthetic leaf')
+            replacement.chmod(0o600)
+            replacement.replace(fake.leaf)
+        return StartupLoginStatus('codex',LoginState.PRESENT_UNVALIDATED if changes=='unvalidated'
+                                  else LoginState.LOCAL_RECOGNIZED), {'test_only':'guidance'}
+    monkeypatch.setattr(scoped,'configured_startup_report',observe)
+    if changes!='unchanged':
+        expect=readiness.StartupLoginBlocked if changes=='unvalidated' else PolicyViolation
+        with pytest.raises(expect):
+            await scoped.validate_local(engine,cfg,lab.store.run(lab.run),None)
+        return
+    binding=await scoped.validate_local(engine,cfg,lab.store.run(lab.run),None)
+    assert binding.executable==ExecutableObservation.read(fake.program)
+    assert binding.candidate==case.access.candidate
+    assert cfg==engine.config.load()
+    binding.require_call(engine.agent,lab.run,case.operation,Path(case.access.candidate.source),case.access)
+    with pytest.raises(PolicyViolation,match='not authorized'):
+        binding.require_call(engine.agent,lab.run,case.operation+'/response-retry/1',
+                             Path(case.access.candidate.source),case.access)
+    assert scoped.active(engine.store.root) is None
+    assert not list((engine.store.root/'processes').glob('*.json'))
+
+
+async def test_preparation_contains_readonly_source_auth_leaf_pinned_inputs_and_not_host_home(review,monkeypatch):
+    lab,case,fake,schema_path,output,engine,cfg=existing(review)
+    from auto_agents_2 import provider_login_readiness as readiness
+    monkeypatch.setattr(readiness,'_installed_controller_state',lambda: fake.state)
+    async def observe(*args,**kwargs):
+        return StartupLoginStatus('codex',LoginState.LOCAL_RECOGNIZED),None
+    monkeypatch.setattr(scoped,'configured_startup_report',observe)
+    binding=await scoped.validate_local(engine,cfg,lab.store.run(lab.run),None)
+    work=Path(case.access.candidate.source)
+    context,schema=engine._prepare_invocation_context('review',case.context,ReviewResult,work,lab.run,case.operation,case.access)
+    write_json(schema_path,strict_schema(schema))
+    eff=engine.config.resolve('review','codex',isolated_native=True)
+    argv=(engine.agent,binding,context,schema,work,lab.run,case.operation,case.access,'physical-first',
+          output.parent,output,schema_path,[schema_path],[],[],eff)
+    with pytest.raises(PolicyViolation,match='protected authentication behavior'):
+        runtime.prepare(*argv)
+    monkeypatch.setattr(runtime,'_RUNTIME_SHA256',(binding.executable.sha256,
+        packaged_bwrap(binding.executable).sha256,packaged_code_mode_host(binding.executable).sha256))
+    launch=runtime.prepare(*argv)
+    assert launch.leaf==fake.leaf
+    assert [m for m in launch.policy.mounts if m.source==str(fake.leaf)][0].permission=='read'
+    assert not any(m.source==str(fake.private) for m in launch.policy.mounts)
+    assert [m for m in launch.policy.mounts if m.purpose=='source'][0].permission=='read'
+    assert launch.env['CODEX_REFRESH_TOKEN_URL_OVERRIDE']==''
+    assert '/usr/bin/bwrap' not in launch.command[1:]
+    config, config_target, raw = launch.frozen_files[0]
+    assert config.name==config_target.name=='config.toml'
+    import tomllib
+    settings=tomllib.loads(raw.decode())
+    profile=settings['permissions']['aa2-invocation']
+    assert profile['filesystem'][str(launch.leaf_target.parent)]=='deny'
+    assert profile['filesystem'][str(work)]=='read'
+    assert profile['network']=={'enabled':False}
+    assert settings['approval_policy']=='never' and settings['model_provider']=='openai'
+    assert settings['forced_login_method']=='chatgpt'
+    assert not list((engine.store.root/'processes').glob('*.json'))
+    from auto_agents_2.sandbox import SandboxRunner
+    runner=SandboxRunner(engine.store.root,binary='/usr/bin/bwrap')
+    with pytest.raises(PolicyViolation,match='locally recognized'):
+        await runner.spawn_provider(launch.argv,work,launch.env,launch.policy,None,
+                                            ordinary_codex=launch,transport_attempt=launch.attempt)
+    from auto_agents_2.store import Store
+    import auto_agents_2.managed_process as managed
+
+    class CutBeforeSpawn(Exception):
+        pass
+
+    calls = []
+    key='infra/'+case.operation+'/codex'
+
+    async def stop_at_start(command,cwd,env,state,paths,*,pinned_fds):
+        # Assert the durable real normal transport slot, using another connection.
+        claimed=Store(lab.project,readonly=True).get(lab.run,key)
+        assert claimed['pending'] and claimed['attempt']==launch.attempt
+        assert len(pinned_fds)==6 and command.count('--ro-bind-data')==5
+        calls.append(claimed)
+        raise CutBeforeSpawn()
+
+    monkeypatch.setattr(managed,'spawn_managed',stop_at_start)
+    with scoped.ordinary_codex_scope(binding):
+        assert engine.agent._require_skill_dispatch('review',lab.run,case.operation,case.access,
+            request=(context,schema,work,True)) is binding
+        with pytest.raises(PolicyViolation):
+            await runner.spawn_provider((*launch.argv,'unexpected'),work,launch.env,launch.policy,None,
+                                                ordinary_codex=launch,transport_attempt=launch.attempt)
+        assert not calls and lab.store.get(lab.run,key) is None
+        with pytest.raises(CutBeforeSpawn):
+            await runner.spawn_provider(launch.argv,work,launch.env,launch.policy,None,
+                                                ordinary_codex=launch,transport_attempt=launch.attempt)
+        with pytest.raises(PolicyViolation,match='occupied'):
+            await runner.spawn_provider(launch.argv,work,launch.env,launch.policy,None,
+                                                ordinary_codex=launch,transport_attempt=launch.attempt)
+    assert len(calls)==1 and lab.store.get(lab.run,'provider-result/'+case.operation) is None
+    assert scoped.active(engine.store.root) is None
+
+
+async def test_interrupted_standard_receipt_replays_normal_review_publication_without_dispatch(review,monkeypatch):
+    lab,case,fake,_,_,engine,cfg=existing(review)
+    from auto_agents_2 import provider_login_readiness as readiness
+    monkeypatch.setattr(readiness,'_installed_controller_state',lambda: fake.state)
+    async def observe(*args,**kwargs):
+        return StartupLoginStatus('codex',LoginState.LOCAL_RECOGNIZED),None
+    monkeypatch.setattr(scoped,'configured_startup_report',observe)
+    binding=await scoped.validate_local(engine,cfg,lab.store.run(lab.run),None)
+    work=Path(case.access.candidate.source)
+    context,schema=engine._prepare_invocation_context('review',case.context,ReviewResult,work,lab.run,case.operation,case.access)
+    from authority_review_fixtures import authority_review
+    response=authority_review(context,approved=False,summary='A retained fixture verdict',
+      findings=[{'severity':'blocking','location':'fixture-result.txt:2','description':'wrong minimum',
+                 'evidence':'strict comparison','resolution':'fix boundary'}]).model_dump(mode='json')
+    artifact=engine.artifacts.put(response,'review')
+    from auto_agents_2.evidence import invocation_identity
+    from auto_agents_2.workspace import tree_hash
+    from auto_agents_2.faults import StateConflict
+    inv_key='invocation/'+case.operation
+    attempt='retained-fixture-attempt'
+    cleanup_path=str(lab.store.root/'processes'/'fixture.json')
+    identity=invocation_identity('review',context,schema,work,cfg,tree_hash(work),engine.agent.execution_identity('review'))
+    retained={'attempt':attempt,'provider':'codex','identity':identity,'result':response,'artifact':artifact,
+              'cleanup_record':cleanup_path}
+    lab.store.checkpoints(lab.run,{inv_key:retained,'provider-result/'+case.operation:{'attempt':attempt,'artifact':artifact},
+      'infra/'+case.operation+'/codex':{'pending':False,'attempt':attempt,'kind':'ordinary_isolated_codex'}})
+    async def forbidden(*args,**kwargs):
+        pytest.fail('Cached review replay dispatched another provider turn')
+    monkeypatch.setattr(engine.agent,'invoke',forbidden)
+    with scoped.ordinary_codex_scope(binding):
+        with pytest.raises(StateConflict,match='cleanup_unproven'):
+            await engine._invoke_once('review',context,schema,work,lab.run,case.operation,True,
+                                      interactive_retry=False,workspace_access=case.access)
+        assert lab.store.get(lab.run,'issues') is None and lab.store.get(lab.run,inv_key)==retained
+        lab.store.checkpoint(lab.run,'provider-cleanup/'+attempt,{'version':1,'run':lab.run,'attempt':attempt,
+          'operation':case.operation,'stage':'review','provider':'codex','input_identity':identity,
+          'config_hash':engine.config.resolve('review','codex',isolated_native=True)['fingerprint'],
+          'status':'cleaned','supervisor':cleanup_path,'supervisor_pid':99999,'command_pid':99998,
+          'process_start':'fixture','outcome':'success'})
+        result=await engine._invoke_once('review',context,schema,work,lab.run,case.operation,True,
+                                         interactive_retry=False,workspace_access=case.access)
+    assert not result.approved and len(lab.store.get(lab.run,'issues'))==1
+    final=lab.store.get(lab.run,inv_key)
+    assert final['provider_receipt']['attempt']==attempt and final['candidate_seal']==case.access.input_seal
+
+
+async def test_existing_material_gate_needs_exact_retained_read_observation(review,monkeypatch):
+    lab,_,fake,_,_,engine,cfg=existing(review)
+    from auto_agents_2 import provider_login_readiness as readiness
+    monkeypatch.setattr(readiness,'_installed_controller_state',lambda: fake.state)
+    async def observe(*args,**kwargs):
+        return StartupLoginStatus('codex',LoginState.LOCAL_RECOGNIZED),None
+    monkeypatch.setattr(scoped,'configured_startup_report',observe)
+    binding=await scoped.validate_local(engine,cfg,lab.store.run(lab.run),None)
+    from auto_agents_2.prompts import PROMPT_VERSION
+    from auto_agents_2.readview import VIEW_VERSION
+    from auto_agents_2.util import digest
+    eff=engine.config.resolve('review','codex',isolated_native=True)
+    monkeypatch.setattr(runtime,'_RUNTIME_SHA256',(binding.executable.sha256,'fixture','fixture'))
+    key=digest([eff['fingerprint'],binding.executable.sha256,digest(b'codex-cli 0.171.0\n'),
+                VIEW_VERSION,PROMPT_VERSION,cfg.sensitive_paths,False])
+    with pytest.raises(PolicyViolation,match='retained|on-demand'):
+        runtime.require_retained_material(engine.agent,binding,eff,lab.run,False)
+    lab.store.checkpoint(lab.run,'material-capability/'+key,{'status':'observed_read'})
+    runtime.require_retained_material(engine.agent,binding,eff,lab.run,False)
+    with pytest.raises(PolicyViolation,match='retained|on-demand'):
+        runtime.require_retained_material(engine.agent,binding,eff,lab.run,True)
+
+
+async def test_normal_managed_bootstrap_closes_handles_before_native_exec_and_child(review,monkeypatch):
+    """Run the exact launcher, with only a harmless local executable in place of Codex."""
+    import asyncio
+    from auto_agents_2 import provider_login_readiness as readiness
+    from auto_agents_2.sandbox import SandboxRunner
+    lab,case,fake,schema_path,output,engine,cfg=existing(review)
+    synth_app = r'''#!/usr/bin/bash
+set -eu
+# The only additional descriptor allowed in a shebang Bash is that script's
+# own non-secret input. The separately exec'd child inherits only stdio.
+for descriptor in /proc/self/fd/*; do
+    num=${descriptor##*/}
+    [ -e "$descriptor" ] || continue
+    if [ "$num" -gt 2 ]; then
+        [ "$num" = 255 ] && [ "$0" -ef "$descriptor" ] || exit 73
+    fi
+done
+/usr/bin/bash --noprofile --norc -c '
+for descriptor in /proc/self/fd/*; do
+    num=${descriptor##*/}
+    [ -e "$descriptor" ] || continue
+    [ "$num" -le 2 ] || exit 74
+done
+printf "%s\n" CHILD_STDIO_ONLY
+'
+IFS= read -r row < "$CODEX_HOME/auth.json" || [ -n "$row" ]
+[ "$row" = "strictly synthetic noncredential marker" ]
+printf "%s\n" SYNTHETIC_READONLY_LEAF_ONLY
+'''
+    fake.program.write_text(synth_app)
+    fake.program.chmod(0o700)
+    monkeypatch.setattr(readiness,'_installed_controller_state',lambda: fake.state)
+    async def observe(*args,**kwargs):
+        return StartupLoginStatus('codex',LoginState.LOCAL_RECOGNIZED),None
+    monkeypatch.setattr(scoped,'configured_startup_report',observe)
+    binding=await scoped.validate_local(engine,cfg,lab.store.run(lab.run),None)
+    monkeypatch.setattr(runtime,'_RUNTIME_SHA256',(binding.executable.sha256,
+        packaged_bwrap(binding.executable).sha256,packaged_code_mode_host(binding.executable).sha256))
+    work=Path(case.access.candidate.source)
+    context,schema=engine._prepare_invocation_context('review',case.context,ReviewResult,work,lab.run,case.operation,case.access)
+    write_json(schema_path,strict_schema(schema))
+    launch=runtime.prepare(engine.agent,binding,context,schema,work,lab.run,case.operation,case.access,'physical-first',
+          output.parent,output,schema_path,[schema_path],[],[],engine.config.resolve('review','codex',isolated_native=True))
+    runner=SandboxRunner(engine.store.root,binary='/usr/bin/bwrap')
+    import auto_agents_2.managed_process as managed
+    monkeypatch.setattr(managed,'spawn_managed',real_spawn_managed)
+    with scoped.ordinary_codex_scope(binding):
+        proc=await runner.spawn_provider(launch.argv,work,launch.env,launch.policy,None,
+                                         ordinary_codex=launch,transport_attempt=launch.attempt)
+        try:
+            from auto_agents_2.process_records import read_record
+            assert str(fake.leaf) not in read_record(proc.record)['paths']
+            proc.stdin.close()
+            stdout,stderr,exit_status=await asyncio.gather(proc.stdout.read(),proc.stderr.read(),proc.wait())
+            assert exit_status==0 and not stderr
+            assert stdout.splitlines()==[b'CHILD_STDIO_ONLY',b'SYNTHETIC_READONLY_LEAF_ONLY']
+        finally:
+            await runner.stop(proc)
+    assert proc.cleanup_confirmed and not proc.record.exists()
+    assert not lab.store.get(lab.run,'provider-result/'+case.operation)

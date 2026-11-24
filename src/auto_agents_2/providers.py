@@ -15,7 +15,7 @@ from .artifacts import ArtifactStore
 from .capabilities import ReadChallengeResult, challenge_files, confirm_read
 from .config import ConfigStore
 from .context_plan import CONTEXT_VERSION, ContextPlanner, PreparedContext, remap_references
-from .errors import ConfigurationError, InvalidStructuredResponse, PostCommitError, ProviderError
+from .errors import ConfigurationError, InvalidStructuredResponse, PolicyViolation, PostCommitError, ProviderError
 from .evidence import invocation_identity
 from .materials import bundle, prepare_prompt, present_materials
 from .models import Usage, strict_schema
@@ -234,9 +234,12 @@ class ProviderRouter:
     def execution_identity(self, stage):
         # Native inputs are opened only for the selected provider. A fallback is
         # resolved when its own attempt is actually admitted, never speculatively.
-        candidate = self.config.load().active_provider
+        cfg = self.config.load()
+        candidate = cfg.active_provider
         try:
-            identity = self.effective(stage, candidate)["fingerprint"]
+            identity = (self.config.resolve(stage,candidate,isolated_native=True)
+                        if cfg.isolated_provider_login and cfg.providers[candidate].kind=="codex"
+                        else self.effective(stage,candidate))["fingerprint"]
         except ConfigurationError:
             identity = "unavailable"  # The router retains normal fallback handling.
         return digest(["selected-provider-v1", candidate, identity])
@@ -252,6 +255,10 @@ class ProviderRouter:
                 _workspace_access.reset(token)
 
     def _require_skill_dispatch(self, stage, run_id, operation, access, *, request=None):
+        from .codex_ordinary_scope import active as ordinary_codex
+        ordinary = ordinary_codex(self.store.root)
+        if ordinary is not None and self.store.get(run_id,"skills/policy") is None:
+            raise StateConflict("Ordinary isolated Codex lost its frozen skill policy")
         if self.store.get(run_id, "skills/policy") is not None:
             # A local kernel projection is not native admission. Until normal
             # transport preparation can produce and consume its qualified v2
@@ -277,6 +284,12 @@ class ProviderRouter:
                     # A normal-looking purpose without its exact existing owner
                     # cannot qualify. Never surface native inputs in diagnostics.
                     pass
+            if ordinary is not None:
+                if (not owner or owner["kind"]!="codex" or owner["role"]!="read_only" or owner["stage"]!="review"
+                        or owner["provider"]!=ordinary.provider):
+                    raise StateConflict("Only the exact existing Codex review may use isolated resume")
+                ordinary.require_call(self,run_id,operation,workspace,access)
+                return ordinary
             if self.store.get(run_id, key) is None:
                 self.store.checkpoint(run_id, key, {"version": 1, "stage": stage, "operation": operation,
                     **({"ordinary_owner": owner} if owner else {}),
@@ -286,6 +299,12 @@ class ProviderRouter:
 
     async def _invoke_access(self, stage, context, schema, workspace, run_id, operation, fresh=False, *, access=None):
         from .candidate_environment_failure import provider_read_binding
+        from .codex_ordinary_scope import active as ordinary_codex
+        ordinary = ordinary_codex(self.store.root)
+        if ordinary is not None:
+            ordinary.require_call(self,run_id,operation,workspace,access)
+            if stage!="review" or not fresh:
+                raise StateConflict("Isolated Codex is limited to the selected fresh ordinary review")
         failed_read = provider_read_binding(self.store, stage, workspace, run_id, access)
         if failed_read is not None:
             return await self._invoke_failed_readonly(stage, context, schema, workspace, run_id, operation, access, failed_read)
@@ -450,9 +469,12 @@ class ProviderRouter:
 
     async def _invoke_candidates(self, stage, context, schema, workspace, run_id, operation, fresh=False):
         selected_access = _workspace_access.get()
-        self._require_skill_dispatch(stage, run_id, operation,
+        ordinary = self._require_skill_dispatch(stage,run_id,operation,
             selected_access[1] if selected_access and selected_access[0] == operation else None,
-            request=(context, schema, workspace, fresh))
+            request=(context,schema,workspace,fresh))
+        if ordinary is not None:
+            effective = self.config.resolve(stage,ordinary.provider,isolated_native=True)
+            return await self._call(effective,stage,context,schema,workspace,run_id,operation,True)
         cfg = self.config.load()
         scope = CALL.get()
         if scope is not None and scope.role == "correction":
@@ -645,6 +667,12 @@ class ProviderRouter:
             from .output_limit_runtime import require_binding
             require_binding(scope.incident)
         semantic_context, semantic_workspace = context, workspace
+        from .codex_ordinary_scope import active as ordinary_codex
+        ordinary = ordinary_codex(self.store.root)
+        if ordinary is not None:
+            ordinary.require_call(self,run_id,operation,workspace,selected_access)
+            if scope is not None or failed_read is not None or access is not None:
+                raise StateConflict("Protected ordinary Codex cannot inherit another execution scope")
         presentation_owner = (operation + "/output-limit/" + digest(scope.incident.record()["request"])
                               if scope is not None else operation)
         if eff["kind"] not in self.transports:
@@ -678,7 +706,7 @@ class ProviderRouter:
                 # Only the current public Git snapshot is immutable. The source
                 # itself is the writer's real candidate and is never duplicated.
                 review_materials = ReviewMaterials(workspace.parent / "public-git")
-            elif read_access:
+            elif read_access or ordinary is not None:
                 # This is the actual retained directory, always mounted readonly.
                 # It has no writer lease and cannot inherit author overlays.
                 review_materials = ReviewMaterials(workspace)
@@ -792,11 +820,17 @@ class ProviderRouter:
             source_read = isinstance(context.get("project"), dict) and bool(context["project"].get("read_on_demand"))
             if stage == "material_probe" and delivery.file:
                 raise ProviderError("Material read probe exceeds the native input limit")
-            if stage != "material_probe" and (context_files or image_read or source_read or delivery.file):
+            if ordinary is None and stage != "material_probe" and (context_files or image_read or source_read or delivery.file):
                 if read_access:
                     await self._prepare_failed_materials(eff, run_id, operation, failed_read, image_read)
                 else:
                     await self._ensure_material_read(eff, workspace, run_id, image_read)
+                read_status = "observed_read"
+            elif ordinary is not None and (context_files or image_read or source_read or delivery.file):
+                # Reuse the pre-existing material gate, not a new challenge
+                # or a claimed observation derived from a mere RO mount.
+                from .codex_ordinary_runtime import require_retained_material
+                require_retained_material(self,ordinary,eff,run_id,image_read)
                 read_status = "observed_read"
             material = bundle(prompt, strict_schema(schema), context_files, assets,
                               {"provider": eff["kind"], "profile": eff["fingerprint"], "view": VIEW_VERSION,
@@ -832,18 +866,26 @@ class ProviderRouter:
                     review_materials.admit_projection(projected, destination)
                 material["review_inputs"] = review_materials.record()
                 self.store.checkpoint(run_id, "materials/" + presentation_owner, material)
-            if access or read_access:
+            if access or read_access or ordinary is not None:
                 readonly_overlays.append((workspace.parent / "public-git", workspace / ".git"))
-            argv = transport.argv(eff, workspace, schema_file, out / "result.json", delivery.text, previous,
-                                  assets, context_files, **({"access": access or read_access} if access or read_access else {}))
-            env = dict(eff["environment"])
+            ordinary_launch = None
+            if ordinary is not None:
+                from .codex_ordinary_runtime import prepare
+                ordinary_launch = prepare(self,ordinary,semantic_context,schema,workspace,run_id,operation,
+                    selected_access,aid,root,out,schema_file,reads,readonly_overlays,assets,eff)
+                argv,env = ordinary_launch.argv,ordinary_launch.env
+            else:
+                argv = transport.argv(eff, workspace, schema_file, out / "result.json", delivery.text, previous,
+                                      assets, context_files, **({"access": access or read_access} if access or read_access else {}))
+                env = dict(eff["environment"])
             cache_invocation = {"attempt": aid, "operation": operation, "provider": eff["provider"],
                                 "session_key": session_key, "input_identity": input_identity}
             if scope is not None:
                 cache_invocation.update(workspace_view_root=str(workspace), workspace_view_manifest=workspace_view_manifest,
                     artifact_projection_manifests={str(source): prepared_tree(source) for source, _ in readonly_overlays})
-            overlays = self._session_overlay(eff, run_id, presentation_owner + (aid if access or read_access else "") + VIEW_VERSION + PROMPT_VERSION + CONTEXT_VERSION + eff["fingerprint"] + digest(self.config.load().sensitive_paths),
-                                             cache_invocation=cache_invocation)
+            overlays = [] if ordinary_launch is not None else self._session_overlay(eff, run_id,
+                presentation_owner + (aid if access or read_access else "") + VIEW_VERSION + PROMPT_VERSION + CONTEXT_VERSION
+                + eff["fingerprint"] + digest(self.config.load().sensitive_paths),cache_invocation=cache_invocation)
             secret_values = [v for k, v in env.items() if any(s in k.upper() for s in ("TOKEN", "SECRET", "API_KEY", "PASSWORD"))]
             self.store.event(run_id, "agent.started", {"attempt": aid, "operation": operation, "stage": stage,
                              "provider": eff["provider"], "level": eff["level"], "model": eff["model"],
@@ -961,11 +1003,16 @@ class ProviderRouter:
                 )
                 require_preparation_review_dispatch(stage, semantic_workspace, run_id, operation, selected_access,
                     context=semantic_context, schema=schema, boundary='native')
-                process = await self.sandbox.spawn(argv, workspace, env, [out, *([workspace] if access else [])], reads, overlays,
-                                                   hidden=[self.config.project] if access or read_access else [self.config.project, original_workspace],
-                                                   readonly_overlays=readonly_overlays,
-                                                   discover_git=scope is not None,
-                                                   **({"_incident_launch": managed_launch} if scope is not None else {}))
+                if ordinary_launch is not None:
+                    verify_review_materials()
+                    process = await self.sandbox.spawn_provider(argv,workspace,env,ordinary_launch.policy,None,
+                        transport_attempt=aid,ordinary_codex=ordinary_launch)
+                else:
+                    process = await self.sandbox.spawn(argv, workspace, env, [out, *([workspace] if access else [])], reads, overlays,
+                                                       hidden=[self.config.project] if access or read_access else [self.config.project, original_workspace],
+                                                       readonly_overlays=readonly_overlays,
+                                                       discover_git=scope is not None,
+                                                       **({"_incident_launch": managed_launch} if scope is not None else {}))
                 self.store.event(run_id, "agent.spawned", {"attempt": aid, "pid": process.pid})
                 failure_phase = "transport"
 
@@ -1025,6 +1072,8 @@ class ProviderRouter:
                 try:
                     response = read_regular(out / "result.json", 32 * 1024 * 1024).decode("utf-8")
                 except FileNotFoundError:
+                    if ordinary_launch is not None:
+                        raise PolicyViolation("The ordinary Codex review did not produce its native result file")
                     response = decoder.messages[-1] if decoder.messages else ""
                 except (OSError, ValueError) as exc:
                     raise ProviderError("Unsafe or invalid structured response file") from exc
@@ -1040,6 +1089,8 @@ class ProviderRouter:
                     validate(json.loads(response), strict_schema(schema))
                     result = schema.model_validate(remap_references(json.loads(response), prepared.reference_map, materials=prepared.payload))
                 except (ValueError, ValidationError) as exc:
+                    if ordinary_launch is not None:
+                        raise PolicyViolation("Ordinary Codex review returned an invalid structured result") from exc
                     if access:
                         unaccepted = ArtifactStore(self.store.root).put(response, "unaccepted_author_metadata")
                         self.store.checkpoint(run_id, "candidate-invalid-metadata/" + access.lease,
@@ -1059,6 +1110,38 @@ class ProviderRouter:
                         self.store.event(run_id, "review.result_unaccepted",
                                          {"attempt": aid, "operation": operation, "artifact": unaccepted})
                         raise
+                publication = None
+                if ordinary_launch is not None:
+                    from uuid import UUID
+                    from types import SimpleNamespace
+                    from .workflow_authority import WorkflowAuthority
+                    try:
+                        if (str(UUID(decoder.session))!=decoder.session or len(decoder.messages)!=1
+                                or json.loads(decoder.messages[0]) != json.loads(response)):
+                            raise ValueError
+                        WorkflowAuthority(SimpleNamespace(store=self.store,config=self.config,artifacts=artifact_store)).validate(
+                            run_id,result,semantic_context)
+                    except (InvalidStructuredResponse,ValueError,TypeError) as exc:
+                        raise PolicyViolation("Ordinary Codex result has no valid same-session authority") from exc
+                    await self.sandbox.stop(process)
+                    if not process.cleanup_confirmed:
+                        raise PolicyViolation("Ordinary Codex managed cleanup could not be confirmed")
+                    ordinary.require_call(self,run_id,operation,workspace,selected_access)
+                    from .provider_cleanup import fact
+                    cleanup = fact(self.store,run_id,aid,operation=operation,stage=stage,provider=eff["provider"],
+                                   config_hash=eff["fingerprint"],input_identity=input_identity,process=process,outcome="success")
+                    infra_key = f"infra/{operation}/{eff['provider']}"
+                    claim = ordinary_launch.reservation()
+                    cleanup_key = "provider-cleanup/"+aid
+
+                    def publication(db, _):
+                        get = lambda key: self.store.checkpoint_get_db(db,run_id,key)
+                        if (cleanup is None or get("control/cancel") or get(infra_key)!=claim or get(cleanup_key) is not None
+                                or get("invocation/"+operation) is not None or get("provider-result/"+operation) is not None
+                                or get("develop/review-evidence/"+ordinary.task)!=ordinary.pending
+                                or get("skills/policy")!=ordinary_launch.owner["policy"]):
+                            raise StateConflict("Ordinary Codex completion lost its managed attempt")
+                        return {infra_key:{**claim,"pending":False},cleanup_key:cleanup}
                 artifact = ArtifactStore(self.store.root).put(result.model_dump(mode="json"), stage)
                 self.store.checkpoints(run_id, {
                     f"provider-result/{operation}": {"attempt": aid, "artifact": artifact, "usage": decoder.usage.model_dump()},
@@ -1068,7 +1151,7 @@ class ProviderRouter:
                                                 **({"review_inputs_hash": review_materials.record()["hash"]}
                                                    if review_materials is not None else {}),
                                                 **({"incident_launch": launch} if scope is not None else {})},
-                }, usage=(eff["provider"], aid, decoder.usage.model_dump()))
+                }, usage=(eff["provider"], aid, decoder.usage.model_dump()),publication=publication)
                 outcome = "success"
                 return result
             except asyncio.CancelledError as exc:
@@ -1111,8 +1194,9 @@ class ProviderRouter:
 
                 def save_candidate_cleanup():
                     from .provider_cleanup import retain
-                    retain(self.store, run_id, aid, operation=operation, stage=stage, provider=eff["provider"],
-                        config_hash=eff["fingerprint"], input_identity=input_identity, process=process, outcome=outcome)
+                    if (ordinary_launch is None or self.store.get(run_id,"provider-cleanup/"+aid) is None):
+                        retain(self.store, run_id, aid, operation=operation, stage=stage, provider=eff["provider"],
+                            config_hash=eff["fingerprint"], input_identity=input_identity, process=process, outcome=outcome)
                     if access is None:
                         return
                     from .candidate_workspace import CandidateWorkspace

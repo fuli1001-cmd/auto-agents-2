@@ -63,7 +63,13 @@ def main():
         if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
             raise RuntimeError("Cannot establish process ownership")
         signal.signal(signal.SIGTERM, lambda *_: None)
-        child = subprocess.Popen(sys.argv[3:], close_fds=True)
+        command = sys.argv[3:]
+        pinned = ()
+        if command and command[0].startswith("--aa2-pinned-fds="):
+            pinned = tuple(map(int, command.pop(0).split("=", 1)[1].split(",")))
+        child = subprocess.Popen(command, close_fds=True, pass_fds=pinned)
+        for fd in pinned:
+            os.close(fd)
         for fd in (0, 1, 2):
             os.close(fd)
         report({"started": child.pid})

@@ -229,6 +229,7 @@ class WorkflowEngine:
                 if attached and (attached["status"] == "PAUSED" or self.store.get(attached["id"], "control/cancel")):
                     return attached
             startup_config = self.config.load()
+            codex_review = None
             if self._startup_login is not None or startup_config.isolated_provider_login:
                 if not new_iteration:
                     requested = self.store.run(run_id) if run_id else self.store.current()
@@ -237,10 +238,19 @@ class WorkflowEngine:
                     if requested["status"] in {"SUCCEEDED", "CANCELLED"}:
                         return requested
                 if startup_config.isolated_provider_login:
-                    await require_configured_startup_login(startup_config, provider, project_state=self.store.root)
-                self._startup_login.require(startup_config, provider)
+                    from .codex_ordinary_scope import validate_local
+                    if not new_iteration and not stop_after:
+                        codex_review = await validate_local(self,startup_config,requested,provider)
+                    if codex_review is None:
+                        await require_configured_startup_login(startup_config, provider, project_state=self.store.root)
+                if codex_review is None:
+                    self._startup_login.require(startup_config, provider)
+                else:
+                    # The existing selected config was bound without re-activating it.
+                    provider = None
                 if self.config.load() != startup_config:
-                    status = StartupLoginStatus(self._startup_login.kind, LoginState.UNKNOWN)
+                    status = StartupLoginStatus("codex" if codex_review is not None else self._startup_login.kind,
+                                                LoginState.UNKNOWN)
                     raise StartupLoginBlocked(status.message() + "配置已变化，未启动或恢复任务。")
             self.store.migrate()
             self.sandbox.reap_orphans()
@@ -278,6 +288,8 @@ class WorkflowEngine:
                 "count_limits_enforced": False,
                 "message": "生成及验收阶段的累计实现、诊断和停滞次数仅供决策参考；旧轮数上限不再触发停止。"})
             if self.store.get(rid, "control/cancel"):
+                if codex_review is not None:
+                    raise PolicyViolation("The pending isolated Codex review was cancelled")
                 self.store.checkpoint(rid, "control/cancel", False)
             self.store.update(rid, status="RUNNING", pause_reason=None, incident_id=None)
             from .review_authority import VERSION as authority_version
@@ -292,6 +304,22 @@ class WorkflowEngine:
             collector.add_done_callback(supervise_monitor)
             preflight_complete = False
             try:
+                if codex_review is not None:
+                    from .codex_ordinary_scope import ordinary_codex_scope, ReviewRecorded
+                    try:
+                        await self._storage_boundary(rid,"startup",force=True)
+                        report = await self.toolchain.check()
+                        self.store.checkpoint(rid,"environment/preflight",report)
+                        self.store.event(rid,"environment.preflight_passed",report)
+                        with ordinary_codex_scope(codex_review):
+                            await self._execute(rid)
+                        raise PolicyViolation("The original isolated Codex review was not reached")
+                    except ReviewRecorded:
+                        self.store.update(rid,status="PAUSED",pause_reason="isolated_codex_review_recorded")
+                        return self.store.run(rid)
+                    except Exception:
+                        self.store.update(rid,status="PAUSED",pause_reason="isolated_codex_review_not_recorded")
+                        raise
                 while True:
                     if stage_boundary_pending():
                         self.store.update(rid, status="PAUSED", pause_reason="requested_stage_boundary")
@@ -1104,6 +1132,9 @@ class WorkflowEngine:
                 elapsed = 0
 
     async def _ask(self, rid, key, prompt, artifact_hash="", interaction=None, *, _receipt_out=None) -> str:
+        from .codex_ordinary_scope import active as ordinary_codex
+        if ordinary_codex(self.store.root) is not None:
+            raise PolicyViolation("Isolated Codex review cannot enter unrelated interactive workflow")
         from .output_limit_recovery import Incident
         incident = Incident(self.store, rid)
         if incident.active():
@@ -1448,6 +1479,32 @@ class WorkflowEngine:
             if saved.get("cleanup_record"):
                 self.sandbox.confirm_record(saved["cleanup_record"])
             result = self._validate_stage_response(schema.model_validate(saved["result"]), stage, context, rid)
+            from .codex_ordinary_scope import active as ordinary_codex
+            ordinary = ordinary_codex(self.store.root)
+            if ordinary is not None and isinstance(self.agent,ProviderRouter):
+                ordinary.require_call(self.agent,rid,key,workspace,workspace_access)
+                from .provider_cleanup import require
+                with self.store.connect() as db:
+                    get = lambda name: self.store.checkpoint_get_db(db,rid,name)
+                    infra = get("infra/"+key+"/"+ordinary.provider) or {}
+                    provider_result = get("provider-result/"+key) or {}
+                    attempt = provider_result.get("attempt")
+                    if (not attempt or not saved.get("artifact") or saved["artifact"]!=provider_result.get("artifact")
+                            or saved["identity"]!=identity or infra.get("kind")!="ordinary_isolated_codex"
+                            or infra.get("pending") is not False or infra.get("attempt")!=attempt):
+                        raise StateConflict("Ordinary Codex retained review has no complete protected transport")
+                    selected=self.config.resolve("review",ordinary.provider,isolated_native=True)
+                    cleanup = require(self.store,rid,{"attempt":attempt,"operation":key,"stage":stage,
+                        "provider":ordinary.provider,"config_hash":selected["fingerprint"]},db=db)
+                    receipt=saved.get("provider_receipt") or saved
+                    if (cleanup["outcome"]!="success" or cleanup["input_identity"]!=saved["identity"]
+                            or cleanup["supervisor"]!=receipt.get("cleanup_record")
+                            or receipt.get("attempt")!=attempt):
+                        raise StateConflict("Ordinary Codex retained review lost its exact managed cleanup")
+                if not saved.get("provider_receipt"):
+                    return self._record_invocation(rid,key,stage,context,schema,result,workspace,source_before,identity,
+                                                   invocation_config,execution,workspace_access,logical_operation,
+                                                   logical_context,logical_key if logical else None)
             self.authority.record(rid, result, context, logical_operation or key)
             return result
         if _persisted_only:
@@ -1494,13 +1551,21 @@ class WorkflowEngine:
             except ValueError as exc:
                 raise InvalidStructuredResponse("Direct authors must return metadata matching the requested schema") from exc
         result = self._validate_stage_response(result, stage, context, rid)
+        return self._record_invocation(rid,key,stage,context,schema,result,workspace,source_before,identity,
+                                       invocation_config,execution,workspace_access,logical_operation,logical_context,
+                                       logical_key if logical else None)
+
+    def _record_invocation(self,rid,key,stage,context,schema,result,workspace,source_before,identity,
+                           invocation_config,execution,workspace_access,logical_operation,logical_context,logical_key):
+        invocation_key = "invocation/" + key
+        writing = workspace_access is not None and workspace_access.mode == "candidate_write"
         artifact = self.artifacts.put(result.model_dump(mode="json"), stage)
         self.authority.record(rid, result, context, logical_operation or key)
         if isinstance(result, ReviewResult):
             issue_scope = PlanReviewRecovery(self).issue_scope(rid, logical_operation or key)
             IssueLedger(self.store, self.artifacts).record(rid, issue_scope, result, context)
         record = {"identity": identity, "result": result.model_dump(mode="json"), "artifact": artifact,
-                  **({"logical_input": logical_key} if logical else {})}
+                  **({"logical_input": logical_key} if logical_key else {})}
         if workspace_access is not None:
             record["workspace_access"] = digest(workspace_access.model_dump())
             if workspace_access.candidate is not None and not writing:
@@ -2807,6 +2872,12 @@ class WorkflowEngine:
                 self.store.event(rid, "task.repair_prioritized", repair[1])
             else:
                 batch = ready_batch(plan.tasks, done, cfg.execution.max_parallel_tasks)
+            from .codex_ordinary_scope import active as ordinary_codex
+            scoped = ordinary_codex(self.store.root)
+            if scoped is not None:
+                batch = [task for task in batch if task.id == scoped.task]
+                if len(batch) != 1:
+                    raise PolicyViolation("The original pending Codex review is not the next ordinary task")
             if not batch:
                 raise Replan("plan", "Task graph cannot make progress; reconcile accepted task dependencies")
             from .task_batch import collect_batch
@@ -2832,6 +2903,10 @@ class WorkflowEngine:
                 from .candidate_task_handoff import snapshot as integration_snapshot
                 integration_image = integration_snapshot(self, integration, base)
             outcomes = await collect_batch([self._observed_task(rid, task, base, plan, context) for task in batch])
+            if scoped is not None:
+                if len(outcomes)==1 and isinstance(outcomes[0],BaseException):
+                    raise outcomes[0]
+                raise PolicyViolation("Isolated Codex resume cannot proceed to task integration")
             failures = []
             integrated_preparations = {}
             for task, outcome in zip(batch, outcomes):
@@ -4441,6 +4516,11 @@ class WorkflowEngine:
                 self._require_task_evidence(rid, task, saved, commands, checks, work, environment)
                 self._task_approval_context(rid, work, context)
                 self._task_design_context(rid, work)
+                from .codex_ordinary_scope import active as ordinary_codex, ReviewRecorded
+                if ordinary_codex(self.store.root) is not None:
+                    # The normal invocation, issue, and task review are already
+                    # recorded. Leave all downstream acceptance/recovery alone.
+                    raise ReviewRecorded()
                 if not review.approved:
                     if saved.get('legacy_report_author'):
                         failure = self._task_failure(rid, task, saved, kind='review', step='review', record_outcome=False)

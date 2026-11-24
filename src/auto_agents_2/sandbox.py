@@ -257,8 +257,41 @@ class SandboxRunner:
         cmd += ['--remount-ro', '/', '--chdir', str(cwd), '--', *argv]
         return cmd
 
-    async def spawn_provider(self, argv, cwd, env, policy, capability, *, forbidden=(), transport_attempt=None):
-        """Launch only with matching, fully observed native capability evidence."""
+    async def spawn_provider(self, argv, cwd, env, policy, capability, *, forbidden=(), transport_attempt=None,
+                             ordinary_codex=None):
+        """Launch a protected ordinary reviewer or require established capability evidence."""
+        if ordinary_codex is not None:
+            from .codex_ordinary_runtime import OrdinaryCodexLaunch
+            from .codex_ordinary_scope import active
+            from .managed_process import spawn_managed
+            from .store import Store
+
+            scope = active(self.root)
+            if (type(ordinary_codex) is not OrdinaryCodexLaunch or scope is None or capability is not None
+                    or scope.run != ordinary_codex.run or scope.operation != ordinary_codex.operation
+                    or (policy.version,policy.kind,policy.role,policy.stage,policy.purpose) !=
+                    (2,'codex','read_only','review','implementation_review')
+                    or policy.provider != scope.provider or cwd != Path(scope.candidate.source)):
+                raise PolicyViolation('Only a locally recognized exact ordinary Codex reviewer may launch')
+            store = Store(self.root.parent)
+            with ordinary_codex.pinned(self,argv,cwd,env,policy,transport_attempt) as (command,fds):
+                key = "infra/" + scope.operation + "/" + scope.provider
+                claimed = ordinary_codex.reservation()
+                with store.connect() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    get = lambda name: store.checkpoint_get_db(db,scope.run,name)
+                    if (get("control/cancel") or get("develop/review-evidence/"+scope.task)!=scope.pending
+                            or get("skills/policy")!=ordinary_codex.owner["policy"]
+                            or any(get(name) is not None for name in
+                                (key,"invocation/"+scope.operation,"provider-result/"+scope.operation))):
+                        raise PolicyViolation('Ordinary Codex review ownership changed or its launch is occupied')
+                    store._put(db,scope.run,key,claimed)
+                if Store(self.root.parent,readonly=True).get(scope.run,key)!=claimed:
+                    raise PolicyViolation('Ordinary Codex existing transport reservation did not commit')
+                # The external auth leaf is not an AA2 GC resource; keep its
+                # protected path out of the managed process record.
+                paths = [Path(row.source) for row in policy.mounts if row.source!=str(ordinary_codex.leaf)]
+                return await spawn_managed(command,cwd,env,self.root,paths,pinned_fds=fds)
         capability.require(policy)
         if policy.version == 2:
             capability.require_terminal_binding(policy, argv, transport_attempt)

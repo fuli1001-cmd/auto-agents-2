@@ -483,7 +483,7 @@ def prepare_codex_review(router, context, schema, workspace, run, operation, *, 
 
 def compile_local(router, stage, context, schema, workspace, run, operation, *, fresh, access,
                   policy, cwd, transport_attempt, native_settings, cli_environment,
-                  tool_environment, forbidden=(), private_backing=None, controller_state=None):
+                  tool_environment, forbidden=(), private_backing=None, controller_state=None, isolated_codex=False):
     """Compile verified local structure; native identity is a declared input only.
 
     There is deliberately no capability/observation producer or spawn here.
@@ -502,6 +502,9 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
             or policy.version != 2 or policy.skill_projection is not None
             or any(row.purpose.startswith('skill_') for row in policy.mounts)):
         raise PolicyViolation('Local native compilation needs its normal owner and unprojected v2 policy')
+    if isolated_codex and (private_backing is not None or (owner['kind'],owner['role'],owner['stage']) !=
+                          ('codex','read_only','review') or not router.config.load().isolated_provider_login):
+        raise PolicyViolation('Only the ordinary isolated Codex reviewer may use this selection')
     owner_hash = digest(owner)
     fields = {name: owner[name] for name in ('stage', 'run', 'operation', 'role', 'attempt', 'provider', 'kind')}
     fields.update(purpose=access.purpose, access_hash=owner['access'], authorization_ref=owner_hash)
@@ -516,7 +519,7 @@ def compile_local(router, stage, context, schema, workspace, run, operation, *, 
     def selection():
         # Neither the dedicated AGY route nor a backed preparation may inspect
         # or fingerprint legacy native inputs. The controller supplies settings.
-        if private_backing is not None:
+        if private_backing is not None or isolated_codex:
             selected = router.config.resolve(stage, owner['provider'], isolated_native=True)
         elif policy.kind == 'antigravity':
             selected = router.config.resolve(stage, owner['provider'])
