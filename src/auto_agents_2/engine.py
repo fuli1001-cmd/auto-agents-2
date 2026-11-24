@@ -3485,6 +3485,14 @@ class WorkflowEngine:
             if data["status"] == "PRECHECKED":
                 await self.authoring.review_protection(ref, context)
             from .ordinary_provider_ticket import coverage_source
+            if isinstance(self.agent, ProviderRouter):
+                # An ordinary receipt belongs to the sealed writer generation.
+                # Re-entering the clarification loop resets the transient turn,
+                # but cannot give a new source the previous review's operation.
+                generation = data["spec"].get("generation")
+                if pending.get("spec") != data["spec"] or type(generation) is not int or generation < 1:
+                    raise StateConflict("Clarification review lost its exact author generation")
+                turn = generation - 1  # Preserve coverage-review/0 for the original generation.
             operation = f"coverage-review/{turn}"
             with coverage_source(self.store, ref, operation):
                 review = await self._invoke("coverage_review", {**context, "assessment": result.model_dump(),
