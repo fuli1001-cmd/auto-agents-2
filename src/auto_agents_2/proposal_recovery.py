@@ -92,6 +92,8 @@ class ProposalRecovery:
             start_publication,
         )
 
+        from . import ordinary_coverage_recovery as coverage
+
         engine, store = self.engine, self.engine.store
         if workspace_access is not None and workspace_access.mode != "read_only":
             raise StateConflict("Proposal correction cannot reopen a candidate writer")
@@ -114,6 +116,8 @@ class ProposalRecovery:
             if tree_hash(work) != source:
                 raise StateConflict("Proposal recovery inputs changed; preserve the original request and user edits")
             if state.get("phase") == "completed":
+                if coverage.applies(engine, stage, operation, workspace_access, state):
+                    return await coverage.replay(engine, rid, operation, context, schema, work, workspace_access, key, state)
                 return engine._validate_stage_response(schema.model_validate(engine.artifacts.json(state["result"])), stage, context, rid)
             if state.get("phase") == "rejected":
                 if state.get("permit"):
@@ -131,7 +135,8 @@ class ProposalRecovery:
                     reason="当前阶段响应未通过结构校验；评估是否按同一任务与 schema 重新生成提案，不执行源码修改或验收。")
                 publication = authorization_publication(engine, rid, stage, operation, context, schema,
                     work, workspace_access, key, state)
-                with dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, 'decision'):
+                with (dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, 'decision'),
+                      coverage.dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, "decision")):
                     _, permit = await engine.recovery_policy.authorize(rid, failure, state["active"], work, None, suggested,
                         operation="proposal-response", candidates={"recheck": suggested}, force_decision=True,
                         supersede_keys=state.get("legacy_question_keys", []),
@@ -150,7 +155,8 @@ class ProposalRecovery:
             if workspace_access is not None:
                 engine.authoring.candidates.verify_seal(workspace_access.candidate, workspace_access.input_seal)
             try:
-                with dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, 'retry'):
+                with (dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, 'retry'),
+                      coverage.dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, "retry")):
                     result = await engine._invoke_once(stage, request, schema, work, rid, call_key, fresh,
                         logical_operation=operation, logical_context=context,
                         workspace_access=workspace_access, interactive_retry=interactive_retry)

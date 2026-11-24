@@ -671,6 +671,10 @@ class ProviderRouter:
                     exc.add_note("Provider result committed; resume reconciles cleanup without redispatch")
                     raise
                 raise PostCommitError("Provider result saved; resume must reconcile cleanup without redispatch") from exc
+            if shared.purpose == "decision":
+                from .decisions import DecisionValidationError
+                if isinstance(exc, DecisionValidationError):
+                    raise  # Keep DecisionService's existing error feedback and attempt budget.
             if isinstance(exc, (OSError, ValueError)):
                 raise ProviderError("Required evidence material is unavailable or invalid") from exc
             raise
@@ -1145,7 +1149,10 @@ class ProviderRouter:
                         raise
                 publication = ordinary_receipt = None
                 if shared_launch is not None:
-                    if shared.role == "read_only" and shared.purpose == "prototype_review":
+                    if shared.role == "read_only" and shared.purpose == "decision":
+                        from .decisions import DecisionRequest, DecisionService
+                        DecisionService.validate(DecisionRequest.model_validate(semantic_context["decision_request"]), result)
+                    elif shared.role == "read_only" and shared.purpose == "prototype_review":
                         from .prototype_review import validate_provider_review
                         validate_provider_review(result, semantic_context, store=self.store,
                                                  artifacts=artifact_store, run=run_id)

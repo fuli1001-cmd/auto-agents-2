@@ -45,6 +45,7 @@ else:
 _WORKFLOW_RESPONSE = r"""
 import json, pathlib, sys
 from authority_review_fixtures import authority_review
+from auto_agents_2.decisions import DecisionResult
 from auto_agents_2.models import IntakeMetadata
 workspace = pathlib.Path(argv[argv.index("--chdir") + 1])
 prompt = sys.stdin.read()
@@ -62,6 +63,13 @@ if "workspace_authoring" in context:
         "description":"Preserve the committed README", "acceptance":["The fixture README remains present"]}],
         coverage=[{"requirement_id":"R1", "status":"changed", "rationale":"Fixture deliberately needs a new document"}],
         ui_changes=False).model_dump(mode="json")
+elif "decision_request" in context:
+    request = context["decision_request"]
+    assert sys.argv[4].startswith("coverage-correction") and request["kind"] == "recovery_action"
+    assert request["scope"]["one_action"] and set(request["scope"]["candidates"]) == {"recheck"}
+    result = DecisionResult(action="approve", reason="One same-source response correction",
+        selected_action="recheck", evidence_refs=["failure"],
+        expected_result="An exact independent verdict for the original sealed source").model_dump(mode="json")
 else:
     basis = context["controller_review_basis"]
     assert basis["scope"] == "coverage_review"
@@ -78,6 +86,10 @@ else:
         for row in result["authority"]["coverage"]:
             if row["criterion_id"] == finding["criterion_id"]:
                 row["status"] = "unverified"
+        first_review.touch()
+    elif (sys.argv[4] == "coverage-correction-twice" or
+          sys.argv[4] == "coverage-correction" and not first_review.exists()):
+        result["authority"]["basis_hash"] = "0" * 64
         first_review.touch()
     elif correction := basis.get("correction"):
         quote = "Revised fixture requirements"
@@ -156,8 +168,9 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
         + ((f"sys.path[:0] = {[str(Path(__file__).parent), str(Path(__file__).parents[1] / 'src')]!r}\n"
              "sys.excepthook = lambda t, v, tb: (pathlib.Path("
              + repr(str(engine.project.parent / "inert-driver-error")) + ").write_text(str(v)), "
-             "sys.__excepthook__(t, v, tb))\n" + (_WORKFLOW_RESPONSE if case in {"workflow", "coverage-replan"} else _PROTOTYPE_RESPONSE))
-           if case in {"workflow", "coverage-replan", "prototype", "prototype-bad-basis"} else "")
+             "sys.__excepthook__(t, v, tb))\n" + (_WORKFLOW_RESPONSE if case in {"workflow", "coverage-replan", "coverage-correction", "coverage-correction-twice"} else _PROTOTYPE_RESPONSE))
+           if case in {"workflow", "coverage-replan", "coverage-correction", "coverage-correction-twice",
+                       "prototype", "prototype-bad-basis"} else "")
         + _INERT_PROCESS
     )
     substitute.write_text(script)
@@ -372,6 +385,8 @@ async def test_readonly_branch_requires_original_review_authority(product, monke
     ("codex", "workflow"),
     ("antigravity", "workflow"),
     ("codex", "coverage-replan"),
+    ("codex", "coverage-correction"),
+    ("codex", "coverage-correction-twice"),
 ])
 async def test_new_workflow_reaches_managed_author_and_independent_review_in_order(tmp_path, monkeypatch, kind, flow):
     import asyncio
@@ -422,9 +437,12 @@ async def test_new_workflow_reaches_managed_author_and_independent_review_in_ord
     _retain = live.authoring.candidates.retain_gate
     observed = []
     generation = 2 if flow == "coverage-replan" else 1
-    review_operation = f"coverage-review/{generation - 1}"
+    correction = flow.startswith("coverage-correction")
+    twice = flow == "coverage-correction-twice"
+    original_review = f"coverage-review/{generation - 1}"
+    review_operation = original_review + "/response-retry/1" if correction else original_review
     author_operation = f"clarify/workspace/{generation}"
-    if generation == 2:
+    if (generation == 2 or correction) and not twice:
         save = store.checkpoints
         interrupted = []
 
@@ -434,9 +452,17 @@ async def test_new_workflow_reaches_managed_author_and_independent_review_in_ord
                 assert not interrupted
                 assert "ordinary_transport" in values["invocation/" + review_operation]
                 first = store.get(run, "invocation/coverage-review/0")
-                assert first["result"]["approved"] is False
-                interrupted.append(first)
-                raise asyncio.CancelledError("Offline fixture: stop after committed generation-two review")
+                if correction:
+                    assert first is None and store.get(run, "provider-result/coverage-review/0") is None
+                    failed = store.get(run, "infra/coverage-review/0/" + kind)
+                    cleanup = store.get(run, "provider-cleanup/" + failed["attempt"])
+                    assert failed["pending"] and cleanup["outcome"] == "error"
+                    assert not Path(cleanup["supervisor"]).exists()
+                    interrupted.append((failed, cleanup))
+                else:
+                    assert first["result"]["approved"] is False
+                    interrupted.append(first)
+                raise asyncio.CancelledError("Offline fixture: stop after the managed review commit")
             return result
 
         monkeypatch.setattr(store, "checkpoints", crash_after_raw_review)
@@ -461,26 +487,70 @@ async def test_new_workflow_reaches_managed_author_and_independent_review_in_ord
 
     monkeypatch.setattr(live.authoring.candidates, "retain_gate", before_coverage_acceptance)
     new = dict(requirements_text="Preserve the committed README in the disposable sample.", provider=kind)
-    if generation == 2:
-        with pytest.raises(asyncio.CancelledError, match="stop after committed generation-two review"):
+    if twice:
+        from auto_agents_2.errors import RecoveryPathExhausted
+
+        result = await asyncio.wait_for(live.start(**new), timeout=50)
+        run_id = result["id"]
+        assert result["status"] == "PAUSED" and result["data"]["last_error"] == RecoveryPathExhausted.code
+        assert not observed and store.get(run_id, "clarify") is None
+        for operation in (original_review, review_operation):
+            claim = store.get(run_id, "infra/" + operation + "/" + kind)
+            cleanup = store.get(run_id, "provider-cleanup/" + claim["attempt"])
+            assert claim["pending"] and cleanup["outcome"] == "error" and not Path(cleanup["supervisor"]).exists()
+            assert store.get(run_id, "invocation/" + operation) is None
+            assert store.get(run_id, "provider-result/" + operation) is None
+        with store.connect() as db:
+            slots = store.checkpoint_keys_db(db, run_id, prefix="infra/")
+            assert len(slots) == 4  # Author, original review, decision, first retry; never a second.
+            permit, = [store.get(run_id, key) for key in store.checkpoint_keys_db(db, run_id, prefix="recovery/permits/")]
+            assert permit["phase"] == "completed" and permit["outcome"] == {"status": "invalid_structured_response"}
+        assert git(project, "rev-parse", "HEAD") == baseline
+        return
+    if generation == 2 or correction:
+        with pytest.raises(asyncio.CancelledError, match="stop after the managed review commit"):
             await asyncio.wait_for(live.start(**new), timeout=70)
         paused = store.current()
-        assert paused["status"] == "PAUSED" and paused["data"]["replans"] >= 1
+        assert paused["status"] == "PAUSED"
+        assert paused["data"].get("replans", 0) == (0 if correction else 1)
         run_id = paused["id"]
         assert store.get(run_id, "invocation/" + review_operation)["ordinary_transport"]["logical_attempt"]
         with pytest.raises(asyncio.CancelledError, match="stop before coverage acceptance"):
             await asyncio.wait_for(live.start(run_id=run_id), timeout=35)
-        assert store.current()["data"]["replans"] == paused["data"]["replans"]
-        assert store.get(run_id, "author-sequence/clarify") == 2
-        assert store.get(run_id, "invocation/coverage-review/0") == interrupted[0]
-        assert store.get(run_id, "provider-result/coverage-review/0")["ordinary_transport"] == (
-            interrupted[0]["provider_receipt"]["ordinary_transport"])
+        assert store.current()["data"].get("replans", 0) == paused["data"].get("replans", 0)
+        assert store.get(run_id, "author-sequence/clarify") == generation
+        if correction:
+            # Exercise completed-proposal replay too, with the actual ordinary
+            # receipt and permit rather than only a cached result artifact.
+            observed.clear()
+            with pytest.raises(asyncio.CancelledError, match="stop before coverage acceptance"):
+                await asyncio.wait_for(live.start(run_id=run_id), timeout=35)
+            failed, cleanup = interrupted[0]
+            assert store.get(run_id, "infra/coverage-review/0/" + kind) == failed
+            assert store.get(run_id, "provider-cleanup/" + failed["attempt"]) == cleanup
+            assert store.get(run_id, "provider-result/coverage-review/0") is None
+            alias = store.get(run_id, "invocation/coverage-review/0")
+            corrected = store.get(run_id, "invocation/" + review_operation)
+            assert alias["recovered_from"] == review_operation
+            assert alias["provider_receipt"] == corrected["provider_receipt"]
+        else:
+            assert store.get(run_id, "invocation/coverage-review/0") == interrupted[0]
+            assert store.get(run_id, "provider-result/coverage-review/0")["ordinary_transport"] == (
+                interrupted[0]["provider_receipt"]["ordinary_transport"])
         with store.connect() as db:
             attempts = [tuple(row) for row in db.execute(
                 """SELECT json_extract(data,'$.operation') FROM events
                    WHERE run_id=? AND kind='agent.started' ORDER BY seq""", (run_id,))]
-            assert attempts == [("clarify/workspace/1",), ("coverage-review/0",),
-                                (author_operation,), (review_operation,)]
+            assert len(attempts) == 4 and attempts[:2] == [("clarify/workspace/1",), ("coverage-review/0",)]
+            assert attempts[-1] == (review_operation,)
+            if correction:
+                decision, = attempts[2]
+                assert decision.startswith("decisions/requests/") and decision.endswith("/1")
+                assert store.get(run_id, "invocation/" + decision)["result"]["selected_action"] == "recheck"
+                permit, = [store.get(run_id, key) for key in store.checkpoint_keys_db(db, run_id, prefix="recovery/permits/")]
+                assert permit["actor"] == "agent" and permit["phase"] == "completed" and permit["action"]["action"] == "recheck"
+            else:
+                assert attempts[2] == (author_operation,)
     else:
         with pytest.raises(asyncio.CancelledError, match="stop before coverage acceptance"):
             await asyncio.wait_for(live.start(**new), timeout=45)

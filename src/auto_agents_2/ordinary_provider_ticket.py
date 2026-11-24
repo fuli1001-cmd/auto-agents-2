@@ -386,7 +386,12 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
                 or cancel not in (None, False) or any(get(key) != value for key, value in rows.items())):
             raise PolicyViolation("Ordinary provider request no longer owns the running stage")
         rows["control/cancel"] = cancel
-        if access.purpose == "protection_review":
+        from .ordinary_coverage_recovery import owner as coverage_recovery_owner
+        recovery = coverage_recovery_owner(router, db, get, rows, stage, context, schema, workspace, run,
+                                           operation, access, data, _phase_owner)
+        if recovery is not None:
+            producer, attempt, recovery_sources = recovery
+        elif access.purpose == "protection_review":
             producer, attempt = _protection_owner(router, stage, context, schema, workspace, run, operation,
                                                   access, data, request_hash)
         elif (stage, access.purpose) == ("review", "prototype_review"):
@@ -408,7 +413,8 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         review_sources = ()
         if role == "read_only":
             review_sources = _review_sources(store, db, run, get)
-            source_inputs = (rows[producer].get("authority_sources") if access.purpose == "prototype_review"
+            source_inputs = (recovery_sources if recovery is not None else
+                             rows[producer].get("authority_sources") if access.purpose == "prototype_review"
                              else context["controller_review_basis"]["source_identity"])
             if source_inputs != dict(review_sources):
                 raise PolicyViolation("Ordinary review authority inputs changed during ownership capture")
