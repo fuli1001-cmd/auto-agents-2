@@ -5,8 +5,7 @@ import traceback
 import pytest
 
 from auto_agents_2.config import ConfigStore, validate_extra_args
-from auto_agents_2.errors import ConfigurationError, ProviderError
-from auto_agents_2.models import ReviewResult
+from auto_agents_2.errors import ConfigurationError
 from auto_agents_2.providers import ProviderRouter
 from auto_agents_2.sandbox import SandboxRunner
 from auto_agents_2.store import Store
@@ -117,25 +116,30 @@ def test_settings_cannot_conflict_between_profile_and_provider(tmp_path):
         config.resolve("prototype")
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("payload", [
     '{"useG1Credits":false,"toolPermission":"DO_NOT_LOG_FIXTURE"}',
     '{"useG1Credits":"DO_NOT_LOG_FIXTURE"}',
     '/tmp/DO_NOT_LOG_FIXTURE.json',
     'DO_NOT_LOG_FIXTURE invalid JSON',
 ])
-async def test_invalid_settings_never_dispatch_or_expose_payload(tmp_path, monkeypatch, caplog, capsys, payload):
+def test_invalid_settings_never_dispatch_or_expose_payload(tmp_path, monkeypatch, caplog, capsys, payload):
     config = settings_config(tmp_path, ["--settings", payload])
     store = Store(tmp_path)
     rid = store.admit("settings validation", {})["id"]
     router = ProviderRouter(config, store, SandboxRunner(store.root, _test_unconfined=True))
 
-    async def unexpected_call(*args, **kwargs):
-        pytest.fail("Invalid settings reached provider dispatch")
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("Invalid settings reached native input discovery or provider dispatch")
 
-    monkeypatch.setattr(router, "_call", unexpected_call)
-    with pytest.raises(ProviderError) as error:
-        await router.invoke("prototype", {}, ReviewResult, tmp_path, rid, "settings")
+    for method in ("_call", "_native_inputs", "_legacy_effective"):
+        monkeypatch.setattr(router, method, unexpected_call)
+    monkeypatch.setattr(router.sandbox, "spawn", unexpected_call)
+    monkeypatch.setattr(router.sandbox, "spawn_provider", unexpected_call)
+    before = config.path.read_bytes()
+    # Common ordinary preflight validates before any adapter may dispatch.
+    with pytest.raises(ConfigurationError) as error:
+        router.effective("prototype")
+    assert config.path.read_bytes() == before
     captured = capsys.readouterr()
     diagnostics = ("".join(traceback.format_exception(error.value)) + caplog.text
                    + captured.out + captured.err + json.dumps(store.events(rid)))

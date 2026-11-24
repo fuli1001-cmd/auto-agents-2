@@ -30,20 +30,39 @@ def require_shared_runtime(selection, *, role, stage):
     )
 
 
-def reserve_owned_attempt(store, run, operation, provider, claim, *, frozen_policy, owns):
+def reserve_owned_attempt(store, run, operation, provider, claim, *, frozen_policy, owns=None, owns_db=None):
     """Commit the existing ordinary attempt slot; this does not authorize spawn."""
     from .store import Store
 
-    key = "infra/" + operation + "/" + provider
+    if (owns is None) == (owns_db is None):
+        raise ValueError("An ordinary reservation needs exactly one controller owner check")
+    prefix = "infra/" + operation + "/"
+    key = prefix + provider
     with store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
 
         def get(name):
             return store.checkpoint_get_db(db, run, name)
 
-        if (get("control/cancel") or not owns(get) or get("skills/policy") != frozen_policy
+        def another_provider_occupied():
+            for name in store.checkpoint_keys_db(db, run, prefix=prefix):
+                if name == key:
+                    continue
+                retained = get(name)
+                # Legacy simple-name slots own this operation. A slash-bearing
+                # alias may look like a nested operation, so require its explicit
+                # ordinary operation binding rather than blocking child calls.
+                if retained is not None and ("/" not in name[len(prefix):]
+                        or isinstance(retained, dict) and retained.get("kind") == "ordinary_shared_provider"
+                        and retained.get("operation") == operation):
+                    return True
+            return False
+
+        if (get("control/cancel") or get("skills/policy") != frozen_policy
                 or any(get(name) is not None for name in
-                       (key, "invocation/" + operation, "provider-result/" + operation))):
+                       (key, "invocation/" + operation, "provider-result/" + operation))
+                or another_provider_occupied()
+                or not (owns_db(db) if owns_db is not None else owns(get))):
             raise PolicyViolation("Ordinary provider ownership changed or its launch is occupied")
         store._put(db, run, key, claim)
     if Store(store.root.parent, readonly=True).get(run, key) != claim:

@@ -210,7 +210,8 @@ class WorkflowEngine:
             raise IncompleteIteration(f"上一轮迭代尚未完成。请先执行：aa2 run --project {self.project}")
         if requirements_text is not None:
             validate_requirements_text(requirements_text)
-        with file_lock(self.store.root / "controller.lock", blocking=False):
+        from .ordinary_managed_launch import controller_lock
+        with controller_lock(self.store.root):
             # Another controller may have admitted a run since the first check.
             if new_iteration and self.store.current(unfinished=True):
                 raise IncompleteIteration(f"上一轮迭代尚未完成。请先执行：aa2 run --project {self.project}")
