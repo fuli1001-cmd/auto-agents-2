@@ -1,4 +1,4 @@
-"""Bind an already-owned ordinary Codex review, never general login readiness."""
+"""Historical isolated Codex review ownership and retained receipt bindings."""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass

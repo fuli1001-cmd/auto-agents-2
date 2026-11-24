@@ -1,4 +1,4 @@
-"""Exact ordinary Codex stages for the first review of a new simple project."""
+"""Historical first-project ownership; never a normal provider entry point."""
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar

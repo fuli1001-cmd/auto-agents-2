@@ -1,4 +1,4 @@
-"""Actual read-only runtime for the already-owned ordinary Codex review."""
+"""Detached historical Codex projection and material-proof fixtures."""
 import json
 import os
 import stat

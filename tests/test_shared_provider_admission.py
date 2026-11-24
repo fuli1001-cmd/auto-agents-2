@@ -142,3 +142,44 @@ async def test_old_runtime_cannot_launch_and_shared_attempt_is_durable(project):
     with pytest.raises(PolicyViolation, match="occupied"):
         reserve_owned_attempt(store, run, op, "secondary", {"attempt": "other"}, frozen_policy=policy, owns=owns)
     assert Store(root, readonly=True).get(run, key) == claim
+
+
+@pytest.mark.parametrize("scope_kind", ["first-project", "isolated-review"])
+async def test_retired_scope_never_rebinds_or_enters_managed_dispatch(project, monkeypatch, scope_kind):
+    from types import SimpleNamespace
+
+    from auto_agents_2 import codex_ordinary_scope, codex_project_scope
+    from auto_agents_2.models import ReviewResult
+
+    root, cfg = project
+    engine = WorkflowEngine(root)
+    router, store = engine.agent, engine.store
+    rid = store.admit("retained fixture source", {})["id"]
+    scope = (codex_project_scope.project_scope if scope_kind == "first-project"
+             else codex_ordinary_scope.ordinary_codex_scope)
+    marker = SimpleNamespace(state=store.root, run=rid)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A retired provider scope selected login metadata, rebound the owner, or dispatched")
+
+    # Even a future qualified ordinary runtime must not accept these scopes.
+    monkeypatch.setattr("auto_agents_2.providers.require_shared_runtime", forbidden)
+    monkeypatch.setattr(codex_project_scope, "bind_action", forbidden)
+    monkeypatch.setattr(router, "_invoke_access", forbidden)
+    monkeypatch.setattr(cfg, "load", forbidden)
+    monkeypatch.setattr(engine.config, "load", forbidden)
+    monkeypatch.setattr(router, "_native_inputs", forbidden)
+    monkeypatch.setattr(router.sandbox, "spawn", forbidden)
+    monkeypatch.setattr(router.sandbox, "spawn_provider", forbidden)
+    with store.connect() as db:
+        before = list(db.iterdump())
+    with scope(marker):
+        for call in (
+            router.invoke("review", {}, ReviewResult, root, rid, "fixture", True),
+            router._call({}, "review", {}, ReviewResult, root, rid, "fixture", True),
+            router._call_with_materials({}, "review", {}, ReviewResult, root, rid, "fixture", True),
+        ):
+            with pytest.raises(SharedProviderUnqualified, match="retired AA2 dedicated"):
+                await call
+    with store.connect() as db:
+        assert list(db.iterdump()) == before
