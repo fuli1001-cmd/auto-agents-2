@@ -48,12 +48,12 @@ def provider_configs(project):
     body["providers"] = {"codex": body["providers"]["codex"]}
     body["active_provider"] = "codex"
     body["providers"]["codex"]["binary"] = sys.executable
-    body["providers"]["codex"]["profile_map"]["max"] = {"model": "unchanged-fixture-codex", "effort": "max"}
+    body["providers"]["codex"]["profile_map"]["max"] = {"model": "unchanged-fixture-codex", "effort": "high"}
     body["providers"]["codex"]["profile_map"]["balanced"] = {"model": "unchanged-fixture-review", "effort": "medium"}
     body["cleanup"]["min_free_bytes"] = 0
     write_json(config.path, body)
     agy = copy.deepcopy(body["providers"]["codex"])
-    agy.update(kind="antigravity", binary=sys.executable, extra_args=[], environment={},
+    agy.update(kind="antigravity", binary=sys.executable, extra_args=["--settings", '{"useG1Credits":false}'], environment={},
         profile_map={level: {"model": "gemini-3.8-flash-high", "effort": "high"}
                      for level in ("balanced", "deep", "max")})
     return config.load(), agy
@@ -78,14 +78,19 @@ async def test_stage_selection_is_concurrent_local_and_restored(tmp_path):
     assert ConfigStore(tmp_path).path.read_bytes() == original
 
 
-@pytest.mark.parametrize("arm,model,effort", [
-    ("codex", "gpt-6.1-sol", ""), ("agy", "gemini-3.8-flash-high", "high"),
+@pytest.mark.parametrize("arm,donor_model,model,effort", [
+    ("codex", "gemini-3.8-flash-high", "gpt-6.1-sol", "max"),
+    ("agy", "gemini-3.8-flash-high", "gemini-3.8-flash", "high"),
+    ("agy", "gemini-3.8-flash", "gemini-3.8-flash", "high"),
 ])
-def test_ordinary_selector_keeps_native_inputs_unread_by_aa2(tmp_path, monkeypatch, arm, model, effort):
+def test_ordinary_selector_keeps_native_inputs_unread_by_aa2(tmp_path, monkeypatch, arm, donor_model, model, effort):
     ConfigStore(tmp_path).initialize()
     _, agy = provider_configs(tmp_path)
+    agy["profile_map"]["max"]["model"] = donor_model
+    donor_hash = digest(agy)
     body = ConfigStore(tmp_path).load().model_dump(mode="json")
     body["providers"]["codex"]["profile_map"]["max"] = "max"
+    body["providers"]["codex"]["extra_args"] = ["-c", "service_tier=flex"]
     write_json(ConfigStore(tmp_path).path, body)
     base = ConfigStore(tmp_path).load()
     cfg = StageConfig(tmp_path, arm, agy, digest(base.model_dump(mode="json")))
@@ -102,11 +107,34 @@ def test_ordinary_selector_keeps_native_inputs_unread_by_aa2(tmp_path, monkeypat
         effective = router.effective("prototype", arm)
         assert effective == cfg.resolve_ordinary("prototype", config=selected)
         assert (effective["provider"], effective["model"], effective["effort"]) == (arm, model, effort)
-        assert effective["native_profile"] == ("max" if arm == "codex" else "")
+        transport = router.transports[effective["kind"]]
+        schema = tmp_path / "schema.json"
+        if arm == "codex":
+            assert effective["native_profile"] == "max"
+            argv = transport.ordinary_argv(effective, tmp_path, schema, tmp_path / "result.json", [])
+            assert argv[1:6] == ["exec", "-p", "max", "-C", str(tmp_path)]
+            assert argv[6:12] == ["-c", "service_tier=flex", "-m", model, "-c", "model_reasoning_effort=max"]
+        else:
+            assert effective["native_profile"] == ""
+            argv = transport.ordinary_argv(effective, tmp_path, schema, "synthetic", [], [])
+            assert argv.count("--model") == argv.count("--effort") == argv.count("--settings") == 1
+            assert argv[-7:] == ["--model", model, "--effort", effort, "--settings", '{"useG1Credits":false}', "--sandbox"]
         with pytest.raises(StateConflict, match="no longer matches"):
             cfg.resolve_ordinary("prototype", config=base)
-    assert cfg.load() == base
-    assert cfg.resolve_ordinary("review", config=base) == ConfigStore(tmp_path).resolve_ordinary("review")
+    assert cfg.load() == base and digest(agy) == donor_hash
+    for stage in ("review", "provider_research", "decision"):
+        with cfg.at(stage):
+            assert cfg.resolve_ordinary(stage, config=base) == ConfigStore(tmp_path).resolve_ordinary(stage)
+
+
+@pytest.mark.parametrize("conflict", [["--model=other"], ["--effort", "low"]])
+def test_comparison_rejects_agy_configuration_overriding_the_exact_tuple(tmp_path, conflict):
+    ConfigStore(tmp_path).initialize()
+    base, agy = provider_configs(tmp_path)
+    agy["extra_args"] += conflict
+    cfg = StageConfig(tmp_path, "agy", agy, digest(base.model_dump(mode="json")))
+    with cfg.at("prototype"), pytest.raises(StateConflict, match="different model or effort"):
+        cfg.resolve_ordinary("prototype")
 
 
 @pytest.mark.parametrize("damage", [None, "review", "image", "actions"])
@@ -349,7 +377,7 @@ async def test_both_arms_import_one_input_run_normally_and_never_approve(tmp_pat
         assert not policy.packages and set(current.workspaces.entries(policy.baseline)) == {"requirements.md"}
         assert {name: row["kind"] for name, row in policy.provider_bindings.items()} == {
             "codex": "codex", "retained-research-alias": "antigravity", "agy": "antigravity"}
-        expected = ("gpt-6.1-sol", "max") if arm == "codex" else ("gemini-3.8-flash-high", "high")
+        expected = ("gpt-6.1-sol", "max") if arm == "codex" else ("gemini-3.8-flash", "high")
         assert current.agent.settings == [("prototype", arm, *expected),
                                           ("review", "codex", "unchanged-fixture-review", "medium")]
         assert not any(q["key"] == "prototype-approval" for q in current.store.pending(rid))

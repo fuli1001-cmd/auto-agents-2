@@ -39,6 +39,10 @@ from .workflow_authority import WorkflowAuthority
 from .workspace import WorkspaceManager, git, tree_hash
 
 ARMS = ("codex", "agy")
+PROTOTYPE_GENERATION = {
+    "codex": ("codex", "gpt-6.1-sol", "max"),
+    "agy": ("antigravity", "gemini-3.8-flash", "high"),
+}
 INPUT_KEYS = ("capture", "clarify", "clarify_context", "provider_research", "ui_design/brief",
               "authority/protocol", "authority/accepted/provider_research")
 DIRECTIVE = (
@@ -181,17 +185,22 @@ class StageConfig(ConfigStore):
         if stage != "prototype":
             return cfg
         body = cfg.model_dump(mode="json")
+        _, model, effort = PROTOTYPE_GENERATION[self.arm]
         if self.arm == "codex":
-            spec = copy.deepcopy(body["providers"]["codex"])
-            spec["extra_args"] = [*spec["extra_args"], "-m", "gpt-6.1-sol"]
+            spec = body["providers"]["codex"]
+            # A named native profile does not give the public resolver an
+            # explicit effort. Retain that profile and pass both CLI overrides.
+            spec["extra_args"] = [*spec["extra_args"], "-m", model, "-c", f"model_reasoning_effort={effort}"]
         else:
             spec = copy.deepcopy(self.agy)
-            spec["extra_args"] = [*spec["extra_args"], "--model", "gemini-3.8-flash-high"]
             level = body["efforts"].get("prototype", "max")
-            selected = spec["profile_map"][level]
-            if (not isinstance(selected, dict) or selected.get("file")
-                    or selected.get("model") != "gemini-3.8-flash-high" or selected.get("effort") != "high"):
+            selected = spec["profile_map"].get(level)
+            if (not isinstance(selected, dict) or selected.get("file") or selected.get("effort") != effort
+                    or selected.get("model") not in (model, "gemini-3.8-flash-high")):
                 raise StateConflict("AGY comparison requires its verified existing flash/high inline profile")
+            # Normalize only the comparison generation view of the existing
+            # inline donor. The frozen donor and billing arguments stay exact.
+            selected["model"] = model
         body["providers"] = {self.arm: spec}  # No generation fallback to the other arm.
         body["active_provider"] = self.arm
         return Config.model_validate(body)
@@ -203,10 +212,8 @@ class StageConfig(ConfigStore):
         if config is not None and config != selected:
             raise StateConflict("Prototype comparison configuration no longer matches the selected arm")
         effective = super().resolve_ordinary(stage, provider, config=selected)
-        expected = "gpt-6.1-sol" if self.arm == "codex" else "gemini-3.8-flash-high"
-        kind = "codex" if self.arm == "codex" else "antigravity"
-        if (effective["provider"] != self.arm or effective["kind"] != kind or effective["model"] != expected
-                or self.arm == "agy" and effective["effort"] != "high"):
+        if (effective["provider"] != self.arm or (effective["kind"], effective["model"], effective["effort"])
+                != PROTOTYPE_GENERATION[self.arm]):
             raise StateConflict("Prototype comparison resolved a different model or effort")
         return effective
 
