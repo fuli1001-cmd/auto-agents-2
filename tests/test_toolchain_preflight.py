@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from test_ordinary_provider_resolution import no_native_io
 from test_runtime import configured
 from test_workflow import CodingAgent, engine
 
@@ -78,13 +79,67 @@ def test_inspect_records_real_controller_and_never_exposes_provider_environment(
     config, store = configured(tmp_path)
     runner = SandboxRunner(store.root, _test_unconfined=True)
     monkeypatch.setattr(toolchain, "version_probe", lambda tool, binary: {"path": "/tools/" + tool, "version": "1.2.3"})
-    monkeypatch.setattr(config, "resolve", lambda *args: {"binary": sys.executable,
-        "environment": {"PATH": "", "EXAMPLE_API_KEY": "EXAMPLE_PRIVATE_VALUE"}})
+    settings = config.load().model_dump(mode="json")
+    settings["providers"][settings["active_provider"]]["environment"] = {
+        "EXAMPLE_API_KEY": "EXAMPLE_PRIVATE_VALUE"}
+    write_json(config.path, settings)
     report = ToolchainPreflight(config, runner).inspect()
     assert report["ok"]
     assert report["checks"]["controller_python"]["prefix"] == sys.prefix
     assert "EXAMPLE_PRIVATE_VALUE" not in json.dumps(report)
     assert "EXAMPLE_API_KEY" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("kind,missing_node", [("codex", False), ("antigravity", False), ("codex", True)])
+def test_ordinary_provider_preflight_never_reads_native_profiles_and_keeps_wrapper_check(
+        tmp_path, monkeypatch, kind, missing_node):
+    cfg, store = configured(tmp_path)
+    private = tmp_path / "synthetic-native"
+    private.mkdir()
+    monkeypatch.setenv("HOME", str(private))
+    monkeypatch.setenv("CODEX_HOME", str(private))
+    selected_path = tmp_path / "selected-path"
+    selected_path.mkdir()
+    wrapper = selected_path / "synthetic-provider"
+    wrapper.write_text("#!/usr/bin/env -S node --no-warnings\n")
+    wrapper.chmod(0o700)
+    node = selected_path / "node"
+    if not missing_node:
+        node.touch(mode=0o700)
+    settings = cfg.load().model_dump(mode="json")
+    settings["active_provider"] = kind
+    level = settings["efforts"]["review"]
+    spec = settings["providers"][kind]
+    spec["binary"] = wrapper.name
+    spec["environment"] = {"PATH": str(selected_path), "HTTPS_PROXY": "https://example.invalid"}
+    if kind == "codex":
+        spec["profile_map"][level] = "native-profile-that-aa2-must-not-read"
+    else:
+        spec["environment"]["PATH"] = str(tmp_path / "wrong-base-path")
+        write_json(cfg.path.parent / "agy-profile.json", {"environment": {"PATH": str(selected_path)}})
+        spec["profile_map"][level] = {"file": "agy-profile.json"}
+    write_json(cfg.path, settings)
+
+    observed = []
+    def version_probe(tool, binary, *, environment=None):
+        observed.append((tool, binary, environment))
+        if tool == "provider Node":
+            assert binary == str(node) and environment == {"PATH": str(selected_path)}
+        else:
+            assert environment is None  # Existing controller dependency checks.
+        return {"path": str(binary), "version": "1.2.3"}
+
+    no_native_io(monkeypatch, private)
+    monkeypatch.setattr(toolchain, "version_probe", version_probe)
+    report = ToolchainPreflight(cfg, SandboxRunner(store.root, _test_unconfined=True)).inspect()
+    assert report["checks"]["git"]["ok"] and report["checks"]["conda"]["ok"] and report["checks"]["sandbox"]["ok"]
+    assert [row[0] for row in observed] == ["git", "conda", *([] if missing_node else ["provider Node"])]
+    if missing_node:
+        assert not report["ok"] and report["checks"]["provider"]["tool"] == "provider interpreter"
+    else:
+        assert report["ok"] and report["checks"]["provider"] == {
+            "ok": True, "path": str(wrapper), "interpreter": str(node), "interpreter_version": "1.2.3"}
+    assert "example.invalid" not in json.dumps(report)
 
 
 async def test_missing_conda_is_checked_before_prefix_mutation(tmp_path, monkeypatch):

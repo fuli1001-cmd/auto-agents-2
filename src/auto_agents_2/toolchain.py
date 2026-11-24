@@ -73,18 +73,21 @@ class ToolchainPreflight:
             except ToolchainUnavailable as exc:
                 checks[tool] = {"ok": False, **exc.record()}
         try:
-            effective = self.config.resolve("review")
-            interpreter = interpreter_requirement(effective["binary"], effective["environment"])
+            effective = self.config.resolve_ordinary("review", config=cfg)
+            # Use exactly the public resolver's command search path. This
+            # local probe needs no native account, full environment, or proxy.
+            command_environment = {"PATH": effective["command_path"]}
+            interpreter = interpreter_requirement(effective["binary"], command_environment)
             interpreter_version = None
             if interpreter and Path(interpreter).name in {"node", "nodejs"}:
-                interpreter_version = version_probe("provider Node", interpreter, environment=effective["environment"])["version"]
+                interpreter_version = version_probe("provider Node", interpreter, environment=command_environment)["version"]
             checks["provider"] = {"ok": True, "path": effective["binary"], "interpreter": interpreter,
                                   "interpreter_version": interpreter_version}
         except ToolchainUnavailable as exc:
             checks["provider"] = {"ok": False, **exc.record()}
         except ConfigurationError:
             checks["provider"] = {"ok": False, "tool": "provider", "status": "configuration_unavailable",
-                "action": "检查当前 provider 的路径、profile 和原生配置；本预检不会调用模型或修改配置"}
+                "action": "检查 AA2 中配置的 provider 路径和 profile；本预检不会读取原生登录配置、调用模型或修改配置"}
         ok, _ = self.sandbox.probe()
         checks["sandbox"] = {"ok": ok, "tool": "sandbox", "status": "ready" if ok else "probe_failed",
             "action": "确认指定的 bubblewrap 能通过实际只读权限探针"}

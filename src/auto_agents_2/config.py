@@ -316,9 +316,10 @@ class ConfigStore:
         # Inspect only the effective command-search path, not an inherited shell
         # snapshot. None has the same lookup semantics as an explicitly unset PATH.
         path = profile.environment.get("PATH", spec.environment.get("PATH", os.environ.get("PATH")))
+        search_path = os.defpath if path is None else os.path.expanduser(path)
         command = os.path.expanduser(spec.binary)
         try:
-            binary = shutil.which(command, path=os.defpath if path is None else os.path.expanduser(path))
+            binary = shutil.which(command, path=search_path)
             if not binary:
                 raise ConfigurationError("The selected provider executable was not found")
             binary = str(Path(binary).absolute())
@@ -329,7 +330,7 @@ class ConfigStore:
                   "model": model, "effort": effort, "native_profile": native_profile,
                   "extra_args": redact(extra),
                   "prompt_profile": profile.prompt_profile}
-        return {**public, "binary": binary, "args": extra,
+        return {**public, "binary": binary, "args": extra, "command_path": search_path,
                 "fingerprint": digest(["ordinary-provider-selection-v1", public, binary, target])}
 
     def _read_aa2_profile(self, profile: Profile) -> Profile:
