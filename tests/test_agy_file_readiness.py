@@ -93,7 +93,7 @@ def test_unissued_stale_wrong_provider_or_wrong_project_never_looks_at_root(scop
         return readiness.startup_login_status(config, explicit, project_state=state, agy_file_backing=backing).state
 
     assert inspect(backing=None) is LoginState.UNAVAILABLE
-    assert inspect(config.model_copy(update={"isolated_provider_login": False})) is LoginState.UNBOUND
+    assert inspect(Config.model_validate(config.model_dump(mode="json"))) is LoginState.UNBOUND
     assert inspect(config.model_copy(update={"config_revision": 8})) is LoginState.UNKNOWN
     assert inspect(explicit="agy-other") is LoginState.UNKNOWN
     assert inspect(state=project_state.parent.parent / "other-project/.aa2") is LoginState.UNKNOWN
@@ -188,16 +188,19 @@ async def test_installed_file_authority_connects_existing_startup_and_never_open
     assert leaf.stat() == leaf_stat
 
 
-def test_real_check_login_entry_uses_the_owner_record_without_starting_work(enrolled, monkeypatch):
+def test_retired_login_cli_does_not_touch_historical_owner_record(enrolled, monkeypatch):
     config, project_state, record, row, _, _, leaf = enrolled
     write_json(record, row)
-    Store(project_state.parent)
-    write_json(project_state / "config.json", config.model_dump(mode="json"))
+    store = Store(project_state.parent)
+    cfg = project_state / "config.json"
+    write_json(cfg, config.model_dump(mode="json") | {"isolated_provider_login": True})
+    before = (cfg.read_bytes(), record.read_bytes(), leaf.stat())
     monkeypatch.setattr(cli, "WorkflowEngine", no_work)
+    monkeypatch.setattr(readiness, "_installed_controller_state", no_work)
     result = CliRunner().invoke(cli.app, ["run", "--project", str(project_state.parent), "--check-login"])
-    assert result.exit_code == 0, result.output
-    assert "AGY" in result.output and "未验证登录或网络" in result.output.replace("\n", "")
-    assert str(leaf) not in result.output
+    assert result.exit_code == 2 and "No such option" in result.output
+    assert str(leaf) not in result.output and store.current() is None
+    assert (cfg.read_bytes(), record.read_bytes(), leaf.stat()) == before
 
 
 @pytest.mark.parametrize("damage", ["missing", "alternate-backend", "record-mode", "record-symlink",

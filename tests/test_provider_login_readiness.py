@@ -24,50 +24,27 @@ def project(tmp_path, monkeypatch):
     return folder
 
 
-@pytest.mark.parametrize(("command", "extra", "label"), [
-    ("run", [], "AGY"),
-    ("resume", [], "AGY"),
-    ("run", ["--provider", "codex"], "Codex"),
-    ("resume", ["--provider", "codex"], "Codex"),
+@pytest.mark.parametrize("command", ["run", "resume"])
+@pytest.mark.parametrize("retired_option", [
+    ["--check-login"],
+    ["--login-command-cwd", "/unused-fixture-cwd"],
+    ["--check-login", "--login-command-cwd", "/unused-fixture-cwd"],
 ])
-def test_check_uses_only_selected_provider_without_launch_or_state(command, extra, label, project, monkeypatch):
+def test_retired_login_options_do_not_enter_workflow(command, retired_option, project, monkeypatch):
     monkeypatch.setattr(cli, "Store", no_work)
     monkeypatch.setattr(cli, "WorkflowEngine", no_work)
     monkeypatch.setattr(ConfigStore, "resolve", no_work)
     monkeypatch.setattr(ConfigStore, "activate", no_work)
     monkeypatch.setattr("auto_agents_2.provider_login_readiness.observe_dedicated_file", no_work)
     before = {file.name: file.read_bytes() for file in (project / ".aa2").iterdir()}
-    result = CliRunner().invoke(cli.app, [command, "--project", str(project), "--check-login", *extra])
-    assert result.exit_code == 0, result.output
-    assert f"{label}｜AA2 专用登录：尚未绑定" in result.output
-    assert "无法验证" in result.output
-    assert ("Codex" if label == "AGY" else "AGY") not in result.output
+    result = CliRunner().invoke(cli.app, [command, "--project", str(project), *retired_option])
+    assert result.exit_code == 2 and "No such option" in result.output
+    assert "专用登录" not in result.output
     assert {file.name: file.read_bytes() for file in (project / ".aa2").iterdir()} == before
 
 
-def test_bad_provider_is_redacted_and_does_not_run(project, monkeypatch):
-    monkeypatch.setattr(cli, "Store", no_work)
-    name = "not-a-real-provider-redaction-canary"
-    result = CliRunner().invoke(cli.app, ["resume", "--project", str(project), "--check-login", "--provider", name])
-    assert result.exit_code == 2
-    assert "未在项目配置中定义" in result.output
-    assert name not in result.output
-
-
-@pytest.mark.parametrize(("command", "extra"), [
-    ("run", ["--requirements", "unused"]),
-    ("resume", ["--run", "unused"]),
-    ("resume", ["--stop-after", "provider_research"]),
-])
-def test_check_login_cannot_be_confused_with_start_or_resume(command, extra, project, monkeypatch):
-    monkeypatch.setattr(cli, "Store", no_work)
-    result = CliRunner().invoke(cli.app, [command, "--project", str(project), "--check-login", *extra])
-    assert result.exit_code == 2
-    assert "--check-login" in result.output
-
-
 def test_ordinary_resume_without_isolation_is_unchanged(project, monkeypatch):
-    monkeypatch.setattr(cli, "show_startup_login", no_work)
+    monkeypatch.setattr(ConfigStore, "resolve", no_work)
     calls = []
 
     async def execute(path, **kwargs):

@@ -69,6 +69,39 @@ async def test_retired_login_marker_is_inert_and_not_rewritten(project, legacy):
         assert (await engine.start(run_id=old["id"]))["status"] == "SUCCEEDED"
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_paused_native_resume_stops_before_recovery_reads_or_mutation(project, monkeypatch, legacy):
+    from auto_agents_2.providers import ProviderRouter
+    from auto_agents_2.store import Store
+
+    root, cfg = project
+    before = cfg.load().model_dump(mode="json")
+    if legacy:
+        before["isolated_provider_login"] = True
+    write_json(cfg.path, before)
+    config_bytes = cfg.path.read_bytes()
+    store = Store(root)
+    rid = store.admit("unused-historical-source", {})["id"]
+    store.update(rid, status="PAUSED", stage="develop")
+    store.checkpoint(rid, "recovery/active", {"historic": "leave untouched"})
+    with store.connect() as db:
+        snapshot = list(db.iterdump())
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unqualified resume reached native profile resolution or recovery")
+
+    monkeypatch.setattr(ConfigStore, "resolve", forbidden)
+    monkeypatch.setattr(ProviderRouter, "effective", forbidden)
+    monkeypatch.setattr(Store, "migrate", forbidden)
+    monkeypatch.setattr("auto_agents_2.output_limit_runtime.profile_snapshot", forbidden)
+    result = CliRunner().invoke(cli.app, ["resume", "--project", str(root), "--run", rid, "--provider", "secondary"])
+    expected = "explicit migration" if legacy else "PROVIDER_RUNTIME_UNQUALIFIED"
+    assert result.exit_code == 2 and expected in result.output
+    assert cfg.path.read_bytes() == config_bytes
+    with store.connect() as db:
+        assert list(db.iterdump()) == snapshot
+
+
 def test_old_check_login_switch_is_gone(project):
     root, cfg = project
     before = cfg.path.read_bytes()

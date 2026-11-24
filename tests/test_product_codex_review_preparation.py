@@ -9,7 +9,6 @@ from native_qualification_fixture import RESULT, output
 from pydantic import ValidationError
 from test_codex_local_status import scope as fixture_scope
 from test_native_qualification_fixture import (
-    require_ordinary_closed,
     reserve_author,
     reserve_review,
     setup_lab,
@@ -50,10 +49,9 @@ async def review(source, scope, monkeypatch):
         path.chmod(0o700)
     config = lab.router.config
     cfg = config.load()
-    cfg.isolated_provider_login = True
     cfg.providers["codex"].binary = str(scope.program)
     cfg.providers["codex"].environment = {}
-    write_json(config.path, cfg.model_dump(mode="json"))
+    write_json(config.path, cfg.model_dump(mode="json") | {"isolated_provider_login": True})
     work = Path(case.access.candidate.source)
     assert owner == ordinary_owner(lab.router, case.stage, case.context, case.schema, work, lab.run,
                                   case.operation, True, case.access, owner["policy"])
@@ -168,7 +166,9 @@ async def test_product_codex_review_plan_is_bound_but_cannot_dispatch(review, mo
     assert not list(out.iterdir()) and not list((lab.store.root / "processes").glob("*.json"))
     with pytest.raises(ValidationError):
         CapabilityReceipt.model_validate(asdict(result))
-    await require_ordinary_closed(lab, case)
+    with pytest.raises(ConfigurationError, match="explicit migration"):
+        await lab.router.invoke(case.stage, case.context, case.schema, work, lab.run,
+                                case.operation, fresh=True, access=case.access)
     with lab.store.connect() as db:
         for prefix in ("provider-result/", "infra/", "invocation/"):
             assert not lab.store.checkpoint_rows_db(db, lab.run, prefix=prefix)
@@ -224,17 +224,19 @@ async def test_product_codex_review_plan_refuses_wrong_owner_route_backing_or_io
     config = lab.router.config
     cfg = config.load()
     cfg.providers["codex"].environment = {"OPENAI_API_KEY": "SYNTHETIC_DO_NOT_USE"}
-    write_json(config.path, cfg.model_dump(mode="json"))
+    write_json(config.path, cfg.model_dump(mode="json") | {"isolated_provider_login": True})
     with pytest.raises(ConfigurationError, match="exact executable and inline profile"):
         preparation.prepare_codex_review(*args, **inputs)
     cfg.providers["codex"].environment = {}
-    write_json(config.path, cfg.model_dump(mode="json"))
+    write_json(config.path, cfg.model_dump(mode="json") | {"isolated_provider_login": True})
 
     lab.store.checkpoint(lab.run, f"infra/{case.operation}/codex", {"failures": 1})
     with pytest.raises(PolicyViolation, match="does not retry or resume"):
         preparation.prepare_codex_review(*args, **inputs)
     assert lab.store.get(lab.run, key) == {"state": "reserved", "binding": reserved}
-    await require_ordinary_closed(lab, case)
+    with pytest.raises(ConfigurationError, match="explicit migration"):
+        await lab.router.invoke(case.stage, case.context, case.schema, work, lab.run,
+                                case.operation, fresh=True, access=case.access)
 
 
 @pytest.mark.parametrize("drift", ["absent_bwrap", "alias_host", "linked_host", "privileged_host", "helper_changed",

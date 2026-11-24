@@ -463,6 +463,9 @@ class ProviderRouter:
                 or AUTHOR_SCHEMAS.get((stage, data["spec"]["purpose"])) is not schema):
             raise StateConflict("Metadata correction lacks its frozen author source/schema binding")
         candidates.verify_seal(access.candidate, access.input_seal)
+        # The legacy resolver fingerprints native auth; unqualified recovery
+        # must refuse before touching it, just like a new read-only dispatch.
+        self._require_skill_dispatch(stage, run_id, operation, access)
         original = self.store.get(run_id, "candidate-dispatch/" + data["writer"]["lease"], {})
         effective = self.effective(stage, cfg.active_provider)
         if (original.get("provider") != effective["provider"] or original.get("config_hash") != effective["fingerprint"]):
@@ -478,7 +481,6 @@ class ProviderRouter:
                 self.sandbox.confirm_record(retained["cleanup_record"])
                 return schema.model_validate(retained["result"])
             raise StateConflict("Metadata correction is already reserved without completion; no redispatch")
-        self._require_skill_dispatch(stage, run_id, operation, access)
         self.store.checkpoint(run_id, key, {"version": 1, "input": identity, "status": "reserved",
             "candidate": access.candidate.id, "seal": access.input_seal, "config_hash": effective["fingerprint"]})
         return await self._call(effective, stage, context, schema, workspace, run_id, operation, True)

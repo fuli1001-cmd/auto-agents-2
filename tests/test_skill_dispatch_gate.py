@@ -51,6 +51,32 @@ async def test_normal_router_blocks_unqualified_policy_before_dispatch_or_budget
     assert not list((source.store.root / "processes").glob("*.json"))
 
 
+async def test_unqualified_metadata_correction_does_not_inspect_original_native_inputs(source, monkeypatch):
+    from test_candidate_workspace import sealed
+    from auto_agents_2.provider_admission import SharedProviderUnqualified
+
+    service, spec, _ = candidate(source)
+    ref = sealed(service, service.create(spec, source.base), lambda work: None)
+    access = WorkspaceAccess(mode="read_only", purpose="metadata_correction", candidate=ref, input_seal=ref.seal)
+    router = ProviderRouter(ConfigStore(source.project), source.store, SandboxRunner(source.store.root))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unqualified metadata correction tried to fingerprint native auth or start a process")
+
+    for target, methods in ((router, ("effective", "_call")), (router.sandbox, ("spawn", "spawn_provider"))):
+        for method in methods:
+            monkeypatch.setattr(target, method, forbidden)
+    before = service.record(ref)
+    operation = spec.operation + "/metadata-recovery"
+    with pytest.raises(SharedProviderUnqualified, match="codex read_only"):
+        await router.invoke("implement", {}, ImplementationMetadata, Path(ref.source), ref.run, operation,
+                            fresh=True, access=access)
+    assert service.record(ref) == before
+    for checkpoint in ("candidate-metadata-dispatch/" + digest(operation),
+                       "provider-result/" + operation, "invocation/" + operation):
+        assert source.store.get(ref.run, checkpoint) is None
+
+
 async def test_exact_saved_author_result_is_consumed_without_new_native_admission(source, monkeypatch):
     service, spec, _ = candidate(source)
     ref = service.create(spec, source.base)
