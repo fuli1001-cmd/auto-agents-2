@@ -15,6 +15,9 @@ from auto_agents_2.shared_cache import SharedCache
 
 @pytest.mark.parametrize('available', [True, False])
 async def test_browser_cache_reuse_or_miss_never_dispatches_commands(tmp_path, monkeypatch, available):
+    # Keep sibling cache inputs inside the original case-owned tmp_path.
+    tmp_path = tmp_path / 'project'
+    tmp_path.mkdir()
     shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
     engine, rid, plan, base, original, saved, key, ref = await successful(
         tmp_path, monkeypatch, browser_package=True, shared_cache_root=shared)
@@ -57,6 +60,9 @@ async def test_cache_binding_preserves_unknown_or_changed_inputs(tmp_path, monke
     import asyncio
 
     from auto_agents_2.candidate_generator_browser import prepare_cached
+    # Keep sibling cache inputs inside the original case-owned tmp_path.
+    tmp_path = tmp_path / 'project'
+    tmp_path.mkdir()
     shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
     engine, rid, plan, base, original, saved, key, ref = await successful(
         tmp_path, monkeypatch, browser_package=True, shared_cache_root=shared)
@@ -152,6 +158,9 @@ async def test_cache_alias_write_checks_actual_parent_descriptor(tmp_path, monke
     from contextlib import contextmanager
 
     from auto_agents_2 import safe_files
+    # Keep sibling cache inputs inside the original case-owned tmp_path.
+    tmp_path = tmp_path / 'project'
+    tmp_path.mkdir()
     shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
     engine, rid, plan, base, original, saved, key, ref = await successful(
         tmp_path, monkeypatch, browser_package=True, shared_cache_root=shared)
