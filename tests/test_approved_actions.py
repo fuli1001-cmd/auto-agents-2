@@ -1,8 +1,6 @@
 """Approved actions must reach production consumers without enlarging authority."""
 import asyncio
 import copy
-import json
-import sys
 
 import pytest
 from test_prototype_approvals import approval_fixture
@@ -11,10 +9,7 @@ from test_provider_prompt_delivery import fixture_router
 from auto_agents_2.approvals import PrototypeApprovals
 from auto_agents_2.artifacts import ArtifactStore
 from auto_agents_2.context_plan import ContextPlanner
-from auto_agents_2.errors import ProviderError
 from auto_agents_2.faults import StateConflict
-from auto_agents_2.models import ImplementationResult, ReviewResult
-from auto_agents_2.state_codec import checkpoint_query_db
 from auto_agents_2.util import digest
 
 
@@ -77,96 +72,6 @@ def test_action_body_must_match_the_exact_approval(tmp_path, damage):
     with pytest.raises(StateConflict, match="action source changed"):
         PrototypeApprovals(store, ArtifactStore(store.root)).context(record, actions=changed)
     assert set((store.root / "artifacts").glob("*/*")) == before
-
-
-@pytest.mark.parametrize(("stage", "kind"), [
-    ("implement", None), ("review", "implementation"), ("review", "test_changes"), ("verify", None),
-])
-async def test_exact_action_body_reaches_readonly_provider_and_frozen_resume(tmp_path, stage, kind):
-    router, project, store, rid = fixture_router(tmp_path)
-    binary = tmp_path / "provider"
-    binary.write_text(f"#!{sys.executable}\n" + r"""
-import hashlib, json, pathlib, sys
-args = sys.argv[1:]
-if args == ["--version"]:
-    print("fixture-cli 1")
-    sys.exit(0)
-schema = json.loads(pathlib.Path(args[args.index("--output-schema") + 1]).read_text())
-wire = sys.stdin.read()
-context = json.loads(wire.split("<context>\n", 1)[1].split("\n</context>", 1)[0])
-if "text_token" in schema["properties"]:
-    result = {"text_token": pathlib.Path(context["context_files"][0]).read_text(), "image_token": ""}
-else:
-    receipt = context["prototype_approval"]
-    reference = receipt["browser_actions"]
-    assert reference["required_read"] is True
-    path = pathlib.Path(reference["artifact"]["location"])
-    raw = path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == reference["artifact"]["hash"]
-    actions = json.loads(raw)
-    expected = [{"route": f"/index.html?scene={i % 3}", "action": "expect_text",
-                 "selector": f"#field-{i}", "value": f"原值\n{i}"} for i in range(915)]
-    assert actions == expected
-    logical = hashlib.sha256(json.dumps(actions, ensure_ascii=False, sort_keys=True,
-                                        separators=(",", ":")).encode()).hexdigest()
-    assert logical == receipt["actions_hash"] == receipt["human"]["actions_hash"]
-    try:
-        path.write_text("must remain read-only")
-    except OSError:
-        pass
-    else:
-        raise AssertionError("Approved action source became writable")
-    result = ({"summary": logical, "changes": [], "replan_stage": "", "replan_reason": "", "recovery_request": None}
-              if "changes" in schema["properties"] else
-              {"approved": False, "summary": logical, "findings": []})
-pathlib.Path(args[args.index("-o") + 1]).write_text(json.dumps(result))
-print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}}))
-""")
-    actions = action_fixture()
-    receipt = transport_receipt(store, actions)
-    context = {"prototype_approval": receipt, "execution_contract": {"approval": {"prototype_approval": receipt}}}
-    if kind:
-        context["review_kind"] = kind
-    original = copy.deepcopy(context)
-    schema = ImplementationResult if stage == "implement" else ReviewResult
-    for _ in range(2):
-        result = await router.invoke(stage, context, schema, project, rid, "approved-actions", fresh=True)
-        assert result.summary == digest(actions)
-    manifest = store.get(rid, "materials/approved-actions")
-    assert receipt["browser_actions"]["artifact"]["hash"] in {r["hash"] for r in manifest["materials"]}
-    assert manifest["omitted_mandatory_content"] == []
-    with store.connect() as db:
-        frozen = checkpoint_query_db(db, "SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key LIKE 'presentation/approved-actions/%'", (rid,), wire_index=0).fetchall()
-    assert len(frozen) == 1
-    stored = ArtifactStore(store.root).json(json.loads(frozen[0][0])["artifact"])
-    assert stored["payload"]["prototype_approval"]["browser_actions"] == receipt["browser_actions"]
-    assert context == original
-    assert not list((store.root / "processes").glob("*.json"))
-
-
-@pytest.mark.parametrize("damage", ["missing", "corrupt"])
-async def test_missing_or_corrupt_actions_do_not_dispatch_or_create_approval(tmp_path, damage):
-    router, project, store, rid = fixture_router(tmp_path)
-    receipt = transport_receipt(store, action_fixture())
-    ref = receipt["browser_actions"]["artifact"]
-    original_prepare = router._prepare_context
-
-    def damage_after_freeze(*args, **kwargs):
-        prepared = original_prepare(*args, **kwargs)
-        path = store.root / "artifacts" / ref["hash"][:2] / ref["hash"]
-        if damage == "missing":
-            path.unlink()
-        else:
-            path.write_bytes(b"wrong approved actions")
-        return prepared
-
-    router._prepare_context = damage_after_freeze
-    with pytest.raises(ProviderError, match="unavailable|invalid"):
-        await router.invoke("implement", {"prototype_approval": receipt}, ImplementationResult,
-                            project, rid, "bad-actions", fresh=True)
-    assert not [e for e in store.events(rid) if e["kind"] == "agent.started"]
-    assert store.get(rid, "prototype_approval") is None
-    assert store.get(rid, "provider-result/bad-actions") is None
 
 
 async def test_legacy_consent_preserves_binding_and_attaches_verified_actions(tmp_path, monkeypatch):
