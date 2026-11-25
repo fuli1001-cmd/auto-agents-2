@@ -1331,6 +1331,9 @@ class WorkflowEngine:
         elif workspace_access is not None and workspace_access.purpose == "prototype_review":
             from .ordinary_provider_ticket import bind_prototype_review_wire
             bind_prototype_review_wire(self.store, stage, rid, key, workspace_access, raw_context, context, schema)
+        elif workspace_access is not None and workspace_access.purpose == "final_review":
+            from .ordinary_provider_ticket import bind_final_review_wire
+            bind_final_review_wire(self.store, stage, rid, key, workspace_access, raw_context, context, schema)
         from .candidate_initial_repair import require_dispatch as require_initial_repair_entry
         require_initial_repair_entry(self.store, stage, context, schema, workspace, rid, key, workspace_access)
         from .output_limit_recovery import Incident
@@ -2784,14 +2787,18 @@ class WorkflowEngine:
         cached_review = self.store.get(rid, "verify/review") if self.store.get(rid, "verify/review_identity") == review_key else None
         if cached_review and not self.authority.reusable(rid, cached_review):
             cached_review = None
-        review = ReviewResult.model_validate(cached_review) if cached_review else await self._invoke("verify", {**context, "project": self.contexts.build(work),
-                                               "evidence": [r.model_dump() for r in evidence],
-                                               "implemented_visuals": visuals,
-                                               "approved_prototype_visuals": self.store.get(rid, "prototype_approval", {}).get("visuals", []),
-                                               "prototype_approval": context.get("prototype_approval", {})},
-                                    ReviewResult, work, rid, review_operation, fresh=True,
-                                    **({"interactive_retry": False, "workspace_access": self._final_review_access(candidate_ref)}
-                                       if candidate_ref is not None else {}))
+        if cached_review:
+            review = ReviewResult.model_validate(cached_review)
+        else:
+            from .ordinary_provider_ticket import final_review_source
+            request = {**context, "project": self.contexts.build(work),
+                       "evidence": [r.model_dump() for r in evidence], "implemented_visuals": visuals,
+                       "approved_prototype_visuals": self.store.get(rid, "prototype_approval", {}).get("visuals", []),
+                       "prototype_approval": context.get("prototype_approval", {})}
+            with final_review_source(self.store, candidate_ref, review_operation, request):
+                review = await self._invoke("verify", request, ReviewResult, work, rid, review_operation, fresh=True,
+                    **({"interactive_retry": False, "workspace_access": self._final_review_access(candidate_ref)}
+                       if candidate_ref is not None else {}))
         if not review.approved:
             ReviewEvidence(self.store).complete(rid, consumer_key(), [r.model_dump() for r in evidence],
                 updates={"verify/review": review.model_dump()})

@@ -173,6 +173,82 @@ def bind_prototype_review_wire(store, stage, run, operation, access, raw, contex
     _PROTOTYPE_REVIEW.set(replace(source, prepared_request=prepared))
 
 
+
+@dataclass(frozen=True)
+class _FinalReviewSource:
+    state: Path
+    run: str
+    ref: str
+    raw_request: str
+    inputs: tuple
+    prepared_request: str | None = None
+
+
+_FINAL_REVIEW = ContextVar("aa2_ordinary_final_review_source", default=None)
+
+
+@contextmanager
+def final_review_source(store, ref, operation, request):
+    """Bind the existing checked-source final review, not a recovery route."""
+    if ref is None or operation != "final-review":
+        yield
+        return
+    keys = ("candidate/readme", "verify/identity", "verify/checks", "verify/visuals",
+            "prototype_approval", "candidate-environment/" + ref.id)
+    source = _FinalReviewSource(store.root, ref.run, digest(ref.model_dump()), digest(request),
+        tuple((key, digest(store.get(ref.run, key))) for key in keys))
+    token = _FINAL_REVIEW.set(source)
+    try:
+        yield
+    finally:
+        _FINAL_REVIEW.reset(token)
+
+
+def bind_final_review_wire(store, stage, run, operation, access, raw, context, schema):
+    source = _FINAL_REVIEW.get()
+    if source is None:
+        return
+    ref = access.candidate
+    if (ref is None or (stage, operation, ref.run) != ("verify", "final-review", run)
+            or (source.state, source.run, source.ref) != (store.root, run, digest(ref.model_dump()))
+            or digest(raw) != source.raw_request):
+        raise PolicyViolation("Ordinary final review lost its original checked request")
+    prepared = digest([context, strict_schema(schema)])
+    if source.prepared_request not in (None, prepared):
+        raise PolicyViolation("Ordinary final review's prepared request changed")
+    _FINAL_REVIEW.set(replace(source, prepared_request=prepared))
+
+
+def _final_review_owner(router, get, rows, stage, context, schema, workspace, run, operation, access, data, request_hash):
+    source = _FINAL_REVIEW.get()
+    ref, spec = access.candidate, data["spec"]
+    key = "candidate/readme"
+    pending = get(key) or {}
+    checks, identity = get("verify/checks"), get("verify/identity")
+    environment = get("candidate-environment/" + ref.id) or {}
+    observation = context.get("verification_observation") or {}
+    basis = context.get("controller_review_basis") or {}
+    if (source is None or (source.state, source.run, source.ref, source.prepared_request)
+            != (router.store.root, run, digest(ref.model_dump()), request_hash)
+            or (stage, access.mode, operation) != ("verify", "read_only", "final-review")
+            or data["status"] != "EXECUTION_AUTHORIZED"
+            or (spec["stage"], spec["purpose"], spec["operation"]) != ("readme", "documentation", "readme")
+            or pending.get("phase") != "sealed" or pending.get("output_protocol") != "workspace-files-v1"
+            or pending.get("spec") != spec or pending.get("candidate") != ref.model_dump() or not pending.get("metadata")
+            or environment.get("status") != "completed" or pending.get("environment_completion") != environment
+            or not identity or not checks or context.get("evidence") != checks
+            or observation.get("status") != "valid_at_gate_entry" or observation.get("checks_hash") != digest(checks)
+            or not basis.get("source_hash") or observation.get("source_hash") != basis["source_hash"]
+            or observation.get("environment_hash") != (environment.get("environment") or {}).get("fingerprint")):
+        raise PolicyViolation("Ordinary final review requires the exact checked final candidate")
+    for input_key, expected in source.inputs:
+        value = get(input_key)
+        if digest(value) != expected:
+            raise PolicyViolation("Ordinary final review input changed after preparation")
+        rows[input_key] = value
+    _review_basis(router, stage, run, operation, workspace, context, schema, ReviewResult, "verify")
+    return key, digest([operation, ref.seal, identity, request_hash])
+
 _COVERAGE = ContextVar("aa2_ordinary_coverage_source", default=None)
 
 
@@ -394,6 +470,9 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         elif access.purpose == "protection_review":
             producer, attempt = _protection_owner(router, stage, context, schema, workspace, run, operation,
                                                   access, data, request_hash)
+        elif (stage, access.purpose) == ("verify", "final_review"):
+            producer, attempt = _final_review_owner(router, get, rows, stage, context, schema, workspace, run,
+                                                    operation, access, data, request_hash)
         elif (stage, access.purpose) == ("review", "prototype_review"):
             producer, attempt = _prototype_review_owner(router, get, rows, context, schema,
                                                          operation, access, data, request_hash)
