@@ -3509,9 +3509,7 @@ class WorkflowEngine:
             self._require_intake_binding(rid, pending)
             pending.update(review=review.model_dump(), phase="sealed" if review.approved else "review_rejected")
             self.store.checkpoint(rid, "candidate/clarify", pending)
-            commands = (result.verification or self.config.load().verification
-                        if result.coverage and all(row.status == "satisfied" for row in result.coverage)
-                        else result.verification if any(row.status == "unknown" for row in result.coverage) else [])
+            commands = self._intake_coverage_commands(result, self.config.load())
             if review.approved and commands and not candidates.record(ref).get("acceptance"):
                 prepared, environment = await self._candidate_environment(ref, rid, None, context, coverage_commands=commands)
                 if prepared != ref:
@@ -3532,6 +3530,16 @@ class WorkflowEngine:
                 commit = self.workspaces.accept_candidate(candidates, ref, candidates.record(ref)["acceptance"], "aa2: accepted requirements")
                 self.store.checkpoint(rid, "candidate/clarify", {**pending, "phase": "accepted", "commit": commit})
             return review
+
+    @staticmethod
+    def _intake_coverage_commands(result, config):
+        if result.coverage and all(row.status == "satisfied" for row in result.coverage):
+            return result.verification or config.verification
+        return result.verification if any(row.status == "unknown" for row in result.coverage) else []
+
+    @staticmethod
+    def _coverage_environment_contract(commands):
+        return digest({"purpose": "existing_coverage", "commands": [command.model_dump() for command in commands]})
 
     def _require_intake_binding(self, rid, pending):
         from .candidate_workspace import CandidateRef
@@ -4033,7 +4041,7 @@ class WorkflowEngine:
         current()
         work = Path(ref.source)
         contract_hash = (digest(plan.model_dump()) if plan is not None else
-                         digest({"purpose": "existing_coverage", "commands": [c.model_dump() for c in coverage_commands]}))
+                         self._coverage_environment_contract(coverage_commands))
         key = "candidate-environment/" + ref.id
         saved = self.store.get(rid, key)
         if saved:
@@ -4043,6 +4051,18 @@ class WorkflowEngine:
                 saved = replayed
             if inspection_owner and saved.get("inspection_owner") != inspection_owner:
                 raise StateConflict("Candidate environment belongs to another source inspection episode")
+            if (saved.get("status") == "started" and ref.run == rid and saved.get("plan_hash") == contract_hash
+                    and saved.get("input_seal") == ref.seal):
+                if plan is None:
+                    from .candidate_frontend_recovery import completed_environment
+                    recovered = completed_environment(self, ref, contract_hash)
+                    if recovered is not None:
+                        saved = recovered
+                failure = candidates.record(ref).get("failed_installation")
+                if failure:
+                    from .candidate_install_failure import require_ci_failure
+                    require_ci_failure(candidates, ref, failure["key"])
+                    raise StateConflict("Captured npm-ci failure requires separate cache-only approval and verified runtime publication")
             if saved.get("status") != "completed" or saved["plan_hash"] != contract_hash:
                 raise StateConflict("Candidate environment has an unfinished or changed operation; preserve it without reinstalling")
             ref = candidates.derived_ref(ref)

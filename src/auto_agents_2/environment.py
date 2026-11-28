@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import sys
+from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +37,7 @@ from .progress import capture_output
 from .readview import sensitive_values
 from .resources import ResourceManager
 from .sandbox import SandboxRunner
-from .shared_cache import SharedCache
+from .shared_cache import SharedCache, local_directory
 from .store import Store
 from .toolchain import require_executable
 from .util import SECRET, async_file_lock, atomic_write, contained, digest, identifier, scrub_text, write_json
@@ -286,7 +287,7 @@ class EnvironmentManager:
                 fingerprint, source_binding, _, _, _ = self._preparation_input(Path(binding.candidate.source), profile,
                     environment_file, requirements_file, _platform=_platform)
             prefix = environment.prefix
-            if (prefix.parent != self.root / 'environments' or prefix.absolute() != prefix.resolve()
+            if (prefix != self._selected_prefix(fingerprint, strict=True) or prefix.absolute() != prefix.resolve()
                     or environment.resolution or environment.candidate_source != source_binding):
                 raise StateConflict('Ready observation changed its owned prefix/source recipe')
             before = prefix.stat(follow_symlinks=False)
@@ -298,7 +299,7 @@ class EnvironmentManager:
                 raise StateConflict('Ready observation lacks exact current input/installation evidence')
             after = prefix.stat(follow_symlinks=False)
             if ((before.st_dev, before.st_ino, before.st_mode) != (after.st_dev, after.st_ino, after.st_mode)
-                    or read(prefix / 'aa2-ready.json') != raw):
+                    or read(prefix / 'aa2-ready.json') != raw or prefix != self._selected_prefix(fingerprint, strict=True)):
                 raise StateConflict('Ready observation changed during its complete read')
             return {'version': 1, 'input_fingerprint': fingerprint,
                 'environment': {'prefix': str(prefix), 'fingerprint': environment.fingerprint,
@@ -329,10 +330,10 @@ class EnvironmentManager:
                     evidence=command_failure(argv, workspace, outcome="postcondition_failed", exit_code=0,
                         capture_status="complete", logs=operation.logs[start:], secrets=secrets))
 
-    def __init__(self, config: ConfigStore, sandbox: SandboxRunner):
+    def __init__(self, config: ConfigStore, sandbox: SandboxRunner, *, store: Store | None = None):
         self.config, self.sandbox = config, sandbox
         self.root = config.project / ".aa2"
-        self.store = Store(config.project)
+        self.store = Store(config.project) if store is None else store
         self.resources = ResourceManager(self.store, config.load().cleanup)
         self.shared = SharedCache(config)
 
@@ -363,21 +364,37 @@ class EnvironmentManager:
                               **({"source_copy_version": 2} if local else {})})
         return fingerprint, source_binding, conda_file, conda_document, inputs
 
+    def _selected_prefix(self, fingerprint, *, strict=False):
+        from .environment_evidence import read
+
+        default = self.root / "environments" / fingerprint
+        location = self.root / "environment-records" / fingerprint / "instance.json"
+        if not strict and not location.is_file():
+            return default
+        try:
+            selected = Path(json.loads(read(location) if strict else location.read_text())["prefix"])
+            if selected.parent == default.parent:
+                return selected
+            raise ValueError("Environment instance is outside its owned prefix root")
+        except FileNotFoundError:
+            return default
+        except (OSError, ValueError, KeyError, TypeError):
+            if strict:
+                raise
+            return default
+
     async def ensure(self, workspace: Path, profile: str, environment_file="", requirements_file="", *, ready_only=False) -> Environment:
+        if self.store.readonly and not ready_only:
+            raise PolicyViolation("Read-only environment inspection requires ready-only lookup")
         fingerprint, source_binding, conda_file, conda_document, inputs = self._preparation_input(
             workspace, profile, environment_file, requirements_file)
         local = inputs.local
         location = self.root / "environment-records" / fingerprint / "instance.json"
         run = self.store.current(unfinished=True)
-        async with async_file_lock(self.root / "environment-locks" / f"{fingerprint}.lock"):
-            prefix = self.root / "environments" / fingerprint
-            if location.is_file():
-                try:
-                    selected = Path(json.loads(location.read_text())["prefix"])
-                    if selected.parent == prefix.parent:
-                        prefix = selected
-                except (OSError, ValueError, KeyError, TypeError):
-                    pass
+        lock = (nullcontext() if self.store.readonly else
+                async_file_lock(self.root / "environment-locks" / f"{fingerprint}.lock"))
+        async with lock:
+            prefix = self._selected_prefix(fingerprint, strict=self.store.readonly)
             if ready_only:
                 from .faults import StateConflict
                 if prefix.absolute() != prefix.resolve():
@@ -398,7 +415,8 @@ class EnvironmentManager:
                             raise StateConflict('Ready environment changed while verifying its exact installed input')
                     except (OSError, ValueError, KeyError, TypeError) as exc:
                         raise StateConflict('Ready environment evidence disappeared or changed; do not reinstall') from exc
-                    self.resources.register(prefix, "environment", run["id"] if run else None)
+                    if not self.store.readonly:
+                        self.resources.register(prefix, "environment", run["id"] if run else None)
                     return environment
                 self.resources.register(prefix, "environment", run["id"] if run else None)
                 return Environment(prefix, self.installed_identity(prefix), candidate_source=source_binding)
@@ -433,12 +451,14 @@ class EnvironmentManager:
             write_json(location, {"prefix": str(prefix)})
         return Environment(prefix, self.installed_identity(prefix), candidate_source=source_binding)
 
-    async def with_resolution(self, workspace: Path, environment: Environment, *, completion=None, observation=None, result_observation=None) -> Environment:
+    async def with_resolution(self, workspace: Path, environment: Environment, *, completion=None, observation=None,
+                              result_observation=None, offline=False) -> Environment:
         from .environment_evidence import capture_resolution
         evidence = await capture_resolution(self, workspace, environment,
             **({"completion": completion} if completion is not None else {}),
             **({"observation": observation} if observation is not None else {}),
-            **({"result_observation": result_observation} if result_observation is not None else {}))
+            **({"result_observation": result_observation} if result_observation is not None else {}),
+            **({"offline": True} if offline else {}))
         return Environment(environment.prefix, environment.fingerprint, evidence, environment.candidate_source)
 
     @staticmethod
@@ -466,7 +486,9 @@ class EnvironmentManager:
 
     async def _command(self, argv, workspace, env, writes, reads=(), timeout=1800, *, conda_manifest=False,
                        npm_resolution=False, machine=False, cache_writes=(), completion=None,
-                       conda_config_probe=False, log_secrets=()):
+                       conda_config_probe=False, log_secrets=(), offline=False):
+        if offline and self.sandbox.test_unconfined:
+            raise PolicyViolation("Offline environment commands require network isolation")
         from .candidate_environment_prerequisite import forbid_readiness_command
         forbid_readiness_command()
         from .candidate_workspace import require_execution_access
@@ -474,8 +496,10 @@ class EnvironmentManager:
         from .candidate_generator_recheck import before_command
         before_command(self.store, argv, workspace, env=env)
         options = {"cache_writes": list(cache_writes)} if cache_writes else {}
-        if conda_config_probe:
+        if offline or conda_config_probe:
             options["network"] = False
+        if offline:
+            options["discover_git"] = False
         from .candidate_environment_prerequisite import readiness_command
         metadata_launch = readiness_command(self, argv, workspace, env, writes, reads,
             {'timeout': timeout, 'machine': machine, 'conda_manifest': conda_manifest,
@@ -692,6 +716,71 @@ class EnvironmentManager:
                 exc.evidence = {**exc.evidence, "runtime_identity": environment.fingerprint,
                                 "npm_debug": debug}
                 raise
+
+    def offline_node_inputs(self, environment):
+        if self.sandbox.test_unconfined:
+            raise PolicyViolation("Offline environment commands require network isolation")
+        prefix = local_directory(environment.prefix)
+        npm = require_executable("project npm", prefix / "bin/npm")
+        require_executable("project Node", prefix / "bin/node")
+        try:
+            cache = (self.shared.existing_download_path("npm") if self.shared.enabled
+                     else local_directory(self.root / "cache/npm"))
+        except FileNotFoundError as exc:
+            raise ToolchainUnavailable("npm cache", "cache_miss", "An existing configured npm cache is required") from exc
+        return npm, cache
+
+    @asynccontextmanager
+    async def stage_node_cache_only(self, environment: Environment, *, populate, owned_browser_cache=None,
+                                    before_launch=None, observation=None, readonly=()):
+        """Run offline npm ci in a new managed stage populated with controller-selected inputs.
+
+        The caller supplies the existing runtime and populates the empty source directory.
+        A Playwright dependency requires an exact browser object. An explicit
+        owned_browser_cache path permits reads from that root for this call only.
+        The stage is temporary and carries no readiness or runtime binding.
+        """
+        from .browser_cache import BrowserCache
+        from .candidate_workspace import current_execution
+        from .node_inputs import lock_inputs
+
+        if current_execution() is not None:
+            raise PolicyViolation("Offline npm staging requires a separate execution workspace")
+        npm, package_cache = self.offline_node_inputs(environment)
+        prefix = environment.prefix
+        with self.resources.temporary("offline-node") as stage:
+            workspace, scratch = stage / "source", stage / "scratch"
+            workspace.mkdir(mode=0o700)
+            scratch.mkdir(mode=0o700)
+            original = workspace.stat()
+            populate(workspace)
+            current = workspace.stat()
+            modules = workspace / "node_modules"
+            if (workspace.resolve() != workspace or (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino)
+                    or os.path.lexists(modules)):
+                raise PolicyViolation("Offline npm requires a fresh staging tree")
+            lock = workspace / "package-lock.json"
+            if any(p.is_symlink() or not p.is_file() for p in (workspace / "package.json", lock)):
+                raise PolicyViolation("Offline npm requires staged package.json and package-lock.json files")
+            if any(os.path.lexists(workspace / name) for name in ("npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock")):
+                raise PolicyViolation("Offline npm requires package-lock.json as the project lock")
+            node_dependency_inputs(workspace)
+            lock_inputs(workspace, lock)
+            variables = {**environment.variables(scratch), "npm_config_cache": str(package_cache),
+                         "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"}
+            for key in ("NODE_PATH", "NODE_OPTIONS"):
+                variables.pop(key, None)
+            if before_launch is not None:
+                before_launch()
+            completion = {}
+            await self._npm_command([npm, "ci", "--offline", "--cache", str(package_cache)], workspace, variables, [modules, scratch],
+                                    [prefix, package_cache, *readonly], environment, timeout=900, offline=True, completion=completion)
+            if completion.get("status") != "cleaned" or completion.get("returncode") != 0:
+                raise PolicyViolation("Offline npm stage lacks confirmed command completion and cleanup")
+            browser = BrowserCache(self).stage_cached(workspace, variables, owned_root=owned_browser_cache)
+            if observation is not None:
+                observation.update(npm=completion, browser=browser)
+            yield workspace
 
     async def install_node(self, workspace: Path, environment: Environment, *, frozen: bool = False, completion=None, prepare_browsers=True):
         from .candidate_workspace import require_execution_access

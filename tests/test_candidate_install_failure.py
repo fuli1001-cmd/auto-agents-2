@@ -141,6 +141,37 @@ async def test_ci_capture_interruption_stays_unknown_without_reinstall(tmp_path,
     assert engine.agent.implementations == 1
 
 
+async def test_legacy_retry_and_repeated_resume_cannot_release_failed_npm_runtime(tmp_path, monkeypatch):
+    from auto_agents_2.interaction import choice_spec
+
+    case = with_lock(tmp_path, monkeypatch)
+    engine, rid, plan, base, context = case
+    _, saved, ref = await failed(case)
+    store = engine.store
+    key = 'candidate-environment/' + ref.id
+    started = store.get(rid, key)
+    question_key = 'prerequisite/legacy-conda/0'
+    question = store.request(rid, question_key, 'Retry Conda preparation', 'conda-receipt',
+        choice_spec(['Retry', 'Pause'], ['retry', 'pause'], yes_no=True))
+    store.answer(question['id'], 'y', 'conda-receipt')
+    store.checkpoint(rid, 'prerequisite/legacy-conda', 1)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail('A legacy answer cannot start an installer, staging or the original checks')
+
+    monkeypatch.setattr(engine.environments, '_command', forbidden)
+    monkeypatch.setattr(engine.environments, 'stage_node_cache_only', forbidden)
+    monkeypatch.setattr(engine, '_checks', forbidden)
+    for _ in range(2):
+        with pytest.raises(StateConflict, match='separate cache-only approval'):
+            await engine._observed_task(rid, plan.tasks[0], base, plan, context)
+        assert store.get(rid, key) == started
+        assert store.get(rid, 'develop/task/T1') == saved
+        assert store.get(rid, 'prerequisite/legacy-conda') == 1
+        store.supersede_questions(rid, question_key, include_answered=True)
+    assert store.question(question['id'])['answer'] == 'y'
+
+
 @pytest.mark.parametrize('fault', ['cleanup', 'argv', 'cwd', 'runtime'])
 async def test_ci_capture_requires_exact_completed_command_and_cleanup(tmp_path, monkeypatch, fault):
     from auto_agents_2.errors import EnvironmentCommandError

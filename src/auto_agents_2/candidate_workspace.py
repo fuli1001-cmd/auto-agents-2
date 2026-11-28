@@ -135,7 +135,7 @@ def require_execution_access(workspace, state_root=None):
     if binding is None or not workspace.is_relative_to(Path(binding.candidate.source)):
         raise PolicyViolation("Formal candidate execution requires its explicit execution binding")
     from .store import Store
-    candidates = CandidateWorkspace(Store(state_root.parent), None)
+    candidates = CandidateWorkspace(Store(state_root.parent, readonly=True), None)
     data = candidates.execution_state(binding.candidate)
     if data.get("execution_gate") != binding.gate or candidates.artifacts.json(binding.gate).get("seal") != binding.seal:
         raise StateConflict("Candidate execution gate is unavailable or stale")
@@ -1360,7 +1360,7 @@ class CandidateWorkspace:
             raise StateConflict("Candidate is not authorized for formal execution")
         return data
 
-    def execution_binding(self, ref, commands, *, mounts=None, environment=None):
+    def execution_binding(self, ref, commands, *, mounts=None, environment=None, frontend_recovery=None):
         data = self.execution_state(ref)
         seal = self.verify_seal(ref, ref.seal)
         self._require_generated_scope(ref, data, seal)
@@ -1369,7 +1369,15 @@ class CandidateWorkspace:
             raise StateConflict("Execution gate is stale")
         destinations = []
         runtime = Path(ref.source).parent / "runtime"
-        mounts = data["runtime_mounts"] if mounts is None else mounts
+        registered = data["runtime_mounts"]
+        if frontend_recovery is not None:
+            from .candidate_frontend_recovery import RESERVATIONS
+            if (mounts is not None or frontend_recovery.get("status") != "started"
+                    or self.store.get(ref.run, RESERVATIONS + ref.id) != frontend_recovery
+                    or frontend_recovery["old_mount"] not in registered):
+                raise StateConflict("Staged frontend mount lost its exact candidate registration")
+            registered = [frontend_recovery["mount"] if row == frontend_recovery["old_mount"] else row for row in registered]
+        mounts = registered if mounts is None else mounts
         for mount in mounts:
             target = canonical(mount["path"])
             backing = Path(mount["backing"])
@@ -1379,7 +1387,7 @@ class CandidateWorkspace:
                     or any(target == old or target.startswith(old + "/") or old.startswith(target + "/")
                            for old in destinations)):
                 raise PolicyViolation("Execution mount masks source or lacks an owned runtime backing")
-            if mount not in data["runtime_mounts"]:
+            if mount not in registered:
                 raise PolicyViolation("Execution mount has no durable candidate registration")
             destinations.append(target)
         result = ExecutionBinding(candidate=ref, seal=ref.seal, gate=gate,

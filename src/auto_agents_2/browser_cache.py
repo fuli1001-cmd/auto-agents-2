@@ -15,7 +15,7 @@ from .browser_sources import (
     official_plan,
 )
 from .errors import PolicyViolation, ToolchainUnavailable
-from .shared_cache import SharedCache, browser_payload_spec, manifest_tree, read_json
+from .shared_cache import SharedCache, browser_payload_spec, local_directory, manifest_tree, read_json
 from .util import async_file_lock, digest, write_json
 from .workspace import input_entry
 
@@ -86,6 +86,44 @@ def validate_installation(root, expected):
 class BrowserCache:
     def __init__(self, manager):
         self.manager, self.cache = manager, SharedCache(manager.config)
+
+    def require_cached(self, package, families, environment, *, owned_root=None):
+        """Verify an exact cache hit, including an explicitly selected read-only root."""
+        spec = driver_identity(package, families, environment)
+        record = self.cache.lookup_exact(spec, owned_root=owned_root)
+        if record is None:
+            raise ToolchainUnavailable("Playwright browser cache", "cache_miss",
+                                       "An exact verified object in the selected browser cache is required")
+        if driver_identity(package, families, environment) != spec:
+            raise PolicyViolation("Browser driver changed during cache verification")
+        return record
+
+    def stage_cached(self, workspace, environment, *, owned_root=None):
+        """Populate a disposable npm tree with a private copy of an exact cache hit."""
+        modules = local_directory(workspace / "node_modules")
+        package = modules / "playwright-core"
+        client = modules / "playwright"
+        if not os.path.lexists(package) and not os.path.lexists(client):
+            return
+        package = local_directory(package)
+        alias = package / ".local-browsers"
+        if os.path.lexists(alias):
+            raise PolicyViolation("Staged Playwright package already contains browser material")
+        families = self.manager.config.load().environment.playwright_browsers
+        record = self.require_cached(package, families, environment, owned_root=owned_root)
+        try:
+            shutil.copytree(record["path"], alias, symlinks=True)
+            files = manifest_tree(alias)
+            if (files != record["files"] or digest(files) != record["content_hash"]
+                    or driver_identity(package, families, environment) != record["spec"]):
+                raise PolicyViolation("Staged browser copy or its driver differs from the verified cache object")
+        finally:
+            # copytree preserves the immutable source directory modes. Make
+            # only the disposable copy removable by managed-stage cleanup.
+            if alias.is_dir() and not alias.is_symlink():
+                for folder, _, _ in os.walk(alias, followlinks=False):
+                    Path(folder).chmod(0o700)
+        return record
 
     async def acquire(self, workspace, node, package, cli, families, environment, consumer, *, runtime):
         manager, cache = self.manager, self.cache

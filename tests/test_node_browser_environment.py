@@ -1,11 +1,14 @@
+import asyncio
 import os
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
 from test_runtime import configured
 
 from auto_agents_2.environment import Environment, EnvironmentManager
-from auto_agents_2.errors import AA2Error
+from auto_agents_2.errors import AA2Error, EnvironmentCommandError, PolicyViolation, ToolchainUnavailable
 from auto_agents_2.sandbox import SandboxRunner
 from auto_agents_2.util import digest, write_json
 
@@ -100,3 +103,143 @@ def test_headless_runtime_does_not_inherit_or_modify_host_desktop_session(tmp_pa
     assert not values.keys() & variables.keys()
     assert all(os.environ[name] == value for name, value in values.items())
     assert variables["PLAYWRIGHT_BROWSERS_PATH"] == "0"
+
+
+def offline_npm(environment):
+    npm = environment.prefix / "bin/npm"
+    npm.write_text(f"""#!{sys.executable}
+import os, subprocess, sys
+from pathlib import Path
+
+cache = Path(os.environ["npm_config_cache"])
+assert sys.argv[1:] == ["ci", "--offline", "--cache", str(cache)]
+assert os.environ["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] == "1"
+local = Path("node_modules/staged-file")
+local.touch()
+local.unlink()
+try:
+    (cache / "unexpected-write").touch()
+except OSError:
+    pass
+else:
+    raise AssertionError("the package cache must be read-only")
+if not (cache / "fixture-package").is_file():
+    sys.exit("npm error code ENOTCACHED")
+child = subprocess.check_output(
+    [sys.executable, "-c", "import os; print(os.readlink('/proc/self/ns/net'))"], text=True)
+Path("node_modules/lifecycle-namespace").write_text(child.strip())
+""")
+    npm.chmod(0o755)
+    (environment.prefix / "bin/node").chmod(0o755)
+
+
+@pytest.mark.parametrize(("shared", "outcome"), [(False, "hit"), (True, "hit"), (False, "miss"), (False, "disconnect")])
+async def test_cache_only_npm_stages_with_offline_lifecycle_children(tmp_path, monkeypatch, shared, outcome):
+    project = tmp_path / "project"
+    project.mkdir()
+    manager, environment, work = setup_installer(project)
+    if shared:
+        settings = manager.config.load().model_dump(mode="json")
+        settings["shared_cache"] = {"enabled": True, "root": str(tmp_path / "shared")}
+        write_json(manager.config.path, settings)
+    manager = EnvironmentManager(manager.config, SandboxRunner(manager.root))
+    ok, reason = manager.sandbox.probe()
+    if not ok:
+        pytest.skip(reason)
+    if shared:
+        cache = manager.shared.download_path("npm")
+    else:
+        cache = manager.root / "cache/npm"
+        cache.mkdir(parents=True)
+    if outcome != "miss":
+        (cache / "fixture-package").touch()
+    configuration = manager.config.path.read_bytes()
+    sentinel = work / "node_modules/previous-install"
+    sentinel.parent.mkdir()
+    sentinel.write_text("keep the old installed tree")
+    offline_npm(environment)
+    ready = environment.prefix / "aa2-ready.json"
+    write_json(ready, {"fingerprint": environment.fingerprint})
+    ready_before = ready.read_bytes()
+    real_spawn = manager.sandbox.spawn
+    calls = []
+    starts = []
+
+    async def spawn(argv, cwd, env, writable, readable, **options):
+        calls.append(argv)
+        assert options == {"network": False, "discover_git": False}
+        assert cwd.parent.parent == manager.root / "tmp"
+        assert cache in readable and cache not in writable
+        assert work not in writable and work / "node_modules" not in writable
+        process = await real_spawn(argv, cwd, env, writable, readable, **options)
+        starts.append((cwd, process))
+        return process
+
+    def populate(stage):
+        for name in ("package.json", "package-lock.json"):
+            shutil.copy2(work / name, stage / name)
+
+    monkeypatch.setattr(manager.sandbox, "spawn", spawn)
+    if outcome == "disconnect":
+        from auto_agents_2 import environment as module
+
+        async def disconnect(process, *args):
+            stage, started = starts[0]
+            assert process is started
+            async with asyncio.timeout(5):
+                while not (stage / "node_modules/lifecycle-namespace").is_file():
+                    await asyncio.sleep(0.01)
+            raise asyncio.CancelledError("Controller disconnected after npm started")
+
+        monkeypatch.setattr(module, "capture_diagnostics", disconnect)
+        with pytest.raises(asyncio.CancelledError):
+            async with manager.stage_node_cache_only(environment, populate=populate):
+                pytest.fail("An interrupted command must not yield a workspace")
+    elif outcome == "hit":
+        async with manager.stage_node_cache_only(environment, populate=populate) as stage:
+            child_net = (stage / "node_modules/lifecycle-namespace").read_text()
+            assert child_net != os.readlink("/proc/self/ns/net")
+    else:
+        with pytest.raises(EnvironmentCommandError, match="ENOTCACHED"):
+            async with manager.stage_node_cache_only(environment, populate=populate):
+                pytest.fail("A cache miss must not yield an installed stage")
+    assert calls == [[str(environment.prefix / "bin/npm"), "ci", "--offline", "--cache", str(cache)]]
+    assert len(starts) == 1 and not starts[0][0].exists() and starts[0][1].cleanup_confirmed
+    assert sentinel.read_text() == "keep the old installed tree"
+    assert ready.read_bytes() == ready_before
+    assert manager.config.path.read_bytes() == configuration
+    assert sorted(p.name for p in cache.iterdir()) == ([] if outcome == "miss" else ["fixture-package"])
+    assert not (manager.root / "node-records").exists()
+    assert not (manager.root / "browser-bindings").exists()
+
+
+@pytest.mark.parametrize("invalid", ["missing_cache", "missing_lock", "existing_modules", "unconfined"])
+async def test_cache_only_npm_rejects_unsafe_staging_inputs(tmp_path, monkeypatch, invalid):
+    manager, environment, work = setup_installer(tmp_path)
+    offline_npm(environment)
+    if invalid != "unconfined":
+        manager.sandbox = SandboxRunner(manager.root)
+    if invalid != "missing_cache":
+        (manager.root / "cache/npm").mkdir(parents=True)
+    sentinel = work / "node_modules/previous-install"
+    sentinel.parent.mkdir()
+    sentinel.write_text("keep")
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Unsafe installation must fail before spawning npm")
+
+    def populate(stage):
+        shutil.copy2(work / "package.json", stage / "package.json")
+        if invalid != "missing_lock":
+            shutil.copy2(work / "package-lock.json", stage / "package-lock.json")
+        if invalid == "existing_modules":
+            (stage / "node_modules").symlink_to(sentinel.parent, target_is_directory=True)
+
+    monkeypatch.setattr(manager.sandbox, "spawn", unexpected)
+    match = {"missing_cache": "cache_miss", "missing_lock": "package-lock.json",
+             "existing_modules": "fresh staging tree", "unconfined": "network isolation"}[invalid]
+    with pytest.raises((PolicyViolation, ToolchainUnavailable), match=match):
+        async with manager.stage_node_cache_only(environment, populate=populate):
+            pytest.fail("Unsafe staging must not yield a workspace")
+    assert sentinel.read_text() == "keep"
+    assert not (manager.root / "node-records").exists()

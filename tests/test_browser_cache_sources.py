@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +17,9 @@ from auto_agents_2.browser_sources import (
     equivalent_plans,
     official_plan,
 )
-from auto_agents_2.shared_cache import read_json
+from auto_agents_2.errors import PolicyViolation, ToolchainUnavailable
+from auto_agents_2.sandbox import SandboxRunner
+from auto_agents_2.shared_cache import manifest_tree, read_json
 from auto_agents_2.util import digest, write_json
 
 
@@ -65,6 +68,125 @@ def legacy_metadata(browser, record):
     write_json(browser.cache.root / "index" / f"browser-{record['spec_key']}.json",
                {"object_id": record["object_id"], "touched": body["created"]})
     return manifest.read_bytes()
+
+
+async def test_cache_only_browser_lookup_verifies_exact_hit_without_publication(tmp_path):
+    shared = tmp_path / "shared"
+    _, prepare, _, _, _ = client(tmp_path / "one", shared)
+    old = await prepare()
+    browser, _, calls, consumer, package = client(tmp_path / "two", shared)
+    before = manifest_tree(shared)
+
+    hit = browser.require_cached(package, ["chromium"], {})
+
+    assert hit["hit"] and hit["spec_key"] == old["spec_key"]
+    assert hit["object_id"] == old["object_id"] and hit["content_hash"] == old["content_hash"]
+    assert calls == []
+    assert not consumer.exists()
+    assert manifest_tree(shared) == before
+
+
+@pytest.mark.parametrize("miss", ["empty", "different_source", "aliased_source", "corrupt", "disabled", "wrong_index"])
+async def test_cache_only_browser_miss_has_zero_commands_or_publication(tmp_path, miss):
+    shared = tmp_path / "shared"
+    _, prepare, _, _, _ = client(tmp_path / "one", shared)
+    old = await prepare() if miss != "empty" else None
+    variables = {HOST_KEYS[0]: OFFICIAL_BASES[2]} if miss in {"different_source", "aliased_source"} else {}
+    browser, prepare_again, calls, consumer, package = client(tmp_path / "two", shared, variables)
+    if miss == "aliased_source":
+        alias = await prepare_again()
+        assert alias["object_id"] == old["object_id"] and alias["reuse"] == "official-download-plan-v1"
+        calls.clear()
+    if miss == "corrupt":
+        binary = Path(old["path"], "chromium-123/chrome")
+        binary.chmod(0o755)
+        binary.write_text("corrupt")
+        binary.chmod(0o555)
+    if miss == "wrong_index":
+        path = shared / "index" / f"browser-{old['spec_key']}.json"
+        index = read_json(path)
+        write_json(path, {**index, "content_hash": "0" * 64})
+    config = browser.manager.config
+    if miss == "disabled":
+        settings = config.load().model_dump(mode="json")
+        settings["shared_cache"]["enabled"] = False
+        write_json(config.path, settings)
+        browser = BrowserCache(browser.manager)
+    before = manifest_tree(shared) if shared.exists() else None
+    configuration = config.path.read_bytes()
+
+    with pytest.raises(ToolchainUnavailable, match="cache_miss"):
+        browser.require_cached(package, ["chromium"], variables)
+
+    assert calls == []
+    assert not consumer.exists()
+    assert config.path.read_bytes() == configuration
+    assert (manifest_tree(shared) if shared.exists() else None) == before
+
+
+@pytest.mark.parametrize("outcome", ["hit", "missing", "other_driver", "corrupt_copy", "unknown_cleanup"])
+async def test_offline_stage_copies_only_an_explicit_exact_browser_hit_when_sharing_is_off(tmp_path, monkeypatch, outcome):
+    shared = tmp_path / "shared"
+    _, prepare, _, _, _ = client(tmp_path / "producer", shared)
+    old = await prepare()
+    manager, environment, work, _, _ = fake_installer(tmp_path / "consumer", shared,
+        version="2.0.0" if outcome == "other_driver" else old["spec"]["driver_version"])
+    settings = manager.config.load().model_dump(mode="json")
+    settings["shared_cache"] = {"enabled": False, "root": ""}
+    write_json(manager.config.path, settings)
+    manager = type(manager)(manager.config, SandboxRunner(manager.root))
+    (manager.root / "cache/npm").mkdir(parents=True)
+    for program in ("node", "npm"):
+        (environment.prefix / "bin" / program).chmod(0o755)
+    package = work / "node_modules/playwright-core"
+    initial_driver = manifest_tree(package)
+    original_cache = manifest_tree(shared)
+    config_bytes = manager.config.path.read_bytes()
+    stages = []
+
+    def populate(stage):
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(work / name, stage / name)
+
+    async def npm(argv, stage, variables, writes, reads, runtime, *, completion, **options):
+        assert argv[1:3] == ["ci", "--offline"] and options["offline"] is True
+        shutil.copytree(package, stage / "node_modules/playwright-core")
+        stages.append(stage)
+        if outcome != "unknown_cleanup":
+            completion.update(status="cleaned", returncode=0)
+
+    monkeypatch.setattr(manager, "_npm_command", npm)
+    if outcome == "corrupt_copy":
+        copytree = shutil.copytree
+
+        def corrupt(source, destination, *args, **options):
+            result = copytree(source, destination, *args, **options)
+            if Path(destination).name == ".local-browsers":
+                binary = Path(destination) / "chromium-123/chrome"
+                binary.chmod(0o755)
+                binary.write_text("corrupt copy")
+            return result
+
+        monkeypatch.setattr(shutil, "copytree", corrupt)
+
+    root = tmp_path / "missing" if outcome == "missing" else shared
+    stage_context = manager.stage_node_cache_only(environment, populate=populate, owned_browser_cache=root)
+    if outcome == "hit":
+        async with stage_context as stage:
+            alias = stage / "node_modules/playwright-core/.local-browsers"
+            assert alias.is_dir() and not alias.is_symlink()
+            assert digest(manifest_tree(alias)) == old["content_hash"]
+            assert (alias / "chromium-123/chrome").stat().st_ino != (Path(old["path"]) / "chromium-123/chrome").stat().st_ino
+    else:
+        with pytest.raises((ToolchainUnavailable, PolicyViolation), match="cache_miss|Staged browser copy|confirmed command completion"):
+            async with stage_context:
+                pytest.fail("Only the verified copy can be consumed by a later proof")
+    assert len(stages) == 1 and not stages[0].exists()
+    assert manifest_tree(package) == initial_driver
+    assert manifest_tree(shared) == original_cache
+    assert manager.config.path.read_bytes() == config_bytes
+    assert not (manager.root / "browser-bindings").exists()
+    assert not (manager.root / "node-records").exists()
 
 
 @pytest.mark.parametrize("legacy", [False, True])

@@ -118,14 +118,16 @@ def resolution_document(manager, workspace, environment, raw):
         **sanitized}
 
 
-async def capture_resolution(manager, workspace, environment, *, completion=None, observation=None, result_observation=None):
+async def capture_resolution(manager, workspace, environment, *, completion=None, observation=None, result_observation=None,
+                             offline=False):
     """Capture facts from an existing ready environment; never resolve or install."""
     try:
         _resolution_inputs(manager, environment)
         with manager.resources.temporary("environment-evidence") as scratch:
             raw = await manager._command([str(environment.prefix / "bin/python"), "-I", "-c", PYTHON_METADATA],
                 workspace, environment.variables(scratch), [scratch], [environment.prefix], timeout=60, machine=True,
-                **({"completion": completion} if completion is not None else {}))
+                **({"completion": completion} if completion is not None else {}),
+                **({"offline": True} if offline else {}))
         if observation is not None:
             observation(raw, completion)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

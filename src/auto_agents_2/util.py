@@ -57,9 +57,15 @@ def write_json(path: Path, value: Any) -> None:
 
 
 @contextlib.contextmanager
-def file_lock(path: Path, blocking: bool = True) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+") as stream:
+def file_lock(path: Path, blocking: bool = True, *, existing=False) -> Iterator[None]:
+    with contextlib.ExitStack() as stack:
+        if existing:
+            from .safe_files import directory_fd, regular_file
+            parent = stack.enter_context(directory_fd(path.parent))
+            stream = stack.enter_context(regular_file(parent, path.name))
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            stream = stack.enter_context(path.open("a+"))
         try:
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         except BlockingIOError as exc:

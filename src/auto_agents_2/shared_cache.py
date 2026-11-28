@@ -44,8 +44,12 @@ def manifest_tree(root):
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         raise PolicyViolation("Browser object must be a real directory")
+
+    def unreadable(error):
+        raise PolicyViolation("Cannot read the entire manifest tree") from error
+
     rows = []
-    for folder, directories, files in os.walk(root, followlinks=False):
+    for folder, directories, files in os.walk(root, onerror=unreadable, followlinks=False):
         for name in sorted([*directories, *files]):
             path = Path(folder, name)
             relative = path.relative_to(root).as_posix()
@@ -108,6 +112,22 @@ class SharedCache:
                 or self.root.is_relative_to(config.project) or config.project.is_relative_to(self.root)):
             raise PolicyViolation("Shared cache requires a dedicated absolute directory outside the project")
 
+    @staticmethod
+    def _ownership_marker():
+        return {"version": 1, "owner_uid": os.getuid(), "kind": "aa2-shared-dependencies"}
+
+    def _existing_root(self, owned_root=None):
+        if owned_root is None and not self.enabled:
+            raise PolicyViolation("Shared cache requires explicit configuration")
+        root = self.root if owned_root is None else Path(owned_root)
+        if (not root.is_absolute() or root in {Path.home(), Path("/")}
+                or root.is_relative_to(self.config.project) or self.config.project.is_relative_to(root)):
+            raise PolicyViolation("Shared cache requires a dedicated absolute directory outside the project")
+        root = local_directory(root, private=True)
+        if read_json(root / "cache.json") != self._ownership_marker():
+            raise PolicyViolation("Shared cache ownership marker is invalid")
+        return root
+
     def initialize(self):
         if not self.enabled:
             raise PolicyViolation("Shared cache requires explicit configuration")
@@ -116,7 +136,7 @@ class SharedCache:
         # private directory. Initialization and concurrent first use are atomic.
         with file_lock(self.root / ".initialization.lock"):
             marker = self.root / "cache.json"
-            expected = {"version": 1, "owner_uid": os.getuid(), "kind": "aa2-shared-dependencies"}
+            expected = self._ownership_marker()
             if marker.exists():
                 if read_json(marker) != expected:
                     raise PolicyViolation("Shared cache ownership marker is invalid")
@@ -132,6 +152,18 @@ class SharedCache:
             raise PolicyViolation("Shared download kind is not authorized")
         self.initialize()
         return local_directory(self.root / "downloads" / kind, create=True)
+
+    def existing_download_path(self, kind):
+        if kind not in DOWNLOAD_KINDS:
+            raise PolicyViolation("Shared download kind is not authorized")
+        return local_directory(self._existing_root() / "downloads" / kind)
+
+    def existing_browser_root(self):
+        """Observe the configured owned cache for a controller-approved private copy."""
+        root = self._existing_root(self.root)
+        local_directory(root / "index")
+        local_directory(root / "objects")
+        return root
 
     def validate_writes(self, paths):
         if not self.enabled:
@@ -163,11 +195,12 @@ class SharedCache:
                 for kind in paths:
                     write_json(self.root / "index" / f"download-{kind}.json", {"touched": time.time()})
 
-    def _object_metadata(self, object_id):
+    def _object_metadata(self, object_id, *, root=None):
         if not isinstance(object_id, str) or not ID.fullmatch(object_id):
             raise PolicyViolation("Invalid browser object identity")
-        path = self.root / "objects" / object_id
-        local_directory(self.root, private=True)
+        root = self.root if root is None else root
+        path = root / "objects" / object_id
+        local_directory(root, private=True)
         local_directory(path)
         record = read_json(path / "manifest.json")
         if (not isinstance(record, dict) or not isinstance(record.get("spec"), dict)
@@ -177,8 +210,11 @@ class SharedCache:
         return record
 
     def object(self, object_id):
-        record = self._object_metadata(object_id)
-        path = self.root / "objects" / object_id
+        return self._verified_object(self.root, object_id)
+
+    def _verified_object(self, root, object_id):
+        record = self._object_metadata(object_id, root=root)
+        path = root / "objects" / object_id
         for item in [path, *(path.rglob("*"))]:
             if not item.is_symlink() and item.stat().st_mode & 0o222:
                 raise PolicyViolation("Shared browser object is no longer immutable")
@@ -320,6 +356,24 @@ class SharedCache:
                 self._register_browser(spec, record, consumer, run_id, provenance=provenance, reuse=reuse,
                                        installation=witness)
                 return {**record, "hit": True, "requested_spec_key": key, "reuse": reuse}
+            return None
+
+    def lookup_exact(self, spec, *, owned_root=None):
+        """Observe a verified exact object without creating an index entry or a reference."""
+        key = digest(spec)
+        try:
+            root = self._existing_root(owned_root)
+            index_dir = local_directory(root / "index")
+            index = read_json(index_dir / f"browser-{key}.json")
+            record = self._verified_object(root, index["object_id"])
+            legacy = set(index) <= {"object_id", "touched"}
+            exact_index = (index.get("version") == 2 and index.get("spec") == spec
+                           and index.get("content_hash") == record["content_hash"]
+                           and index.get("reuse") is None and "proof" not in index)
+            if (self._index_matches(index, spec, record) and record["spec"] == spec
+                    and record["files"] and (legacy or exact_index)):
+                return {**record, "hit": True, "requested_spec_key": key, "reuse": None}
+        except (OSError, ValueError, KeyError, TypeError, PolicyViolation):
             return None
 
     def publish(self, spec, source, consumer, run_id, *, provenance=None, expected_manifest=None):

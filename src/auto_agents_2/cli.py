@@ -425,6 +425,37 @@ def respond(answer: Annotated[str | None, typer.Option("--answer")] = None, proj
         fail(exc)
 
 
+@app.command("plan-frontend-recovery")
+def plan_frontend_recovery(
+    run_id: Annotated[str, typer.Option("--run")],
+    question: Annotated[str, typer.Option("--question")],
+    project: Project = Path("."),
+):
+    """Inspect an exact paused Playwright preparation and print its approval digest."""
+    from .candidate_frontend_recovery import prepare
+
+    try:
+        console.print_json(data=asyncio.run(prepare(project, run_id, question)))
+    except AA2Error as exc:
+        fail(exc)
+
+
+@app.command("recover-frontend")
+def recover_frontend(
+    run_id: Annotated[str, typer.Option("--run")],
+    question: Annotated[str, typer.Option("--question")],
+    expected_sha256: Annotated[str, typer.Option("--expected-sha256")],
+    project: Project = Path("."),
+):
+    """Run the approved offline frontend recovery or publish its durable proof."""
+    from .candidate_frontend_recovery import recover
+
+    try:
+        console.print_json(data=asyncio.run(recover(project, run_id, question, expected_sha256)))
+    except AA2Error as exc:
+        fail(exc)
+
+
 @app.command()
 def cancel(project: Project = Path(".")):
     """发布前取消迭代；发布开始后暂停收尾并保留恢复记录。"""
