@@ -70,34 +70,48 @@ def legacy_metadata(browser, record):
     return manifest.read_bytes()
 
 
-async def test_cache_only_browser_lookup_verifies_exact_hit_without_publication(tmp_path):
+@pytest.mark.parametrize("source", ["exact", "legacy_exact", "official_alias", "content_alias"])
+async def test_cache_only_browser_lookup_verifies_existing_hit_without_publication(tmp_path, source):
     shared = tmp_path / "shared"
-    _, prepare, _, _, _ = client(tmp_path / "one", shared)
+    producer, prepare, _, _, _ = client(tmp_path / "one", shared)
     old = await prepare()
-    browser, _, calls, consumer, package = client(tmp_path / "two", shared)
+    variables, reuse = {}, None
+    if source == "legacy_exact":
+        legacy_metadata(producer, old)
+    if source == "official_alias":
+        variables, reuse = {HOST_KEYS[0]: OFFICIAL_BASES[2]}, "official-download-plan-v1"
+    if source == "content_alias":
+        variables, reuse = {HOST_KEYS[0]: "https://mirror.invalid"}, "verified-content-v1"
+    if reuse:
+        _, register, _, _, _ = client(tmp_path / "alias", shared, variables)
+        registered = await register()
+        assert registered["object_id"] == old["object_id"] and registered["reuse"] == reuse
+    browser, _, calls, consumer, package = client(tmp_path / "two", shared, variables)
     before = manifest_tree(shared)
 
-    hit = browser.require_cached(package, ["chromium"], {})
+    hit = browser.require_cached(package, ["chromium"], variables)
 
     assert hit["hit"] and hit["spec_key"] == old["spec_key"]
+    assert hit["requested_spec_key"] == digest(driver_identity(package, ["chromium"], variables))
+    assert hit["reuse"] == reuse
     assert hit["object_id"] == old["object_id"] and hit["content_hash"] == old["content_hash"]
     assert calls == []
     assert not consumer.exists()
     assert manifest_tree(shared) == before
 
 
-@pytest.mark.parametrize("miss", ["empty", "different_source", "aliased_source", "corrupt", "disabled", "wrong_index"])
+@pytest.mark.parametrize("miss", ["empty", "different_source", "corrupt", "corrupt_alias", "disabled", "wrong_index"])
 async def test_cache_only_browser_miss_has_zero_commands_or_publication(tmp_path, miss):
     shared = tmp_path / "shared"
     _, prepare, _, _, _ = client(tmp_path / "one", shared)
     old = await prepare() if miss != "empty" else None
-    variables = {HOST_KEYS[0]: OFFICIAL_BASES[2]} if miss in {"different_source", "aliased_source"} else {}
-    browser, prepare_again, calls, consumer, package = client(tmp_path / "two", shared, variables)
-    if miss == "aliased_source":
-        alias = await prepare_again()
+    variables = {HOST_KEYS[0]: OFFICIAL_BASES[2]} if miss in {"different_source", "corrupt_alias"} else {}
+    browser, _, calls, consumer, package = client(tmp_path / "two", shared, variables)
+    if miss == "corrupt_alias":
+        _, register, _, _, _ = client(tmp_path / "alias", shared, variables)
+        alias = await register()
         assert alias["object_id"] == old["object_id"] and alias["reuse"] == "official-download-plan-v1"
-        calls.clear()
-    if miss == "corrupt":
+    if miss in {"corrupt", "corrupt_alias"}:
         binary = Path(old["path"], "chromium-123/chrome")
         binary.chmod(0o755)
         binary.write_text("corrupt")
@@ -124,11 +138,16 @@ async def test_cache_only_browser_miss_has_zero_commands_or_publication(tmp_path
     assert (manifest_tree(shared) if shared.exists() else None) == before
 
 
-@pytest.mark.parametrize("outcome", ["hit", "missing", "other_driver", "corrupt_copy", "unknown_cleanup"])
-async def test_offline_stage_copies_only_an_explicit_exact_browser_hit_when_sharing_is_off(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize("outcome", ["hit", "alias", "missing", "other_driver", "corrupt_copy", "unknown_cleanup"])
+async def test_offline_stage_copies_only_an_explicit_verified_browser_hit_when_sharing_is_off(tmp_path, monkeypatch, outcome):
     shared = tmp_path / "shared"
     _, prepare, _, _, _ = client(tmp_path / "producer", shared)
     old = await prepare()
+    if outcome == "alias":
+        variables = {HOST_KEYS[0]: OFFICIAL_BASES[2]}
+        monkeypatch.setenv(HOST_KEYS[0], OFFICIAL_BASES[2])
+        _, register, _, _, _ = client(tmp_path / "alias", shared, variables)
+        assert (await register())["reuse"] == "official-download-plan-v1"
     manager, environment, work, _, _ = fake_installer(tmp_path / "consumer", shared,
         version="2.0.0" if outcome == "other_driver" else old["spec"]["driver_version"])
     settings = manager.config.load().model_dump(mode="json")
@@ -150,12 +169,14 @@ async def test_offline_stage_copies_only_an_explicit_exact_browser_hit_when_shar
 
     async def npm(argv, stage, variables, writes, reads, runtime, *, completion, **options):
         assert argv[1:3] == ["ci", "--offline"] and options["offline"] is True
+        assert variables["PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"] == "1"
         shutil.copytree(package, stage / "node_modules/playwright-core")
         stages.append(stage)
         if outcome != "unknown_cleanup":
             completion.update(status="cleaned", returncode=0)
 
     monkeypatch.setattr(manager, "_npm_command", npm)
+    monkeypatch.setattr(manager, "_command", lambda *a, **kw: pytest.fail("Unexpected browser installer command"))
     if outcome == "corrupt_copy":
         copytree = shutil.copytree
 
@@ -171,7 +192,7 @@ async def test_offline_stage_copies_only_an_explicit_exact_browser_hit_when_shar
 
     root = tmp_path / "missing" if outcome == "missing" else shared
     stage_context = manager.stage_node_cache_only(environment, populate=populate, owned_browser_cache=root)
-    if outcome == "hit":
+    if outcome in {"hit", "alias"}:
         async with stage_context as stage:
             alias = stage / "node_modules/playwright-core/.local-browsers"
             assert alias.is_dir() and not alias.is_symlink()
@@ -352,6 +373,10 @@ async def test_alias_needs_source_content_and_identity_proof_and_keeps_controlle
     for invalid in cases:
         write_json(alias, invalid)
         assert not two[0].current_identity()["available"]
+        before = manifest_tree(two[0].cache.root)
+        with pytest.raises(ToolchainUnavailable, match="cache_miss"):
+            two[0].require_cached(two[4], ["chromium"], {HOST_KEYS[0]: OFFICIAL_BASES[2]})
+        assert manifest_tree(two[0].cache.root) == before
         assert two[0].cache.lookup(spec, two[3], None) is None
     # Copying an existing proof and changing only the requested source/spec does
     # not turn a never-installed custom source into a cache hit.

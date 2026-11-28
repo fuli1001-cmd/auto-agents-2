@@ -88,18 +88,18 @@ class BrowserCache:
         self.manager, self.cache = manager, SharedCache(manager.config)
 
     def require_cached(self, package, families, environment, *, owned_root=None):
-        """Verify an exact cache hit, including an explicitly selected read-only root."""
+        """Verify an existing cache hit, including an explicitly selected read-only root."""
         spec = driver_identity(package, families, environment)
-        record = self.cache.lookup_exact(spec, owned_root=owned_root)
+        record = self.cache.lookup_cached(spec, owned_root=owned_root)
         if record is None:
             raise ToolchainUnavailable("Playwright browser cache", "cache_miss",
-                                       "An exact verified object in the selected browser cache is required")
+                                       "A verified object for the requested browser spec is required in the selected cache")
         if driver_identity(package, families, environment) != spec:
             raise PolicyViolation("Browser driver changed during cache verification")
         return record
 
     def stage_cached(self, workspace, environment, *, owned_root=None):
-        """Populate a disposable npm tree with a private copy of an exact cache hit."""
+        """Populate a disposable npm tree with a private copy of a verified cache hit."""
         modules = local_directory(workspace / "node_modules")
         package = modules / "playwright-core"
         client = modules / "playwright"
@@ -115,7 +115,7 @@ class BrowserCache:
             shutil.copytree(record["path"], alias, symlinks=True)
             files = manifest_tree(alias)
             if (files != record["files"] or digest(files) != record["content_hash"]
-                    or driver_identity(package, families, environment) != record["spec"]):
+                    or digest(driver_identity(package, families, environment)) != record["requested_spec_key"]):
                 raise PolicyViolation("Staged browser copy or its driver differs from the verified cache object")
         finally:
             # copytree preserves the immutable source directory modes. Make

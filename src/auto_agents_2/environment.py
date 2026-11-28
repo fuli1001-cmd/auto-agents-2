@@ -736,8 +736,8 @@ class EnvironmentManager:
         """Run offline npm ci in a new managed stage populated with controller-selected inputs.
 
         The caller supplies the existing runtime and populates the empty source directory.
-        A Playwright dependency requires an exact browser object. An explicit
-        owned_browser_cache path permits reads from that root for this call only.
+        A Playwright dependency requires a verified object for its requested spec.
+        An explicit owned_browser_cache path permits reads from that root for this call only.
         The stage is temporary and carries no readiness or runtime binding.
         """
         from .browser_cache import BrowserCache

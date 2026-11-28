@@ -333,7 +333,7 @@ async def _execute(inputs, store, reservation):
         cache = stage["browser"]
         if cache is None:
             raise StateConflict("Offline npm did not install the Playwright driver required by the original timeout")
-        browser = {"object_id": cache["object_id"], "driver_sha256": digest(cache["spec"]),
+        browser = {"object_id": cache["object_id"], "driver_sha256": cache["requested_spec_key"],
                    "content_sha256": cache["content_hash"]}
         modules = staged / "node_modules"
         tree = digest(manifest_tree(modules))
@@ -387,6 +387,7 @@ def _verify_proof(inputs, reservation, proof):
     raw = proof["receipt"]["environment"]
     if (binding.model_dump() != proof["binding"] or digest(manifest_tree(backing)) != proof["runtime_sha256"]
             or cache["object_id"] != browser["object_id"] or cache["content_hash"] != browser["content_sha256"]
+            or cache["requested_spec_key"] != browser["driver_sha256"]
             or raw["prefix"] != str(inputs.environment.prefix) or raw["fingerprint"] != inputs.environment.fingerprint
             or raw["candidate_source"] != inputs.environment.candidate_source
             or inputs.candidates.artifacts.json(raw["resolution"])["environment_hash"] != inputs.environment.fingerprint):

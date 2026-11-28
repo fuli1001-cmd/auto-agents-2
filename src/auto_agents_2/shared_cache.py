@@ -358,21 +358,27 @@ class SharedCache:
                 return {**record, "hit": True, "requested_spec_key": key, "reuse": reuse}
             return None
 
-    def lookup_exact(self, spec, *, owned_root=None):
-        """Observe a verified exact object without creating an index entry or a reference."""
+    def lookup_cached(self, spec, *, owned_root=None):
+        """Verify an existing object and its source binding without publishing anything."""
         key = digest(spec)
         try:
             root = self._existing_root(owned_root)
             index_dir = local_directory(root / "index")
             index = read_json(index_dir / f"browser-{key}.json")
             record = self._verified_object(root, index["object_id"])
-            legacy = set(index) <= {"object_id", "touched"}
-            exact_index = (index.get("version") == 2 and index.get("spec") == spec
-                           and index.get("content_hash") == record["content_hash"]
-                           and index.get("reuse") is None and "proof" not in index)
-            if (self._index_matches(index, spec, record) and record["spec"] == spec
-                    and record["files"] and (legacy or exact_index)):
-                return {**record, "hit": True, "requested_spec_key": key, "reuse": None}
+            if not record["files"] or not self._index_matches(index, spec, record):
+                return None
+            reuse = None
+            if record["spec_key"] == key:
+                legacy = set(index) <= {"object_id", "touched"}
+                exact_index = (index.get("version") == 2 and index.get("spec") == spec
+                               and index.get("content_hash") == record["content_hash"]
+                               and index.get("reuse") is None and "proof" not in index)
+                if record["spec"] != spec or not (legacy or exact_index):
+                    return None
+            else:
+                reuse = index["reuse"]
+            return {**record, "hit": True, "requested_spec_key": key, "reuse": reuse}
         except (OSError, ValueError, KeyError, TypeError, PolicyViolation):
             return None
 

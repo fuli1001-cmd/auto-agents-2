@@ -278,7 +278,7 @@ async def test_inexact_or_tampered_inputs_fail_closed(waiting, damage, read_only
     assert not _reservations(store, rid)
 
 
-def approved_cache(waiting, tmp_path):
+def approved_cache(waiting, tmp_path, *, source_alias=False):
     engine, store, rid, _ = waiting
     prefix = Path(store.get(rid, WAIT)["requirement"]["evidence"]["argv"][0]).parent.parent
     driver = tmp_path / "driver"
@@ -295,7 +295,18 @@ def approved_cache(waiting, tmp_path):
     config = engine.config.load().model_dump(mode="json")
     config["shared_cache"]["enabled"] = True
     write_json(engine.config.path, config)
-    result = SharedCache(engine.config).publish(spec, payload, store.root / "browser-bindings/fixture.json", rid)
+    cache = SharedCache(engine.config)
+    consumer = store.root / "browser-bindings/fixture.json"
+    provenance = None
+    if source_alias:
+        original = cache.publish({**spec, "download_configuration_hash": digest(
+            {"PLAYWRIGHT_DOWNLOAD_HOST": "https://producer.invalid"})}, payload, consumer, rid)
+        provenance = {"version": 2, "spec_key": digest(spec),
+                      "download_configuration_hash": spec["download_configuration_hash"], "official_plan": None}
+    result = cache.publish(spec, payload, consumer, rid, provenance=provenance)
+    if source_alias:
+        assert result["reuse"] == "verified-content-v1" and result["object_id"] == original["object_id"]
+        assert result["requested_spec_key"] == digest(spec) != result["spec_key"]
     config["shared_cache"]["enabled"] = False
     write_json(engine.config.path, config)
     return result
@@ -477,12 +488,16 @@ async def test_browser_proof_failure_retains_original_runtime_and_no_receipt(wai
     assert len(_reservations(store, rid)) == 1
 
 
-@pytest.mark.parametrize("replay", ["exact", "changed_question", "changed_runtime"])
+@pytest.mark.parametrize("replay", ["exact", "source_alias", "changed_question", "changed_runtime"])
 async def test_proven_runtime_publishes_once_and_native_checks_require_original_answer(
         waiting, tmp_path, monkeypatch, replay):
     engine, store, rid, question = waiting
     project, qid = store.root.parent, question["id"]
-    cache = approved_cache(waiting, tmp_path)
+    if replay == "source_alias":
+        monkeypatch.setenv("PLAYWRIGHT_DOWNLOAD_HOST", "https://requested.invalid")
+    cache = approved_cache(waiting, tmp_path, source_alias=replay == "source_alias")
+    shared = Path(engine.config.load().shared_cache.root)
+    shared_before = manifest_tree(shared)
     approved = (await prepare(project, rid, qid))["plan_sha256"]
     old, ready = recovery_paths(store, rid)
     old_hash, ready_bytes = digest(manifest_tree(old)), ready.read_bytes()
@@ -493,7 +508,9 @@ async def test_proven_runtime_publishes_once_and_native_checks_require_original_
 
     with monkeypatch.context() as patch:
         def interrupt_at_publication(*args):
-            assert store.get(rid, key + "/proof")["browser"]["object_id"] == cache["object_id"]
+            browser = store.get(rid, key + "/proof")["browser"]
+            assert browser["object_id"] == cache["object_id"]
+            assert browser["driver_sha256"] == cache["requested_spec_key"]
             raise asyncio.CancelledError
 
         patch.setattr(Store, "_publish_frontend_recovery", interrupt_at_publication)
@@ -504,7 +521,7 @@ async def test_proven_runtime_publishes_once_and_native_checks_require_original_
     assert all(row[2].cleanup_confirmed for row in launched)
     assert engine.authoring.candidates.record(ref)["runtime_mounts"][0]["backing"] == str(old)
     assert not store.get(rid, key + "/completed")
-    if replay != "exact":
+    if replay in {"changed_question", "changed_runtime"}:
         if replay == "changed_question":
             store.supersede_questions(rid, question["key"])
             prerequisite = "prerequisite/" + question["artifact_hash"]
@@ -554,6 +571,7 @@ async def test_proven_runtime_publishes_once_and_native_checks_require_original_
     assert proof["binding"]["mounts"][0]["backing"] == str(selected)
     assert proof["environment"] == completed["receipt"]["environment"]
     assert proof["checks"][0]["exit_code"] == 0 and len(proof["checks"][0]["passed_test_ids"]) == 1
+    assert manifest_tree(shared) == shared_before
 
 
 @pytest.mark.parametrize("damage", ["modified_dependency", "missing_runtime"])
