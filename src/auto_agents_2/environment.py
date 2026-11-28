@@ -15,6 +15,7 @@ from pathlib import Path
 import yaml
 
 from .artifacts import ArtifactStore
+from .conda_proxy import conda_download
 from .config import ConfigStore
 from .dependencies import copy_execution_source, manifest_reference, pip_inputs
 from .diagnostics import DiagnosticOperation, current_diagnostics
@@ -463,7 +464,9 @@ class EnvironmentManager:
         except (OSError, ValueError, KeyError, RecursionError):
             return False
 
-    async def _command(self, argv, workspace, env, writes, reads=(), timeout=1800, *, conda_manifest=False, npm_resolution=False, machine=False, cache_writes=(), completion=None):
+    async def _command(self, argv, workspace, env, writes, reads=(), timeout=1800, *, conda_manifest=False,
+                       npm_resolution=False, machine=False, cache_writes=(), completion=None,
+                       conda_config_probe=False, log_secrets=()):
         from .candidate_environment_prerequisite import forbid_readiness_command
         forbid_readiness_command()
         from .candidate_workspace import require_execution_access
@@ -471,6 +474,8 @@ class EnvironmentManager:
         from .candidate_generator_recheck import before_command
         before_command(self.store, argv, workspace, env=env)
         options = {"cache_writes": list(cache_writes)} if cache_writes else {}
+        if conda_config_probe:
+            options["network"] = False
         from .candidate_environment_prerequisite import readiness_command
         metadata_launch = readiness_command(self, argv, workspace, env, writes, reads,
             {'timeout': timeout, 'machine': machine, 'conda_manifest': conda_manifest,
@@ -483,7 +488,8 @@ class EnvironmentManager:
         if metadata_launch is not None or initial_launch is not None:
             options['_incident_launch'] = metadata_launch or initial_launch
         logs = []
-        secrets = [v for k, v in env.items() if SECRET.search(k)] + sensitive_values(workspace, self.config.load().sensitive_paths)
+        secrets = [*log_secrets, *(v for k, v in env.items() if SECRET.search(k)),
+                   *sensitive_values(workspace, self.config.load().sensitive_paths)]
         artifacts = ArtifactStore(self.root)
         def retain(refs):
             run = self.store.current(unfinished=True)
@@ -506,6 +512,9 @@ class EnvironmentManager:
         stdout = stderr = None
         try:
             async with asyncio.timeout(timeout):
+                if conda_config_probe:
+                    stdout, _ = await capture_output(process, machine_limit=1024 * 1024)
+                    return stdout if process.returncode == 0 else b""
                 if machine:
                     stdout, stderr = await capture_output(process)
                 else:
@@ -575,7 +584,8 @@ class EnvironmentManager:
 
     async def _prepare_cached(self, prefix, ready, fingerprint, profile, conda_file, pip_file, workspace, dependencies, local, inputs, caches):
         with DiagnosticOperation(self.store, self.resources, "prepare/" + str(prefix)) as operation:
-            cfg = self.config.load().environment
+            config = self.config.load()
+            cfg = config.environment
             from .resolution import load_resolution, save_resolution
             records = self.root / "environment-records" / fingerprint
             resolution_record = load_resolution(records) if not local else None
@@ -614,8 +624,9 @@ class EnvironmentManager:
                     reads.append(conda_file.parent)
                 if records.exists():
                     reads.append(records)
-                await self._command(argv, workspace, env, [prefix, cache, scratch], reads,
-                                    conda_manifest=bool(conda_file) and not replay_lock, cache_writes=list(caches.values()))
+                await conda_download(self, config, argv, workspace, env, [prefix, cache, scratch], reads,
+                                     conda_manifest=bool(conda_file) and not replay_lock,
+                                     cache_writes=list(caches.values()))
                 if not shutil.which(str(prefix / "bin/python"), path=env["PATH"]):
                     raise ToolchainUnavailable("project Python", "missing",
                         "Conda 安装后缺少该项目环境的可执行 Python；保留安装记录，核对环境清单和安装结果后重建独立实例")

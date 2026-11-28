@@ -214,6 +214,8 @@ pytest 验证保存控制器生成的 JUnit 报告与用例清单；只跳过测
 
 `aa2 doctor --project ...` 和运行/恢复的首次派发检查当前控制器 Python、Git、Conda、provider 启动解释器及实际沙箱权限。缺失工具会给出明确环境前提；不会安装软件、改 PATH/代理/TLS 或调用模型。项目环境准备另核验自己的 Python 前缀和 Node/npm；预检通过不代替依赖安装、测试或审批。
 
+在项目 .aa2/config.json 顶层可设置 download_proxy_url（例如 http://proxy.example.test:8080，不包含凭据）和布尔开关 conda_download_use_proxy（默认 false）。只有地址非空且开关为 true，AA2 创建 Conda 环境时才用指定代理，否则直连。仅影响 Conda 的下载，不改动系统配置、pip、npm、Playwright 或运行检查，也不改变环境指纹。已有显式 CONDARC 或受保护的 #!final 代理策略无法安全兼容时，下载前会明确报错，而不是悄悄换路由。
+
 新旧项目默认保持项目内缓存。在新项目的 `.aa2/config.json` 显式启用：
 
 ```json

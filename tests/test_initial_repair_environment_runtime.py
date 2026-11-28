@@ -37,10 +37,12 @@ else:
     sys.exit(2)
 """
 
-CONDA = """import json,sys
+CONDA = """import json,os,sys
 from pathlib import Path
 args = sys.argv[1:]
-if args[:2] == ["env", "create"]:
+if args == ["config", "--show", "proxy_servers", "--json"]:
+    print(Path(os.environ["CONDARC"]).read_text() if os.environ.get("CONDARC") else '{"proxy_servers":{}}')
+elif args[:2] == ["env", "create"]:
     manifest = Path(args[args.index("-f")+1]).read_text()
     with Path(LOG).open("a") as out:
         out.write(("old" if "python=3.12" in manifest else "new") + "\\n")
@@ -148,7 +150,7 @@ async def test_initial_repair_runtime_observes_ordinary_managed_launch_and_clean
             commands = store.checkpoint_rows_db(db, rid, prefix=start + '/commands/')
         receipts = dict(commands)
         starts = {name: row for name, row in commands if not name.endswith('/cleanup')}
-        assert len(starts) == (1 if case == 'known_failure' else 6)
+        assert len(starts) == (3 if case == 'known_failure' else 8)
         assert len(receipts) == 2 * len(starts)
         assert all(receipts[name + '/cleanup']['status'] == 'cleaned' and not Path(row['process']).exists()
                    for name, row in starts.items())

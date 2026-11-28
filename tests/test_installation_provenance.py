@@ -160,6 +160,8 @@ def fake_installer(tmp_path, monkeypatch, *, missing_report=False, fail_install=
     calls = []
 
     async def command(argv, workspace, env, writes, reads=(), **options):
+        if options.get("conda_config_probe"):
+            return Path(env["CONDARC"]).read_bytes() if env.get("CONDARC") else b'{"proxy_servers":{}}'
         calls.append(argv)
         if "create" in argv:
             prefix = Path(argv[argv.index("-p") + 1])

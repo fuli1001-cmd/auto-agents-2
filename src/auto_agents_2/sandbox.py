@@ -21,7 +21,9 @@ class SandboxRunner:
         self.test_unconfined = _test_unconfined
 
     def command(self, argv: list[str], cwd: Path, writable: list[Path],
-                readable: list[Path] | None = None, overlays: list[tuple[Path, Path]] | None = None, hidden: list[Path] | None = None, cache_writes=None, readonly_overlays=None, *, discover_git=True) -> list[str]:
+                readable: list[Path] | None = None, overlays: list[tuple[Path, Path]] | None = None,
+                hidden: list[Path] | None = None, cache_writes=None, readonly_overlays=None, *,
+                discover_git=True, network=True) -> list[str]:
         from .candidate_workspace import current_execution, execution_path, generation_outputs
         binding = current_execution()
         runtime_mounts = []
@@ -67,6 +69,8 @@ class SandboxRunner:
             raise PolicyViolation("Read-only overlay destinations must not overlap")
         cmd = [self.binary, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc",
                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+        if not network:
+            cmd.append("--unshare-net")
         user_home = Path.home()
         cmd += ["--tmpfs", str(user_home)]
         for path in hidden or []:
@@ -333,14 +337,15 @@ class SandboxRunner:
             shutil.rmtree(scratch)
 
     async def spawn(self, argv, cwd, env, writable, readable=None, overlays=None, hidden=None, cache_writes=None,
-                    readonly_overlays=None, _incident_launch=None, discover_git=True):
+                    readonly_overlays=None, _incident_launch=None, discover_git=True, network=True):
         executable = shutil.which(argv[0], path=env.get("PATH", os.defpath))
         if not executable:
             raise PolicyViolation(f"Executable unavailable in selected environment: {argv[0]}")
         argv = [executable, *argv[1:]]
         env = {**env, "GIT_OPTIONAL_LOCKS": "0"}
         command = await asyncio.to_thread(self.command, argv, cwd, writable, readable, overlays, hidden, cache_writes,
-                                          readonly_overlays, discover_git=discover_git)
+                                          readonly_overlays, discover_git=discover_git,
+                                          **({"network": False} if not network else {}))
         from .managed_process import spawn_managed
         paths = [cwd, *writable, *(readable or []), *(cache_writes or []), *(p for pair in overlays or [] for p in pair),
                  *(source for source, _ in readonly_overlays or [])]

@@ -6,8 +6,16 @@ import shutil
 import tomllib
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, PrivateAttr, ValidationError, model_serializer, model_validator
+from pydantic import (
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from .errors import ConfigurationError
 from .models import Command, Record
@@ -148,6 +156,8 @@ class Config(Record):
     cleanup: Cleanup = Cleanup()
     attachment_capture: AttachmentCapture = AttachmentCapture()
     environment: EnvironmentConfig = EnvironmentConfig()
+    download_proxy_url: str = ""
+    conda_download_use_proxy: bool = Field(default=False, strict=True)
     shared_cache: SharedCacheConfig = SharedCacheConfig()
     delivery: DeliveryConfig = DeliveryConfig()
     project_profile: Literal["auto", "python", "node", "python-node", "react", "next", "python-react", "python-next"] = "auto"
@@ -184,12 +194,16 @@ class Config(Record):
             )
 
     @model_serializer(mode="wrap")
-    def omit_disabled_research_resolver(self, handler):
+    def omit_inactive_settings(self, handler):
         value = handler(self)
         if self.research_resolver is None:
             value.pop("research_resolver", None)
         if not self.research_document_authorizations:
             value.pop("research_document_authorizations", None)
+        if not self.conda_download_use_proxy:
+            value.pop("conda_download_use_proxy", None)
+        if not self.download_proxy_url:
+            value.pop("download_proxy_url", None)
         return value
 
     @model_validator(mode="before")
@@ -204,6 +218,21 @@ class Config(Record):
         if self.active_provider not in self.providers:
             raise ValueError("active_provider must be one of providers")
         return self
+
+    @field_validator("download_proxy_url")
+    @classmethod
+    def validate_download_proxy(cls, url):
+        if not url:
+            return url
+        try:
+            proxy = urlsplit(url)
+            if (proxy.scheme not in {"http", "https"} or not proxy.hostname or proxy.port == 0
+                    or proxy.path not in {"", "/"} or any(c in url for c in "@?#$\\")
+                    or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)):
+                raise ValueError
+        except ValueError:
+            raise ValueError("download_proxy_url must be a credential-free HTTP(S) proxy URL") from None
+        return url
 
 
 def default_config() -> Config:
