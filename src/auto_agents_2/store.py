@@ -138,9 +138,13 @@ class Store:
                     "component": successor["component"], "kind": successor["kind"]})
             self._event(db, rid, "recovery.dispatched", {"pending_issues_retained": True})
 
-    def _put(self, db, rid, key, value, *, frontend_recovery=False):
+    def _put(self, db, rid, key, value, *, frontend_recovery=False, clarify_anchor_recovery=False):
         from .state_codec import _transaction
         _transaction(db, write=True)
+        if key.startswith("clarify-anchor-recovery/"):
+            from .faults import StateConflict
+            if not clarify_anchor_recovery or key in self.checkpoint_keys_db(db, rid, prefix=key):
+                raise StateConflict("Clarification anchor recovery records require their owning transaction and are immutable")
         if key.startswith("candidate-frontend-recovery/"):
             from .faults import StateConflict
             missing = object()

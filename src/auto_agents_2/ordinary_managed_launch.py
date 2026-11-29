@@ -48,6 +48,10 @@ def _owner(lease, state):
         raise PolicyViolation("Ordinary managed launch no longer owns controller.lock") from None
 
 
+def require_controller_lock(state):
+    _owner(_CONTROLLER.get(), state)
+
+
 def _fd_identity(pins):
     try:
         return tuple((fd, row.st_dev, row.st_ino, row.st_mode) for fd in pins if (row := os.fstat(fd)))

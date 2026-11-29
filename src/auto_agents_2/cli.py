@@ -441,6 +441,37 @@ def plan_frontend_recovery(
         fail(exc)
 
 
+@app.command("plan-clarify-anchor-recovery")
+def plan_clarify_anchor_recovery(
+    run_id: Annotated[str, typer.Option("--run")],
+    question: Annotated[str, typer.Option("--question")],
+    project: Project = Path("."),
+):
+    """Quote one exact paused clarification anchor recovery for operator approval."""
+    from .clarify_anchor_recovery import prepare
+
+    try:
+        console.print_json(data=prepare(project, run_id, question))
+    except AA2Error as exc:
+        fail(exc)
+
+
+@app.command("recover-clarify-anchor")
+def recover_clarify_anchor(
+    run_id: Annotated[str, typer.Option("--run")],
+    question: Annotated[str, typer.Option("--question")],
+    expected_sha256: Annotated[str, typer.Option("--expected-sha256")],
+    project: Project = Path("."),
+):
+    """Authorize one distinct successor for normal clarification resume."""
+    from .clarify_anchor_recovery import recover
+
+    try:
+        console.print_json(data=recover(project, run_id, question, expected_sha256))
+    except AA2Error as exc:
+        fail(exc)
+
+
 @app.command("recover-frontend")
 def recover_frontend(
     run_id: Annotated[str, typer.Option("--run")],

@@ -3401,6 +3401,9 @@ class WorkflowEngine:
         from .skill_candidates import CONTRACT, require_fresh_candidate_umask
         candidates, key = self.authoring.candidates, "candidate/clarify"
         pending = self.store.get(rid, key, {})
+        if pending and pending.get("anchor_successor") and pending["phase"] == "authoring":
+            from .clarify_anchor_recovery import require_intake
+            require_intake(self.store, rid, pending, integration, context, operation)
         legacy = self.store.get(rid, "invocation/" + operation, {})
         if (not pending and isinstance(legacy.get("result", {}).get("document"), str)
                 and not self.store.get(rid, "candidate/clarify-legacy-consumed/" + digest(legacy))):
@@ -3495,7 +3498,7 @@ class WorkflowEngine:
             if data["status"] == "PRECHECKED":
                 await self.authoring.review_protection(ref, context)
             from .ordinary_provider_ticket import coverage_source
-            if isinstance(self.agent, ProviderRouter):
+            if isinstance(self.agent, ProviderRouter) or pending.get("anchor_successor"):
                 # An ordinary receipt belongs to the sealed writer generation.
                 # Re-entering the clarification loop resets the transient turn,
                 # but cannot give a new source the previous review's operation.

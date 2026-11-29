@@ -319,7 +319,8 @@ def delta(before, after):
 
 
 def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_paths=(), placeholders=(), expected_root=None,
-            legacy_git_marker=None, admission_prefix="", file_kind="candidate_file"):
+            legacy_git_marker=None, admission_prefix="", file_kind="candidate_file", expected_paths=None,
+            identities_out=None):
     """Enumerate every entry without following links or consulting Git/ignore rules.
 
     Unsafe types are observations, never read targets. Sensitive path conflicts
@@ -368,6 +369,11 @@ def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_p
                 raise PolicyViolation("Candidate contains a protected material path; bytes were not archived")
             if ".git" in PurePosixPath(path).parts or ".aa2" in PurePosixPath(path).parts:
                 raise PolicyViolation("Candidate contains unregistered Git or controller metadata")
+            if expected_paths is not None:
+                kind = expected_paths.get(path, {}).get("kind")
+                if info.st_uid != os.geteuid() or not ((kind == "directory" and stat.S_ISDIR(info.st_mode))
+                        or (kind == "file" and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+                    raise StateConflict("Unexpected member or type in retained candidate preparation source")
             if stat.S_ISDIR(info.st_mode):
                 child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
                 try:
@@ -418,6 +424,8 @@ def collect(source: Path, artifacts: ArtifactStore | None = None, *, sensitive_p
             observations = scan(root, PurePosixPath(), archive=True)
             if scan(root, PurePosixPath(), archive=False) != observations or _stat_identity(os.fstat(root)) != identity:
                 raise StateConflict("Candidate changed during complete collection")
+            if identities_out is not None:
+                identities_out.update({".": identity, **observations})
     except (OSError, ValueError, KeyError) as error:
         raise StateConflict("Candidate enumeration incomplete; preserve the source and retry only after reconciliation") from error
     return entries
@@ -627,7 +635,13 @@ class CandidateWorkspace:
         """Materialize a baseline before dispatch. Never apply a response to a checkout."""
         from .candidate_environment_prerequisite import forbid_readiness_mutation
         forbid_readiness_mutation()
-        from .skill_candidates import bind_candidate, policy_for, prepare_anchors, reserve_candidate
+        from .skill_candidates import (
+            INITIALIZATION_UNKNOWN,
+            bind_candidate,
+            policy_for,
+            prepare_anchors,
+            reserve_candidate,
+        )
         from .workspace import CandidateGit
         skill_policy = policy_for(self, spec)
         if spec.purpose == "delivery_continuation" or spec.contracts.get("delivery_final_reentry"):
@@ -669,7 +683,7 @@ class CandidateWorkspace:
             if not new:
                 retained = self.store.get(spec.run, self._key(cid), {})
                 if retained.get("status") != "PREPARED" or not retained.get("ref"):
-                    raise StateConflict("skill_candidate_initialization_unknown: no replacement candidate")
+                    raise StateConflict(INITIALIZATION_UNKNOWN)
                 ref = CandidateRef.model_validate(retained["ref"])
                 self.verify_seal(ref, ref.seal)
                 return ref

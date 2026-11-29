@@ -1,13 +1,22 @@
 """Shared validation of durable process identity and filesystem ownership."""
 import json
+import os
 from pathlib import Path
 
 from .errors import PolicyViolation
 
 
-def read_record(path):
+def read_record(path, *, parent_fd=None):
     try:
-        data = json.loads(path.read_text())
+        if parent_fd is None:
+            data = json.loads(path.read_text())
+        else:
+            from .safe_files import regular_file
+            with regular_file(parent_fd, path.name) as stream:
+                info = os.fstat(stream.fileno())
+                if info.st_nlink != 1 or info.st_size > 1024**2:
+                    raise ValueError()
+                data = json.loads(stream.read(1024**2 + 1))
         if not isinstance(data, dict):
             raise ValueError()
         if data.get("version") == 3:

@@ -57,12 +57,12 @@ def ref_oid(project, ref):
     return result.stdout.decode("ascii").strip()
 
 
-def managed_observation(store, run, *, db=None):
+def managed_observation(store, run, *, db=None, observed_processes=None):
     """Facts about aa2-managed launches; never an external-host exclusion."""
     from .process_records import read_record
     if db is None:
         with store.connect() as connection:
-            return managed_observation(store, run, db=connection)
+            return managed_observation(store, run, db=connection, observed_processes=observed_processes)
     writers, accounted = {}, set()
     for key, data in store.checkpoint_rows_db(db, run, prefix="workspace-candidate/"):
         writer = data.get("writer")
@@ -88,12 +88,14 @@ def managed_observation(store, run, *, db=None):
         starts.add(attempt)
         if attempt not in accounted:
             readers[attempt] = require_cleanup(store, run, started, db=db)
-    processes = {}
-    for path in sorted((store.root / "processes").glob("*.json")):
-        value = read_record(path)
-        if value.get("version") != 3 or value.get("status") != "cleaned":
-            raise StateConflict("skill_origin_managed_process_unresolved")
-        processes[path.name] = digest(value)
+    processes = observed_processes
+    if processes is None:
+        processes = {}
+        for path in sorted((store.root / "processes").glob("*.json")):
+            value = read_record(path)
+            if value.get("version") != 3 or value.get("status") != "cleaned":
+                raise StateConflict("skill_origin_managed_process_unresolved")
+            processes[path.name] = digest(value)
     value = {"version": 1, "scope": "aa2_managed_only", "writers": writers, "processes": processes,
             "agent_attempts": sorted(starts), "state": "cleaned" if writers or readers or processes else "no_author_issued"}
     if readers:

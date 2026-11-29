@@ -11,6 +11,8 @@ from .skill_policy import SkillPolicyService
 from .util import digest
 
 CONTRACT = "task_skill_policy"
+ANCHOR_MODE_MISMATCH = "skill_anchor_changed_during_preparation"
+INITIALIZATION_UNKNOWN = "skill_candidate_initialization_unknown: no replacement candidate"
 
 
 def require_fresh_candidate_umask():
@@ -54,20 +56,31 @@ def policy_for(candidates, spec):
     return ref
 
 
-def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edit_authority=None):
+def reservation_inputs(spec, commit, parent, initialization, edit_authority):
     inputs = [spec.model_dump(), commit, parent.model_dump() if parent else None, initialization]
     key = "skills/candidate-slot/" + digest(inputs)
     legacy_key = "skills/candidate-slot/" + digest([*inputs, edit_authority])
     guard = "skills/candidate-reservation/" + digest([spec.operation, spec.generation])
-    request = digest([*inputs, edit_authority])
-    value = {"version": 1, "candidate": cid, "spec": spec.model_dump(), "commit": commit,
-             "edit_authority": edit_authority}
+    return key, legacy_key, guard, digest([*inputs, edit_authority])
+
+
+def reservation_value(spec, commit, cid, edit_authority):
+    return {"version": 1, "candidate": cid, "spec": spec.model_dump(), "commit": commit,
+            "edit_authority": edit_authority}
+
+
+def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edit_authority=None):
+    key, legacy_key, guard, request = reservation_inputs(spec, commit, parent, initialization, edit_authority)
     with candidates.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         reservation = candidates.store.checkpoint_get_db(db, spec.run, guard)
         if reservation is not None:
             if reservation["request"] != request:
                 raise StateConflict("skill_candidate_reservation_changed")
+            if spec.stage == "clarify":
+                from .clarify_anchor_recovery import claim_materialization
+                if claim_materialization(candidates, db, spec, key, reservation):
+                    return reservation["candidate"], True
             return reservation["candidate"], False
         # Preserve earlier slot records byte-for-byte. A changed request cannot
         # allocate another source under the same operation/generation.
@@ -81,9 +94,17 @@ def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edi
             candidates.store._put(db, spec.run, guard, {"request": request, "candidate": previous["candidate"]})
             return previous["candidate"], False
         require_fresh_candidate_umask()
-        candidates.store._put(db, spec.run, key, value)
+        candidates.store._put(db, spec.run, key, reservation_value(spec, commit, cid, edit_authority))
         candidates.store._put(db, spec.run, guard, {"request": request, "candidate": cid})
     return cid, True
+
+
+def anchor_paths(candidates, spec, policy_ref, directories=()):
+    paths = set()
+    for directory in [*discovery_roots(candidates, spec.run, policy_ref), *directories]:
+        path = Path(canonical(directory))
+        paths.update(parent.as_posix() for parent in (path, *path.parents) if parent != Path("."))
+    return sorted(paths, key=lambda path: (len(Path(path).parts), path))
 
 
 def prepare_anchors(candidates, spec, source, cid, policy_ref, *, directories=(), parent_candidate=None):
@@ -99,11 +120,7 @@ def prepare_anchors(candidates, spec, source, cid, policy_ref, *, directories=()
             row = candidates.artifacts.json(ref)
             if row["created"] or row.get("inherited"):
                 inherited[row["path"]] = ref
-    paths = set()
-    for directory in [*discovery_roots(candidates, spec.run, policy_ref), *directories]:
-        path = Path(canonical(directory))
-        paths.update(parent.as_posix() for parent in (path, *path.parents) if parent != Path("."))
-    for relative in sorted(paths, key=lambda path: (len(Path(path).parts), path)):
+    for relative in anchor_paths(candidates, spec, policy_ref, directories):
         path = source / canonical(relative)
         key = "skills/anchor/" + cid + "/" + digest(relative)
         if candidates.store.get(spec.run, key) is not None:
@@ -130,7 +147,7 @@ def prepare_anchors(candidates, spec, source, cid, policy_ref, *, directories=()
                 observed = os.fstat(child)
                 identity = [observed.st_dev, observed.st_ino, stat.S_IMODE(observed.st_mode)]
                 if identity[2] != 0o755 or before is not None and identity[:2] != [before.st_dev, before.st_ino]:
-                    raise StateConflict("skill_anchor_changed_during_preparation")
+                    raise StateConflict(ANCHOR_MODE_MISMATCH)
             receipt = candidates.artifacts.put({**intent, "phase": "completed", "identity": identity}, "skill_mount_anchor")
             candidates.store.checkpoint(spec.run, key, {**intent, "phase": "completed", "receipt": receipt})
             anchors.append(receipt)
