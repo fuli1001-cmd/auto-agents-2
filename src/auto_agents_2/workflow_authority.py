@@ -1,6 +1,8 @@
 """Controller adapters for the shared finite review-authority contract."""
 from __future__ import annotations
 
+import re
+
 from .errors import AA2Error, RecoveryPathExhausted
 from .faults import HumanIntervention, HumanRequirement, StateConflict
 from .models import ReviewResult, parse_plan
@@ -18,6 +20,7 @@ from .util import digest
 
 REVIEW_CANDIDATES = {"coverage_review": "assessment", "research": "research", "design": "design",
                      "plan": "plan", "plan_patch": "plan", "test_changes": "candidate_changes"}
+CORRECTION_OWNERS = {"clarify", "provider_research", "prototype", "design", "plan"}
 
 
 def review_candidate(kind, context):
@@ -568,7 +571,7 @@ class WorkflowAuthority:
         if not findings:
             return
         owners = {f["owner"] for f in findings}
-        if len(owners) != 1 or not owners <= {"clarify", "provider_research", "prototype", "design", "plan"}:
+        if len(owners) != 1 or not owners <= CORRECTION_OWNERS:
             raise HumanIntervention(HumanRequirement(kind="external_input",
                 reason="Independent review found a source dispute with more than one responsible stage.",
                 action="Resolve the retained source mapping before choosing a correction stage.",
@@ -615,24 +618,59 @@ class WorkflowAuthority:
         # Rewording or renewed acceptance cannot create a fresh budget. New
         # submitted inputs or actually executed checks can justify reassessment;
         # this finite identity check does not claim semantic progress detection.
-        previous_request = self.store.get(rid, "authority/correction") or {}
+        previous_request = self.store.get(rid, "authority/correction", {})
+        if not isinstance(previous_request, dict):
+            raise StateConflict("Source correction has a malformed current request")
         facts = digest([basis["source_identity"]["capture"], basis["source_identity"].get("authority/submitted-answers"),
                         basis.get("correction_facts")])
+        continuing = previous_request.get("progress_facts") == facts
         progress = (previous_request.get("lineage", previous_request.get("id"))
-                    if previous_request.get("progress_facts") == facts else request["id"])
+                    if continuing else request["id"])
+        if not isinstance(progress, str) or not re.fullmatch(r"[0-9a-f]{64}", progress):
+            raise StateConflict("Source correction has a malformed no-progress lineage")
+        reason = "Source-bound correction " + request["id"] + ": " + raw["summary"]
         request["lineage"] = progress
         request["progress_facts"] = facts
+        request["reason"] = reason
         key = "authority/no-progress/" + progress
         attempts = self.store.get(rid, key, [])
+        if (not isinstance(attempts, list)
+                or any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{64}", item) for item in attempts)
+                or len(set(attempts)) != len(attempts) or (attempts and attempts[0] != progress)
+                or (continuing and previous_request.get("id") not in attempts)):
+            raise StateConflict("Source correction has a malformed no-progress ledger")
+        missing = object()
+        receipt_key = "authority/corrections/" + request["id"]
+        archived = self.store.get(rid, receipt_key, missing)
+        if archived is not missing and (archived != request or request["id"] not in attempts):
+            raise StateConflict("Source correction does not match its retained attempt")
+
+        # Keep one lineage across stage returns. Only a verified receipt from
+        # another owner can be excluded from this owner's budget.
+        owner_attempts = 0
+        for item in attempts:
+            receipt = archived if item == request["id"] else self.store.get(rid, "authority/corrections/" + item, missing)
+            if receipt is missing:
+                # The reservation is written before the receipt. Charge an
+                # unclassified attempt until its exact request is replayed.
+                owner_attempts += 1
+                continue
+            if (not isinstance(receipt, dict) or receipt.get("version") != 1
+                    or receipt.get("id") != item or receipt.get("lineage") != progress
+                    or receipt.get("progress_facts") != facts or not isinstance(receipt.get("owner"), str)
+                    or receipt["owner"] not in CORRECTION_OWNERS
+                    or digest({k: v for k, v in receipt.items() if k not in {"id", "lineage", "progress_facts", "reason"}}) != item):
+                raise StateConflict("Source correction has a malformed attempt receipt")
+            owner_attempts += receipt["owner"] == owner
         if request["id"] not in attempts:
-            if len(attempts) >= 2:
+            if owner_attempts >= 2:
                 raise RecoveryPathExhausted({owner: {"evidence": key}},
                     "Repeated source correction has no new relevant evidence; preserve the disputed contract for diagnosis.")
             self.store.checkpoint(rid, key, [*attempts, request["id"]])
-        reason = "Source-bound correction " + request["id"] + ": " + raw["summary"]
-        request["reason"] = reason
-        self.store.checkpoints(rid, {"authority/corrections/" + request["id"]: request,
-                                    "authority/correction": request},
+        updates = {"authority/correction": request}
+        if archived is missing:
+            updates[receipt_key] = request
+        self.store.checkpoints(rid, updates,
                                **({"publication": publication} if publication is not None else {}))
         active = self.store.get(rid, "recovery/active")
         if active:

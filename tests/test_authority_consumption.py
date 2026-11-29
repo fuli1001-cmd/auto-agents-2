@@ -179,6 +179,108 @@ def test_rephrased_source_disputes_share_lineage_even_after_another_approval(tmp
     assert len(workflow.store.get(rid, "authority/no-progress/" + request["lineage"])) == 2
 
 
+def source_dispute(workflow, rid, work, owner, index):
+    kind, field = {"clarify": ("coverage_review", "assessment"),
+                   "provider_research": ("research", "research")}[owner]
+    method = f"Invented method for {owner} {index}"
+    operation = f"{kind}/review/{index}"
+    context, _ = workflow.authority.prepare(rid, "review", {"review_kind": kind, field: {"document": method}},
+                                            ReviewResult, work, operation)
+    result = authority_review(context, approved=False)
+    finding, = result.authority["findings"]
+    finding.update(kind="source_dispute", owner=owner, method_source="candidate", method_quote=method)
+    next(row for row in result.authority["coverage"] if row["criterion_id"] == finding["criterion_id"])["status"] = "unverified"
+    workflow.authority.record(rid, result, context, operation)
+    return result
+
+
+def test_interleaved_source_disputes_keep_each_owners_budget(tmp_path):
+    workflow, rid, work = setup(tmp_path)
+    records = []
+    for index, owner in enumerate(("provider_research", "clarify", "provider_research", "clarify")):
+        result = source_dispute(workflow, rid, work, owner, index)
+        with pytest.raises(Replan) as replan:
+            workflow.authority.route_dispute(rid, result)
+        assert replan.value.stage == owner
+        records.append(workflow.store.get(rid, "authority/correction"))
+    key = "authority/no-progress/" + records[0]["id"]
+    ids = [row["id"] for row in records]
+    assert {row["lineage"] for row in records} == {ids[0]}
+    with pytest.raises(Replan):
+        workflow.authority.route_dispute(rid, result)
+    for owner in ("provider_research", "clarify"):
+        with pytest.raises(RecoveryPathExhausted) as exhausted:
+            workflow.authority.route_dispute(rid, source_dispute(workflow, rid, work, owner, 4))
+        assert exhausted.value.evidence == {owner: {"evidence": key}}
+    assert workflow.store.get(rid, key) == ids
+    assert workflow.store.get(rid, "authority/correction") == records[-1]
+    for record in records:
+        assert workflow.store.get(rid, "authority/corrections/" + record["id"]) == record
+
+
+@pytest.mark.parametrize("damage", ["ledger-shape", "duplicate-id", "missing-id", "owner", "lineage", "facts", "null"])
+def test_untrusted_correction_history_cannot_free_an_attempt(tmp_path, damage):
+    workflow, rid, work = setup(tmp_path)
+    for index, owner in enumerate(("clarify", "provider_research")):
+        with pytest.raises(Replan):
+            workflow.authority.route_dispute(rid, source_dispute(workflow, rid, work, owner, index))
+    current = workflow.store.get(rid, "authority/correction")
+    key = "authority/no-progress/" + current["lineage"]
+    first_id, second_id = workflow.store.get(rid, key)
+    receipt_key = "authority/corrections/" + first_id
+    first = workflow.store.get(rid, receipt_key)
+    updates = {
+        "ledger-shape": {key: {first_id: True, second_id: True}},
+        "duplicate-id": {key: [first_id, second_id, second_id]},
+        "missing-id": {key: [first_id]},
+        "owner": {receipt_key: {**first, "owner": "design"}},
+        "lineage": {receipt_key: {**first, "lineage": second_id}},
+        "facts": {receipt_key: {**first, "progress_facts": digest("unrelated facts")}},
+        "null": {receipt_key: None},
+    }[damage]
+    workflow.store.checkpoints(rid, updates)
+    result = source_dispute(workflow, rid, work, "provider_research", 2)
+    with pytest.raises(StateConflict):
+        workflow.authority.route_dispute(rid, result)
+    assert workflow.store.get(rid, "authority/correction") == current
+    assert workflow.store.get(rid, key) == updates.get(key, [first_id, second_id])
+
+
+def test_reserved_correction_without_receipt_still_charges_the_budget(tmp_path, monkeypatch):
+    workflow, rid, work = setup(tmp_path)
+    first = source_dispute(workflow, rid, work, "provider_research", 0)
+    with pytest.raises(Replan):
+        workflow.authority.route_dispute(rid, first)
+    current = workflow.store.get(rid, "authority/correction")
+    key = "authority/no-progress/" + current["lineage"]
+    second = source_dispute(workflow, rid, work, "clarify", 1)
+    save = workflow.store.checkpoints
+
+    def interrupt(run, updates):
+        if "authority/correction" in updates:
+            raise InterruptedError("receipt publication interrupted")
+        save(run, updates)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow.store, "checkpoints", interrupt)
+        with pytest.raises(InterruptedError):
+            workflow.authority.route_dispute(rid, second)
+    ids = workflow.store.get(rid, key)
+    assert len(ids) == 2 and workflow.store.get(rid, "authority/correction") == current
+    receipt_key = "authority/corrections/" + ids[1]
+    assert workflow.store.get(rid, receipt_key) is None
+    third = source_dispute(workflow, rid, work, "provider_research", 2)
+    with pytest.raises(RecoveryPathExhausted):
+        workflow.authority.route_dispute(rid, third)
+    with pytest.raises(Replan):
+        workflow.authority.route_dispute(rid, second)
+    assert workflow.store.get(rid, key) == ids
+    assert workflow.store.get(rid, receipt_key)["owner"] == "clarify"
+    with pytest.raises(Replan):
+        workflow.authority.route_dispute(rid, third)
+    assert workflow.store.get(rid, key)[:2] == ids
+
+
 def test_new_submitted_input_can_open_a_new_source_assessment_without_erasing_history(tmp_path):
     workflow, rid, work = setup(tmp_path)
     lineages = []

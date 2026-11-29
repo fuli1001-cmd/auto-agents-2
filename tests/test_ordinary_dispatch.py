@@ -56,28 +56,32 @@ if "-C" not in provider:
 context = json.loads(prompt.split("<context>\n", 1)[1].split("\n</context>", 1)[0])
 first_review = pathlib.Path(__file__).with_name("inert-first-coverage-review")
 bad_method = "Research requires an invented implementation method."
-good_method = "Any suitable implementation method can satisfy the requirement."
-if case == "research-lineage" and "workspace_authoring" in context and "controller_research_output" in context:
+research_lineage = case.startswith("research-lineage")
+mixed_history = case == "research-lineage-mixed"
+revised_method = ("Research now requires a different invented implementation method." if mixed_history
+                  else "Any suitable implementation method can satisfy the requirement.")
+if research_lineage and "workspace_authoring" in context and "controller_research_output" in context:
     correction = context["controller_authority_scope"]["correction"]
     path, = context["workspace_authoring"]["allowed_paths"]
     doc = workspace / path
     doc.parent.mkdir(parents=True, exist_ok=True)
-    doc.write_text(good_method if correction else bad_method)
+    doc.write_text(revised_method if correction else bad_method)
     result = DocumentMetadata(summary="Offline research", sources=[SourceEvidence(
         url="https://docs.example.test/spec", claim="The README is preserved", version="fixture-v1")]).model_dump(mode="json")
-elif case == "research-lineage" and context.get("review_kind") == "research":
+elif research_lineage and context.get("review_kind") == "research":
     basis = context["controller_review_basis"]
     correction = basis["correction"]
     assert len(context["retrieved_sources"]) == 1
-    result = authority_review(context, approved=bool(correction)).model_dump(mode="json")
-    if correction:
-        assert correction["clauses"] == [bad_method] and good_method in basis["sources"]["candidate"]["text"]
+    result = authority_review(context, approved=bool(correction) and not mixed_history).model_dump(mode="json")
+    if result["approved"]:
+        assert correction["clauses"] == [bad_method] and revised_method in basis["sources"]["candidate"]["text"]
         result["authority"]["amendments"] = [{"source": "previous_contract", "old_quote": bad_method,
-            "new_quote": good_method, "preserve_ids": correction["preserve_ids"], "reason": "Preserve the original goal"}]
+            "new_quote": revised_method, "preserve_ids": correction["preserve_ids"], "reason": "Preserve the original goal"}]
     else:
-        assert bad_method in basis["sources"]["candidate"]["text"]
+        method = revised_method if correction else bad_method
+        assert method in basis["sources"]["candidate"]["text"]
         finding, = result["authority"]["findings"]
-        finding.update(kind="source_dispute", owner="provider_research", method_source="candidate", method_quote=bad_method)
+        finding.update(kind="source_dispute", owner="provider_research", method_source="candidate", method_quote=method)
         for row in result["authority"]["coverage"]:
             if row["criterion_id"] == finding["criterion_id"]:
                 row["status"] = "unverified"
@@ -106,7 +110,7 @@ else:
     assert basis["scope"] == "coverage_review"
     if rereview and "-C" in provider:
         assert provider[provider.index("-s") + 1] == "read-only"
-    reject = case == "coverage-replan" and not first_review.exists()
+    reject = (case == "coverage-replan" or mixed_history) and not first_review.exists()
     launch_log = first_review.with_name("inert-coverage-launches")
     previous = launch_log.read_text().splitlines() if launch_log.exists() else []
     if rereview:
@@ -203,8 +207,8 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setattr(native, "_linux_login", lambda: (os.getuid(), home))
     monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
     substitute = engine.project.parent / "inert-bwrap"
-    workflow = case in {"workflow", "coverage-replan", "coverage-correction", "coverage-correction-twice",
-                        "research-lineage"} or case.startswith("coverage-rereview-")
+    workflow = case in {"workflow", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
+        ("coverage-rereview-", "research-lineage"))
     script = (
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"
@@ -227,7 +231,8 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setattr(engine.sandbox, "binary", str(substitute))
 
 
-async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mixed_history", [False, True], ids=["original", "mixed-history"])
+async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor(tmp_path, monkeypatch, mixed_history):
     import asyncio
 
     import httpx
@@ -236,6 +241,7 @@ async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor
     from auto_agents_2.candidate_workspace import CandidateRef, WorkspaceAccess, source_identity_scope
     from auto_agents_2.config import ConfigStore
     from auto_agents_2.engine import WorkflowEngine
+    from auto_agents_2.errors import RecoveryPathExhausted
     from auto_agents_2.models import ReviewResult
     from auto_agents_2.research import ResearchService
     from auto_agents_2.workspace import WorkspaceManager, git
@@ -249,7 +255,8 @@ async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor
     git(project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Fixture")
     engine = WorkflowEngine(project)
     store = engine.store
-    fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}", case="research-lineage")
+    case = "research-lineage-mixed" if mixed_history else "research-lineage"
+    fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}", case=case)
     captures = []
 
     async def offline_capture(service, url):
@@ -313,11 +320,16 @@ async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor
     assert first_receipt["result"] == raw["result"]
     monkeypatch.setattr(engine.authority, "route_dispute", route_dispute)
 
+    prior_replans = int(mixed_history)
+    if mixed_history:
+        coverage_correction = store.get(run, "authority/correction")
+        assert coverage_correction["owner"] == "clarify" and coverage_correction["completed"]
+
     async def stop_before_successor_review(rid, work, document, retrieved, *, candidate):
         if candidate != first_ref:
             pending = store.get(run, pending_key)
             assert pending["candidate"] == candidate.model_dump() and pending["retrieved"] == retrieved
-            assert store.get(run, "recovery/gate-history/0")["checkpoints"][pending_key] == first
+            assert store.get(run, f"recovery/gate-history/{prior_replans}")["checkpoints"][pending_key] == first
             # Neither the old key nor an arbitrary suffix owns this new source.
             access = WorkspaceAccess(mode="read_only", purpose="research_review", candidate=candidate,
                                      input_seal=candidate.seal)
@@ -341,7 +353,8 @@ async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor
     assert correction["previous"] == first["document"] and not correction.get("completed")
     revised = store.get(run, pending_key)
     successor = legacy + "/candidate/" + revised["candidate"]["seal"]["hash"]
-    assert revised["spec"]["generation"] == 2 and store.get(run, "invocation/" + successor) is None
+    assert revised["spec"]["generation"] == 2
+    assert store.get(run, "invocation/" + successor) is None
 
     # Resume the saved pre-review shape through the normal entry point using a
     # new workflow instance. Interrupt once more after the revised raw commit.
@@ -350,6 +363,7 @@ async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor
     monkeypatch.setattr(resumed.toolchain, "check", preflight)
     monkeypatch.setattr(resumed, "_storage_boundary", no_storage_change)
     monkeypatch.setattr(resumed, "_wait_prerequisite", prerequisite)
+    ask = resumed._ask
     monkeypatch.setattr(resumed, "_ask", forbid)
     save_resumed = resumed.store.checkpoints
 
@@ -363,6 +377,79 @@ async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor
     with pytest.raises(asyncio.CancelledError, match="revised raw review committed"):
         await resumed.start(run_id=run, stop_after="provider_research")
     revised_raw = store.get(run, "invocation/" + successor)
+    if mixed_history:
+        assert revised_raw["result"]["approved"] is False and revised_raw["ordinary_transport"]
+        assert revised["document"] != first["document"]
+        key = "authority/no-progress/" + correction["lineage"]
+        ids = [coverage_correction["id"], correction["id"]]
+        assert store.get(run, key) == ids
+        assert coverage_correction["progress_facts"] == correction["progress_facts"]
+
+        # Reproduce the old engine pause after the successor verdict is normalized.
+        def old_exhaustion(rid, result):
+            assert result.model_dump() == revised_raw["result"]
+            assert len(store.get(rid, key)) == 2
+            raise RecoveryPathExhausted({"provider_research": {"evidence": key}}, "Repeated source correction")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(resumed.authority, "route_dispute", old_exhaustion)
+            paused = await resumed.start(run_id=run, stop_after="provider_research")
+        assert paused["status"] == "PAUSED" and paused["data"]["replans"] == 2
+        exhaustion = store.get(run, "recovery/path-exhausted")
+        assert exhaustion["excluded_actions"] == {"provider_research": {"evidence": key}}
+        saved_review = store.get(run, "invocation/" + successor)
+        revised_proof = resumed.authority.receipt(run, saved_review["result"])
+        assert revised_proof["operation"] == successor and revised_proof["basis"]["correction"] == correction
+
+        def retained():
+            with store.connect() as db:
+                return {key: value for prefix in ("authority/corrections/", "recovery/gate-history/", "recovery/permits/")
+                        for key, value in store.checkpoint_rows_db(db, run, prefix=prefix)}
+
+        def launches():
+            with store.connect() as db:
+                return db.execute("SELECT count(*) FROM events WHERE run_id=? AND kind='agent.started'", (run,)).fetchone()[0]
+
+        original, count = retained(), launches()
+        execute = resumed._execute
+        approvals = []
+
+        async def approve_exact_return(question):
+            pending = store.get(run, "replanning/pending")
+            assert pending["stage"] == "provider_research" and pending["generation"] == 2
+            assert question["key"].startswith("recovery-cycle/") and pending["reason"] in question["prompt"]
+            assert launches() == count
+            approvals.append(question["id"])
+            return "y"
+
+        async def stop_after_reset(rid, *, stop_after=None):
+            if store.run(rid)["data"]["replans"] == 3:
+                raise asyncio.CancelledError("second research correction routed")
+            return await execute(rid, stop_after=stop_after)
+
+        monkeypatch.setattr(resumed, "_execute", stop_after_reset)
+        monkeypatch.setattr(resumed, "_ask", ask)
+        monkeypatch.setattr(resumed, "question_handler", approve_exact_return)
+        with pytest.raises(asyncio.CancelledError, match="second research correction routed"):
+            await resumed.start(run_id=run, stop_after="provider_research")
+        assert store.run(run)["data"]["replans"] == 3
+        assert launches() == count
+        assert store.get(run, "invocation/" + successor) == saved_review
+        assert store.get(run, "recovery/path-exhausted") == exhaustion
+        assert {name: retained_value for name, retained_value in retained().items() if name in original} == original
+        second_correction = store.get(run, "authority/correction")
+        assert second_correction["owner"] == "provider_research" and second_correction["lineage"] == correction["lineage"]
+        assert second_correction["previous"] == revised["document"]
+        assert store.get(run, key) == [*ids, second_correction["id"]]
+        reset = store.get(run, "recovery/gate-history/2")["pending"]
+        assert reset["stage"] == "provider_research" and reset["granted"]
+        permit = store.get(run, reset["permit"])
+        assert permit["phase"] == "completed" and permit["actor"] == "human"
+        question_id, = approvals
+        assert store.question(question_id)["answer"] == "y"
+        assert captures == [URL]
+        return
+
     assert revised_raw["result"]["approved"] and revised_raw["ordinary_transport"]
     outcome = await resumed.start(run_id=run, stop_after="provider_research")
     assert outcome["status"] == "PAUSED" and outcome["data"]["replans"] == 1
