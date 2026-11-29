@@ -99,9 +99,9 @@ class VerificationService:
         self.resources = resources or ResourceManager(Store(root.parent), Cleanup())
         self.artifacts = ArtifactStore(root)
 
-    async def run_candidate(self, binding, environment=None):
-        """Run against the actual author directory and its registered runtime inputs."""
-        from .candidate_workspace import CandidateWorkspace, execution_scope
+    def require_candidate_binding(self, binding, environment):
+        """The same execution and local dependency binding applies to cached proof."""
+        from .candidate_workspace import CandidateWorkspace
         from .faults import StateConflict
         candidates = CandidateWorkspace(self.resources.store, self.resources)
         ref = binding.candidate
@@ -123,6 +123,15 @@ class VerificationService:
                 inputs = PipInputs(local_roots=provenance["local_roots"], local_paths=provenance["local_inputs"],
                                    protected=tuple(candidates.record(ref)["spec"]["sensitive_paths"]))
                 inputs.verify_local(Path(ref.source))
+        return candidates
+
+    async def run_candidate(self, binding, environment=None):
+        """Run against the actual author directory and its registered runtime inputs."""
+        from .candidate_workspace import execution_scope
+        from .faults import StateConflict
+
+        candidates = self.require_candidate_binding(binding, environment)
+        ref = binding.candidate
         # A separately authorized recheck has its own existing workflow operation.
         # Restarting the same consumer retains the exact reservation and results.
         key = "candidate-verification/" + digest([binding.model_dump(), verification_operation.get()])

@@ -10,7 +10,7 @@ class IssueLedger:
     def __init__(self, store, artifacts):
         self.store, self.artifacts = store, artifacts
 
-    def record(self, rid, scope, review, evidence):
+    def record(self, rid, scope, review, evidence, *, publication=None):
         authority = None
         if evidence.get("controller_review_basis") or getattr(review, "authority", None):
             from .review_authority import validate_review
@@ -44,7 +44,10 @@ class IssueLedger:
             for identity, issue in ledger.items():
                 if issue["scope"] == scope and identity not in observed and issue.get("status") in {"open", "stale"}:
                     issue.update(status="closed", closure={"kind": "scoped_independent_review", "evidence": proof})
-        self.store.checkpoint(rid, "issues", ledger)
+        if publication is None:
+            self.store.checkpoint(rid, "issues", ledger)
+        else:
+            self.store.checkpoints(rid, {"issues": ledger}, publication=publication)
 
     def unresolved(self, rid):
         return [value for value in self.store.get(rid, "issues", {}).values() if value.get("status") in {"open", "stale"}]

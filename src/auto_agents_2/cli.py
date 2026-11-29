@@ -472,6 +472,37 @@ def recover_clarify_anchor(
         fail(exc)
 
 
+@app.command("plan-coverage-rereview")
+def plan_coverage_rereview(
+    run_id: Annotated[str, typer.Option("--run")],
+    reason: Annotated[str, typer.Option("--reason")],
+    project: Project = Path("."),
+):
+    """Quote a single re-review of the current sealed clarification."""
+    from .coverage_rereview import prepare
+
+    try:
+        console.print_json(data=prepare(project.resolve(), run_id, reason))
+    except AA2Error as exc:
+        fail(exc)
+
+
+@app.command("authorize-coverage-rereview")
+def authorize_coverage_rereview(
+    run_id: Annotated[str, typer.Option("--run")],
+    reason: Annotated[str, typer.Option("--reason")],
+    expected_sha256: Annotated[str, typer.Option("--expected-sha256")],
+    project: Project = Path("."),
+):
+    """Authorize the quoted read-only review for normal resume."""
+    from .coverage_rereview import authorize
+
+    try:
+        console.print_json(data=authorize(project.resolve(), run_id, reason, expected_sha256))
+    except AA2Error as exc:
+        fail(exc)
+
+
 @app.command("recover-frontend")
 def recover_frontend(
     run_id: Annotated[str, typer.Option("--run")],

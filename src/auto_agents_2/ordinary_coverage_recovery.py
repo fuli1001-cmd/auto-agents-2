@@ -56,9 +56,10 @@ def dispatch_scope(engine, run, stage, operation, request, schema, work, access,
         _SOURCE.reset(token)
 
 
-def _failure(source, get):
+def _failure(source, get, *, observation="active", count=1, validation=None):
     state = source.state
-    failure = state.get("active", {}).get("failure", {})
+    active = state.get(observation, {})
+    failure = active.get("failure", {})
     contract = (failure.get("evidence") or {}).get("response_contract") or {}
     owner = "proposal/" + digest(["coverage_review", source.operation])
     work_hash = tree_hash(source.work)
@@ -66,24 +67,25 @@ def _failure(source, get):
             "coverage_review", source.operation, source.request, source.schema, source.work, source.access)
             or source.access.candidate.run != source.run or source.access.input_seal != source.access.candidate.seal
             or Path(source.access.candidate.source) != source.work
-            or state.get("active", {}).get("attempt") != 1 or failure.get("origin_id") != owner
+            or active.get("attempt") != count or failure.get("origin_id") != owner
             or failure.get("component") != "provider_response" or failure.get("step") != "structured_response"
             or failure.get("evidence_refs") != [source.key] or contract.get("stage") != "coverage_review"
             or contract.get("operation") != source.operation or contract.get("schema") != source.schema.__name__
-            or contract.get("source_hash") != work_hash or contract.get("failed_responses") != 1
-            or contract.get("authority_validation") != state.get("authority_validation")):
+            or contract.get("source_hash") != work_hash or contract.get("failed_responses") != count
+            or contract.get("authority_validation") != (validation if validation is not None else state.get("authority_validation"))):
         raise StateConflict("Ordinary coverage correction lost its exact rejected source request")
     return failure, work_hash
 
 
-def _rejected_transport(source, router, db, get, rows, logical_attempt, work_hash, *, persisted=False):
+def _rejected_transport(source, router, db, get, rows, logical_attempt, work_hash, *, persisted=False,
+                        selection=None, allow_alias=False):
     store, run, operation = router.store, source.run, source.operation
     cfg = router.config.load()
     provider = cfg.active_provider
     claim_key = "infra/" + operation + "/" + provider
     claim = get(claim_key) or {}
     alias = get("invocation/" + operation)
-    if ((not persisted and alias is not None) or get("provider-result/" + operation) is not None
+    if ((not persisted and not allow_alias and alias is not None) or get("provider-result/" + operation) is not None
             or any(claim.get(key) != value for key, value in {
                 "version": 1, "kind": "ordinary_shared_provider", "status": "reserved", "pending": True,
                 "run": run, "stage": "coverage_review", "operation": operation, "provider": provider,
@@ -91,8 +93,8 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
             or not claim.get("attempt")):
         raise StateConflict("Ordinary coverage correction lost its failed managed attempt")
     attempt = claim["attempt"]
-    selection = ((get("provider-cleanup/" + attempt) or {}).get("config_hash") if persisted else
-                 router.config.resolve_ordinary("coverage_review", config=cfg)["fingerprint"])
+    selection = selection or ((get("provider-cleanup/" + attempt) or {}).get("config_hash") if persisted else
+                             router.config.resolve_ordinary("coverage_review", config=cfg)["fingerprint"])
     cleanup = require_cleanup(store, run, {"attempt": attempt, "operation": operation, "stage": "coverage_review",
                                             "provider": provider, "config_hash": selection}, db=db)
     identity = invocation_identity("coverage_review", source.request, source.schema, source.work, cfg, work_hash,
@@ -124,7 +126,8 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
                                                          "identity": original_identity}):
             raise StateConflict("Completed ordinary coverage correction lost its exact logical link")
     rows.update({claim_key: claim, "provider-cleanup/" + attempt: cleanup, failure_key: pointer,
-                 "invocation/" + operation: None, "provider-result/" + operation: None})
+                 "invocation/" + operation: alias if allow_alias else None, "provider-result/" + operation: None})
+    return identity, attempt
 
 
 def _decision(source, get, rows, stage, operation, context, schema, access, failure, work_hash):
@@ -188,6 +191,12 @@ def _permit(source, db, get, rows, failure, work_hash, *, completed=False):
 
 def owner(router, db, get, rows, stage, context, schema, work, run, operation, access, data, verify_parent):
     """Return a current specialized owner; never qualify unrelated decisions."""
+    from .coverage_rereview import dispatch_owner
+
+    exceptional = dispatch_owner(router, get, rows, stage, context, schema, work, run, operation, access, data,
+                                 verify_parent)
+    if exceptional is not None:
+        return exceptional
     source = _SOURCE.get()
     if source is None:
         return None

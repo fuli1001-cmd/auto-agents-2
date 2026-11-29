@@ -199,6 +199,8 @@ class WorkflowEngine:
 
     async def start(self, source: str | None = None, provider: str | None = None, run_id: str | None = None, *,
                     allow_resume: bool = True, requirements_text: str | None = None, stop_after: str | None = None):
+        from . import coverage_rereview
+
         if stop_after not in {None, "provider_research"}:
             raise AA2Error("This invocation can stop only after provider_research")
         if requirements_text is not None and (source is not None or run_id is not None):
@@ -220,10 +222,16 @@ class WorkflowEngine:
                     return attached
             startup_config = self.config.load()
             requested = None
+            coverage_recovery = None
             if not new_iteration:
                 requested = self.store.run(run_id) if run_id else self.store.current()
                 if requested and requested["status"] in {"SUCCEEDED", "CANCELLED"}:
                     return requested
+                if requested:
+                    try:
+                        coverage_recovery = coverage_rereview.startup(self, requested["id"], provider=provider)
+                    except coverage_rereview.Paused as exc:
+                        return self._pause_coverage_rereview(requested["id"], exc)
             startup_config.require_current_provider_settings()
             if isinstance(self.agent, ProviderRouter):
                 if not new_iteration and requested is None:
@@ -266,6 +274,9 @@ class WorkflowEngine:
                 "count_limits_enforced": False,
                 "message": "生成及验收阶段的累计实现、诊断和停滞次数仅供决策参考；旧轮数上限不再触发停止。"})
             if self.store.get(rid, "control/cancel"):
+                if coverage_recovery:
+                    return self._pause_coverage_rereview(rid, coverage_rereview.Paused(
+                        "Cancellation blocks the authorized coverage re-review."))
                 self.store.checkpoint(rid, "control/cancel", False)
             self.store.update(rid, status="RUNNING", pause_reason=None, incident_id=None)
             from .review_authority import VERSION as authority_version
@@ -279,6 +290,7 @@ class WorkflowEngine:
                     owner.cancel()
             collector.add_done_callback(supervise_monitor)
             preflight_complete = False
+            coverage_scope = coverage_rereview.restrict_controller(coverage_recovery)
             try:
                 while True:
                     if stage_boundary_pending():
@@ -312,26 +324,40 @@ class WorkflowEngine:
                                     continue
                                 await self._resume_replan(rid)
                         return await self._execute(rid, stop_after=stop_after) if stop_after else await self._execute(rid)
+                    except coverage_rereview.Paused as exc:
+                        return self._pause_coverage_rereview(rid, exc)
                     except RecoveryNeeded as exc:
+                        if coverage_recovery:
+                            return self._pause_coverage_rereview(rid, coverage_rereview.Paused(
+                                "Coverage re-review encountered another recovery owner. Its evidence is retained."))
                         if incident.active():
                             return incident.pause("workflow_recovery_requested")
                         self.recovery.submit(rid, exc.failure)
                     except Replan as exc:
+                        if coverage_recovery:
+                            return self._pause_coverage_rereview(rid, coverage_rereview.Paused(
+                                "Coverage re-review stopped before a competing workflow revision."))
                         if incident.active():
                             return incident.pause("workflow_replan_requested")
                         self._controller_replan(rid, exc)
                     except RecoveryPathExhausted as exc:
+                        if coverage_recovery:
+                            return self._pause_coverage_rereview(rid, coverage_rereview.Paused(str(exc)))
                         self.store.checkpoint(rid, "recovery/path-exhausted",
                             {"reason": str(exc), "excluded_actions": exc.evidence})
                         self.store.event(rid, "recovery.path_exhausted", {"reason": str(exc)})
                         self.store.update(rid, status="PAUSED", pause_reason=str(exc), last_error=exc.code)
                         return self.store.run(rid)
                     except VisualBriefStale as exc:
+                        if coverage_recovery:
+                            return self._pause_coverage_rereview(rid, coverage_rereview.Paused(str(exc)))
                         if incident.active():
                             return incident.pause("workflow_visual_authority_changed")
                         # A product answer may arrive while a UI stage is already running.
                         self._controller_replan(rid, Replan("clarify", str(exc)))
                     except HumanIntervention as exc:
+                        if coverage_recovery:
+                            return self._pause_coverage_rereview(rid, coverage_rereview.Paused(exc.requirement.reason))
                         if incident.active():
                             return incident.pause("workflow_human_prerequisite_required")
                         recording = getattr(exc, "acquisition_recording_failure", None)
@@ -354,6 +380,8 @@ class WorkflowEngine:
                             raise self._internal_error(rid, exc) from None
                         boundary = known_exception(exc, self.store.run(rid)["stage"])
                         if boundary:
+                            if coverage_recovery:
+                                return self._pause_coverage_rereview(rid, coverage_rereview.Paused(boundary.requirement.reason))
                             await self._wait_prerequisite(rid, boundary)
                         else:
                             raise self._internal_error(rid, exc) from None
@@ -381,6 +409,7 @@ class WorkflowEngine:
                     pass  # Preserve the original failure when the state store is unavailable.
                 raise exc from None
             finally:
+                coverage_rereview.release_controller(coverage_scope)
                 collector.cancel()
                 await asyncio.gather(collector, return_exceptions=True)
                 errors = []
@@ -448,6 +477,10 @@ class WorkflowEngine:
                 # recovery runs. Other prerequisites retain their old semantics.
                 return
             await self._wait_prerequisite(rid, self._environment_boundary(next(iter(pending.values()))))
+
+    def _pause_coverage_rereview(self, rid, error):
+        self.store.update(rid, status="PAUSED", pause_reason=str(error), last_error=error.code)
+        return self.store.run(rid)
 
     async def _wait_prerequisite(self, rid, error):
         research = ResearchAcquisitionRecovery(self)
@@ -1356,11 +1389,16 @@ class WorkflowEngine:
         else:
             result = await ProposalRecovery(self).invoke(stage, context, schema, workspace, rid, key, fresh)
         if self.authority.consumes(type(result)) and context.get("controller_review_basis"):
-            self.authority.route_dispute(rid, result)
+            from .coverage_rereview import defers_dispute
+            if not defers_dispute(self.store, rid, stage, key):
+                self.authority.route_dispute(rid, result)
         return result
 
     async def _invoke_once(self, stage, context, schema, workspace, rid, key, fresh=False, *, interactive_retry=True,
                            logical_operation=None, logical_context=None, workspace_access=None, _persisted_only=False):
+        from .coverage_rereview import require_only_child
+
+        require_only_child(key)
         invocation_key = "invocation/" + key
         writing = workspace_access is not None and workspace_access.mode == "candidate_write"
         source_before = digest(workspace_access.input_seal) if writing else tree_hash(workspace)
@@ -1623,13 +1661,17 @@ class WorkflowEngine:
 
     def _record_invocation(self,rid,key,stage,context,schema,result,workspace,source_before,identity,
                            invocation_config,execution,workspace_access,logical_operation,logical_context,logical_key):
+        from .coverage_rereview import normalization
+
         invocation_key = "invocation/" + key
         writing = workspace_access is not None and workspace_access.mode == "candidate_write"
+        publication = normalization(self, rid, key, result)
         artifact = self.artifacts.put(result.model_dump(mode="json"), stage)
-        self.authority.record(rid, result, context, logical_operation or key)
-        if isinstance(result, ReviewResult):
-            issue_scope = PlanReviewRecovery(self).issue_scope(rid, logical_operation or key)
-            IssueLedger(self.store, self.artifacts).record(rid, issue_scope, result, context)
+        if publication is None:
+            self.authority.record(rid, result, context, logical_operation or key)
+            if isinstance(result, ReviewResult):
+                issue_scope = PlanReviewRecovery(self).issue_scope(rid, logical_operation or key)
+                IssueLedger(self.store, self.artifacts).record(rid, issue_scope, result, context)
         record = {"identity": identity, "result": result.model_dump(mode="json"), "artifact": artifact,
                   **({"logical_input": logical_key} if logical_key else {})}
         if workspace_access is not None:
@@ -1660,7 +1702,7 @@ class WorkflowEngine:
             updates["invocation/" + logical_operation] = {**record, "recovered_from": key,
                 "identity": invocation_identity(stage, logical_context, schema, workspace,
                                                 invocation_config, source_before, execution)}
-            self.store.checkpoints(rid, updates)
+            self.store.checkpoints(rid, updates, **({"publication": publication} if publication is not None else {}))
         else:
             self.store.checkpoint(rid, invocation_key, record)
         self.store.event(rid, "artifact.created", {"stage": stage, "operation": logical_operation or key,
@@ -2101,6 +2143,8 @@ class WorkflowEngine:
         return await CandidatePrototype(self).prepare(rid, work, specification, assessment, context, original, **options)
 
     async def _execute(self, rid, *, stop_after=None):
+        from . import coverage_rereview
+
         if self.store.run(rid)["status"] == "SUCCEEDED":
             self.resources.finish_delivery(rid)
             return self.store.run(rid)
@@ -2234,6 +2278,17 @@ class WorkflowEngine:
                                             ReviewResult, work, rid, f"coverage-review/{turn}", fresh=True))
                 if not review.approved:
                     context["review_feedback"] = review.model_dump()
+                    pending = self.store.get(rid, "candidate/clarify") or {}
+                    if recovery := coverage_rereview.active_for_intake(self.store, rid, pending):
+                        try:
+                            self.authority.route_dispute(rid, review, publication=coverage_rereview.finish(
+                                self, rid, pending, review, recovery, "disputed"))
+                        except Replan:
+                            pass  # The dispute and its ordinary replan were published together.
+                        else:
+                            self.store.checkpoints(rid, {"clarify_context": context},
+                                publication=coverage_rereview.finish(self, rid, pending, review, recovery, "rejected"))
+                        raise coverage_rereview.Paused("The coverage re-review findings were recorded for normal clarification recovery.")
                     self.store.checkpoint(rid, "clarify_context", context)
                     if first_project:
                         raise PolicyViolation("Independent coverage rejected the first isolated Codex project")
@@ -2310,6 +2365,7 @@ class WorkflowEngine:
         verification_only = False
         retained_verification = self.store.get(rid, "plan", {}).get("mode") == "verification_only"
         if all_satisfied and (retained_verification or not self.store.get(rid, "recovery/implementation_pending")):
+            coverage_rereview.require_no_change_certification(self.store, rid)
             checks = result.verification or self.config.load().verification
             if not checks:
                 self._coverage_replan(rid, context, assessment, "coverage-evidence", source_hash,
@@ -3485,6 +3541,7 @@ class WorkflowEngine:
         return metadata
 
     async def _candidate_intake_review(self, rid, result, context, turn):
+        from . import coverage_rereview
         from .candidate_workspace import CandidateRef, WorkspaceAccess, execution_scope, source_identity_scope
         candidates = self.authoring.candidates
         pending = self.store.get(rid, "candidate/clarify", {})
@@ -3508,24 +3565,29 @@ class WorkflowEngine:
                 turn = generation - 1  # Preserve coverage-review/0 for the original generation.
             operation = f"coverage-review/{turn}"
             with coverage_source(self.store, ref, operation):
-                review = await self._invoke("coverage_review", {**context, "assessment": result.model_dump(),
-                    "candidate_seal": ref.seal, "project": self.contexts.build(Path(ref.source))},
+                review = await self._invoke("coverage_review", self._coverage_request(context, result.model_dump(), ref),
                     ReviewResult, Path(ref.source), rid, operation, fresh=True, interactive_retry=False,
                     workspace_access=WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal))
             self._require_intake_binding(rid, pending)
             pending.update(review=review.model_dump(), phase="sealed" if review.approved else "review_rejected")
             self.store.checkpoint(rid, "candidate/clarify", pending)
+            recovery = coverage_rereview.active_for_intake(self.store, rid, pending)
+            if recovery and self.store.get(rid, "control/cancel"):
+                raise coverage_rereview.Paused("Cancellation blocks intake of the authorized coverage verdict.")
             commands = self._intake_coverage_commands(result, self.config.load())
-            if review.approved and commands and not candidates.record(ref).get("acceptance"):
-                prepared, environment = await self._candidate_environment(ref, rid, None, context, coverage_commands=commands)
-                if prepared != ref:
-                    raise StateConflict("Coverage source generation requires a new bound independent coverage review")
-                binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
-                with execution_scope(binding, candidates):
-                    checks = await self._run_checks(rid, commands, Path(ref.source), environment)
-                pending["coverage_execution"] = {"binding": binding.model_dump(), "checks": [row.model_dump() for row in checks],
-                    "environment": {"prefix": str(environment.prefix), "fingerprint": environment.fingerprint,
-                        "resolution": environment.resolution, "candidate_source": environment.candidate_source}}
+            if review.approved and commands and (recovery or not candidates.record(ref).get("acceptance")):
+                if recovery:
+                    pending["coverage_execution"] = coverage_rereview.reuse_checks(self, rid, pending, recovery)
+                else:
+                    prepared, environment = await self._candidate_environment(ref, rid, None, context, coverage_commands=commands)
+                    if prepared != ref:
+                        raise StateConflict("Coverage source generation requires a new bound independent coverage review")
+                    binding = candidates.execution_binding(ref, commands, environment=environment.execution_binding())
+                    with execution_scope(binding, candidates):
+                        checks = await self._run_checks(rid, commands, Path(ref.source), environment)
+                    pending["coverage_execution"] = {"binding": binding.model_dump(), "checks": [row.model_dump() for row in checks],
+                        "environment": {"prefix": str(environment.prefix), "fingerprint": environment.fingerprint,
+                            "resolution": environment.resolution, "candidate_source": environment.candidate_source}}
                 self.store.checkpoint(rid, "candidate/clarify", pending)
                 self._require_intake_binding(rid, pending)
             if review.approved and not candidates.record(ref).get("acceptance"):
@@ -3536,6 +3598,10 @@ class WorkflowEngine:
                 commit = self.workspaces.accept_candidate(candidates, ref, candidates.record(ref)["acceptance"], "aa2: accepted requirements")
                 self.store.checkpoint(rid, "candidate/clarify", {**pending, "phase": "accepted", "commit": commit})
             return review
+
+    def _coverage_request(self, context, metadata, ref):
+        return {**context, "assessment": metadata, "candidate_seal": ref.seal,
+                "project": self.contexts.build(Path(ref.source))}
 
     @staticmethod
     def _intake_coverage_commands(result, config):
@@ -3559,6 +3625,7 @@ class WorkflowEngine:
         self.authoring.candidates.verify_seal(ref, ref.seal)
 
     def _publish_intake(self, rid, result, review, updates, *, rebuilding=False):
+        from . import coverage_rereview
         from .candidate_workspace import CandidateRef, source_identity_scope
         pending = self.store.get(rid, "candidate/clarify", {})
         self._require_intake_binding(rid, pending)
@@ -3570,21 +3637,30 @@ class WorkflowEngine:
             with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
                 self.authority.commit(rid, "clarify", result.model_dump(), review, updates, Path(ref.source))
         else:
-            self.store.publish_candidate_stage(rid, "clarify", pending, data, pending["authority_sources"], updates)
+            authorization = coverage_rereview.active_for_intake(self.store, rid, pending)
+            publication = coverage_rereview.finish(self, rid, pending, review, authorization, "approved") if authorization else None
+            self.store.publish_candidate_stage(rid, "clarify", pending, data, pending["authority_sources"], updates,
+                **({"publication": publication} if publication is not None else {}))
+            if authorization:
+                raise coverage_rereview.Paused("The coverage re-review passed the clarification gate. The accepted intake is retained.")
 
     def _intake_checks(self, rid, commands):
+        pending = self.store.get(rid, "candidate/clarify", {})
+        return self._validate_intake_checks(rid, commands, pending.get("coverage_execution"), record=True)
+
+    def _validate_intake_checks(self, rid, commands, saved, *, expected_candidate=None, record=False,
+                                require_pass=False):
         from .candidate_workspace import ExecutionBinding, execution_scope
         from .environment import Environment
         from .evidence import assess_observation
-        pending = self.store.get(rid, "candidate/clarify", {})
-        saved = pending.get("coverage_execution")
         if not saved:
             raise StateConflict("Metadata coverage has no same-candidate formal observation")
         binding = ExecutionBinding.model_validate(saved["binding"])
         candidates = self.authoring.candidates
         data = candidates.record(binding.candidate)
         candidates.verify_seal(binding.candidate, binding.seal)
-        if (data.get("execution_gate") != binding.gate or binding.commands != [c.model_dump() for c in commands]
+        if (expected_candidate is not None and binding.candidate != expected_candidate
+                or data.get("execution_gate") != binding.gate or binding.commands != [c.model_dump() for c in commands]
                 or candidates.execution_inputs(binding.candidate, binding.mounts) != binding.input_identities):
             raise StateConflict("Existing-coverage execution inputs changed")
         raw = saved["environment"]
@@ -3593,10 +3669,13 @@ class WorkflowEngine:
             raise StateConflict("Coverage environment changed after its formal observation")
         checks = [CheckResult.model_validate(row) for row in saved["checks"]]
         with execution_scope(binding, candidates):
-            if len(commands) != len(checks) or any(not assess_observation(command, check, Path(binding.candidate.source),
-                    environment, self.artifacts).valid for command, check in zip(commands, checks)):
+            work = Path(binding.candidate.source)
+            if len(commands) != len(checks) or any(not row.valid or (require_pass and not row.passed)
+                    for row in (assess_observation(command, check, work, environment, self.artifacts)
+                                for command, check in zip(commands, checks))):
                 raise StateConflict("Coverage observation is incomplete or no longer bound to its actual source")
-            self._replan_checks(rid, "coverage", commands, checks, Path(binding.candidate.source), environment)
+            if record:
+                self._replan_checks(rid, "coverage", commands, checks, work, environment)
         return checks
 
     def _handoff_intake(self, rid, integration, result):
@@ -5167,6 +5246,8 @@ class WorkflowEngine:
         return archived
 
     async def _finish_no_changes(self, rid, work, evidence_run):
+        from .coverage_rereview import require_no_change_certification
+        require_no_change_certification(self.store, rid)
         pending = self.store.get(rid, "candidate/readme", {})
         previous_review = self.store.get(rid, "invocation/no-change-review", {})
         if previous_review.get("workspace_access") and not pending:

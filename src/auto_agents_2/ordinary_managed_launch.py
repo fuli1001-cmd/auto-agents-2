@@ -49,7 +49,7 @@ def _owner(lease, state):
 
 
 def require_controller_lock(state):
-    _owner(_CONTROLLER.get(), state)
+    return _owner(_CONTROLLER.get(), state)
 
 
 def _fd_identity(pins):

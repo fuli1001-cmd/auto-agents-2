@@ -1251,6 +1251,15 @@ metadata are not input identity. Non-regular entries, including directory links,
 are rejected rather than followed.
 Native profiles and credentials are not scanned by this guard.
 
+An exhausted ordinary coverage review of a sealed clarification can receive one
+explicitly quoted, operator-authorized review of its original inputs. The authorization
+binds both existing criterion-coverage rejections, the original logical request and
+the one read-only child. Normal resume spends the authorization before dispatch and
+reconciles only the child's committed managed result. Historical retry accounting and
+cleanup receipts retain their original bindings. Intake acceptance still requires its
+ordinary authority and candidate gates. Authorization and restart behavior are
+specified in [Sealed clarification coverage re-review](coverage-rereview.md).
+
 The existing execution-source pre/post check remains separate: concurrent real
 source edits make the old review stale, without attributing those edits to the
 reviewer or changing the user's files. Old valid receipts keep their existing

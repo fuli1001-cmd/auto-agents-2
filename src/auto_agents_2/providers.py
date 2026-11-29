@@ -736,7 +736,10 @@ class ProviderRouter:
             repair_kind = ("dependencies" if feedback.get("environment_error") else
                            "checks" if any(c.get("exit_code") for c in feedback.get("checks", [])) else "")
             task_title = context["task"].get("title", "") if isinstance(context.get("task"), dict) else ""
-            prepared = self._prepare_context(stage, context, workspace, run_id, operation, input_identity)
+            from . import coverage_rereview
+            prepared = coverage_rereview.frozen_presentation(self.store, run_id, operation, input_identity)
+            if prepared is None:
+                prepared = self._prepare_context(stage, context, workspace, run_id, operation, input_identity)
             context = prepared.payload
             role = _workspace_access.get()
             metadata_correction = bool(role and role[0] == operation and role[1].purpose == "metadata_correction")
@@ -898,6 +901,7 @@ class ProviderRouter:
                 for projected, destination in readonly_overlays:
                     review_materials.admit_projection(projected, destination)
                 material["review_inputs"] = review_materials.record()
+                coverage_rereview.verify_prepared(self.store, run_id, operation, aid, workspace, material)
                 self.store.checkpoint(run_id, "materials/" + presentation_owner, material)
             if access or read_access:
                 readonly_overlays.append((workspace.parent / "public-git", workspace / ".git"))
@@ -1042,6 +1046,7 @@ class ProviderRouter:
                     context=semantic_context, schema=schema, boundary='native')
                 if shared_launch is not None:
                     verify_review_materials()
+                    coverage_rereview.verify_prepared(self.store, run_id, operation, aid, workspace, material)
                     process = await ordinary_dispatch.spawn(shared_launch)
                 else:
                     process = await self.sandbox.spawn(argv, workspace, env, [out, *([workspace] if access else [])], reads, overlays,
@@ -1162,6 +1167,7 @@ class ProviderRouter:
                         WorkflowAuthority(SimpleNamespace(store=self.store, config=self.config, artifacts=artifact_store)).validate(
                             run_id, result, semantic_context)
                     verify_review_materials()
+                    coverage_rereview.verify_prepared(self.store, run_id, operation, aid, workspace, material)
                     ordinary_receipt, publication = ordinary_dispatch.publication(
                         self.store, shared_launch, process, transport_identity=input_identity,
                         engine_identity=engine_identity, materials=review_materials)

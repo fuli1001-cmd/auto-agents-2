@@ -556,7 +556,7 @@ class WorkflowAuthority:
         if not review.approved:
             raise ApprovalBoundary("Pending delivery requires resolution of its independently grounded review")
 
-    def route_dispute(self, rid, result):
+    def route_dispute(self, rid, result, *, publication=None):
         raw = result.model_dump()
         raw = raw if "approved" in raw else raw.get("review", {})
         if raw.get("approved") or not raw.get("authority"):
@@ -632,7 +632,8 @@ class WorkflowAuthority:
         reason = "Source-bound correction " + request["id"] + ": " + raw["summary"]
         request["reason"] = reason
         self.store.checkpoints(rid, {"authority/corrections/" + request["id"]: request,
-                                    "authority/correction": request})
+                                    "authority/correction": request},
+                               **({"publication": publication} if publication is not None else {}))
         active = self.store.get(rid, "recovery/active")
         if active:
             # Retire the old operation, not its history. The new stage still

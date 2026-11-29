@@ -138,9 +138,14 @@ class Store:
                     "component": successor["component"], "kind": successor["kind"]})
             self._event(db, rid, "recovery.dispatched", {"pending_issues_retained": True})
 
-    def _put(self, db, rid, key, value, *, frontend_recovery=False, clarify_anchor_recovery=False):
+    def _put(self, db, rid, key, value, *, frontend_recovery=False, clarify_anchor_recovery=False,
+             coverage_rereview=False):
         from .state_codec import _transaction
         _transaction(db, write=True)
+        if key.startswith("coverage-rereview/"):
+            from .faults import StateConflict
+            if not coverage_rereview or key in self.checkpoint_keys_db(db, rid, prefix=key):
+                raise StateConflict("Coverage re-review records require their owning transaction and are immutable")
         if key.startswith("clarify-anchor-recovery/"):
             from .faults import StateConflict
             if not clarify_anchor_recovery or key in self.checkpoint_keys_db(db, rid, prefix=key):
@@ -1221,6 +1226,8 @@ class Store:
 
         if any(key == RESERVATIONS.rstrip("/") or key.startswith(RESERVATIONS) for key in keys):
             raise StateConflict("Frontend preparation recovery records are immutable")
+        if any(key == "coverage-rereview" or key.startswith("coverage-rereview/") for key in keys):
+            raise StateConflict("Coverage re-review records are immutable")
         with self.connect() as db:
             for key in keys:
                 delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, key, len(key) + 1, key + '/'))

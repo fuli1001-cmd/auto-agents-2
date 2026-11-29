@@ -93,8 +93,13 @@ class ProposalRecovery:
         )
 
         from . import ordinary_coverage_recovery as coverage
+        from . import coverage_rereview
 
         engine, store = self.engine, self.engine.store
+        exceptional = await coverage_rereview.invoke(engine, rid, stage, operation, context, schema, work,
+                                                      workspace_access)
+        if exceptional is not None:
+            return exceptional
         if workspace_access is not None and workspace_access.mode != "read_only":
             raise StateConflict("Proposal correction cannot reopen a candidate writer")
         source = tree_hash(work)

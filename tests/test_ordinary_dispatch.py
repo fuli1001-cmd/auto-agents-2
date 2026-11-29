@@ -48,6 +48,8 @@ from authority_review_fixtures import authority_review
 from auto_agents_2.decisions import DecisionResult
 from auto_agents_2.models import IntakeMetadata
 workspace = pathlib.Path(argv[argv.index("--chdir") + 1])
+case = sys.argv[4]
+rereview = case.startswith("coverage-rereview-")
 prompt = sys.stdin.read()
 if "-C" not in provider:
     prompt = json.loads(prompt)["message"]["content"]
@@ -61,11 +63,14 @@ if "workspace_authoring" in context:
     summary = "Revised fixture requirements" if first_review.exists() else "Fixture requirements"
     result = IntakeMetadata(summary=summary, requirements=[{"id":"R1",
         "description":"Preserve the committed README", "acceptance":["The fixture README remains present"]}],
-        coverage=[{"requirement_id":"R1", "status":"changed", "rationale":"Fixture deliberately needs a new document"}],
+        coverage=[{"requirement_id":"R1", "status":"satisfied" if case.endswith("-checks") else "changed",
+                   "evidence_paths":["README.md"] if case.endswith("-checks") else [],
+                   "rationale":"Fixture coverage classification"}],
+        verification=[{"argv":["/bin/true"], "cwd":"."}] if case.endswith("-checks") else [],
         ui_changes=False).model_dump(mode="json")
 elif "decision_request" in context:
     request = context["decision_request"]
-    assert sys.argv[4].startswith("coverage-correction") and request["kind"] == "recovery_action"
+    assert (rereview or case.startswith("coverage-correction")) and request["kind"] == "recovery_action"
     assert request["scope"]["one_action"] and set(request["scope"]["candidates"]) == {"recheck"}
     result = DecisionResult(action="approve", reason="One same-source response correction",
         selected_action="recheck", evidence_refs=["failure"],
@@ -73,9 +78,22 @@ elif "decision_request" in context:
 else:
     basis = context["controller_review_basis"]
     assert basis["scope"] == "coverage_review"
-    reject = sys.argv[4] == "coverage-replan" and not first_review.exists()
-    result = authority_review(context, approved=not reject).model_dump(mode="json")
-    if reject:
+    if rereview and "-C" in provider:
+        assert provider[provider.index("-s") + 1] == "read-only"
+    reject = case == "coverage-replan" and not first_review.exists()
+    launch_log = first_review.with_name("inert-coverage-launches")
+    previous = launch_log.read_text().splitlines() if launch_log.exists() else []
+    if rereview:
+        with launch_log.open("a") as stream:
+            print("retry" if "validation_feedback" in context else "original", file=stream)
+    negative = rereview and len(previous) == 2 and case in {"coverage-rereview-negative", "coverage-rereview-dispute"}
+    result = authority_review(context, approved=not (reject or negative)).model_dump(mode="json")
+    if rereview and (len(previous) < 2 or case.endswith("-invalid")):
+        if len(previous) == 1:
+            result["authority"]["coverage"].append(result["authority"]["coverage"][0])
+        else:
+            result["authority"]["coverage"].pop()
+    if reject or negative and case.endswith("-dispute"):
         # This is the native-shaped authority finding that requests the normal
         # controller replan rather than a different generic negative verdict.
         method = basis["sources"]["candidate"]
@@ -150,11 +168,16 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     symlink.symlink_to(selected)
     settings = engine.config.load().model_dump(mode="json")
     settings["providers"][alias]["binary"] = str(symlink)
-    settings["providers"][alias]["extra_args"] = ["--model", "synthetic-selected-model"]
+    if case.startswith("coverage-rereview-") and kind == "codex":
+        (app / "config.toml").write_text('sandbox_mode = "workspace-write"\n')
+        settings["providers"][alias]["profile_map"]["balanced"]["model"] = "synthetic-selected-model"
+    else:
+        settings["providers"][alias]["extra_args"] = ["--model", "synthetic-selected-model"]
     write_json(engine.config.path, settings)
     monkeypatch.setattr(native, "_linux_login", lambda: (os.getuid(), home))
     monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
     substitute = engine.project.parent / "inert-bwrap"
+    workflow = case in {"workflow", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith("coverage-rereview-")
     script = (
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"
@@ -168,9 +191,8 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
         + ((f"sys.path[:0] = {[str(Path(__file__).parent), str(Path(__file__).parents[1] / 'src')]!r}\n"
              "sys.excepthook = lambda t, v, tb: (pathlib.Path("
              + repr(str(engine.project.parent / "inert-driver-error")) + ").write_text(str(v)), "
-             "sys.__excepthook__(t, v, tb))\n" + (_WORKFLOW_RESPONSE if case in {"workflow", "coverage-replan", "coverage-correction", "coverage-correction-twice"} else _PROTOTYPE_RESPONSE))
-           if case in {"workflow", "coverage-replan", "coverage-correction", "coverage-correction-twice",
-                       "prototype", "prototype-bad-basis"} else "")
+             "sys.__excepthook__(t, v, tb))\n" + (_WORKFLOW_RESPONSE if workflow else _PROTOTYPE_RESPONSE))
+           if workflow or case in {"prototype", "prototype-bad-basis"} else "")
         + _INERT_PROCESS
     )
     substitute.write_text(script)
