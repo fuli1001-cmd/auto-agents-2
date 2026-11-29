@@ -14,7 +14,14 @@ from pydantic import BaseModel
 from .artifacts import ArtifactStore
 from .capabilities import ReadChallengeResult, challenge_files, confirm_read
 from .config import ConfigStore
-from .context_plan import CONTEXT_VERSION, ContextPlanner, PreparedContext, remap_references
+from .context_plan import (
+    CONTEXT_VERSION,
+    ContextPlanner,
+    PreparedContext,
+    presentation_version,
+    purpose_for,
+    remap_references,
+)
 from .errors import ConfigurationError, InvalidStructuredResponse, PolicyViolation, PostCommitError, ProviderError
 from .evidence import invocation_identity
 from .faults import StateConflict
@@ -656,9 +663,13 @@ class ProviderRouter:
         scope = current_call(self.store, run_id, stage, operation)
         previous = self.store.get(run_id, f"provider-result/{operation}")
         try:
+            raw_responses = {}
+            if purpose_for(stage, context, operation) == "research" and isinstance(context.get("retrieved_sources"), list):
+                from .research_documents import raw_response_materials
+                raw_responses = raw_response_materials(self.store, run_id, context["retrieved_sources"])
             with ArtifactStore(self.store.root).reading(context, run_id):
                 result = await self._call_with_materials(eff, stage, context, schema, workspace, run_id, operation, fresh,
-                                                        shared=shared)
+                                                        shared=shared, raw_responses=raw_responses)
             if scope is not None:
                 scope.complete(result)
             return result
@@ -679,7 +690,8 @@ class ProviderRouter:
                 raise ProviderError("Required evidence material is unavailable or invalid") from exc
             raise
 
-    async def _call_with_materials(self, eff, stage, context, schema, workspace, run_id, operation, fresh, *, shared=None):
+    async def _call_with_materials(self, eff, stage, context, schema, workspace, run_id, operation, fresh, *,
+                                   shared=None, raw_responses=None):
         self._reject_retired_scope(run_id)
         if type(shared) is not OrdinaryTicket or CALL.get() is not None or Incident(self.store, run_id).active():
             raise SharedProviderUnqualified("Ordinary materials require their exact shared ticket")
@@ -771,11 +783,18 @@ class ProviderRouter:
             explicit_files = set(context.get("context_files", []))
             referenced = set(explicit_files)
             released = []
+            raw_responses = raw_responses or {}
+            attached_raw = set()
             artifact_store = ArtifactStore(self.store.root)
             def attach(value):
                 if isinstance(value, dict):
                     sha = value.get("hash")
                     if isinstance(sha, str) and len(sha) == 64 and "kind" in value and "bytes" in value:
+                        raw = value["kind"] == "research_response"
+                        if raw:
+                            value.pop("location", None)
+                            if raw_responses.get(sha) != value:
+                                return
                         path = artifact_store.root / sha[:2] / sha
                         value.pop("lease_id", None)
                         if artifact_store.released(value):
@@ -785,9 +804,12 @@ class ProviderRouter:
                             released.append(dict(value))
                             return
                         try:
-                            artifact_store.bytes(value)
+                            if not raw or sha not in attached_raw:
+                                artifact_store.bytes(value)
                         except (OSError, ValueError) as exc:
                             raise ProviderError("Referenced evidence artifact is unavailable") from exc
+                        if raw:
+                            attached_raw.add(sha)
                         value["location"] = str(path)
                         referenced.add(str(path))
                     for child in list(value.values()):
@@ -796,6 +818,8 @@ class ProviderRouter:
                     for child in value:
                         attach(child)
             attach(context)
+            if attached_raw != raw_responses.keys():
+                raise ProviderError("Frozen research input is missing selected raw response materials")
             context["context_files"] = sorted(referenced)
             if released:
                 context["released_diagnostics"] = released
@@ -832,7 +856,7 @@ class ProviderRouter:
             prompt_file = root / "prompt.txt"
             atomic_write(prompt_file, prompt)
             delivery = prepare_prompt(prompt, prompt_file, getattr(transport, "max_prompt_characters", None))
-            session_key = f"session/{presentation_owner}/{eff['provider']}/{VIEW_VERSION}/{PROMPT_VERSION}/{CONTEXT_VERSION}/{eff['fingerprint']}/{digest(self.config.load().sensitive_paths)}"
+            session_key = f"session/{presentation_owner}/{eff['provider']}/{VIEW_VERSION}/{PROMPT_VERSION}/{prepared.version}/{eff['fingerprint']}/{digest(self.config.load().sensitive_paths)}"
             previous = self.store.get(run_id, session_key) if not fresh else None
             assets = []
 
@@ -925,7 +949,7 @@ class ProviderRouter:
                 cache_invocation.update(workspace_view_root=str(workspace), workspace_view_manifest=workspace_view_manifest,
                     artifact_projection_manifests={str(source): prepared_tree(source) for source, _ in readonly_overlays})
             overlays = [] if shared_launch is not None else self._session_overlay(eff, run_id,
-                presentation_owner + (aid if access or read_access else "") + VIEW_VERSION + PROMPT_VERSION + CONTEXT_VERSION
+                presentation_owner + (aid if access or read_access else "") + VIEW_VERSION + PROMPT_VERSION + prepared.version
                 + eff["fingerprint"] + digest(self.config.load().sensitive_paths),cache_invocation=cache_invocation)
             secret_values = [v for k, v in env.items() if any(s in k.upper() for s in ("TOKEN", "SECRET", "API_KEY", "PASSWORD"))]
             self.store.event(run_id, "agent.started", {"attempt": aid, "operation": operation, "stage": stage,
@@ -1278,23 +1302,25 @@ class ProviderRouter:
     def _prepare_context(self, stage, context, workspace, run_id, operation, identity):
         """Freeze presentation independently of semantic invocation/authorization identity."""
         artifacts = ArtifactStore(self.store.root)
+        purpose = purpose_for(stage, context, operation)
+        version = presentation_version(purpose)
         key = "presentation/" + operation + "/" + identity
         saved = self.store.get(run_id, key)
         if saved:
             record = artifacts.json(saved["artifact"])
-            if record.get("version") in {"context-v1", "context-v2", "context-v3", "context-v4", "context-v5", "context-v7"}:
+            previous = {"context-v1", "context-v2", "context-v3", "context-v4", "context-v5", "context-v7"}
+            if purpose == "research" and record.get("purpose") == purpose:
+                previous.add(CONTEXT_VERSION)
+            if record.get("version") in previous:
                 # A pending call can use the new view of its frozen controller
                 # input. Keep the old presentation, completed results, permits
                 # and counters; rendering is not a new logical invocation.
-                # v7 requested discovery even when its complete source snapshot
-                # was supplied. v8 corrects that instruction and uses its own
-                # Native session namespace; the old frozen view stays intact.
-                key += "/" + CONTEXT_VERSION
+                key += "/" + version
                 saved = self.store.get(run_id, key)
                 record = artifacts.json(saved["artifact"]) if saved else None
             if record is None:
                 return self._freeze_context(artifacts, key, stage, context, workspace, run_id, operation, identity)
-            if record.get("version") != CONTEXT_VERSION:
+            if record.get("version") != version:
                 raise ProviderError("Unsupported frozen input presentation; preserve the pending request")
             return PreparedContext(**record)
         return self._freeze_context(artifacts, key, stage, context, workspace, run_id, operation, identity)

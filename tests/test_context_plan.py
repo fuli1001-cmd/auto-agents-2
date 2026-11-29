@@ -7,10 +7,13 @@ from auto_agents_2.artifacts import ArtifactStore
 from auto_agents_2.collection_worker import execute
 from auto_agents_2.context import ContextBuilder
 from auto_agents_2.context_plan import CONTRACTS, ContextPlanner, purpose_for, remap_references
+from auto_agents_2.diagnostics import references
 from auto_agents_2.errors import ProviderError
+from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import ReviewResult
 from auto_agents_2.prompts import ROLES, PromptCompiler
 from auto_agents_2.requirements import extract_document
+from auto_agents_2.research_documents import raw_response_materials
 from auto_agents_2.research_sections import extract_sections, select_section
 from auto_agents_2.store import Store
 
@@ -26,10 +29,10 @@ def text_of(planner, pointer):
     return planner.artifacts.read(pointer["artifact"])
 
 
-def research_row(planner, raw, url="https://docs.example/spec#target", **claim):
+def research_row(planner, raw, url="https://docs.example/spec#target", *, mime="text/html", **claim):
     import base64
     result = execute(planner.artifacts.store.root, {"action": "research", "source": url.split("#")[0],
-        "final_url": url.split("#")[0], "mime": "text/html", "raw": base64.b64encode(raw).decode()})
+        "final_url": url.split("#")[0], "mime": mime, "raw": base64.b64encode(raw).decode()})
     return {"url": url, "claim": "The fixture requires approval", "claimed_version": "1", **claim,
             "retrieval": {k: v for k, v in result.items() if k != "excerpt"}, "excerpt": result["excerpt"]}
 
@@ -161,6 +164,98 @@ def test_research_reads_selected_section_and_keeps_other_constraints_accessible(
     assert context["retrieved_sources"][0]["excerpt"] == planner.artifacts.read(row["retrieval"]["artifact"])
 
 
+def test_research_raw_response_stays_optional_and_in_its_exact_context_slot(planner, tmp_path):
+    raw = b'<meta charset="iso-8859-1">\r\n<!-- raw-only \xff marker -->\r\n<p>Small document.</p>\r\n'
+    row = research_row(planner, raw, "https://docs.example/spec")
+    context = {"review_kind": "research", "retrieved_sources": [row],
+               "ui_design": {"sources": {"sources": [row]}}}
+    original = copy.deepcopy(context)
+    result = planner.prepare("review", context, tmp_path)
+    selected, = result.payload["retrieved_sources"]
+    pointer = selected["raw_response"]
+    assert pointer["artifact"] == row["retrieval"]["raw"]
+    assert pointer["source_ref"] == "retrieved_sources[0].retrieval.raw"
+    assert pointer["required_read"] is False and planner.artifacts.bytes(pointer["artifact"]) == raw
+    assert selected["excerpt"] == row["excerpt"] and selected["excerpt"].strip() == "Small document."
+    assert "full_text" not in selected and "section_index" not in selected
+    assert "raw_response" not in result.payload["ui_design"]["sources"]["sources"][0]
+    prompt, _ = PromptCompiler().compile("review", result.payload)
+    assert "raw-only" not in prompt and context == original
+    assert {ref["kind"] for ref in references(result.payload) if "kind" in ref} == {"research_response"}
+    for stage, kind in [("review", "design"), ("review", "prototype"), ("provider_research", None), ("design", None)]:
+        other = {"retrieved_sources": [row], "design_evidence": [row], "ui_design": context["ui_design"],
+                 "provider_research": {"verified_sources": [row]}}
+        if kind:
+            other["review_kind"] = kind
+        payload = planner.prepare(stage, other, tmp_path).payload
+        assert "retrieved_sources" not in payload
+        assert pointer["artifact"]["hash"] not in json.dumps(payload)
+    legacy = {**row, "retrieval": {key: value for key, value in row["retrieval"].items() if key != "raw"}}
+    selected, = planner.prepare("review", {**context, "retrieved_sources": [legacy]}, tmp_path).payload["retrieved_sources"]
+    assert selected["excerpt"] == row["excerpt"] and "raw_response" not in selected
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt", "size", "owner", "kind", "oversized", "symlink"])
+def test_research_raw_response_admission_rejects_invalid_evidence(planner, damage):
+    from auto_agents_2.http_body import MAX_BODY
+
+    row = research_row(planner, b"<p>Fixture body</p>")
+    ref = row["retrieval"]["raw"]
+    store = planner.artifacts.store
+    rid = store.current()["id"]
+    path = planner.artifacts.root / ref["hash"][:2] / ref["hash"]
+    if damage == "missing":
+        path.unlink()
+    elif damage == "corrupt":
+        path.write_bytes(b"X" * ref["bytes"])
+    elif damage == "size":
+        ref["bytes"] -= 1
+    elif damage in {"owner", "kind"}:
+        with store.connect() as db:
+            if damage == "owner":
+                db.execute("DELETE FROM artifact_owners WHERE hash=? AND run_id=?", (ref["hash"], rid))
+            else:
+                db.execute("DELETE FROM artifact_kinds WHERE hash=? AND kind=?", (ref["hash"], ref["kind"]))
+    elif damage == "oversized":
+        with path.open("r+b") as file:
+            file.truncate(MAX_BODY + 1)
+    else:
+        target = path.with_name("linked-response")
+        path.rename(target)
+        path.symlink_to(target)
+    with pytest.raises(StateConflict, match="Research document"):
+        raw_response_materials(store, rid, [row])
+
+
+def test_research_raw_response_budget_counts_unique_objects(planner, monkeypatch):
+    rows = [research_row(planner, b"<p>A</p>"), research_row(planner, b"<p>B</p>")]
+    ref = rows[0]["retrieval"]["raw"]
+    monkeypatch.setattr("auto_agents_2.research_documents.MAX_PROJECTED_RAW_BYTES", ref["bytes"])
+    store = planner.artifacts.store
+    rid = store.current()["id"]
+    assert raw_response_materials(store, rid, [rows[0], rows[0]]) == {ref["hash"]: ref}
+    with pytest.raises(StateConflict, match="aggregate byte limit"):
+        raw_response_materials(store, rid, rows)
+
+
+def test_folded_research_view_keeps_the_raw_attachment_when_extracted_bytes_match(planner, tmp_path):
+    from auto_agents_2.review_authority import make_basis
+    from auto_agents_2.review_reading import reading_contract
+
+    raw = b"Plain text source. " * 1000
+    row = research_row(planner, raw, "https://docs.example/spec", mime="text/plain")
+    context = {"review_kind": "research", "research": {"document": "Research proposal"},
+               "retrieved_sources": [row] * 16}
+    basis = make_basis("research", context, original="A required constraint. " * 2000, specification={})
+    context.update(controller_review_basis=basis, controller_review_reading=reading_contract(basis))
+    selected = planner.prepare("review", context, tmp_path).payload["retrieved_sources"]
+    assert selected["required_read"] is True
+    assert row["retrieval"]["raw"]["hash"] == row["retrieval"]["artifact"]["hash"]
+    assert all(row["retrieval"][key] in selected["nested_materials"] for key in ("raw", "artifact"))
+    folded = planner.artifacts.json(selected["artifact"])
+    assert all(item["raw_response"]["required_read"] is False for item in folded)
+
+
 @pytest.mark.parametrize("fragment,expected", [("absent", "missing_anchor"), ("target", "ambiguous_anchor"), ("", "no_anchor")])
 def test_unresolved_research_anchor_supplies_index_without_fabricating_an_excerpt(planner, tmp_path, fragment, expected):
     raw = ('<h2 id="target">One</h2><p>' + "CONTENT " * 5000 +
@@ -197,6 +292,32 @@ def test_frozen_presentation_is_reused_and_corruption_stops_dispatch(tmp_path):
     (store.root / "artifacts" / sha[:2] / sha).write_text("corrupt")
     with pytest.raises(ValueError, match="integrity"):
         router._prepare_context("review", {}, tmp_path, rid, "review", "identity")
+
+
+def test_pending_research_upgrades_its_view_without_rewriting_old_receipts(tmp_path):
+    from test_runtime import configured
+
+    from auto_agents_2.context_plan import CONTEXT_VERSION, RESEARCH_CONTEXT_VERSION
+    from auto_agents_2.providers import ProviderRouter
+    from auto_agents_2.sandbox import SandboxRunner
+
+    config, store = configured(tmp_path)
+    rid = store.admit("fixture", {})["id"]
+    router = ProviderRouter(config, store, SandboxRunner(store.root))
+    planner = ContextPlanner(ArtifactStore(store.root))
+    row = research_row(planner, b"<p>Source evidence</p>")
+    context = {"review_kind": "research", "retrieved_sources": [row]}
+    old = planner.prepare("review", context, tmp_path).record()
+    old["version"] = old["payload"]["input_contract"]["version"] = CONTEXT_VERSION
+    old["payload"]["retrieved_sources"][0].pop("raw_response")
+    key = "presentation/research-review/identity"
+    saved = {"identity": "identity", "artifact": planner.artifacts.put(old, "prepared_context")}
+    store.checkpoint(rid, key, saved)
+    prepared = router._prepare_context("review", context, tmp_path, rid, "research-review", "identity")
+    assert prepared.version == RESEARCH_CONTEXT_VERSION
+    assert prepared.payload["retrieved_sources"][0]["raw_response"]["artifact"] == row["retrieval"]["raw"]
+    assert store.get(rid, key) == saved and planner.artifacts.json(saved["artifact"]) == old
+    assert router._prepare_context("review", context, tmp_path, rid, "research-review", "identity") == prepared
 
 
 def test_presentation_version_does_not_change_logical_call_identity(tmp_path, monkeypatch):

@@ -129,7 +129,7 @@ class ArtifactStore:
     def reading(self, value, run_id):
         """Pin a model invocation's evidence until its consumer finishes or is cancelled."""
         leases, queue, traversed, pinned = [], [(ref, True) for ref in references(value)], set(), set()
-        retired_hashes = set()
+        retired_hashes, checked_responses = set(), set()
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             while queue:
@@ -155,6 +155,13 @@ class ArtifactStore:
                             retired_hashes.add(sha)
                 if retired and ref.get("kind") is not None and ref["kind"] not in LOG_KINDS:
                     raise ValueError("Required nondiagnostic artifact is unavailable")
+                if ref.get("kind") == "research_response":
+                    # A captured response can contain arbitrary bytes, including JSON.
+                    # Its contents do not declare dependencies.
+                    if sha not in checked_responses:
+                        self.bytes(ref)
+                        checked_responses.add(sha)
+                    continue
                 if sha in traversed or retired:
                     continue
                 traversed.add(sha)
@@ -192,7 +199,15 @@ class ArtifactStore:
         sha = ref["hash"]
         if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
             raise ValueError("Invalid artifact address")
-        data = (self.root / sha[:2] / sha).read_bytes()
+        path = self.root / sha[:2] / sha
+        if ref.get("kind") == "research_response":
+            from .http_body import MAX_BODY
+            from .safe_files import read_regular
+            data = read_regular(path, MAX_BODY)
+            if type(ref.get("bytes")) is not int or len(data) != ref["bytes"]:
+                raise ValueError("Research response size differs from its reference")
+        else:
+            data = path.read_bytes()
         if digest(data) != sha:
             raise ValueError("Artifact integrity check failed")
         return data

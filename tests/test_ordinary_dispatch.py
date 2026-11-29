@@ -20,6 +20,8 @@ from auto_agents_2.util import digest, write_json
 
 
 _FIXTURE_SESSION = "1e04a987-9d56-4e40-abc0-0a529ef8913e"
+_RESEARCH_RESPONSE = (b'<meta charset="iso-8859-1">\r\n<!-- raw-only \xff marker -->\r\n'
+                      b"<p>Verified fixture reference for the retained README</p>\r\n")
 _INERT_PROCESS = r"""
 import json, pathlib, sys
 kind, response, output, case, session = sys.argv[1:]
@@ -43,7 +45,7 @@ else:
 
 
 _WORKFLOW_RESPONSE = r"""
-import json, pathlib, sys
+import hashlib, json, pathlib, sys
 from authority_review_fixtures import authority_review
 from auto_agents_2.decisions import DecisionResult
 from auto_agents_2.models import DocumentMetadata, IntakeMetadata, SourceEvidence
@@ -71,7 +73,22 @@ if research_lineage and "workspace_authoring" in context and "controller_researc
 elif research_lineage and context.get("review_kind") == "research":
     basis = context["controller_review_basis"]
     correction = basis["correction"]
-    assert len(context["retrieved_sources"]) == 1
+    source, = context["retrieved_sources"]
+    assert source["excerpt"].strip() == "Verified fixture reference for the retained README"
+    assert "raw-only" not in prompt and source["raw_response"]["required_read"] is False
+    raw = source["raw_response"]["artifact"]
+    assert raw["kind"] == "research_response" and "manifest" not in source["retrieval"]
+    location = pathlib.Path(raw["location"])
+    artifact_root = str(location.parent.parent)
+    projected, = [pathlib.Path(argv[i + 1]) for i, option in enumerate(argv[:-2])
+                  if option == "--ro-bind" and argv[i + 2] == artifact_root]
+    assert str(workspace) in [argv[i + 2] for i, option in enumerate(argv[:-2]) if option == "--ro-bind"]
+    assert all(argv[i + 2] not in {artifact_root, str(workspace)}
+               for i, option in enumerate(argv[:-2]) if option == "--bind")
+    supplied = projected / location.relative_to(artifact_root)
+    assert supplied.read_bytes() == RESEARCH_RESPONSE
+    assert supplied.stat().st_size == raw["bytes"]
+    assert hashlib.sha256(supplied.read_bytes()).hexdigest() == raw["hash"] == location.name
     result = authority_review(context, approved=bool(correction) and not mixed_history).model_dump(mode="json")
     if result["approved"]:
         assert correction["clauses"] == [bad_method] and revised_method in basis["sources"]["candidate"]["text"]
@@ -212,6 +229,7 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     script = (
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"
+        f"RESEARCH_RESPONSE = {_RESEARCH_RESPONSE!r}\n"
         "argv = sys.argv[1:]\n"
         "assert '--tmpfs' in argv and '/tmp' in argv and '--remount-ro' in argv\n"
         "provider = argv[argv.index('--') + 1:]\n"
@@ -234,11 +252,13 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
 @pytest.mark.parametrize("mixed_history", [False, True], ids=["original", "mixed-history"])
 async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor(tmp_path, monkeypatch, mixed_history):
     import asyncio
+    import base64
 
     import httpx
-    from test_research_document_ledger import URL, capture
+    from test_research_document_ledger import URL
 
     from auto_agents_2.candidate_workspace import CandidateRef, WorkspaceAccess, source_identity_scope
+    from auto_agents_2.collection_worker import execute
     from auto_agents_2.config import ConfigStore
     from auto_agents_2.engine import WorkflowEngine
     from auto_agents_2.errors import RecoveryPathExhausted
@@ -261,7 +281,8 @@ async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor
 
     async def offline_capture(service, url):
         captures.append(url)
-        return capture(service.artifacts, url, "Verified fixture reference for the retained README")
+        return execute(service.artifacts.store.root, {"action": "research", "source": url, "final_url": url,
+            "mime": "text/html", "raw": base64.b64encode(_RESEARCH_RESPONSE).decode()})
 
     async def preflight(*args, **kwargs):
         return {"version": 1, "ok": True, "checks": {}, "fixture": True}
@@ -296,6 +317,10 @@ async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor
         await engine.start(requirements_text="Preserve the committed README.", stop_after="provider_research")
     run = store.current()["id"]
     first = store.get(run, pending_key)
+    retrieval = first["retrieved"][0]["retrieval"]
+    mounted = {row["hash"] for row in store.get(run, "materials/" + legacy)["materials"]}
+    assert retrieval["raw"]["hash"] in mounted
+    assert all(retrieval[key]["hash"] not in mounted for key in ("manifest", "artifact", "section_index"))
     raw = store.get(run, "invocation/" + legacy)
     assert raw["result"]["approved"] is False and raw["ordinary_transport"]
     review = engine._review_research

@@ -13,10 +13,12 @@ from urllib.parse import urldefrag, urlsplit
 
 from .errors import AA2Error
 from .faults import StateConflict
+from .http_body import MAX_BODY
 from .safe_files import read_regular
 from .util import digest, identifier
 
 MAX_CAUSE_ATTEMPTS = 3  # Initial capture plus at most two retries of one stable cause.
+MAX_PROJECTED_RAW_BYTES = 32 * 1024**2
 REF_KINDS = {"raw": "research_response", "artifact": "research_extracted",
              "manifest": "research_manifest", "section_index": "research_section_index"}
 CAUSE_FIELDS = ("category", "error_type", "connection_phase", "connection_scope",
@@ -112,7 +114,7 @@ def commit(store, rid, dispatch, expected, updates, event):
 
 
 def _artifact(store, db, rid, ref, kind):
-    limit = 4 * 1024**2 if kind == "research_response" else 32 * 1024**2
+    limit = MAX_BODY if kind == REF_KINDS["raw"] else 32 * 1024**2
     if (type(ref) is not dict or set(ref) != {"hash", "kind", "bytes"}
             or ref.get("kind") != kind or type(ref.get("bytes")) is not int
             or not 0 <= ref["bytes"] <= limit
@@ -129,6 +131,25 @@ def _artifact(store, db, rid, ref, kind):
     if len(raw) != ref["bytes"] or digest(raw) != sha:
         raise StateConflict("Research document artifact integrity changed")
     return raw
+
+
+def raw_response_materials(store, rid, rows):
+    """Admit only explicit, run-owned response objects from retrieved source rows."""
+    selected, total = {}, 0
+    with store.connect() as db:
+        for row in rows:
+            retrieval = row.get("retrieval") if isinstance(row, dict) else None
+            if not isinstance(retrieval, dict) or "raw" not in retrieval:
+                continue
+            ref = retrieval["raw"]
+            sha = ref.get("hash") if isinstance(ref, dict) else None
+            if isinstance(sha, str) and selected.get(sha) == ref:
+                continue
+            total += len(_artifact(store, db, rid, ref, REF_KINDS["raw"]))
+            if total > MAX_PROJECTED_RAW_BYTES:
+                raise StateConflict("Research response materials exceed the aggregate byte limit")
+            selected[sha] = ref
+    return selected
 
 
 def validate_capture(store, rid, url, retrieval):
