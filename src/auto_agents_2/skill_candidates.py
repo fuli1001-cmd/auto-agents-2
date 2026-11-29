@@ -1,15 +1,40 @@
 """Candidate skill anchors are enumerable source, never skipped placeholders."""
 import os
+import re
 import stat
 from pathlib import Path
 
 from .candidate_workspace import canonical, directory_identity
-from .faults import StateConflict
+from .faults import HumanIntervention, HumanRequirement, StateConflict
 from .safe_files import directory_fd
 from .skill_policy import SkillPolicyService
 from .util import digest
 
 CONTRACT = "task_skill_policy"
+
+
+def require_fresh_candidate_umask():
+    """Check Linux creation modes without changing the controller's umask."""
+    try:
+        with Path("/proc/self/status").open("rb") as status:
+            raw_mask = next((line.removeprefix(b"Umask:").strip()
+                             for line in status if line.startswith(b"Umask:")), b"")
+    except OSError:
+        raw_mask = b""
+    if re.fullmatch(rb"0[0-7]{3}", raw_mask):
+        mask = int(raw_mask, 8)
+        # Anchors request 0755. Materialized source parents use mkdir's default 0777.
+        anchor_mode, parent_mode = 0o755 & ~mask, 0o777 & ~mask
+        if (anchor_mode, parent_mode) == (0o755, 0o755):
+            return
+        reason = (f"Controller umask {mask:04o} yields anchor mode {anchor_mode:04o} and source parent "
+                  f"mode {parent_mode:04o}. Fresh skill candidates require both modes to be 0755.")
+    else:
+        reason = "Cannot read a valid controller Umask from /proc/self/status for fresh skill candidates."
+    raise HumanIntervention(HumanRequirement(kind="external_input", reason=reason,
+        action="Ensure /proc/self/status is readable and restart the AA2 controller with umask 022.",
+        resume_condition="The controller verifies compatible creation modes before reserving a fresh candidate."),
+        reason_code="skill_candidate_creation_mode_unavailable", phase="candidate_preparation")
 
 
 def discovery_roots(candidates, run, policy_ref):
@@ -55,6 +80,7 @@ def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edi
                 raise StateConflict("skill_candidate_reservation_changed")
             candidates.store._put(db, spec.run, guard, {"request": request, "candidate": previous["candidate"]})
             return previous["candidate"], False
+        require_fresh_candidate_umask()
         candidates.store._put(db, spec.run, key, value)
         candidates.store._put(db, spec.run, guard, {"request": request, "candidate": cid})
     return cid, True

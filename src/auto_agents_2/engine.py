@@ -3398,6 +3398,7 @@ class WorkflowEngine:
     async def _candidate_intake(self, rid, integration, context, *, operation="clarify"):
         from .candidate_workspace import CandidateRef, CandidateSpec
         from .models import IntakeMetadata
+        from .skill_candidates import CONTRACT, require_fresh_candidate_umask
         candidates, key = self.authoring.candidates, "candidate/clarify"
         pending = self.store.get(rid, key, {})
         legacy = self.store.get(rid, "invocation/" + operation, {})
@@ -3422,13 +3423,15 @@ class WorkflowEngine:
             parent = None
         if not pending:
             sequence = self.store.get(rid, "author-sequence/clarify", 0) + 1
-            base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/clarify", "aa2: accepted clarification inputs")
             path = f"docs/requirements/{rid}.md"
             spec = CandidateSpec.for_run(self.store, run=rid, operation=operation, stage="clarify",
                 purpose="clarification_reentry" if operation != "clarify" else "specification",
                 generation=sequence, allowed_paths=[path], generated_paths=[path],
                 sensitive_paths=self.config.load().sensitive_paths,
                 contracts={"authority": digest(self.authority.identity(rid)), "input": digest(context.get("raw_requirements"))})
+            if CONTRACT in spec.contracts:
+                require_fresh_candidate_umask()
+            base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/clarify", "aa2: accepted clarification inputs")
             pending = {"output_protocol": "workspace-files-v1", "input": identity, "request": context,
                 "spec": spec.model_dump(), "base": base, "baseline_hash": tree_hash(integration),
                 "integration": str(integration), "authority_sources": self.authority.identity(rid),
