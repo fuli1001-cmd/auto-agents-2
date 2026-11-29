@@ -116,6 +116,10 @@ class ArtifactStore:
             ref["lease_id"] = lease
         return ref
 
+    def dependency_hashes(self, sha):
+        with self.store.connect() as db:
+            return {row[0] for row in db.execute("SELECT child FROM artifact_edges WHERE parent=?", (sha,))}
+
     def released(self, ref):
         if ref.get("kind") not in LOG_KINDS:
             return False

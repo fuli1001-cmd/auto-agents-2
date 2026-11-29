@@ -11,12 +11,13 @@ from test_contract_reentry import rollback
 from test_ordinary_dispatch import fixture_runtime
 from typer.testing import CliRunner
 
-from auto_agents_2 import cli, coverage_rereview
+from auto_agents_2 import cli, coverage_rereview, research_rereview
 from auto_agents_2.config import ConfigStore
 from auto_agents_2.contract_reentry import ACTIVE, state
 from auto_agents_2.coverage_rereview import PREFIX
 from auto_agents_2.engine import WorkflowEngine
 from auto_agents_2.errors import RecoveryPathExhausted
+from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import IntakeResult, ReviewResult
 from auto_agents_2.ordinary_managed_launch import OrdinaryManagedLaunch, controller_lock
 from auto_agents_2.requirements import capture
@@ -319,6 +320,34 @@ async def test_cli_consumes_one_genuine_verdict(workflow, case):
     elif case in {"negative", "dispute", "approval"}:
         assert store.get(run, SLOT + "/finished")["disposition"] == {
             "approval": "approved", "negative": "rejected", "dispute": "disputed"}[case]
+
+
+@pytest.mark.parametrize("defect", [None, "new_reservation", "missing_authority"])
+async def test_research_quiescence_requires_exact_superseded_coverage_attempts(workflow, defect):
+    engine, run, old = await workflow("approval")
+    await authorize(engine, run)
+    await command(engine, run, "resume")
+    store = engine.store
+    history(engine, run, old, 3)
+    assert store.get(run, SLOT + "/finished")["disposition"] == "approved"
+
+    if defect == "new_reservation":
+        key = "infra/" + PARENT + "/response-retry/1/codex"
+        store.checkpoint(run, key, {**old[key], "attempt": "new-pending-attempt"})
+    elif defect == "missing_authority":
+        receipt = store.get(run, "authority/accepted/clarify")
+        store.invalidate(run, [receipt["review_key"]])
+
+    before, events = checkpoints(store, run), store.events(run)
+    with store.connect() as db:
+        get = research_rereview._get(store, db, run)
+        if defect is None:
+            research_rereview._quiescent(engine, db, run, get)
+        else:
+            with pytest.raises(StateConflict, match="Another managed invocation is unresolved"):
+                research_rereview._quiescent(engine, db, run, get)
+    assert checkpoints(store, run) == before and store.events(run) == events
+    assert launches(engine) == ["original", "retry", "original"]
 
 
 @pytest.mark.parametrize("boundary", ["spend", "claim", "raw", "normalized", "intake", "forged-alias", "damaged-raw"])

@@ -25,7 +25,7 @@ from .context_plan import (
 from .errors import ConfigurationError, InvalidStructuredResponse, PolicyViolation, PostCommitError, ProviderError
 from .evidence import invocation_identity
 from .faults import StateConflict
-from .materials import bundle, prepare_prompt, present_materials
+from .materials import bundle, prepare_prompt, render_attachments
 from .models import Usage, strict_schema
 from .output_limit_recovery import CALL, CORRECTION, Incident, current_call
 from .progress import capture_output
@@ -748,10 +748,11 @@ class ProviderRouter:
             repair_kind = ("dependencies" if feedback.get("environment_error") else
                            "checks" if any(c.get("exit_code") for c in feedback.get("checks", [])) else "")
             task_title = context["task"].get("title", "") if isinstance(context.get("task"), dict) else ""
-            from . import coverage_rereview
+            from . import coverage_rereview, research_rereview
             prepared = coverage_rereview.frozen_presentation(self.store, run_id, operation, input_identity)
             if prepared is None:
                 prepared = self._prepare_context(stage, context, workspace, run_id, operation, input_identity)
+            research_rereview.verify_presentation(self.store, run_id, operation, prepared)
             context = prepared.payload
             role = _workspace_access.get()
             metadata_correction = bool(role and role[0] == operation and role[1].purpose == "metadata_correction")
@@ -779,64 +780,9 @@ class ProviderRouter:
                 workspace_view_manifest = prepared_tree(workspace)
             read_status = "uncertified"
             # Self-contained input always names the actually mounted public snapshot.
-            context = json.loads(json.dumps(context))
-            explicit_files = set(context.get("context_files", []))
-            referenced = set(explicit_files)
-            released = []
-            raw_responses = raw_responses or {}
-            attached_raw = set()
             artifact_store = ArtifactStore(self.store.root)
-            def attach(value):
-                if isinstance(value, dict):
-                    sha = value.get("hash")
-                    if isinstance(sha, str) and len(sha) == 64 and "kind" in value and "bytes" in value:
-                        raw = value["kind"] == "research_response"
-                        if raw:
-                            value.pop("location", None)
-                            if raw_responses.get(sha) != value:
-                                return
-                        path = artifact_store.root / sha[:2] / sha
-                        value.pop("lease_id", None)
-                        if artifact_store.released(value):
-                            value.pop("location", None)
-                            value["availability"] = "released"
-                            value["reason"] = "Diagnostic body released after its consumers finished; rerun the check if needed"
-                            released.append(dict(value))
-                            return
-                        try:
-                            if not raw or sha not in attached_raw:
-                                artifact_store.bytes(value)
-                        except (OSError, ValueError) as exc:
-                            raise ProviderError("Referenced evidence artifact is unavailable") from exc
-                        if raw:
-                            attached_raw.add(sha)
-                        value["location"] = str(path)
-                        referenced.add(str(path))
-                    for child in list(value.values()):
-                        attach(child)
-                elif isinstance(value, list):
-                    for child in value:
-                        attach(child)
-            attach(context)
-            if attached_raw != raw_responses.keys():
-                raise ProviderError("Frozen research input is missing selected raw response materials")
-            context["context_files"] = sorted(referenced)
-            if released:
-                context["released_diagnostics"] = released
-            def locate(value):
-                if isinstance(value, dict):
-                    if value.get("workspace") == str(original_workspace):
-                        value["workspace"] = str(workspace)
-                    for child in value.values():
-                        locate(child)
-                elif isinstance(value, list):
-                    for child in value:
-                        locate(child)
-            locate(context)
-            prompt_context = present_materials(context, artifact_store, explicit_files=explicit_files)
-            if prompt_context.get("evidence_materials") is not context.get("evidence_materials"):
-                attach(prompt_context["evidence_materials"])
-            context["context_files"] = sorted(referenced)
+            context, prompt_context = render_attachments(
+                context, artifact_store, raw_responses, original_workspace, workspace)
             if metadata_correction:
                 prompt = ("Correct only the metadata for this frozen author request and existing sealed files. "
                     "Return ONLY the supplied metadata schema, never file bodies. Do not edit files, run project commands, "
@@ -926,6 +872,7 @@ class ProviderRouter:
                     review_materials.admit_projection(projected, destination)
                 material["review_inputs"] = review_materials.record()
                 coverage_rereview.verify_prepared(self.store, run_id, operation, aid, workspace, material)
+                research_rereview.verify_materials(self.store, run_id, operation, aid, material)
                 self.store.checkpoint(run_id, "materials/" + presentation_owner, material)
             if access or read_access:
                 readonly_overlays.append((workspace.parent / "public-git", workspace / ".git"))
@@ -1071,6 +1018,7 @@ class ProviderRouter:
                 if shared_launch is not None:
                     verify_review_materials()
                     coverage_rereview.verify_prepared(self.store, run_id, operation, aid, workspace, material)
+                    research_rereview.verify_materials(self.store, run_id, operation, aid, material)
                     process = await ordinary_dispatch.spawn(shared_launch)
                 else:
                     process = await self.sandbox.spawn(argv, workspace, env, [out, *([workspace] if access else [])], reads, overlays,
@@ -1192,6 +1140,7 @@ class ProviderRouter:
                             run_id, result, semantic_context)
                     verify_review_materials()
                     coverage_rereview.verify_prepared(self.store, run_id, operation, aid, workspace, material)
+                    research_rereview.verify_materials(self.store, run_id, operation, aid, material)
                     ordinary_receipt, publication = ordinary_dispatch.publication(
                         self.store, shared_launch, process, transport_identity=input_identity,
                         engine_identity=engine_identity, materials=review_materials)

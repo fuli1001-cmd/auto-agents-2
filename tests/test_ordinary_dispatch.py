@@ -62,7 +62,63 @@ research_lineage = case.startswith("research-lineage")
 mixed_history = case == "research-lineage-mixed"
 revised_method = ("Research now requires a different invented implementation method." if mixed_history
                   else "Any suitable implementation method can satisfy the requirement.")
-if research_lineage and "workspace_authoring" in context and "controller_research_output" in context:
+if case.startswith("research-rereview-") and "workspace_authoring" in context and "controller_research_output" in context:
+    correction = context["controller_authority_scope"]["correction"]
+    generation = int(correction["clauses"][0][-2]) + 1 if correction else 1
+    path, = context["workspace_authoring"]["allowed_paths"]
+    doc = workspace / path
+    doc.parent.mkdir(parents=True, exist_ok=True)
+    doc.write_text(f"The report relies on captured identity version {generation}.")
+    result = DocumentMetadata(summary="Offline research", sources=[SourceEvidence(
+        url=f"https://docs.example.test/spec/{i}", claim=f"Fixture source {i} documents its own bytes",
+        version="fixture-v1") for i in range(5)]).model_dump(mode="json")
+elif case.startswith("research-rereview-") and context.get("review_kind") == "research":
+    basis = context["controller_review_basis"]
+    method = basis["sources"]["candidate"]["text"].strip().splitlines()[-1]
+    assert method.startswith("The report relies on captured identity version ")
+    rows = context["retrieved_sources"]
+    assert len(rows) == 5
+    child = context["input_contract"]["version"] == "context-v9"
+    if child:
+        for i, row in enumerate(rows):
+            assert row["raw_response"]["source_ref"] == f"retrieved_sources[{i}].retrieval.raw"
+            raw = row["raw_response"]["artifact"]
+            path = pathlib.Path(raw["location"])
+            artifact_root = str(path.parent.parent)
+            projected, = [pathlib.Path(argv[j + 1]) for j, arg in enumerate(argv[:-2])
+                          if arg == "--ro-bind" and argv[j + 2] == artifact_root]
+            supplied = (projected / path.relative_to(artifact_root)).read_bytes()
+            if "-mixed-" in case and i == 0:
+                assert supplied == b"Verified fixture reference for source 0.\n" * 420
+            else:
+                capture = 3 if "-mixed-" in case and i == 4 else i
+                assert supplied == RESEARCH_RESPONSE + f"<!-- source {capture} -->".encode()
+            assert len(supplied) == raw["bytes"] and hashlib.sha256(supplied).hexdigest() == raw["hash"]
+        assert not any(argv[j + 2] in (artifact_root, str(workspace))
+                       for j, arg in enumerate(argv[:-2]) if arg == "--bind")
+    else:
+        assert all("raw_response" not in row for row in rows)
+    approved = child and case.endswith("-approve")
+    result = authority_review(context, approved=approved).model_dump(mode="json")
+    if approved:
+        correction = basis["correction"]
+        result["authority"]["amendments"] = [{"source": "previous_contract", "old_quote": old, "new_quote": method,
+            "preserve_ids": correction["preserve_ids"], "reason": "The same captured documents support the requirement"}
+            for old in correction["clauses"]]
+    else:
+        finding, = result["authority"]["findings"]
+        finding.update(kind="source_dispute", owner="provider_research", method_source="candidate", method_quote=method,
+                       observation_refs=["retrieved_sources"])
+        result["findings"][0]["description"] = "Cannot verify captured response byte counts or hashes in the supplied view."
+        for row in result["authority"]["coverage"]:
+            if row["criterion_id"] == finding["criterion_id"]:
+                row["status"] = "unverified"
+    if not child and case.endswith("-extra") and method.endswith("3."):
+        result["findings"].append({**result["findings"][0], "description": "The report also misses a distinct requirement."})
+        result["authority"]["findings"].append({**finding, "finding_index": 1})
+    if child and case.endswith("-invalid"):
+        result.pop("authority")
+elif research_lineage and "workspace_authoring" in context and "controller_research_output" in context:
     correction = context["controller_authority_scope"]["correction"]
     path, = context["workspace_authoring"]["allowed_paths"]
     doc = workspace / path
@@ -225,7 +281,7 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
     substitute = engine.project.parent / "inert-bwrap"
     workflow = case in {"workflow", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
-        ("coverage-rereview-", "research-lineage"))
+        ("coverage-rereview-", "research-lineage", "research-rereview-"))
     script = (
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"

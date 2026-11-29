@@ -30,6 +30,16 @@ def review_candidate(kind, context):
     return context[key] if key else None
 
 
+SOURCE_CORRECTION_EXHAUSTED = (
+    "Repeated source correction has no new relevant evidence; preserve the disputed contract for diagnosis."
+)
+
+
+def source_correction_facts(basis):
+    return digest([basis["source_identity"]["capture"], basis["source_identity"].get("authority/submitted-answers"),
+                   basis.get("correction_facts")])
+
+
 class WorkflowAuthority:
     def invocation_identities(self, stage, context, schema, workspace, config, source, execution, saved):
         """Current identity plus the one explicitly supported authority-reading encoding."""
@@ -559,9 +569,7 @@ class WorkflowAuthority:
         if not review.approved:
             raise ApprovalBoundary("Pending delivery requires resolution of its independently grounded review")
 
-    def route_dispute(self, rid, result, *, publication=None):
-        raw = result.model_dump()
-        raw = raw if "approved" in raw else raw.get("review", {})
+    def source_correction_request(self, rid, raw):
         if raw.get("approved") or not raw.get("authority"):
             return
         proof = self.receipt(rid, raw)
@@ -615,14 +623,23 @@ class WorkflowAuthority:
             request["revision_targets"] = revision_targets
             request["revision_binding"] = proof["basis"]["revision"]["binding"]
         request["id"] = digest(request)
+        return request, basis
+
+    def route_dispute(self, rid, result, *, publication=None):
+        raw = result.model_dump()
+        raw = raw if "approved" in raw else raw.get("review", {})
+        correction = self.source_correction_request(rid, raw)
+        if correction is None:
+            return
+        request, basis = correction
+        owner = request["owner"]
         # Rewording or renewed acceptance cannot create a fresh budget. New
         # submitted inputs or actually executed checks can justify reassessment;
         # this finite identity check does not claim semantic progress detection.
         previous_request = self.store.get(rid, "authority/correction", {})
         if not isinstance(previous_request, dict):
             raise StateConflict("Source correction has a malformed current request")
-        facts = digest([basis["source_identity"]["capture"], basis["source_identity"].get("authority/submitted-answers"),
-                        basis.get("correction_facts")])
+        facts = source_correction_facts(basis)
         continuing = previous_request.get("progress_facts") == facts
         progress = (previous_request.get("lineage", previous_request.get("id"))
                     if continuing else request["id"])
@@ -665,7 +682,7 @@ class WorkflowAuthority:
         if request["id"] not in attempts:
             if owner_attempts >= 2:
                 raise RecoveryPathExhausted({owner: {"evidence": key}},
-                    "Repeated source correction has no new relevant evidence; preserve the disputed contract for diagnosis.")
+                    SOURCE_CORRECTION_EXHAUSTED)
             self.store.checkpoint(rid, key, [*attempts, request["id"]])
         updates = {"authority/correction": request}
         if archived is missing:

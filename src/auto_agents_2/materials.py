@@ -42,6 +42,72 @@ def present_materials(context: dict, artifacts, *, explicit_files: set[str]) -> 
     return rendered
 
 
+def render_attachments(context, artifact_store, raw_responses, original_workspace, workspace):
+    """Render selected public attachments and map them to the mounted view."""
+    context = json.loads(json.dumps(context))
+    explicit_files = set(context.get("context_files", []))
+    referenced = set(explicit_files)
+    released = []
+    raw_responses = raw_responses or {}
+    attached_raw = set()
+
+    def attach(value):
+        if isinstance(value, dict):
+            sha = value.get("hash")
+            if isinstance(sha, str) and len(sha) == 64 and "kind" in value and "bytes" in value:
+                raw = value["kind"] == "research_response"
+                if raw:
+                    value.pop("location", None)
+                    if raw_responses.get(sha) != value:
+                        return
+                path = artifact_store.root / sha[:2] / sha
+                value.pop("lease_id", None)
+                if artifact_store.released(value):
+                    value.pop("location", None)
+                    value["availability"] = "released"
+                    value["reason"] = "Diagnostic body released after its consumers finished; rerun the check if needed"
+                    released.append(dict(value))
+                    return
+                try:
+                    if not raw or sha not in attached_raw:
+                        artifact_store.bytes(value)
+                except (OSError, ValueError) as exc:
+                    raise ProviderError("Referenced evidence artifact is unavailable") from exc
+                if raw:
+                    attached_raw.add(sha)
+                value["location"] = str(path)
+                referenced.add(str(path))
+            for child in list(value.values()):
+                attach(child)
+        elif isinstance(value, list):
+            for child in value:
+                attach(child)
+
+    attach(context)
+    if attached_raw != raw_responses.keys():
+        raise ProviderError("Frozen research input is missing selected raw response materials")
+    context["context_files"] = sorted(referenced)
+    if released:
+        context["released_diagnostics"] = released
+
+    def locate(value):
+        if isinstance(value, dict):
+            if value.get("workspace") == str(original_workspace):
+                value["workspace"] = str(workspace)
+            for child in value.values():
+                locate(child)
+        elif isinstance(value, list):
+            for child in value:
+                locate(child)
+
+    locate(context)
+    prompt_context = present_materials(context, artifact_store, explicit_files=explicit_files)
+    if prompt_context.get("evidence_materials") is not context.get("evidence_materials"):
+        attach(prompt_context["evidence_materials"])
+    context["context_files"] = sorted(referenced)
+    return context, prompt_context
+
+
 def prepare_prompt(prompt: str, file: Path, max_characters: int | None) -> PromptDelivery:
     """Respect a native input boundary without truncating the controller request."""
     if max_characters is None or len(prompt) <= max_characters:

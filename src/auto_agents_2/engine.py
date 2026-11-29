@@ -200,7 +200,7 @@ class WorkflowEngine:
 
     async def start(self, source: str | None = None, provider: str | None = None, run_id: str | None = None, *,
                     allow_resume: bool = True, requirements_text: str | None = None, stop_after: str | None = None):
-        from . import coverage_rereview
+        from . import coverage_rereview, research_rereview
 
         if stop_after not in {None, "provider_research"}:
             raise AA2Error("This invocation can stop only after provider_research")
@@ -229,6 +229,9 @@ class WorkflowEngine:
                 if requested and requested["status"] in {"SUCCEEDED", "CANCELLED"}:
                     return requested
                 if requested:
+                    rereview = await research_rereview.startup(self, requested, provider=provider, allow_resume=allow_resume)
+                    if rereview is not None:
+                        return rereview
                     try:
                         coverage_recovery = coverage_rereview.startup(self, requested["id"], provider=provider)
                     except coverage_rereview.Paused as exc:
@@ -1671,10 +1674,11 @@ class WorkflowEngine:
     def _record_invocation(self,rid,key,stage,context,schema,result,workspace,source_before,identity,
                            invocation_config,execution,workspace_access,logical_operation,logical_context,logical_key):
         from .coverage_rereview import normalization
+        from .research_rereview import normalization as research_normalization
 
         invocation_key = "invocation/" + key
         writing = workspace_access is not None and workspace_access.mode == "candidate_write"
-        publication = normalization(self, rid, key, result)
+        publication = normalization(self, rid, key, result) or research_normalization(self, rid, key, result)
         artifact = self.artifacts.put(result.model_dump(mode="json"), stage)
         if publication is None:
             self.authority.record(rid, result, context, logical_operation or key)
@@ -1711,6 +1715,7 @@ class WorkflowEngine:
             updates["invocation/" + logical_operation] = {**record, "recovered_from": key,
                 "identity": invocation_identity(stage, logical_context, schema, workspace,
                                                 invocation_config, source_before, execution)}
+        if publication is not None or len(updates) > 1:
             self.store.checkpoints(rid, updates, **({"publication": publication} if publication is not None else {}))
         else:
             self.store.checkpoint(rid, invocation_key, record)
@@ -3841,20 +3846,30 @@ class WorkflowEngine:
                 raise StateConflict("Research authority changed during acquisition")
             retrieved = pending["retrieved"]
             review = await self._review_research(rid, work, document.model_dump(), retrieved, candidate=ref)
-            candidates.verify_seal(ref, ref.seal)
-            stage_data = {**document.model_dump(), "verified_sources": [{k: v for k, v in row.items() if k != "excerpt"}
-                                                                      for row in retrieved]}
-            updates = {"provider_research": stage_data, **PlanReviewRecovery(self).accept_research(rid, stage_data, review),
-                       **recovery.acceptance(rid, document.model_dump(), review, retrieved)}
-            if not candidates.record(ref).get("acceptance"):
+            return self._accept_candidate_research(rid, integration, pending, ref, document.model_dump(), review, sources)
+
+    def _accept_candidate_research(self, rid, integration, pending, ref, document, review, sources, *, rereview=None):
+        candidates = self.authoring.candidates
+        retrieved = pending["retrieved"]
+        candidates.verify_seal(ref, ref.seal)
+        stage_data = {**document, "verified_sources": [{k: v for k, v in row.items() if k != "excerpt"}
+                                                       for row in retrieved]}
+        updates = {"provider_research": stage_data, **PlanReviewRecovery(self).accept_research(rid, stage_data, review),
+                   **ResearchAcquisitionRecovery(self).acceptance(rid, document, review, retrieved)}
+        if rereview is not None:
+            rereview.verify_acceptance(stage_data, review)
+        data = candidates.record(ref)
+        if not data.get("acceptance"):
+            if rereview is None or not data.get("gates", {}).get("research_review"):
                 candidates.retain_gate(ref, "research_review", [self.artifacts.put(review.model_dump(), "review"),
                     self.artifacts.put(retrieved, "research_retrieval_set")], passed=True)
-                candidates.accept(ref, stage_data)
-            commit = self.workspaces.accept_candidate(candidates, ref, candidates.record(ref)["acceptance"], "aa2: accepted research")
-            self.workspaces.handoff_candidate(candidates, ref, integration)
-            updates[key] = {**pending, "commit": commit, "review": review.model_dump(), "integrated": True}
-            self.store.publish_candidate_stage(rid, "provider_research", pending, candidates.record(ref), sources, updates)
-            return stage_data
+            candidates.accept(ref, stage_data)
+        commit = self.workspaces.accept_candidate(candidates, ref, candidates.record(ref)["acceptance"], "aa2: accepted research")
+        self.workspaces.handoff_candidate(candidates, ref, integration)
+        updates["candidate/provider_research"] = {**pending, "commit": commit, "review": review.model_dump(), "integrated": True}
+        self.store.publish_candidate_stage(rid, "provider_research", pending, candidates.record(ref), sources, updates,
+                                           **({"publication": rereview.finish} if rereview is not None else {}))
+        return stage_data
 
     def _design_review_context(self, ref, document, context):
         return {**context, "review_kind": "design", "design": document.model_dump(),
@@ -5841,8 +5856,7 @@ class WorkflowEngine:
             options["excluded_hosts"] = excluded
         return ResearchService(self.artifacts, **options)
 
-    async def _review_research(self, rid, work, document, retrieved, *, candidate=None):
-        from .candidate_workspace import WorkspaceAccess
+    def _research_review_request(self, rid, document, retrieved, candidate):
         from .codex_project_scope import active as first_codex_project
         from .research_review_operation import LEGACY, candidate_operation
 
@@ -5853,15 +5867,19 @@ class WorkflowEngine:
         if operation == LEGACY and candidate is not None and not first_codex_project(self.store, rid):
             operation = candidate_operation(lambda key: self.store.get(rid, key), candidate,
                                             self.store.run(rid)["data"].get("replans", 0))
-        review = await self._invoke("review", {"review_kind": "research", "research": document,
-            "retrieved_sources": retrieved,
-            **({RESEARCH_ACQUISITION_CONTEXT: acquisition} if acquisition else {})}, ReviewResult,
-                                    work, rid, operation, fresh=True,
+        return operation, {"review_kind": "research", "research": document, "retrieved_sources": retrieved,
+                           **({RESEARCH_ACQUISITION_CONTEXT: acquisition} if acquisition else {})}
+
+    async def _review_research(self, rid, work, document, retrieved, *, candidate=None):
+        from .candidate_workspace import WorkspaceAccess
+
+        operation, request = self._research_review_request(rid, document, retrieved, candidate)
+        review = await self._invoke("review", request, ReviewResult, work, rid, operation, fresh=True,
                                     **({"interactive_retry": False, "workspace_access": WorkspaceAccess(mode="read_only",
                                         purpose="research_review", candidate=candidate, input_seal=candidate.seal)}
                                        if candidate else {}))
         if not review.approved:
-            recovery.reject_review(rid, document, retrieved, review)
+            ResearchAcquisitionRecovery(self).reject_review(rid, document, retrieved, review)
             raise Replan("provider_research", review.summary)
         return review
 

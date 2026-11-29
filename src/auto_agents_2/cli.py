@@ -503,6 +503,42 @@ def authorize_coverage_rereview(
         fail(exc)
 
 
+@app.command("plan-research-rereview")
+def plan_research_rereview(
+    run_id: Annotated[str, typer.Option("--run")],
+    reason: Annotated[str, typer.Option("--reason", help="Attest that the quoted finding is solely a raw-response delivery gap.")],
+    project: Project = Path("."),
+    required_raw_sha256: Annotated[list[str] | None, typer.Option("--required-raw-sha256",
+        help="Require this exact response hash to be missing from the original delivery. Repeat for each hash.")] = None,
+):
+    """Quote one read-only review of the current sealed research."""
+    from .research_rereview import prepare
+
+    try:
+        console.print_json(data=prepare(project.resolve(), run_id, reason, required_raw_sha256=required_raw_sha256))
+    except AA2Error as exc:
+        fail(exc)
+
+
+@app.command("authorize-research-rereview")
+def authorize_research_rereview(
+    run_id: Annotated[str, typer.Option("--run")],
+    reason: Annotated[str, typer.Option("--reason")],
+    expected_sha256: Annotated[str, typer.Option("--expected-sha256")],
+    project: Project = Path("."),
+    required_raw_sha256: Annotated[list[str] | None, typer.Option("--required-raw-sha256",
+        help="Repeat the required response hashes from the quote.")] = None,
+):
+    """Authorize the exact research review quote for explicit resume."""
+    from .research_rereview import authorize
+
+    try:
+        console.print_json(data=authorize(project.resolve(), run_id, reason, expected_sha256,
+                                          required_raw_sha256=required_raw_sha256))
+    except AA2Error as exc:
+        fail(exc)
+
+
 @app.command("recover-frontend")
 def recover_frontend(
     run_id: Annotated[str, typer.Option("--run")],

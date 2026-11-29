@@ -430,6 +430,114 @@ def _require_spent(authorization, receipt):
     return controller
 
 
+def superseded_reservation(artifacts, run, get, cleanups, key, claim):
+    """Classify a retained rejected claim using its completed coverage re-review."""
+    from .clarify_anchor_recovery import _native_refusal
+
+    operation = claim.get("operation")
+    if claim.get("stage") != STAGE or not isinstance(operation, str):
+        return False
+    match = re.fullmatch(r"(coverage-review/(?:0|[1-9][0-9]*))(/response-retry/1)?", operation)
+    if not match:
+        return False
+    parent, retry = match.groups()
+    slot, child = PREFIX + parent, parent + "/operator-rereview/1"
+    authorization = get(slot + "/authorized") or {}
+    plan = authorization.get("plan") or {}
+    spent = get(slot + "/spent") or {}
+    controller = spent.get("controller") or {}
+    if (authorization.get("status") != "authorized" or authorization.get("plan_sha256") != digest(plan)
+            or (plan.get("version"), plan.get("run"), plan.get("operation"), plan.get("child")) != (1, run, parent, child)
+            or not controller.get("epoch") or spent != _spent(authorization, controller) or get(slot + "/rejected")):
+        return False
+
+    provider, kind, selection = (plan["provider"][name] for name in ("provider", "kind", "fingerprint"))
+    attempt, attempts = claim.get("attempt"), plan.get("attempts", [])
+    expected_claim = {"version": 1, "kind": "ordinary_shared_provider", "status": "reserved", "pending": True,
+                      "role": "read_only", "run": run, "provider": provider}
+    if (key != "infra/" + operation + "/" + provider or not attempt or len(attempts) != 2
+            or attempts[0] == attempts[1] or attempt != attempts[1 if retry else 0]
+            or any(claim.get(field) != value for field, value in expected_claim.items())):
+        return False
+
+    cleanup = cleanups.get(attempt) or {}
+    failure_key = "provider-failure/" + attempt
+    failure_ref = get(failure_key) or {}
+    bound = {key: claim, "provider-cleanup/" + attempt: cleanup, failure_key: failure_ref}
+    if (not cleanup or failure_ref.get("kind") != "provider_failure"
+            or any(plan["history"].get(name) != digest(value) for name, value in bound.items())
+            or (cleanup["operation"], cleanup["stage"], cleanup["provider"], cleanup["config_hash"], cleanup["outcome"])
+            != (operation, STAGE, provider, selection, "error") or cleanup["supervisor"] != claim.get("process_record")):
+        return False
+    failure = artifacts.json(failure_ref)
+    expected_failure = {"version": 1, "authority": "provider_failure_observation", "run_id": run, "attempt": attempt,
+                        "stage": STAGE, "operation": operation, "provider": provider, "kind": kind,
+                        "input_identity": cleanup["input_identity"], "phase": "structured_response",
+                        "category": "controller_rejected", "returncode": 0, "terminal_count": 1,
+                        "terminal_failure_count": 0, "projection_complete": True, "result_seen": True,
+                        "decoder_finished": True}
+    if any(failure.get(field) != value for field, value in expected_failure.items()) or _native_refusal(failure):
+        return False
+    return _approved_completion(artifacts, get, cleanups, authorization, spent)
+
+
+def _approved_completion(artifacts, get, cleanups, authorization, spent):
+    from .providers import ORDINARY_EXECUTION_PROTOCOL
+    from .review_authority import valid_basis
+
+    plan = authorization["plan"]
+    run, parent, child = plan["run"], plan["operation"], plan["child"]
+    provider, kind, selection = (plan["provider"][name] for name in ("provider", "kind", "fingerprint"))
+    retry = parent + "/response-retry/1"
+    saved = get("invocation/" + child) or {}
+    body, receipt = saved.get("result") or {}, saved.get("provider_receipt") or {}
+    review_hash = digest(body)
+    if (body.get("approved") is not True or get(PREFIX + parent + "/finished") != {
+            **spent, "disposition": "approved", "review_hash": review_hash}
+            or get("provider-result/" + parent) is not None or get("provider-result/" + retry) is not None
+            or get("invocation/" + retry) is not None
+            or get("invocation/" + parent) != {**saved, "recovered_from": child}
+            or "ordinary_transport" in saved or saved.get("recovered_from")
+            or saved.get("execution_protocol") != ORDINARY_EXECUTION_PROTOCOL or saved.get("execution_provider") != provider
+            or saved.get("candidate_seal") != plan["seal"] or receipt.get("version") != 1):
+        return False
+
+    published = get("provider-result/" + child) or {}
+    transport = receipt.get("ordinary_transport") or {}
+    physical = receipt.get("attempt")
+    claim = get("infra/" + child + "/" + provider) or {}
+    cleanup = cleanups.get(physical) or {}
+    artifact = saved.get("artifact")
+    expected_transport = {"version": 1, "kind": kind, "selection": selection, "request": plan["request"],
+                          "schema": plan["schema"], "source_seal": digest(plan["seal"]),
+                          "logical_attempt": digest([authorization["plan_sha256"], child, plan["seal"]]),
+                          "engine_identity": saved.get("identity"), "access": saved.get("workspace_access"),
+                          "owner": claim.get("owner")}
+    expected_claim = {"version": 1, "kind": "ordinary_shared_provider", "status": "completed", "pending": False,
+                      "role": "read_only", "run": run, "stage": STAGE, "operation": child, "provider": provider,
+                      "attempt": physical, "controller": spent["controller"], "logical_attempt": transport.get("logical_attempt"),
+                      "process_record": receipt.get("cleanup_record")}
+    if (not physical or physical in plan["attempts"] or kind not in {"codex", "antigravity"}
+            or transport != expected_transport or not all(transport.values())
+            or any(claim.get(field) != value for field, value in expected_claim.items())
+            or published.get("ordinary_transport") != transport or published.get("attempt") != physical
+            or artifact != receipt.get("artifact") or artifact != published.get("artifact")
+            or not cleanup or (cleanup["operation"], cleanup["stage"], cleanup["provider"], cleanup["config_hash"],
+                               cleanup["outcome"], cleanup["supervisor"], cleanup["input_identity"])
+            != (child, STAGE, provider, selection, "success", receipt.get("cleanup_record"), receipt.get("identity"))
+            or not artifact or artifacts.json(artifact) != body):
+        return False
+
+    review_key = "authority/reviews/" + review_hash
+    proof = get(review_key) or {}
+    basis, document = proof.get("basis") or {}, get("clarify")
+    return (bool(document) and proof == {"version": 1, "basis": basis, "review": body, "review_hash": review_hash,
+                                        "operation": parent, "owned_candidate": document}
+            and basis.get("scope") == STAGE and basis.get("hash") == plan["basis"] and valid_basis(basis)
+            and get("authority/accepted/clarify") == {"version": 1, "artifact_hash": digest(document),
+                                                     "review_hash": review_hash, "review_key": review_key})
+
+
 def _check_plan(engine, db, run, authorization):
     plan, review, rows = _plan(engine, db, run, authorization["plan"]["operator_attestation"],
                                startup=True, authorized=authorization)

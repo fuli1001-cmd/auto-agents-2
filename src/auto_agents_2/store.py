@@ -139,13 +139,14 @@ class Store:
             self._event(db, rid, "recovery.dispatched", {"pending_issues_retained": True})
 
     def _put(self, db, rid, key, value, *, frontend_recovery=False, clarify_anchor_recovery=False,
-             coverage_rereview=False):
+             coverage_rereview=False, research_rereview=False):
         from .state_codec import _transaction
         _transaction(db, write=True)
-        if key.startswith("coverage-rereview/"):
-            from .faults import StateConflict
-            if not coverage_rereview or key in self.checkpoint_keys_db(db, rid, prefix=key):
-                raise StateConflict("Coverage re-review records require their owning transaction and are immutable")
+        for scope, owned in (("coverage", coverage_rereview), ("research", research_rereview)):
+            if key.startswith(scope + "-rereview/") and (
+                    not owned or key in self.checkpoint_keys_db(db, rid, prefix=key)):
+                from .faults import StateConflict
+                raise StateConflict(scope.capitalize() + " re-review records require their owning transaction and are immutable")
         if key.startswith("clarify-anchor-recovery/"):
             from .faults import StateConflict
             if not clarify_anchor_recovery or key in self.checkpoint_keys_db(db, rid, prefix=key):
@@ -560,12 +561,15 @@ class Store:
     def update(self, rid: str, *, status=None, stage=None, **data):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
-            body = json.loads(row["data"])
-            body.update(data)
-            db.execute("UPDATE runs SET status=?,stage=?,updated=?,data=? WHERE id=?",
-                       (status or row["status"], stage or row["stage"], now(), json.dumps(body), rid))
-            self._event(db, rid, "run.updated", {"status": status, "stage": stage, **data})
+            self._update_run(db, rid, status=status, stage=stage, **data)
+
+    def _update_run(self, db, rid, *, status=None, stage=None, **data):
+        row = db.execute("SELECT * FROM runs WHERE id=?", (rid,)).fetchone()
+        body = json.loads(row["data"])
+        body.update(data)
+        db.execute("UPDATE runs SET status=?,stage=?,updated=?,data=? WHERE id=?",
+                   (status or row["status"], stage or row["stage"], now(), json.dumps(body), rid))
+        self._event(db, rid, "run.updated", {"status": status, "stage": stage, **data})
 
     def record_fault(self, rid, record, *, pause=False):
         """Save the classification and retire generic legacy prompts atomically."""
@@ -1226,8 +1230,10 @@ class Store:
 
         if any(key == RESERVATIONS.rstrip("/") or key.startswith(RESERVATIONS) for key in keys):
             raise StateConflict("Frontend preparation recovery records are immutable")
-        if any(key == "coverage-rereview" or key.startswith("coverage-rereview/") for key in keys):
-            raise StateConflict("Coverage re-review records are immutable")
+        for scope in ("coverage", "research"):
+            namespace = scope + "-rereview"
+            if any(key == namespace or key.startswith(namespace + "/") for key in keys):
+                raise StateConflict(scope.capitalize() + " re-review records are immutable")
         with self.connect() as db:
             for key in keys:
                 delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, key, len(key) + 1, key + '/'))

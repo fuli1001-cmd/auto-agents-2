@@ -485,8 +485,13 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             producer, attempt = _prototype_review_owner(router, get, rows, context, schema,
                                                          operation, access, data, request_hash)
         elif not task_action:
-            producer, attempt = _phase_owner(router, get, rows, stage, context, schema, workspace, run, operation,
+            from .research_rereview import ticket_parent
+
+            parent, child_attempt = ticket_parent(router, db, get, rows, run, stage, operation, request_hash, access)
+            producer, attempt = _phase_owner(router, get, rows, stage, context, schema, workspace, run, parent,
                                              access, data)
+            if child_attempt is not None:
+                attempt = child_attempt
         occupied = ["infra/" + operation + "/" + selected["provider"], "invocation/" + operation,
                     "provider-result/" + operation]
         if access.mode == "candidate_write":

@@ -714,8 +714,7 @@ class _Selection:
                     or ref["kind"] in {"source_snapshot", "source_diff", "source_proposal"} or self.artifacts.released(ref)):
                 continue
             visited.add((sha, source))
-            with self.artifacts.store.connect() as db:
-                edges = {r[0] for r in db.execute("SELECT child FROM artifact_edges WHERE parent=?", (sha,))}
+            edges = self.artifacts.dependency_hashes(sha)
             if not edges:
                 continue
             raw = self.artifacts.bytes(ref)
