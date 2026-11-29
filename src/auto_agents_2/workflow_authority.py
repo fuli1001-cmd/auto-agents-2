@@ -245,14 +245,14 @@ class WorkflowAuthority:
                 "review_key": key, "artifact_hash": digest(document)}}
         return updates
 
-    def commit(self, rid, owner, document, review, updates, work):
+    def commit(self, rid, owner, document, review, updates, work, *, publication=None):
         """Accept rebuilt sources and their preservation receipt in one CAS."""
         from .contract_reentry import ACTIVE
         from .workspace import tree_hash
         proof = self.receipt(rid, review.model_dump())
         if self.store.get(rid, ACTIVE) and proof["basis"]["source_hash"] != tree_hash(work):
             raise StateConflict("Contract rebuild source changed after independent review")
-        self.store.accept_contract(rid, owner, document, review.model_dump(), updates)
+        self.store.accept_contract(rid, owner, document, review.model_dump(), updates, publication=publication)
 
     def accepted(self, rid, owner, document):
         accepted = self.store.get(rid, "authority/accepted/" + owner, {})

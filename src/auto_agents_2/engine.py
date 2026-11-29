@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shlex
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -232,6 +233,8 @@ class WorkflowEngine:
                         coverage_recovery = coverage_rereview.startup(self, requested["id"], provider=provider)
                     except coverage_rereview.Paused as exc:
                         return self._pause_coverage_rereview(requested["id"], exc)
+                    if coverage_recovery is coverage_rereview.RECONCILED:
+                        return requested
             startup_config.require_current_provider_settings()
             if isinstance(self.agent, ProviderRouter):
                 if not new_iteration and requested is None:
@@ -1581,7 +1584,8 @@ class WorkflowEngine:
                                        invocation_config,execution,workspace_access,logical_operation,logical_context,
                                        logical_key if logical else None)
 
-    def _retained_ordinary_completion(self, stage, context, schema, workspace, rid, key, access, source, saved):
+    def _retained_ordinary_completion(self, stage, context, schema, workspace, rid, key, access, source, saved, *,
+                                      require_retired_cleanup=False):
         """Recover a committed ordinary result without looking up today's native runtime."""
         from .models import strict_schema
         from .provider_cleanup import require as require_cleanup
@@ -1656,7 +1660,12 @@ class WorkflowEngine:
                 result = schema.model_validate(response)
             except (KeyError, TypeError, ValueError, OSError) as exc:
                 raise StateConflict("Retained ordinary provider completion artifact or schema changed") from exc
-        self.sandbox.confirm_record(supervisor)
+        if require_retired_cleanup:
+            # Normalization confirms and retires this process record before publication.
+            if os.path.lexists(supervisor):
+                raise StateConflict("Normalized ordinary completion still has a managed process record")
+        else:
+            self.sandbox.confirm_record(supervisor)
         return cfg, execution, identity, result, raw
 
     def _record_invocation(self,rid,key,stage,context,schema,result,workspace,source_before,identity,
@@ -3633,16 +3642,17 @@ class WorkflowEngine:
             raise StateConflict("Clarification publication does not match its reviewed metadata")
         ref = CandidateRef.model_validate(pending["candidate"])
         data = self.authoring.candidates.record(ref)
+        authorization = coverage_rereview.active_for_intake(self.store, rid, pending)
+        publication = coverage_rereview.finish(self, rid, pending, review, authorization, "approved") if authorization else None
+        options = {"publication": publication} if publication is not None else {}
         if rebuilding:
             with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
-                self.authority.commit(rid, "clarify", result.model_dump(), review, updates, Path(ref.source))
+                self.authority.commit(rid, "clarify", result.model_dump(), review, updates, Path(ref.source), **options)
         else:
-            authorization = coverage_rereview.active_for_intake(self.store, rid, pending)
-            publication = coverage_rereview.finish(self, rid, pending, review, authorization, "approved") if authorization else None
             self.store.publish_candidate_stage(rid, "clarify", pending, data, pending["authority_sources"], updates,
-                **({"publication": publication} if publication is not None else {}))
-            if authorization:
-                raise coverage_rereview.Paused("The coverage re-review passed the clarification gate. The accepted intake is retained.")
+                **options)
+        if authorization:
+            raise coverage_rereview.Paused("The coverage re-review passed the clarification gate. The accepted intake is retained.")
 
     def _intake_checks(self, rid, commands):
         pending = self.store.get(rid, "candidate/clarify", {})

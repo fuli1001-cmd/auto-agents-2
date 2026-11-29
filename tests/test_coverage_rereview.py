@@ -6,16 +6,21 @@ from pathlib import Path
 from threading import Barrier
 
 import pytest
+from authority_review_fixtures import authority_review
+from test_contract_reentry import rollback
 from test_ordinary_dispatch import fixture_runtime
 from typer.testing import CliRunner
 
-from auto_agents_2 import cli
+from auto_agents_2 import cli, coverage_rereview
 from auto_agents_2.config import ConfigStore
+from auto_agents_2.contract_reentry import ACTIVE, state
 from auto_agents_2.coverage_rereview import PREFIX
 from auto_agents_2.engine import WorkflowEngine
 from auto_agents_2.errors import RecoveryPathExhausted
-from auto_agents_2.ordinary_managed_launch import OrdinaryManagedLaunch
-from auto_agents_2.util import digest
+from auto_agents_2.models import IntakeResult, ReviewResult
+from auto_agents_2.ordinary_managed_launch import OrdinaryManagedLaunch, controller_lock
+from auto_agents_2.requirements import capture
+from auto_agents_2.util import digest, file_lock
 from auto_agents_2.workspace import WorkspaceManager, git
 
 PARENT = "coverage-review/0"
@@ -26,7 +31,7 @@ REASON = "Synthetic operator observation of two startup failures and the fixed r
 
 @pytest.fixture
 def workflow(tmp_path, monkeypatch):
-    async def create(case):
+    async def create(case, *, rebuilding=False):
         project = tmp_path / "synthetic-project"
         project.mkdir()
         (project / "README.md").write_text("Original synthetic material.\n")
@@ -57,7 +62,27 @@ def workflow(tmp_path, monkeypatch):
         for name in ("_legacy_effective", "_ensure_material_read", "_session_overlay"):
             monkeypatch.setattr(engine.agent, name, unexpected)
         monkeypatch.setattr(cli, "WorkflowEngine", lambda *args, **kwargs: engine)
-        session = await engine.start(requirements_text="Preserve the fixture README.", provider="codex")
+        with monkeypatch.context() as patch:
+            if rebuilding:
+                execute = engine._execute
+
+                async def start_after_rollback(rid, **options):
+                    store = engine.store
+                    store.checkpoint(rid, "capture", await capture(store.run(rid)["data"]["source"], engine.artifacts))
+                    previous = IntakeResult(summary="Previously accepted fixture requirements", document="Original specification",
+                        requirements=[{"id": "R1", "description": "Preserve the committed README",
+                                       "acceptance": ["The fixture README remains present"]}], ui_changes=False).model_dump()
+                    context, _ = engine.authority.prepare(rid, "coverage_review", {"assessment": previous},
+                                                          ReviewResult, project, "fixture-prior-coverage")
+                    review = authority_review(context)
+                    engine.authority.record(rid, review, context, "fixture-prior-coverage")
+                    store.checkpoints(rid, {"clarify": previous, **engine.authority.acceptance(rid, "clarify", previous, review)})
+                    rollback(engine, rid, "clarify")
+                    assert store.get(rid, ACTIVE)["head"] is None
+                    return await execute(rid, **options)
+
+                patch.setattr(engine, "_execute", start_after_rollback)
+            session = await engine.start(requirements_text="Preserve the fixture README.", provider="codex")
         assert session["status"] == "PAUSED" and session["data"]["last_error"] == RecoveryPathExhausted.code
         run = session["id"]
         store = engine.store
@@ -114,6 +139,144 @@ def history(engine, run, old, count):
     with engine.store.connect() as db:
         rows = engine.store.checkpoint_keys_db(db, run, prefix="infra/")
     assert len(rows) <= 5
+
+
+def checkpoints(store, run):
+    with store.connect() as db:
+        return dict(store.checkpoint_rows_db(db, run, prefix=""))
+
+
+def accepted_rebuild(store, run):
+    pending = store.get(run, "candidate/clarify")
+    assert pending["phase"] == "accepted"
+    accepted = store.get(run, "authority/accepted/clarify")
+    head = state(lambda key: store.get(run, key))["receipts"][-1]
+    assert head["key"] == store.get(run, ACTIVE)["head"] and head["owner"] == "clarify"
+    assert head["document"] == pending["metadata"] == store.get(run, "clarify")
+    assert head["review_key"] == accepted["review_key"]
+    assert head["review_hash"] == accepted["review_hash"] == digest(pending["review"])
+    return {**store.get(run, SLOT + "/spent"), "disposition": "approved", "review_hash": head["review_hash"]}
+
+
+async def test_rebuilding_acceptance_finishes_atomically(workflow, monkeypatch):
+    engine, run, old = await workflow("approval", rebuilding=True)
+    store = engine.store
+    await authorize(engine, run)
+    event = store._event
+
+    def fail_after_acceptance_writes(db, rid, kind, data):
+        if kind == "contract.accepted":
+            assert store.checkpoint_get_db(db, rid, SLOT + "/finished")["disposition"] == "approved"
+            assert store.checkpoint_get_db(db, rid, "clarify") is not None
+            raise asyncio.CancelledError
+        return event(db, rid, kind, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_event", fail_after_acceptance_writes)
+        await command(engine, run, "resume")
+    assert store.get(run, "clarify") is None and store.get(run, SLOT + "/finished") is None
+    assert store.get(run, ACTIVE)["head"] is None
+    assert not store.has_event(run, "coverage_rereview.finished")
+
+    await command(engine, run, "resume")
+    assert store.get(run, SLOT + "/finished") == accepted_rebuild(store, run)
+    assert store.get(run, "candidate/provider_research") is None
+    assert "accepted intake is retained" in store.run(run)["data"]["pause_reason"]
+    history(engine, run, old, 3)
+
+
+@pytest.mark.parametrize("case", ["integrated", "completed-correction", "unfinished-correction", "committed", "cleanup", "alias", "authority", "head",
+                                  "commit", "cancel", "permit", "config-lock", "controller-lock"])
+async def test_reconciles_legacy_rebuilt_acceptance_without_dispatch(workflow, monkeypatch, case):
+    engine, run, old = await workflow("approval", rebuilding=True)
+    store = engine.store
+    accept, plan = store.accept_contract, coverage_rereview._plan
+
+    def legacy_plan(*args, **kwargs):
+        quote, review, rows = plan(*args, **kwargs)
+        return {**quote, "controller": digest("synthetic pre-fix controller")}, review, rows
+
+    def legacy_accept(rid, owner, document, review, updates, *, publication=None):
+        assert publication is not None
+        accept(rid, owner, document, review, updates)
+
+    # Preserve the genuine workflow up to contract acceptance. Only the legacy
+    # branch's omission of the finish callback and intake pause is reproduced.
+    publish = engine._publish_intake
+
+    def legacy_publish(*args, **kwargs):
+        try:
+            publish(*args, **kwargs)
+        except coverage_rereview.Paused as exc:
+            assert "accepted intake is retained" in str(exc)
+            if case == "committed":
+                raise
+
+    with monkeypatch.context() as patch:
+        patch.setattr(coverage_rereview, "_plan", legacy_plan)
+        await authorize(engine, run)
+        patch.setattr(store, "accept_contract", legacy_accept)
+        patch.setattr(engine, "_publish_intake", legacy_publish)
+        await command(engine, run, "resume")
+    expected = accepted_rebuild(store, run)
+    assert store.get(run, SLOT + "/finished") is None
+    assert store.run(run)["stage"] == "coverage_review"
+    pending = store.get(run, "candidate/clarify")
+    candidate = store.get(run, "workspace-candidate/" + pending["candidate"]["id"])
+    if case == "committed":
+        assert candidate["status"] == "COMMITTED"
+    else:
+        assert candidate["status"] == "INTEGRATED"
+        assert "Another invocation cannot run" in store.run(run)["data"]["pause_reason"]
+        assert store.get(run, "candidate/provider_research")["spec"]["stage"] == "provider_research"
+    history(engine, run, old, 3)
+
+    child = store.get(run, "invocation/" + CHILD)
+    if case == "cleanup":
+        store.checkpoint(run, "provider-cleanup/" + child["provider_receipt"]["attempt"], None)
+    elif case == "alias":
+        store.checkpoint(run, "invocation/" + PARENT, None)
+    elif case == "authority":
+        store.checkpoint(run, "authority/accepted/clarify", None)
+    elif case == "head":
+        store.checkpoint(run, ACTIVE, {**store.get(run, ACTIVE), "head": None})
+    elif case == "commit":
+        store.checkpoint(run, "candidate/clarify", {**pending, "commit": pending["base"]})
+    elif case == "cancel":
+        store.checkpoint(run, "control/cancel", True)
+    elif case == "permit":
+        store.checkpoint(run, "recovery/permits/synthetic-competitor", {"phase": "started"})
+
+    if case in {"completed-correction", "unfinished-correction"}:
+        correction = {"owner": "clarify"}
+        if case == "completed-correction":
+            correction["completed"] = {"review_key": "historical review", "artifact_hash": digest("former intake")}
+        store.checkpoint(run, "authority/correction", correction)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Accepted reconciliation entered quote replay or workflow execution")
+
+    monkeypatch.setattr(coverage_rereview, "_check_plan", forbidden)
+    monkeypatch.setattr(engine, "_execute", forbidden)
+    monkeypatch.setattr(engine.sandbox, "confirm_record", forbidden)
+    before, before_run, events = checkpoints(store, run), store.run(run), store.events(run)
+    repaired = case in {"committed", "integrated", "completed-correction"}
+    if case == "config-lock":
+        with file_lock(store.root / "config.lock"):
+            await command(engine, run, "resume", "--stop-after", "provider_research", success=False)
+    elif case == "controller-lock":
+        with controller_lock(store.root):
+            await command(engine, run, "resume", "--stop-after", "provider_research", success=False)
+    else:
+        await command(engine, run, "resume", success=repaired)
+    if repaired:
+        assert checkpoints(store, run) == {**before, SLOT + "/finished": expected}
+        assert [(row["kind"], row["data"]) for row in store.events(run, events[-1]["seq"])] == [
+            ("coverage_rereview.finished", {"key": SLOT + "/finished"})]
+    else:
+        assert checkpoints(store, run) == before and store.events(run) == events
+    assert store.run(run) == before_run
+    history(engine, run, old, 3)
 
 
 @pytest.mark.parametrize("case", ["approval", "negative", "dispute", "invalid", "checks"])

@@ -25,6 +25,7 @@ PREFIX = "coverage-rereview/"
 STAGE = "coverage_review"
 EXHAUSTION = "recovery/path-exhausted"
 INTAKE = "candidate/clarify"
+RECONCILED = object()
 _SCOPE = ContextVar("coverage_rereview_dispatch", default=None)
 _CONTROLLER = ContextVar("coverage_rereview_controller", default=None)
 _INVALID = {"status": "invalid_structured_response"}
@@ -240,14 +241,16 @@ def _check_sources(review, get, pending):
     return commands, environment, batch, {key: digest(get(key)) for key in keys}
 
 
-def _quiescent(engine, db, run, get, allowed_pending):
+def _quiescent(engine, db, run, get, allowed_pending, *, accepted=False):
     from .clarify_anchor_recovery import _native_refusal, _processes
     from .output_limit_recovery import Incident
 
     _processes(engine.store.root)
     keys = ("control/cancel", "recovery/active", "replanning/pending", "delivery/journal",
             "environment/prerequisite-wait", "environment/prerequisite-queue", "plan_revision/pending-handoff",
-            "candidate/readme", "provider_research", "clarify", "plan")
+            "candidate/readme", "provider_research", "plan")
+    if not accepted:
+        keys += ("clarify",)
     _require(not any(get(key) for key in keys) and not Incident(engine.store, run).active()
              and not db.execute("SELECT 1 FROM questions WHERE run_id=? AND answer IS NULL AND superseded=0",
                                 (run,)).fetchone(), "Cancellation, a competing workflow owner or an unanswered question blocks coverage re-review")
@@ -441,6 +444,7 @@ def _pause_conflict(error):
 
 def startup(engine, run, *, provider=None):
     """Check the pending owner before startup clears cancellation or enters other work."""
+    from .contract_reentry import ACTIVE
     from .providers import ProviderRouter
 
     try:
@@ -449,25 +453,197 @@ def startup(engine, run, *, provider=None):
             auth = _active(engine.store, db, run)
             if not auth:
                 return
-            _require(isinstance(engine.agent, ProviderRouter) and provider is None,
-                     "Coverage re-review requires the bound ordinary provider and no provider override")
             get = _get(engine.store, db, run)
-            slot = PREFIX + auth["plan"]["operation"]
-            spent = get(slot + "/spent")
-            if spent is not None:
-                _require_spent(auth, spent)
-                if get(slot + "/rejected"):
-                    raise Paused("The authorized coverage re-review was rejected. Both original rejections remain recorded.")
-                if get("provider-result/" + spent["child"]) is None:
-                    raise Paused("The coverage re-review reservation is spent without a complete provider publication.")
-            review, _ = _check_plan(engine, db, run, auth)
-            if spent is not None:
-                _child(review, auth, get)
-            return auth
+            head = get((get(ACTIVE) or {}).get("head") or "") or {}
+            pending = get(INTAKE) or {}
+            if get("clarify") is None and not (pending.get("review") and head.get("review_hash") == digest(pending["review"])):
+                _require(isinstance(engine.agent, ProviderRouter) and provider is None,
+                         "Coverage re-review requires the bound ordinary provider and no provider override")
+                slot = PREFIX + auth["plan"]["operation"]
+                spent = get(slot + "/spent")
+                if spent is not None:
+                    _require_spent(auth, spent)
+                    if get(slot + "/rejected"):
+                        raise Paused("The authorized coverage re-review was rejected. Both original rejections remain recorded.")
+                    if get("provider-result/" + spent["child"]) is None:
+                        raise Paused("The coverage re-review reservation is spent without a complete provider publication.")
+                review, _ = _check_plan(engine, db, run, auth)
+                if spent is not None:
+                    _child(review, auth, get)
+                return auth
     except (AA2Error, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         if isinstance(exc, Paused):
             raise
         raise _pause_conflict(exc) from None
+    _require(isinstance(engine.agent, ProviderRouter) and provider is None,
+             "Coverage re-review reconciliation requires the bound ordinary provider and no provider override")
+    _reconcile_accepted(engine, run, auth)
+    return RECONCILED
+
+
+def _accepted_candidate(engine, run, pending, ref, data):
+    from .candidate_workspace import AcceptanceReceipt, DocumentRef
+    from .workspace import CandidateGit, git, tree_hash
+
+    spec, artifacts = pending["spec"], engine.artifacts
+    candidates = engine.authoring.candidates
+    seal = candidates.verify_seal(ref, ref.seal)
+    acceptance = AcceptanceReceipt.model_validate(artifacts.json(data["acceptance"]))
+    gate = data["gates"][STAGE]
+    observation = artifacts.json(gate)
+    _require(acceptance.candidate == ref.id and acceptance.seal == ref.seal
+             and acceptance.spec_hash == digest(spec) and acceptance.contracts == spec["contracts"]
+             and artifacts.json(acceptance.metadata) == pending["metadata"]
+             and acceptance.gates == data["gates"] and gate in data["gate_history"]
+             and observation == {"version": 1, "candidate": ref.id, "seal": ref.seal, "kind": STAGE,
+                                 "passed": True, "spec_hash": digest(spec), "evidence": observation["evidence"]}
+             and len(observation["evidence"]) == 1 and artifacts.json(observation["evidence"][0]) == pending["review"],
+             "Accepted clarification lost its sealed candidate acceptance or coverage gate")
+    raw, = pending["metadata"]["document_refs"]
+    document = DocumentRef.model_validate(raw)
+    _require(document.path == f"docs/requirements/{run}.md" and document.seal == ref.seal
+             and seal.entries[document.path]["object"] == document.object,
+             "Accepted clarification document differs from its candidate seal")
+
+    intent, baseline, commit = data["commit_intent"], data["baseline"], pending["commit"]
+    target = f"refs/aa2/{run}/candidates/{ref.id}"
+    integration = engine.store.root / "worktrees" / run / "integration"
+    _require(baseline == artifacts.json(ref.baseline) and baseline["commit"] == pending["base"]
+             and intent["version"] == 1 and intent["before"] == ""
+             and data["commit"] == commit and intent["ref"] == target and intent["parents"] == [pending["base"]]
+             and intent["seal"] == ref.seal and intent["acceptance"] == data["acceptance"]
+             and pending["integration"] == str(integration) and integration.resolve(strict=True) == integration,
+             "Accepted clarification lost its exact source commit binding")
+    control = engine.store.root / "candidate-control" / run / ref.id
+    observer = CandidateGit(engine.project, Path(ref.source), control, readonly=True)
+    _require(observer.run("for-each-ref", "--format=%(objectname)", target).decode().strip() == commit,
+             "Accepted clarification Git ref changed")
+    observer.require_tree(intent["tree"], baseline, seal, artifacts)
+    observer.require_commit(intent, commit)
+    if data["status"] == "COMMITTED" and not pending.get("integrated"):
+        _require(not data.get("handoff_intent") and tree_hash(integration) == pending["baseline_hash"]
+                 and git(integration, "rev-parse", "HEAD") == pending["base"],
+                 "Clarification integration baseline changed before recovery")
+    else:
+        handoff = data["handoff_intent"]
+        _require(data["status"] == "INTEGRATED" and pending.get("integrated") is True
+                 and data["handoff_receipt"] == {**handoff, "status": "completed"}
+                 and all(handoff[key] == value for key, value in {"version": 1, "target": str(integration),
+                     "before": pending["base"], "commit": commit, "tree": intent["tree"], "seal": ref.seal,
+                     "acceptance": data["acceptance"]}.items()), "Accepted clarification handoff changed")
+        engine.workspaces.verify_stage_checkout(integration, handoff, seal)
+
+
+def _reconcile_accepted(engine, run, auth):
+    """Recover the finish receipt from the exact terminal rebuild postimage."""
+    from . import contract_reentry
+    from .review_authority import review_schema, source_identity, validate_review
+    from .review_reading import reading_contract
+    from .workspace import tree_hash
+
+    store, plan = engine.store, auth["plan"]
+    try:
+        require_controller_lock(store.root)
+        with file_lock(store.root / "config.lock", blocking=False, existing=True), store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            get = _get(store, db, run)
+            current = db.execute("SELECT id,status,stage FROM runs WHERE status NOT IN ('SUCCEEDED','CANCELLED') "
+                                 "ORDER BY created DESC LIMIT 1").fetchone()
+            _require(current and tuple(current) == (run, "PAUSED", STAGE) and _active(store, db, run) == auth
+                     and auth["status"] == "authorized" and plan["version"] == 1,
+                     "Coverage re-review reconciliation requires the current paused authorized run")
+            pending, document = get(INTAKE), get("clarify")
+            spec, body = pending["spec"], pending["review"]
+            ref = CandidateRef.model_validate(pending["candidate"])
+            data = engine.authoring.candidates.record(ref)
+            _require(pending["phase"] == "accepted" and document == pending["metadata"]
+                     and pending["output_protocol"] == document["output_protocol"] == "workspace-files-v1"
+                     and data["spec"] == spec and spec["run"] == ref.run == run and spec["stage"] == "clarify"
+                     and type(spec["generation"]) is int and spec["generation"] >= 1
+                     and plan["operation"] == "coverage-review/" + str(spec["generation"] - 1)
+                     and (ref.id, ref.seal) == (plan["candidate"], plan["seal"])
+                     and digest([pending["request"], pending["authority_sources"]]) == pending["input"]
+                     and plan["intake"] == digest([spec, pending["input"], document, pending["base"],
+                         pending["baseline_hash"], data["execution_gate"], get("skills/policy")]),
+                     "Coverage re-review reconciliation lost its quoted accepted intake")
+
+            _require(all(digest(get(key)) == value for key, value in plan["history"].items()),
+                     "Quoted coverage re-review history changed")
+            _quiescent(engine, db, run, get, {key for key in plan["history"] if key.startswith("infra/")},
+                       accepted=True)
+            _require(not any(row.get("phase") in {"reserved", "started"}
+                             for _, row in store.checkpoint_rows_db(db, run, prefix="recovery/permits/")),
+                     "A competing recovery permit owns this run")
+
+            review_hash = digest(body)
+            key = "authority/reviews/" + review_hash
+            accepted = {"version": 1, "artifact_hash": digest(document), "review_hash": review_hash, "review_key": key}
+            proof = get(key)
+            basis = proof["basis"]
+            active = contract_reentry.state(get)
+            head = active["receipts"][-1]
+            previous = {**active["binding"], "head": head["previous_head"]}
+            _require(get("authority/accepted/clarify") == accepted
+                     and proof == {"version": 1, "review": body, "review_hash": review_hash, "basis": basis,
+                                   "operation": plan["operation"], "owned_candidate": document}
+                     and head["owner"] == "clarify" and head["document"] == document
+                     and head["review_key"] == key and head["review_hash"] == review_hash
+                     and basis["scope"] == STAGE and basis["hash"] == plan["basis"]
+                     and basis["revision"]["binding"] == previous,
+                     "Coverage review is not the exact accepted contract head")
+
+            answers = store._submitted_answers(db, run)
+            correction = basis["correction"]
+            if correction:
+                _require(get("authority/correction") == {**correction, "completed": {
+                    "review_key": key, "artifact_hash": accepted["artifact_hash"]}},
+                    "Accepted clarification correction changed")
+            else:
+                prior_correction = get("authority/correction") or {}
+                _require(prior_correction.get("owner") != "clarify" or prior_correction.get("completed"),
+                         "A different unfinished clarification correction owns this run")
+            preimage = {"clarify": None, contract_reentry.ACTIVE: previous, "authority/submitted-answers": answers,
+                        "authority/correction": correction}
+
+            def before(name):
+                return preimage[name] if name in preimage else get(name)
+
+            _require(basis["source_identity"] == pending["authority_sources"] == source_identity(before)
+                     and digest(contract_reentry.state(before)) == plan["contract_reentry"],
+                     "Accepted clarification sources or previous contract binding changed")
+            contract_reentry.current_revision(before, basis, document, answers)
+            validate_review(body, basis)
+
+            _accepted_candidate(engine, run, pending, ref, data)
+            work = Path(ref.source)
+            access = WorkspaceAccess(mode="read_only", purpose=STAGE, candidate=ref, input_seal=ref.seal)
+            with source_identity_scope(ref, spec["sensitive_paths"], data["placeholders"]):
+                request = engine._coverage_request(pending["request"], document, ref)
+                request["controller_review_basis"] = basis
+                request.pop("controller_review_reading", None)
+                if reading := reading_contract(basis):
+                    request["controller_review_reading"] = reading
+                schema = review_schema(ReviewResult, revision=True)
+                wire = strict_schema(schema)
+                review = Review(engine, run, plan["operation"], request, schema, work, access)
+                _require(review.child == plan["child"] and plan["request"] == digest([request, wire])
+                         and plan["schema"] == digest(wire) and tree_hash(work) == plan["source"] == basis["source_hash"]
+                         and digest(_tree(work.parent / "public-git")) == plan["public_git"]
+                         and _sealed_anchor_provenance(store, db, run, get, pending, ref) == plan["anchor_provenance"],
+                         "Accepted coverage review differs from its exact quoted request or source")
+                child, _ = _child(review, auth, get)
+                _require("provider_receipt" in child and "ordinary_transport" not in child and child["result"] == body,
+                         "Accepted coverage review lost its normalized managed child")
+                _, _, _, result, _ = engine._retained_ordinary_completion(STAGE, request, schema, work, run,
+                    review.child, access, plan["source"], child, require_retired_cleanup=True)
+                _require(result.approved and result.model_dump() == body, "Accepted coverage verdict changed")
+                if engine._intake_coverage_commands(IntakeMetadata.model_validate(document), engine.config.load()):
+                    execution = pending.get("coverage_execution")
+                    _require(execution and execution == _reusable_checks(review, get, pending, validate=True),
+                             "Accepted clarification lost its exact completed intake checks")
+            finish(engine, run, pending, result, auth, "approved")(db, {})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, IndexError):
+        raise StateConflict("Accepted coverage re-review proof is unavailable or malformed", phase=STAGE) from None
 
 
 def restrict_controller(authorization):

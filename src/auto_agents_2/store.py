@@ -1463,7 +1463,7 @@ class Store:
             self._event(db, rid, "candidate.stage_published", {"owner": owner,
                 "candidate": candidate["ref"]["id"], "commit": candidate["commit"], "seal": candidate["ref"]["seal"]})
 
-    def accept_contract(self, rid, owner, document, review, updates):
+    def accept_contract(self, rid, owner, document, review, updates, *, publication=None):
         """Keep acceptance, effective source head and plan admission atomic."""
         from .contract_reentry import ACTIVE, acceptance_updates
         from .faults import StateConflict
@@ -1518,7 +1518,13 @@ class Store:
                 context = {**context, "controller_review_basis": proof["basis"]}
                 validate_admission_review(parse_plan(document),
                     EvidencePlanReview.model_validate(review), context)
-            for key, value in {**updates, **new}.items():
+            updates = {**updates, **new}
+            if publication is not None:
+                owned = publication(db, updates)
+                if any(key in updates and updates[key] != value for key, value in owned.items()):
+                    raise StateConflict("Contract continuation cannot replace its normal acceptance updates")
+                updates.update(owned)
+            for key, value in updates.items():
                 self._put(db, rid, key, value)
             if action == "close":
                 delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND key=?', (rid, ACTIVE))
