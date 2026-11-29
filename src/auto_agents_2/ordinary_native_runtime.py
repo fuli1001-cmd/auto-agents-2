@@ -1,7 +1,8 @@
 """Opaque normal-Linux app-state input for ordinary bwrap argument preparation.
 
 This does not resolve native policies or login readiness and grants no dispatch.
-Only directory metadata is checked; no native app-state entry is inspected.
+Only the explicit Codex reviewer compatibility check reads native config.toml.
+Authentication, sessions and unrelated app-state entries are not inspected.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import platform
 import stat
 import sys
 import sysconfig
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -124,6 +126,32 @@ def _system_rows():
             ] + [ProviderMount(source=str(_resolver()), target=str(_RESOLVER), permission="read", purpose="system")], links
 
 
+def _codex_review_argv(ticket, effective, app, argv):
+    """Narrow the known legacy writable default only for a sealed Codex reader.
+
+    Do not replace a selected config profile, custom permissions, explicit CLI
+    overrides or repository native config. The outer projection does not change.
+    """
+    if (ticket.kind, ticket.role) != ("codex", "read_only"):
+        return argv
+    if effective["native_profile"] or effective["args"]:
+        return argv
+    if os.path.lexists(ticket.workspace / ".codex" / "config.toml"):
+        return argv
+    from .errors import ConfigurationError
+    from .transports import native_input_bytes
+
+    try:
+        config = tomllib.loads(native_input_bytes(app / "config.toml", optional=True).decode())
+    except (ConfigurationError, PolicyViolation, UnicodeError, ValueError):
+        # Let the installed client validate its own config without replacing it.
+        return argv
+    if (config.get("sandbox_mode") != "workspace-write"
+            or config.keys() & {"permissions", "default_permissions", "sandbox_read_only"}):
+        return argv
+    return (*argv[:2], "-s", "read-only", *argv[2:])
+
+
 def prepare_adapter_inputs(ticket, effective, business, argv):
     """Compile only built-in native runtime dependencies and scoped transport variables."""
     if (ticket.kind not in {"codex", "antigravity"} or effective["kind"] != ticket.kind
@@ -164,8 +192,9 @@ def prepare_adapter_inputs(ticket, effective, business, argv):
     scratch, = (Path(row.source) for row in business.mounts if row.purpose == "scratch")
     env, _ = invocation_environment(os.environ, path=path, home=home, temporary=scratch,
                                            native={"CODEX_HOME": str(app)} if ticket.kind == "codex" else None)
-    # Keep native saved approvals/sandbox settings; outer AA2 business mounts
-    # independently enforce writer vs reviewer access. Compiler grants no spawn.
+    # Keep approvals and writer settings; align a known Codex writable default
+    # with the outer review-only projection without weakening either boundary.
+    argv = _codex_review_argv(ticket, effective, app, argv)
     mounts = [*business.mounts, *system, *(ProviderMount(source=str(p), target=str(p), permission="read",
                        purpose="runtime") for p in runtime)]
     return (str(target), *argv[1:]), env, business.model_copy(update={

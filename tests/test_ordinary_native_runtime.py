@@ -171,7 +171,8 @@ def test_built_in_uses_only_selected_node_release_and_public_system_mounts(proje
     alias.symlink_to(script)
     base = business(projection)
     effective = {"kind": "codex", "binary": str(alias), "command_path": str(node_dir)}
-    argv, env, policy = native.prepare_adapter_inputs(SimpleNamespace(kind="codex"), effective, base,
+    argv, env, policy = native.prepare_adapter_inputs(SimpleNamespace(kind="codex", role="read_only", workspace=projection.source),
+                                                       {**effective, "native_profile": "", "args": []}, base,
                                                        (str(alias), "exec"))
     assert argv == (str(script), "exec")
     assert {Path(row.source) for row in policy.mounts if row.purpose == "runtime"} == {version}
@@ -243,7 +244,8 @@ def test_actual_linux_projection_with_only_synthetic_app_state(projection, tmp_p
     """
     eff = {"kind": "codex", "binary": str(shell), "command_path": str(f.release)}
     argv = (str(shell), "-c", code, "fixture", role)
-    argv, env, policy = native.prepare_adapter_inputs(SimpleNamespace(kind="codex"), eff, base, argv)
+    argv, env, policy = native.prepare_adapter_inputs(SimpleNamespace(kind="codex", role=role, workspace=projection.source),
+                                                     {**eff, "native_profile": "", "args": []}, base, argv)
     command = runner.prepare_normal_native_projection(argv, projection.source, env, policy)
     result = subprocess.run(command, cwd=projection.source, env=env, capture_output=True, timeout=15)
     if result.returncode and b"Creating new namespace failed: Operation not permitted" in result.stderr:
