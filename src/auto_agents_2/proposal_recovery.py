@@ -94,6 +94,7 @@ class ProposalRecovery:
 
         from . import ordinary_coverage_recovery as coverage
         from . import coverage_rereview
+        from .research_review_operation import scope as research_review_scope
 
         engine, store = self.engine, self.engine.store
         exceptional = await coverage_rereview.invoke(engine, rid, stage, operation, context, schema, work,
@@ -103,7 +104,7 @@ class ProposalRecovery:
         if workspace_access is not None and workspace_access.mode != "read_only":
             raise StateConflict("Proposal correction cannot reopen a candidate writer")
         source = tree_hash(work)
-        owner = "proposal/" + digest([stage, operation])
+        owner = "proposal/" + digest([stage, research_review_scope(operation)])
         counter = "proposal-recovery/count/" + owner
         generation = store.run(rid)["data"].get("replans", 0)
         inputs = [stage, operation, context, schema.model_json_schema(), str(work), source, generation]

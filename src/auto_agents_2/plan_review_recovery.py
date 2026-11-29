@@ -450,7 +450,8 @@ class PlanReviewRecovery:
 
     def issue_scope(self, rid, operation):
         if not operation.startswith("research-review/plan-gap/"):
-            return operation
+            from .research_review_operation import scope
+            return scope(operation)
         if operation != self.research_operation(rid):
             raise StateConflict("Research issue scope lost its current independent review obligation")
         # Calls and receipts remain generation-specific; defect closure belongs

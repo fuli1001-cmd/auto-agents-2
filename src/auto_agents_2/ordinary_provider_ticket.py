@@ -18,6 +18,7 @@ from .native_ordinary_owner import ordinary_owner
 from .provider_permissions import invocation_role
 from .prototype_review import PrototypeReview, context_basis_current
 from .review_authority import source_identity
+from .research_review_operation import candidate_operation
 from .skill_policy import SkillPolicyService
 from .util import digest
 from .workflow_authority import WorkflowAuthority
@@ -371,10 +372,17 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
         return producer, request["attempt"]
     review_kind, expected_operation = {
         "clarify": ("coverage_review", None),
-        "provider_research": ("research", "research-review"),
+        "provider_research": ("research", None),
         "design": ("design", "design/review/" + ref.seal["hash"]),
         "plan": ("plan", "plan-review"),
     }[source_stage]
+    if source_stage == "provider_research":
+        def lineage(key):
+            value = get(key)
+            rows[key] = value
+            return value
+
+        expected_operation = candidate_operation(lineage, ref, router.store.run(run)["data"].get("replans", 0))
     if (data["status"] != "EXECUTION_AUTHORIZED" or pending.get("candidate") != ref.model_dump()
             or pending.get("review") or not pending.get(metadata_key)
             or context.get(field) != pending.get(metadata_key)

@@ -5843,13 +5843,20 @@ class WorkflowEngine:
 
     async def _review_research(self, rid, work, document, retrieved, *, candidate=None):
         from .candidate_workspace import WorkspaceAccess
+        from .codex_project_scope import active as first_codex_project
+        from .research_review_operation import LEGACY, candidate_operation
+
         recovery = ResearchAcquisitionRecovery(self)
         recovery.validate_retrieved(rid, document, retrieved)
         acquisition = recovery.context(rid)
+        operation = PlanReviewRecovery(self).research_operation(rid)
+        if operation == LEGACY and candidate is not None and not first_codex_project(self.store, rid):
+            operation = candidate_operation(lambda key: self.store.get(rid, key), candidate,
+                                            self.store.run(rid)["data"].get("replans", 0))
         review = await self._invoke("review", {"review_kind": "research", "research": document,
             "retrieved_sources": retrieved,
             **({RESEARCH_ACQUISITION_CONTEXT: acquisition} if acquisition else {})}, ReviewResult,
-                                    work, rid, PlanReviewRecovery(self).research_operation(rid), fresh=True,
+                                    work, rid, operation, fresh=True,
                                     **({"interactive_retry": False, "workspace_access": WorkspaceAccess(mode="read_only",
                                         purpose="research_review", candidate=candidate, input_seal=candidate.seal)}
                                        if candidate else {}))

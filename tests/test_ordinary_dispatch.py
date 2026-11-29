@@ -46,7 +46,7 @@ _WORKFLOW_RESPONSE = r"""
 import json, pathlib, sys
 from authority_review_fixtures import authority_review
 from auto_agents_2.decisions import DecisionResult
-from auto_agents_2.models import IntakeMetadata
+from auto_agents_2.models import DocumentMetadata, IntakeMetadata, SourceEvidence
 workspace = pathlib.Path(argv[argv.index("--chdir") + 1])
 case = sys.argv[4]
 rereview = case.startswith("coverage-rereview-")
@@ -55,7 +55,33 @@ if "-C" not in provider:
     prompt = json.loads(prompt)["message"]["content"]
 context = json.loads(prompt.split("<context>\n", 1)[1].split("\n</context>", 1)[0])
 first_review = pathlib.Path(__file__).with_name("inert-first-coverage-review")
-if "workspace_authoring" in context:
+bad_method = "Research requires an invented implementation method."
+good_method = "Any suitable implementation method can satisfy the requirement."
+if case == "research-lineage" and "workspace_authoring" in context and "controller_research_output" in context:
+    correction = context["controller_authority_scope"]["correction"]
+    path, = context["workspace_authoring"]["allowed_paths"]
+    doc = workspace / path
+    doc.parent.mkdir(parents=True, exist_ok=True)
+    doc.write_text(good_method if correction else bad_method)
+    result = DocumentMetadata(summary="Offline research", sources=[SourceEvidence(
+        url="https://docs.example.test/spec", claim="The README is preserved", version="fixture-v1")]).model_dump(mode="json")
+elif case == "research-lineage" and context.get("review_kind") == "research":
+    basis = context["controller_review_basis"]
+    correction = basis["correction"]
+    assert len(context["retrieved_sources"]) == 1
+    result = authority_review(context, approved=bool(correction)).model_dump(mode="json")
+    if correction:
+        assert correction["clauses"] == [bad_method] and good_method in basis["sources"]["candidate"]["text"]
+        result["authority"]["amendments"] = [{"source": "previous_contract", "old_quote": bad_method,
+            "new_quote": good_method, "preserve_ids": correction["preserve_ids"], "reason": "Preserve the original goal"}]
+    else:
+        assert bad_method in basis["sources"]["candidate"]["text"]
+        finding, = result["authority"]["findings"]
+        finding.update(kind="source_dispute", owner="provider_research", method_source="candidate", method_quote=bad_method)
+        for row in result["authority"]["coverage"]:
+            if row["criterion_id"] == finding["criterion_id"]:
+                row["status"] = "unverified"
+elif "workspace_authoring" in context:
     path, = context["workspace_authoring"]["allowed_paths"]
     doc = workspace / path
     doc.parent.mkdir(parents=True, exist_ok=True)
@@ -177,7 +203,8 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setattr(native, "_linux_login", lambda: (os.getuid(), home))
     monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
     substitute = engine.project.parent / "inert-bwrap"
-    workflow = case in {"workflow", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith("coverage-rereview-")
+    workflow = case in {"workflow", "coverage-replan", "coverage-correction", "coverage-correction-twice",
+                        "research-lineage"} or case.startswith("coverage-rereview-")
     script = (
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"
@@ -198,6 +225,165 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     substitute.write_text(script)
     substitute.chmod(0o700)
     monkeypatch.setattr(engine.sandbox, "binary", str(substitute))
+
+
+async def test_research_review_keeps_legacy_receipt_and_resumes_sealed_successor(tmp_path, monkeypatch):
+    import asyncio
+
+    import httpx
+    from test_research_document_ledger import URL, capture
+
+    from auto_agents_2.candidate_workspace import CandidateRef, WorkspaceAccess, source_identity_scope
+    from auto_agents_2.config import ConfigStore
+    from auto_agents_2.engine import WorkflowEngine
+    from auto_agents_2.models import ReviewResult
+    from auto_agents_2.research import ResearchService
+    from auto_agents_2.workspace import WorkspaceManager, git
+
+    project = tmp_path / "research-project"
+    project.mkdir()
+    (project / "README.md").write_text("Offline baseline")
+    ConfigStore(project).initialize()
+    WorkspaceManager(project).initialize()
+    git(project, "add", "README.md")
+    git(project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Fixture")
+    engine = WorkflowEngine(project)
+    store = engine.store
+    fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}", case="research-lineage")
+    captures = []
+
+    async def offline_capture(service, url):
+        captures.append(url)
+        return capture(service.artifacts, url, "Verified fixture reference for the retained README")
+
+    async def preflight(*args, **kwargs):
+        return {"version": 1, "ok": True, "checks": {}, "fixture": True}
+
+    async def no_storage_change(*args, **kwargs):
+        pass
+
+    async def forbid(*args, **kwargs):
+        pytest.fail("Offline workflow reached a real network or an unexpected question")
+
+    async def prerequisite(run, error):
+        driver = tmp_path / "inert-driver-error"
+        pytest.fail(f"Offline workflow hit prerequisite {error}: {driver.read_text() if driver.exists() else ''}")
+
+    monkeypatch.setattr(ResearchService, "capture", offline_capture)
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbid)
+    monkeypatch.setattr(engine.toolchain, "check", preflight)
+    monkeypatch.setattr(engine, "_storage_boundary", no_storage_change)
+    monkeypatch.setattr(engine, "_wait_prerequisite", prerequisite)
+    monkeypatch.setattr(engine, "_ask", forbid)
+    pending_key, legacy = "candidate/provider_research", "research-review"
+    save = store.checkpoints
+
+    def crash_after_legacy_receipt(run, values, **options):
+        result = save(run, values, **options)
+        if "provider-result/" + legacy in values:
+            raise asyncio.CancelledError("first raw review committed")
+        return result
+
+    monkeypatch.setattr(store, "checkpoints", crash_after_legacy_receipt)
+    with pytest.raises(asyncio.CancelledError, match="first raw review committed"):
+        await engine.start(requirements_text="Preserve the committed README.", stop_after="provider_research")
+    run = store.current()["id"]
+    first = store.get(run, pending_key)
+    raw = store.get(run, "invocation/" + legacy)
+    assert raw["result"]["approved"] is False and raw["ordinary_transport"]
+    review = engine._review_research
+    first_ref = CandidateRef.model_validate(first["candidate"])
+    data = engine.authoring.candidates.record(first_ref)
+    with source_identity_scope(first_ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+        with pytest.raises(StateConflict, match="exact request, source, or artifact"):
+            await review(run, Path(first_ref.source), first["document"], [], candidate=first_ref)
+    assert store.get(run, "invocation/" + legacy) == raw
+    monkeypatch.setattr(store, "checkpoints", save)
+
+    route_dispute = engine.authority.route_dispute
+
+    def stop_before_dispute(rid, result):
+        raise asyncio.CancelledError("first review normalized")
+
+    monkeypatch.setattr(engine.authority, "route_dispute", stop_before_dispute)
+    with pytest.raises(asyncio.CancelledError, match="first review normalized"):
+        await engine.start(run_id=run, stop_after="provider_research")
+    first_receipt = store.get(run, "invocation/" + legacy)
+    assert first_receipt["provider_receipt"]["ordinary_transport"] == raw["ordinary_transport"]
+    assert first_receipt["result"] == raw["result"]
+    monkeypatch.setattr(engine.authority, "route_dispute", route_dispute)
+
+    async def stop_before_successor_review(rid, work, document, retrieved, *, candidate):
+        if candidate != first_ref:
+            pending = store.get(run, pending_key)
+            assert pending["candidate"] == candidate.model_dump() and pending["retrieved"] == retrieved
+            assert store.get(run, "recovery/gate-history/0")["checkpoints"][pending_key] == first
+            # Neither the old key nor an arbitrary suffix owns this new source.
+            access = WorkspaceAccess(mode="read_only", purpose="research_review", candidate=candidate,
+                                     input_seal=candidate.seal)
+            request = {"review_kind": "research", "research": document, "retrieved_sources": retrieved}
+            with pytest.raises(StateConflict, match="exact request, source, or artifact"):
+                await engine._invoke("review", request, ReviewResult, work, rid, legacy, fresh=True,
+                                     workspace_access=access, interactive_retry=False)
+            prepared, schema = engine._prepare_invocation_context("review", request, ReviewResult, work, rid, legacy, access)
+            for wrong in (legacy, legacy + "/candidate/" + first_ref.seal["hash"]):
+                with pytest.raises(PolicyViolation, match="current candidate and independent review inputs"):
+                    engine.agent.ordinary_ticket("review", prepared, schema, work, rid, wrong, True, access)
+            raise asyncio.CancelledError("revised author and retrieval committed")
+        return await review(rid, work, document, retrieved, candidate=candidate)
+
+    monkeypatch.setattr(engine, "_review_research", stop_before_successor_review)
+    with pytest.raises(asyncio.CancelledError, match="revised author and retrieval committed"):
+        await engine.start(run_id=run, stop_after="provider_research")
+    published = store.get(run, "provider-result/" + legacy)
+    claim = store.get(run, "infra/" + legacy + "/codex")
+    correction = store.get(run, "authority/correction")
+    assert correction["previous"] == first["document"] and not correction.get("completed")
+    revised = store.get(run, pending_key)
+    successor = legacy + "/candidate/" + revised["candidate"]["seal"]["hash"]
+    assert revised["spec"]["generation"] == 2 and store.get(run, "invocation/" + successor) is None
+
+    # Resume the saved pre-review shape through the normal entry point using a
+    # new workflow instance. Interrupt once more after the revised raw commit.
+    resumed = WorkflowEngine(project)
+    monkeypatch.setattr(resumed.sandbox, "binary", engine.sandbox.binary)
+    monkeypatch.setattr(resumed.toolchain, "check", preflight)
+    monkeypatch.setattr(resumed, "_storage_boundary", no_storage_change)
+    monkeypatch.setattr(resumed, "_wait_prerequisite", prerequisite)
+    monkeypatch.setattr(resumed, "_ask", forbid)
+    save_resumed = resumed.store.checkpoints
+
+    def crash_after_successor_receipt(rid, values, **options):
+        result = save_resumed(rid, values, **options)
+        if "provider-result/" + successor in values:
+            raise asyncio.CancelledError("revised raw review committed")
+        return result
+
+    monkeypatch.setattr(resumed.store, "checkpoints", crash_after_successor_receipt)
+    with pytest.raises(asyncio.CancelledError, match="revised raw review committed"):
+        await resumed.start(run_id=run, stop_after="provider_research")
+    revised_raw = store.get(run, "invocation/" + successor)
+    assert revised_raw["result"]["approved"] and revised_raw["ordinary_transport"]
+    outcome = await resumed.start(run_id=run, stop_after="provider_research")
+    assert outcome["status"] == "PAUSED" and outcome["data"]["replans"] == 1
+    assert store.get(run, pending_key)["candidate"] == revised["candidate"]
+    assert store.get(run, "authority/correction")["completed"]
+    assert store.get(run, "invocation/" + successor)["provider_receipt"]["ordinary_transport"] == revised_raw["ordinary_transport"]
+    original_proof = engine.authority.receipt(run, raw["result"])
+    revised_proof = engine.authority.receipt(run, revised_raw["result"])
+    assert (original_proof["operation"], revised_proof["operation"]) == (legacy, successor)
+    assert revised_proof["basis"]["correction"] == correction
+    issue, = store.get(run, "issues").values()
+    assert issue["scope"] == legacy and issue["status"] == "closed" and issue["count"] == 1
+    assert store.get(run, "invocation/" + legacy) == first_receipt
+    assert store.get(run, "provider-result/" + legacy) == published
+    assert store.get(run, "infra/" + legacy + "/codex") == claim
+    with store.connect() as db:
+        attempts = [row[0] for row in db.execute(
+            "SELECT json_extract(data,'$.operation') FROM events WHERE run_id=? AND kind='agent.started' ORDER BY seq", (run,))]
+    assert attempts == ["clarify/workspace/1", "coverage-review/0", "provider_research/workspace/1", legacy,
+                        "provider_research/workspace/2", successor]
+    assert captures == [URL]
 
 
 @pytest.mark.parametrize("case", ["success", "bad-native", "cancel-at-commit"])
