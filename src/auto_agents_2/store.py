@@ -138,14 +138,19 @@ class Store:
                     "component": successor["component"], "kind": successor["kind"]})
             self._event(db, rid, "recovery.dispatched", {"pending_issues_retained": True})
 
-    def _put(self, db, rid, key, value):
+    def _put(self, db, rid, key, value, *, frontend_recovery=False):
         from .state_codec import _transaction
         _transaction(db, write=True)
         if key.startswith("candidate-frontend-recovery/"):
             from .faults import StateConflict
-            previous = self.checkpoint_get_db(db, rid, key)
-            if previous is not None and previous != value:
-                raise StateConflict("Frontend preparation reservation is immutable")
+            missing = object()
+            previous = self.checkpoint_get_db(db, rid, key, missing)
+            if previous is not missing:
+                if previous != value:
+                    raise StateConflict("Frontend preparation recovery records are immutable")
+                return  # Even byte-level rewrites of an equal legacy record are unnecessary.
+            if not frontend_recovery:
+                raise StateConflict("Frontend preparation recovery requires its owning transaction")
         if key.startswith('candidate-environment-prerequisite/') and key.endswith((
                 '/input', '/question', '/answer-input', '/answer', '/revalidation-input', '/revalidation-choice',
                 '/ready-input', '/ready-choice', '/ready', '/metadata-input', '/metadata-launch',
@@ -1207,6 +1212,11 @@ class Store:
             return True
 
     def invalidate(self, rid, keys: list[str]):
+        from .candidate_frontend_recovery import RESERVATIONS
+        from .faults import StateConflict
+
+        if any(key == RESERVATIONS.rstrip("/") or key.startswith(RESERVATIONS) for key in keys):
+            raise StateConflict("Frontend preparation recovery records are immutable")
         with self.connect() as db:
             for key in keys:
                 delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, key, len(key) + 1, key + '/'))
@@ -1557,8 +1567,44 @@ class Store:
         with self.connect() as db:
             return self._resolution_wait_questions(db, rid, keys)
 
+    def _frontend_recovery_attempt(self, db, rid, candidate):
+        from .candidate_frontend_recovery import RESERVATIONS, RETRY_SUFFIX, RecoveryAttempt
+        from .faults import StateConflict
+
+        def get(key):
+            missing = object()
+            value = self.checkpoint_get_db(db, rid, key, missing)
+            if value is missing:
+                return None
+            if not isinstance(value, dict) or not value:
+                raise StateConflict("Malformed frontend recovery record")
+            return value
+
+        key = RESERVATIONS + candidate
+        reservation, proof, completed = get(key), get(key + "/proof"), get(key + "/completed")
+        prior = None
+        if reservation is not None:
+            prior = {"plan_sha256": reservation["plan_sha256"],
+                     "reservation_wire_sha256": self.checkpoint_wire_sha256_db(db, rid, key)}
+        retry_key = key + RETRY_SUFFIX
+        retry, retry_proof, retry_completed = get(retry_key), get(retry_key + "/proof"), get(retry_key + "/completed")
+        if retry is not None:
+            if (prior is None or proof is not None or completed is not None
+                    or retry["plan"].get("retry_of") != prior or retry["old_mount"] != reservation["old_mount"]):
+                raise StateConflict("Frontend retry lost its exact, unproven predecessor")
+            key, reservation, proof, completed = retry_key, retry, retry_proof, retry_completed
+        if (retry is None and (retry_proof is not None or retry_completed is not None)
+                or reservation is None and proof is not None or proof is None and completed is not None):
+            raise StateConflict("Frontend recovery contains incomplete attempt records")
+        return RecoveryAttempt(key, reservation, proof, completed, prior)
+
+    def frontend_recovery_attempt(self, rid, candidate):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            return self._frontend_recovery_attempt(db, rid, candidate)
+
     def _frontend_recovery_snapshot(self, db, rid, *, replay_question=None):
-        from .candidate_frontend_recovery import OWNER, QUEUE, RESERVATIONS, WAIT
+        from .candidate_frontend_recovery import OWNER, QUEUE, WAIT
         from .faults import StateConflict
         from .research_acquisition import WAIT as RESEARCH_WAIT
         from .review_authority import source_identity
@@ -1580,9 +1626,10 @@ class Store:
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             raise StateConflict("Frontend preparation recovery lacks its original candidate or wait") from None
+        frontend = self._frontend_recovery_attempt(db, rid, candidate)
         questions = [self._question(row) for row in db.execute(
             "SELECT * FROM questions WHERE run_id=? AND answer IS NULL AND superseded=0 ORDER BY id", (rid,))]
-        if not questions and replay_question and get(RESERVATIONS + candidate + "/completed"):
+        if not questions and replay_question and frontend.completed is not None:
             # A recorded answer permits read-only replay of the completed remedy.
             answered = db.execute("SELECT * FROM questions WHERE run_id=? AND id=? AND answer='y' AND superseded=0",
                                   (rid, replay_question)).fetchone()
@@ -1596,7 +1643,7 @@ class Store:
                 "recovery": get("recovery/active"),
                 "cancel": get("control/cancel"), "candidate": get("workspace-candidate/" + candidate),
                 "review_receipt": get("authority/reviews/" + digest(owner.get("review"))),
-                "started": get("candidate-environment/" + candidate), "reserved": get(RESERVATIONS + candidate),
+                "started": get("candidate-environment/" + candidate), "frontend": frontend,
                 "authority": source_identity(lambda key: self._submitted_answers(db, rid)
                                              if key == "authority/submitted-answers" else get(key))}
 
@@ -1607,43 +1654,61 @@ class Store:
 
     def _claim_frontend_recovery(self, rid, snapshot, plan, expected_sha256, old_mount, mount):
         """Durably occupy the launch before any staging or command can begin."""
-        from .candidate_frontend_recovery import RESERVATIONS
+        from .candidate_frontend_recovery import RETRY_SUFFIX, _retry_predecessor, _state_sha256
         from .faults import StateConflict
 
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current = self._frontend_recovery_snapshot(db, rid)
-            if current["reserved"] is not None:
-                raise StateConflict("Frontend preparation already has a durable recovery reservation")
             if (current != snapshot or plan["run"] != rid or plan["question"] != current["question"]["id"]
                     or plan["candidate"] != current["owner"]["candidate"]["id"]
-                    or plan["state_sha256"] != digest(current) or digest(plan) != expected_sha256
+                    or plan["state_sha256"] != _state_sha256(current) or digest(plan) != expected_sha256
                     or old_mount not in current["candidate"]["runtime_mounts"] or mount == old_mount
                     or mount != {**old_mount, "backing": mount["backing"]}):
                 raise StateConflict("Frontend preparation recovery approval or inputs changed before reservation")
-            key = RESERVATIONS + plan["candidate"]
+            attempt = current["frontend"]
+            key = attempt.key
+            retry = plan.get("retry_of")
+            if retry is not None:
+                if (retry != _retry_predecessor(self.root, current, retry["plan_sha256"])
+                        or old_mount != attempt.reservation["old_mount"]):
+                    raise StateConflict("Frontend retry lost its exact predecessor before reservation")
+                key += RETRY_SUFFIX
+            elif attempt.reservation is not None:
+                raise StateConflict("Frontend preparation already has a durable recovery reservation")
             record = {"version": 2, "status": "started", "plan_sha256": expected_sha256, "plan": plan,
                       "old_mount": old_mount, "mount": mount}
-            self._put(db, rid, key, record)
+            self._put(db, rid, key, record, frontend_recovery=True)
             self._event(db, rid, "environment.frontend_recovery_reserved",
                         {"reservation": key, "plan_sha256": expected_sha256, "question": plan["question"]})
-        return record
+            return self._frontend_recovery_attempt(db, rid, plan["candidate"])
 
-    def _publish_frontend_recovery(self, rid, snapshot, proof):
-        """Select the independently proven runtime and record completion together."""
-        from .candidate_frontend_recovery import RESERVATIONS
+    def _save_frontend_recovery_proof(self, rid, snapshot, proof):
         from .faults import StateConflict
 
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current = self._frontend_recovery_snapshot(db, rid)
-            reservation = current["reserved"]
+            attempt = current["frontend"]
+            if (current != snapshot or attempt.reservation is None or attempt.proof is not None
+                    or proof["reservation_sha256"] != digest(attempt.reservation)):
+                raise StateConflict("Frontend recovery proof lost its exact active reservation")
+            self._put(db, rid, attempt.key + "/proof", proof, frontend_recovery=True)
+
+    def _publish_frontend_recovery(self, rid, snapshot, proof):
+        """Select the independently proven runtime and record completion together."""
+        from .faults import StateConflict
+
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = self._frontend_recovery_snapshot(db, rid)
+            attempt = current["frontend"]
+            reservation = attempt.reservation
             candidate = snapshot["owner"]["candidate"]["id"]
-            key = RESERVATIONS + candidate
             if (current != snapshot or reservation is None or reservation.get("status") != "started"
-                    or self.checkpoint_get_db(db, rid, key + "/proof") != proof
+                    or attempt.proof != proof
                     or proof["reservation_sha256"] != digest(reservation)
-                    or self.checkpoint_get_db(db, rid, key + "/completed") is not None):
+                    or attempt.completed is not None):
                 raise StateConflict("Frontend recovery publication lost its exact active wait or durable proof")
             record = current["candidate"]
             mounts = record["runtime_mounts"]
@@ -1652,9 +1717,9 @@ class Store:
             selected = [reservation["mount"] if row == reservation["old_mount"] else row for row in mounts]
             completion = {"version": 1, "status": "completed", "proof_sha256": digest(proof), "receipt": proof["receipt"]}
             self._put(db, rid, "workspace-candidate/" + candidate, {**record, "runtime_mounts": selected})
-            self._put(db, rid, key + "/completed", completion)
+            self._put(db, rid, attempt.key + "/completed", completion, frontend_recovery=True)
             self._event(db, rid, "environment.frontend_recovery_completed",
-                        {"reservation": key, "proof_sha256": completion["proof_sha256"], "question": reservation["plan"]["question"]})
+                        {"reservation": attempt.key, "proof_sha256": completion["proof_sha256"], "question": reservation["plan"]["question"]})
         return completion
 
     def admit_resolution_diagnosis(self, rid, receipt, record, guards, updates, question_keys, questions):
@@ -1863,15 +1928,15 @@ class Store:
                 raise AA2Error("原型审核必须指定当前审批版本")
             answer = validate_answer(answer, json.loads(row["interaction"]))
             if row["key"].startswith("prerequisite/"):
-                from .candidate_frontend_recovery import OWNER, RESERVATIONS
+                from .candidate_frontend_recovery import OWNER
                 owner = self.checkpoint_get_db(db, row["run_id"], OWNER, {}) or {}
                 candidate = (owner.get("candidate") or {}).get("id")
                 if candidate:
-                    key = RESERVATIONS + candidate
-                    reservation = self.checkpoint_get_db(db, row["run_id"], key) or {}
+                    attempt = self._frontend_recovery_attempt(db, row["run_id"], candidate)
+                    reservation = attempt.reservation or {}
                     if (reservation.get("plan", {}).get("question") == qid
                             and reservation.get("status") == "started"
-                            and not self.checkpoint_get_db(db, row["run_id"], key + "/completed")):
+                            and attempt.completed is None):
                         raise AA2Error("The original frontend prerequisite is waiting for a verified recovery completion")
             db.execute("UPDATE questions SET answer=? WHERE id=?", (answer, qid))
             self._event(db, row["run_id"], "question.answered", {"question_id": qid})

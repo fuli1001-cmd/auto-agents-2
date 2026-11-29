@@ -521,6 +521,12 @@ async def test_proven_runtime_publishes_once_and_native_checks_require_original_
     assert all(row[2].cleanup_confirmed for row in launched)
     assert engine.authoring.candidates.record(ref)["runtime_mounts"][0]["backing"] == str(old)
     assert not store.get(rid, key + "/completed")
+    if replay == "exact":
+        with pytest.raises(StateConflict, match="use ordinary recovery publication"):
+            await prepare(project, rid, qid, retry_of=approved)
+        with pytest.raises(StateConflict, match="use ordinary recovery publication"):
+            await recover(project, rid, qid, "0" * 64, retry_of=approved)
+        assert not store.get(rid, key + "/retry")
     if replay in {"changed_question", "changed_runtime"}:
         if replay == "changed_question":
             store.supersede_questions(rid, question["key"])
@@ -622,3 +628,239 @@ async def test_completed_recovery_rejects_runtime_drift_before_coverage(waiting,
     assert not engine.authoring.candidates.record(ref).get("acceptance")
     assert store.get(rid, key + "/completed") == completed
     assert digest(manifest_tree(old)) == old_hash and digest(manifest_tree(ready.parent)) == conda_hash
+
+
+async def test_explicit_retry_preserves_spent_attempt_and_resumes_with_successor(waiting, tmp_path, monkeypatch):
+    engine, store, rid, question = waiting
+    project, qid = store.root.parent, question["id"]
+    ref = _candidate(store, rid)
+    key = RESERVATIONS + ref.id
+    retry_key = key + "/retry"
+    start_key = "candidate-environment/" + ref.id
+    start, wait, owner = (store.get(rid, name) for name in (start_key, WAIT, OWNER))
+    original = await prepare(project, rid, qid)
+    previous = original["plan_sha256"]
+    snapshot = store.frontend_recovery_snapshot(rid)
+    legacy_state = {key: value for key, value in snapshot.items() if key != "frontend"}
+    assert original["plan"]["state_sha256"] == digest({**legacy_state, "reserved": None})
+    assert original["plan"]["version"] == 2 and "retry_of" not in original["plan"]
+    old, ready = recovery_paths(store, rid)
+    old_hash, conda_hash = digest(manifest_tree(old)), digest(manifest_tree(ready.parent))
+    launches = observe_launches(monkeypatch, old)
+    spawn = SandboxRunner.spawn
+
+    async def offline_only(runner, argv, *args, **options):
+        assert options.get("network") is False
+        assert "create" not in argv and Path(argv[0]).name != "conda"
+        return await spawn(runner, argv, *args, **options)
+
+    def predecessor_bytes():
+        with store.connect() as db:
+            return store.checkpoint_wire_bytes_db(db, rid, key)
+
+    with pytest.raises(ToolchainUnavailable, match="cache_miss"):
+        await recover(project, rid, qid, previous)
+    prior_snapshot = store.frontend_recovery_snapshot(rid)
+    prior_record, prior_bytes = store.get(rid, key), predecessor_bytes()
+    assert [row[0] for row in launches] == ["npm"]
+    assert launches[0][2].cleanup_confirmed and not launches[0][1].exists()
+    assert not Path(prior_record["mount"]["backing"]).parent.exists()
+    assert not store.get(rid, key + "/proof") and not store.get(rid, key + "/completed")
+    approved_cache(waiting, tmp_path)
+    shared = Path(engine.config.load().shared_cache.root)
+    shared_before = manifest_tree(shared)
+    events = store.events(rid)
+    result = await asyncio.to_thread(_cli, "plan-frontend-recovery", store, rid, qid, "--retry-of", previous)
+    assert result.exit_code == 0, (result.output, result.exception)
+    fresh = json.loads(result.output)
+    approved = fresh["plan_sha256"]
+    assert fresh["plan"]["retry_of"] == {"plan_sha256": previous, "reservation_wire_sha256": digest(prior_bytes)}
+    assert approved == digest(fresh["plan"]) != previous
+    assert fresh["plan"]["wait"] == question["artifact_hash"] and fresh["plan"]["question"] == qid
+    assert predecessor_bytes() == prior_bytes and store.events(rid) == events
+
+    with pytest.raises(StateConflict, match="exact spent original approval"):
+        await prepare(project, rid, qid, retry_of="0" * 64)
+    with pytest.raises(StateConflict, match="approval or inputs changed"):
+        await recover(project, rid, qid, previous, retry_of=previous)
+    with pytest.raises(StateConflict, match="approval does not match"):
+        await recover(project, rid, qid, approved)
+    with pytest.raises(StateConflict, match="owning transaction"):
+        store.checkpoint(rid, retry_key, prior_record)
+    assert _reservations(store, rid) == [(key, prior_record)]
+
+    entered, continue_execution = asyncio.Event(), asyncio.Event()
+    execute = recovery._execute
+    publish = Store._publish_frontend_recovery
+    stale_proof = {"reservation_sha256": digest(prior_record)}
+
+    async def hold_after_retry_claim(inputs, writer, attempt):
+        assert attempt.key == retry_key
+        with pytest.raises(StateConflict, match="approval or inputs changed"):
+            writer._claim_frontend_recovery(rid, inputs.snapshot, inputs.plan, approved,
+                                           inputs.mount, attempt.reservation["mount"])
+        with pytest.raises(StateConflict, match="exact active reservation"):
+            writer._save_frontend_recovery_proof(rid, prior_snapshot, stale_proof)
+        with pytest.raises(StateConflict, match="exact active wait or durable proof"):
+            publish(writer, rid, prior_snapshot, stale_proof)
+        with pytest.raises(StateConflict, match="exact candidate registration"):
+            engine.authoring.candidates.execution_binding(ref, [], frontend_recovery=prior_record)
+        with pytest.raises(AA2Error, match="waiting for a verified recovery completion"):
+            store.answer(qid, "y", question["artifact_hash"])
+        entered.set()
+        await continue_execution.wait()
+        return await execute(inputs, writer, attempt)
+
+    def disconnect_at_publication(*args):
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SandboxRunner, "spawn", offline_only)
+        patch.setattr(recovery, "_execute", hold_after_retry_claim)
+        patch.setattr(Store, "_publish_frontend_recovery", disconnect_at_publication)
+        task = asyncio.create_task(recover(project, rid, qid, approved, retry_of=previous))
+        claim_reached = asyncio.create_task(entered.wait())
+        try:
+            done, _ = await asyncio.wait((task, claim_reached), timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                await task
+            assert claim_reached in done
+            with pytest.raises(BusyProject):
+                await recover(project, rid, qid, approved, retry_of=previous)
+            continue_execution.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            for pending in (task, claim_reached):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(task, claim_reached, return_exceptions=True)
+
+    proof = store.get(rid, retry_key + "/proof")
+    reservation = store.get(rid, retry_key)
+    assert proof["reservation_sha256"] == digest(reservation)
+    assert reservation["mount"] != prior_record["mount"]
+    assert not store.get(rid, retry_key + "/completed")
+    assert engine.authoring.candidates.record(ref)["runtime_mounts"] == [prior_record["old_mount"]]
+    assert [row[0] for row in launches] == ["npm", "npm", "node", "python"]
+    assert all(row[2].cleanup_confirmed for row in launches)
+    assert launches[1][1] != launches[0][1]
+    with pytest.raises(StateConflict, match="approval does not match"):
+        await recover(project, rid, qid, previous)
+    with pytest.raises(StateConflict, match="unused retry slot"):
+        await prepare(project, rid, qid, retry_of=previous)
+    with pytest.raises(StateConflict, match="owning transaction"):
+        store.checkpoint(rid, key + "/proof", stale_proof)
+    with pytest.raises(StateConflict, match="immutable"):
+        store.invalidate(rid, [key])
+
+    completed = await recover(project, rid, qid, approved)
+    assert completed == store.get(rid, retry_key + "/completed")
+    assert completed["proof_sha256"] == digest(proof)
+    assert store.get(rid, start_key) == start and store.get(rid, WAIT) == wait and store.get(rid, OWNER) == owner
+    assert store.question(qid) == question
+    assert predecessor_bytes() == prior_bytes
+    assert not store.get(rid, key + "/proof") and not store.get(rid, key + "/completed")
+    assert not Path(prior_record["mount"]["backing"]).parent.exists()
+    reserved = [row for row in store.events(rid) if row["kind"] == "environment.frontend_recovery_reserved"]
+    assert len(reserved) == 2 and all(row in store.events(rid) for row in events)
+    assert sum(row["kind"] == "environment.frontend_recovery_completed" for row in store.events(rid)) == 1
+
+    metadata = IntakeMetadata.model_validate(owner["metadata"])
+    commands = engine._intake_coverage_commands(metadata, engine.config.load())
+    with pytest.raises(StateConflict, match="ordinary prerequisite answer"):
+        await engine._candidate_environment(ref, rid, None, {}, coverage_commands=commands)
+    store.answer(qid, "y", question["artifact_hash"])
+    result = await asyncio.to_thread(_cli, "recover-frontend", store, rid, qid,
+                                     "--expected-sha256", approved, "--retry-of", previous)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.output) == completed
+    await engine._resume_environment_waits(rid)
+    assert store.get(rid, WAIT) is None
+    context = {"raw_requirements": engine.artifacts.read(store.get(rid, "capture")["artifact"]), "submitted_answers": [],
+               "project": engine.contexts.build(Path(owner["integration"]))}
+    await engine._candidate_intake_review(rid, metadata, context, 0)
+    coverage = store.get(rid, OWNER)["coverage_execution"]
+    assert coverage["binding"]["mounts"] == [reservation["mount"]]
+    assert coverage["environment"] == completed["receipt"]["environment"]
+    assert coverage["checks"][0]["exit_code"] == 0
+    assert [row[0] for row in launches] == ["npm", "npm", "node", "python"]
+    assert digest(manifest_tree(old)) == old_hash and digest(manifest_tree(ready.parent)) == conda_hash
+    assert manifest_tree(shared) == shared_before
+
+
+@pytest.mark.parametrize("damage", ["backing", "staging", "selected", "question", "process", "namespace"])
+async def test_explicit_retry_preserves_uncertain_predecessor(waiting, monkeypatch, damage):
+    engine, store, rid, question = waiting
+    project, qid = store.root.parent, question["id"]
+    ref = _candidate(store, rid)
+    key = RESERVATIONS + ref.id
+    previous = (await prepare(project, rid, qid))["plan_sha256"]
+
+    async def interrupt_after_claim(*args):
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recovery, "_execute", interrupt_after_claim)
+        with pytest.raises(asyncio.CancelledError):
+            await recover(project, rid, qid, previous)
+    prior = store.get(rid, key)
+    active = await prepare(project, rid, qid, retry_of=previous)
+    if damage == "backing":
+        Path(prior["mount"]["backing"]).parent.symlink_to(project / "missing-backing")
+    elif damage == "staging":
+        (store.root / "tmp" / "offline-node-interrupted").mkdir(parents=True)
+    elif damage == "selected":
+        record = engine.authoring.candidates.record(ref)
+        store.checkpoint(rid, "workspace-candidate/" + ref.id, {**record, "runtime_mounts": [prior["mount"]]})
+    elif damage == "question":
+        store.supersede_questions(rid, question["key"])
+        prerequisite = "prerequisite/" + question["artifact_hash"]
+        store.checkpoint(rid, prerequisite, 1)
+        qid = store.request(rid, prerequisite + "/1", question["prompt"], question["artifact_hash"],
+                            question["interaction"])["id"]
+    elif damage == "process":
+        write_json(store.root / "processes" / "pending.json", {"version": 3, "status": "starting",
+                   "paths": [str(project)], "cwd": str(project)})
+    else:
+        def unavailable(_):
+            raise PolicyViolation("offline namespace unavailable")
+
+        monkeypatch.setattr(recovery, "_probe_offline", unavailable)
+
+    async def unexpected_launch(*args, **kwargs):
+        pytest.fail("An uncertain predecessor must block managed launches")
+
+    monkeypatch.setattr(SandboxRunner, "spawn", unexpected_launch)
+    error = PolicyViolation if damage == "namespace" else StateConflict
+    with pytest.raises(error):
+        await prepare(project, rid, qid, retry_of=previous)
+    with pytest.raises(error):
+        await recover(project, rid, qid, active["plan_sha256"], retry_of=previous)
+    assert _reservations(store, rid) == [(key, prior)]
+
+
+async def test_interrupted_retry_consumes_its_only_slot(waiting, monkeypatch):
+    _, store, rid, question = waiting
+    project, qid = store.root.parent, question["id"]
+
+    async def interrupt_after_claim(*args):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(recovery, "_execute", interrupt_after_claim)
+    previous = (await prepare(project, rid, qid))["plan_sha256"]
+    with pytest.raises(asyncio.CancelledError):
+        await recover(project, rid, qid, previous)
+    fresh = (await prepare(project, rid, qid, retry_of=previous))["plan_sha256"]
+    with pytest.raises(asyncio.CancelledError):
+        await recover(project, rid, qid, fresh, retry_of=previous)
+
+    for prior in (previous, fresh):
+        with pytest.raises(StateConflict, match="unused retry slot"):
+            await prepare(project, rid, qid, retry_of=prior)
+    with pytest.raises(StateConflict, match="without relaunching npm"):
+        await recover(project, rid, qid, fresh, retry_of=previous)
+    with pytest.raises(StateConflict, match="without relaunching npm"):
+        await recover(project, rid, qid, fresh)
+    assert len(_reservations(store, rid)) == 2
+    assert store.question(qid) == question

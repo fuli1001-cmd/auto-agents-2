@@ -1,4 +1,4 @@
-"""One-shot offline recovery of an interrupted, reviewed coverage preparation."""
+"""Offline recovery of an interrupted, reviewed coverage preparation."""
 import os
 import shutil
 import subprocess
@@ -38,6 +38,7 @@ OWNER = "candidate/clarify"
 WAIT = "environment/prerequisite-wait"
 QUEUE = "environment/prerequisite-queue"
 RESERVATIONS = "candidate-frontend-recovery/"
+RETRY_SUFFIX = "/retry"
 
 BROWSER_PROOF = """
 const path = require('node:path');
@@ -79,13 +80,75 @@ class RecoveryInput:
     browser_root: Path
 
 
+@dataclass(frozen=True)
+class RecoveryAttempt:
+    key: str
+    reservation: dict | None
+    proof: dict | None
+    completed: dict | None
+    prior: dict | None
+
+
+def _state_sha256(snapshot):
+    # Preserve the v2 approval preimage, including its empty reservation slot.
+    return digest({**{key: value for key, value in snapshot.items() if key != "frontend"}, "reserved": None})
+
+
 def _require_managed_quiescence(root):
     directory = root / "processes"
-    if directory.is_symlink() or directory.exists() and not directory.is_dir():
+    if directory.is_symlink():
         raise StateConflict("Unsafe managed process directory")
-    for path in directory.glob("*.json"):
-        if path.is_symlink() or read_record(path).get("status") != "cleaned":
+    try:
+        paths = list(directory.iterdir())
+    except FileNotFoundError:
+        return
+    for path in paths:
+        if path.suffix == ".json" and (path.is_symlink() or not path.is_file()
+                                       or read_record(path).get("status") != "cleaned"):
             raise StateConflict("Frontend preparation recovery requires confirmed managed process cleanup")
+
+
+def _require_missing(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise StateConflict("Frontend recovery backing or staging already exists; preserve it")
+
+
+def _retry_predecessor(root, snapshot, approval):
+    attempt = snapshot["frontend"]
+    reservation = attempt.reservation
+    if not reservation or attempt.key.endswith(RETRY_SUFFIX) or attempt.prior["plan_sha256"] != approval:
+        raise StateConflict("Frontend retry requires the exact spent original approval and an unused retry slot")
+    if attempt.proof is not None or attempt.completed is not None:
+        raise StateConflict("Original frontend proof exists; use ordinary recovery publication")
+    plan = reservation["plan"]
+    ref = snapshot["owner"]["candidate"]
+    if (reservation["version"] != 2 or reservation["status"] != "started" or plan["version"] != 2
+            or plan["kind"] != "playwright_preparation_timeout" or plan.get("retry_of") is not None
+            or digest(plan) != approval
+            or plan["run"] != snapshot["run"]["id"] or plan["candidate"] != ref["id"]
+            or plan["question"] != snapshot["question"]["id"] or plan["wait"] != snapshot["wait"]["identity"]
+            or plan["state_sha256"] != _state_sha256(snapshot)):
+        raise StateConflict("Frontend retry lost its exact original wait and candidate state")
+    runtime = local_directory(Path(ref["source"]).parent / "runtime")
+    previous = runtime / ("frontend-recovery-" + approval)
+    old_mount, mount = reservation["old_mount"], reservation["mount"]
+    mounts = snapshot["candidate"]["runtime_mounts"]
+    if (mount != {**old_mount, "backing": str(previous / "node_modules")} or mounts.count(old_mount) != 1
+            or any(Path(row["backing"]).is_relative_to(previous) for row in mounts)):
+        raise StateConflict("Frontend retry requires the original runtime and no selected predecessor backing")
+    _require_missing(previous)
+    # A crash can leave temporary material before the attempt has a named backing.
+    scratch = root / "tmp"
+    try:
+        scratch.lstat()
+    except FileNotFoundError:
+        return attempt.prior
+    if any(path.name.startswith(("offline-node-", "frontend-proof-")) for path in local_directory(scratch).iterdir()):
+        raise StateConflict("Unresolved frontend staging remains; preserve it")
+    return attempt.prior
 
 
 def _reviewed_input(engine, store, rid, snapshot, config):
@@ -198,15 +261,19 @@ def _launch_inputs(manager, environment):
                                                      variables.get("PLAYWRIGHT_HOST_PLATFORM_OVERRIDE")])}
 
 
-async def _make_plan(config, store, rid, question, *, reservation=None):
+async def _make_plan(config, store, rid, question, *, reservation=None, retry_of=None):
     from .engine import WorkflowEngine
 
     _require_managed_quiescence(store.root)
     snapshot = store.frontend_recovery_snapshot(rid)
     if snapshot["question"]["id"] != question:
         raise StateConflict("Operator request does not name the exact active prerequisite question")
-    if snapshot["reserved"] != reservation:
+    if retry_of is not None:
+        prior = _retry_predecessor(store.root, snapshot, retry_of)
+    elif snapshot["frontend"].reservation != reservation:
         raise StateConflict("Frontend preparation already has a durable recovery reservation")
+    else:
+        prior = reservation["plan"].get("retry_of") if reservation else None
     cfg = config.load()
     evidence = _timeout(WorkflowEngine, snapshot)
     candidates, ref, contract = _reviewed_input(WorkflowEngine, store, rid, snapshot, cfg)
@@ -228,23 +295,29 @@ async def _make_plan(config, store, rid, question, *, reservation=None):
     plan = {
         "version": 2, "kind": "playwright_preparation_timeout", "run": rid, "question": question,
         "wait": snapshot["wait"]["identity"], "candidate": ref.id, "seal_sha256": ref.seal["hash"],
-        "state_sha256": digest({**snapshot, "reserved": None}), "coverage_commands_sha256": contract, "lock_sha256": lock_hash,
+        "state_sha256": _state_sha256(snapshot), "coverage_commands_sha256": contract, "lock_sha256": lock_hash,
         "execution_binding_sha256": digest(binding.model_dump()), "ready_sha256": digest(ready),
         "config_sha256": digest(cfg.model_dump(mode="json")), "browser_families": cfg.environment.playwright_browsers,
         "launch": launch, "timeout_cli_sha256": file_digest(cli),
     }
+    if prior is not None:
+        plan.update(version=3, retry_of=prior)
     return RecoveryInput(snapshot, plan, candidates, ref, manager, environment, profile, Path(evidence.cwd), mount, browser_root)
 
 
-async def prepare(project, rid, question):
+async def prepare(project, rid, question, *, retry_of=None):
     """Read the exact preparation and the inputs an operator can approve."""
     check_project_format(project)
     config = ConfigStore(project)
     store = Store(project, readonly=True)
     try:
         with file_lock(store.root / "controller.lock", blocking=False, existing=True):
-            inputs = await _make_plan(config, store, rid, question)
-            return {"status": "eligible", "execution_available": True, "plan_sha256": digest(inputs.plan), "plan": inputs.plan}
+            inputs = await _make_plan(config, store, rid, question, retry_of=retry_of)
+            approval = digest(inputs.plan)
+            if retry_of is not None:
+                _staged_mount(inputs, approval)
+                _probe_offline(inputs.manager.sandbox)
+            return {"status": "eligible", "execution_available": True, "plan_sha256": approval, "plan": inputs.plan}
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
         raise StateConflict("Frontend preparation recovery evidence is unavailable or malformed") from None
 
@@ -252,8 +325,9 @@ async def prepare(project, rid, question):
 def _staged_mount(inputs, approval):
     runtime = local_directory(Path(inputs.ref.source).parent / "runtime")
     backing = runtime / ("frontend-recovery-" + approval) / "node_modules"
-    if not os.access(runtime, os.W_OK | os.X_OK) or backing.resolve() != backing or os.path.lexists(backing.parent):
-        raise StateConflict("Unregistered frontend recovery backing already exists; preserve it")
+    if not os.access(runtime, os.W_OK | os.X_OK) or backing.resolve() != backing:
+        raise StateConflict("Unsafe frontend recovery backing")
+    _require_missing(backing.parent)
     return {**inputs.mount, "backing": str(backing)}
 
 
@@ -307,13 +381,13 @@ def _require_completion(completion):
         raise StateConflict("Frontend recovery command lacks successful managed completion")
 
 
-async def _execute(inputs, store, reservation):
+async def _execute(inputs, store, attempt):
     manager = EnvironmentManager(inputs.manager.config, inputs.manager.sandbox, store=store)
     candidates = CandidateWorkspace(store, manager.resources)
     ref, environment, cwd = inputs.ref, inputs.environment, inputs.cwd
+    reservation = attempt.reservation
     backing = Path(reservation["mount"]["backing"])
-    key = RESERVATIONS + ref.id
-    expected = {**inputs.snapshot, "reserved": reservation}
+    expected = {**inputs.snapshot, "frontend": attempt}
 
     def before_launch():
         _require_managed_quiescence(store.root)
@@ -324,10 +398,17 @@ async def _execute(inputs, store, reservation):
                 or digest(manager.ready_observation(binding, inputs.profile.name, environment)) != inputs.plan["ready_sha256"]
                 or _launch_inputs(manager, environment)[1] != inputs.plan["launch"]):
             raise StateConflict("Frontend recovery inputs changed before offline npm launch")
+        if attempt.key.endswith(RETRY_SUFFIX):
+            predecessor = inputs.snapshot["frontend"].reservation
+            _require_missing(Path(predecessor["mount"]["backing"]).parent)
+
+    def before_npm():
+        before_launch()
+        _require_missing(backing.parent)
 
     stage = {}
     async with manager.stage_node_cache_only(environment, populate=lambda workspace: _populate(inputs, workspace),
-            owned_browser_cache=inputs.browser_root, before_launch=before_launch, observation=stage,
+            owned_browser_cache=inputs.browser_root, before_launch=before_npm, observation=stage,
             readonly=(Path(inputs.mount["backing"]),)) as staged:
         _require_completion(stage["npm"])
         cache = stage["browser"]
@@ -366,7 +447,8 @@ async def _execute(inputs, store, reservation):
     candidates.verify_seal(ref, ref.seal)
     if digest(manifest_tree(backing)) != tree:
         raise StateConflict("Frontend dependency tree changed during proof")
-    store.checkpoint(ref.run, key + "/proof", proof)
+    _require_managed_quiescence(store.root)
+    store._save_frontend_recovery_proof(ref.run, expected, proof)
     return proof
 
 
@@ -408,8 +490,8 @@ def _require_completed_runtime(completed, reservation, proof, mounts):
     return backing
 
 
-async def recover(project, rid, question, expected_sha256):
-    """Run the approved one-shot recovery or publish its already durable proof."""
+async def recover(project, rid, question, expected_sha256, *, retry_of=None):
+    """Run the approved recovery or publish its already durable proof."""
     check_project_format(project)
     config, store = ConfigStore(project), Store(project, readonly=True)
     try:
@@ -417,22 +499,22 @@ async def recover(project, rid, question, expected_sha256):
             snapshot = store.frontend_recovery_snapshot(rid, replay_question=question)
             if snapshot["question"]["id"] != question:
                 raise StateConflict("Operator request does not name the exact active prerequisite question")
-            reservation = snapshot["reserved"]
-            if reservation is not None:
-                key = RESERVATIONS + snapshot["owner"]["candidate"]["id"]
-                if reservation["plan_sha256"] != expected_sha256:
+            attempt = snapshot["frontend"]
+            reservation = attempt.reservation
+            if reservation is not None and (retry_of is None or attempt.key.endswith(RETRY_SUFFIX)):
+                if (reservation["plan_sha256"] != expected_sha256
+                        or retry_of is not None and attempt.prior["plan_sha256"] != retry_of):
                     raise StateConflict("Frontend recovery approval does not match its durable reservation")
-                proof = store.get(rid, key + "/proof")
-                if not proof:
+                proof = attempt.proof
+                if proof is None:
                     raise StateConflict("Frontend preparation has a durable recovery reservation without proof; preserve it without relaunching npm")
-                completed = store.get(rid, key + "/completed")
-                if completed:
+                if attempt.completed is not None:
                     if reservation["plan"]["question"] != question:
                         raise StateConflict("Completed frontend recovery belongs to its original prerequisite question")
-                    _require_completed_runtime(completed, reservation, proof, snapshot["candidate"]["runtime_mounts"])
-                    return completed
+                    _require_completed_runtime(attempt.completed, reservation, proof, snapshot["candidate"]["runtime_mounts"])
+                    return attempt.completed
             else:
-                inputs = await _make_plan(config, store, rid, question)
+                inputs = await _make_plan(config, store, rid, question, retry_of=retry_of)
                 if digest(inputs.plan) != expected_sha256:
                     raise StateConflict("Frontend preparation recovery approval or inputs changed before reservation")
                 mount = _staged_mount(inputs, expected_sha256)
@@ -440,9 +522,11 @@ async def recover(project, rid, question, expected_sha256):
                 if _launch_inputs(inputs.manager, inputs.environment)[1] != inputs.plan["launch"]:
                     raise StateConflict("Frontend launch prerequisites changed before reservation")
                 writer = Store(project)
-                reservation = writer._claim_frontend_recovery(rid, inputs.snapshot, inputs.plan, expected_sha256,
-                                                               inputs.mount, mount)
-                proof = await _execute(inputs, writer, reservation)
+                _require_managed_quiescence(store.root)
+                attempt = writer._claim_frontend_recovery(rid, inputs.snapshot, inputs.plan, expected_sha256,
+                                                          inputs.mount, mount)
+                reservation = attempt.reservation
+                proof = await _execute(inputs, writer, attempt)
             inputs = await _make_plan(config, store, rid, question, reservation=reservation)
             if inputs.plan != reservation["plan"] or digest(inputs.plan) != expected_sha256:
                 raise StateConflict("Frontend preparation evidence changed before publishing recovery")
@@ -457,20 +541,18 @@ def completed_environment(engine, ref, contract):
     from .candidate_workspace import ExecutionBinding
 
     store = engine.store
-    key = RESERVATIONS + ref.id
-    completed = store.get(ref.run, key + "/completed")
-    if not completed:
+    attempt = store.frontend_recovery_attempt(ref.run, ref.id)
+    if attempt.completed is None:
         return None
-    reservation = store.get(ref.run, key)
-    proof = store.get(ref.run, key + "/proof")
-    receipt = completed["receipt"]
+    reservation, proof = attempt.reservation, attempt.proof
+    receipt = attempt.completed["receipt"]
     question = store.question(reservation["plan"]["question"])
     candidates = engine.authoring.candidates
     if (receipt["plan_hash"] != contract or receipt["final_seal"] != ref.seal
             or not question or question["answer"] != "y" or question["superseded"]
             or question["artifact_hash"] != reservation["plan"]["wait"] or store.get(ref.run, WAIT)):
         raise StateConflict("Frontend recovery handoff requires its exact completed remedy and ordinary prerequisite answer")
-    backing = _require_completed_runtime(completed, reservation, proof, candidates.record(ref)["runtime_mounts"])
+    backing = _require_completed_runtime(attempt.completed, reservation, proof, candidates.record(ref)["runtime_mounts"])
     raw = receipt["environment"]
     environment = Environment(Path(raw["prefix"]), raw["fingerprint"], raw["resolution"], raw["candidate_source"])
     binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())

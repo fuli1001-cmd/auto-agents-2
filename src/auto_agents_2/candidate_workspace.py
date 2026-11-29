@@ -1371,10 +1371,9 @@ class CandidateWorkspace:
         runtime = Path(ref.source).parent / "runtime"
         registered = data["runtime_mounts"]
         if frontend_recovery is not None:
-            from .candidate_frontend_recovery import RESERVATIONS
             if (mounts is not None or frontend_recovery.get("status") != "started"
-                    or self.store.get(ref.run, RESERVATIONS + ref.id) != frontend_recovery
-                    or frontend_recovery["old_mount"] not in registered):
+                    or self.store.frontend_recovery_attempt(ref.run, ref.id).reservation != frontend_recovery
+                    or registered.count(frontend_recovery["old_mount"]) != 1):
                 raise StateConflict("Staged frontend mount lost its exact candidate registration")
             registered = [frontend_recovery["mount"] if row == frontend_recovery["old_mount"] else row for row in registered]
         mounts = registered if mounts is None else mounts

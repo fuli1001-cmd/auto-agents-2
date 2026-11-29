@@ -430,12 +430,13 @@ def plan_frontend_recovery(
     run_id: Annotated[str, typer.Option("--run")],
     question: Annotated[str, typer.Option("--question")],
     project: Project = Path("."),
+    retry_of: Annotated[str | None, typer.Option("--retry-of", help="Exact spent original frontend approval SHA-256.")] = None,
 ):
     """Inspect an exact paused Playwright preparation and print its approval digest."""
     from .candidate_frontend_recovery import prepare
 
     try:
-        console.print_json(data=asyncio.run(prepare(project, run_id, question)))
+        console.print_json(data=asyncio.run(prepare(project, run_id, question, retry_of=retry_of)))
     except AA2Error as exc:
         fail(exc)
 
@@ -446,12 +447,13 @@ def recover_frontend(
     question: Annotated[str, typer.Option("--question")],
     expected_sha256: Annotated[str, typer.Option("--expected-sha256")],
     project: Project = Path("."),
+    retry_of: Annotated[str | None, typer.Option("--retry-of", help="Exact spent original frontend approval SHA-256.")] = None,
 ):
     """Run the approved offline frontend recovery or publish its durable proof."""
     from .candidate_frontend_recovery import recover
 
     try:
-        console.print_json(data=asyncio.run(recover(project, run_id, question, expected_sha256)))
+        console.print_json(data=asyncio.run(recover(project, run_id, question, expected_sha256, retry_of=retry_of)))
     except AA2Error as exc:
         fail(exc)
 
