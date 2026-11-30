@@ -14,10 +14,10 @@ from .util import atomic_write, digest, identifier
 class ArtifactStore:
     """Immutable content-addressed objects; the controller alone publishes references."""
 
-    def __init__(self, root: Path, *, readonly=False):
+    def __init__(self, root: Path, *, readonly=False, store=None):
         self.root = root / "artifacts"
         from .store import Store
-        self.store = Store(root.parent, readonly=readonly)
+        self.store = Store(root.parent, readonly=readonly) if store is None else store
 
     @staticmethod
     def reference(value: str | bytes | dict | list, kind: str = "document") -> dict:

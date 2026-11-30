@@ -307,7 +307,8 @@ class AuthoringService:
         self.store, self.agent = store, agent
         self.candidates = CandidateWorkspace(store, resources)
 
-    async def generate(self, spec: CandidateSpec, commit: str, context: dict, *, parent=None, initialization=None):
+    async def generate(self, spec: CandidateSpec, commit: str, context: dict, *, parent=None, initialization=None,
+                       single_attempt=False):
         schema = AUTHOR_SCHEMAS.get((spec.stage, spec.purpose))
         design_plan = (spec.contracts.get("delivery_plan_reentry")
                        or context.get("controller_plan_proposal", {}).get("version") == 3)
@@ -377,7 +378,8 @@ class AuthoringService:
             self.candidates.verify_seal(ref, ref.seal)
             return AuthoringOutcome(schema.model_validate(saved["metadata"]), ref)
         operation = spec.operation + "/workspace/" + str(spec.generation)
-        if data["status"] == "PREPARED":
+        new_writer = data["status"] == "PREPARED"
+        if new_writer:
             if initial_repair:
                 from .candidate_initial_repair import reserve_writer
                 access = reserve_writer(self.candidates, ref, attempt=saved["attempt"], publish_authoring=True)
@@ -398,6 +400,8 @@ class AuthoringService:
         transport = retained.get("provider_receipt") if isinstance(retained, dict) else None
         marked = isinstance(retained, dict) and ("ordinary_transport" in retained
                   or isinstance(transport, dict) and "ordinary_transport" in transport)
+        if single_attempt and not marked and not new_writer:
+            raise StateConflict("Design writer reservation is occupied without a verified managed result")
         if marked:
             if not isinstance(self.agent, EngineAuthorAgent):
                 raise StateConflict("Retained ordinary writer requires its Engine and managed transport receipt")
@@ -433,7 +437,7 @@ class AuthoringService:
                     metadata = await self.agent.invoke(spec.stage, context, schema, Path(ref.source), spec.run,
                                                        operation, fresh=True, access=access)
             except InvalidStructuredResponse:
-                if initial_repair:
+                if initial_repair or single_attempt:
                     # The transport's observation remains durable. This owner
                     # has not yet admitted the post-response lifecycle image.
                     raise

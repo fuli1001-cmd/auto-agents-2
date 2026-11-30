@@ -55,7 +55,7 @@ class SkillPolicyService:
 
     def __init__(self, store):
         self.store = store
-        self.artifacts = ArtifactStore(store.root, readonly=store.readonly)
+        self.artifacts = ArtifactStore(store.root, store=store)
         self.workspaces = WorkspaceManager(store.root.parent)
 
     def bind_external_domains(self, run, descriptor):

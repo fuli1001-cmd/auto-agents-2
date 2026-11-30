@@ -84,6 +84,8 @@ class OrdinaryManagedLaunch:
     projection: object = field(repr=False, default=None)
 
     def claim(self, command, cwd, env, state, paths, pinned_fds, record):
+        from .design_rejection import require_corrected_claim
+
         ticket, store = self.ticket, self.router.store
         if (state != store.root or state != ticket.state or cwd != ticket.workspace
                 or record.parent != state / "processes" or tuple(command) != self.command
@@ -100,7 +102,8 @@ class OrdinaryManagedLaunch:
         _require_projection(self.projection, self.router.sandbox, self.command, self.paths)
         frozen_policy = store.get(ticket.run, "skills/policy")
         reserve_owned_attempt(store, ticket.run, ticket.operation, ticket.provider, self.reservation(record),
-                              frozen_policy=frozen_policy, owns_db=lambda db: ticket.owns_db(store, db))
+                              frozen_policy=frozen_policy, owns_db=lambda db: ticket.owns_db(store, db)
+                              and require_corrected_claim(self, db, record))
 
     def require_current_owner(self):
         if _owner(self.lease, self.ticket.state) != self.controller:

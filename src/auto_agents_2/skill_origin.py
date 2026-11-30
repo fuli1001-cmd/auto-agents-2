@@ -23,7 +23,7 @@ ORIGIN_GIT_SETTINGS = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/
 
 def _reject_filter_helpers(project):
     configured = subprocess.run(["git", "--literal-pathspecs", "-C", str(project), *ORIGIN_GIT_SETTINGS,
-        "config", "--local", "--includes", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
+        "config", "--includes", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process)$"],
         env=git_environment(), capture_output=True, timeout=30)
     if configured.returncode != 1:
         raise StateConflict("skill_origin_git_filter_observation_unsupported")

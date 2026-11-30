@@ -697,3 +697,37 @@ def test_published_cache_rechecks_evidence_before_continuing(case, damage):
     assert case.store.get(case.run, admission.PUBLICATION)
     assert len(case.observed.browser) == len(case.observed.review) == 1
     assert_no_questions(case)
+
+
+def test_published_prototype_gate_runs_before_operator_design_reentry(case, monkeypatch):
+    from auto_agents_2 import design_rejection
+
+    assert admit(case).exit_code == 0
+    assert resume(case)["stage"] == "prototype"
+    report = case.store.get(case.run, "prototype_browser_report")
+    (case.engine.artifacts.root / report["hash"][:2] / report["hash"]).unlink()
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Operator design re-entry reached before the prototype gate")
+
+    monkeypatch.setattr(design_rejection, "start_corrected_design", forbidden)
+    stopped = resume(case)
+    assert stopped["status"] == "PAUSED" and stopped["data"]["last_error"] == admission.Blocked.code
+    assert len(case.observed.browser) == len(case.observed.review) == 1
+
+
+def test_operator_design_reentry_uses_current_published_prototype_screenshots(case):
+    from auto_agents_2 import design_rejection
+
+    assert admit(case).exit_code == 0
+    assert resume(case)["stage"] == "prototype"
+    assert design_rejection._prototype(case.engine, case.run, case.work)[3]
+    image = case.store.get(case.run, "prototype_approval")["visuals"][0]["image_artifact"]
+    (case.engine.artifacts.root / image["hash"][:2] / image["hash"]).unlink()
+    # The separate report and its reference still match the protected admission.
+    assert admission.resolve(case.store, case.engine.artifacts, case.run)[3]
+    with pytest.raises(admission.Blocked, match="browser evidence or review is no longer current"):
+        design_rejection._prototype(case.engine, case.run, case.work)
+    stopped = resume(case)
+    assert stopped["status"] == "PAUSED" and stopped["data"]["last_error"] == admission.Blocked.code
+    assert len(case.observed.browser) == len(case.observed.review) == 1

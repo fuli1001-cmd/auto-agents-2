@@ -10,7 +10,7 @@ from auto_agents_2 import design_rejection, provider_cleanup
 from auto_agents_2.candidate_workspace import CandidateRef
 from auto_agents_2.config import ConfigStore
 from auto_agents_2.engine import Replan, WorkflowEngine
-from auto_agents_2.errors import RecoveryPathExhausted
+from auto_agents_2.errors import AA2Error, RecoveryPathExhausted
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.state_codec import delete_query_db
 from auto_agents_2.util import digest, write_json
@@ -31,6 +31,10 @@ def workflow(tmp_path, monkeypatch, request):
     engine = WorkflowEngine(project)
     fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}",
                     case=getattr(request, "param", "design-replan"))
+    if getattr(request, "param", "").startswith("design-format-reentry-"):
+        settings = engine.config.load().model_dump(mode="json")
+        settings["sandbox_binary"] = engine.sandbox.binary
+        write_json(engine.config.path, settings)
 
     async def preflight(*args, **kwargs):
         return {"version": 1, "ok": True, "checks": {}, "fixture": True}
@@ -585,12 +589,15 @@ async def test_cached_native_design_requires_original_managed_success(workflow, 
 
 @pytest.mark.parametrize("workflow", ["design-format-negative"], indirect=True)
 @pytest.mark.parametrize(("parent_version", "interrupt"), [
-    (1, None), (1, "physical"), (1, "normalized"), (1, "completed"), (1, "cached"), (2, None), (2, "cached"),
+    (1, None), (1, "physical"), (1, "authority"), (1, "ledger"), (1, "normalized"), (1, "permit"),
+    (1, "cycle"), (1, "completed"), (1, "cached"), (2, None), (2, "cached"), (2, "lost-child"), (2, "lost-verdict"),
+    (2, "lost-before-normalization"), (2, "lost-before-authority"),
 ])
 async def test_native_corrected_negative_is_retained_and_blocks_design(workflow, monkeypatch, parent_version, interrupt):
     store = workflow.store
     answers = []
     retained_reviews = []
+    checkpoint_interrupted = False
     issue = design_rejection.issue_identities
     checkpoints, checkpoint = store.checkpoints, store.checkpoint
 
@@ -607,18 +614,30 @@ async def test_native_corrected_negative_is_retained_and_blocks_design(workflow,
 
     def interrupt_result(run, values, **kwargs):
         checkpoints(run, values, **kwargs)
-        if interrupt == "physical" and any(key.startswith("provider-result/design/review/")
+        if interrupt in {"physical", "lost-before-authority"} and any(key.startswith("provider-result/design/review/")
                 and key.endswith("/response-retry/1") for key in values):
             raise asyncio.CancelledError("Interrupted corrected review")
-        if interrupt == "normalized" and any(key.startswith("invocation/design/review/")
+        if interrupt in {"normalized", "lost-child"} and any(key.startswith("invocation/design/review/")
                 and value.get("recovered_from") == key.removeprefix("invocation/") + "/response-retry/1"
                 for key, value in values.items()):
             raise asyncio.CancelledError("Interrupted corrected review")
+        if interrupt in {"permit", "lost-verdict"} and any(key.startswith("recovery/permits/")
+                and value.get("outcome", {}).get("status") == "response_validated" for key, value in values.items()):
+            raise asyncio.CancelledError("Interrupted corrected review")
 
     def track_review(run, key, value):
+        nonlocal checkpoint_interrupted
         checkpoint(run, key, value)
-        if (interrupt == "completed" and key.startswith("proposal-recovery/requests/")
+        if not checkpoint_interrupted and (
+                interrupt in {"authority", "lost-before-normalization"} and key.startswith("authority/reviews/")
+                and value.get("operation", "").startswith("design/review/")
+                or interrupt == "ledger" and key == "issues"
+                and any(issue["scope"].startswith("design/review/") for issue in value.values())
+                or interrupt == "cycle" and key.startswith("recovery/cycles/")
+                and value.get("outcomes", {}).get("status") == "response_validated"
+                or interrupt == "completed" and key.startswith("proposal-recovery/requests/")
                 and value.get("phase") == "completed"):
+            checkpoint_interrupted = True
             raise asyncio.CancelledError("Interrupted corrected review")
         if key == "candidate/design" and value.get("review"):
             retained_reviews.append(value["review"])
@@ -639,13 +658,50 @@ async def test_native_corrected_negative_is_retained_and_blocks_design(workflow,
         child = operation + "/response-retry/1"
         assert store.get(rid, "provider-result/" + child)["ordinary_transport"]["version"] == 2
         alias = store.get(rid, "invocation/" + operation)
-        assert (alias is None) == (interrupt == "physical")
+        early_loss = interrupt in {"lost-before-normalization", "lost-before-authority"}
+        assert (alias is None) == (early_loss or interrupt in {"physical", "authority", "ledger"})
         assert bool(store.get(rid, "candidate/design").get("review")) == (interrupt == "cached")
         (permit,) = rows(workflow, "recovery/permits/").values()
-        assert permit["phase"] == ("completed" if interrupt in {"completed", "cached"} else "started")
+        assert permit["phase"] == ("completed" if interrupt in {"permit", "cycle", "completed", "cached", "lost-verdict"} else "started")
         spawn_count = sum(event["kind"] == "agent.spawned" for event in store.events(rid))
+        snapshot = store.get(rid, "candidate/design")
+        assert store.get(rid, "recovery/path-exhausted") is None
+
+        async def forbidden_before_exhaustion(*args, **kwargs):
+            pytest.fail("Durable corrected rejection entered ordinary execution before exhaustion")
+
+        monkeypatch.setattr(workflow, "_execute", forbidden_before_exhaustion)
+        if early_loss or interrupt in {"lost-child", "lost-verdict"}:
+            keys = ["invocation/" + child, "provider-result/" + child]
+            if interrupt == "lost-verdict":
+                keys.append("invocation/" + operation)
+                alias = None
+            store.invalidate(rid, keys)
+        if early_loss:
+            from auto_agents_2.ordinary_coverage_recovery import reconcile_design_rejection
+
+            claim = store.get(rid, "infra/" + child + "/codex")
+            assert claim["status"] == "completed"
+            negative = [row for row in rows(workflow, "authority/reviews/").values()
+                        if row["operation"] == operation and row["review"]["approved"] is False]
+            assert len(negative) == (1 if interrupt == "lost-before-normalization" else 0)
+            with pytest.raises(StateConflict, match="lost its exact managed child checkpoints"):
+                reconcile_design_rejection(workflow, rid, snapshot)
         run = await workflow.start(run_id=rid)
         assert sum(event["kind"] == "agent.spawned" for event in store.events(rid)) == spawn_count
+        if early_loss or interrupt in {"lost-child", "lost-verdict"}:
+            assert run["status"] == "PAUSED"
+            assert run["data"]["pause_reason"] == "corrected_negative_reconciliation_blocked"
+            assert store.get(rid, "candidate/design") == snapshot
+            assert store.get(rid, "recovery/path-exhausted") is None
+            assert store.get(rid, "invocation/" + operation) == alias
+            assert store.get(rid, "invocation/" + child) is None
+            assert store.get(rid, "provider-result/" + child) is None
+            if interrupt == "lost-before-normalization":
+                assert store.get(rid, "infra/" + child + "/codex") == claim
+                store.invalidate(rid, ["infra/" + child + "/codex"])
+            assert await workflow.start(run_id=rid) == run
+            return
     else:
         run = await start(workflow)
 
@@ -688,8 +744,15 @@ async def test_native_corrected_negative_is_retained_and_blocks_design(workflow,
 
     assert_blocked(run)
     spawn_count = sum(event["kind"] == "agent.spawned" for event in store.events(rid))
-    assert_blocked(await workflow.start(run_id=rid))
-    assert store.get(rid, "candidate/design") == pending and retained_reviews == [review]
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Unconsented corrected rejection entered ordinary execution")
+
+    monkeypatch.setattr(workflow, "_execute", forbidden)
+    assert await workflow.start(run_id=rid) == run
+    assert store.get(rid, "candidate/design") == pending
+    assert retained_reviews == ([review] if interrupt in {None, "cached"} else [])
+    assert [issue["count"] for issue in store.get(rid, "issues", {}).values() if issue["scope"] == operation] == [1]
     assert rows(workflow, "recovery/permits/") == {permit_key: permit}
     assert store.get(rid, "invocation/" + child) == corrected and store.get(rid, "invocation/" + operation) == alias
     assert sum(event["kind"] == "agent.spawned" for event in store.events(rid)) == spawn_count
@@ -705,17 +768,392 @@ async def test_native_corrected_negative_is_retained_and_blocks_design(workflow,
             store.checkpoint(rid, "invocation/" + operation, {**alias, "recovered_from": operation})
             diagnostic = "exact logical link"
 
-        async def blocked_by_invalid_proof(run, error):
-            assert isinstance(error, StateConflict) and diagnostic in str(error)
-            raise asyncio.CancelledError("Corrected review proof invalid")
+        from auto_agents_2.candidate_workspace import source_identity_scope
+        from auto_agents_2.models import DocumentMetadata
+        from auto_agents_2.ordinary_coverage_recovery import verify_cached_design
 
-        monkeypatch.setattr(workflow, "_wait_prerequisite", blocked_by_invalid_proof)
-        with pytest.raises(asyncio.CancelledError, match="Corrected review proof invalid"):
-            await workflow.start(run_id=rid)
+        data = workflow.authoring.candidates.record(ref)
+        with (source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]),
+              pytest.raises(StateConflict, match=diagnostic)):
+            verify_cached_design(workflow, rid, ref, DocumentMetadata.model_validate(pending["metadata"]), pending)
+        assert await workflow.start(run_id=rid) == run
         assert store.get(rid, "candidate/design") == pending and retained_reviews == [review]
         assert rows(workflow, "recovery/permits/") == {permit_key: permit}
         assert store.get(rid, "replanning/pending") is None
         assert sum(event["kind"] == "agent.spawned" for event in store.events(rid)) == spawn_count
+
+
+async def retained_design_defect(workflow, monkeypatch, *, parent_version=2):
+    issue = design_rejection.issue_identities
+
+    def issued(stage, context, *args):
+        if (parent_version == 1 and stage == "review" and context.get("review_kind") == "design"
+                and "validation_feedback" not in context):
+            return None
+        return issue(stage, context, *args)
+
+    async def approve_recheck(question):
+        assert question["key"].startswith("recovery-cycle/") and "recheck" in question["prompt"]
+        return "y"
+
+    with monkeypatch.context() as setup:
+        setup.setattr(design_rejection, "issue_identities", issued)
+        setup.setattr(workflow, "_ask", WorkflowEngine._ask.__get__(workflow))
+        setup.setattr(workflow, "question_handler", approve_recheck)
+        run = await start(workflow)
+    assert run["status"] == "PAUSED" and run["stage"] == "review"
+    assert run["data"]["last_error"] == RecoveryPathExhausted.code
+    assert workflow.store.get(run["id"], "replanning/pending") is None
+    return run["id"]
+
+
+@pytest.mark.parametrize("workflow", ["design-format-reentry-approved"], indirect=True)
+@pytest.mark.parametrize("proof_missing", [False, True])
+async def test_unconsented_corrected_rejection_restores_only_proven_hold(workflow, monkeypatch, proof_missing):
+    store = workflow.store
+    checkpoint = store.checkpoint
+
+    def after_verdict(run, key, value):
+        checkpoint(run, key, value)
+        if key == "candidate/design" and value.get("review_correction"):
+            raise asyncio.CancelledError("Offline interruption after corrected verdict")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "checkpoint", after_verdict)
+        with pytest.raises(asyncio.CancelledError, match="after corrected verdict"):
+            await retained_design_defect(workflow, fault)
+    rid = store.current()["id"]
+    phase = store.get(rid, "candidate/design")
+    assert phase["review"]["approved"] is False
+    assert store.get(rid, "recovery/path-exhausted") is None
+    starts = [event for event in store.events(rid) if event["kind"] == "agent.started"]
+    if proof_missing:
+        physical = store.get(rid, "provider-result/" + phase["review_correction"])
+        store.invalidate(rid, ["provider-cleanup/" + physical["attempt"]])
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Unconsented crash recovery entered ordinary execution")
+
+    monkeypatch.setattr(workflow, "_execute", forbidden)
+    stopped = await workflow.start(run_id=rid)
+    assert stopped["status"] == "PAUSED" and stopped["data"]["replans"] == 0
+    assert await workflow.start(run_id=rid) == stopped
+    if proof_missing:
+        assert stopped["data"]["pause_reason"] == "corrected_design_reentry_blocked"
+        assert store.get(rid, "recovery/path-exhausted") is None
+    else:
+        planned = design_rejection.design_reentry_quote(workflow.project, rid)
+        assert planned["quote"]["rejection"]["verdict"] == digest(phase["review"])
+    assert store.get(rid, "candidate/design") == phase
+    assert [event for event in store.events(rid) if event["kind"] == "agent.started"] == starts
+
+
+@pytest.mark.parametrize(("workflow", "parent_version", "interrupt", "outcome"), [
+    ("design-format-reentry-approved", 1, None, "approved"),
+    ("design-format-reentry-rejected", 2, None, "rejected"),
+    ("design-format-reentry-malformed", 2, None, "malformed"),
+    ("design-format-reentry-approved", 2, "reset", "approved"),
+    ("design-format-reentry-approved", 2, "writer", "blocked"),
+    ("design-format-reentry-approved", 2, "physical", "approved"),
+], indirect=["workflow"])
+async def test_operator_corrected_design_reentry(workflow, monkeypatch, parent_version, interrupt, outcome):
+    store = workflow.store
+    rid = await retained_design_defect(workflow, monkeypatch, parent_version=parent_version)
+    original = store.get(rid, "candidate/design")
+    ref, operation = design_review_operation(workflow, rid)
+    child = operation + "/response-retry/1"
+    (old_permit, _), = rows(workflow, "recovery/permits/").items()
+    preserved = {key: store.get(rid, key) for key in ("invocation/" + operation, "invocation/" + child,
+        "provider-result/" + child, old_permit, "recovery/path-exhausted", "infra/" + operation + "/codex")}
+    original_starts = [ev for ev in store.events(rid) if ev["kind"] == "agent.started"]
+    correction_counts = rows(workflow, "proposal-recovery/count/")
+    assert (await workflow.start(run_id=rid))["data"]["replans"] == 0
+    assert [ev for ev in store.events(rid) if ev["kind"] == "agent.started"] == original_starts
+
+    direction = "Keep the original requirement.\nPrefer the smallest change."
+    quote = design_rejection.design_reentry_quote
+    before = (store.run(rid), store.events(rid), rows(workflow, ""))
+    names = {path.name for path in store.root.iterdir()}
+    planned = quote(workflow.project, rid, direction)
+    assert {path.name for path in store.root.iterdir()} == names
+    assert (store.run(rid), store.events(rid), rows(workflow, "")) == before
+    assert planned["quote"]["rejection"]["child"] == child
+    assert planned["quote"]["seal"] == ref.seal and planned["quote"]["direction"] == direction
+    assert planned["quote"]["scope"]["candidate_generation"] == 2
+    if parent_version == 1:
+        from typer.testing import CliRunner
+
+        from auto_agents_2.cli import app
+
+        cli_args = ["--project", str(workflow.project), "--run", rid, "--direction", direction]
+        result = CliRunner().invoke(app, ["plan-design-reentry", *cli_args])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == planned
+        with pytest.raises(AA2Error, match="Unknown run"):
+            quote(workflow.project, "run_unrelated", direction, expected=planned["sha256"])
+    with pytest.raises(StateConflict, match="quote is stale"):
+        quote(workflow.project, rid, direction + "!", expected=planned["sha256"])
+    if parent_version == 1:
+        result = CliRunner().invoke(app, ["authorize-design-reentry", *cli_args, "--expected-sha256", planned["sha256"]])
+        assert result.exit_code == 0, result.output
+        receipt = json.loads(result.output)
+    else:
+        receipt = quote(workflow.project, rid, direction, expected=planned["sha256"])
+    assert receipt["actor"] == "human"
+    assert quote(workflow.project, rid, direction, expected=planned["sha256"]) == receipt
+    assert store.get(rid, "candidate/design") == original
+    assert (await workflow.start(run_id=rid, allow_resume=False))["data"]["replans"] == 0
+
+    complete_replan, begin_write, checkpoints = store.complete_replan, workflow.authoring.candidates.begin_write, store.checkpoints
+
+    def after_reset(*args, **kwargs):
+        complete_replan(*args, **kwargs)
+        raise asyncio.CancelledError("design re-entry fault injection")
+
+    def after_writer(*args, **kwargs):
+        begin_write(*args, **kwargs)
+        raise asyncio.CancelledError("design re-entry fault injection")
+
+    def after_physical(run, values, **kwargs):
+        checkpoints(run, values, **kwargs)
+        if any(key.startswith("provider-result/design/review/") for key in values):
+            raise asyncio.CancelledError("design re-entry fault injection")
+
+    if interrupt:
+        with monkeypatch.context() as injected:
+            if interrupt == "reset":
+                injected.setattr(store, "complete_replan", after_reset)
+            elif interrupt == "writer":
+                injected.setattr(workflow.authoring.candidates, "begin_write", after_writer)
+            else:
+                injected.setattr(store, "checkpoints", after_physical)
+            with pytest.raises(asyncio.CancelledError, match="fault injection"):
+                await workflow.start(run_id=rid)
+        assert store.run(rid)["data"]["replans"] == 1
+        assert store.run(rid)["status"] == "PAUSED"
+    run = await workflow.start(run_id=rid)
+    assert run["status"] == "PAUSED" and run["data"]["replans"] == 1
+    assert run["data"]["pause_reason"] == "corrected_design_reentry_" + outcome
+    assert (await workflow.start(run_id=rid)) == run
+    stopped = quote(workflow.project, rid, direction, expected=planned["sha256"])["stop"]
+    assert stopped["status"] == outcome and stopped["generation"] == 1
+    assert rows(workflow, "proposal-recovery/count/") == correction_counts
+    assert store.get(rid, "replanning/pending") is None
+    history = store.get(rid, "recovery/gate-history/0")
+    assert history["checkpoints"]["candidate/design"] == original
+    assert {key: store.get(rid, key) for key in preserved} == preserved
+    for key in ("invocation/" + operation, "invocation/" + child, "provider-result/" + child):
+        assert history["checkpoints"][key] == preserved[key]
+    new_permit = store.get(rid, history["pending"]["permit"])
+    assert (new_permit["actor"], new_permit["phase"], new_permit["action"]["action"]) == ("human", "completed", "design")
+    assert new_permit["authority_failure"]["evidence"]["review"] == original["review"]
+    assert not any(store.get(rid, key) for key in ("design", "plan", "authority/accepted/design", "authority/correction"))
+    starts = [ev["data"] for ev in store.events(rid) if ev["kind"] == "agent.started"][len(original_starts):]
+    assert [ev["stage"] for ev in starts] == ([] if interrupt == "writer" else ["design", "review"])
+    attempts = design_review_attempts(workflow)
+    assert [row[0] for row in attempts] == ["original", "correction"] + ([] if interrupt == "writer" else ["successor"])
+    successor = store.get(rid, "candidate/design")
+    assert successor["spec"]["generation"] == 2
+    if interrupt != "writer":
+        authored = (workflow.project.parent / "inert-design-authors").read_text().splitlines()
+        _, feedback, specification = json.loads(authored[-1])
+        assert len(authored) == 2 and feedback["operator_direction"] == direction
+        assert successor["request"]["controller_feedback"]["rejected_documents"] == original["metadata"]["document_refs"]
+        assert successor["request"]["specification"] == store.get(rid, "clarify")
+        assert specification["requirements"] == store.get(rid, "clarify")["requirements"]
+        assert [ref["object"]["hash"] for ref in feedback["rejected_documents"]] == [
+            ref["object"]["hash"] for ref in original["metadata"]["document_refs"]]
+        assert attempts[-1][1:] == [successor["candidate"]["source"], successor["candidate"]["seal"]["hash"]]
+        assert attempts[-1][2] != ref.seal["hash"]
+    if outcome in {"approved", "rejected"}:
+        assert successor["review"]["approved"] is (outcome == "approved")
+    else:
+        assert "review" not in successor
+
+
+@pytest.mark.parametrize("workflow", ["design-format-reentry-approved"], indirect=True)
+@pytest.mark.parametrize("drift", ["sandbox", "invocation", "cycle", "permit", "writer_cleanup",
+                                  "executable", "authorization", "authorization_and_reset"])
+async def test_operator_reentry_checks_completed_reset_before_author(workflow, monkeypatch, drift):
+    rid = await retained_design_defect(workflow, monkeypatch)
+    store = workflow.store
+    ref, _ = design_review_operation(workflow, rid)
+    candidate = workflow.authoring.candidates.record(ref)
+    before = [evt for evt in store.events(rid) if evt["kind"] == "agent.spawned"]
+    quote = design_rejection.design_reentry_quote(workflow.project, rid)
+    design_rejection.design_reentry_quote(workflow.project, rid, expected=quote["sha256"])
+    complete = store.complete_replan
+
+    def interrupt(*args, **kwargs):
+        complete(*args, **kwargs)
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as paused:
+        paused.setattr(store, "complete_replan", interrupt)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+    permit_key = store.get(rid, "recovery/gate-history/0")["pending"]["permit"]
+    permit = store.get(rid, permit_key)
+    if drift == "cycle":
+        store.invalidate(rid, ["recovery/cycles/" + permit["cycle_id"]])
+    elif drift == "permit":
+        store.checkpoint(rid, permit_key, {**permit, "reason": "Offline changed permit"})
+    elif drift == "writer_cleanup":
+        store.invalidate(rid, ["candidate-cleanup/" + candidate["writer"]["attempt"]])
+    elif drift == "executable":
+        selection = workflow.config.resolve_ordinary("design")
+        Path(selection["binary"]).resolve().write_bytes(Path("/usr/bin/false").read_bytes())
+        assert workflow.config.resolve_ordinary("design")["fingerprint"] == selection["fingerprint"]
+    elif drift.startswith("authorization"):
+        retained = rows(workflow, design_rejection.CORRECTED)
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for key in retained:
+                if key.endswith("/authorized") or drift == "authorization_and_reset" and key.endswith("/reset"):
+                    delete_query_db(db, "SELECT slot_order FROM checkpoint_records WHERE run_id=? AND key=?", (rid, key))
+        store.update(rid, status="RUNNING")  # The terminated controller left the committed reset status.
+    else:
+        cfg = workflow.config.load().model_dump(mode="json")
+        if drift == "invocation":
+            cfg["cleanup"]["interval_seconds"] += 1
+        else:
+            alternate = workflow.project.parent / "alternate-inert-sandbox"
+            alternate.write_bytes(Path(workflow.sandbox.binary).read_bytes())
+            alternate.chmod(0o700)
+            cfg["sandbox_binary"] = str(alternate)
+        write_json(workflow.config.path, cfg)
+    restarted = WorkflowEngine(workflow.project)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Incomplete operator re-entry fell through to ordinary execution")
+
+    monkeypatch.setattr(restarted, "_execute", forbidden)
+    result = await restarted.start(run_id=rid)
+    assert result["data"]["replans"] == 1
+    assert result["data"]["pause_reason"] == "corrected_design_reentry_blocked"
+    assert store.get(rid, "candidate/design") is None
+    assert [evt for evt in store.events(rid) if evt["kind"] == "agent.spawned"] == before
+
+
+@pytest.mark.parametrize("workflow", ["design-format-reentry-approved"], indirect=True)
+@pytest.mark.parametrize(("stage", "boundary"), [
+    ("design", "rejected"), ("review", "rejected"), ("design", "successor"), ("review", "executable"),
+])
+async def test_operator_reentry_rechecks_source_in_managed_claim(workflow, monkeypatch, stage, boundary):
+    from auto_agents_2 import ordinary_managed_launch
+
+    rid = await retained_design_defect(workflow, monkeypatch)
+    store = workflow.store
+    ref, parent = design_review_operation(workflow, rid)
+    quote = design_rejection.design_reentry_quote(workflow.project, rid)
+    design_rejection.design_reentry_quote(workflow.project, rid, expected=quote["sha256"])
+    reserve = ordinary_managed_launch.reserve_owned_attempt
+    attempted = []
+    before = sum(evt["kind"] == "agent.spawned" for evt in store.events(rid))
+
+    def change_before_claim(store, run, operation, provider, claim, **kwargs):
+        if claim["stage"] == stage:
+            attempted.append(operation)
+            if boundary == "successor":
+                writer = store.get(run, "authoring/" + digest(["design", 2]))
+                (Path(writer["candidate"]["source"]) / "README.md").write_text("Changed offline writer input.")
+            elif boundary == "executable":
+                binary = workflow.config.resolve_ordinary("review")["binary"]
+                Path(binary).resolve().write_bytes(Path("/usr/bin/false").read_bytes())
+            else:
+                (Path(ref.source) / "docs/aa2/design.md").write_text("Changed offline source boundary.")
+        return reserve(store, run, operation, provider, claim, **kwargs)
+
+    monkeypatch.setattr(ordinary_managed_launch, "reserve_owned_attempt", change_before_claim)
+    result = await workflow.start(run_id=rid)
+    assert result["data"]["pause_reason"] == "corrected_design_reentry_blocked"
+    operation, = attempted
+    assert store.get(rid, f"infra/{operation}/codex") is None
+    assert store.get(rid, "provider-result/" + operation) is None
+    assert store.get(rid, "invocation/" + parent)["recovered_from"] == parent + "/response-retry/1"
+    assert sum(evt["kind"] == "agent.spawned" for evt in store.events(rid)) == before + (stage == "review")
+    assert await workflow.start(run_id=rid) == result
+
+
+@pytest.mark.parametrize(("workflow", "damage"), [
+    ("design-format-negative", "dispute"), ("design-format-reentry-approved", "alias"),
+    ("design-format-reentry-approved", "cleanup"), ("design-format-reentry-approved", "authority"),
+    ("design-format-reentry-approved", "artifact"), ("design-format-reentry-approved", "after_authorization"),
+    ("design-format-reentry-approved", "prototype"), ("design-format-reentry-approved", "git_filter"),
+    ("design-format-reentry-approved", "worktree_filter"), ("design-format-reentry-approved", "migration_lock"),
+    ("design-format-reentry-approved", "gitlink"),
+], indirect=["workflow"])
+async def test_operator_design_reentry_requires_exact_pure_defect_evidence(workflow, monkeypatch, damage):
+    rid = await retained_design_defect(workflow, monkeypatch)
+    store = workflow.store
+    _, parent = design_review_operation(workflow, rid)
+    phase = store.get(rid, "candidate/design")
+    quote = design_rejection.design_reentry_quote
+    if damage == "alias":
+        key = "invocation/" + parent
+        store.checkpoint(rid, key, {**store.get(rid, key), "recovered_from": parent})
+    elif damage == "cleanup":
+        physical = store.get(rid, "provider-result/" + phase["review_correction"])
+        store.invalidate(rid, ["provider-cleanup/" + physical["attempt"]])
+    elif damage == "authority":
+        store.invalidate(rid, ["authority/reviews/" + digest(phase["review"])])
+    elif damage == "artifact":
+        store.checkpoint(rid, "candidate/design", {**phase, "review_artifact": {**phase["review_artifact"], "hash": "0" * 64}})
+    elif damage in {"git_filter", "worktree_filter"}:
+        planned = quote(workflow.project, rid)
+        if damage == "worktree_filter":
+            git(workflow.project, "config", "--local", "extensions.worktreeConfig", "true")
+            integration = store.root / "worktrees" / rid / "integration"
+            git(integration, "config", "--worktree", "filter.aa2-fixture.clean", "/usr/bin/true")
+        else:
+            git(workflow.project, "config", "--local", "filter.aa2-fixture.clean", "/usr/bin/true")
+        with pytest.raises(StateConflict, match="git_filter_observation_unsupported"):
+            quote(workflow.project, rid, expected=planned["sha256"])
+    elif damage == "migration_lock":
+        lock = store.root / "migration.lock"
+        lock.unlink()
+        names = {path.name for path in store.root.iterdir()}
+        with pytest.raises(StateConflict):
+            quote(workflow.project, rid)
+        assert not lock.exists() and {path.name for path in store.root.iterdir()} == names
+    elif damage == "gitlink":
+        from auto_agents_2 import skill_origin
+
+        planned = quote(workflow.project, rid)
+        integration = store.root / "worktrees" / rid / "integration"
+        head = git(integration, "rev-parse", "HEAD")
+        git(integration, "update-index", "--add", "--cacheinfo", f"160000,{head},offline-submodule")
+        observe = skill_origin.observe_git
+
+        def without_status(work, *args, **kwargs):
+            assert args[0] != "status", "Status reached a checkout with an index gitlink"
+            return observe(work, *args, **kwargs)
+
+        monkeypatch.setattr(skill_origin, "observe_git", without_status)
+        with pytest.raises(StateConflict, match="integration checkout with gitlinks"):
+            quote(workflow.project, rid, expected=planned["sha256"])
+    elif damage == "prototype":
+        from auto_agents_2 import prototype_admission
+        from auto_agents_2.ordinary_managed_launch import controller_lock
+
+        planned = quote(workflow.project, rid)
+        with controller_lock(store.root), store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            store._put(db, rid, prototype_admission.SELECTION, {"phase": "pending"}, prototype_admission=True)
+        with pytest.raises(prototype_admission.Blocked, match="admission is pending"):
+            quote(workflow.project, rid, expected=planned["sha256"])
+        assert not rows(workflow, design_rejection.CORRECTED)
+    elif damage == "after_authorization":
+        planned = quote(workflow.project, rid)
+        quote(workflow.project, rid, expected=planned["sha256"])
+        (Path(phase["candidate"]["source"]) / "docs/aa2/design.md").write_text("Stale architecture.")
+        assert (await workflow.start(run_id=rid))["data"]["replans"] == 0
+    if damage not in {"after_authorization", "prototype", "git_filter", "worktree_filter", "migration_lock", "gitlink"}:
+        with pytest.raises(StateConflict):
+            quote(workflow.project, rid)
+        assert not rows(workflow, design_rejection.CORRECTED)
+    assert [attempt[0] for attempt in design_review_attempts(workflow)] == ["original", "correction"]
+    assert store.get(rid, "replanning/pending") is None
 
 
 @pytest.mark.parametrize("workflow", ["design-format-twice"], indirect=True)

@@ -207,9 +207,13 @@ class Store:
             self._event(db, rid, "recovery.dispatched", {"pending_issues_retained": True})
 
     def _put(self, db, rid, key, value, *, frontend_recovery=False, clarify_anchor_recovery=False,
-             coverage_rereview=False, research_rereview=False, prototype_admission=False):
+             coverage_rereview=False, research_rereview=False, prototype_admission=False, corrected_design_reentry=False):
         from .state_codec import _transaction
         _transaction(db, write=True)
+        if key.startswith("recovery/corrected-design-reentry/") and (
+                not corrected_design_reentry or self.checkpoint_get_db(db, rid, key) is not None):
+            from .faults import StateConflict
+            raise StateConflict("Corrected design re-entry receipts require their owning transaction and are immutable")
         if key.startswith("prototype-admission/"):
             from .faults import StateConflict
             from .ordinary_managed_launch import require_controller_lock
@@ -1306,11 +1310,18 @@ class Store:
             raise StateConflict("Frontend preparation recovery records are immutable")
         if any(key == "prototype-admission" or key.startswith("prototype-admission/") for key in keys):
             raise StateConflict("Prototype admission evidence is immutable")
+        if any(key == "recovery/corrected-design-reentry"
+               or key.startswith("recovery/corrected-design-reentry/") for key in keys):
+            raise StateConflict("Corrected design re-entry evidence is immutable")
         for scope in ("coverage", "research"):
             namespace = scope + "-rereview"
             if any(key == namespace or key.startswith(namespace + "/") for key in keys):
                 raise StateConflict(scope.capitalize() + " re-review records are immutable")
         with self.connect() as db:
+            if "recovery" in keys:
+                db.execute("BEGIN IMMEDIATE")
+                if self.checkpoint_keys_db(db, rid, prefix="recovery/corrected-design-reentry/"):
+                    raise StateConflict("Corrected design re-entry evidence is immutable")
             for key in keys:
                 delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, key, len(key) + 1, key + '/'))
             self._event(db, rid, "checkpoints.invalidated", {"keys": keys})
@@ -1343,7 +1354,7 @@ class Store:
         return pending
 
     def complete_replan(self, rid, stages, recovery_refs, *, complete_permit=False, plan_review_completion=None,
-                        check_owner=None):
+                        check_owner=None, preserve=(), record_reset=None):
         """Finish a journalled rollback atomically; crash recovery cannot double count."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1399,6 +1410,8 @@ class Store:
             history_key = f"recovery/gate-history/{pending['generation']}"
             history = {"version": 1, "pending": pending, "checkpoints": removed, "recovery_refs": recovery_refs}
             self._put(db, rid, history_key, history)
+            if record_reset is not None:
+                record_reset(db, history_key, history)
             from .contract_reentry import begin
             records["authority/submitted-answers"] = self._submitted_answers(db, rid)
             for name, value in begin(records, rid, pending, history_key, history).items():
@@ -1408,10 +1421,17 @@ class Store:
                 self._put(db, rid, f"plan_revision/history/{revision}", {
                     "plan": removed["plan"], "tasks": {k: v for k, v in records.items() if k.startswith(("develop/", "task_state/"))}})
                 self._put(db, rid, "plan_revision/current", {"version": 1, "revision": revision + 1})
-            for stage in stages:
-                for prefix in ("candidate/", "invocation/", "provider-result/"):
-                    delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, prefix + stage, len(prefix + stage) + 1, prefix + stage + '/'))
-                delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, stage, len(stage) + 1, stage + '/'))
+            if preserve:
+                from .faults import StateConflict
+                if check_owner is None or not set(preserve) <= removed.keys():
+                    raise StateConflict("Gate reset lost its owner's exact preserved evidence")
+                for key in removed.keys() - set(preserve):
+                    delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND key=?', (rid, key))
+            else:
+                for stage in stages:
+                    for prefix in ("candidate/", "invocation/", "provider-result/"):
+                        delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, prefix + stage, len(prefix + stage) + 1, prefix + stage + '/'))
+                    delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, stage, len(stage) + 1, stage + '/'))
             feedback = {"stage": pending["stage"], "reason": pending["reason"], "recovery_refs": recovery_refs}
             if request:
                 feedback.update(correction_request=request, preserved_specification=records.get("clarify"),

@@ -262,6 +262,28 @@ async def test_browser_upgrade_rechecks_original_accepted_source_without_new_con
                                                      outputs=["DESIGN.md"], execution=True)
 
 
+@pytest.mark.parametrize("missing", ["report", "screenshot", "checkpoint"])
+async def test_design_reentry_requires_current_in_run_prototype_evidence(tmp_path, monkeypatch, missing):
+    from auto_agents_2 import design_rejection, prototype_admission
+
+    case = setup(tmp_path, monkeypatch)
+    engine, rid, work, _, author, seen = case
+    await run(case)
+    assert prototype_admission.resolve(engine.store, engine.artifacts, rid) is None
+    report = engine.store.get(rid, "prototype_browser_report")
+    approval = engine.store.get(rid, "prototype_approval")
+    assert design_rejection._prototype(engine, rid, work)["report"] == report
+    if missing == "checkpoint":
+        engine.store.invalidate(rid, ["prototype"])
+        assert engine.store.get(rid, "prototype_approval") == approval
+    else:
+        ref = report if missing == "report" else approval["visuals"][0]["image_artifact"]
+        (engine.artifacts.root / ref["hash"][:2] / ref["hash"]).unlink()
+    with pytest.raises(prototype_admission.Blocked, match="browser (report|evidence)|original prototype checkpoint"):
+        design_rejection._prototype(engine, rid, work)
+    assert len(author.calls) == 2 and len(seen["browser"]) == 1 and len(seen["human"]) == 1
+
+
 @pytest.mark.parametrize("damage", ["checkout", "candidate", "acceptance"])
 async def test_accepted_source_drift_blocks_recapture_before_browser(tmp_path, monkeypatch, damage):
     case = setup(tmp_path, monkeypatch)

@@ -1,13 +1,12 @@
 """Bind the one-shot correction of ordinary coverage and sealed design reviews."""
 import os
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
-from .artifacts import ArtifactStore
 from .delivery_review_correction import retry_request, state_key
 from .errors import ConfigurationError
 from .evidence import invocation_identity
@@ -165,7 +164,7 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
             or not isinstance(pointer, dict) or pointer.get("kind") != "provider_failure"):
         raise StateConflict("Ordinary review correction lost its actual managed cleanup")
     try:
-        evidence = ArtifactStore(store.root).json(pointer)
+        evidence = source.engine.artifacts.json(pointer)
     except (KeyError, OSError, TypeError, ValueError) as exc:
         raise StateConflict("Ordinary review correction lost its managed failure evidence") from exc
     expected = {"version": 1, "authority": "provider_failure_observation", "run_id": run, "attempt": attempt,
@@ -375,7 +374,7 @@ def remember_v1_design_reselection(store, run, provider, revision):
             "before": revision if before is None else before, "after": revision + 1})
 
 
-def verify_cached_design(engine, run, ref, document, pending):
+def verify_cached_design(engine, run, ref, document, pending, *, corrected_proof=False, db=None):
     """Prove the cached verdict came from the original review or its one correction."""
     from .candidate_workspace import WorkspaceAccess
     from .design_rejection import _claims
@@ -395,24 +394,27 @@ def verify_cached_design(engine, run, ref, document, pending):
     work = Path(ref.source)
     request, schema = engine._prepare_invocation_context("review",
         engine._design_review_context(ref, document, pending["request"]), ReviewResult, work, run, operation, access)
-    with store.connect() as db:
-        db.execute("BEGIN")
+    with (store.connect() if db is None else nullcontext(db)) as connection:
+        if db is None:
+            connection.execute("BEGIN")
 
         def get(name):
-            return store.checkpoint_get_db(db, run, name)
+            return store.checkpoint_get_db(connection, run, name)
 
         invocation = get("invocation/" + operation)
         rejected_parent = any(isinstance(claim, dict) and claim.get("kind") == "ordinary_shared_provider"
                               and claim.get("status") == "reserved"
-                              for claim in _claims(store, db, run, operation).values())
+                              for claim in _claims(store, connection, run, operation).values())
         correcting = ("review_correction" in pending or rejected_parent
                       or isinstance(invocation, dict) and "recovered_from" in invocation
                       or get("proposal-recovery/count/" + owner) is not None
-                      or any(store.checkpoint_keys_db(db, run, prefix=prefix + retry_prefix)
+                      or any(store.checkpoint_keys_db(connection, run, prefix=prefix + retry_prefix)
                              for prefix in ("invocation/", "provider-result/", "infra/")))
         if not correcting:
+            if corrected_proof:
+                return None
             retained = (engine._retained_ordinary_completion("review", request, schema, work, run, operation,
-                        access, tree_hash(work), invocation, require_retired_cleanup=True, db=db,
+                        access, tree_hash(work), invocation, require_retired_cleanup=True, db=connection,
                         cached_original_design=True)
                         if isinstance(invocation, dict) else None)
             transport = invocation["provider_receipt"]["ordinary_transport"] if retained and not retained[4] else {}
@@ -430,13 +432,13 @@ def verify_cached_design(engine, run, ref, document, pending):
                 if selected["fingerprint"] != transport["selection"]:
                     raise StateConflict("Cached pre-issuance design review changed its provider selection")
                 if (get(candidates._key(ref.id)) != data or get("candidate/design") != pending
-                        or transport["owner"] != legacy_design_owner(store, db, get, run, operation, request, schema,
+                        or transport["owner"] != legacy_design_owner(store, connection, get, run, operation, request, schema,
                             work, access, selected, cached_owner_rows=_legacy_cached_owner_rows(pending, data, gate))):
                     raise StateConflict("Cached pre-issuance design review lost its exact original owner")
             return gate
-    key = state_key(engine, run, "review", operation, request, schema, work, access)
-    return replay_design(engine, run, operation, request, schema, work, access, key, store.get(run, key),
-                         cached_design=pending)
+        key = state_key(engine, run, "review", operation, request, schema, work, access)
+        return replay_design(engine, run, operation, request, schema, work, access, key, get(key),
+                             cached_design=pending, corrected_proof=corrected_proof, db=connection)
 
 
 def _retained_design_gate(artifacts, ref, review_artifact, data):
@@ -504,7 +506,135 @@ def _legacy_cached_owner_rows(pending, data, gate):
     return candidate, design
 
 
-def replay_design(engine, run, operation, request, schema, work, access, key, state, *, cached_design=None):
+def _guard_missing_design_child(source, db, get):
+    """Recognize durable validation without reconstructing missing transport receipts."""
+    from .design_rejection import _claims
+    from .review_authority import validate_review
+    from .workflow_authority import review_candidate
+
+    store, run = source.engine.store, source.run
+    child = source.operation + "/response-retry/1"
+    failure = source.state.get("active", {}).get("failure", {})
+    expected = {"version": 1, "kind": "ordinary_shared_provider", "status": "completed", "pending": False,
+                "run": run, "stage": "review", "operation": child, "role": "read_only",
+                "logical_attempt": digest([child, source.access.input_seal, failure.get("id")])}
+    completed = any(isinstance(claim, dict) and claim.get("attempt") and claim.get("issuance")
+                    and key == "infra/" + child + "/" + str(claim.get("provider"))
+                    and all(claim.get(field) == value for field, value in expected.items())
+                    for key, claim in _claims(store, db, run, child).items())
+    basis = source.request["controller_review_basis"]
+    candidate = review_candidate("design", source.request)
+    verdicts = set()
+    for key, receipt in store.checkpoint_rows_db(db, run, prefix="authority/reviews/"):
+        if (isinstance(receipt, dict) and receipt.get("version") == 1 and receipt.get("operation") == source.operation
+                and receipt.get("basis") == basis and receipt.get("owned_candidate") == candidate
+                and isinstance(review := receipt.get("review"), dict) and type(review.get("approved")) is bool
+                and receipt.get("review_hash") == (review_hash := digest(review))
+                and key == "authority/reviews/" + review_hash):
+            validate_review(review, basis)
+            verdicts.add(review["approved"])
+    if verdicts == {True} or not (False in verdicts or completed):
+        return
+    failure, work_hash = _failure(source, get)
+    _permit(source, db, get, {}, failure, work_hash, replay=True)
+    raise StateConflict("Validated architecture correction lost its exact managed child checkpoints")
+
+
+def reconcile_design_rejection(engine, run, phase):
+    """Finish the active correction's durable negative without entering any workflow stage."""
+    from .candidate_workspace import CandidateRef, WorkspaceAccess, source_identity_scope
+    from .models import DocumentMetadata, ReviewResult
+
+    if phase.get("output_protocol") != "workspace-files-v1" or not phase.get("candidate") or not phase.get("metadata"):
+        return None
+    ref = CandidateRef.model_validate(phase["candidate"])
+    if ref.run != run or ref.seal is None:
+        return None
+    operation = "design/review/" + ref.seal["hash"]
+    access = WorkspaceAccess(mode="read_only", purpose="design_review", candidate=ref, input_seal=ref.seal)
+    store, candidates = engine.store, engine.authoring.candidates
+    child = operation + "/response-retry/1"
+    with store.connect() as db:
+        def get(name):
+            return store.checkpoint_get_db(db, run, name)
+
+        saved, physical, alias = (get(key) or {} for key in
+                                 ("invocation/" + child, "provider-result/" + child, "invocation/" + operation))
+        if not (saved or physical or alias.get("recovered_from") == child
+                or get("proposal-recovery/count/proposal/" + digest(["review", operation])) == 1):
+            return None
+        review = saved.get("result") or {}
+        aliased = (alias.get("result") or {}) if alias.get("recovered_from") == child else {}
+        negative = review.get("approved") is False or aliased.get("approved") is False
+        if not negative and physical and not review:
+            review = engine.artifacts.json(physical["artifact"])
+            negative = review.get("approved") is False
+        if not negative and (review.get("approved") is True or aliased.get("approved") is True):
+            return None
+    data = candidates.record(ref)
+    work = Path(ref.source)
+    with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+        request, schema = engine._prepare_invocation_context("review", engine._design_review_context(
+            ref, DocumentMetadata.model_validate(phase["metadata"]), phase["request"]),
+            ReviewResult, work, run, operation, access)
+        key = state_key(engine, run, "review", operation, request, schema, work, access)
+        state = store.get(run, key) or {}
+        if not negative:
+            if state.get("phase") == "completed":
+                verdict = engine.artifacts.json(state["result"]).get("approved")
+                if verdict is True:
+                    return None
+                if verdict is not False:
+                    raise StateConflict("Completed corrected architecture proposal has no exact verdict")
+            else:
+                permit = store.get(run, state.get("permit", "")) or {}
+                if physical or (permit.get("phase") == "completed"
+                                and permit.get("outcome", {}).get("status") == "response_validated"):
+                    raise StateConflict("Validated architecture correction lost its durable verdict")
+                if state.get("phase") == "authorized" and not saved and not physical and not aliased:
+                    source = _Source(engine, run, operation, request, schema, work, access, key, state, "retry",
+                                     stage="review")
+                    with store.connect() as db:
+                        _guard_missing_design_child(source, db, lambda name: store.checkpoint_get_db(db, run, name))
+                return None
+        if not design_review(engine, "review", operation, access):
+            raise StateConflict("Corrected architecture rejection requires its exact native review owner")
+        candidates.verify_seal(ref, ref.seal)
+        result = replay_design(engine, run, operation, request, schema, work, access, key, state,
+                               reconciling_negative=True)
+        if result is None:
+            raise StateConflict("Corrected architecture rejection has no committed managed response")
+        body = result.model_dump()
+        completed = state if state["phase"] == "completed" else {
+            **state, "phase": "completed", "result": engine.artifacts.put(body, "recovered_proposal")}
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+
+            def get(name):
+                return store.checkpoint_get_db(db, run, name)
+
+            if get("candidate/design") != phase or get(key) != state:
+                raise StateConflict("Corrected architecture rejection changed before publication")
+            candidates.verify_seal(ref, ref.seal)
+            replayed = replay_design(engine, run, operation, request, schema, work, access, key, state,
+                                     reconciling_negative=True, db=db)
+            if replayed is None or replayed.model_dump() != body:
+                raise StateConflict("Corrected architecture verdict changed before publication")
+            permit = get(state["permit"])
+            if permit["phase"] == "started":
+                outcome = {"status": "response_validated", "response_hash": digest(body)}
+                for name, value in engine.recovery_policy.completion_updates(run, state["permit"], outcome).items():
+                    store._put(db, run, name, value)
+            phase = {**phase, "review": body, "review_artifact": get("invocation/" + child)["artifact"],
+                     "review_correction": child}
+            if completed != state:
+                store._put(db, run, key, completed)
+            store._put(db, run, "candidate/design", phase)
+        return phase
+
+
+def replay_design(engine, run, operation, request, schema, work, access, key, state, *, cached_design=None,
+                  corrected_proof=False, reconciling_negative=False, db=None):
     """Verify committed correction evidence, returning the verdict or the exact cached gate."""
     from .ordinary_provider_ticket import _phase_owner
     from .workflow_authority import review_candidate
@@ -513,11 +643,14 @@ def replay_design(engine, run, operation, request, schema, work, access, key, st
         raise StateConflict("Cached ordinary design correction lost its completed proposal")
     source = _Source(engine, run, operation, request, schema, work, access, key, state, "retry", stage="review")
     completed = state.get("phase") == "completed"
+    in_transaction = db is not None
     retry_prefix = operation + "/response-retry/"
     child = retry_prefix + "1"
     store, candidates = engine.store, engine.authoring.candidates
-    with store.connect() as db:
-        db.execute("BEGIN")
+    with (store.connect() if db is None else nullcontext(db)) as connection:
+        if db is None:
+            connection.execute("BEGIN")
+        db = connection
 
         def get(name):
             return store.checkpoint_get_db(db, run, name)
@@ -529,7 +662,8 @@ def replay_design(engine, run, operation, request, schema, work, access, key, st
                 and state.get("phase") == "authorized"):
             return None  # The normal ticket must still prove a current started permit before dispatch.
         failure, work_hash = _failure(source, get)
-        permit = _permit(source, db, get, {}, failure, work_hash, completed=completed, replay=True)
+        rows = {}
+        permit = _permit(source, db, get, rows, failure, work_hash, completed=completed, replay=True)
         data = candidates.record(access.candidate)
         _, logical_attempt = _phase_owner(engine.agent, get, {}, "review", request, schema, work, run,
                                           operation, access, data, cached_design=cached_design)
@@ -544,6 +678,8 @@ def replay_design(engine, run, operation, request, schema, work, access, key, st
                 or transport.get("logical_attempt") != digest([child, access.input_seal, failure["id"]])):
             raise StateConflict("Ordinary design correction lost its exact managed child")
         cfg, execution, identity, result, raw = retained
+        if reconciling_negative and (result.approved or raw and in_transaction):
+            raise StateConflict("Startup reconciliation requires the exact retained corrected rejection")
         body = result.model_dump()
         review_hash = digest(body)
         if not raw and get("authority/reviews/" + review_hash) != {
@@ -578,11 +714,31 @@ def replay_design(engine, run, operation, request, schema, work, access, key, st
         parent = get("infra/" + operation + "/" + cfg.active_provider)
         if isinstance(parent, dict) and "issuance" not in parent and (cached_design is not None or gate is not None):
             cached_owner_rows = _legacy_cached_owner_rows(get("candidate/design"), data, gate)
-        _rejected_transport(source, engine.agent, db, get, {}, logical_attempt, work_hash,
+        _rejected_transport(source, engine.agent, db, get, rows, logical_attempt, work_hash,
                             selection=transport["selection"], persisted=not raw, alias_config=cfg,
                             cached_owner_rows=cached_owner_rows)
+        if corrected_proof:
+            from .design_rejection import _claims
+
+            parent = "infra/" + operation + "/" + cfg.active_provider
+            if (raw or not completed or gate is not None or result.approved or not cached_design
+                    or cached_design.get("review_correction") != child
+                    or set(_claims(store, db, run, operation)) != {parent}):
+                raise StateConflict("Design re-entry needs the completed corrected rejection")
+            keys = {*rows, *claims, key, candidates._key(access.candidate.id), "authority/reviews/" + review_hash,
+                    "provider-cleanup/" + published["attempt"], "invocation/" + child, "provider-result/" + child}
+            return {"parent": operation, "child": child, "permit": state["permit"], "parent_claim": parent,
+                    "verdict": review_hash, "artifact": saved["artifact"],
+                    "proposal_artifact": state["result"],
+                    "rows": {name: digest(get(name)) for name in sorted(keys)}}
+        if reconciling_negative and not raw:
+            from .review_authority import validate_review
+
+            validate_review(result, request["controller_review_basis"])
+            return result
     result = engine._validate_stage_response(result, "review", correction, run)
     if raw:
         return engine._record_invocation(run, child, "review", correction, schema, result, work, work_hash,
-                                         identity, cfg, execution, access, operation, request, None)
+                                         identity, cfg, execution, access, operation, request, None,
+                                         **({"replaying_review": True} if reconciling_negative else {}))
     return gate if cached_design is not None else result

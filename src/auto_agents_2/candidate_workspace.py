@@ -480,7 +480,7 @@ def materialize_directory_metadata(source, entries, root_contract, root_mode):
 class CandidateWorkspace:
     def __init__(self, store, resources):
         self.store, self.resources = store, resources
-        self.artifacts = ArtifactStore(store.root, readonly=getattr(store, "readonly", False))
+        self.artifacts = ArtifactStore(store.root, store=store)
 
     def _key(self, cid):
         if not cid.startswith("candidate_") or not cid.replace("_", "").isalnum():

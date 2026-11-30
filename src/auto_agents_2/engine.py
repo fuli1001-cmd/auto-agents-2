@@ -206,6 +206,7 @@ class WorkflowEngine:
     async def start(self, source: str | None = None, provider: str | None = None, run_id: str | None = None, *,
                     allow_resume: bool = True, requirements_text: str | None = None, stop_after: str | None = None):
         from . import coverage_rereview, research_rereview
+        from .design_rejection import hold_unconsented_rejection, start_corrected_design
 
         if stop_after not in {None, "provider_research", "prototype"}:
             raise AA2Error("This invocation can stop only after provider_research or prototype")
@@ -234,10 +235,17 @@ class WorkflowEngine:
                 if requested and requested["status"] in {"SUCCEEDED", "CANCELLED"}:
                     return requested
                 if requested:
+                    held = hold_unconsented_rejection(self, requested)
+                    if held is not None:
+                        return held
                     try:
                         prototype_admission.resolve(self.store, self.artifacts, requested["id"])
                     except prototype_admission.Blocked as exc:
                         return self._pause_prototype_admission(requested["id"], exc)
+                    reentry = await start_corrected_design(self, requested, provider=provider,
+                                                           allow_resume=allow_resume, stop_after=stop_after)
+                    if reentry is not None:
+                        return reentry
                     rereview = await research_rereview.startup(self, requested, provider=provider, allow_resume=allow_resume)
                     if rereview is not None:
                         return rereview
@@ -738,7 +746,13 @@ class WorkflowEngine:
             "checks": updates["recovery/observations/" + scope.removeprefix("task/")]})
 
     async def _grant_replan(self, rid, pending):
-        from .design_rejection import DesignRejection
+        from .design_rejection import CorrectedDesignRejection, DesignRejection
+
+        corrected = CorrectedDesignRejection.load(self, rid, pending)
+        if corrected is not None:
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                return self.recovery_policy.corrected_design_reset(corrected, db, pending, reserve=True)
 
         work = self.store.root / "worktrees" / rid / "integration"
         if not work.is_dir():
@@ -809,13 +823,19 @@ class WorkflowEngine:
         return pending
 
     async def _resume_replan(self, rid):
-        from .design_rejection import DesignRejection
+        from .design_rejection import CorrectedDesignRejection, DesignRejection
 
         pending = await self._grant_replan(rid, self.store.get(rid, "replanning/pending"))
         work = self.store.root / "worktrees" / rid / "integration"
         if not work.is_dir():
             work = self.project
         pending = prepare_reentry(self.store, rid, pending, work)
+        corrected = CorrectedDesignRejection.load(self, rid, pending)
+        if corrected is not None:
+            self.store.complete_replan(rid, STAGES[STAGES.index("design"):], [], complete_permit=True,
+                check_owner=lambda db, saved: self.recovery_policy.corrected_design_reset(corrected, db, saved),
+                preserve=corrected.preserve, record_reset=corrected.record_reset)
+            return
         rejection = DesignRejection.load(self, rid, pending, work)
         # Include already archived refs when recovering an interruption mid-archive.
         archived = self.archive_workers(rid, pending["generation"])
@@ -1770,7 +1790,8 @@ class WorkflowEngine:
         return cfg, execution, identity, result, raw
 
     def _record_invocation(self,rid,key,stage,context,schema,result,workspace,source_before,identity,
-                           invocation_config,execution,workspace_access,logical_operation,logical_context,logical_key):
+                           invocation_config,execution,workspace_access,logical_operation,logical_context,logical_key,
+                           *, replaying_review=False):
         from .coverage_rereview import normalization
         from .research_rereview import normalization as research_normalization
 
@@ -1782,7 +1803,8 @@ class WorkflowEngine:
             self.authority.record(rid, result, context, logical_operation or key)
             if isinstance(result, ReviewResult):
                 issue_scope = PlanReviewRecovery(self).issue_scope(rid, logical_operation or key)
-                IssueLedger(self.store, self.artifacts).record(rid, issue_scope, result, context)
+                IssueLedger(self.store, self.artifacts).record(rid, issue_scope, result, context,
+                                                               **({"replaying": True} if replaying_review else {}))
         record = {"identity": identity, "result": result.model_dump(mode="json"), "artifact": artifact,
                   **({"logical_input": logical_key} if logical_key else {})}
         if workspace_access is not None:
@@ -1930,6 +1952,12 @@ class WorkflowEngine:
         record = self.approvals.publish(rid, work, actions, human, review, visuals, self.browser_check_version())
         return self.approvals.context(record, actions=actions)
 
+    def _require_cached_prototype_approval(self, rid, work, actions):
+        current = self.approvals.current(rid, work, actions, self.browser_check_version())
+        if not current:
+            raise prototype_admission.Blocked("Cached prototype browser evidence or review is no longer current")
+        return current
+
     async def _ensure_prototype_approval(self, rid, work, prototype=None):
         """Restore the real gate for cached stages as well as freshly generated ones."""
         data = prototype if prototype is not None else self.store.get(rid, "prototype")
@@ -1943,9 +1971,7 @@ class WorkflowEngine:
             if data != admission[2]:
                 raise prototype_admission.Blocked("Admitted prototype candidate changed before the gate")
             if admission[3]:
-                current = self.approvals.current(rid, work, actions, self.browser_check_version())
-                if not current:
-                    raise prototype_admission.Blocked("Published prototype browser evidence or review is no longer current")
+                current = self._require_cached_prototype_approval(rid, work, actions)
                 return self.approvals.context(current, actions=actions)
             return await self._review_admitted_prototype(rid, work, document, admission)
         candidate_access = None
@@ -4042,26 +4068,31 @@ class WorkflowEngine:
             Path(ref.source), rid, operation, fresh=True, interactive_retry=False,
             workspace_access=WorkspaceAccess(mode="read_only", purpose="design_review", candidate=ref, input_seal=ref.seal))
 
-    async def _candidate_design(self, rid, integration, context):
+    async def _candidate_design(self, rid, integration, context, *, reentry=None):
         from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, source_identity_scope
         from .design_documents import DESIGN_SCOPES
         from .design_rejection import capture as capture_design_rejection
+        from .design_rejection import corrected_rejection_reason
         from .models import DocumentMetadata
         from .ordinary_coverage_recovery import verify_cached_design
         candidates = self.authoring.candidates
         key = "candidate/design"
         pending = self.store.get(rid, key, {})
+        if reentry is None and (pending.get("spec", {}).get("contracts") or {}).get("corrected_design_reentry"):
+            raise StateConflict("The operator-scoped architecture can only run to its recorded stop")
         sources = self.authority.identity(rid)
         upstream = {k: value for k, value in sources.items() if k not in {"design", "plan", "plan_revision/current"}}
         upstream["provider_research"] = digest(self.store.get(rid, "provider_research"))
         if not pending:
             if context["specification"] != self.store.get(rid, "clarify"):
                 raise StateConflict("Design author context does not match the accepted specification")
-            base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/design", "aa2: accepted design inputs")
+            base = (reentry.quote["integration"]["head"] if reentry is not None else self.workspaces.checkpoint(
+                integration, f"refs/aa2/{rid}/stage-input/design", "aa2: accepted design inputs"))
             spec = CandidateSpec.for_run(self.store, run=rid, operation="design", stage="design", purpose="architecture",
                 generation=self.store.run(rid)["data"].get("replans", 0) + 1, allowed_paths=DESIGN_SCOPES,
                 sensitive_paths=self.config.load().sensitive_paths,
-                contracts={"authority": digest(self.authority.identity(rid)), "specification": digest(context["specification"])})
+                contracts={"authority": digest(self.authority.identity(rid)), "specification": digest(context["specification"]),
+                           **({"corrected_design_reentry": reentry.receipt["sha256"]} if reentry is not None else {})})
             pending = {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
                        "request": context, "authority_sources": sources, "upstream_sources": upstream}
             self.store.checkpoint(rid, key, pending)
@@ -4071,7 +4102,8 @@ class WorkflowEngine:
                 or not pending.get("integrated") and pending.get("authority_sources") != sources):
             raise StateConflict("Design upstream authority, specification or submitted answers changed; preserve the stale candidate")
         if not pending.get("metadata"):
-            outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"], pending["request"])
+            outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"],
+                                                    pending["request"], **({"single_attempt": True} if reentry else {}))
             ref = outcome.candidate_ref
             seal = candidates.verify_seal(ref, ref.seal)
             paths = [path for path in seal.entries if path.endswith(".md") and path_allowed(path, DESIGN_SCOPES)]
@@ -4097,6 +4129,8 @@ class WorkflowEngine:
             return document.model_dump()
         with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
             candidates.verify_seal(ref, ref.seal)
+            if reentry is not None and document.questions:
+                return reentry.finish("questions")
             from .codex_project_scope import active as first_codex_project
             if first_codex_project(self.store,rid) and document.questions:
                 raise PolicyViolation("First isolated Codex project cannot start architecture question re-entry")
@@ -4120,12 +4154,18 @@ class WorkflowEngine:
             if data["status"] == "AUTHOR_SEALED":
                 candidates.precheck(ref)
             if candidates.record(ref)["status"] == "PRECHECKED":
+                if reentry is not None and self.artifacts.json(candidates.record(ref)["precheck"])["protected_paths"]:
+                    return reentry.finish("protection_review_required")
                 await self.authoring.review_protection(ref, pending["request"])
             cached_review = pending.get("review")
+            if reentry is not None and cached_review:
+                raise StateConflict("Operator design re-entry already has a verdict")
             if not cached_review:
                 pending.update(source_hash=tree_hash(work), review_documents=DesignDocuments(self).manifest(work),
                     review_specification=digest(self.store.get(rid, "clarify")))
                 self.store.checkpoint(rid, key, pending)
+                if reentry is not None:
+                    return await reentry.review(ref, document, pending)
                 operation = "design/review/" + ref.seal["hash"]
                 review = await self._independent_design_review(rid, ref, document, pending["request"], operation)
                 pending.update(review=review.model_dump(), review_artifact=self.artifacts.put(review.model_dump(), "review"))
@@ -4146,7 +4186,7 @@ class WorkflowEngine:
                 if "review_correction" in pending:
                     verify_cached_design(self, rid, ref, document, pending)
                     raise RecoveryPathExhausted({"design": {"evidence": key}},
-                        "The format-corrected review rejected the sealed architecture.\n" + reason)
+                                               corrected_rejection_reason(review.model_dump()))
                 raise Replan("design", reason,
                              design_rejection=pending if "native_rejection" in pending else None)
             data = candidates.record(ref)

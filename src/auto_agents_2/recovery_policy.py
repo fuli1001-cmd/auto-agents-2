@@ -699,6 +699,48 @@ class RecoveryPolicy:
                     transition=permit.get("authority_transition"), **({"db": db} if db is not None else {}))
         return permit
 
+    def corrected_design_reset(self, owner, db, pending, *, reserve=False):
+        """Consume only this corrected-origin owner's bound human decision."""
+        from .design_rejection import CorrectedDesignRejection
+        from .recovery import FailureRecord
+
+        if type(owner) is not CorrectedDesignRejection or owner.engine is not self.engine:
+            raise StateConflict("Design reset requires its verified operator receipt owner")
+        rid = owner.run
+
+        def get(key):
+            return self.store.checkpoint_get_db(db, rid, key)
+
+        phase = get("candidate/design") or {}
+        observation = {key: value for key, value in pending.items()
+                       if key not in {"granted", "permit", "correction_request", "correction_source"}}
+        failure = FailureRecord.create(kind="contract", component="controller", origin_id="gates", step="upstream",
+            obligations=["accepted_requirements"], evidence_refs=["replanning/pending", "candidate/design", owner.key],
+            evidence={"pending": observation, "review": phase.get("review"), "operator_receipt": owner.binding})
+        choice = RecoveryDecision(failure_id=failure.id, action="design", budget_owner="gates",
+                                  reason="One operator-authorized architecture revision and review",
+                                  evidence_refs=failure.evidence_refs)
+        cid = self.cycle_id(failure, {"attempt": pending["evaluation"]})
+        permit_key = "recovery/permits/" + digest([cid, owner.key])
+        cycle_key = "recovery/cycles/" + cid
+        owner.require(db, pending, permit=permit_key)
+        self.engine.authority.require_failure(rid, failure, "design", db=db)
+        permit = ActionPermit(cycle_id=cid, owner="gates", action=choice.model_dump(), actor="human",
+            source_hash=owner.quote["integration"]["tree"], plan_hash=digest(None), phase="started",
+            authority_failure=failure.model_dump(), authority_sources=owner.quote["upstream"]["authority"]).model_dump()
+        cycle = RecoveryCycle(id=cid, owner="gates", failure_id=failure.id, observation=pending["evaluation"],
+                              permits=[permit_key]).model_dump()
+        if reserve and pending.get("granted") is False and get(permit_key) is None and get(cycle_key) is None:
+            pending = {**pending, "granted": True, "permit": permit_key}
+            for key, value in ((permit_key, permit), (cycle_key, cycle), ("replanning/pending", pending)):
+                self.store._put(db, rid, key, value)
+            self.store._event(db, rid, "recovery.authorized", {"owner": "gates", "cycle": cid,
+                "action": "design", "actor": "human", "receipt": owner.key})
+        elif (pending.get("granted") is not True or pending.get("permit") != permit_key
+                or get(permit_key) != permit or get(cycle_key) != cycle):
+            raise StateConflict("Design reset lost its one human permit and cycle")
+        return pending
+
     def adopt_prepared_authority(self, rid, active, failure, journal_key):
         key = active.get("permit")
         permit = self.store.get(rid, key, {}) if key else {}

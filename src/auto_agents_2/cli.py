@@ -497,6 +497,37 @@ def recover_clarify_anchor(
         fail(exc)
 
 
+@app.command("plan-design-reentry")
+def plan_design_reentry(
+    run_id: Annotated[str, typer.Option("--run")],
+    project: Project = Path("."),
+    direction: Annotated[str | None, typer.Option("--direction", help="Bounded revision direction for the author.")] = None,
+):
+    """Quote one architecture revision and independent read-only review."""
+    from .design_rejection import design_reentry_quote
+
+    try:
+        console.print_json(data=design_reentry_quote(project.resolve(), run_id, direction))
+    except AA2Error as exc:
+        fail(exc)
+
+
+@app.command("authorize-design-reentry")
+def authorize_design_reentry(
+    run_id: Annotated[str, typer.Option("--run")],
+    expected_sha256: Annotated[str, typer.Option("--expected-sha256")],
+    project: Project = Path("."),
+    direction: Annotated[str | None, typer.Option("--direction", help="Repeat the exact direction from the quote.")] = None,
+):
+    """Authorize the exact design quote for one bounded resume."""
+    from .design_rejection import design_reentry_quote
+
+    try:
+        console.print_json(data=design_reentry_quote(project.resolve(), run_id, direction, expected=expected_sha256))
+    except AA2Error as exc:
+        fail(exc)
+
+
 @app.command("plan-coverage-rereview")
 def plan_coverage_rereview(
     run_id: Annotated[str, typer.Option("--run")],

@@ -240,7 +240,7 @@ def _predecessor(candidates, db, spec, owner):
     return cid, parent, anchors, max(row["created"] for row, _ in ownership), digest([raw, ownership])
 
 
-def _processes(root):
+def _processes(root, *, starting=None):
     from .process_records import read_record
     from .sandbox import process_start
     result = {}
@@ -251,6 +251,8 @@ def _processes(root):
                     raise StateConflict("Unclassified managed process state is present")
                 path = root / "processes" / name
                 row = read_record(path, parent_fd=fd)
+                if starting == (path, row) and row.get("status") == "starting":
+                    continue
                 if row.get("status") != "cleaned" or process_start(row["pid"]) == row["start"]:
                     raise StateConflict("Recovery requires confirmed managed process cleanup")
                 result[name] = digest(row)

@@ -304,7 +304,7 @@ def legacy_design_owner(store, db, get, run, operation, context, schema, work, a
 
 def _review_basis(router, stage, run, operation, workspace, context, schema, wire, scope):
     authority = WorkflowAuthority(SimpleNamespace(store=router.store, config=router.config,
-                                                  artifacts=ArtifactStore(router.store.root)))
+                                                  artifacts=ArtifactStore(router.store.root, store=router.store)))
     expected, exact = authority.prepare(run, stage, context, wire, workspace, operation)
     basis = expected.get("controller_review_basis") or {}
     if (schema is not exact or basis.get("scope") != scope
@@ -603,6 +603,9 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
                              else context["controller_review_basis"]["source_identity"])
             if source_inputs != dict(review_sources):
                 raise PolicyViolation("Ordinary review authority inputs changed during ownership capture")
+        from .design_rejection import bind_corrected_ticket
+
+        bind_corrected_ticket(router, get, rows, stage, context, schema, run, operation, access, data)
     issuance = None
     if ((stage, access.purpose) == ("review", "design_review")
             and (producer == "candidate/design" and operation == "design/review/" + ref.seal["hash"]

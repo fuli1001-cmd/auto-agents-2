@@ -78,10 +78,15 @@ elif design and "docs/aa2/design.md" in context.get("workspace_authoring", {}).g
     doc.parent.mkdir(parents=True, exist_ok=True)
     log = pathlib.Path(__file__).with_name("inert-design-reviews")
     number = len(log.read_text().splitlines()) + 1 if log.exists() else 1
+    if case.startswith("design-format-reentry-"):
+        with pathlib.Path(__file__).with_name("inert-design-authors").open("a") as authors:
+            print(json.dumps([str(workspace), context.get("controller_feedback"), context["specification"]]), file=authors)
     doc.write_text(f"Architecture {number}\nPreserve the README.")
     result = DocumentMetadata(summary="Offline architecture").model_dump(mode="json")
 elif design_format and context.get("review_kind") == "design":
-    assert (workspace / "docs/aa2/design.md").read_bytes() == b"Architecture 1\nPreserve the README."
+    revision = (workspace / "docs/aa2/design.md").read_text()
+    successor = case.startswith("design-format-reentry-") and revision == "Architecture 3\nPreserve the README."
+    assert successor or revision == "Architecture 1\nPreserve the README."
     assert str(workspace) in [argv[i + 2] for i, arg in enumerate(argv[:-2]) if arg == "--ro-bind"]
     assert str(workspace) not in [argv[i + 2] for i, arg in enumerate(argv[:-2]) if arg == "--bind"]
     result = authority_review(context).model_dump(mode="json")
@@ -90,8 +95,9 @@ elif design_format and context.get("review_kind") == "design":
         expected = ("invalid_structured_review_response" if case == "design-format-structural"
                     else "invalid_technical_adoption")
         assert feedback["attempt"] == 1 and feedback["authority_validation"]["code"] == expected
-        if case == "design-format-negative":
+        if case == "design-format-negative" or case.startswith("design-format-reentry-"):
             result = authority_review(context, approved=False).model_dump(mode="json")
+        if case == "design-format-negative":
             finding, = result["authority"]["findings"]
             finding.update(kind="source_dispute", owner="design", method_source="candidate",
                            method_quote="Architecture 1")
@@ -100,6 +106,13 @@ elif design_format and context.get("review_kind") == "design":
                     row["status"] = "unverified"
         elif case == "design-format-twice":
             result = {}
+    elif successor:
+        direction = context["controller_feedback"]["operator_direction"]
+        assert not direction or direction not in json.dumps(context["controller_review_basis"], ensure_ascii=False)
+        if case.endswith("-malformed"):
+            result = {}
+        elif case.endswith("-rejected"):
+            result = authority_review(context, approved=False).model_dump(mode="json")
     elif case == "design-format-structural":
         result = {}
     elif case != "design-format-valid":
@@ -109,7 +122,7 @@ elif design_format and context.get("review_kind") == "design":
             goal_ids=basis["response_contract"]["goal_ids"], method_origin="derived_choice",
             feasibility="not_yet_verified", reason="Preserve the README.").model_dump(mode="json")]
     with pathlib.Path(__file__).with_name("inert-design-reviews").open("a") as log:
-        print(json.dumps(["correction" if feedback else "original", str(workspace),
+        print(json.dumps(["successor" if successor else "correction" if feedback else "original", str(workspace),
                           context["candidate_seal"]["hash"]]), file=log)
 elif case == "design-replan" and context.get("review_kind") == "design":
     revision = (workspace / "docs/aa2/design.md").read_text().splitlines()[0]

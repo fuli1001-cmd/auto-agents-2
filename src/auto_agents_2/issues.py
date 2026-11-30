@@ -10,7 +10,7 @@ class IssueLedger:
     def __init__(self, store, artifacts):
         self.store, self.artifacts = store, artifacts
 
-    def record(self, rid, scope, review, evidence, *, publication=None):
+    def record(self, rid, scope, review, evidence, *, publication=None, replaying=False):
         authority = None
         if evidence.get("controller_review_basis") or getattr(review, "authority", None):
             from .review_authority import validate_review
@@ -22,6 +22,8 @@ class IssueLedger:
         ledger = self.store.get(rid, "issues", {})
         observed = set()
         proof = self.artifacts.put({"review": review.model_dump(), "context_identity": digest(evidence)}, "issue_observation")
+        replayed = {identity for identity, issue in ledger.items()
+                    if proof in issue["observations"]} if replaying else set()
         for index, finding in enumerate(review.findings):
             # Advisory observations stay in the archived review, not the open defect ledger.
             proof_row = next((r for r in authority.findings if r.finding_index == index), None) if authority else None
@@ -32,6 +34,8 @@ class IssueLedger:
             observed.add(identity)
             issue = ledger.setdefault(identity, {"id": identity, "scope": scope, "original": body,
                                                   "first_seen": now(), "count": 0, "observations": []})
+            if identity in replayed:
+                continue
             if proof_row:
                 issue["authority"] = {"basis_hash": authority.basis_hash, **proof_row.model_dump()}
             logs = {ref["hash"]: ref for ref in issue.get("diagnostic_evidence", [])}
