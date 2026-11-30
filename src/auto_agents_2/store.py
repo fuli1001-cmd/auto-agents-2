@@ -210,10 +210,11 @@ class Store:
              coverage_rereview=False, research_rereview=False, prototype_admission=False, corrected_design_reentry=False):
         from .state_codec import _transaction
         _transaction(db, write=True)
-        if key.startswith("recovery/corrected-design-reentry/") and (
-                not corrected_design_reentry or self.checkpoint_get_db(db, rid, key) is not None):
-            from .faults import StateConflict
-            raise StateConflict("Corrected design re-entry receipts require their owning transaction and are immutable")
+        if key.startswith("recovery/corrected-design-reentry/"):
+            missing = object()
+            if not corrected_design_reentry or self.checkpoint_get_db(db, rid, key, missing) is not missing:
+                from .faults import StateConflict
+                raise StateConflict("Corrected design re-entry receipts require their owning transaction and are immutable")
         if key.startswith("prototype-admission/"):
             from .faults import StateConflict
             from .ordinary_managed_launch import require_controller_lock

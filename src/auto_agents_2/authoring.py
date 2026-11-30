@@ -308,7 +308,7 @@ class AuthoringService:
         self.candidates = CandidateWorkspace(store, resources)
 
     async def generate(self, spec: CandidateSpec, commit: str, context: dict, *, parent=None, initialization=None,
-                       single_attempt=False):
+                       single_attempt=False, preparation=None):
         schema = AUTHOR_SCHEMAS.get((spec.stage, spec.purpose))
         design_plan = (spec.contracts.get("delivery_plan_reentry")
                        or context.get("controller_plan_proposal", {}).get("version") == 3)
@@ -340,7 +340,7 @@ class AuthoringService:
             raise StateConflict("Author input changed; retain its original request and candidate")
         if saved is None:
             ref = self.candidates.create(spec, commit, parent=parent, initialization=initialization,
-                                         edit_authority=edit_authority)
+                                         edit_authority=edit_authority, preparation=preparation)
             saved = {"version": 1, "request": request, "candidate": ref.model_dump(), "context": context,
                      "attempt": identifier("author"), "status": "prepared",
                      **({"initialization": initialization["receipt"]} if initialization is not None else {})}

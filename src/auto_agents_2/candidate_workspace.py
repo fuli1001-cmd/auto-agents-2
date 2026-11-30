@@ -635,7 +635,7 @@ class CandidateWorkspace:
         return observation
 
     def create(self, spec: CandidateSpec, commit: str, *, parent: CandidateRef | None = None, initialization=None,
-               edit_authority=None):
+               edit_authority=None, preparation=None):
         """Materialize a baseline before dispatch. Never apply a response to a checkout."""
         from .candidate_environment_prerequisite import forbid_readiness_mutation
         forbid_readiness_mutation()
@@ -648,6 +648,9 @@ class CandidateWorkspace:
         )
         from .workspace import CandidateGit
         skill_policy = policy_for(self, spec)
+        if preparation is not None and (skill_policy is None or parent is not None or initialization is not None
+                                        or edit_authority is not None):
+            raise StateConflict("Scoped candidate preparation requires a fresh skill candidate")
         if spec.purpose == "delivery_continuation" or spec.contracts.get("delivery_final_reentry"):
             from .delivery_design_reentry import require_final_creation
             require_final_creation(self, spec, commit, parent, initialization)
@@ -683,7 +686,8 @@ class CandidateWorkspace:
                 accepted_parent = True
         cid = identifier("candidate")
         if skill_policy is not None:
-            cid, new = reserve_candidate(self, spec, commit, parent, initialization, cid, edit_authority)
+            cid, new = reserve_candidate(self, spec, commit, parent, initialization, cid, edit_authority,
+                                         preparation=preparation)
             if not new:
                 retained = self.store.get(spec.run, self._key(cid), {})
                 if retained.get("status") != "PREPARED" or not retained.get("ref"):
@@ -706,10 +710,13 @@ class CandidateWorkspace:
                    **({"initialization": initialization["receipt"]} if initialization is not None else {})}
         self.store.checkpoint(spec.run, key, initial)
         source = base / "source"
-        source.mkdir(parents=True)
-        with directory_fd(source) as root:
-            initial_root = os.fstat(root)
-            root_contract = [initial_root.st_dev, initial_root.st_ino, stat.S_IMODE(initial_root.st_mode)]
+        if preparation is not None:
+            root_contract = preparation.create_source(base)
+        else:
+            source.mkdir(parents=True)
+            with directory_fd(source) as root:
+                initial_root = os.fstat(root)
+                root_contract = [initial_root.st_dev, initial_root.st_ino, stat.S_IMODE(initial_root.st_mode)]
         (source / ".git").mkdir()
         (base / "runtime").mkdir()
         control.mkdir(parents=True)

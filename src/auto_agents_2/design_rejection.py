@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .action_authority import transition_effects
-from .candidate_workspace import CandidateRef, WorkspaceAccess, source_identity_scope
+from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, source_identity_scope
 from .decisions import (
     DecisionRequest,
     DecisionResult,
@@ -33,6 +33,7 @@ from .models import DocumentMetadata, ReviewResult
 from .recovery import FailureRecord, RecoveryDecision
 from .recovery_identity import authorization_binding
 from .review_authority import source_identity
+from .state_codec import checkpoint_wire_sha256_db
 from .util import digest, file_lock, redact
 from .workflow_authority import review_candidate
 from .workspace import git, source_manifest, source_manifest_hash, tree_hash
@@ -827,9 +828,15 @@ def bind_corrected_ticket(router, get, rows, stage, context, schema, run, operat
         return
     _require(owner is not None and owner.engine.agent is router and owner.run == run
              and marker == owner.receipt["sha256"] and get(owner.key) == owner.receipt
-             and get(owner.slot + "/reset") and get(owner.slot + "/finished") is None,
+             and get(owner.slot + "/reset") and get(owner.stop_key) is None,
              "Managed design call lost its exact re-entry owner")
-    rows.update({key: get(key) for key in (owner.key, owner.slot + "/reset", owner.slot + "/finished")})
+    rows.update({key: get(key) for key in (owner.key, owner.slot + "/reset", owner.stop_key)})
+    if owner.legacy:
+        admission = get(owner.admission_key)
+        _require(admission and admission["authorization"] == owner.binding
+                 and admission["candidate"] == access.candidate.id,
+                 "Managed design call changed its preparation reservation")
+        rows.update({owner.admission_key: admission, owner.slot + "/finished": get(owner.slot + "/finished")})
     generation = owner.quote["scope"]["candidate_generation"]
     _require(data["spec"]["generation"] == generation, "Managed design call lost its successor generation")
     if (stage, access.mode, access.purpose) == ("design", "candidate_write", "architecture"):
@@ -854,7 +861,7 @@ def require_corrected_claim(launch, db, record):
         return True
     _require(owner is not None and owner.key in guards, "Managed design claim lost its active re-entry owner")
     stage, context, schema, workspace, run, operation, _, access = launch.request
-    owner.successor(db, starting=(record, {"version": 3, "status": "starting",
+    owner.successor(db, claiming=launch, starting=(record, {"version": 3, "status": "starting",
                     "paths": [str(path) for path in launch.paths], "cwd": str(workspace)}))
     _require(digest(asdict(launch.projection.executable)) == owner.quote["selection"]["executables"][stage],
              "Managed design claim changed the authorized provider executable")
@@ -904,7 +911,10 @@ def design_reentry_quote(project, run, direction=None, *, expected=None):
                 _require(expected == receipt["sha256"] and direction == receipt["quote"]["direction"],
                          "This architecture rejection already has its one exact authorization")
                 stop = store.checkpoint_get_db(db, run, key.removesuffix("/authorized") + "/finished")
-                return {**receipt, "stop": stop} if stop else receipt
+                resumed = store.checkpoint_get_db(db, run, key.removesuffix("/authorized") +
+                                                  "/preparation-resume/finished")
+                return {**receipt, **({"stop": stop} if stop else {}),
+                        **({"preparation_resume_stop": resumed} if resumed else {})}
             engine = object.__new__(WorkflowEngine)
             engine.store = store if expected is None else Store(project, readonly=True)
             engine.config = ConfigStore(project)
@@ -936,6 +946,7 @@ class CorrectedDesignRejection:
     run: str
     key: str
     receipt: dict
+    legacy: bool = False
 
     @property
     def quote(self):
@@ -952,6 +963,14 @@ class CorrectedDesignRejection:
     @property
     def slot(self):
         return self.key.removesuffix("/authorized")
+
+    @property
+    def admission_key(self):
+        return self.slot + "/preparation-resume"
+
+    @property
+    def stop_key(self):
+        return (self.admission_key if self.legacy else self.slot) + "/finished"
 
     @property
     def preserve(self):
@@ -1006,7 +1025,7 @@ class CorrectedDesignRejection:
             key: digest(get(key)) for key in (history_key, permit_key, cycle_key)}}
         self.engine.store._put(db, self.run, self.slot + "/reset", result, corrected_design_reentry=True)
 
-    def successor(self, db, *, starting=None):
+    def reset_source(self, db):
         from .skill_origin import observe_git
 
         store, run = self.engine.store, self.run
@@ -1023,11 +1042,27 @@ class CorrectedDesignRejection:
         cycle_key = "recovery/cycles/" + permit.get("cycle_id", "")
         reset_rows = {key: get(key) for key in (history_key, permit_key, cycle_key)}
         cleanup = {key: get(key) for key in quote["managed_cleanup"]}
-        _require(_generation(db, run) == generation - 1 and get(self.key) == self.receipt
-                 and get(self.slot + "/finished") is None and all(reset_rows.values())
+        cycle = reset_rows[cycle_key] or {}
+        outcome = {"status": "gate_reset", "stage": "design"}
+        replans = _generation(db, run)
+        _require(type(quote["generation"]) is int and generation == quote["generation"] + 2
+                 and type(replans) is int and replans == generation - 1 and get(self.key) == self.receipt
+                 and not store.checkpoint_keys_db(db, run, prefix=PENDING)
+                 and all(reset_rows.values()) and history["version"] == 1
                  and get(self.slot + "/reset") == {"authorization": self.binding, "rows": {
                      key: digest(value) for key, value in reset_rows.items()}}
-                 and pending.get("corrected_design_reentry") == self.binding and digest(phase) == quote["phase_sha256"]
+                 and pending.get("corrected_design_reentry") == self.binding
+                 and (pending["stage"], pending["generation"], pending["granted"], pending["controller_owned"],
+                      pending["supersede_keys"]) == ("design", quote["generation"], True, True, [])
+                 and pending["reason"] == get(_EXHAUSTED)["reason"]
+                 and (permit["actor"], permit["phase"], permit["owner"], permit["action"]["action"]) ==
+                     ("human", "completed", "gates", "design")
+                 and permit["outcome"] == outcome and permit["outcome_hash"] == digest(outcome)
+                 and permit["authority_failure"]["evidence"]["operator_receipt"] == self.binding
+                 and (cycle["id"], cycle["owner"], cycle["failure_id"], cycle["observation"], cycle["phase"],
+                      cycle["permits"], cycle["outcomes"]) == (permit["cycle_id"], "gates",
+                      permit["action"]["failure_id"], pending["evaluation"], "completed", [permit_key], outcome)
+                 and digest(phase) == quote["phase_sha256"]
                  and all(digest(get(key)) == sha for key, sha in proof["rows"].items())
                  and {key: digest(row) for key, row in cleanup.items()} == quote["managed_cleanup"]
                  and all(archived.get(key) == get(key) for key in self.preserve)
@@ -1045,7 +1080,95 @@ class CorrectedDesignRejection:
         data = candidates.record(candidate)
         with source_identity_scope(candidate, data["spec"]["sensitive_paths"], data["placeholders"]):
             candidates.verify_seal(candidate, candidate.seal)
+        return phase, cleanup
+
+    def expected_marker(self, db, phase):
+        get = _reader(self.engine.store, db, self.run)
+        upstream = _upstream(self.engine.store, db, self.run, get)
+        sources = upstream["authority"]
+        context = self.author_context(phase)
+        _require(context["specification"] == get("clarify"), "Retained architecture specification changed")
+        return self.engine._design_marker(self.run, phase["base"], context, sources,
+            {**{key: value for key, value in sources.items() if key not in {"design", "plan", "plan_revision/current"}},
+             "provider_research": upstream["provider_research"]}, self.quote["scope"]["candidate_generation"], reentry=self)
+
+    def legacy_stop(self, db):
+        from .design_documents import DESIGN_SCOPES
+
+        generation = self.quote["generation"]
+        stop = self.engine.store.checkpoint_get_db(db, self.run, self.slot + "/finished")
+        _require(type(generation) is int and generation >= 0
+                 and self.quote["scope"] == {"candidate_generation": generation + 2,
+                     "design_attempts": 1, "read_only_reviews": 1,
+                     "allowed_paths": DESIGN_SCOPES, "stop_before": "design_acceptance"}
+                 and (self.quote["direction"] is None or isinstance(self.quote["direction"], str)
+                      and self.quote["direction"].strip() and len(self.quote["direction"]) <= 4096)
+                 and digest(stop) == digest({"status": "blocked", "code": StateConflict.code,
+                     "authorization": self.binding, "generation": generation + 1}),
+                 "Saved design stop has no legacy preparation position")
+        return checkpoint_wire_sha256_db(db, self.run, self.slot + "/finished")
+
+    def preparation_binding(self, get, wire_hash, marker, candidate):
+        return {"version": 1, "authorization": self.binding, "finished_sha256": wire_hash,
+                "reset_sha256": digest(get(self.slot + "/reset")), "marker_sha256": digest(marker),
+                "generation": self.quote["scope"]["candidate_generation"], "candidate": candidate}
+
+    def require_preparation_resume(self, db, phase):
+        from .skill_candidates import reservation_inputs, reservation_value
+
+        store, run = self.engine.store, self.run
+        get = _reader(store, db, run)
+        expected = self.expected_marker(db, phase)
+        spec = CandidateSpec.model_validate(expected["spec"])
+        key, legacy_key, guard, request = reservation_inputs(spec, expected["base"], None, None, None)
+        admission = get(self.admission_key) or {}
+        cid = admission["candidate"]
+        marker = get(DESIGN)
+        _require(re.fullmatch(r"candidate_[0-9a-f]{16}", cid)
+                 and admission == self.preparation_binding(get, self.legacy_stop(db), expected, cid)
+                 and digest({key: marker[key] for key in expected}) == digest(expected)
+                 and get(key) == reservation_value(spec, expected["base"], cid, None)
+                 and not store.checkpoint_keys_db(db, run, prefix=legacy_key)
+                 and get(guard) == {"request": request, "candidate": cid},
+                 "Design preparation resume lost its exact candidate reservation")
+        return cid
+
+    def needs_workspace(self, db, phase):
+        from .skill_candidates import reservation_inputs
+
+        store, run = self.engine.store, self.run
+        get = _reader(store, db, run)
+        generation = self.quote["scope"]["candidate_generation"]
+        if get("authoring/" + digest(["design", generation])) is not None:
+            return False
+        if get(DESIGN) is None:
+            return True
+        marker = self.expected_marker(db, phase)
+        _require(digest(get(DESIGN)) == digest(marker), "Design successor has an incomplete marker")
+        spec = CandidateSpec.model_validate(marker["spec"])
+        slot, legacy, guard, _ = reservation_inputs(spec, marker["base"], None, None, None)
+        return not store.checkpoint_rows_db(db, run, keys=(slot, legacy, guard))
+
+    def successor(self, db, *, starting=None, claiming=None):
+        store, run = self.engine.store, self.run
+        get = _reader(store, db, run)
+        _require(self.stop_key not in store.checkpoint_keys_db(db, run, prefix=self.stop_key),
+                 "Design successor already has a stop")
+        phase, cleanup = self.reset_source(db)
+        cid = self.require_preparation_resume(db, phase) if self.legacy else None
+        quote = self.quote
+        generation = quote["scope"]["candidate_generation"]
         successor = get(DESIGN) or {}
+        if cid is not None:
+            lifecycle = get(self.engine.authoring.candidates._key(cid))
+            author = get("authoring/" + digest(["design", generation]))
+            _require((lifecycle is None or lifecycle["spec"] == successor["spec"]
+                      and lifecycle["baseline_commit"] == successor["base"])
+                     and (author is None or lifecycle and author["candidate"]["id"] == cid
+                          and author["candidate"]["run"] == run)
+                     and (not successor.get("metadata") or author and author["status"] == "sealed"
+                          and author["candidate"] == successor.get("candidate")),
+                     "Design preparation resume changed its candidate or writer")
         operations = [f"design/workspace/{generation}"]
         if successor:
             _require(successor["spec"]["generation"] == generation
@@ -1055,11 +1178,17 @@ class CorrectedDesignRejection:
                      and not successor.get("integrated") and not successor.get("review"),
                      "A different candidate occupies the authorized architecture successor")
             if successor.get("candidate"):
+                _require(cid is None or successor["candidate"]["id"] == cid,
+                         "Design successor changed its preparation candidate")
                 operations.append("design/review/" + successor["candidate"]["seal"]["hash"])
+        if cid is not None:
+            from .corrected_design_preparation import require_successor_launches
+
+            require_successor_launches(self, db, operations, successor, lifecycle, author, claiming=claiming)
         # The successor may be opening its writer. Reuse the verified, quote-bound cleanup facts.
         cleanups = {key.removeprefix("provider-cleanup/"): row for key, row in cleanup.items()
                     if key.startswith("provider-cleanup/")}
-        _quiet(self.engine, db, run, parent_claim=proof["parent_claim"], successor=operations, starting=starting,
+        _quiet(self.engine, db, run, parent_claim=quote["rejection"]["parent_claim"], successor=operations, starting=starting,
                cleanups=cleanups)
         return phase
 
@@ -1124,9 +1253,14 @@ class CorrectedDesignRejection:
         with store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             get = _reader(store, db, run)
-            _require(get(self.key) == self.receipt and not get(self.slot + "/finished"),
+            _require(get(self.key) == self.receipt
+                     and self.stop_key not in store.checkpoint_keys_db(db, run, prefix=self.stop_key),
                      "Design re-entry stop receipt already exists or lost its authorization")
-            result = {"status": status, "authorization": self.binding, "generation": _generation(db, run)}
+            result = {"version": 1, "status": status, "authorization": self.binding, "generation": _generation(db, run)}
+            if self.legacy:
+                archived, _ = self.reset_source(db)
+                self.require_preparation_resume(db, archived)
+                result["preparation_resume"] = digest(get(self.admission_key))
             if phase is not None:
                 self.successor(db)
                 _require(get(DESIGN) == {key: value for key, value in phase.items()
@@ -1138,55 +1272,108 @@ class CorrectedDesignRejection:
                               artifact=phase["review_artifact"])
             if code:
                 result["code"] = code
-            store._put(db, run, self.slot + "/finished", result, corrected_design_reentry=True)
+            store._put(db, run, self.stop_key, result, corrected_design_reentry=True)
             store._update_run(db, run, status="PAUSED", pause_reason="corrected_design_reentry_" + status)
         return store.run(run)
 
 
 async def start_corrected_design(engine, requested, *, provider, allow_resume, stop_after):
+    from .candidate_preparation import CandidatePreparation, WorkspacePreparationError
+    from .corrected_design_preparation import legacy_position
     from .providers import ProviderRouter
 
     store, run = engine.store, requested["id"]
     owner = None
     try:
         with store.connect() as db:
-            authorization = _authorization(store, db, run)
-            if authorization is None:
+            if _authorization(store, db, run) is None:
                 return None
-            owner = CorrectedDesignRejection(engine, run, *authorization)
-            if not allow_resume or store.checkpoint_get_db(db, run, owner.slot + "/finished"):
-                return requested
-        if (not isinstance(engine.agent, ProviderRouter) or stop_after is not None
-                or provider not in (None, owner.quote["selection"]["provider"])):
-            store.event(run, "design_reentry.blocked", {"code": "different_provider_or_boundary"})
-            return requested
         with file_lock(store.root / "config.lock", blocking=False, existing=True):
-            if owner.prepare():
-                await engine._resume_replan(run)
+            preparation = None
             with store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
-                phase = owner.successor(db)
-                store._update_run(db, run, status="RUNNING", pause_reason=None)
+                authorization = _authorization(store, db, run)
+                _require(authorization, "Design re-entry lost its human authorization")
+                key, receipt = authorization
+                slot = key.removesuffix("/authorized")
+                keys = set(store.checkpoint_keys_db(db, run, prefix=slot + "/"))
+                owner = CorrectedDesignRejection(engine, run, key, receipt, legacy=slot + "/finished" in keys)
+                if not allow_resume or owner.legacy and owner.stop_key in keys:
+                    return requested
+                if not owner.legacy and (any(name.startswith(owner.admission_key) for name in keys)
+                        or requested["data"].get("pause_reason") == "corrected_design_reentry_blocked"):
+                    return requested
+                if (not isinstance(engine.agent, ProviderRouter) or stop_after is not None
+                        or provider not in (None, owner.quote["selection"]["provider"])):
+                    store._event(db, run, "design_reentry.blocked", {"code": "different_provider_or_boundary"})
+                    return requested
+                get = _reader(store, db, run)
+                stop = get(slot + "/finished")
+                if owner.legacy and (not isinstance(stop, dict) or "version" in stop or stop.get("status") != "blocked"):
+                    return requested
+                legacy_pending = owner.legacy and owner.admission_key not in keys
+                reset_pending = not owner.legacy and _generation(db, run) == owner.quote["generation"]
+                if legacy_pending:
+                    phase, wire_hash, marker = legacy_position(owner, db)
+                elif reset_pending:
+                    pending = get(PENDING)
+                    owner.require(db, pending, permit=(pending or {}).get("permit"))
+                else:
+                    phase = owner.successor(db)
+
+                def admit(db, cid):
+                    _, current_wire_hash, current_marker = legacy_position(owner, db)
+                    _require((current_wire_hash, current_marker) == (wire_hash, marker),
+                             "Legacy design preparation changed before reservation")
+                    value = owner.preparation_binding(_reader(store, db, run), wire_hash, marker, cid)
+                    store._put(db, run, owner.admission_key, value, corrected_design_reentry=True)
+                    store._update_run(db, run, status="RUNNING", pause_reason=None)
+
+                needs_preparation = legacy_pending or reset_pending or (not owner.legacy and owner.needs_workspace(db, phase))
+                if needs_preparation:
+                    try:
+                        preparation = CandidatePreparation.probe(store.root, run,
+                            owner.quote["scope"]["candidate_generation"], receipt["sha256"],
+                            admit=admit if legacy_pending else None)
+                    except WorkspacePreparationError as exc:
+                        store._event(db, run, "design_reentry.blocked", {"code": exc.code, "reason": exc.requirement.reason})
+                        if not owner.legacy and not reset_pending and requested["status"] == "RUNNING":
+                            store._update_run(db, run, status="PAUSED",
+                                              pause_reason="corrected_design_reentry_preparation_blocked")
+
+            if needs_preparation and preparation is None:
+                return store.run(run)
+            if reset_pending and owner.prepare():
+                await engine._resume_replan(run)
+            if not legacy_pending:
+                with store.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    phase = owner.successor(db)
+                    store._update_run(db, run, status="RUNNING", pause_reason=None)
             token = _CORRECTED_DISPATCH.set(owner)
             try:
-                return await engine._candidate_design(run, owner.integration, owner.author_context(phase), reentry=owner)
+                return await engine._candidate_design(run, owner.integration, owner.author_context(phase),
+                                                      reentry=owner, preparation=preparation)
             finally:
                 _CORRECTED_DISPATCH.reset(token)
     except BusyProject:
         return store.run(run)
     except (asyncio.CancelledError, PostCommitError) as exc:
-        if owner and not store.get(run, owner.slot + "/finished"):
+        if owner and not store.get(run, owner.stop_key) and (not owner.legacy or store.get(run, owner.admission_key)):
             store.update(run, status="PAUSED", pause_reason="corrected_design_reentry_interrupted")
         if isinstance(exc, asyncio.CancelledError):
             raise
         return store.run(run)
     except (AA2Error, *_BAD_EVIDENCE) as exc:
-        if owner and not store.get(run, owner.slot + "/finished") and (
+        if owner and not store.get(run, owner.stop_key) and (not owner.legacy or store.get(run, owner.admission_key)) and (
                 store.run(run)["data"].get("replans", 0) == owner.quote["generation"] + 1):
             status = "malformed" if isinstance(exc, InvalidStructuredResponse) else "blocked"
-            return owner.finish(status, code=getattr(exc, "code", "invalid_reentry_evidence"))
+            try:
+                return owner.finish(status, code=getattr(exc, "code", "invalid_reentry_evidence"))
+            except (AA2Error, *_BAD_EVIDENCE):
+                pass  # An unproved admission cannot publish a terminal receipt.
         store.event(run, "design_reentry.blocked", {"code": getattr(exc, "code", "invalid_reentry_evidence")})
-        if owner is None:
+        if owner is None or owner.legacy and store.run(run)["status"] == "RUNNING":
             store.update(run, status="PAUSED", pause_reason="corrected_design_reentry_blocked")
         return store.run(run)
     except Exception as exc:

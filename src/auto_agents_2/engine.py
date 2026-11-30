@@ -4068,7 +4068,18 @@ class WorkflowEngine:
             Path(ref.source), rid, operation, fresh=True, interactive_retry=False,
             workspace_access=WorkspaceAccess(mode="read_only", purpose="design_review", candidate=ref, input_seal=ref.seal))
 
-    async def _candidate_design(self, rid, integration, context, *, reentry=None):
+    def _design_marker(self, rid, base, context, sources, upstream, generation, *, reentry=None):
+        from .candidate_workspace import CandidateSpec
+        from .design_documents import DESIGN_SCOPES
+
+        spec = CandidateSpec.for_run(self.store, run=rid, operation="design", stage="design", purpose="architecture",
+            generation=generation, allowed_paths=DESIGN_SCOPES, sensitive_paths=self.config.load().sensitive_paths,
+            contracts={"authority": digest(sources), "specification": digest(context["specification"]),
+                       **({"corrected_design_reentry": reentry.receipt["sha256"]} if reentry is not None else {})})
+        return {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
+                "request": context, "authority_sources": sources, "upstream_sources": upstream}
+
+    async def _candidate_design(self, rid, integration, context, *, reentry=None, preparation=None):
         from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, source_identity_scope
         from .design_documents import DESIGN_SCOPES
         from .design_rejection import capture as capture_design_rejection
@@ -4088,13 +4099,8 @@ class WorkflowEngine:
                 raise StateConflict("Design author context does not match the accepted specification")
             base = (reentry.quote["integration"]["head"] if reentry is not None else self.workspaces.checkpoint(
                 integration, f"refs/aa2/{rid}/stage-input/design", "aa2: accepted design inputs"))
-            spec = CandidateSpec.for_run(self.store, run=rid, operation="design", stage="design", purpose="architecture",
-                generation=self.store.run(rid)["data"].get("replans", 0) + 1, allowed_paths=DESIGN_SCOPES,
-                sensitive_paths=self.config.load().sensitive_paths,
-                contracts={"authority": digest(self.authority.identity(rid)), "specification": digest(context["specification"]),
-                           **({"corrected_design_reentry": reentry.receipt["sha256"]} if reentry is not None else {})})
-            pending = {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
-                       "request": context, "authority_sources": sources, "upstream_sources": upstream}
+            pending = self._design_marker(rid, base, context, sources, upstream,
+                                          self.store.run(rid)["data"].get("replans", 0) + 1, reentry=reentry)
             self.store.checkpoint(rid, key, pending)
         if pending.get("output_protocol") != "workspace-files-v1":
             raise StateConflict("Unknown design candidate protocol; preserve the original operation")
@@ -4103,7 +4109,8 @@ class WorkflowEngine:
             raise StateConflict("Design upstream authority, specification or submitted answers changed; preserve the stale candidate")
         if not pending.get("metadata"):
             outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"],
-                                                    pending["request"], **({"single_attempt": True} if reentry else {}))
+                                                    pending["request"], **({"single_attempt": True,
+                                                    "preparation": preparation} if reentry else {}))
             ref = outcome.candidate_ref
             seal = candidates.verify_seal(ref, ref.seal)
             paths = [path for path in seal.entries if path.endswith(".md") and path_allowed(path, DESIGN_SCOPES)]

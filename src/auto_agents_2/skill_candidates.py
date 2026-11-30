@@ -69,10 +69,14 @@ def reservation_value(spec, commit, cid, edit_authority):
             "edit_authority": edit_authority}
 
 
-def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edit_authority=None):
+def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edit_authority=None, *, preparation=None):
     key, legacy_key, guard, request = reservation_inputs(spec, commit, parent, initialization, edit_authority)
     with candidates.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
+        if preparation is not None:
+            preparation.require(candidates.store, spec)
+            if preparation.admit is not None:
+                preparation.admit(db, cid)
         reservation = candidates.store.checkpoint_get_db(db, spec.run, guard)
         if reservation is not None:
             if reservation["request"] != request:
@@ -93,7 +97,8 @@ def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edi
                 raise StateConflict("skill_candidate_reservation_changed")
             candidates.store._put(db, spec.run, guard, {"request": request, "candidate": previous["candidate"]})
             return previous["candidate"], False
-        require_fresh_candidate_umask()
+        if preparation is None:
+            require_fresh_candidate_umask()
         candidates.store._put(db, spec.run, key, reservation_value(spec, commit, cid, edit_authority))
         candidates.store._put(db, spec.run, guard, {"request": request, "candidate": cid})
     return cid, True

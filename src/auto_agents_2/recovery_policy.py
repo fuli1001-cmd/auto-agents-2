@@ -735,7 +735,7 @@ class RecoveryPolicy:
             for key, value in ((permit_key, permit), (cycle_key, cycle), ("replanning/pending", pending)):
                 self.store._put(db, rid, key, value)
             self.store._event(db, rid, "recovery.authorized", {"owner": "gates", "cycle": cid,
-                "action": "design", "actor": "human", "receipt": owner.key})
+                "action": "design", "actor": "human", "receipt": owner.key, "reason": choice.reason})
         elif (pending.get("granted") is not True or pending.get("permit") != permit_key
                 or get(permit_key) != permit or get(cycle_key) != cycle):
             raise StateConflict("Design reset lost its one human permit and cycle")

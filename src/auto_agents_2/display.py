@@ -192,6 +192,8 @@ class ProgressDisplay:
         elif kind == "recovery.authorized":
             actor = {"rule": "控制器规则", "agent": "决策代理", "human": "用户"}[data["actor"]]
             self.message(f"恢复授权｜{data['owner']}｜{data['action']}｜{actor}\n{data['reason']}")
+        elif kind == "design_reentry.blocked" and data.get("code") == "CANDIDATE_WORKSPACE_PREPARATION":
+            self.message(f"候选工作区准备暂停｜{data['reason']}")
         elif kind == "evidence.invalidated":
             codes = ", ".join(row["code"] for row in data.get("issues", [])) or data.get("code", "evidence_unavailable")
             self.message(f"证据待复验｜{data['phase']}｜{codes}｜候选及原始证据已保留")
