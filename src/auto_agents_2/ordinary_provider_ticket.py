@@ -5,7 +5,7 @@ physical attempt, publish a result, or authorize a provider process.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -275,6 +275,33 @@ def _review_sources(store, db, run, get):
     ).items()))
 
 
+def legacy_design_owner(store, db, get, run, operation, context, schema, work, access, selected, *,
+                        cached_owner_rows=None):
+    """Reconstruct the pre-issuance design ticket owner from the recovery snapshot."""
+    ref = access.candidate
+    provider = selected["provider"]
+    producer = "candidate/design"
+    candidate_key = CandidateWorkspace(store, None)._key(ref.id)
+    guards = {key: get(key) for key in (candidate_key, "skills/policy", "control/cancel", producer)}
+    if cached_owner_rows is not None:
+        guards[candidate_key], guards[producer] = cached_owner_rows
+    # Only these slots were vacant at capture. The caller checks their actual
+    # contents against the failed claim and any committed correction.
+    guards.update({"infra/" + operation + "/" + provider: None, "invocation/" + operation: None,
+                   "provider-result/" + operation: None})
+    wire = strict_schema(schema)
+    ticket = OrdinaryTicket(1, store.root, run, "review", operation, "read_only", access.purpose, work,
+                            provider, selected["kind"], selected["fingerprint"], digest([operation, ref.seal]),
+                            digest(access.model_dump()), digest(access.input_seal), digest(wire),
+                            digest([context, wire]), producer,
+                            tuple((key, digest(value)) for key, value in sorted(guards.items())),
+                            _review_sources(store, db, run, get))
+    value = asdict(ticket)
+    del value["issuance"]
+    value.update(state=str(ticket.state), workspace=str(ticket.workspace))
+    return digest(value)
+
+
 def _review_basis(router, stage, run, operation, workspace, context, schema, wire, scope):
     authority = WorkflowAuthority(SimpleNamespace(store=router.store, config=router.config,
                                                   artifacts=ArtifactStore(router.store.root)))
@@ -388,7 +415,8 @@ def _admitted_prototype_review_owner(router, get, rows, context, schema, operati
     return admission.REVIEW_SOURCE, digest([operation, ref.seal])
 
 
-def _phase_owner(router, get, rows, stage, context, schema, workspace, run, operation, access, data):
+def _phase_owner(router, get, rows, stage, context, schema, workspace, run, operation, access, data, *,
+                 cached_design=None):
     spec, ref = data["spec"], access.candidate
     author = access.mode == "candidate_write"
     if author:
@@ -436,8 +464,11 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
             return value
 
         expected_operation = candidate_operation(lineage, ref, router.store.run(run)["data"].get("replans", 0))
+    review_matches = (not pending.get("review") if cached_design is None else
+                      (stage, access.purpose) == ("review", "design_review") and pending == cached_design
+                      and (pending.get("review") or {}).get("approved") is True and not data.get("acceptance"))
     if (data["status"] != "EXECUTION_AUTHORIZED" or pending.get("candidate") != ref.model_dump()
-            or pending.get("review") or not pending.get(metadata_key)
+            or not review_matches or not pending.get(metadata_key)
             or context.get(field) != pending.get(metadata_key)
             or (context.get("retrieved_sources") != pending.get("retrieved") if source_stage == "provider_research"
                 else context.get("candidate_seal") != ref.seal)
@@ -568,8 +599,9 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             if source_inputs != dict(review_sources):
                 raise PolicyViolation("Ordinary review authority inputs changed during ownership capture")
     issuance = None
-    if ((stage, access.purpose, producer) == ("review", "design_review", "candidate/design")
-            and operation == "design/review/" + ref.seal["hash"]
+    if ((stage, access.purpose) == ("review", "design_review")
+            and (producer == "candidate/design" and operation == "design/review/" + ref.seal["hash"]
+                 or recovery is not None and operation == "design/review/" + ref.seal["hash"] + "/response-retry/1")
             or (stage, producer) == ("decision", "replanning/pending")):
         from .design_rejection import issue_identities
 

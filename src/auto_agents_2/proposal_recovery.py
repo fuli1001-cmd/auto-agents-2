@@ -84,6 +84,8 @@ class ProposalRecovery:
 
     async def invoke(self, stage, context, schema, work, rid, operation, fresh, *,
                      workspace_access=None, interactive_retry=True):
+        from . import coverage_rereview
+        from . import ordinary_coverage_recovery as coverage
         from .delivery_review_correction import (
             authorization_publication,
             dispatch_scope,
@@ -91,9 +93,6 @@ class ProposalRecovery:
             retry_request,
             start_publication,
         )
-
-        from . import ordinary_coverage_recovery as coverage
-        from . import coverage_rereview
         from .research_review_operation import scope as research_review_scope
 
         engine, store = self.engine, self.engine.store
@@ -113,6 +112,7 @@ class ProposalRecovery:
         identity = digest(inputs)
         key = "proposal-recovery/requests/" + identity
         state = store.get(rid, key, {})
+        design_correction = coverage.design_review(engine, stage, operation, workspace_access)
         while True:
             if workspace_access is not None:
                 ref = workspace_access.candidate
@@ -122,6 +122,9 @@ class ProposalRecovery:
             if tree_hash(work) != source:
                 raise StateConflict("Proposal recovery inputs changed; preserve the original request and user edits")
             if state.get("phase") == "completed":
+                if design_correction:
+                    return coverage.replay_design(engine, rid, operation, context, schema, work, workspace_access,
+                                                  key, state)
                 if coverage.applies(engine, stage, operation, workspace_access, state):
                     return await coverage.replay(engine, rid, operation, context, schema, work, workspace_access, key, state)
                 return engine._validate_stage_response(schema.model_validate(engine.artifacts.json(state["result"])), stage, context, rid)
@@ -155,17 +158,21 @@ class ProposalRecovery:
             attempt = state.get("attempt", 0)
             request = context if not attempt else retry_request(context, schema, state, attempt)
             call_key = operation if not attempt else f"{operation}/response-retry/{attempt}"
-            publication = start_publication(engine, rid, stage, operation, workspace_access, key, state)
-            engine.recovery_policy.start(rid, state.get("permit"),
-                **({"publication": publication} if publication is not None else {}))
-            if workspace_access is not None:
-                engine.authoring.candidates.verify_seal(workspace_access.candidate, workspace_access.input_seal)
+            result = (coverage.replay_design(engine, rid, operation, context, schema, work, workspace_access,
+                                             key, state) if design_correction and attempt else None)
+            if result is None:
+                publication = start_publication(engine, rid, stage, operation, workspace_access, key, state)
+                engine.recovery_policy.start(rid, state.get("permit"),
+                    **({"publication": publication} if publication is not None else {}))
+                if workspace_access is not None:
+                    engine.authoring.candidates.verify_seal(workspace_access.candidate, workspace_access.input_seal)
             try:
-                with (dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, 'retry'),
-                      coverage.dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, "retry")):
-                    result = await engine._invoke_once(stage, request, schema, work, rid, call_key, fresh,
-                        logical_operation=operation, logical_context=context,
-                        workspace_access=workspace_access, interactive_retry=interactive_retry)
+                if result is None:
+                    with (dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, 'retry'),
+                          coverage.dispatch_scope(engine, rid, stage, operation, context, schema, work, workspace_access, key, state, "retry")):
+                        result = await engine._invoke_once(stage, request, schema, work, rid, call_key, fresh,
+                            logical_operation=operation, logical_context=context,
+                            workspace_access=workspace_access, interactive_retry=interactive_retry)
             except InvalidStructuredResponse as exc:
                 if tree_hash(work) != source:
                     raise StateConflict("Proposal source changed after an invalid response; preserve user edits") from None

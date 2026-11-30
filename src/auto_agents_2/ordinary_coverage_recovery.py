@@ -1,4 +1,5 @@
-"""Bind only the existing one-shot recovery of a refused ordinary coverage review."""
+"""Bind the one-shot correction of ordinary coverage and sealed design reviews."""
+import os
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from .artifacts import ArtifactStore
 from .delivery_review_correction import retry_request, state_key
+from .errors import ConfigurationError
 from .evidence import invocation_identity
 from .faults import StateConflict
 from .provider_cleanup import require as require_cleanup
@@ -27,29 +29,50 @@ class _Source:
     key: str
     state: dict
     route: str
+    stage: str = "coverage_review"
 
 
 _SOURCE = ContextVar("ordinary_coverage_response_recovery", default=None)
+_V1_DESIGN_RESELECTION = "candidate/design-v1-reselection"
+
+
+def _read_only_review(engine, access):
+    from .providers import ProviderRouter
+
+    return (isinstance(engine.agent, ProviderRouter) and access is not None and access.mode == "read_only"
+            and access.candidate is not None and not access.lease)
+
+
+def design_review(engine, stage, operation, access):
+    return (_read_only_review(engine, access) and (stage, access.purpose) == ("review", "design_review")
+            and access.input_seal is not None and operation == "design/review/" + access.input_seal["hash"])
+
+
+def defers_design_dispute(engine, run, stage, operation, access, result):
+    if getattr(result, "approved", None) is not False or not design_review(engine, stage, operation, access):
+        return False
+    alias = engine.store.get(run, "invocation/" + operation) or {}
+    return alias.get("recovered_from") == operation + "/response-retry/1"
+
+
+def _one_rejection(state):
+    return (state.get("authority_rejections") == 1
+            and state.get("authority_validation", {}).get("contract") == "review_authority")
 
 
 def applies(engine, stage, operation, access, state):
-    from .providers import ProviderRouter
-
-    return (isinstance(engine.agent, ProviderRouter) and stage == "coverage_review"
-            and re.fullmatch(r"coverage-review/[0-9]+", operation) is not None
-            and access is not None and access.mode == "read_only" and access.purpose == "coverage_review"
-            and access.candidate is not None and not access.lease
-            and state.get("authority_rejections") == 1
-            and state.get("authority_validation", {}).get("contract") == "review_authority")
+    return (_read_only_review(engine, access) and (stage, access.purpose) == ("coverage_review", "coverage_review")
+            and re.fullmatch(r"coverage-review/[0-9]+", operation) is not None and _one_rejection(state))
 
 
 @contextmanager
 def dispatch_scope(engine, run, stage, operation, request, schema, work, access, key, state, route):
-    if not applies(engine, stage, operation, access, state):
+    if not (applies(engine, stage, operation, access, state)
+            or route == "retry" and state.get("attempt") and design_review(engine, stage, operation, access)):
         yield
         return
     token = _SOURCE.set(_Source(engine, run, operation, deepcopy(request), schema, work,
-                                access, key, deepcopy(state), route))
+                                access, key, deepcopy(state), route, stage=stage))
     try:
         yield
     finally:
@@ -61,70 +84,108 @@ def _failure(source, get, *, observation="active", count=1, validation=None):
     active = state.get(observation, {})
     failure = active.get("failure", {})
     contract = (failure.get("evidence") or {}).get("response_contract") or {}
-    owner = "proposal/" + digest(["coverage_review", source.operation])
+    owner = "proposal/" + digest([source.stage, source.operation])
     work_hash = tree_hash(source.work)
     if (get(source.key) != state or source.key != state_key(source.engine, source.run,
-            "coverage_review", source.operation, source.request, source.schema, source.work, source.access)
+            source.stage, source.operation, source.request, source.schema, source.work, source.access)
             or source.access.candidate.run != source.run or source.access.input_seal != source.access.candidate.seal
             or Path(source.access.candidate.source) != source.work
             or active.get("attempt") != count or failure.get("origin_id") != owner
             or failure.get("component") != "provider_response" or failure.get("step") != "structured_response"
-            or failure.get("evidence_refs") != [source.key] or contract.get("stage") != "coverage_review"
+            or failure.get("evidence_refs") != [source.key] or contract.get("stage") != source.stage
             or contract.get("operation") != source.operation or contract.get("schema") != source.schema.__name__
             or contract.get("source_hash") != work_hash or contract.get("failed_responses") != count
             or contract.get("authority_validation") != (validation if validation is not None else state.get("authority_validation"))):
-        raise StateConflict("Ordinary coverage correction lost its exact rejected source request")
+        raise StateConflict("Ordinary review correction lost its exact rejected source request")
+    if source.stage == "review":
+        obligation = digest(source.schema.model_json_schema())
+        basis = source.request["controller_review_basis"]
+        validation = state.get("authority_validation") or {}
+        if (not _one_rejection(state) or get("proposal-recovery/count/" + owner) != 1
+                or failure.get("obligations") != [obligation]
+                or failure.get("id") != digest([owner, "structured_response", [obligation]])
+                or validation.get("version") != basis["version"]
+                or validation.get("basis_hash", basis["hash"]) != basis["hash"]):
+            raise StateConflict("Ordinary design correction lost its original validation failure")
     return failure, work_hash
 
 
 def _rejected_transport(source, router, db, get, rows, logical_attempt, work_hash, *, persisted=False,
-                        selection=None, allow_alias=False):
-    store, run, operation = router.store, source.run, source.operation
+                        selection=None, allow_alias=False, alias_config=None, cached_owner_rows=None):
+    from .providers import ORDINARY_EXECUTION_PROTOCOL
+
+    store, run, stage, operation = router.store, source.run, source.stage, source.operation
     cfg = router.config.load()
     provider = cfg.active_provider
     claim_key = "infra/" + operation + "/" + provider
     claim = get(claim_key) or {}
     alias = get("invocation/" + operation)
-    if ((not persisted and not allow_alias and alias is not None) or get("provider-result/" + operation) is not None
+    if (not isinstance(claim, dict)
+            or (not persisted and not allow_alias and alias is not None) or get("provider-result/" + operation) is not None
             or any(claim.get(key) != value for key, value in {
                 "version": 1, "kind": "ordinary_shared_provider", "status": "reserved", "pending": True,
-                "run": run, "stage": "coverage_review", "operation": operation, "provider": provider,
+                "run": run, "stage": stage, "operation": operation, "provider": provider,
                 "role": "read_only", "logical_attempt": logical_attempt}.items())
             or not claim.get("attempt")):
-        raise StateConflict("Ordinary coverage correction lost its failed managed attempt")
+        raise StateConflict("Ordinary review correction lost its failed managed attempt")
     attempt = claim["attempt"]
-    selection = selection or ((get("provider-cleanup/" + attempt) or {}).get("config_hash") if persisted else
-                             router.config.resolve_ordinary("coverage_review", config=cfg)["fingerprint"])
-    cleanup = require_cleanup(store, run, {"attempt": attempt, "operation": operation, "stage": "coverage_review",
+    if stage == "review":
+        from .design_rejection import issued_config
+        from .ordinary_provider_ticket import legacy_design_owner
+
+        selected = router.config.resolve_ordinary(stage, config=cfg)
+        current_selection = selected["fingerprint"]
+        if selection is not None and selection != current_selection:
+            raise StateConflict("Ordinary design correction changed its issued provider selection")
+        selection = current_selection
+        if "issuance" in claim:
+            cfg = issued_config(cfg, claim)
+        elif (source.route != "retry" or not design_review(source.engine, stage, operation, source.access)
+                or claim.get("owner") != legacy_design_owner(store, db, get, run, operation, source.request,
+                    source.schema, source.work, source.access, selected, cached_owner_rows=cached_owner_rows)):
+            raise StateConflict("Ordinary design correction lost its exact pre-issuance review owner")
+    else:
+        selection = selection or ((get("provider-cleanup/" + attempt) or {}).get("config_hash") if persisted else
+                                 router.config.resolve_ordinary(stage, config=cfg)["fingerprint"])
+    cleanup = require_cleanup(store, run, {"attempt": attempt, "operation": operation, "stage": stage,
                                             "provider": provider, "config_hash": selection}, db=db)
-    identity = invocation_identity("coverage_review", source.request, source.schema, source.work, cfg, work_hash,
+    identity = invocation_identity(stage, source.request, source.schema, source.work, cfg, work_hash,
                                     digest(["ordinary-shared-transport-v1", provider, selection]))
+    execution = digest([ORDINARY_EXECUTION_PROTOCOL, stage, selection])
+    original_identity = invocation_identity(stage, source.request, source.schema, source.work, cfg, work_hash,
+                                            execution)
+    if stage == "review" and "issuance" in claim and claim["issuance"] != {
+            "revision": cfg.config_revision, "selection": selection, "engine_identity": original_identity,
+            "transport_identity": identity}:
+        raise StateConflict("Ordinary design correction lost its originally issued review")
     failure_key = "provider-failure/" + attempt
     pointer = get(failure_key)
     if (cleanup["outcome"] != "error" or cleanup["supervisor"] != claim.get("process_record")
-            or Path(cleanup["supervisor"]).exists() or cleanup["input_identity"] != identity
+            or os.path.lexists(cleanup["supervisor"]) or cleanup["input_identity"] != identity
             or not isinstance(pointer, dict) or pointer.get("kind") != "provider_failure"):
-        raise StateConflict("Ordinary coverage correction lost its actual managed cleanup")
-    evidence = ArtifactStore(store.root).json(pointer)
+        raise StateConflict("Ordinary review correction lost its actual managed cleanup")
+    try:
+        evidence = ArtifactStore(store.root).json(pointer)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise StateConflict("Ordinary review correction lost its managed failure evidence") from exc
     expected = {"version": 1, "authority": "provider_failure_observation", "run_id": run, "attempt": attempt,
-                "stage": "coverage_review", "operation": operation, "provider": provider,
+                "stage": stage, "operation": operation, "provider": provider,
                 "input_identity": identity, "phase": "structured_response", "category": "controller_rejected",
                 "returncode": 0, "terminal_count": 1, "terminal_failure_count": 0,
                 "projection_complete": True, "result_seen": True, "decoder_finished": True}
-    if any(evidence.get(key) != value for key, value in expected.items()):
-        raise StateConflict("Ordinary coverage correction did not follow a completed response rejection")
+    if not isinstance(evidence, dict) or any(evidence.get(key) != value for key, value in expected.items()):
+        raise StateConflict("Ordinary review correction did not follow a completed response rejection")
     if persisted:
         # Engine normalization links its logical operation to the corrected
         # child, but that alias is never a second physical provider result.
-        from .providers import ORDINARY_EXECUTION_PROTOCOL
-
         retry = operation + "/response-retry/1"
         corrected = get("invocation/" + retry)
-        original_identity = invocation_identity("coverage_review", source.request, source.schema,
-            source.work, cfg, work_hash, digest([ORDINARY_EXECUTION_PROTOCOL, "coverage_review", selection]))
+        # A design alias was normalized with the child's issued configuration.
+        alias_identity = (original_identity if alias_config is None else invocation_identity(
+            stage, source.request, source.schema, source.work, alias_config, work_hash, execution))
         if (not isinstance(corrected, dict) or alias != {**corrected, "recovered_from": retry,
-                                                         "identity": original_identity}):
-            raise StateConflict("Completed ordinary coverage correction lost its exact logical link")
+                                                         "identity": alias_identity}):
+            raise StateConflict("Completed ordinary review correction lost its exact logical link")
     rows.update({claim_key: claim, "provider-cleanup/" + attempt: cleanup, failure_key: pointer,
                  "invocation/" + operation: alias if allow_alias else None, "provider-result/" + operation: None})
     return identity, attempt
@@ -166,25 +227,53 @@ def _decision(source, get, rows, stage, operation, context, schema, access, fail
     rows.update({key: row, frozen_key: frozen})
 
 
-def _permit(source, db, get, rows, failure, work_hash, *, completed=False):
+def _permit(source, db, get, rows, failure, work_hash, *, completed=False, replay=False):
     state = source.state
     permit_key = state.get("permit")
+    proposal_phase = "completed" if completed else "authorized"
     if (not isinstance(permit_key, str) or state.get("permit_active") != state.get("active")
-            or state.get("attempt") != 1 or state.get("phase") != ("completed" if completed else "authorized")):
-        raise StateConflict("Ordinary coverage correction lacks its one reserved follow-up")
+            or state.get("attempt") != 1 or state.get("phase") != proposal_phase):
+        raise StateConflict("Ordinary review correction lacks its one reserved follow-up")
     permit = source.engine.recovery_policy.validate_consumption(source.run, permit_key, expected={"recheck"}, db=db)
     cycle_id = digest([failure["origin_id"], failure["id"], 1])
     cycle_key = "recovery/cycles/" + cycle_id
     cycle = get(cycle_key) or {}
+    permit_phases = {"completed"} if completed else {"started", "completed"} if replay else {"started"}
     if (not permit or permit_key != "recovery/permits/" + digest([cycle_id, "proposal-response"])
-            or permit.get("phase") != ("completed" if completed else "started")
+            or permit.get("phase") not in permit_phases
             or permit.get("cycle_id") != cycle_id or permit.get("authority_failure") != failure
             or permit.get("source_hash") != work_hash or permit["action"].get("failure_id") != failure["id"]
             or permit["action"].get("budget_owner") != failure["origin_id"]
             or cycle.get("id") != cycle_id or cycle.get("failure_id") != failure["id"]
             or cycle.get("owner") != failure["origin_id"] or cycle.get("observation") != 1
             or permit_key not in cycle.get("permits", [])):
-        raise StateConflict("Ordinary coverage correction lost its exact same-source recheck permit")
+        raise StateConflict("Ordinary review correction lost its exact same-source recheck permit")
+    finished = permit["phase"] == "completed"
+    if source.stage == "review":
+        snapshot_key = "recovery/request-snapshots/" + digest([cycle_id, "proposal-response"])
+        snapshot = get(snapshot_key) or {}
+        request = snapshot.get("request") or {}
+        scope = request.get("scope") or {}
+        applied_key = "decisions/applied/" + digest([permit_key, request])
+        applied = get(applied_key) or {}
+        if (permit.get("actor") != "human" or applied.get("actor") != "human"
+                or applied.get("applied") is not True or applied.get("request") != request
+                or (applied.get("result") or {}).get("selected_action") != "recheck"
+                or (applied.get("result") or {}).get("action") != "approve"
+                or (request.get("evidence") or {}).get("failure") != failure
+                or scope.get("one_action") is not True or scope.get("candidates") != {"recheck": permit["action"]}
+                or scope.get("tasks") != [] or scope.get("allowed_paths") != []
+                or permit.get("owner") != failure["origin_id"] or permit.get("plan_hash") != digest(None)
+                or permit.get("task_scopes") != {}
+                or permit.get("authority_sources") != source.request["controller_review_basis"]["source_identity"]
+                or cycle.get("permits") != [permit_key]
+                or cycle.get("phase") != ("completed" if finished else "reserved")
+                or (cycle.get("outcomes"), permit.get("outcome_hash")) != (
+                    (permit.get("outcome"), digest(permit.get("outcome"))) if finished else ({}, ""))
+                or not finished and permit.get("outcome") != {}):
+            raise StateConflict("Ordinary design correction lost its authorized recheck lineage")
+        rows.update({snapshot_key: snapshot, applied_key: applied,
+                     "proposal-recovery/count/" + failure["origin_id"]: 1})
     rows.update({permit_key: permit, cycle_key: cycle})
     return permit
 
@@ -202,18 +291,18 @@ def owner(router, db, get, rows, stage, context, schema, work, run, operation, a
         return None
     if (source.engine.agent is not router or source.work != work or source.run != run
             or source.access.candidate != access.candidate):
-        raise StateConflict("Ordinary coverage recovery crossed its original candidate")
+        raise StateConflict("Ordinary review recovery crossed its original candidate")
     failure, work_hash = _failure(source, get)
-    _, logical_attempt = verify_parent(router, get, rows, "coverage_review", source.request, source.schema,
+    _, logical_attempt = verify_parent(router, get, rows, source.stage, source.request, source.schema,
                                       work, run, source.operation, source.access, data)
     _rejected_transport(source, router, db, get, rows, logical_attempt, work_hash)
     if source.route == "decision":
         _decision(source, get, rows, stage, operation, context, schema, access, failure, work_hash)
     elif source.route == "retry":
         _permit(source, db, get, rows, failure, work_hash)
-        if ((stage, operation, access, schema) != ("coverage_review", source.operation + "/response-retry/1",
+        if ((stage, operation, access, schema) != (source.stage, source.operation + "/response-retry/1",
                 source.access, source.schema) or context != retry_request(source.request, schema, source.state, 1)):
-            raise StateConflict("Ordinary coverage correction changed its exact one-shot review")
+            raise StateConflict("Ordinary review correction changed its exact one-shot review")
     else:
         raise StateConflict("Unknown ordinary coverage recovery route")
     rows[source.key] = source.state
@@ -225,7 +314,10 @@ async def replay(engine, run, operation, request, schema, work, access, key, sta
     source = _Source(engine, run, operation, request, schema, work, access, key, state, "completed")
     with engine.store.connect() as db:
         db.execute("BEGIN")
-        get = lambda name: engine.store.checkpoint_get_db(db, run, name)
+
+        def get(name):
+            return engine.store.checkpoint_get_db(db, run, name)
+
         failure, work_hash = _failure(source, get)
         _rejected_transport(source, engine.agent, db, get, {}, digest([operation, access.input_seal]),
                             work_hash, persisted=True)
@@ -238,3 +330,257 @@ async def replay(engine, run, operation, request, schema, work, access, key, sta
             or permit.get("outcome") != {"status": "response_validated", "response_hash": digest(body)}):
         raise StateConflict("Completed ordinary coverage correction differs from its managed result")
     return result
+
+
+def v1_design_revision(get, provider, operation, invocation, *reselection_revisions):
+    record = get(_V1_DESIGN_RESELECTION)
+    if (isinstance(record, dict) and record.get("version") == 1
+            and record.get("binding") == digest([provider, operation, invocation])
+            and type(record.get("after")) is int and record["after"] in reselection_revisions
+            and type(record.get("before")) is int and 0 <= record["before"] < record["after"]):
+        return record["before"]
+    return None
+
+
+def remember_v1_design_reselection(store, run, provider, revision):
+    """Keep the pre-reselection revision for this exact old cached review across interruption."""
+    from .candidate_workspace import CandidateRef
+
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+
+        def get(name):
+            return store.checkpoint_get_db(db, run, name)
+
+        pending = get("candidate/design")
+        if (not isinstance(pending, dict) or pending.get("integrated") or "review_correction" in pending
+                or not isinstance(pending.get("review"), dict) or pending["review"].get("approved") is not True):
+            return
+        try:
+            ref = CandidateRef.model_validate(pending["candidate"])
+            operation = "design/review/" + ref.seal["hash"]
+        except (KeyError, TypeError, ValueError):
+            return
+        invocation = get("invocation/" + operation)
+        receipt = invocation.get("provider_receipt") if isinstance(invocation, dict) else None
+        transport = receipt.get("ordinary_transport") if isinstance(receipt, dict) else None
+        if (ref.run != run or invocation is None or not isinstance(transport, dict) or transport.get("version") != 1
+                or invocation.get("recovered_from") or invocation.get("execution_provider") != provider
+                or invocation.get("artifact") != pending.get("review_artifact")):
+            return
+        # The preceding intent may have stopped on either side of config.activate.
+        before = v1_design_revision(get, provider, operation, invocation, revision, revision + 1)
+        store._put(db, run, _V1_DESIGN_RESELECTION, {"version": 1,
+            "binding": digest([provider, operation, invocation]),
+            "before": revision if before is None else before, "after": revision + 1})
+
+
+def verify_cached_design(engine, run, ref, document, pending):
+    """Prove the cached verdict came from the original review or its one correction."""
+    from .candidate_workspace import WorkspaceAccess
+    from .design_rejection import _claims
+    from .models import ReviewResult
+    from .ordinary_provider_ticket import legacy_design_owner
+
+    operation = "design/review/" + ref.seal["hash"]
+    access = WorkspaceAccess(mode="read_only", purpose="design_review", candidate=ref, input_seal=ref.seal)
+    if not design_review(engine, "review", operation, access):
+        return None
+    store, candidates = engine.store, engine.authoring.candidates
+    owner = "proposal/" + digest(["review", operation])
+    retry_prefix = operation + "/response-retry/"
+    child = retry_prefix + "1"
+    if "review_correction" in pending and pending["review_correction"] != child:
+        raise StateConflict("Cached ordinary design verdict lost its exact correction provenance")
+    work = Path(ref.source)
+    request, schema = engine._prepare_invocation_context("review",
+        engine._design_review_context(ref, document, pending["request"]), ReviewResult, work, run, operation, access)
+    with store.connect() as db:
+        db.execute("BEGIN")
+
+        def get(name):
+            return store.checkpoint_get_db(db, run, name)
+
+        invocation = get("invocation/" + operation)
+        rejected_parent = any(isinstance(claim, dict) and claim.get("kind") == "ordinary_shared_provider"
+                              and claim.get("status") == "reserved"
+                              for claim in _claims(store, db, run, operation).values())
+        correcting = ("review_correction" in pending or rejected_parent
+                      or isinstance(invocation, dict) and "recovered_from" in invocation
+                      or get("proposal-recovery/count/" + owner) is not None
+                      or any(store.checkpoint_keys_db(db, run, prefix=prefix + retry_prefix)
+                             for prefix in ("invocation/", "provider-result/", "infra/")))
+        if not correcting:
+            retained = (engine._retained_ordinary_completion("review", request, schema, work, run, operation,
+                        access, tree_hash(work), invocation, require_retired_cleanup=True, db=db,
+                        cached_original_design=True)
+                        if isinstance(invocation, dict) else None)
+            transport = invocation["provider_receipt"]["ordinary_transport"] if retained and not retained[4] else {}
+            if (retained is None or retained[4] or retained[3].model_dump() != pending["review"]
+                    or invocation["artifact"] != pending.get("review_artifact")
+                    or transport["logical_attempt"] != digest([operation, ref.seal])):
+                raise StateConflict("Cached ordinary design verdict lost its exact original managed review")
+            data = candidates.record(ref)
+            gate = _retained_design_gate(engine.artifacts, ref, pending["review_artifact"], data)
+            if transport["version"] == 1:
+                try:
+                    selected = engine.config.resolve_ordinary("review", config=retained[0])
+                except ConfigurationError as exc:
+                    raise StateConflict("Cached pre-issuance design review lost its provider selection") from exc
+                if selected["fingerprint"] != transport["selection"]:
+                    raise StateConflict("Cached pre-issuance design review changed its provider selection")
+                if (get(candidates._key(ref.id)) != data or get("candidate/design") != pending
+                        or transport["owner"] != legacy_design_owner(store, db, get, run, operation, request, schema,
+                            work, access, selected, cached_owner_rows=_legacy_cached_owner_rows(pending, data, gate))):
+                    raise StateConflict("Cached pre-issuance design review lost its exact original owner")
+            return gate
+    key = state_key(engine, run, "review", operation, request, schema, work, access)
+    return replay_design(engine, run, operation, request, schema, work, access, key, store.get(run, key),
+                         cached_design=pending)
+
+
+def _retained_design_gate(artifacts, ref, review_artifact, data):
+    gates, history = data.get("gates", {}), data.get("gate_history", [])
+    if not isinstance(gates, dict) or not isinstance(history, list):
+        raise StateConflict("Cached ordinary design verdict has invalid candidate gates")
+
+    expected = {"version": 1, "candidate": ref.id, "seal": ref.seal, "kind": "design_review",
+        "passed": True, "evidence": [review_artifact], "spec_hash": digest(data["spec"])}
+    gate = artifacts.reference(expected, "candidate_gate")
+    retained = []
+    try:
+        for receipt in history:
+            observation = artifacts.json(receipt)
+            if (not isinstance(observation, dict) or observation.keys() != expected.keys()
+                    or observation["version"] != 1 or observation["candidate"] != ref.id
+                    or not isinstance(observation["kind"], str)
+                    or receipt != artifacts.reference(observation, "candidate_gate")):
+                raise ValueError("Invalid candidate gate artifact")
+            if observation["kind"] == "design_review":
+                retained.append(receipt)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise StateConflict("Cached ordinary design verdict lost its exact retained design gate") from exc
+    if "design_review" not in gates and not retained:
+        return None
+    if (retained != [gate] or history[-1] != gate
+            or "design_review" in gates and gates["design_review"] != gate):
+        raise StateConflict("Cached ordinary design verdict lost its exact retained design gate")
+    return gate
+
+
+def restore_design_gate(candidates, ref, data, gate):
+    """Restore the pointer to a verified receipt without appending to its history."""
+    gates = data.get("gates", {})
+    if "design_review" in gates:
+        return
+    from .candidate_environment_prerequisite import forbid_readiness_mutation
+
+    forbid_readiness_mutation()
+    store, key = candidates.store, candidates._key(ref.id)
+
+    def reconcile(db, updates):
+        if store.checkpoint_get_db(db, ref.run, key) != data or data.get("gate_history", [])[-1:] != [gate]:
+            raise StateConflict("Cached ordinary design verdict lost its exact retained design gate")
+        return {}
+
+    store.checkpoints(ref.run, {key: {**data, "gates": {**gates, "design_review": gate}}}, publication=reconcile)
+
+
+def _legacy_cached_owner_rows(pending, data, gate):
+    """Reconstruct only the controller additions made after this child completed."""
+    design = {key: value for key, value in pending.items()
+              if key not in {"review", "review_artifact", "review_correction"}}
+    if gate is None:
+        return data, design
+    gates, history = data.get("gates", {}), data["gate_history"]
+    # Retain any earlier gates and history in the digest. Only the final exact
+    # design gate and the fields introduced with it are absent from the owner.
+    candidate = {key: value for key, value in data.items() if key not in {"gates", "gate_history"}}
+    other_gates = {name: receipt for name, receipt in gates.items() if name != "design_review"}
+    if other_gates:
+        candidate["gates"] = other_gates
+    if len(history) > 1:
+        candidate["gate_history"] = history[:-1]
+    return candidate, design
+
+
+def replay_design(engine, run, operation, request, schema, work, access, key, state, *, cached_design=None):
+    """Verify committed correction evidence, returning the verdict or the exact cached gate."""
+    from .ordinary_provider_ticket import _phase_owner
+    from .workflow_authority import review_candidate
+
+    if cached_design is not None and (not isinstance(state, dict) or state.get("phase") != "completed"):
+        raise StateConflict("Cached ordinary design correction lost its completed proposal")
+    source = _Source(engine, run, operation, request, schema, work, access, key, state, "retry", stage="review")
+    completed = state.get("phase") == "completed"
+    retry_prefix = operation + "/response-retry/"
+    child = retry_prefix + "1"
+    store, candidates = engine.store, engine.authoring.candidates
+    with store.connect() as db:
+        db.execute("BEGIN")
+
+        def get(name):
+            return store.checkpoint_get_db(db, run, name)
+
+        saved = get("invocation/" + child)
+        published = get("provider-result/" + child)
+        claims = store.checkpoint_keys_db(db, run, prefix="infra/" + retry_prefix)
+        if (saved is None and published is None and not claims and get("invocation/" + operation) is None
+                and state.get("phase") == "authorized"):
+            return None  # The normal ticket must still prove a current started permit before dispatch.
+        failure, work_hash = _failure(source, get)
+        permit = _permit(source, db, get, {}, failure, work_hash, completed=completed, replay=True)
+        data = candidates.record(access.candidate)
+        _, logical_attempt = _phase_owner(engine.agent, get, {}, "review", request, schema, work, run,
+                                          operation, access, data, cached_design=cached_design)
+        if (not isinstance(saved, dict) or not isinstance(published, dict)
+                or set(claims) != {"infra/" + child + "/" + engine.config.load().active_provider}):
+            raise StateConflict("Ordinary design correction has no exact committed child; no redispatch")
+        correction = retry_request(request, schema, state, 1)
+        retained = engine._retained_ordinary_completion("review", correction, schema, work, run, child, access,
+            work_hash, saved, require_retired_cleanup=True, db=db, design_correction=True)
+        transport = published.get("ordinary_transport") or {}
+        if (retained is None or not transport.get("selection")
+                or transport.get("logical_attempt") != digest([child, access.input_seal, failure["id"]])):
+            raise StateConflict("Ordinary design correction lost its exact managed child")
+        cfg, execution, identity, result, raw = retained
+        body = result.model_dump()
+        review_hash = digest(body)
+        if not raw and get("authority/reviews/" + review_hash) != {
+                "version": 1, "basis": request["controller_review_basis"], "review": body,
+                "review_hash": review_hash, "operation": operation,
+                "owned_candidate": review_candidate("design", request)}:
+            raise StateConflict("Ordinary design correction lost its normalized authority receipt")
+        if permit["phase"] == "completed" and permit.get("outcome") != {
+                "status": "response_validated", "response_hash": review_hash}:
+            raise StateConflict("Ordinary design correction differs from the completed permit outcome")
+        if completed:
+            try:
+                matches = not raw and engine.artifacts.json(state["result"]) == body
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                raise StateConflict("Completed ordinary design correction lost its retained proposal") from exc
+            if not matches:
+                raise StateConflict("Completed ordinary design correction differs from its managed result")
+        cached_owner_rows = None
+        if cached_design is not None:
+            if cached_design["review"] != body or cached_design.get("review_artifact") != saved["artifact"]:
+                raise StateConflict("Cached ordinary design verdict differs from its managed correction")
+            if any(store.checkpoint_keys_db(db, run, prefix=prefix + retry_prefix) != [prefix + child]
+                   for prefix in ("invocation/", "provider-result/")):
+                raise StateConflict("Cached ordinary design correction has more than its exact committed child")
+        if get(candidates._key(access.candidate.id)) != data:
+            raise StateConflict("Ordinary design correction lost its current candidate")
+        gate = _retained_design_gate(engine.artifacts, access.candidate, saved["artifact"], data)
+        if gate is not None and not completed:
+            raise StateConflict("Ordinary design correction retained a gate before its completed proposal")
+        parent = get("infra/" + operation + "/" + cfg.active_provider)
+        if isinstance(parent, dict) and "issuance" not in parent and (cached_design is not None or gate is not None):
+            cached_owner_rows = _legacy_cached_owner_rows(get("candidate/design"), data, gate)
+        _rejected_transport(source, engine.agent, db, get, {}, logical_attempt, work_hash,
+                            selection=transport["selection"], persisted=not raw, alias_config=cfg,
+                            cached_owner_rows=cached_owner_rows)
+    result = engine._validate_stage_response(result, "review", correction, run)
+    if raw:
+        return engine._record_invocation(run, child, "review", correction, schema, result, work, work_hash,
+                                         identity, cfg, execution, access, operation, request, None)
+    return gate if cached_design is not None else result

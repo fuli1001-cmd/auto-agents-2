@@ -49,9 +49,12 @@ import hashlib, json, pathlib, sys
 from authority_review_fixtures import authority_review
 from auto_agents_2.decisions import DecisionResult
 from auto_agents_2.models import DocumentMetadata, IntakeMetadata, SourceEvidence
+from auto_agents_2.review_authority import TechnicalChoice
 workspace = pathlib.Path(argv[argv.index("--chdir") + 1])
 case = sys.argv[4]
 rereview = case.startswith("coverage-rereview-")
+design_format = case.startswith("design-format")
+design = case == "design-replan" or design_format
 prompt = sys.stdin.read()
 if "-C" not in provider:
     prompt = json.loads(prompt)["message"]["content"]
@@ -62,21 +65,52 @@ research_lineage = case.startswith("research-lineage")
 mixed_history = case == "research-lineage-mixed"
 revised_method = ("Research now requires a different invented implementation method." if mixed_history
                   else "Any suitable implementation method can satisfy the requirement.")
-if case == "design-replan" and "controller_research_output" in context and "workspace_authoring" in context:
+if design and "controller_research_output" in context and "workspace_authoring" in context:
     path, = context["workspace_authoring"]["allowed_paths"]
     doc = workspace / path
     doc.parent.mkdir(parents=True, exist_ok=True)
     doc.write_text("The fixture baseline is the research evidence.")
     result = DocumentMetadata(summary="Offline research").model_dump(mode="json")
-elif case == "design-replan" and context.get("review_kind") == "research":
+elif design and context.get("review_kind") == "research":
     result = authority_review(context).model_dump(mode="json")
-elif case == "design-replan" and "docs/aa2/design.md" in context.get("workspace_authoring", {}).get("allowed_paths", []):
+elif design and "docs/aa2/design.md" in context.get("workspace_authoring", {}).get("allowed_paths", []):
     doc = workspace / "docs/aa2/design.md"
     doc.parent.mkdir(parents=True, exist_ok=True)
     log = pathlib.Path(__file__).with_name("inert-design-reviews")
     number = len(log.read_text().splitlines()) + 1 if log.exists() else 1
     doc.write_text(f"Architecture {number}\nPreserve the README.")
     result = DocumentMetadata(summary="Offline architecture").model_dump(mode="json")
+elif design_format and context.get("review_kind") == "design":
+    assert (workspace / "docs/aa2/design.md").read_bytes() == b"Architecture 1\nPreserve the README."
+    assert str(workspace) in [argv[i + 2] for i, arg in enumerate(argv[:-2]) if arg == "--ro-bind"]
+    assert str(workspace) not in [argv[i + 2] for i, arg in enumerate(argv[:-2]) if arg == "--bind"]
+    result = authority_review(context).model_dump(mode="json")
+    feedback = context.get("validation_feedback")
+    if feedback:
+        expected = ("invalid_structured_review_response" if case == "design-format-structural"
+                    else "invalid_technical_adoption")
+        assert feedback["attempt"] == 1 and feedback["authority_validation"]["code"] == expected
+        if case == "design-format-negative":
+            result = authority_review(context, approved=False).model_dump(mode="json")
+            finding, = result["authority"]["findings"]
+            finding.update(kind="source_dispute", owner="design", method_source="candidate",
+                           method_quote="Architecture 1")
+            for row in result["authority"]["coverage"]:
+                if row["criterion_id"] == finding["criterion_id"]:
+                    row["status"] = "unverified"
+        elif case == "design-format-twice":
+            result = {}
+    elif case == "design-format-structural":
+        result = {}
+    elif case != "design-format-valid":
+        basis = context["controller_review_basis"]
+        result["authority"]["technical_choices"] = [TechnicalChoice(
+            id="readonly-copy", clause="Create a read-only copy of README.md.",
+            goal_ids=basis["response_contract"]["goal_ids"], method_origin="derived_choice",
+            feasibility="not_yet_verified", reason="Preserve the README.").model_dump(mode="json")]
+    with pathlib.Path(__file__).with_name("inert-design-reviews").open("a") as log:
+        print(json.dumps(["correction" if feedback else "original", str(workspace),
+                          context["candidate_seal"]["hash"]]), file=log)
 elif case == "design-replan" and context.get("review_kind") == "design":
     revision = (workspace / "docs/aa2/design.md").read_text().splitlines()[0]
     with pathlib.Path(__file__).with_name("inert-design-reviews").open("a") as log:
@@ -313,7 +347,7 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
     substitute = engine.project.parent / "inert-bwrap"
     workflow = case in {"workflow", "design-replan", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
-        ("coverage-rereview-", "research-lineage", "research-rereview-"))
+        ("coverage-rereview-", "design-format", "research-lineage", "research-rereview-"))
     script = (
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"

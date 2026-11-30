@@ -46,21 +46,29 @@ def issue_identities(stage, context, schema, work, cfg, selected):
     )
 
 
-def retained_config(cfg, stage, operation, access, claim, transport, receipt):
-    issued = (claim or {}).get("issuance") or {}
-    revision = issued.get("revision")
+def issued_config(cfg, claim):
+    issued = claim.get("issuance") if isinstance(claim, dict) else None
+    revision = issued.get("revision") if isinstance(issued, dict) else None
+    if type(revision) is not int or not 0 <= revision <= cfg.config_revision:
+        raise StateConflict("Managed architecture result lost its original issued identities")
+    # Only the revision comes from the claim. Verify both identities against
+    # this revision and today's other invocation inputs.
+    return cfg.model_copy(update={"config_revision": revision})
+
+
+def retained_config(cfg, stage, operation, access, claim, transport, receipt, *, design_correction=False):
+    cfg = issued_config(cfg, claim)
+    issued = claim["issuance"]
+    suffix = "/response-retry/1" if design_correction else ""
     if (not ((stage, access.purpose) == ("review", "design_review")
-             and operation == "design/review/" + access.input_seal["hash"]
-             or (stage, access.purpose) == ("decision", "decision")
+             and operation == "design/review/" + access.input_seal["hash"] + suffix
+             or not design_correction and (stage, access.purpose) == ("decision", "decision")
              and re.fullmatch(r"decisions/requests/[0-9a-f]{64}/[12]", operation))
-            or type(revision) is not int or not 0 <= revision <= cfg.config_revision
-            or issued != {"revision": revision, "selection": transport["selection"],
+            or issued != {"revision": cfg.config_revision, "selection": transport["selection"],
                           "engine_identity": transport["engine_identity"], "transport_identity": receipt.get("identity")}
             or issued["engine_identity"] == issued["transport_identity"]):
         raise StateConflict("Managed architecture result lost its original issued identities")
-    # The original revision is recorded at claim. All other invocation inputs
-    # still have to reproduce both identities with today's effective settings.
-    return cfg.model_copy(update={"config_revision": revision})
+    return cfg
 
 
 def _reader(store, db, run):

@@ -4,6 +4,7 @@ import asyncio
 import os
 import shlex
 from contextlib import nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import quote
@@ -152,6 +153,7 @@ from .workspace import (
 )
 
 STAGES = list(GATES)
+_SAME_PROVIDER_DESIGN_RESUME = ContextVar("aa2_same_provider_design_resume", default=None)
 
 
 class Replan(AA2Error):
@@ -259,9 +261,16 @@ class WorkflowEngine:
             self.resources.finish_pending()
             if requirements_text is not None:
                 source = str(save_interactive_requirements(self.store.root, requirements_text))
+            same_provider_revision = None
             if provider:
+                if requested and isinstance(self.agent, ProviderRouter) and provider == startup_config.active_provider:
+                    from .ordinary_coverage_recovery import remember_v1_design_reselection
+
+                    remember_v1_design_reselection(self.store, requested["id"], provider, startup_config.config_revision)
                 old, new = self.config.activate(provider)
                 self.store.event(None, "provider.changed", {"from": old, "to": new, "reason": "explicit"})
+                if requested and old == new == provider == startup_config.active_provider:
+                    same_provider_revision = startup_config.config_revision
             if source is not None:
                 if not source.startswith(("http://", "https://")):
                     source = str(Path(source).expanduser().resolve())
@@ -306,6 +315,8 @@ class WorkflowEngine:
             collector.add_done_callback(supervise_monitor)
             preflight_complete = False
             coverage_scope = coverage_rereview.restrict_controller(coverage_recovery)
+            legacy_design_scope = _SAME_PROVIDER_DESIGN_RESUME.set(
+                (self, rid, provider, same_provider_revision) if same_provider_revision is not None else None)
             try:
                 while True:
                     if stage_boundary_pending():
@@ -439,6 +450,7 @@ class WorkflowEngine:
                     pass  # Preserve the original failure when the state store is unavailable.
                 raise exc from None
             finally:
+                _SAME_PROVIDER_DESIGN_RESUME.reset(legacy_design_scope)
                 coverage_rereview.release_controller(coverage_scope)
                 collector.cancel()
                 await asyncio.gather(collector, return_exceptions=True)
@@ -1449,7 +1461,12 @@ class WorkflowEngine:
             result = await ProposalRecovery(self).invoke(stage, context, schema, workspace, rid, key, fresh)
         if self.authority.consumes(type(result)) and context.get("controller_review_basis"):
             from .coverage_rereview import defers_dispute
-            if not defers_dispute(self.store, rid, stage, key):
+            from .ordinary_coverage_recovery import defers_design_dispute
+
+            # The format-only permit cannot route a corrected negative around
+            # the separate architecture rejection handoff.
+            if (not defers_dispute(self.store, rid, stage, key)
+                    and not defers_design_dispute(self, rid, stage, key, workspace_access, result)):
                 self.authority.route_dispute(rid, result)
         return result
 
@@ -1642,7 +1659,8 @@ class WorkflowEngine:
                                        logical_key if logical else None)
 
     def _retained_ordinary_completion(self, stage, context, schema, workspace, rid, key, access, source, saved, *,
-                                      require_retired_cleanup=False, db=None):
+                                      require_retired_cleanup=False, db=None, design_correction=False,
+                                      cached_original_design=False):
         """Recover a committed ordinary result without looking up today's native runtime."""
         from .models import strict_schema
         from .provider_cleanup import require as require_cleanup
@@ -1682,11 +1700,32 @@ class WorkflowEngine:
             access_hash, schema_wire = digest(access.model_dump()), strict_schema(schema)
             execution = digest([ORDINARY_EXECUTION_PROTOCOL, stage, transport["selection"]])
             claim = get("infra/" + key + "/" + provider)
+            if design_correction and transport["version"] != 2:
+                raise StateConflict("Managed architecture result lost its original issued identities")
             if transport["version"] == 2:
                 from .design_rejection import retained_config
 
-                cfg = retained_config(cfg, stage, key, access, claim, transport, receipt)
+                cfg = retained_config(cfg, stage, key, access, claim, transport, receipt,
+                                      design_correction=design_correction)
             identity = invocation_identity(stage, context, schema, workspace, cfg, source, execution)
+            before = cfg.config_revision - 1
+            if (cached_original_design and transport["version"] == 1 and not raw
+                    and transport["engine_identity"] != identity
+                    and _SAME_PROVIDER_DESIGN_RESUME.get() == (self, rid, provider, before)):
+                from .ordinary_coverage_recovery import v1_design_revision
+
+                admission = self.store.run(rid)["data"].get("config")
+                admitted = admission.get("config_revision") if isinstance(admission, dict) else None
+                remembered = v1_design_revision(get, provider, key, saved, cfg.config_revision)
+                # Both invocation identities and the managed cleanup must agree.
+                for revision in (before, remembered, admitted):
+                    if type(revision) is not int or not 0 <= revision < cfg.config_revision:
+                        continue
+                    previous = cfg.model_copy(update={"config_revision": revision})
+                    previous_identity = invocation_identity(stage, context, schema, workspace, previous, source, execution)
+                    if previous_identity == transport["engine_identity"]:
+                        cfg, identity = previous, previous_identity
+                        break
             transport_identity = invocation_identity(stage, context, schema, workspace, cfg, source,
                 digest(["ordinary-shared-transport-v1", provider, transport["selection"]]))
             if (transport["request"] != digest([context, schema_wire]) or transport["schema"] != digest(schema_wire)
@@ -4082,26 +4121,43 @@ class WorkflowEngine:
                 candidates.precheck(ref)
             if candidates.record(ref)["status"] == "PRECHECKED":
                 await self.authoring.review_protection(ref, pending["request"])
-            if not pending.get("review"):
+            cached_review = pending.get("review")
+            if not cached_review:
                 pending.update(source_hash=tree_hash(work), review_documents=DesignDocuments(self).manifest(work),
                     review_specification=digest(self.store.get(rid, "clarify")))
                 self.store.checkpoint(rid, key, pending)
-                review = await self._independent_design_review(rid, ref, document, pending["request"],
-                    "design/review/" + ref.seal["hash"])
+                operation = "design/review/" + ref.seal["hash"]
+                review = await self._independent_design_review(rid, ref, document, pending["request"], operation)
                 pending.update(review=review.model_dump(), review_artifact=self.artifacts.put(review.model_dump(), "review"))
-                if not review.approved and isinstance(self.agent, ProviderRouter):
-                    proof = capture_design_rejection(self, rid, integration, ref, pending)
-                    if proof is not None:
-                        pending["native_rejection"] = proof
+                if isinstance(self.agent, ProviderRouter):
+                    invocation = self.store.get(rid, "invocation/" + operation) or {}
+                    child = operation + "/response-retry/1"
+                    if invocation.get("recovered_from") == child:
+                        pending["review_correction"] = child
+                    if not review.approved:
+                        proof = capture_design_rejection(self, rid, integration, ref, pending)
+                        if proof is not None:
+                            pending["native_rejection"] = proof
                 self.store.checkpoint(rid, key, pending)
             review = ReviewResult.model_validate(pending["review"])
             candidates.verify_seal(ref, ref.seal)
             if not review.approved:
                 raise Replan("design", review.summary + "\n" + str(review.model_dump()),
                              design_rejection=pending if "native_rejection" in pending else None)
+            data = candidates.record(ref)
+            retained_gate = None
+            if not data.get("acceptance") and (cached_review or pending.get("review_correction")):
+                from .ordinary_coverage_recovery import verify_cached_design
+
+                retained_gate = verify_cached_design(self, rid, ref, document, pending)
             authority_updates = self.authority.acceptance(rid, "design", document.model_dump(), review)
-            if not candidates.record(ref).get("acceptance"):
-                candidates.retain_gate(ref, "design_review", [pending["review_artifact"]], passed=True)
+            if not data.get("acceptance"):
+                if retained_gate is None:
+                    candidates.retain_gate(ref, "design_review", [pending["review_artifact"]], passed=True)
+                else:
+                    from .ordinary_coverage_recovery import restore_design_gate
+
+                    restore_design_gate(candidates, ref, data, retained_gate)
                 candidates.accept(ref, document.model_dump())
             commit = self.workspaces.accept_candidate(candidates, ref, candidates.record(ref)["acceptance"], "aa2: accepted architecture")
         self.workspaces.handoff_candidate(candidates, ref, integration)

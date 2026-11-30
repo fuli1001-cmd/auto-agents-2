@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 
 import httpx
@@ -6,15 +7,18 @@ import pytest
 from test_ordinary_dispatch import fixture_runtime
 
 from auto_agents_2 import provider_cleanup
+from auto_agents_2.candidate_workspace import CandidateRef
 from auto_agents_2.config import ConfigStore
 from auto_agents_2.engine import Replan, WorkflowEngine
+from auto_agents_2.errors import RecoveryPathExhausted
 from auto_agents_2.faults import StateConflict
-from auto_agents_2.util import digest
+from auto_agents_2.state_codec import delete_query_db
+from auto_agents_2.util import digest, write_json
 from auto_agents_2.workspace import WorkspaceManager, git
 
 
 @pytest.fixture
-def workflow(tmp_path, monkeypatch):
+def workflow(tmp_path, monkeypatch, request):
     project = tmp_path / "architecture"
     project.mkdir()
     (project / "README.md").write_text("Offline baseline.")
@@ -25,7 +29,8 @@ def workflow(tmp_path, monkeypatch):
     git(project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
         "commit", "-m", "Offline fixture")
     engine = WorkflowEngine(project)
-    fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}", case="design-replan")
+    fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}",
+                    case=getattr(request, "param", "design-replan"))
 
     async def preflight(*args, **kwargs):
         return {"version": 1, "ok": True, "checks": {}, "fixture": True}
@@ -74,8 +79,570 @@ def decision_starts(workflow):
             if row["kind"] == "agent.started" and row["data"].get("stage") == "decision"]
 
 
-@pytest.mark.parametrize("interrupt", [None, "managed", "decision", "missing-cleanup", "missing-rule"],
-                         ids=["normal", "raw-result", "settled-result", "lost-managed-cleanup", "lost-rule-receipt"])
+def design_review_attempts(workflow):
+    return [json.loads(line) for line in (workflow.project.parent / "inert-design-reviews").read_text().splitlines()]
+
+
+def design_review_operation(workflow, rid):
+    ref = CandidateRef.model_validate(workflow.store.get(rid, "candidate/design")["candidate"])
+    return ref, "design/review/" + ref.seal["hash"]
+
+
+@pytest.mark.parametrize("workflow", ["design-format"], indirect=True)
+async def test_native_architecture_format_correction(workflow, monkeypatch):
+    store = workflow.store
+
+    async def approve(question):
+        assert question["key"].startswith("recovery-cycle/")
+        assert "recheck" in question["prompt"]
+        return "y"
+
+    async def stop_at_prerequisite(run, error):
+        assert isinstance(error, StateConflict)
+        raise asyncio.CancelledError("Architecture correction blocked")
+
+    monkeypatch.setattr(workflow, "_ask", WorkflowEngine._ask.__get__(workflow))
+    monkeypatch.setattr(workflow, "question_handler", approve)
+    monkeypatch.setattr(workflow, "_wait_prerequisite", stop_at_prerequisite)
+    with pytest.raises(asyncio.CancelledError) as stopped:
+        await start(workflow)
+
+    rid = store.current()["id"]
+    pending = store.get(rid, "candidate/design")
+    ref = CandidateRef.model_validate(pending["candidate"])
+    workflow.authoring.candidates.verify_seal(ref, ref.seal)
+    operation = "design/review/" + ref.seal["hash"]
+    claim = store.get(rid, "infra/" + operation + "/codex")
+    assert claim["kind"] == "ordinary_shared_provider" and claim["role"] == "read_only"
+    assert claim["logical_attempt"] == digest([operation, ref.seal])
+    attempt = claim["attempt"]
+    assert any(event["kind"] == "agent.spawned" and event["data"]["attempt"] == attempt
+               for event in store.events(rid))
+    failure = workflow.artifacts.json(store.get(rid, "provider-failure/" + attempt))
+    assert (failure["category"], failure["returncode"], failure["result_seen"]) == ("controller_rejected", 0, True)
+    assert store.get(rid, "provider-result/" + operation) is None
+
+    (decision_key, decision), = rows(workflow, "decisions/requests/").items()
+    scope = decision["request"]["scope"]
+    assert scope["one_action"] and set(scope["candidates"]) == {"recheck"}
+    assert decision["attempts"] == 1 and decision["fallback"] and decision["error"] == "PolicyViolation"
+    assert not decision_starts(workflow) and not rows(workflow, "infra/" + decision_key + "/")
+    permit, = rows(workflow, "recovery/permits/").values()
+    assert permit["actor"] == "human" and permit["action"]["action"] == "recheck"
+    assert permit["phase"] in {"started", "completed"}
+    assert permit["authority_failure"] == decision["request"]["evidence"]["failure"]
+    contract = permit["authority_failure"]["evidence"]["response_contract"]
+    assert permit["source_hash"] == contract["source_hash"] == pending["source_hash"]
+    assert contract["authority_validation"]["code"] == "invalid_technical_adoption"
+
+    launches = design_review_attempts(workflow)
+    assert launches[0] == ["original", ref.source, ref.seal["hash"]]
+    assert launches[1:] == [["correction", ref.source, ref.seal["hash"]]], str(stopped.value.__context__ or stopped.value)
+    assert str(stopped.value) == "Architecture accepted"
+    assert permit["phase"] == "completed" and permit["outcome"]["status"] == "response_validated"
+    assert store.get(rid, "authority/accepted/design") and store.get(rid, "design")
+
+
+@pytest.mark.parametrize("workflow", ["design-format-structural"], indirect=True)
+@pytest.mark.parametrize("damage", [None, "missing-cleanup", "changed-permit", "changed-seal", "changed-alias",
+                                    "reselect-before-dispatch", "reselect-after-result", "reserved-child",
+                                    "changed-provider", "changed-profile", "changed-config",
+                                    "cached-unchanged", "cached-reselect", "cached-changed-profile",
+                                    "cached-missing-alias", "cached-missing-child-cleanup", "cached-missing-state",
+                                    "cached-exhaustive-loss", "cached-old-exhaustive-loss", "cached-issued-gate",
+                                    "cached-issued-gate-corrupt", "cached-issued-gate-duplicate",
+                                    "cached-issued-gate-mismatched-history",
+                                    "cached-issued-gate-missing-review", "cached-issued-gate-missing-review-duplicate",
+                                    "cached-issued-gate-missing-review-conflict", "cached-issued-gate-missing-pointer",
+                                    "stripped-issuance", "null-issuance", "legacy-config-drift",
+                                    "legacy-guard-drift", "legacy-replay", "legacy-alias-drift"])
+async def test_native_architecture_format_correction_restart(workflow, monkeypatch, damage):
+    store = workflow.store
+    questions, approvals = [], []
+    cached = bool(damage and damage.startswith("cached-"))
+    after_gate = bool(damage and damage.startswith("cached-issued-gate"))
+    preissuance = damage in {"legacy-config-drift", "legacy-guard-drift", "legacy-replay", "legacy-alias-drift"}
+    if damage in {"changed-profile", "cached-changed-profile"}:
+        profile = workflow.project / ".aa2" / "fixture-review-profile.json"
+        write_json(profile, {"effort": "medium"})
+        config = workflow.config.load().model_dump(mode="json")
+        config["providers"]["codex"]["profile_map"]["balanced"] = {"file": profile.name}
+        write_json(workflow.config.path, config)
+
+    async def wait_for_consent(question):
+        assert question["key"].startswith("recovery-cycle/") and "recheck" in question["prompt"]
+        questions.append(question)
+        raise asyncio.CancelledError("Awaiting original consent")
+
+    async def approve(question):
+        assert question == questions[0]
+        approvals.append(question)
+        return "y"
+
+    async def blocked(run, error):
+        assert isinstance(error, StateConflict) and diagnostic in str(error)
+        raise asyncio.CancelledError("Correction lineage blocked")
+
+    monkeypatch.setattr(workflow, "_ask", WorkflowEngine._ask.__get__(workflow))
+    monkeypatch.setattr(workflow, "question_handler", wait_for_consent)
+    with monkeypatch.context() as seed:
+        if preissuance:
+            # The pre-issuance reservation hashes the ticket without an issuance field.
+            seed.setattr("auto_agents_2.design_rejection.issue_identities", lambda *args: None)
+        with pytest.raises(asyncio.CancelledError, match="Awaiting original consent"):
+            await start(workflow)
+    rid = store.current()["id"]
+    ref, operation = design_review_operation(workflow, rid)
+    child = operation + "/response-retry/1"
+    parent_key = "infra/" + operation + "/codex"
+    first_claim = store.get(rid, parent_key)
+    assert ("issuance" not in first_claim) == preissuance
+    cleanup_key = "provider-cleanup/" + first_claim["attempt"]
+    failure_key = "provider-failure/" + first_claim["attempt"]
+    cleanup, failure = store.get(rid, cleanup_key), store.get(rid, failure_key)
+    (question,) = store.decision_questions(rid, [questions[0]["key"]])
+    assert question["answer"] is None and not rows(workflow, "recovery/permits/")
+    original = ["original", ref.source, ref.seal["hash"]]
+    assert design_review_attempts(workflow) == [original]
+
+    monkeypatch.setattr(workflow, "question_handler", approve)
+    if damage in {"missing-cleanup", "stripped-issuance", "null-issuance", "legacy-config-drift", "legacy-guard-drift"}:
+        revision = workflow.config.load().config_revision
+        if damage == "missing-cleanup":
+            diagnostic = "cleanup_unproven"
+            store.invalidate(rid, [cleanup_key])
+        elif damage == "legacy-config-drift":
+            diagnostic = "lost its actual managed cleanup"
+        elif damage == "legacy-guard-drift":
+            diagnostic = "lost its exact pre-issuance review owner"
+            assert store.get(rid, "control/cancel") is None
+            store.checkpoint(rid, "control/cancel", False)
+        else:
+            changed = dict(first_claim)
+            if damage == "stripped-issuance":
+                diagnostic = "lost its exact pre-issuance review owner"
+                del changed["issuance"]
+            else:
+                diagnostic = "lost its original issued identities"
+                changed["issuance"] = None
+            store.checkpoint(rid, parent_key, changed)
+        monkeypatch.setattr(workflow, "_wait_prerequisite", blocked)
+        with pytest.raises(asyncio.CancelledError, match="Correction lineage blocked"):
+            await workflow.start(run_id=rid, provider="codex" if damage == "legacy-config-drift" else None)
+        assert approvals == questions
+        assert workflow.config.load().config_revision == revision + int(damage == "legacy-config-drift")
+        assert design_review_attempts(workflow) == [original]
+        assert not rows(workflow, "infra/" + child + "/")
+        assert store.get(rid, "invocation/" + child) is None and store.get(rid, "provider-result/" + child) is None
+        assert store.get(rid, "design") is None
+        return
+
+    commit, checkpoint = store.checkpoints, store.checkpoint
+
+    def interrupt_raw(run, values, **kwargs):
+        if damage == "reserved-child" and "provider-result/" + child in values:
+            raise asyncio.CancelledError("Reserved physical correction")
+        commit(run, values, **kwargs)
+        if "provider-result/" + child in values:
+            raise asyncio.CancelledError("Committed physical correction")
+
+    def interrupt_handoff(run, key, value):
+        if not after_gate and key == "candidate/design" and value.get("review"):
+            if cached:
+                checkpoint(run, key, value)
+            raise asyncio.CancelledError("Before architecture review handoff")
+        return checkpoint(run, key, value)
+
+    retain_gate = workflow.authoring.candidates.retain_gate
+
+    def interrupt_gate(ref, name, evidence, **kwargs):
+        receipt = retain_gate(ref, name, evidence, **kwargs)
+        if name == "design_review":
+            raise asyncio.CancelledError("Before architecture review handoff")
+        return receipt
+
+    reselect_before = damage == "reselect-before-dispatch"
+    revision = workflow.config.load().config_revision
+    expected_interrupt = "Reserved physical correction" if damage == "reserved-child" else "Committed physical correction"
+    with monkeypatch.context() as pause:
+        pause.setattr(store, "checkpoints", interrupt_raw)
+        with pytest.raises(asyncio.CancelledError, match=expected_interrupt):
+            await workflow.start(run_id=rid, provider="codex" if reselect_before else None)
+    assert workflow.config.load().config_revision == revision + int(reselect_before)
+    parent_issued = first_claim.get("issuance")
+    if parent_issued is not None:
+        assert parent_issued["revision"] == revision
+    physical = store.get(rid, "provider-result/" + child)
+    assert store.get(rid, "invocation/" + operation) is None
+    (permit_key, permit), = rows(workflow, "recovery/permits/").items()
+    assert permit["phase"] == "started"
+    claim_key = "infra/" + child + "/codex"
+    claim = store.get(rid, claim_key)
+    if damage == "reserved-child":
+        assert claim["status"] == "reserved" and physical is None
+        assert store.get(rid, "invocation/" + child) is None
+        diagnostic = "no exact committed child; no redispatch"
+        monkeypatch.setattr(workflow, "_wait_prerequisite", blocked)
+        with pytest.raises(asyncio.CancelledError, match="Correction lineage blocked"):
+            await workflow.start(run_id=rid, provider="codex")
+        assert store.get(rid, claim_key) == claim
+        assert store.get(rid, "provider-result/" + child) is None and store.get(rid, "design") is None
+        assert design_review_attempts(workflow) == [original, ["correction", ref.source, ref.seal["hash"]]]
+        return
+    issued = claim["issuance"]
+    assert issued["revision"] == revision + int(reselect_before)
+    assert issued["selection"] == cleanup["config_hash"]
+    if parent_issued is not None:
+        assert issued["selection"] == parent_issued["selection"]
+    assert physical["ordinary_transport"]["version"] == 2
+    assert physical["ordinary_transport"]["engine_identity"] == issued["engine_identity"]
+    assert store.get(rid, "invocation/" + child)["identity"] == issued["transport_identity"]
+    if damage in {"changed-permit", "changed-seal", "changed-provider", "changed-profile", "changed-config"}:
+        provider = None
+        if damage == "changed-permit":
+            diagnostic = "same-source recheck permit"
+            store.checkpoint(rid, permit_key, {**permit, "phase": "reserved"})
+        elif damage == "changed-seal":
+            diagnostic = "drifted from the sealed source"
+            (Path(ref.source) / "docs/aa2/design.md").write_text("Drifted fixture candidate.")
+        elif damage == "changed-provider":
+            diagnostic = "no exact committed child; no redispatch"
+            provider = "antigravity"
+        elif damage == "changed-profile":
+            diagnostic = "changed its issued provider selection"
+            write_json(profile, {"effort": "high"})
+            provider = "codex"
+        else:
+            diagnostic = "differs from the exact request, source, or artifact"
+            workflow.config.select_target("other-target")
+            provider = "codex"
+        monkeypatch.setattr(workflow, "_wait_prerequisite", blocked)
+        with pytest.raises(asyncio.CancelledError, match="Correction lineage blocked"):
+            await workflow.start(run_id=rid, provider=provider)
+        assert store.get(rid, "invocation/" + operation) is None
+        assert store.get(rid, "design") is None
+        if damage == "changed-permit":
+            assert store.get(rid, permit_key)["phase"] == "reserved"
+    else:
+        reselect_after = reselect_before or damage in {"reselect-after-result", "cached-reselect"}
+        with monkeypatch.context() as pause:
+            pause.setattr(store, "checkpoint", interrupt_handoff)
+            if after_gate:
+                pause.setattr(workflow.authoring.candidates, "retain_gate", interrupt_gate)
+            with pytest.raises(asyncio.CancelledError, match="Before architecture review handoff"):
+                await workflow.start(run_id=rid, provider="codex" if reselect_after else None)
+        corrected = store.get(rid, "invocation/" + child)
+        alias = store.get(rid, "invocation/" + operation)
+        assert alias["recovered_from"] == child and alias["provider_receipt"] == corrected["provider_receipt"]
+        assert corrected["identity"] == issued["engine_identity"]
+        if parent_issued is not None:
+            assert (alias["identity"] == parent_issued["engine_identity"]) == (not reselect_before)
+        assert store.get(rid, permit_key)["outcome"] == {
+            "status": "response_validated", "response_hash": digest(corrected["result"])}
+        spawn_count = sum(event["kind"] == "agent.spawned" for event in store.events(rid))
+        if cached:
+            pending = store.get(rid, "candidate/design")
+            provenance = pending.get("review_correction")
+            candidate = workflow.authoring.candidates.record(ref)
+            assert pending["review"] == corrected["result"] and not pending.get("integrated")
+            assert ("design_review" in candidate.get("gates", {})) == after_gate
+            assert not candidate.get("acceptance")
+            assert store.get(rid, "design") is None and store.get(rid, "authority/accepted/design") is None
+        if after_gate:
+            async def no_relaunch(*args, **kwargs):
+                pytest.fail("Retained correction attempted a provider call")
+
+            monkeypatch.setattr(workflow.agent, "_call", no_relaunch)
+            if "missing-review" in damage:
+                del pending["review"]
+                store.checkpoint(rid, "candidate/design", pending)
+            elif damage == "cached-issued-gate-missing-pointer":
+                del candidate["gates"]["design_review"]
+                workflow.authoring.candidates._save(ref, candidate)
+        if damage in {"cached-changed-profile", "cached-missing-alias", "cached-missing-child-cleanup",
+                      "cached-missing-state", "cached-exhaustive-loss", "cached-old-exhaustive-loss",
+                      "cached-issued-gate-corrupt", "cached-issued-gate-duplicate",
+                      "cached-issued-gate-mismatched-history", "cached-issued-gate-missing-review-duplicate",
+                      "cached-issued-gate-missing-review-conflict"}:
+            provider = None
+            if damage in {"cached-missing-alias", "cached-missing-state"}:
+                with store.connect() as db:
+                    delete_query_db(db, "SELECT slot_order FROM checkpoint_records WHERE run_id=? AND key=?",
+                                    (rid, "invocation/" + operation))
+                assert store.get(rid, "invocation/" + operation) is None
+                assert store.get(rid, "invocation/" + child) == corrected
+            if damage == "cached-changed-profile":
+                diagnostic = "changed its issued provider selection"
+                write_json(profile, {"effort": "high"})
+                provider = "codex"
+            elif damage == "cached-missing-alias":
+                diagnostic = "exact logical link"
+            elif damage == "cached-missing-child-cleanup":
+                diagnostic = "cleanup_unproven"
+                store.invalidate(rid, ["provider-cleanup/" + claim["attempt"]])
+            elif damage == "cached-missing-state":
+                diagnostic = "completed proposal"
+                state_key = permit["authority_failure"]["evidence_refs"][0]
+                store.invalidate(rid, [state_key])
+            elif after_gate:
+                diagnostic = "exact retained design gate"
+                gate = candidate["gates"]["design_review"]
+                if damage == "cached-issued-gate-corrupt":
+                    candidate["gates"]["design_review"] = pending["review_artifact"]
+                elif damage in {"cached-issued-gate-mismatched-history", "cached-issued-gate-missing-review-conflict"}:
+                    different_review = workflow.artifacts.put(
+                        {**corrected["result"], "summary": "Another retained design verdict"}, "review")
+                    different_gate = {**workflow.artifacts.json(gate), "evidence": [different_review]}
+                    candidate["gate_history"][-1] = workflow.artifacts.put(different_gate, "candidate_gate")
+                    if damage == "cached-issued-gate-mismatched-history":
+                        del candidate["gates"]["design_review"]
+                else:
+                    candidate["gate_history"].append(gate)
+                workflow.authoring.candidates._save(ref, candidate)
+            else:
+                diagnostic = "original validation failure"
+                completed = store.get(rid, permit_key)
+                failure_record = completed["authority_failure"]
+                count_key = "proposal-recovery/count/" + failure_record["origin_id"]
+                lost = ["invocation/" + operation, "invocation/" + child, "provider-result/" + child,
+                        claim_key, count_key]
+                store.invalidate(rid, lost)
+                assert all(store.get(rid, key) is None for key in lost)
+                assert store.get(rid, failure_record["evidence_refs"][0])["phase"] == "completed"
+                assert store.get(rid, permit_key) == completed and completed["phase"] == "completed"
+                assert workflow.authority.receipt(rid, pending["review"])["operation"] == operation
+                if damage == "cached-old-exhaustive-loss":
+                    pending.pop("review_correction", None)
+                    store.checkpoint(rid, "candidate/design", pending)
+                physical = claim = None
+            monkeypatch.setattr(workflow, "_wait_prerequisite", blocked)
+            with pytest.raises(asyncio.CancelledError, match="Correction lineage blocked"):
+                await workflow.start(run_id=rid, provider=provider)
+            assert store.get(rid, "candidate/design") == pending
+            assert workflow.authoring.candidates.record(ref) == candidate
+            assert store.get(rid, "design") is None and store.get(rid, "authority/accepted/design") is None
+        elif damage in {"changed-alias", "legacy-alias-drift"}:
+            diagnostic = "exact logical link"
+            store.checkpoint(rid, "invocation/" + operation, {**alias, "recovered_from": operation})
+            monkeypatch.setattr(workflow, "_wait_prerequisite", blocked)
+            with pytest.raises(asyncio.CancelledError, match="Correction lineage blocked"):
+                await workflow.start(run_id=rid)
+            assert store.get(rid, "design") is None
+        else:
+            with pytest.raises(asyncio.CancelledError, match="Architecture accepted"):
+                await workflow.start(run_id=rid, provider="codex" if reselect_after else None)
+            assert workflow.config.load().config_revision == revision + int(reselect_before) + 2 * int(reselect_after)
+            assert store.get(rid, "invocation/" + operation) == alias
+            assert store.get(rid, "authority/accepted/design") and store.get(rid, "design")
+            if cached:
+                accepted = workflow.authoring.candidates.record(ref)
+                gate = accepted["gates"]["design_review"]
+                assert workflow.artifacts.json(gate)["evidence"] == [pending["review_artifact"]]
+                if after_gate:
+                    assert accepted["gates"] == {**candidate["gates"], "design_review": gate}
+                    assert accepted["gate_history"] == candidate["gate_history"]
+                else:
+                    assert accepted["gate_history"] == [*candidate.get("gate_history", []), gate]
+            if damage == "cached-unchanged":
+                integrated = store.get(rid, "candidate/design")
+                assert integrated["integrated"]
+                store.invalidate(rid, ["provider-cleanup/" + claim["attempt"]])
+                with pytest.raises(asyncio.CancelledError, match="Architecture accepted"):
+                    await workflow.start(run_id=rid)
+                assert store.get(rid, "candidate/design") == integrated
+        assert sum(event["kind"] == "agent.spawned" for event in store.events(rid)) == spawn_count
+        if cached:
+            assert provenance == child
+    assert approvals == questions and not decision_starts(workflow)
+    assert design_review_attempts(workflow) == [original, ["correction", ref.source, ref.seal["hash"]]]
+    assert store.get(rid, "provider-result/" + child) == physical
+    assert store.get(rid, claim_key) == claim
+    assert store.get(rid, parent_key) == first_claim
+    assert store.get(rid, cleanup_key) == cleanup and store.get(rid, failure_key) == failure
+
+
+@pytest.mark.parametrize("workflow", ["design-format-valid"], indirect=True)
+@pytest.mark.parametrize("variant", [
+    "v1", "v1-reselect", "v1-reselect-admission", "v1-config-drift", "v1-profile-drift", "v1-provider-drift",
+    "v1-interrupted-reselect", "v1-interrupted-reselect-drift",
+    "v2", "missing-result", "changed-body",
+])
+async def test_cached_native_design_requires_original_managed_success(workflow, monkeypatch, variant):
+    store = workflow.store
+    checkpoint = store.checkpoint
+    legacy = variant.startswith("v1")
+    if variant == "v1-reselect-admission":
+        workflow.config.select_target("main")
+    if variant == "v1-profile-drift":
+        profile = workflow.config.path.parent / "fixture-review-profile.json"
+        write_json(profile, {"effort": "medium"})
+        config = workflow.config.load().model_dump(mode="json")
+        config["providers"]["codex"]["profile_map"]["balanced"] = {"file": profile.name}
+        write_json(workflow.config.path, config)
+
+    def stop_after_cache(run, key, value):
+        checkpoint(run, key, value)
+        if key == "candidate/design" and value.get("review"):
+            raise asyncio.CancelledError("Cached original architecture review")
+
+    with monkeypatch.context() as pause:
+        pause.setattr(store, "checkpoint", stop_after_cache)
+        if legacy:
+            pause.setattr("auto_agents_2.design_rejection.issue_identities", lambda *args: None)
+        with pytest.raises(asyncio.CancelledError, match="Cached original architecture review"):
+            await start(workflow)
+
+    rid = store.current()["id"]
+    ref, operation = design_review_operation(workflow, rid)
+    pending = store.get(rid, "candidate/design")
+    published = store.get(rid, "provider-result/" + operation)
+    assert published["ordinary_transport"]["version"] == (1 if legacy else 2)
+    assert workflow.artifacts.json(published["artifact"]) == pending["review"]
+    assert "review_correction" not in pending
+    claim = store.get(rid, "infra/" + operation + "/codex")
+    assert ("issuance" not in claim) == legacy
+    cleanup_key = "provider-cleanup/" + claim["attempt"]
+    cleanup = store.get(rid, cleanup_key)
+    assert cleanup["outcome"] == "success"
+    invocation = store.get(rid, "invocation/" + operation)
+    revision = workflow.config.load().config_revision
+    if variant == "v1-reselect-admission":
+        assert store.run(rid)["data"]["config"]["config_revision"] == revision
+        # Exercise the admission revision after another same-provider bump.
+        workflow.config.activate("codex")
+    spawn_count = sum(event["kind"] == "agent.spawned" for event in store.events(rid))
+    interrupted = variant.startswith("v1-interrupted-reselect")
+    if interrupted:
+        assert store.run(rid)["data"]["config"]["config_revision"] < revision
+
+        async def interrupt_preflight():
+            assert workflow.config.load().config_revision == revision + 1
+            raise asyncio.CancelledError("Interrupted during preflight")
+
+        with monkeypatch.context() as pause:
+            pause.setattr(workflow.toolchain, "check", interrupt_preflight)
+            with pytest.raises(asyncio.CancelledError, match="Interrupted during preflight"):
+                await workflow.start(run_id=rid, provider="codex")
+    accepted = variant in {"v1", "v1-reselect", "v1-reselect-admission", "v1-interrupted-reselect", "v2"}
+    expected = "Architecture accepted"
+    if not accepted:
+        expected = "Cached original review blocked"
+        diagnostic = {
+            "missing-result": "completion is incomplete",
+            "changed-body": "exact original managed review",
+            "v1-config-drift": "differs from the exact request, source, or artifact",
+            "v1-interrupted-reselect-drift": "differs from the exact request, source, or artifact",
+            "v1-profile-drift": "changed its provider selection",
+            "v1-provider-drift": "completion is incomplete",
+        }[variant]
+
+        async def blocked(run, error):
+            assert isinstance(error, StateConflict) and diagnostic in str(error)
+            raise asyncio.CancelledError(expected)
+
+        monkeypatch.setattr(workflow, "_wait_prerequisite", blocked)
+        if variant == "missing-result":
+            store.invalidate(rid, ["provider-result/" + operation])
+        elif variant == "changed-body":
+            pending["review"] = {**pending["review"], "summary": "Different cached review"}
+            pending["review_artifact"] = workflow.artifacts.put(pending["review"], "review")
+            # Retain a matching authority receipt so it cannot substitute for the managed result.
+            receipt = workflow.authority.receipt(rid, workflow.artifacts.json(published["artifact"]))
+            review_hash = digest(pending["review"])
+            store.checkpoint(rid, "authority/reviews/" + review_hash,
+                             {**receipt, "review": pending["review"], "review_hash": review_hash})
+            store.checkpoint(rid, "candidate/design", pending)
+        elif variant == "v1-config-drift":
+            workflow.config.select_target("other-target")
+            assert workflow.config.resolve_ordinary("review")["fingerprint"] == published["ordinary_transport"]["selection"]
+        elif variant == "v1-interrupted-reselect-drift":
+            # Simulate editing a setting between resumes without a revision bump.
+            config = workflow.config.load().model_dump(mode="json")
+            config["delivery"]["target_branch"] = "other-target"
+            write_json(workflow.config.path, config)
+            assert workflow.config.resolve_ordinary("review")["fingerprint"] == published["ordinary_transport"]["selection"]
+        elif variant == "v1-profile-drift":
+            write_json(profile, {"effort": "high"})
+
+    provider = {
+        "v1-reselect": "codex", "v1-reselect-admission": "codex", "v1-config-drift": "codex",
+        "v1-profile-drift": "codex", "v1-provider-drift": "antigravity",
+    }.get(variant, "codex" if interrupted else None)
+    with pytest.raises(asyncio.CancelledError, match=expected):
+        await workflow.start(run_id=rid, provider=provider)
+    assert workflow.config.load().config_revision == (
+        revision + int(provider is not None) + int(interrupted)
+        + int(variant in {"v1-config-drift", "v1-reselect-admission"})
+    )
+    assert design_review_attempts(workflow) == [["original", ref.source, ref.seal["hash"]]]
+    assert sum(event["kind"] == "agent.spawned" for event in store.events(rid)) == spawn_count
+    assert store.get(rid, "invocation/" + operation) == invocation
+    assert store.get(rid, "infra/" + operation + "/codex") == claim
+    assert store.get(rid, cleanup_key) == cleanup
+    assert bool(store.get(rid, "authority/accepted/design")) == accepted
+    assert bool(workflow.authoring.candidates.record(ref).get("acceptance")) == accepted
+
+
+@pytest.mark.parametrize(("workflow", "negative"), [
+    ("design-format-negative", True), ("design-format-twice", False),
+], indirect=["workflow"])
+async def test_native_architecture_correction_does_not_advance_gate(workflow, monkeypatch, negative):
+    store = workflow.store
+    answers = []
+
+    async def approve(question):
+        assert question["key"].startswith("recovery-cycle/") and "recheck" in question["prompt"]
+        answers.append(question["key"])
+        return "y"
+
+    async def parked(run, error):
+        assert isinstance(error, StateConflict) and "rejection lost its completed managed review" in str(error)
+        raise asyncio.CancelledError("Negative verdict parked at handoff")
+
+    monkeypatch.setattr(workflow, "_ask", WorkflowEngine._ask.__get__(workflow))
+    monkeypatch.setattr(workflow, "question_handler", approve)
+    if negative:
+        monkeypatch.setattr(workflow, "_wait_prerequisite", parked)
+        with pytest.raises(asyncio.CancelledError, match="Negative verdict parked at handoff"):
+            await start(workflow)
+    else:
+        run = await start(workflow)
+        assert run["status"] == "PAUSED" and run["data"]["last_error"] == RecoveryPathExhausted.code
+
+    rid = store.current()["id"]
+    ref, operation = design_review_operation(workflow, rid)
+    child = operation + "/response-retry/1"
+    assert store.get(rid, "design") is None and store.get(rid, "authority/accepted/design") is None
+    assert store.get(rid, "replanning/pending") is None and store.get(rid, "authority/correction") is None
+    assert not store.get(rid, "candidate/design").get("review")
+    (permit,) = rows(workflow, "recovery/permits/").values()
+    assert permit["phase"] == "completed"
+    if negative:
+        review = store.get(rid, "invocation/" + child)["result"]
+        assert review["approved"] is False and review["findings"]
+        assert review["authority"]["findings"][0]["kind"] == "source_dispute"
+        assert workflow.authority.receipt(rid, review)["operation"] == operation
+        assert workflow.artifacts.json(store.get(rid, "provider-result/" + child)["artifact"]) == review
+        assert permit["outcome"] == {"status": "response_validated", "response_hash": digest(review)}
+        with pytest.raises(asyncio.CancelledError, match="Negative verdict parked at handoff"):
+            await workflow.start(run_id=rid)
+    else:
+        assert permit["outcome"] == {"status": "invalid_structured_response"}
+        assert store.get(rid, "provider-result/" + child) is None and store.get(rid, "invocation/" + operation) is None
+        claim = store.get(rid, "infra/" + child + "/codex")
+        failure = workflow.artifacts.json(store.get(rid, "provider-failure/" + claim["attempt"]))
+        assert failure["category"] == "controller_rejected" and failure["returncode"] == 0
+        assert store.get(rid, "proposal-recovery/count/proposal/" + digest(["review", operation])) == 2
+        run = await workflow.start(run_id=rid)
+        assert run["status"] == "PAUSED" and run["data"]["last_error"] == RecoveryPathExhausted.code
+    assert len(answers) == 1 and not decision_starts(workflow)
+    assert design_review_attempts(workflow) == [
+        ["original", ref.source, ref.seal["hash"]], ["correction", ref.source, ref.seal["hash"]]]
+
+
+@pytest.mark.parametrize("interrupt", [None, "managed", "decision", "missing-cleanup", "missing-rule", "cached-initial"],
+                         ids=["normal", "raw-result", "settled-result", "lost-managed-cleanup", "lost-rule-receipt",
+                              "cached-initial-review"])
 async def test_native_architecture_return_from_new_rejection(workflow, monkeypatch, interrupt):
     store = workflow.store
     commit, apply = store.checkpoints, store.apply_decision
@@ -90,7 +657,28 @@ async def test_native_architecture_return_from_new_rejection(workflow, monkeypat
             raise asyncio.CancelledError("Managed architecture decision saved")
         return apply(run, receipt, request, result, actor, *args, **kwargs)
 
-    if interrupt:
+    if interrupt == "cached-initial":
+        checkpoint = store.checkpoint
+
+        def stop_after_initial_review(run, key, value):
+            checkpoint(run, key, value)
+            if key == "candidate/design" and value.get("review", {}).get("approved"):
+                raise asyncio.CancelledError("Cached initial review")
+
+        with monkeypatch.context() as pause:
+            pause.setattr(store, "checkpoint", stop_after_initial_review)
+            with pytest.raises(asyncio.CancelledError, match="Cached initial review"):
+                await start(workflow)
+        rid = store.current()["id"]
+        assert store.get(rid, "design") is None
+        _, operation = design_review_operation(workflow, rid)
+        assert store.get(rid, "provider-result/" + operation)
+        assert store.get(rid, "invocation/" + operation + "/response-retry/1") is None
+        spawn_count = sum(event["kind"] == "agent.spawned" for event in store.events(rid))
+        with pytest.raises(asyncio.CancelledError, match="Architecture accepted"):
+            await workflow.start(run_id=rid, provider="codex")
+        assert sum(event["kind"] == "agent.spawned" for event in store.events(rid)) == spawn_count
+    elif interrupt:
         with monkeypatch.context() as pause:
             if interrupt in {"managed", "missing-cleanup", "missing-rule"}:
                 pause.setattr(store, "checkpoints", stop_after_managed_result)
@@ -177,7 +765,7 @@ async def test_native_architecture_return_from_new_rejection(workflow, monkeypat
     assert cleanup["outcome"] == "success" and not Path(cleanup["supervisor"]).exists()
     assert workflow.artifacts.json(result["artifact"]) == decision["result"]
     assert [event["attempt"] for event in decision_starts(workflow)] == [claim["attempt"]]
-    if interrupt:
+    if interrupt in {"managed", "decision"}:
         assert issued["revision"] == revision
 
 
