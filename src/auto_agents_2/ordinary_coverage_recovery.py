@@ -573,6 +573,8 @@ def replay_design(engine, run, operation, request, schema, work, access, key, st
         gate = _retained_design_gate(engine.artifacts, access.candidate, saved["artifact"], data)
         if gate is not None and not completed:
             raise StateConflict("Ordinary design correction retained a gate before its completed proposal")
+        if gate is not None and not result.approved:
+            raise StateConflict("Rejected ordinary design correction has a retained passing gate")
         parent = get("infra/" + operation + "/" + cfg.active_provider)
         if isinstance(parent, dict) and "issuance" not in parent and (cached_design is not None or gate is not None):
             cached_owner_rows = _legacy_cached_owner_rows(get("candidate/design"), data, gate)

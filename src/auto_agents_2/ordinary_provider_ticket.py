@@ -464,9 +464,14 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
             return value
 
         expected_operation = candidate_operation(lineage, ref, router.store.run(run)["data"].get("replans", 0))
-    review_matches = (not pending.get("review") if cached_design is None else
-                      (stage, access.purpose) == ("review", "design_review") and pending == cached_design
-                      and (pending.get("review") or {}).get("approved") is True and not data.get("acceptance"))
+    if cached_design is None:
+        review_matches = not pending.get("review")
+    else:
+        approved = (pending.get("review") or {}).get("approved")
+        corrected_rejection = (approved is False
+                               and pending.get("review_correction") == operation + "/response-retry/1")
+        review_matches = ((stage, access.purpose) == ("review", "design_review") and pending == cached_design
+                          and (approved is True or corrected_rejection) and not data.get("acceptance"))
     if (data["status"] != "EXECUTION_AUTHORIZED" or pending.get("candidate") != ref.model_dump()
             or not review_matches or not pending.get(metadata_key)
             or context.get(field) != pending.get(metadata_key)

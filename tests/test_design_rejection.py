@@ -6,7 +6,7 @@ import httpx
 import pytest
 from test_ordinary_dispatch import fixture_runtime
 
-from auto_agents_2 import provider_cleanup
+from auto_agents_2 import design_rejection, provider_cleanup
 from auto_agents_2.candidate_workspace import CandidateRef
 from auto_agents_2.config import ConfigStore
 from auto_agents_2.engine import Replan, WorkflowEngine
@@ -583,10 +583,143 @@ async def test_cached_native_design_requires_original_managed_success(workflow, 
     assert bool(workflow.authoring.candidates.record(ref).get("acceptance")) == accepted
 
 
-@pytest.mark.parametrize(("workflow", "negative"), [
-    ("design-format-negative", True), ("design-format-twice", False),
-], indirect=["workflow"])
-async def test_native_architecture_correction_does_not_advance_gate(workflow, monkeypatch, negative):
+@pytest.mark.parametrize("workflow", ["design-format-negative"], indirect=True)
+@pytest.mark.parametrize(("parent_version", "interrupt"), [
+    (1, None), (1, "physical"), (1, "normalized"), (1, "completed"), (1, "cached"), (2, None), (2, "cached"),
+])
+async def test_native_corrected_negative_is_retained_and_blocks_design(workflow, monkeypatch, parent_version, interrupt):
+    store = workflow.store
+    answers = []
+    retained_reviews = []
+    issue = design_rejection.issue_identities
+    checkpoints, checkpoint = store.checkpoints, store.checkpoint
+
+    def issue_with_original_version(stage, context, *args):
+        if (parent_version == 1 and stage == "review" and context.get("review_kind") == "design"
+                and "validation_feedback" not in context):
+            return None
+        return issue(stage, context, *args)
+
+    async def approve(question):
+        assert question["key"].startswith("recovery-cycle/") and "recheck" in question["prompt"]
+        answers.append(question["key"])
+        return "y"
+
+    def interrupt_result(run, values, **kwargs):
+        checkpoints(run, values, **kwargs)
+        if interrupt == "physical" and any(key.startswith("provider-result/design/review/")
+                and key.endswith("/response-retry/1") for key in values):
+            raise asyncio.CancelledError("Interrupted corrected review")
+        if interrupt == "normalized" and any(key.startswith("invocation/design/review/")
+                and value.get("recovered_from") == key.removeprefix("invocation/") + "/response-retry/1"
+                for key, value in values.items()):
+            raise asyncio.CancelledError("Interrupted corrected review")
+
+    def track_review(run, key, value):
+        checkpoint(run, key, value)
+        if (interrupt == "completed" and key.startswith("proposal-recovery/requests/")
+                and value.get("phase") == "completed"):
+            raise asyncio.CancelledError("Interrupted corrected review")
+        if key == "candidate/design" and value.get("review"):
+            retained_reviews.append(value["review"])
+            if interrupt == "cached" and len(retained_reviews) == 1:
+                raise asyncio.CancelledError("Interrupted corrected review")
+
+    monkeypatch.setattr(workflow, "_ask", WorkflowEngine._ask.__get__(workflow))
+    monkeypatch.setattr(workflow, "question_handler", approve)
+    monkeypatch.setattr(design_rejection, "issue_identities", issue_with_original_version)
+    monkeypatch.setattr(store, "checkpoint", track_review)
+    if interrupt:
+        with monkeypatch.context() as pause:
+            pause.setattr(store, "checkpoints", interrupt_result)
+            with pytest.raises(asyncio.CancelledError, match="Interrupted corrected review"):
+                await start(workflow)
+        rid = store.current()["id"]
+        _, operation = design_review_operation(workflow, rid)
+        child = operation + "/response-retry/1"
+        assert store.get(rid, "provider-result/" + child)["ordinary_transport"]["version"] == 2
+        alias = store.get(rid, "invocation/" + operation)
+        assert (alias is None) == (interrupt == "physical")
+        assert bool(store.get(rid, "candidate/design").get("review")) == (interrupt == "cached")
+        (permit,) = rows(workflow, "recovery/permits/").values()
+        assert permit["phase"] == ("completed" if interrupt in {"completed", "cached"} else "started")
+        spawn_count = sum(event["kind"] == "agent.spawned" for event in store.events(rid))
+        run = await workflow.start(run_id=rid)
+        assert sum(event["kind"] == "agent.spawned" for event in store.events(rid)) == spawn_count
+    else:
+        run = await start(workflow)
+
+    rid = run["id"]
+    ref, operation = design_review_operation(workflow, rid)
+    child = operation + "/response-retry/1"
+    parent = store.get(rid, "infra/" + operation + "/codex")
+    assert ("issuance" in parent) == (parent_version == 2)
+    assert parent["role"] == "read_only" and parent["status"] == "reserved"
+    assert store.get(rid, "provider-result/" + operation) is None
+    physical = store.get(rid, "provider-result/" + child)
+    corrected = store.get(rid, "invocation/" + child)
+    alias = store.get(rid, "invocation/" + operation)
+    assert physical["ordinary_transport"]["version"] == 2
+    assert alias["recovered_from"] == child and alias["provider_receipt"] == corrected["provider_receipt"]
+    assert corrected["candidate_seal"] == ref.seal
+    review = corrected["result"]
+    assert review["approved"] is False and review["findings"]
+    assert review["authority"]["findings"][0]["kind"] == "source_dispute"
+    assert workflow.authority.receipt(rid, review)["operation"] == operation
+    assert workflow.artifacts.json(physical["artifact"]) == review
+    pending = store.get(rid, "candidate/design")
+    assert pending["review"] == review and pending["review_correction"] == child
+    assert workflow.artifacts.json(pending["review_artifact"]) == review
+    assert "native_rejection" not in pending and not pending.get("integrated")
+    (permit_key, permit), = rows(workflow, "recovery/permits/").items()
+    assert permit["phase"] == "completed" and permit["action"]["action"] == "recheck"
+    assert permit["outcome"] == {"status": "response_validated", "response_hash": digest(review)}
+
+    def assert_blocked(run):
+        assert run["status"] == "PAUSED"
+        assert run["data"]["last_error"] == RecoveryPathExhausted.code
+        assert review["summary"] in run["data"]["pause_reason"]
+        assert review["findings"][0]["description"] in run["data"]["pause_reason"]
+        assert store.get(rid, "design") is None and store.get(rid, "authority/accepted/design") is None
+        assert store.get(rid, "replanning/pending") is None and store.get(rid, "authority/correction") is None
+        assert not run["data"].get("replans")
+        candidate = workflow.authoring.candidates.record(ref)
+        assert not candidate.get("acceptance") and "design_review" not in candidate.get("gates", {})
+
+    assert_blocked(run)
+    spawn_count = sum(event["kind"] == "agent.spawned" for event in store.events(rid))
+    assert_blocked(await workflow.start(run_id=rid))
+    assert store.get(rid, "candidate/design") == pending and retained_reviews == [review]
+    assert rows(workflow, "recovery/permits/") == {permit_key: permit}
+    assert store.get(rid, "invocation/" + child) == corrected and store.get(rid, "invocation/" + operation) == alias
+    assert sum(event["kind"] == "agent.spawned" for event in store.events(rid)) == spawn_count
+    assert len(answers) == 1 and not decision_starts(workflow)
+    assert design_review_attempts(workflow) == [
+        ["original", ref.source, ref.seal["hash"]], ["correction", ref.source, ref.seal["hash"]]]
+
+    if interrupt == "cached":
+        if parent_version == 1:
+            store.invalidate(rid, ["provider-cleanup/" + physical["attempt"]])
+            diagnostic = "cleanup_unproven"
+        else:
+            store.checkpoint(rid, "invocation/" + operation, {**alias, "recovered_from": operation})
+            diagnostic = "exact logical link"
+
+        async def blocked_by_invalid_proof(run, error):
+            assert isinstance(error, StateConflict) and diagnostic in str(error)
+            raise asyncio.CancelledError("Corrected review proof invalid")
+
+        monkeypatch.setattr(workflow, "_wait_prerequisite", blocked_by_invalid_proof)
+        with pytest.raises(asyncio.CancelledError, match="Corrected review proof invalid"):
+            await workflow.start(run_id=rid)
+        assert store.get(rid, "candidate/design") == pending and retained_reviews == [review]
+        assert rows(workflow, "recovery/permits/") == {permit_key: permit}
+        assert store.get(rid, "replanning/pending") is None
+        assert sum(event["kind"] == "agent.spawned" for event in store.events(rid)) == spawn_count
+
+
+@pytest.mark.parametrize("workflow", ["design-format-twice"], indirect=True)
+async def test_native_architecture_exhausted_format_correction_does_not_advance_gate(workflow, monkeypatch):
     store = workflow.store
     answers = []
 
@@ -595,19 +728,10 @@ async def test_native_architecture_correction_does_not_advance_gate(workflow, mo
         answers.append(question["key"])
         return "y"
 
-    async def parked(run, error):
-        assert isinstance(error, StateConflict) and "rejection lost its completed managed review" in str(error)
-        raise asyncio.CancelledError("Negative verdict parked at handoff")
-
     monkeypatch.setattr(workflow, "_ask", WorkflowEngine._ask.__get__(workflow))
     monkeypatch.setattr(workflow, "question_handler", approve)
-    if negative:
-        monkeypatch.setattr(workflow, "_wait_prerequisite", parked)
-        with pytest.raises(asyncio.CancelledError, match="Negative verdict parked at handoff"):
-            await start(workflow)
-    else:
-        run = await start(workflow)
-        assert run["status"] == "PAUSED" and run["data"]["last_error"] == RecoveryPathExhausted.code
+    run = await start(workflow)
+    assert run["status"] == "PAUSED" and run["data"]["last_error"] == RecoveryPathExhausted.code
 
     rid = store.current()["id"]
     ref, operation = design_review_operation(workflow, rid)
@@ -617,24 +741,14 @@ async def test_native_architecture_correction_does_not_advance_gate(workflow, mo
     assert not store.get(rid, "candidate/design").get("review")
     (permit,) = rows(workflow, "recovery/permits/").values()
     assert permit["phase"] == "completed"
-    if negative:
-        review = store.get(rid, "invocation/" + child)["result"]
-        assert review["approved"] is False and review["findings"]
-        assert review["authority"]["findings"][0]["kind"] == "source_dispute"
-        assert workflow.authority.receipt(rid, review)["operation"] == operation
-        assert workflow.artifacts.json(store.get(rid, "provider-result/" + child)["artifact"]) == review
-        assert permit["outcome"] == {"status": "response_validated", "response_hash": digest(review)}
-        with pytest.raises(asyncio.CancelledError, match="Negative verdict parked at handoff"):
-            await workflow.start(run_id=rid)
-    else:
-        assert permit["outcome"] == {"status": "invalid_structured_response"}
-        assert store.get(rid, "provider-result/" + child) is None and store.get(rid, "invocation/" + operation) is None
-        claim = store.get(rid, "infra/" + child + "/codex")
-        failure = workflow.artifacts.json(store.get(rid, "provider-failure/" + claim["attempt"]))
-        assert failure["category"] == "controller_rejected" and failure["returncode"] == 0
-        assert store.get(rid, "proposal-recovery/count/proposal/" + digest(["review", operation])) == 2
-        run = await workflow.start(run_id=rid)
-        assert run["status"] == "PAUSED" and run["data"]["last_error"] == RecoveryPathExhausted.code
+    assert permit["outcome"] == {"status": "invalid_structured_response"}
+    assert store.get(rid, "provider-result/" + child) is None and store.get(rid, "invocation/" + operation) is None
+    claim = store.get(rid, "infra/" + child + "/codex")
+    failure = workflow.artifacts.json(store.get(rid, "provider-failure/" + claim["attempt"]))
+    assert failure["category"] == "controller_rejected" and failure["returncode"] == 0
+    assert store.get(rid, "proposal-recovery/count/proposal/" + digest(["review", operation])) == 2
+    run = await workflow.start(run_id=rid)
+    assert run["status"] == "PAUSED" and run["data"]["last_error"] == RecoveryPathExhausted.code
     assert len(answers) == 1 and not decision_starts(workflow)
     assert design_review_attempts(workflow) == [
         ["original", ref.source, ref.seal["hash"]], ["correction", ref.source, ref.seal["hash"]]]

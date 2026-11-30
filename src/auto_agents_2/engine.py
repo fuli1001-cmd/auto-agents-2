@@ -1463,8 +1463,7 @@ class WorkflowEngine:
             from .coverage_rereview import defers_dispute
             from .ordinary_coverage_recovery import defers_design_dispute
 
-            # The format-only permit cannot route a corrected negative around
-            # the separate architecture rejection handoff.
+            # The design gate handles a format-corrected verdict without routing a source dispute.
             if (not defers_dispute(self.store, rid, stage, key)
                     and not defers_design_dispute(self, rid, stage, key, workspace_access, result)):
                 self.authority.route_dispute(rid, result)
@@ -4048,6 +4047,7 @@ class WorkflowEngine:
         from .design_documents import DESIGN_SCOPES
         from .design_rejection import capture as capture_design_rejection
         from .models import DocumentMetadata
+        from .ordinary_coverage_recovery import verify_cached_design
         candidates = self.authoring.candidates
         key = "candidate/design"
         pending = self.store.get(rid, key, {})
@@ -4134,7 +4134,7 @@ class WorkflowEngine:
                     child = operation + "/response-retry/1"
                     if invocation.get("recovered_from") == child:
                         pending["review_correction"] = child
-                    if not review.approved:
+                    elif not review.approved:
                         proof = capture_design_rejection(self, rid, integration, ref, pending)
                         if proof is not None:
                             pending["native_rejection"] = proof
@@ -4142,13 +4142,16 @@ class WorkflowEngine:
             review = ReviewResult.model_validate(pending["review"])
             candidates.verify_seal(ref, ref.seal)
             if not review.approved:
-                raise Replan("design", review.summary + "\n" + str(review.model_dump()),
+                reason = review.summary + "\n" + str(review.model_dump())
+                if "review_correction" in pending:
+                    verify_cached_design(self, rid, ref, document, pending)
+                    raise RecoveryPathExhausted({"design": {"evidence": key}},
+                        "The format-corrected review rejected the sealed architecture.\n" + reason)
+                raise Replan("design", reason,
                              design_rejection=pending if "native_rejection" in pending else None)
             data = candidates.record(ref)
             retained_gate = None
             if not data.get("acceptance") and (cached_review or pending.get("review_correction")):
-                from .ordinary_coverage_recovery import verify_cached_design
-
                 retained_gate = verify_cached_design(self, rid, ref, document, pending)
             authority_updates = self.authority.acceptance(rid, "design", document.model_dump(), review)
             if not data.get("acceptance"):
