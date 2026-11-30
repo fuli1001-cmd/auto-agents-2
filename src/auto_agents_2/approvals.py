@@ -74,7 +74,7 @@ class PrototypeApprovals:
     def human(self, rid, work, actions, record=None, *, search_history=True):
         """Return verifiable consent; restrict history when selecting one run's materials."""
         binding = prototype_identity(work, actions)
-        successful = [row["id"] for row in self.store.successful()]
+        successful = [row["id"] for row in self.store.successful()] if search_history else []
         allowed_runs = {rid, *successful}
         candidates = [(rid, record if record is not None else self.store.get(rid, "prototype_approval", {}))]
         if search_history:
@@ -94,7 +94,13 @@ class PrototypeApprovals:
                 continue
             origin = candidate.get("human", {}).get("run_id", owner)
             if origin not in allowed_runs:
-                continue
+                if search_history:
+                    continue
+                try:
+                    if self.store.run(origin)["status"] != "SUCCEEDED":
+                        continue
+                except AA2Error:
+                    continue
             identity = candidate.get("identity")
             legacy_consent = candidate.get("human", {}).get("binding") == "legacy_content"
             if identity and not legacy_consent:
@@ -193,7 +199,16 @@ class PrototypeApprovals:
     def current(self, rid, work, actions, browser_version):
         record = self.store.get(rid, "prototype_approval", {})
         binding = prototype_identity(work, actions)
-        human = self.human(rid, work, actions, record)
+        from .prototype_admission import resolve
+        admission = resolve(self.store, self.artifacts, rid, work=work, actions=actions)
+        if admission:
+            if not admission[3]:
+                return None
+            human = admission[1]["origin"]["checkpoint"]["human"]
+            if record.get("human") != human:
+                return None
+        else:
+            human = self.human(rid, work, actions, record)
         if (human and human["content_hash"] == binding["hash"] and human["actions_hash"] == binding["actions_hash"]
                 and self.automation_current(record, binding, actions, browser_version, expected_routes=self.routes(work, actions),
                     review_inputs=self.review_inputs(rid, work, actions, record.get("visuals", [])))):
@@ -206,12 +221,19 @@ class PrototypeApprovals:
         if not prototype:
             return None
         actions = prototype.get("browser_actions", [])
-        human = self.human(rid, work, actions)
+        human = self.consent(rid, work, actions)
         return {**prototype_identity(work, actions), "human": human} if human else None
+
+    def consent(self, rid, work, actions):
+        from .prototype_admission import resolve
+        admission = resolve(self.store, self.artifacts, rid, work=work, actions=actions)
+        if admission:
+            return admission[1]["origin"]["checkpoint"]["human"]
+        return self.human(rid, work, actions)
 
     def publication(self, rid, work, actions, human, review, visuals, browser_version):
         binding = prototype_identity(work, actions)
-        if human is None or human != self.human(rid, work, actions):
+        if human is None or human != self.consent(rid, work, actions):
             raise ValueError("Prototype consent does not match the current candidate")
         previous = self.store.get(rid, "prototype_approval", {})
         record = {**binding, "human": human, "review": review, "visuals": visuals,
@@ -225,6 +247,9 @@ class PrototypeApprovals:
         return updates
 
     def publish(self, rid, work, actions, human, review, visuals, browser_version):
+        from .prototype_admission import Blocked, selected
+        if selected(self.store, rid):
+            raise Blocked("Admitted prototype approval requires its owning controller publication")
         updates = self.publication(rid, work, actions, human, review, visuals, browser_version)
         self.store.checkpoints(rid, updates)
         return updates["prototype_approval"]

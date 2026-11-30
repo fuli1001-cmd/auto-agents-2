@@ -190,6 +190,10 @@ class CandidateSpec(Record):
 
     @model_validator(mode="after")
     def scope_kind(self):
+        if self.purpose == "prototype_admission_review":
+            if self.stage != "prototype" or self.allowed_paths or not self.contracts.get("prototype_admission"):
+                raise ValueError("Admitted prototype review requires an empty author scope and its receipt")
+            return self
         if not self.allowed_paths and not (self.stage == "readme" and self.purpose == "reuse_verification"
                                            and self.contracts.get("reuse_input")):
             raise ValueError("An author candidate requires a nonempty scope")
@@ -872,6 +876,8 @@ class CandidateWorkspace:
             if data["spec"]["contracts"].get("final_plan_transition"):
                 owner = self.store.get(ref.run, data["spec"]["contracts"]["final_task_repair"])
                 require_merge_input(self, ref, data, owner["input"])
+        if data["spec"]["purpose"] == "prototype_admission_review":
+            raise PolicyViolation("An admitted prototype review cannot issue an author lease")
         if data["spec"]["purpose"] in {"delivery_recheck", "reuse_verification", "final_task_recheck", "task_plan_recheck", "task_pending_baseline", "architecture_reassessment"}:
             raise StateConflict("Controller delivery inspection cannot issue an author lease")
         if data["status"] != "PREPARED":

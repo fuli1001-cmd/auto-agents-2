@@ -261,7 +261,7 @@ def run(project: Project = Path("."), requirements: Annotated[str | None, typer.
 @app.command()
 def resume(project: Project = Path("."), run_id: Annotated[str | None, typer.Option("--run")] = None,
            provider: Annotated[str | None, typer.Option("--provider")] = None,
-           stop_after: Annotated[str | None, typer.Option("--stop-after", help="本次运行在 provider_research 正常接受后暂停；不保存为配置")] = None):
+           stop_after: Annotated[str | None, typer.Option("--stop-after", help="本次运行在 provider_research 或 prototype 发布后暂停；不保存为配置")] = None):
     """显式恢复入口，RUN_ID 可省略。"""
     try:
         asyncio.run(execute(project.resolve(), provider=provider, run_id=run_id, stop_after=stop_after))
@@ -269,6 +269,24 @@ def resume(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
         fail(exc)
     except (KeyboardInterrupt, asyncio.CancelledError):
         console.print("已保存检查点。")
+
+
+@app.command("admit-prototype")
+def admit_prototype(
+    run_id: Annotated[str, typer.Option("--run")],
+    source_project: Annotated[Path, typer.Option("--source-project", help="拥有源 AA2 存储的项目根目录")],
+    source_run: Annotated[str, typer.Option("--source-run")],
+    project: Project = Path("."),
+):
+    """为已暂停的迭代选择并核验原始原型审批。"""
+    from .prototype_admission import admit
+
+    try:
+        project = project.resolve()
+        configuration(project)
+        console.print_json(data=admit(project, run_id, source_project, source_run))
+    except AA2Error as exc:
+        fail(exc)
 
 
 @app.command("prepare-output-limit-handoff")
@@ -352,11 +370,18 @@ def reconcile_process_reboot(
 
 @app.command()
 def status(project: Project = Path("."), run_id: Annotated[str | None, typer.Option("--run")] = None):
+    from . import prototype_admission as admission
+
     try:
         cfg = configuration(project).load()
         store = Store(project, readonly=True)
         current = store.run(run_id) if run_id else store.current()
+        selection = store.get(current["id"], admission.SELECTION) if current else None
+        prototype = ({"prototype_admission": {"selection": selection,
+                     "receipt": store.get(current["id"], admission.RECEIPT),
+                     "publication": store.get(current["id"], admission.PUBLICATION)}} if selection else {})
         console.print_json(data={"run": current, "questions": store.pending(current["id"]) if current else [],
+                                **prototype,
                                 "automation_policy": {"enabled": cfg.automation.enabled,
                                     "continuation": "rules_then_decision", "count_limits_enforced": False,
                                     "scope": "generation_and_prepublication_verification",

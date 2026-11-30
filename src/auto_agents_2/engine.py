@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import quote
 
+from . import prototype_admission
 from .action_authority import GATES
 from .approvals import APPROVAL_CONTEXT_VERSION, PrototypeApprovals, prototype_identity
 from .artifacts import ArtifactStore
@@ -202,8 +203,8 @@ class WorkflowEngine:
                     allow_resume: bool = True, requirements_text: str | None = None, stop_after: str | None = None):
         from . import coverage_rereview, research_rereview
 
-        if stop_after not in {None, "provider_research"}:
-            raise AA2Error("This invocation can stop only after provider_research")
+        if stop_after not in {None, "provider_research", "prototype"}:
+            raise AA2Error("This invocation can stop only after provider_research or prototype")
         if requirements_text is not None and (source is not None or run_id is not None):
             raise AA2Error("需求文本不能与需求文件或恢复迭代 ID 同时提供")
         new_iteration = source is not None or requirements_text is not None
@@ -229,6 +230,10 @@ class WorkflowEngine:
                 if requested and requested["status"] in {"SUCCEEDED", "CANCELLED"}:
                     return requested
                 if requested:
+                    try:
+                        prototype_admission.resolve(self.store, self.artifacts, requested["id"])
+                    except prototype_admission.Blocked as exc:
+                        return self._pause_prototype_admission(requested["id"], exc)
                     rereview = await research_rereview.startup(self, requested, provider=provider, allow_resume=allow_resume)
                     if rereview is not None:
                         return rereview
@@ -272,9 +277,11 @@ class WorkflowEngine:
                 pending = self.store.get(rid, "replanning/pending", {})
                 return (self.store.get(rid, "delivery/journal") or self.store.get(rid, "recovery/active")
                         or (pending and pending.get("stage") not in {"clarify", "provider_research"}))
+            blocked_boundary = ("requested_stage_boundary_unavailable" if stop_after == "prototype"
+                                else "requested_stage_boundary")
             if stage_boundary_pending():
                 # Do not enter downstream work before the bounded stage loop.
-                self.store.update(rid, status="PAUSED", pause_reason="requested_stage_boundary")
+                self.store.update(rid, status="PAUSED", pause_reason=blocked_boundary)
                 return self.store.run(rid)
             self.store.event(rid, "automation.policy", {"enabled": self.config.load().automation.enabled,
                 "count_limits_enforced": False,
@@ -300,7 +307,7 @@ class WorkflowEngine:
             try:
                 while True:
                     if stage_boundary_pending():
-                        self.store.update(rid, status="PAUSED", pause_reason="requested_stage_boundary")
+                        self.store.update(rid, status="PAUSED", pause_reason=blocked_boundary)
                         return self.store.run(rid)
                     try:
                         from .output_limit_recovery import Incident
@@ -319,8 +326,12 @@ class WorkflowEngine:
                             await self.recovery.resume(rid)
                             if self.store.get(rid, "recovery/active") or self._environment_waits(rid):
                                 continue
-                        if self.store.get(rid, "replanning/pending"):
-                            if self.store.get(rid, "replanning/pending").get("controller_owned"):
+                        pending = self.store.get(rid, "replanning/pending")
+                        if pending:
+                            if (pending.get("stage") in {"clarify", "provider_research", "prototype"}
+                                    and prototype_admission.selected(self.store, rid)):
+                                raise prototype_admission.Blocked("Pending upstream replan conflicts with the admitted prototype")
+                            if pending.get("controller_owned"):
                                 await self._resume_replan(rid)
                             elif (not await self._refresh_legacy_approval_context(rid)
                                     and not await self._refresh_legacy_build_checks(rid)
@@ -330,6 +341,8 @@ class WorkflowEngine:
                                     continue
                                 await self._resume_replan(rid)
                         return await self._execute(rid, stop_after=stop_after) if stop_after else await self._execute(rid)
+                    except prototype_admission.Blocked as exc:
+                        return self._pause_prototype_admission(rid, exc)
                     except coverage_rereview.Paused as exc:
                         return self._pause_coverage_rereview(rid, exc)
                     except RecoveryNeeded as exc:
@@ -340,6 +353,9 @@ class WorkflowEngine:
                             return incident.pause("workflow_recovery_requested")
                         self.recovery.submit(rid, exc.failure)
                     except Replan as exc:
+                        if (prototype_admission.selected(self.store, rid)
+                                and exc.stage in {"clarify", "provider_research", "prototype"}):
+                            return self._pause_prototype_admission(rid, exc)
                         if coverage_recovery:
                             return self._pause_coverage_rereview(rid, coverage_rereview.Paused(
                                 "Coverage re-review stopped before a competing workflow revision."))
@@ -362,6 +378,9 @@ class WorkflowEngine:
                         # A product answer may arrive while a UI stage is already running.
                         self._controller_replan(rid, Replan("clarify", str(exc)))
                     except HumanIntervention as exc:
+                        if (prototype_admission.selected(self.store, rid)
+                                and not self.store.get(rid, prototype_admission.PUBLICATION)):
+                            return self._pause_prototype_admission(rid, exc)
                         if coverage_recovery:
                             return self._pause_coverage_rereview(rid, coverage_rereview.Paused(exc.requirement.reason))
                         if incident.active():
@@ -386,6 +405,9 @@ class WorkflowEngine:
                             raise self._internal_error(rid, exc) from None
                         boundary = known_exception(exc, self.store.run(rid)["stage"])
                         if boundary:
+                            if (prototype_admission.selected(self.store, rid)
+                                    and not self.store.get(rid, prototype_admission.PUBLICATION)):
+                                return self._pause_prototype_admission(rid, boundary)
                             if coverage_recovery:
                                 return self._pause_coverage_rereview(rid, coverage_rereview.Paused(boundary.requirement.reason))
                             await self._wait_prerequisite(rid, boundary)
@@ -486,6 +508,10 @@ class WorkflowEngine:
 
     def _pause_coverage_rereview(self, rid, error):
         self.store.update(rid, status="PAUSED", pause_reason=str(error), last_error=error.code)
+        return self.store.run(rid)
+
+    def _pause_prototype_admission(self, rid, error):
+        self.store.update(rid, status="PAUSED", pause_reason=str(error), last_error=prototype_admission.Blocked.code)
         return self.store.run(rid)
 
     async def _wait_prerequisite(self, rid, error):
@@ -1542,7 +1568,8 @@ class WorkflowEngine:
         if _persisted_only:
             raise StateConflict("Persisted legacy invocation no longer matches its exact inputs; no new legacy author was dispatched")
         await self._storage_boundary(rid, "provider")
-        self.store.update(rid, stage=stage)
+        if not key.startswith("prototype-admission-review/"):
+            self.store.update(rid, stage=stage)
         try:
             from .candidate_generator_review import require_dispatch as require_generator_review_dispatch
             require_generator_review_dispatch(stage, workspace, rid, key)
@@ -1817,6 +1844,12 @@ class WorkflowEngine:
             raise Replan("prototype", "原型审批缺少完整浏览器证据或独立审查，需要重新核验")
         if defer_human:
             return None  # Comparison readiness is not human consent or published approval.
+        admission = prototype_admission.resolve(self.store, self.artifacts, rid, work=work, actions=actions)
+        if admission:
+            human = admission[1]["origin"]["checkpoint"]["human"]
+            updates = self.approvals.publication(rid, work, actions, human, review, visuals, self.browser_check_version())
+            prototype_admission.publish(self.store, rid, admission, updates)
+            return self.approvals.context(updates["prototype_approval"], actions=actions)
         human = self.approvals.human(rid, work, actions)
         if not human:
             feedback = await self._approve_prototype(rid, work, identity["identity"])
@@ -1833,6 +1866,17 @@ class WorkflowEngine:
             raise Replan("prototype", "Frontend development requires a verified prototype and explicit human approval")
         from .models import parse_document
         document = parse_document(data)
+        actions = [action.model_dump() for action in document.browser_actions]
+        admission = prototype_admission.resolve(self.store, self.artifacts, rid, work=work, actions=actions)
+        if admission:
+            if data != admission[2]:
+                raise prototype_admission.Blocked("Admitted prototype candidate changed before the gate")
+            if admission[3]:
+                current = self.approvals.current(rid, work, actions, self.browser_check_version())
+                if not current:
+                    raise prototype_admission.Blocked("Published prototype browser evidence or review is no longer current")
+                return self.approvals.context(current, actions=actions)
+            return await self._review_admitted_prototype(rid, work, document, admission)
         candidate_access = None
         if data.get("output_protocol") == "workspace-files-v1":
             from .candidate_prototype import CandidatePrototype
@@ -1846,7 +1890,6 @@ class WorkflowEngine:
                 self.authoring.candidates.verify_seal(ref, ref.seal)
                 return result
             candidate_access = WorkspaceAccess(mode="read_only", purpose="prototype_review", candidate=ref, input_seal=ref.seal)
-        actions = [action.model_dump() for action in document.browser_actions]
         if self.environments.shared.enabled:
             await self._ensure_browser(rid, work)
         binding = prototype_identity(work, actions)
@@ -1886,6 +1929,31 @@ class WorkflowEngine:
         if prototype_identity(work, actions) != binding:
             raise StateConflict("原型在审批复核期间发生变化，已保留现场")
         return await self._record_prototype_approval(rid, work, document, review, visuals)
+
+    async def _review_admitted_prototype(self, rid, work, document, admission):
+        from .candidate_workspace import WorkspaceAccess
+        from .ordinary_provider_ticket import prototype_review_source
+
+        try:
+            ref, report = await prototype_admission.observe(self, rid, work, document, admission)
+            review_work = Path(ref.source)
+            context = {"review_kind": "prototype", "prototype": admission[2],
+                       "specification": self.store.get(rid, "clarify"), "browser_evidence": report["results"],
+                       "controller_browser_report": report, "project": self.contexts.build(review_work)}
+            operation = prototype_admission.review_operation(admission[0])
+            producer = self.store.get(rid, prototype_admission.REVIEW_SOURCE)
+            with prototype_review_source(self.store, ref, producer, context, operation=operation):
+                review = await self._invoke("review", context, ReviewResult, review_work, rid, operation, fresh=True,
+                    interactive_retry=False, workspace_access=WorkspaceAccess(mode="read_only", purpose="prototype_review",
+                                                                             candidate=ref, input_seal=ref.seal))
+            self.authoring.candidates.verify_seal(ref, ref.seal)
+            if not review.approved:
+                self._prototype_rejection(review)
+            return await self._record_prototype_approval(rid, work, document, review.model_dump(), report["results"])
+        except prototype_admission.Blocked:
+            raise
+        except (AA2Error, OSError, ValueError, KeyError) as exc:
+            raise prototype_admission.Blocked(str(exc)) from exc
 
     def _task_approval_context(self, rid, work, context):
         if not (context.get("specification", {}).get("frontend") or self.store.get(rid, "clarify", {}).get("frontend")):
@@ -2159,12 +2227,14 @@ class WorkflowEngine:
     async def _execute(self, rid, *, stop_after=None):
         from . import coverage_rereview
 
+        admission = prototype_admission.resolve(self.store, self.artifacts, rid)
         if self.store.run(rid)["status"] == "SUCCEEDED":
             self.resources.finish_delivery(rid)
             return self.store.run(rid)
         if self.store.get(rid, "delivery/journal"):
             if stop_after:
-                self.store.update(rid, status="PAUSED", pause_reason="requested_stage_boundary")
+                reason = "requested_stage_boundary_unavailable" if stop_after == "prototype" else "requested_stage_boundary"
+                self.store.update(rid, status="PAUSED", pause_reason=reason)
                 return self.store.run(rid)
             journal = self.store.get(rid, "delivery/journal")
             from .delivery_design_reentry import resume_final_adoption
@@ -2208,7 +2278,7 @@ class WorkflowEngine:
         if self.store.get(rid, "plan_revision/pending-handoff") and not stop_after:
             materialize_plan(self.store, rid, work, parse_plan(self.store.get(rid, "plan")))
         reuse = self.store.get(rid, "candidate/readme") or {}
-        if reuse.get("spec", {}).get("purpose") == "reuse_verification" and not stop_after:
+        if not admission and reuse.get("spec", {}).get("purpose") == "reuse_verification" and not stop_after:
             return await self._finish_no_changes(rid, work, reuse["input"]["coverage_evidence"])
         source_hash = tree_hash(work)
         original = self.artifacts.read(raw["artifact"])
@@ -2232,11 +2302,12 @@ class WorkflowEngine:
                                 "research": self.store.get(previous["id"], "provider_research", {}),
                                 "delivery": previous["data"].get("delivery_commit", "")})
             # Only a byte-identical input AND verified current source/lockfiles can take the fast path.
-            if (not rebuilding and not self.store.get(rid, "recovery/implementation_pending") and previous_raw and previous_raw["hash"] == raw["hash"]
+            if (not admission and not rebuilding and not self.store.get(rid, "recovery/implementation_pending") and previous_raw and previous_raw["hash"] == raw["hash"]
                     and previous["data"].get("verified_source_hash") == source_hash and not previous["data"].get("external_dependencies")):
                 self.store.checkpoint(rid, "clarify", assessment)
                 if stop_after:
-                    self.store.update(rid, status="PAUSED", pause_reason="requested_stage_boundary")
+                    reason = "prototype_not_applicable" if stop_after == "prototype" else "requested_stage_boundary"
+                    self.store.update(rid, status="PAUSED", pause_reason=reason)
                     return self.store.run(rid)
                 return await self._finish_no_changes(rid, work, previous["id"])
         context = {**self.store.get(rid, "clarify_context", {}), "raw_requirements": original,
@@ -2399,9 +2470,10 @@ class WorkflowEngine:
                 previous_contract = next((r["id"] for r in self.store.successful()
                     if r["data"].get("verified_source_hash") == source_hash and self.store.get(r["id"], "prototype")
                     and self.store.get(r["id"], "plan", {}).get("preview")), None)
-                if not rebuilding and not retained_verification and (not result.frontend or previous_contract):
+                if not admission and not rebuilding and not retained_verification and (not result.frontend or previous_contract):
                     if stop_after:
-                        self.store.update(rid, status="PAUSED", pause_reason="requested_stage_boundary")
+                        reason = "prototype_not_applicable" if stop_after == "prototype" else "requested_stage_boundary"
+                        self.store.update(rid, status="PAUSED", pause_reason=reason)
                         return self.store.run(rid)
                     return await self._finish_no_changes(rid, work, previous_contract or "current-baseline")
                 verification_only = True
@@ -2419,11 +2491,25 @@ class WorkflowEngine:
         context.update(admission_context(lambda key: self.store.get(rid, key),
                                          shared_browsers=self.config.load().shared_cache.enabled))
         for stage in ("provider_research", "prototype", "design", "plan"):
+            if stage == "prototype" and admission:
+                context[stage] = admission[2]
+                context["prototype_approval"] = await self._ensure_prototype_approval(rid, work, admission[2])
+                if stage == stop_after:
+                    self.store.update(rid, status="PAUSED", stage=stage, pause_reason="requested_stage_boundary")
+                    return self.store.run(rid)
+                continue
             if stage == "prototype" and not result.frontend:
+                if stage == stop_after:
+                    self.store.update(rid, status="PAUSED", pause_reason="prototype_not_applicable")
+                    return self.store.run(rid)
                 continue
             cached = self.store.get(rid, stage)
             if stage == "provider_research":
                 recovery = ResearchAcquisitionRecovery(self)
+                if admission and cached and cached.get("output_protocol") == "workspace-files-v1" and (
+                        not self.store.get(rid, "candidate/provider_research", {}).get("integrated")
+                        or not self.authority.accepted(rid, stage, cached)):
+                    raise prototype_admission.Blocked("Admitted prototype requires the existing accepted research handoff")
                 if cached and self.authority.accepted(rid, stage, cached):
                     # Reuse is not acquisition, but an unresolved recording failure
                     # still prevents any advancement through this stage.
@@ -2517,6 +2603,9 @@ class WorkflowEngine:
                     context["prototype_approval"] = await self._ensure_prototype_approval(rid, work, reused)
                     self.store.checkpoint(rid, stage, reused)
                     context[stage] = reused
+                    if stage == stop_after:
+                        self.store.update(rid, status="PAUSED", stage=stage, pause_reason="requested_stage_boundary")
+                        return self.store.run(rid)
                     continue
             if stage == "provider_research":
                 pending_research = self.store.get(rid, "candidate/provider_research", {})
@@ -5187,6 +5276,8 @@ class WorkflowEngine:
             attempt = previous["attempts"] + 1
             permit = None
             if previous["attempts"]:
+                if prototype_admission.selected(self.store, rid) and not self.store.get(rid, prototype_admission.PUBLICATION):
+                    raise prototype_admission.Blocked("Admitted prototype browser preparation needs operator action")
                 if (self.store.get(rid, "delivery/journal") or {}).get("publication_started"):
                     raise HumanIntervention(HumanRequirement(kind="external_input",
                         reason="发布后的浏览器环境准备失败。", action="检查浏览器下载连接与项目内工具链。",

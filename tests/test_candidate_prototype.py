@@ -191,7 +191,7 @@ async def test_execute_stops_after_direct_prototype_without_design_or_plan(tmp_p
     monkeypatch.setattr("auto_agents_2.candidate_prototype.DesignCatalog.candidates", catalog)
     monkeypatch.setattr(engine, "_candidate_design", forbidden)
     monkeypatch.setattr(engine, "_candidate_plan", forbidden)
-    # Exercise the internal stage boundary; the public CLI remains research-only.
+    # Exercise the same stage boundary the resume CLI uses.
     result = await engine._execute(rid, stop_after="prototype")
     assert result["status"] == "PAUSED" and result["stage"] == "prototype"
     assert result["data"]["pause_reason"] == "requested_stage_boundary"

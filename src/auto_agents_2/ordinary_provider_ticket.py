@@ -141,6 +141,7 @@ class _PrototypeReviewSource:
     pending: str
     raw_request: str
     inputs: tuple[tuple[str, str], ...]
+    operation: str
     prepared_request: str | None = None
 
 
@@ -148,10 +149,10 @@ _PROTOTYPE_REVIEW = ContextVar("aa2_ordinary_prototype_review_source", default=N
 
 
 @contextmanager
-def prototype_review_source(store, ref, pending, request):
+def prototype_review_source(store, ref, pending, request, *, operation=_PROTOTYPE_REVIEW_OPERATION):
     """Only the fresh candidate producer enters after checking the browser report."""
     source = _PrototypeReviewSource(store.root, digest(ref.model_dump()), digest(pending), digest(request),
-        tuple((key, digest(store.get(ref.run, key))) for key in _PROTOTYPE_REVIEW_INPUTS))
+        tuple((key, digest(store.get(ref.run, key))) for key in _PROTOTYPE_REVIEW_INPUTS), operation)
     token = _PROTOTYPE_REVIEW.set(source)
     try:
         yield
@@ -164,7 +165,7 @@ def bind_prototype_review_wire(store, stage, run, operation, access, raw, contex
     if source is None or access is None or access.purpose != "prototype_review":
         return
     ref = access.candidate
-    if (ref is None or (stage, operation, ref.run) != ("review", _PROTOTYPE_REVIEW_OPERATION, run)
+    if (ref is None or (stage, operation, ref.run) != ("review", source.operation, run)
             or store.root != source.state or digest(ref.model_dump()) != source.ref
             or digest(raw) != source.raw_request or schema is not PrototypeReview):
         raise PolicyViolation("Prototype review producer lost its original candidate or request")
@@ -283,6 +284,9 @@ def _review_basis(router, stage, run, operation, workspace, context, schema, wir
 def _prototype_review_owner(router, get, rows, context, schema, operation, access, data, request_hash):
     source = _PROTOTYPE_REVIEW.get()
     ref = access.candidate
+    if data["spec"]["purpose"] == "prototype_admission_review":
+        return _admitted_prototype_review_owner(router, get, rows, context, schema, operation, access, data,
+                                               request_hash, source)
     phase_key = "prototype/pending"
     pending = get(phase_key) or {}
     spec = data["spec"]
@@ -333,6 +337,50 @@ def _prototype_review_owner(router, get, rows, context, schema, operation, acces
             raise PolicyViolation("Ordinary prototype review source inputs changed after preparation")
         rows[key] = value
     return phase_key, digest([operation, ref.seal])
+
+
+def _admitted_prototype_review_owner(router, get, rows, context, schema, operation, access, data,
+                                     request_hash, source):
+    from . import prototype_admission as admission
+
+    ref = access.candidate
+    inputs = {key: get(key) for key in (admission.SELECTION, admission.RECEIPT, admission.CANDIDATE,
+                                        admission.REVIEW_SOURCE, admission.OBSERVATION)}
+    selection = inputs[admission.SELECTION] or {}
+    receipt = inputs[admission.RECEIPT] or {}
+    producer = inputs[admission.REVIEW_SOURCE] or {}
+    observation = inputs[admission.OBSERVATION] or {}
+    report = context.get("controller_browser_report") or {}
+    spec = data["spec"]
+    if (source is None or source.state != router.store.root or source.ref != digest(ref.model_dump())
+            or source.pending != digest(producer) or source.prepared_request != request_hash
+            or selection.get("phase") != "admitted" or selection.get("destination_run") != ref.run
+            or operation != source.operation or operation != admission.review_operation(selection)
+            or (schema, access.mode, data["status"]) != (PrototypeReview, "read_only", "PREPARED")
+            or spec != producer.get("spec") or producer.get("candidate") != ref.model_dump() or data.get("writer")
+            or spec["stage"] != "prototype" or spec["operation"] != operation or spec["allowed_paths"]
+            or spec["contracts"].get("prototype_admission") != producer.get("receipt")
+            or producer.get("receipt") != selection.get("receipt") or digest(receipt) != selection.get("receipt")
+            or data["baseline"]["commit"] != receipt["destination_git"]["head"]
+            or digest(inputs[admission.CANDIDATE]) != receipt["candidate"]
+            or observation.get("source") != digest(producer) or not observation.get("report")
+            or observation["report"] != get("prototype_browser_report")
+            or report != ArtifactStore(router.store.root).json(observation["report"])
+            or report.get("error") != "" or report.get("source_hash") != receipt["binding"]["hash"]
+            or report.get("actions_hash") != receipt["binding"]["actions_hash"]
+            or context.get("browser_evidence") != report.get("results") or context.get("review_kind") != "prototype"
+            or context.get("prototype") != inputs[admission.CANDIDATE]
+            or "controller_review_basis" in context or "controller_review_reading" in context
+            or not context_basis_current(context.get("prototype_review_basis"), context)
+            or context["prototype_review_basis"]["candidate_hash"] != receipt["identity"]):
+        raise PolicyViolation("Admitted prototype review requires its exact receipt, source seal and browser observation")
+    rows.update(inputs)
+    for key, fingerprint in source.inputs:
+        value = get(key)
+        if digest(value) != fingerprint:
+            raise PolicyViolation("Admitted prototype review inputs changed before dispatch")
+        rows[key] = value
+    return admission.REVIEW_SOURCE, digest([operation, ref.seal])
 
 
 def _phase_owner(router, get, rows, stage, context, schema, workspace, run, operation, access, data):

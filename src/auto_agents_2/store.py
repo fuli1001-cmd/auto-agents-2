@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from contextlib import closing, contextmanager
+import stat
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 from .diagnostics import adopt_logs
@@ -38,17 +39,23 @@ class Store:
     checkpoint_wire_sha256_db = staticmethod(checkpoint_wire_sha256_db)
     checkpoint_keys_db = staticmethod(checkpoint_keys_db)
     checkpoint_rows_db = staticmethod(checkpoint_rows_db)
-    def __init__(self, project: Path, *, readonly=False, _initialize=False):
+    def __init__(self, project: Path, *, readonly=False, _snapshot_locks=(), _initialize=False):
         self.readonly = readonly
+        if _snapshot_locks and not readonly:
+            raise ValueError("An immutable state snapshot must be read-only")
         self.root = project.resolve() / ".aa2"
         if self.root.is_symlink():
             raise AA2Error("Project state must be a local directory, not a symlink")
         self.path = self.root / "state.sqlite"
+        self._snapshot_locks = _snapshot_locks
+        self._immutable_state = self._snapshot_state() if _snapshot_locks else None
         if (self.root / MIGRATION_INTENT).exists():
             raise AA2Error("Offline state migration is incomplete; preserve files and follow its receipt")
         if self.path.exists():
-            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            with closing(sqlite3.connect(self._uri("ro"), uri=True)) as db:
                 require_format(db)
+            if self._immutable_state is not None:
+                self.verify_snapshot()
             return
         if readonly:
             raise AA2Error("Project state database does not exist")
@@ -80,15 +87,74 @@ class Store:
             finally:
                 temporary.unlink(missing_ok=True)
 
+    @classmethod
+    @contextmanager
+    def immutable_snapshot(cls, project):
+        """Hold existing source locks for all reads and the caller's admission commit."""
+        root = project.resolve() / ".aa2"
+        with (file_lock(root / "controller.lock", blocking=False, existing=True) as controller,
+              file_lock(root / "migration.lock", blocking=False, existing=True) as migration):
+            # An exclusive migration lock excludes normal Store connections as well as maintenance.
+            source = cls(project, readonly=True, _snapshot_locks=(
+                ("controller.lock", controller), ("migration.lock", migration)))
+            try:
+                yield source
+            finally:
+                source._snapshot_locks = ()
+
+    def _uri(self, mode):
+        return self.path.as_uri() + "?mode=" + mode + ("&immutable=1" if self._immutable_state is not None else "")
+
+    def _snapshot_state(self):
+        if not self._snapshot_locks:
+            raise AA2Error("Source state snapshot requires its controller and migration locks")
+        root = self.root.lstat()
+        if not stat.S_ISDIR(root.st_mode):
+            raise AA2Error("Source state must be a local directory")
+        observed = [root]
+        for name, fd in self._snapshot_locks:
+            held, current = os.fstat(fd), (self.root / name).lstat()
+            if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino) or (
+                    not stat.S_ISREG(held.st_mode) or held.st_uid != os.getuid() or held.st_nlink != 1):
+                raise AA2Error("Source state lock is unsafe or changed during the snapshot")
+            observed.append(current)
+        if os.path.lexists(self.root / MIGRATION_INTENT):
+            raise AA2Error("Offline source state migration is incomplete")
+        if os.path.lexists(self.path.with_name(self.path.name + "-journal")):
+            raise AA2Error("Source state must have its journal reconciled")
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                info = self.path.with_name(self.path.name + suffix).lstat()
+            except FileNotFoundError:
+                if not suffix:
+                    raise
+                observed.append(None)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise AA2Error("Source database and sidecars must be regular local files")
+            if suffix == "-wal" and info.st_size:
+                raise AA2Error("Source state must have its WAL reconciled")
+            observed.append(info)
+        return tuple(None if info is None else
+                     (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                     for info in observed)
+
+    def verify_snapshot(self):
+        if self._snapshot_state() != self._immutable_state:
+            raise AA2Error("Source state changed during the read-only snapshot")
+
     @contextmanager
     def connect(self):
         # Normal write entry points share this finite maintenance gate.
         # It does not imply legacy processes/handles obey it.
-        with migration_gate(self.root):
+        immutable = self._immutable_state is not None
+        with (nullcontext() if immutable else migration_gate(self.root)):
+            if immutable:
+                self.verify_snapshot()
             if (self.root / MIGRATION_INTENT).exists():
                 raise AA2Error("Offline state migration is incomplete")
             mode = "ro" if self.readonly else "rw"
-            db = sqlite3.connect(self.path.as_uri() + "?mode=" + mode, uri=True,
+            db = sqlite3.connect(self._uri(mode), uri=True,
                                  timeout=15, factory=StateConnection)
             try:
                 db.row_factory = sqlite3.Row
@@ -104,6 +170,8 @@ class Store:
                 raise
             finally:
                 db.close()
+            if immutable:
+                self.verify_snapshot()
 
     def migrate(self):
         """Schema 8 conversion is an explicit offline command, never a runtime side effect."""
@@ -139,9 +207,15 @@ class Store:
             self._event(db, rid, "recovery.dispatched", {"pending_issues_retained": True})
 
     def _put(self, db, rid, key, value, *, frontend_recovery=False, clarify_anchor_recovery=False,
-             coverage_rereview=False, research_rereview=False):
+             coverage_rereview=False, research_rereview=False, prototype_admission=False):
         from .state_codec import _transaction
         _transaction(db, write=True)
+        if key.startswith("prototype-admission/"):
+            from .faults import StateConflict
+            from .ordinary_managed_launch import require_controller_lock
+            if not prototype_admission:
+                raise StateConflict("Prototype admission records require their owning controller transaction")
+            require_controller_lock(self.root)
         for scope, owned in (("coverage", coverage_rereview), ("research", research_rereview)):
             if key.startswith(scope + "-rereview/") and (
                     not owned or key in self.checkpoint_keys_db(db, rid, prefix=key)):
@@ -1230,6 +1304,8 @@ class Store:
 
         if any(key == RESERVATIONS.rstrip("/") or key.startswith(RESERVATIONS) for key in keys):
             raise StateConflict("Frontend preparation recovery records are immutable")
+        if any(key == "prototype-admission" or key.startswith("prototype-admission/") for key in keys):
+            raise StateConflict("Prototype admission evidence is immutable")
         for scope in ("coverage", "research"):
             namespace = scope + "-rereview"
             if any(key == namespace or key.startswith(namespace + "/") for key in keys):

@@ -114,6 +114,8 @@ class RecoveryPolicy:
 
     def available_actions(self, rid, failure, work, plan, suggested, *, include_declared_checks=False):
         """Compute concrete choices eligible for authorization, not issued permissions."""
+        from .prototype_admission import selected
+
         choices = self.candidates(failure, plan, suggested, include_declared_checks=include_declared_checks)
         # A proposal cannot make an evidence-refresh action eligible by naming it.
         for action in ("prototype_recheck", "preview_recheck"):
@@ -126,7 +128,8 @@ class RecoveryPolicy:
                 and implemented_candidate(retained) and not retained.get("commit")
                 and suggested.action not in STAGE_REENTRY_ACTIONS | {"blocked"}
                 and not (self.store.get(rid, "delivery/journal") or {}).get("publication_started")):
-            prototype_binding = self.engine.approvals.recheck_binding(rid, work)
+            if not selected(self.store, rid):
+                prototype_binding = self.engine.approvals.recheck_binding(rid, work)
             if prototype_binding:
                 choices.setdefault("prototype_recheck", RecoveryDecision(action="prototype_recheck",
                     failure_id=failure.id, task_ids=[failure.task_id], budget_owner=failure.origin_id,

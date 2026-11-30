@@ -57,7 +57,7 @@ def write_json(path: Path, value: Any) -> None:
 
 
 @contextlib.contextmanager
-def file_lock(path: Path, blocking: bool = True, *, existing=False) -> Iterator[None]:
+def file_lock(path: Path, blocking: bool = True, *, existing=False) -> Iterator[int]:
     with contextlib.ExitStack() as stack:
         if existing:
             from .safe_files import directory_fd, regular_file
@@ -71,7 +71,7 @@ def file_lock(path: Path, blocking: bool = True, *, existing=False) -> Iterator[
         except BlockingIOError as exc:
             raise BusyProject("项目已有控制进程正在运行") from exc
         try:
-            yield
+            yield stream.fileno()
         finally:
             fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 

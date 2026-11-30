@@ -185,6 +185,22 @@ aa2 respond --project ./demo --request QUESTION_ID --artifact ARTIFACT_HASH --an
 
 原型文件生成并通过浏览器检查与独立审查后，才请求人工审核，并提供各 HTML 页面的本地预览地址。输入 `1` 通过，输入 `2` 后另行填写修改意见；拒绝当前原型会退回修改，不会取消整个迭代。等待期间预览保持可用。审批绑定内容指纹；外部回复必须携带当前 `--artifact`，修改原型后必须重新批准。多个待处理问题时需要指定 `--request`。`aa2 status` 显示待回答问题、选项和审批版本。
 
+### 显式准入已批准的原型
+
+当目标迭代已准备好原型文件，且希望沿用另一 AA2 项目中针对同一内容和有序动作的原始人工同意时，先停在目标迭代的调研发布边界。
+
+```bash
+aa2 resume --project ./destination --run DESTINATION_RUN --stop-after provider_research
+aa2 admit-prototype --project ./destination --run DESTINATION_RUN \
+  --source-project ./source --source-run SOURCE_RUN
+aa2 resume --project ./destination --run DESTINATION_RUN --stop-after prototype
+aa2 status --project ./destination --run DESTINATION_RUN
+```
+
+两个运行的集成工作树必须保留。源状态库需已关闭，且 WAL 与日志已正常收尾。源 HEAD 必须是目标 HEAD 的祖先，两边的 `DESIGN.md` 和 `design/prototypes` 都须纳入 Git、保持干净，且对应 Git 对象一致。源运行的 `prototype_approval` 必须指向该运行中未作废的原生审批选择题，答案须批准精确的内容与有序动作。控制器从源运行保存的旧版原型文档读取动作。
+
+准入只读取源项目。目标先保存操作员的选择，再原子保存候选及其原始审批凭据。中断后可重试同一条准入命令。恢复时，目标运行按当前需求完成浏览器检查和新的独立复核。发布后，`--stop-after prototype` 在架构阶段前暂停，`aa2 status` 可查看选择、源问题及发布记录。证据变化、缺失或复核拒绝时，运行保留现场并暂停，等待操作员处理。
+
 架构评审原始决定和历史测试差异属于控制器证据。设计阶段会先读取匹配的评审记录、基线和恢复快照；没有现成决定时由控制器执行独立评审。无需用户手填这些内部证明，实际产品选择仍会正常提问。
 
 任务审查要求先取得生产预览证据时，恢复可选择 `preview_recheck`：读取归档的原始动作合同并独立比较，核验构建后执行完整隔离预览和清理，再审查原任务。通过的单元测试、端到端测试或原型批准不能代替这份证据。升级后续跑会为依据未变且尚未回答的恢复请求补充此动作，已有回答和累计次数保留。

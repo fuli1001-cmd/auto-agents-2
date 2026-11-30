@@ -14,7 +14,7 @@ async def test_invalid_stage_stop_changes_no_task_state(tmp_path):
     workflow = engine(tmp_path, ApprovingAgent())
     before = workflow.store.events()
     with pytest.raises(AA2Error, match="only after provider_research"):
-        await workflow.start(requirements_text="Fixture", stop_after="prototype")
+        await workflow.start(requirements_text="Fixture", stop_after="design")
     assert workflow.store.current() is None and workflow.store.events() == before
 
 
