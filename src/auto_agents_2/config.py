@@ -21,6 +21,8 @@ from .errors import ConfigurationError
 from .models import Command, Record
 from .util import digest, file_lock, redact, write_json
 
+DEFAULT_BROWSER_INSTALL_TIMEOUT_SECONDS = 900
+
 DEFAULT_EFFORTS = {
     "clarify": "deep", "coverage_review": "balanced", "provider_research": "deep",
     "prototype": "max", "design": "deep", "plan": "max", "implement": "deep",
@@ -158,6 +160,10 @@ class Config(Record):
     environment: EnvironmentConfig = EnvironmentConfig()
     download_proxy_url: str = ""
     conda_download_use_proxy: bool = Field(default=False, strict=True)
+    chromium_download_use_proxy: bool = Field(default=False, strict=True)
+    chromium_download_timeout_seconds: int = Field(
+        default=DEFAULT_BROWSER_INSTALL_TIMEOUT_SECONDS, strict=True, ge=60, le=3600,
+    )
     shared_cache: SharedCacheConfig = SharedCacheConfig()
     delivery: DeliveryConfig = DeliveryConfig()
     project_profile: Literal["auto", "python", "node", "python-node", "react", "next", "python-react", "python-next"] = "auto"
@@ -202,6 +208,10 @@ class Config(Record):
             value.pop("research_document_authorizations", None)
         if not self.conda_download_use_proxy:
             value.pop("conda_download_use_proxy", None)
+        if not self.chromium_download_use_proxy:
+            value.pop("chromium_download_use_proxy", None)
+        if self.chromium_download_timeout_seconds == DEFAULT_BROWSER_INSTALL_TIMEOUT_SECONDS:
+            value.pop("chromium_download_timeout_seconds", None)
         if not self.download_proxy_url:
             value.pop("download_proxy_url", None)
         return value

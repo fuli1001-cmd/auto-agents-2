@@ -16,6 +16,7 @@ from pathlib import Path
 import yaml
 
 from .artifacts import ArtifactStore
+from .browser_proxy import browser_install, browser_install_timeout
 from .conda_proxy import conda_download
 from .config import ConfigStore
 from .dependencies import copy_execution_source, manifest_reference, pip_inputs
@@ -315,17 +316,21 @@ class EnvironmentManager:
         from .candidate_workspace import require_execution_access
         require_execution_access(workspace, self.root)
         env = {**os.environ, "PLAYWRIGHT_BROWSERS_PATH": str(cache), "TMPDIR": str(scratch)}
-        argv = [sys.executable, "-m", "playwright", "install", "chromium"]
+        config = self.config.load()
+        families = ["chromium"]
+        argv, env, proxy_secrets = browser_install(config, [sys.executable, "-m", "playwright"], families, env)
         with DiagnosticOperation(self.store, self.resources, "prototype-browser/" + str(cache)) as operation:
             start = len(operation.logs)
             try:
-                await self._command(argv, workspace, env, [cache, scratch], timeout=900)
+                await self._command(argv, workspace, env, [cache, scratch],
+                                    timeout=browser_install_timeout(config, families), log_secrets=proxy_secrets)
             except EnvironmentCommandError as exc:
                 # Preserve this caller's existing bounded installer-retry policy;
                 # the shared observation itself grants no such authority.
                 raise RetryableInfrastructureError(str(exc), evidence=exc.evidence) from exc
             if not any(cache.glob("chromium-*/chrome-linux*/chrome")):
-                secrets = [v for k, v in env.items() if SECRET.search(k)] + sensitive_values(workspace, self.config.load().sensitive_paths)
+                secrets = [*proxy_secrets, *(v for k, v in env.items() if SECRET.search(k)),
+                           *sensitive_values(workspace, config.sensitive_paths)]
                 raise RetryableInfrastructureError("Browser installation produced no usable executable",
                     evidence=command_failure(argv, workspace, outcome="postcondition_failed", exit_code=0,
                         capture_status="complete", logs=operation.logs[start:], secrets=secrets))
@@ -885,10 +890,13 @@ class EnvironmentManager:
         if not cli.is_file():
             return
         with self.resources.temporary("node-browsers") as scratch:
-            await self._command([str(environment.prefix / "bin/node"), str(cli), "install",
-                                 *self.config.load().environment.playwright_browsers], workspace,
-                                environment.variables(scratch), [workspace / "node_modules", scratch],
-                                [environment.prefix], timeout=900)
+            config = self.config.load()
+            families = config.environment.playwright_browsers
+            argv, variables, proxy_secrets = browser_install(config, [str(environment.prefix / "bin/node"), str(cli)],
+                families, environment.variables(scratch))
+            await self._command(argv, workspace, variables, [workspace / "node_modules", scratch],
+                                [environment.prefix], timeout=browser_install_timeout(config, families),
+                                log_secrets=proxy_secrets)
 
     async def prepare_delivery(self, environment: Environment, command_directories=()):
         """Handoff the verified immutable environment, installing only frozen Node outputs."""

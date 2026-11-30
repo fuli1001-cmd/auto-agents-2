@@ -220,19 +220,25 @@ def canonical_install_result(store, db, rid, command_key, observation):
 async def install_browser(engine, rid, key):
     """One exact installation, consuming its completed dry-run and retained root."""
     from .browser_cache import validate_installation
+    from .browser_proxy import browser_install, browser_install_timeout
     from .candidate_generator_environment import runtime
     from .candidate_generator_recheck import require
     from .shared_cache import manifest_tree
     dry = await dry_run(engine, rid, key)
     store, candidates = engine.store, engine.authoring.candidates
     command_key = key + '/browser-install'
-    inputs = {**dry['input'], 'dry_run': digest(dry),
-              'argv': [arg for arg in dry['input']['argv'] if arg != '--dry-run']}
+    command = dry['input']['argv'][:2]
+    families = dry['input']['argv'][4:]
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         value = store.checkpoint_get_db(db, rid, key)
         require(store, db, rid, value['binding'], store.checkpoint_get_db(db, rid, value['binding']['owner']))
         dry_observation = verified_dry_dependency(store, db, rid, key, dry)
+        environment = runtime(store.checkpoint_get_db(db, rid, key + '/node-ci'))
+        variables = {**environment.variables(Path(dry['scratch'])), 'PLAYWRIGHT_BROWSERS_PATH': dry['install']}
+        config = engine.config.load()
+        argv, variables, proxy_secrets = browser_install(config, command, families, variables)
+        inputs = {**dry['input'], 'dry_run': digest(dry), 'argv': argv}
         saved = store.checkpoint_get_db(db, rid, command_key)
         if saved is not None:
             if saved.get('input') != inputs:
@@ -250,8 +256,6 @@ async def install_browser(engine, rid, key):
             store._put(db, rid, command_key, saved)
     if not store.get(rid, command_key + '/observation'):
         ref = CandidateRef.model_validate(inputs['candidate'])
-        node = store.get(rid, key + '/node-ci')
-        environment = runtime(node)
         scratch, install = Path(saved['scratch']), Path(saved['install'])
         token = _scope.set((str(store.root), rid, key, command_key, digest(saved)))
         completion = {}
@@ -259,12 +263,12 @@ async def install_browser(engine, rid, key):
             binding = candidates.execution_binding(ref, [], environment=environment.execution_binding())
             if binding.model_dump() != saved['execution']:
                 raise StateConflict('Browser install execution binding changed before dispatch')
-            variables = {**environment.variables(scratch), 'PLAYWRIGHT_BROWSERS_PATH': str(install)}
             with execution_scope(binding, candidates):
                 output = await engine.environments._command(inputs['argv'], Path(inputs['cwd']), variables,
-                    [scratch], [environment.prefix, Path(inputs['argv'][1]).parent.parent / 'playwright-core'],
-                    timeout=900, machine=True, completion=completion)
-            safe = scrub_text(output)
+                    [scratch], [environment.prefix, Path(command[1]).parent.parent / 'playwright-core'],
+                    timeout=browser_install_timeout(config, families), machine=True, completion=completion,
+                    log_secrets=proxy_secrets)
+            safe = scrub_text(output, proxy_secrets)
             observation = {'input': digest(saved), 'cleanup': completion,
                 'stdout': engine.artifacts.put(safe, 'dependency_log'),
                 'raw_stdout_hash': digest(output.encode()), 'redacted': safe != output,
@@ -342,7 +346,8 @@ async def probe_browser(engine, rid, key):
     store, candidates = engine.store, engine.authoring.candidates
     command_key = key + '/browser-probe'
     families = engine.config.load().environment.playwright_browsers
-    package = Path(installed['input']['argv'][1]).parent.parent / 'playwright-core'
+    dry_dependency = installed['dependencies'][key + '/browser-dry-run']
+    package = Path(dry_dependency['input']['argv'][1]).parent.parent / 'playwright-core'
     inputs = {**installed['input'], 'installation': digest(installed),
               'argv': [installed['input']['argv'][0], '-e', BROWSER_PROBE, str(package), *families]}
     with store.connect() as db:
@@ -353,7 +358,6 @@ async def probe_browser(engine, rid, key):
         install_observation = installed['result']['observation']
         producer = {name: item for name, item in installed.items() if name != 'result'}
         producer['phase'] = 'reserved'
-        dry_dependency = installed['dependencies'][key + '/browser-dry-run']
         dry_observation = verified_dry_dependency(store, db, rid, key, dry_dependency)
         if (store.checkpoint_get_db(db, rid, install_key) != installed
                 or store.checkpoint_get_db(db, rid, install_key + '/observation') != install_observation

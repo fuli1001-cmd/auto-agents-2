@@ -193,10 +193,12 @@ def invocation_identity(stage, context, schema, workspace, config, source_hash=N
     from .prompts import INVOCATION_CONTRACT_VERSION
     from .readview import VIEW_VERSION
     settings = config.model_dump(mode="json")
-    # Acquisition routing is bound to new retrievals, not Native logical inputs.
+    # Acquisition settings apply to new retrievals without changing Native logical inputs.
     settings.pop("research_resolver", None)
     settings.pop("research_document_authorizations", None)
     settings.pop("conda_download_use_proxy", None)
+    settings.pop("chromium_download_use_proxy", None)
+    settings.pop("chromium_download_timeout_seconds", None)
     settings.pop("download_proxy_url", None)
     if not settings.get("shared_cache", {}).get("enabled", False):
         settings.pop("shared_cache", None)

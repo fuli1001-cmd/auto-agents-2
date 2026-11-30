@@ -358,6 +358,10 @@ Python 准备在真实 pip install 成功时保存官方 `--report` JSON 和完�
 
 项目声明 Playwright 时，EnvironmentManager 使用该项目锁定的 CLI 安装匹配浏览器，默认 Chromium；`environment.playwright_browsers` 可配置 chromium、firefox、webkit。目标命令使用 `PLAYWRIGHT_BROWSERS_PATH=0`，浏览器位于项目 node_modules 内，安装完成后才保存 Node 就绪记录，浏览器内容也计入依赖完整性和检查输入身份。目标运行环境采用无头模式，不继承 DISPLAY、WAYLAND_DISPLAY、XDG_RUNTIME_DIR 等桌面会话入口，避免 WSLg 干扰渲染帧；不修改宿主会话变量或放宽沙箱权限。VerificationService 仅执行检查，不安装浏览器；静态原型检查继续使用控制器自己的浏览器环境。
 
+顶层 `chromium_download_use_proxy` 默认关闭，保留 Playwright 安装命令继承的代理环境。打开时，Chromium 安装进程使用与 Conda 共用的 `download_proxy_url`，地址为空则直连。Chromium 与其他浏览器混装时分进程执行，Firefox 和 WebKit 继承原有环境。代理路由只影响实际安装，代理失败不换路由，共享缓存命中、离线准备、dry-run、可执行文件检查及缓存身份沿用原协议。
+
+顶层可选整数 `chromium_download_timeout_seconds` 的取值为 60–3600 秒，默认 900 秒。控制器本地安装、锁定的项目 CLI 安装、共享缓存未命中的安装和候选工作区的安装共用这一规则。时限作用于包含 Chromium 的整个实际安装命令。混装命令即使按代理路由拆分子进程，也共用一个总时限。只安装 Firefox、WebKit 或两者时，命令时限为 900 秒。
+
 ResourceManager 只管理登记的资源。步骤、任务、阶段完成及恢复时触发回收，每六十秒补扫。默认可再生缓存上限十 GiB、闲置期限七天、最低可用磁盘五 GiB。自动与手动 GC 使用同一规则。 产物标记在原写事务内逐条读取检查点正文，避免将全部历史正文同时留在内存；标记期间不修改检查点或运行状态，引用、保留、退役和删除规则不变。逐条读取本身不改变图遍历成本、写锁持续时间或周期回收的调度方式。
 
 控制器等待用户输入（WAITING_USER）时，周期维护延后全量工件图扫描，避免扫描持有 SQLite 写锁而阻塞外部答复。宿主空间观测、告警及登记资源的安全回收继续执行；异步空间观测结束后以当前运行状态判断是否扫描。收到答复并恢复运行后，下个正常周期继续工件回收。启动、退出和显式工件回收保持原规则，引用、保留、退役、预算及审批语义不变。此调整不缩短其他状态的全量扫描或退出收尾，也不证明解决检查耗时。

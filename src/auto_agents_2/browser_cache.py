@@ -9,6 +9,7 @@ import re
 import shutil
 from pathlib import Path
 
+from .browser_proxy import browser_install, browser_install_timeout
 from .browser_sources import (
     download_configuration,
     equivalent_plans,
@@ -160,8 +161,11 @@ class BrowserCache:
                                 raise PolicyViolation("Browser driver changed during source comparison")
                             self.event(rid, record)
                             return record
-                    await manager._command([str(node), str(cli), "install", *families],
-                        workspace, variables, [scratch], reads, timeout=900)
+                    config = manager.config.load()
+                    argv, download_env, proxy_secrets = browser_install(config, [str(node), str(cli)], families, variables)
+                    await manager._command(argv, workspace, download_env, [scratch], reads,
+                        timeout=browser_install_timeout(config, families),
+                        log_secrets=proxy_secrets)
                     validate_installation(install, expected)
                     # The public API resolves the exact configured family's executable.
                     probe = ("const p=require(process.argv[1]); console.log(JSON.stringify("

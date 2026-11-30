@@ -230,7 +230,14 @@ pytest 验证保存控制器生成的 JUnit 报告与用例清单；只跳过测
 
 `aa2 doctor --project ...` 和运行/恢复的首次派发检查当前控制器 Python、Git、Conda、provider 启动解释器及实际沙箱权限。缺失工具会给出明确环境前提；不会安装软件、改 PATH/代理/TLS 或调用模型。项目环境准备另核验自己的 Python 前缀和 Node/npm；预检通过不代替依赖安装、测试或审批。
 
-在项目 .aa2/config.json 顶层可设置 download_proxy_url（例如 http://proxy.example.test:8080，不包含凭据）和布尔开关 conda_download_use_proxy（默认 false）。只有地址非空且开关为 true，AA2 创建 Conda 环境时才用指定代理，否则直连。仅影响 Conda 的下载，不改动系统配置、pip、npm、Playwright 或运行检查，也不改变环境指纹。已有显式 CONDARC 或受保护的 #!final 代理策略无法安全兼容时，下载前会明确报错，而不是悄悄换路由。
+项目 `.aa2/config.json` 顶层的 `download_proxy_url` 默认为空，可设置无凭据的 HTTP(S) 代理地址，例如 `http://proxy.example.test:8080`。两个布尔开关可独立设置，默认均为 `false`。
+
+- `conda_download_use_proxy` 为 `true` 且地址非空时，AA2 创建 Conda 环境使用指定代理，其余情况直连。已有显式 `CONDARC` 或受保护的 `#!final` 代理策略无法兼容时，下载前报错。
+- `chromium_download_use_proxy` 为 `false` 时，AA2 管理的 Playwright Chromium 安装继续遵循原有进程环境代理。为 `true` 时，非空地址覆盖安装进程的环境代理与绕过设置，地址为空则强制直连。配置的代理失败时不会自动改为直连。混合安装中的 Firefox 和 WebKit 继续使用原有进程环境代理。
+
+Chromium 开关只作用于实际安装命令。已验证的共享缓存命中直接复用，离线缓存流程保持离线。Dry-run、可执行文件验证、npm、pip 和模型请求沿用原有环境。两项下载路由设置均不修改全局配置或环境，也不改变缓存身份。
+
+顶层 `chromium_download_timeout_seconds` 为 AA2 实际安装 Chromium 的整个命令设置时限，接受 60–3600 秒的整数，默认 900 秒，独立于代理开关。混装命令里的 Chromium 和其他浏览器共用一个总时限，包括按代理路由分进程的情况。只安装 Firefox、WebKit 或两者时，命令时限为 900 秒。Playwright 单独管理下载连接的空闲超时。
 
 新旧项目默认保持项目内缓存。在新项目的 `.aa2/config.json` 显式启用：
 

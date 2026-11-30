@@ -172,24 +172,39 @@ async def test_dry_run_retains_known_output_before_parse_or_publication(tmp_path
     assert engine.store.get(rid, 'develop/task/T1') == saved
 
 
-async def test_browser_install_consumes_dry_run_once_without_probe_or_cache_publication(tmp_path, monkeypatch):
+@pytest.mark.parametrize('proxy', [False, True])
+async def test_browser_install_consumes_dry_run_once_without_probe_or_cache_publication(tmp_path, monkeypatch, proxy):
     from auto_agents_2.candidate_browser_commands import install_browser
+    from auto_agents_2.util import write_json
     shared = tmp_path.parent / (tmp_path.name + '-isolated-shared')
     engine, rid, plan, base, original, saved, key, ref = await successful(
         tmp_path, monkeypatch, browser_package=True, shared_cache_root=shared, browser_native=True)
+    ambient = 'http://ambient.example.test:8080'
+    selected = 'http://selected.example.test:8080'
+    monkeypatch.setenv('https_proxy', ambient)
+    if proxy:
+        config = engine.config.load().model_dump()
+        config.update(chromium_download_use_proxy=True, download_proxy_url=selected,
+                      chromium_download_timeout_seconds=1800)
+        write_json(engine.config.path, config)
     await protect(engine, rid, key)
     await install(engine, rid, key)
     command = engine.environments._command
     calls = []
-    async def observed(argv, work, *args, **kwargs):
-        calls.append(argv[2:])
+    async def observed(argv, work, env, *args, **kwargs):
+        calls.append((argv[2:], kwargs['timeout']))
         assert str(work) == original.source and [work.stat().st_dev, work.stat().st_ino] == original.directory_identity
-        return await command(argv, work, *args, **kwargs)
+        if proxy and '--dry-run' not in argv:
+            assert env['HTTPS_PROXY'] == selected and 'https_proxy' not in env
+            assert selected in kwargs['log_secrets'] and ambient in kwargs['log_secrets']
+        else:
+            assert env['https_proxy'] == ambient
+        return await command(argv, work, env, *args, **kwargs)
     monkeypatch.setattr(engine.environments, '_command', observed)
     result = await install_browser(engine, rid, key)
     assert result['phase'] == 'completed' and result['result']['probe'] == 'pending'
     assert (Path(result['install']) / 'chromium-123/chrome').is_file()
-    assert calls == [['install', '--dry-run', 'chromium'], ['install', 'chromium']]
+    assert calls == [(['install', '--dry-run', 'chromium'], 60), (['install', 'chromium'], 1800 if proxy else 900)]
     async def forbidden(*args, **kwargs):
         pytest.fail('A completed browser install must never run again')
     monkeypatch.setattr(engine.environments, '_command', forbidden)
