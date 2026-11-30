@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shlex
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import quote
@@ -154,9 +155,10 @@ STAGES = list(GATES)
 
 
 class Replan(AA2Error):
-    def __init__(self, stage: str, reason: str, *, supersede_keys=()):
+    def __init__(self, stage: str, reason: str, *, supersede_keys=(), design_rejection=None):
         self.stage, self.reason = stage, reason
         self.supersede_keys = list(supersede_keys)
+        self.design_rejection = design_rejection
         super().__init__(reason)
 
 
@@ -639,6 +641,11 @@ class WorkflowEngine:
                 step="contract", obligations=sorted({r for t in plan["tasks"] for r in t["requirement_ids"]}),
                 evidence_refs=[key, "plan"], evidence={"reason": exc.reason,
                     **({"authority_correction": correction} if correction.get("reason") == exc.reason else {})}))
+        elif exc.design_rejection is not None:
+            from .design_rejection import bind_pending
+
+            self.store.prepare_replan(rid, exc.stage, exc.reason,
+                owner=lambda db, pending: bind_pending(self, rid, db, pending, exc.design_rejection))
         else:
             pending = self.store.prepare_replan(rid, exc.stage, exc.reason)
             self.store.checkpoint(rid, "replanning/pending", {**pending, "controller_owned": True,
@@ -719,15 +726,20 @@ class WorkflowEngine:
             "checks": updates["recovery/observations/" + scope.removeprefix("task/")]})
 
     async def _grant_replan(self, rid, pending):
+        from .design_rejection import DesignRejection
+
         work = self.store.root / "worktrees" / rid / "integration"
         if not work.is_dir():
             work = self.project
         review_evidence = PlanReviewRecovery(self).evidence(rid, pending, work)
+        rejection = DesignRejection.load(self, rid, pending, work)
+        if rejection is not None and (review_evidence or self.store.get(rid, "plan")):
+            raise StateConflict("Architecture rejection requires its original stage owner")
         # A controller-owned correction or an authorized local patch has already
         # been adjudicated. Counts do not introduce an extra approval boundary.
         key = f"replan-stalled/{pending['evaluation']}"
         answered = [q for q in self.store.decision_questions(rid, [key]) if q["answer"] is not None]
-        if answered and not pending.get("granted") and not review_evidence:
+        if answered and not pending.get("granted") and not review_evidence and rejection is None:
             question = self.store.question(answered[-1]["id"])
             await self._ask(rid, key, question["prompt"], question["artifact_hash"], question["interaction"])
             PlanReviewRecovery(self).evidence(rid, pending, work)
@@ -735,6 +747,10 @@ class WorkflowEngine:
             self.store.checkpoint(rid, "replanning/pending", pending)
         if pending.get("granted"):
             permit = pending.get("correction_permit") or pending.get("permit")
+            if rejection is not None:
+                with self.store.connect() as db:
+                    db.execute("BEGIN")
+                    rejection.consumption(db, pending, permit)
             if review_evidence and not permit:
                 raise StateConflict("Upstream plan review requires a new permit for its evidenced owner")
             if (not permit and self.store.get(rid, "authority/protocol")
@@ -758,7 +774,8 @@ class WorkflowEngine:
         failure = FailureRecord.create(kind="contract", component="controller", origin_id="gates",
             step="upstream", obligations=["accepted_requirements"], evidence_refs=["replanning/pending"],
             evidence={"pending": pending, "checks": pending.get("verification_recheck", {}).get("checks", []),
-                      **authority_evidence, **review_evidence})
+                      **authority_evidence, **review_evidence,
+                      **({"review": rejection.phase["review"]} if rejection is not None else {})})
         action = RecoveryDecision(failure_id=failure.id, action=stage, budget_owner="gates",
                                   reason=pending["reason"], evidence_refs=failure.evidence_refs)
         work = self.store.root / "worktrees" / rid / "integration"
@@ -767,26 +784,36 @@ class WorkflowEngine:
         proposed = {"attempt": pending["evaluation"], "failure": failure.model_dump()}
         _, permit = await self.recovery_policy.authorize(rid, failure, proposed, work, None, action,
             operation="controller-replan", established=pending["decision"].get("improved", False),
-            candidates={stage: action}, controller_owned=True, supersede_keys=pending.get("supersede_keys", []))
+            candidates={stage: action}, controller_owned=True, supersede_keys=pending.get("supersede_keys", []),
+            **({"design_rejection": rejection} if rejection is not None else {}))
         PlanReviewRecovery(self).evidence(rid, pending, work)
+        if rejection is not None:
+            with self.store.connect() as db:
+                db.execute("BEGIN")
+                rejection.consumption(db, pending, permit)
         self.recovery_policy.start(rid, permit)
         pending = {**pending, "granted": True, "permit": permit}
         self.store.checkpoint(rid, "replanning/pending", pending)
         return pending
 
     async def _resume_replan(self, rid):
+        from .design_rejection import DesignRejection
+
         pending = await self._grant_replan(rid, self.store.get(rid, "replanning/pending"))
         work = self.store.root / "worktrees" / rid / "integration"
         if not work.is_dir():
             work = self.project
         pending = prepare_reentry(self.store, rid, pending, work)
+        rejection = DesignRejection.load(self, rid, pending, work)
         # Include already archived refs when recovering an interruption mid-archive.
         archived = self.archive_workers(rid, pending["generation"])
         self.store.supersede_questions(rid, f"replan-stalled/{pending['evaluation']}")
         plan_completion = PlanReviewRecovery(self).prepare_completion(rid, pending, work, archived)
         atomic_permit = ResearchAcquisitionRecovery(self).active(rid) if pending["stage"] == "provider_research" else None
         self.store.complete_replan(rid, STAGES[STAGES.index(pending["stage"]):], archived,
-                                   **({"complete_permit": True} if atomic_permit else {}),
+                                   **({"complete_permit": True} if atomic_permit or rejection is not None else {}),
+                                   **({"check_owner": lambda db, saved: rejection.consumption(db, saved, saved.get("permit"))}
+                                      if rejection is not None else {}),
                                    **({"plan_review_completion": plan_completion} if plan_completion is not None else {}))
         self.recovery_policy.complete(rid, pending.get("permit"), {"status": "gate_reset", "stage": pending["stage"]})
 
@@ -1615,7 +1642,7 @@ class WorkflowEngine:
                                        logical_key if logical else None)
 
     def _retained_ordinary_completion(self, stage, context, schema, workspace, rid, key, access, source, saved, *,
-                                      require_retired_cleanup=False):
+                                      require_retired_cleanup=False, db=None):
         """Recover a committed ordinary result without looking up today's native runtime."""
         from .models import strict_schema
         from .provider_cleanup import require as require_cleanup
@@ -1624,8 +1651,10 @@ class WorkflowEngine:
         receipt = saved if raw else saved.get("provider_receipt")
         has_receipt = isinstance(receipt, dict) and "ordinary_transport" in receipt
         result_key = "provider-result/" + key
-        with self.store.connect() as db:
-            db.execute("BEGIN")
+        with (self.store.connect() if db is None else nullcontext(db)) as connection:
+            if db is None:
+                connection.execute("BEGIN")
+            db = connection
             get = lambda name: self.store.checkpoint_get_db(db, rid, name)
             published = get(result_key)
             cfg = self.config.load()
@@ -1640,7 +1669,7 @@ class WorkflowEngine:
             if (not isinstance(transport, dict) or set(transport) != {
                     "version", "kind", "selection", "owner", "request", "schema", "access", "source_seal",
                     "logical_attempt", "engine_identity"} or type(transport["version"]) is not int
-                    or transport["version"] != 1 or any(
+                    or transport["version"] not in (1, 2) or any(
                     type(value) is not str or not value for name, value in transport.items() if name != "version")
                     or not selection or provider != cfg.active_provider or transport["kind"] != selection.kind
                     or not isinstance(published, dict) or published.get("ordinary_transport") != transport
@@ -1652,6 +1681,11 @@ class WorkflowEngine:
             writing = access.mode == "candidate_write"
             access_hash, schema_wire = digest(access.model_dump()), strict_schema(schema)
             execution = digest([ORDINARY_EXECUTION_PROTOCOL, stage, transport["selection"]])
+            claim = get("infra/" + key + "/" + provider)
+            if transport["version"] == 2:
+                from .design_rejection import retained_config
+
+                cfg = retained_config(cfg, stage, key, access, claim, transport, receipt)
             identity = invocation_identity(stage, context, schema, workspace, cfg, source, execution)
             transport_identity = invocation_identity(stage, context, schema, workspace, cfg, source,
                 digest(["ordinary-shared-transport-v1", provider, transport["selection"]]))
@@ -1666,14 +1700,13 @@ class WorkflowEngine:
                     or published.get("artifact") != saved["artifact"] or receipt.get("artifact") != saved["artifact"]):
                 raise StateConflict("Retained ordinary provider completion differs from the exact request, source, or artifact")
             attempt, supervisor = receipt["attempt"], receipt["cleanup_record"]
-            claim = get("infra/" + key + "/" + provider)
             expected_claim = {"version": 1, "kind": "ordinary_shared_provider", "status": "completed", "pending": False,
                 "run": rid, "stage": stage, "operation": key, "provider": provider,
                 "role": "author" if writing else "read_only", "attempt": attempt,
                 "logical_attempt": transport["logical_attempt"], "owner": transport["owner"],
                 "process_record": supervisor}
-            if not isinstance(claim, dict) or any(
-                    claim.get(field) != value for field, value in expected_claim.items()):
+            if (not isinstance(claim, dict) or ("issuance" in claim) != (transport["version"] == 2) or any(
+                    claim.get(field) != value for field, value in expected_claim.items())):
                 raise StateConflict("Retained ordinary provider completion lost its completed managed claim")
             cleanup = require_cleanup(self.store, rid, {"attempt": attempt, "operation": key, "stage": stage,
                 "provider": provider, "config_hash": transport["selection"]}, db=db)
@@ -3974,6 +4007,7 @@ class WorkflowEngine:
     async def _candidate_design(self, rid, integration, context):
         from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, source_identity_scope
         from .design_documents import DESIGN_SCOPES
+        from .design_rejection import capture as capture_design_rejection
         from .models import DocumentMetadata
         candidates = self.authoring.candidates
         key = "candidate/design"
@@ -4055,11 +4089,16 @@ class WorkflowEngine:
                 review = await self._independent_design_review(rid, ref, document, pending["request"],
                     "design/review/" + ref.seal["hash"])
                 pending.update(review=review.model_dump(), review_artifact=self.artifacts.put(review.model_dump(), "review"))
+                if not review.approved and isinstance(self.agent, ProviderRouter):
+                    proof = capture_design_rejection(self, rid, integration, ref, pending)
+                    if proof is not None:
+                        pending["native_rejection"] = proof
                 self.store.checkpoint(rid, key, pending)
             review = ReviewResult.model_validate(pending["review"])
             candidates.verify_seal(ref, ref.seal)
             if not review.approved:
-                raise Replan("design", review.summary + "\n" + str(review.model_dump()))
+                raise Replan("design", review.summary + "\n" + str(review.model_dump()),
+                             design_rejection=pending if "native_rejection" in pending else None)
             authority_updates = self.authority.acceptance(rid, "design", document.model_dump(), review)
             if not candidates.record(ref).get("acceptance"):
                 candidates.retain_gate(ref, "design_review", [pending["review_artifact"]], passed=True)

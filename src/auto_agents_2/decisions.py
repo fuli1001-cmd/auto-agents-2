@@ -86,9 +86,18 @@ class DecisionService:
 
     async def propose(self, rid, request, work, *, workspace_access=None):
         """At most one response and one correction, including across restarts."""
-        key = "decisions/requests/" + digest(request.model_dump())
+        from .design_rejection import current_decision
+        from .faults import StateConflict
+
+        wire = request.model_dump()
+        owner = current_decision(self.engine, rid, wire)
+        key = "decisions/requests/" + digest(wire)
         saved = self.store.get(rid, key)
-        if saved is None and request.kind == "recovery_action":
+        if owner is not None:
+            terminal_error = owner.check_attempt(wire, key, saved, resume_terminal=True)
+            if terminal_error is not None:
+                saved.update(failed=True, error=terminal_error)
+        if saved is None and request.kind == "recovery_action" and owner is None:
             identity = decision_request_identity(request)
             for previous_key, previous in self.store.decision_requests(rid, request.state_identity):
                 original = DecisionRequest.model_validate(previous["request"])
@@ -98,7 +107,8 @@ class DecisionService:
         if saved is None:
             saved = {"request": request.model_dump(), "attempts": 0}
         if saved.get("result"):
-            self._revalidate_legacy(rid, key, saved, request)
+            if owner is None:
+                self._revalidate_legacy(rid, key, saved, request)
             result = DecisionResult.model_validate(saved["result"])
             safe_event(self.store, rid, "decision.reused", {"owner": request.owner, "kind": request.kind,
                 "action": result.action, "request_key": key})
@@ -124,6 +134,8 @@ class DecisionService:
                     raise ValueError("Expected DecisionResult")
                 self.validate(request, result)
             except (ValueError, ValidationError, InvalidStructuredResponse) as exc:
+                if owner is not None:
+                    owner.check_attempt(wire, key, saved, rejected=True)
                 saved["pending"] = False
                 saved["error"] = self.validation_feedback(exc)
                 saved.setdefault("rejections", []).append({"attempt": saved["attempts"], "feedback": saved["error"]})
@@ -133,12 +145,20 @@ class DecisionService:
                 raise  # Resume the same durable result; never spend a new decision attempt.
             except AA2Error as exc:
                 # No decision-agent recursion for authentication, provider or drift failures.
+                if owner is not None:
+                    if isinstance(exc, StateConflict):
+                        raise
+                    owner.check_attempt(wire, key, saved, terminal_error=True)
                 saved.update(failed=True, error=type(exc).__name__)
-                self.store.checkpoint(rid, key, saved)
+                if owner is None:
+                    self.store.checkpoint(rid, key, saved)
+                # The native failure and fallback are persisted in the same checkpoint below.
                 break
             saved["result"] = result.model_dump()
             saved["validation_version"] = VALIDATION_VERSION
             self.store.checkpoint(rid, key, saved)
+            if owner is not None:
+                owner.check_attempt(wire, key, saved)
             return key, result
         error = saved.get("error")
         detail = (f"字段 {error['field']}，错误 {error['code']}" if isinstance(error, dict) else str(error))

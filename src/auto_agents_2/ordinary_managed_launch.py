@@ -109,13 +109,19 @@ class OrdinaryManagedLaunch:
     def reservation(self, record):
         ticket = self.ticket
         value = asdict(ticket)
+        issuance = value.pop("issuance")
+        if issuance is not None:
+            value["issuance"] = issuance
         value.update(state=str(ticket.state), workspace=str(ticket.workspace))
         return {"version": 1, "kind": "ordinary_shared_provider", "status": "reserved", "pending": True,
                  "run": ticket.run, "stage": ticket.stage, "operation": ticket.operation,
                  "provider": ticket.provider, "role": ticket.role, "attempt": self.transport_attempt,
                  "logical_attempt": ticket.logical_attempt, "owner": digest(value),
                  "process_record": str(record), "command_hash": digest(list(self.command)),
-                 "controller": dict(self.controller)}
+                 "controller": dict(self.controller),
+                 **({"issuance": {"revision": issuance[0], "selection": ticket.selection,
+                                  "engine_identity": issuance[1], "transport_identity": issuance[2]}}
+                    if issuance is not None else {})}
 
 
 def prepare(router, ticket, *, stage, context, schema, workspace, run, operation, fresh, access,

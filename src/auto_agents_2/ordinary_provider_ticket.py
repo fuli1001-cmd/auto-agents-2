@@ -62,6 +62,7 @@ class OrdinaryTicket:
     producer: str
     guards: tuple[tuple[str, str], ...]
     review_sources: tuple[tuple[str, str], ...]
+    issuance: tuple[int, str, str] | None = None
 
     def owns(self, get):
         """Check checkpoint rows inside the caller's transaction, not a cached flag."""
@@ -79,6 +80,10 @@ class OrdinaryTicket:
             infra = "infra/" + self.operation + "/" + self.provider
             owned = (get(infra) == claim
                      and all(digest(get(key)) == fingerprint for key, fingerprint in self.guards if key != infra))
+        if owned and (self.stage, self.producer) == ("decision", "replanning/pending"):
+            from .design_rejection import require_ticket_source
+
+            owned = require_ticket_source(store, db, self)
         return owned and (not self.review_sources
                           or _review_sources(store, db, self.run, get) == self.review_sources)
 
@@ -521,6 +526,10 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         from .ordinary_coverage_recovery import owner as coverage_recovery_owner
         recovery = coverage_recovery_owner(router, db, get, rows, stage, context, schema, workspace, run,
                                            operation, access, data, _phase_owner)
+        if recovery is None and (stage, access.purpose) == ("decision", "decision"):
+            from .design_rejection import decision_owner
+
+            recovery = decision_owner(router, db, get, rows, context, schema, workspace, run, operation, access)
         if recovery is not None:
             producer, attempt, recovery_sources = recovery
         elif access.purpose == "protection_review":
@@ -558,8 +567,15 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
                              else context["controller_review_basis"]["source_identity"])
             if source_inputs != dict(review_sources):
                 raise PolicyViolation("Ordinary review authority inputs changed during ownership capture")
+    issuance = None
+    if ((stage, access.purpose, producer) == ("review", "design_review", "candidate/design")
+            and operation == "design/review/" + ref.seal["hash"]
+            or (stage, producer) == ("decision", "replanning/pending")):
+        from .design_rejection import issue_identities
+
+        issuance = issue_identities(stage, context, schema, workspace, cfg, selected)
     return OrdinaryTicket(1, store.root, run, stage, operation, role, access.purpose, workspace,
                           selected["provider"], selected["kind"], selected["fingerprint"], attempt,
                           digest(access.model_dump()), digest(access.input_seal), schema_hash, request_hash,
                           producer, tuple((key, digest(value)) for key, value in sorted(rows.items())),
-                          review_sources)
+                          review_sources, issuance)

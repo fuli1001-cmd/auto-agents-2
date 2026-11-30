@@ -732,6 +732,9 @@ class ProviderRouter:
         engine_identity = (invocation_identity(stage, context, schema, workspace, invocation_config, sealed_input,
                                                 execution=digest([ORDINARY_EXECUTION_PROTOCOL, stage, eff["fingerprint"]]))
                            if shared is not None else None)
+        if shared.issuance is not None and shared.issuance != (
+                invocation_config.config_revision, engine_identity, input_identity):
+            raise PolicyViolation("Ordinary architecture operation changed its issued identities")
         aid = identifier("attempt")
         root = self.store.root / "attempts" / run_id / aid
         out = root / "out"

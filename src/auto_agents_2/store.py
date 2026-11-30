@@ -1315,15 +1315,19 @@ class Store:
                 delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, key, len(key) + 1, key + '/'))
             self._event(db, rid, "checkpoints.invalidated", {"keys": keys})
 
-    def prepare_replan(self, rid, stage, reason):
+    def prepare_replan(self, rid, stage, reason, *, owner=None):
         """Journal the decision and counters together, before asking or invalidating."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            return self._prepare_replan(db, rid, stage, reason)
+            return self._prepare_replan(db, rid, stage, reason, owner=owner)
 
-    def _prepare_replan(self, db, rid, stage, reason):
+    def _prepare_replan(self, db, rid, stage, reason, *, owner=None):
         rows = {r["key"]: json.loads(r["data"]) for r in checkpoint_query_db(db, "SELECT key,slot_order AS data FROM checkpoint_records WHERE run_id=? AND key LIKE 'replanning/%'", (rid,), wire_index=1)}
         if rows.get("replanning/pending"):
+            if owner is not None:
+                from .faults import StateConflict
+
+                raise StateConflict("A pending replan already owns the architecture return")
             return rows["replanning/pending"]
         observations = {key.removeprefix("replanning/evidence/"): value for key, value in rows.items()
                         if key.startswith("replanning/evidence/")}
@@ -1331,22 +1335,27 @@ class Store:
         body = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (rid,)).fetchone()[0])
         pending = {"stage": stage, "reason": reason, "decision": decision,
                    "evaluation": state["evaluations"], "generation": body.get("replans", 0), "granted": False}
+        if owner is not None:
+            pending = owner(db, pending)
         for key, data in (("replanning/progress", state), ("replanning/pending", pending)):
             put_wire_db(db, *(rid, key, json.dumps(data, ensure_ascii=True)))
         self._event(db, rid, "replan.assessed", {"stage": stage, **decision})
         return pending
 
-    def complete_replan(self, rid, stages, recovery_refs, *, complete_permit=False, plan_review_completion=None):
+    def complete_replan(self, rid, stages, recovery_refs, *, complete_permit=False, plan_review_completion=None,
+                        check_owner=None):
         """Finish a journalled rollback atomically; crash recovery cannot double count."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = checkpoint_query_db(db, "SELECT slot_order AS data FROM checkpoint_records WHERE run_id=? AND key='replanning/pending'", (rid,), wire_index=0).fetchone()
             if row is None:
-                if plan_review_completion is not None:
+                if plan_review_completion is not None or check_owner is not None:
                     from .faults import StateConflict
                     raise StateConflict("Prepared upstream plan reset lost its pending operation")
                 return
             pending = json.loads(row[0])
+            if check_owner is not None:
+                check_owner(db, pending)
             body = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (rid,)).fetchone()[0])
             prior_generation = body.get("replans", 0)
             body["replans"] = pending["generation"] + 1

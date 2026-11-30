@@ -62,7 +62,39 @@ research_lineage = case.startswith("research-lineage")
 mixed_history = case == "research-lineage-mixed"
 revised_method = ("Research now requires a different invented implementation method." if mixed_history
                   else "Any suitable implementation method can satisfy the requirement.")
-if case.startswith("research-rereview-") and "workspace_authoring" in context and "controller_research_output" in context:
+if case == "design-replan" and "controller_research_output" in context and "workspace_authoring" in context:
+    path, = context["workspace_authoring"]["allowed_paths"]
+    doc = workspace / path
+    doc.parent.mkdir(parents=True, exist_ok=True)
+    doc.write_text("The fixture baseline is the research evidence.")
+    result = DocumentMetadata(summary="Offline research").model_dump(mode="json")
+elif case == "design-replan" and context.get("review_kind") == "research":
+    result = authority_review(context).model_dump(mode="json")
+elif case == "design-replan" and "docs/aa2/design.md" in context.get("workspace_authoring", {}).get("allowed_paths", []):
+    doc = workspace / "docs/aa2/design.md"
+    doc.parent.mkdir(parents=True, exist_ok=True)
+    log = pathlib.Path(__file__).with_name("inert-design-reviews")
+    number = len(log.read_text().splitlines()) + 1 if log.exists() else 1
+    doc.write_text(f"Architecture {number}\nPreserve the README.")
+    result = DocumentMetadata(summary="Offline architecture").model_dump(mode="json")
+elif case == "design-replan" and context.get("review_kind") == "design":
+    revision = (workspace / "docs/aa2/design.md").read_text().splitlines()[0]
+    with pathlib.Path(__file__).with_name("inert-design-reviews").open("a") as log:
+        print(revision, file=log)
+    result = authority_review(context, approved=revision == "Architecture 3").model_dump(mode="json")
+elif case == "design-replan" and "decision_request" in context:
+    request = context["decision_request"]
+    assert set(request["scope"]["candidates"]) == {"design"}
+    assert request["evidence"]["failure"]["evidence"]["review"]["approved"] is False
+    assert (workspace / "docs/aa2/design.md").read_text().startswith("Architecture 2\n")
+    assert str(workspace) in [argv[i + 2] for i, option in enumerate(argv[:-2]) if option == "--ro-bind"]
+    assert str(workspace) not in [argv[i + 2] for i, option in enumerate(argv[:-2]) if option == "--bind"]
+    if pathlib.Path(__file__).with_name("inert-design-decision-error").exists():
+        sys.exit(7)
+    result = DecisionResult(action="approve", reason="Address the independent review finding",
+        selected_action="design", evidence_refs=["failure"],
+        expected_result="A new architecture for independent review").model_dump(mode="json")
+elif case.startswith("research-rereview-") and "workspace_authoring" in context and "controller_research_output" in context:
     correction = context["controller_authority_scope"]["correction"]
     generation = int(correction["clauses"][0][-2]) + 1 if correction else 1
     path, = context["workspace_authoring"]["allowed_paths"]
@@ -280,7 +312,7 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setattr(native, "_linux_login", lambda: (os.getuid(), home))
     monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
     substitute = engine.project.parent / "inert-bwrap"
-    workflow = case in {"workflow", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
+    workflow = case in {"workflow", "design-replan", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
         ("coverage-rereview-", "research-lineage", "research-rereview-"))
     script = (
         f"#!{sys.executable}\n"

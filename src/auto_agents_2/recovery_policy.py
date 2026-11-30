@@ -203,9 +203,17 @@ class RecoveryPolicy:
     async def authorize(self, rid, failure, active, work, plan, suggested, *, operation,
                         established=False, correction=False, force_decision=False, candidates=None, controller_owned=False,
                         diagnosis_assessment=False, prerequisite_resolved=False, supersede_keys=(), publication=None,
-                        workspace_access=None):
+                        workspace_access=None, design_rejection=None):
         """Reserve a concrete action and its audit receipt in one CAS transaction."""
         decision_source = None
+        if design_rejection is not None:
+            if (workspace_access is not None or publication is not None
+                    or (design_rejection.engine, design_rejection.run, design_rejection.integration)
+                       != (self.engine, rid, work)
+                    or operation != "controller-replan" or plan is not None or not controller_owned
+                    or candidates != {"design": suggested} or active.get("attempt") != design_rejection.pending["evaluation"]):
+                raise StateConflict("Architecture rejection cannot authorize a different controller action")
+            publication = design_rejection.application
         if workspace_access is not None:
             from pathlib import Path
             ref = workspace_access.candidate
@@ -297,6 +305,12 @@ class RecoveryPolicy:
         bound = self.store.get(rid, binding_key)
         snapshot_key = "recovery/request-snapshots/" + digest([cid, operation])
         snapshot = self.store.get(rid, snapshot_key)
+        pin = self.store.get(rid, design_rejection.pin) if design_rejection is not None else None
+        if pin is not None and (not snapshot or not bound or pin != digest({snapshot_key: snapshot, binding_key: bound})):
+            raise StateConflict("Architecture decision lost its original request or authorization inputs")
+        if (design_rejection is not None and pin is None and snapshot
+                and self.store.get(rid, "decisions/requests/" + digest(snapshot["request"])) is not None):
+            raise StateConflict("Architecture decision lost its original request reference")
         # Preserve old requests/questions. A stopped selection with new verified
         # material gets a distinct normal request, not a rewritten old one.
         author_materials = {}
@@ -351,7 +365,7 @@ class RecoveryPolicy:
         transition = suggested.action in STAGE_REENTRY_ACTIONS
         rule_key = "recovery/rules/" + digest([failure.origin_id, failure.step,
             sorted(failure.obligations), suggested.action])
-        legacy = self.legacy_questions(rid, failure, active)
+        legacy = self.legacy_questions(rid, failure, active) if design_rejection is None else {}
         question_keys = list(dict.fromkeys([*legacy, question_key, *supersede_keys]))
         questions = self.store.decision_questions(rid, question_keys)
         if any(q["key"] in supersede_keys and q["answer"] is not None for q in questions):
@@ -486,9 +500,18 @@ class RecoveryPolicy:
         if effects:
             request.scope["stage_transitions"] = effects
         basis = decision_request_identity(request.model_copy(update={"state_identity": ""}))
-        if snapshot and snapshot["basis"] == basis and snapshot["automation"] == cfg.model_dump():
+        if pin is not None:
+            if routing.route == "rule" or (routing.route == "decision" and snapshot["automation"] != cfg.model_dump()):
+                raise StateConflict("Pinned architecture decision routing changed")
             request = DecisionRequest.model_validate(snapshot["request"])
-        elif not snapshot and bound is not None:
+            if routing.route == "human":
+                decision_key = "decisions/requests/" + digest(snapshot["request"])
+                saved = self.store.get(rid, decision_key)
+                if not (saved or {}).get("result"):
+                    design_rejection.check_attempt(snapshot["request"], decision_key, saved)
+        elif snapshot and snapshot["basis"] == basis and snapshot["automation"] == cfg.model_dump():
+            request = DecisionRequest.model_validate(snapshot["request"])
+        elif not snapshot and bound is not None and design_rejection is None:
             # Version adapters locate only an equivalent latest snapshot. Never
             # select an earlier response because it happened to approve an action.
             for _, previous in self.store.decision_requests(rid):
@@ -499,8 +522,9 @@ class RecoveryPolicy:
                     break
         if snapshot and snapshot["request"] != request.model_dump():
             self.store.checkpoint(rid, snapshot_key + "/history/" + digest(snapshot), snapshot)
-        self.store.checkpoint(rid, snapshot_key, {"basis": basis, "automation": cfg.model_dump(),
-                                                 "request": request.model_dump(), "binding": binding})
+        if pin is None:
+            self.store.checkpoint(rid, snapshot_key, {"basis": basis, "automation": cfg.model_dump(),
+                                                     "request": request.model_dump(), "binding": binding})
         actor, selected, result_key = "rule", suggested.action, None
         result = DecisionResult(action="approve", reason=suggested.reason, evidence_refs=["failure"],
                                 selected_action=selected, expected_result="执行后记录实际检查或诊断结果")
@@ -529,12 +553,18 @@ class RecoveryPolicy:
             actor = "human"
             grant[slot] -= 1
         elif not manual and not rule:
-            token = _decision_source.set(decision_source)
-            try:
-                result_key, result = await self.engine.decisions.propose(rid, request, work,
-                    **({"workspace_access": workspace_access} if workspace_access is not None else {}))
-            finally:
-                _decision_source.reset(token)
+            if design_rejection is not None:
+                design_rejection.pin_request(request.model_dump())
+                with design_rejection.dispatch(request):
+                    result_key, result = await self.engine.decisions.propose(rid, request, design_rejection.work,
+                        workspace_access=design_rejection.access)
+            else:
+                token = _decision_source.set(decision_source)
+                try:
+                    result_key, result = await self.engine.decisions.propose(rid, request, work,
+                        **({"workspace_access": workspace_access} if workspace_access is not None else {}))
+                finally:
+                    _decision_source.reset(token)
             if decision_source is not None:
                 decision_source[0]()
             if tree_hash(work) != source or self.engine.config.load().automation != cfg:

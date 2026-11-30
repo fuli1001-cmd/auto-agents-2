@@ -99,7 +99,8 @@ def publication(store, launch, process, *, transport_identity, engine_identity, 
     cleanup = fact(store, ticket.run, launch.transport_attempt, operation=ticket.operation,
                    stage=ticket.stage, provider=ticket.provider, config_hash=ticket.selection,
                    input_identity=transport_identity, process=process, outcome="success")
-    receipt = {"version": 1, "kind": ticket.kind, "selection": ticket.selection, "owner": claim["owner"],
+    receipt = {"version": 2 if ticket.issuance is not None else 1,
+               "kind": ticket.kind, "selection": ticket.selection, "owner": claim["owner"],
                "request": ticket.request_hash, "schema": ticket.schema_hash, "access": ticket.access_hash,
                "source_seal": ticket.source_seal, "logical_attempt": ticket.logical_attempt,
                "engine_identity": engine_identity}
