@@ -617,9 +617,12 @@ def _prototype(engine, run, integration):
     return {"approval": digest(approval), "report": report_ref}
 
 
-def _quiet(engine, db, run, *, pending=None, parent_claim=None, permit=None, successor=(), starting=None):
+def _quiet(engine, db, run, *, pending=None, parent_claim=None, permit=None, successor=(), starting=None,
+           cleanups=None):
     from .clarify_anchor_recovery import _native_refusal, _processes
+    from .coverage_rereview import superseded_reservation
     from .output_limit_recovery import Incident
+    from .skill_origin import managed_observation
 
     store = engine.store
     get = _reader(store, db, run)
@@ -640,9 +643,14 @@ def _quiet(engine, db, run, *, pending=None, parent_claim=None, permit=None, suc
         _require(not any(key.endswith("/authorized") and not get(key.removesuffix("/authorized") + "/finished")
                          for key in store.checkpoint_keys_db(db, run, prefix=namespace)),
                  "Another operator review owns this run")
+    observation = None
+    if cleanups is None:
+        observation = managed_observation(store, run, db=db)
+        cleanups = observation.get("provider_cleanup", {})
     for key, row in store.checkpoint_rows_db(db, run, prefix="infra/"):
         if row.get("pending") or row.get("status") in {"starting", "invoking", "running"}:
-            _require(key == parent_claim or row.get("operation") in successor,
+            _require(key == parent_claim or row.get("operation") in successor
+                     or superseded_reservation(engine.artifacts, run, get, cleanups, key, row),
                      "An unrelated managed provider call remains unresolved")
     for key, row in store.checkpoint_rows_db(db, run, prefix="recovery/permits/"):
         _require(key == permit or row.get("phase") == "completed", "An unrelated recovery permit is still open")
@@ -651,6 +659,7 @@ def _quiet(engine, db, run, *, pending=None, parent_claim=None, permit=None, suc
         _require(row["run_id"] == run and key == "provider-failure/" + row["attempt"]
                  and row.get("projection_complete") is True and not _native_refusal(row),
                  "A provider refusal or unowned failure blocks design re-entry")
+    return observation
 
 
 def _prove_corrected_review(engine, db, run, phase, ref, record):
@@ -672,7 +681,7 @@ def _prove_corrected_review(engine, db, run, phase, ref, record):
 def _quote(engine, db, run, direction, *, pending=None, permit=None):
     from .design_documents import DESIGN_SCOPES
     from .review_authority import VERSION
-    from .skill_origin import managed_observation, observe_git
+    from .skill_origin import observe_git
 
     store, candidates = engine.store, engine.authoring.candidates
     get = _reader(store, db, run)
@@ -712,8 +721,7 @@ def _quote(engine, db, run, direction, *, pending=None, permit=None):
              and not any(row["status"] == "unverified" for row in review["authority"]["coverage"]),
              "Design re-entry requires only evidenced design defects")
     proof, documents = _prove_corrected_review(engine, db, run, phase, ref, record)
-    _quiet(engine, db, run, pending=pending, parent_claim=proof["parent_claim"], permit=permit)
-    observation = managed_observation(store, run, db=db)
+    observation = _quiet(engine, db, run, pending=pending, parent_claim=proof["parent_claim"], permit=permit)
     cleanup_keys = {*observation["writers"],
                     *("candidate-cleanup/" + value["writer"]["attempt"] for value in observation["writers"].values()),
                     *("provider-cleanup/" + attempt for attempt in observation["agent_attempts"])}
@@ -1014,13 +1022,14 @@ class CorrectedDesignRejection:
         permit = get(permit_key) or {}
         cycle_key = "recovery/cycles/" + permit.get("cycle_id", "")
         reset_rows = {key: get(key) for key in (history_key, permit_key, cycle_key)}
+        cleanup = {key: get(key) for key in quote["managed_cleanup"]}
         _require(_generation(db, run) == generation - 1 and get(self.key) == self.receipt
                  and get(self.slot + "/finished") is None and all(reset_rows.values())
                  and get(self.slot + "/reset") == {"authorization": self.binding, "rows": {
                      key: digest(value) for key, value in reset_rows.items()}}
                  and pending.get("corrected_design_reentry") == self.binding and digest(phase) == quote["phase_sha256"]
                  and all(digest(get(key)) == sha for key, sha in proof["rows"].items())
-                 and all(digest(get(key)) == sha for key, sha in quote["managed_cleanup"].items())
+                 and {key: digest(row) for key, row in cleanup.items()} == quote["managed_cleanup"]
                  and all(archived.get(key) == get(key) for key in self.preserve)
                  and digest(get(_EXHAUSTED)) == quote["exhaustion_sha256"]
                  and _upstream(store, db, run, get) == quote["upstream"] and _selection(self.engine) == quote["selection"]
@@ -1047,7 +1056,11 @@ class CorrectedDesignRejection:
                      "A different candidate occupies the authorized architecture successor")
             if successor.get("candidate"):
                 operations.append("design/review/" + successor["candidate"]["seal"]["hash"])
-        _quiet(self.engine, db, run, parent_claim=proof["parent_claim"], successor=operations, starting=starting)
+        # The successor may be opening its writer. Reuse the verified, quote-bound cleanup facts.
+        cleanups = {key.removeprefix("provider-cleanup/"): row for key, row in cleanup.items()
+                    if key.startswith("provider-cleanup/")}
+        _quiet(self.engine, db, run, parent_claim=proof["parent_claim"], successor=operations, starting=starting,
+               cleanups=cleanups)
         return phase
 
     def author_context(self, phase):

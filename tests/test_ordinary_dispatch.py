@@ -52,7 +52,6 @@ from auto_agents_2.models import DocumentMetadata, IntakeMetadata, SourceEvidenc
 from auto_agents_2.review_authority import TechnicalChoice
 workspace = pathlib.Path(argv[argv.index("--chdir") + 1])
 case = sys.argv[4]
-rereview = case.startswith("coverage-rereview-")
 design_format = case.startswith("design-format")
 design = case == "design-replan" or design_format
 prompt = sys.stdin.read()
@@ -350,7 +349,8 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     symlink.symlink_to(selected)
     settings = engine.config.load().model_dump(mode="json")
     settings["providers"][alias]["binary"] = str(symlink)
-    if case.startswith("coverage-rereview-") and kind == "codex":
+    rereview = case.startswith("coverage-rereview-") or case == "design-format-reentry-coverage-approved"
+    if rereview and kind == "codex":
         (app / "config.toml").write_text('sandbox_mode = "workspace-write"\n')
         settings["providers"][alias]["profile_map"]["balanced"]["model"] = "synthetic-selected-model"
     else:
@@ -365,6 +365,7 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"
         f"RESEARCH_RESPONSE = {_RESEARCH_RESPONSE!r}\n"
+        f"rereview = {rereview!r}\n"
         "argv = sys.argv[1:]\n"
         "assert '--tmpfs' in argv and '/tmp' in argv and '--remount-ro' in argv\n"
         "provider = argv[argv.index('--') + 1:]\n"

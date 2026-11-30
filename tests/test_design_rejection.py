@@ -4,6 +4,9 @@ from pathlib import Path
 
 import httpx
 import pytest
+from test_coverage_rereview import PARENT as COVERAGE_PARENT
+from test_coverage_rereview import SLOT as COVERAGE_SLOT
+from test_coverage_rereview import authorize as authorize_coverage
 from test_ordinary_dispatch import fixture_runtime
 
 from auto_agents_2 import design_rejection, provider_cleanup
@@ -13,6 +16,8 @@ from auto_agents_2.engine import Replan, WorkflowEngine
 from auto_agents_2.errors import AA2Error, RecoveryPathExhausted
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.state_codec import delete_query_db
+from auto_agents_2.store import Store
+from auto_agents_2.transports import native_input_bytes
 from auto_agents_2.util import digest, write_json
 from auto_agents_2.workspace import WorkspaceManager, git
 
@@ -29,9 +34,9 @@ def workflow(tmp_path, monkeypatch, request):
     git(project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
         "commit", "-m", "Offline fixture")
     engine = WorkflowEngine(project)
-    fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}",
-                    case=getattr(request, "param", "design-replan"))
-    if getattr(request, "param", "").startswith("design-format-reentry-"):
+    case = getattr(request, "param", "design-replan")
+    fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}", case=case)
+    if case.startswith("design-format-reentry-"):
         settings = engine.config.load().model_dump(mode="json")
         settings["sandbox_binary"] = engine.sandbox.binary
         write_json(engine.config.path, settings)
@@ -55,6 +60,11 @@ def workflow(tmp_path, monkeypatch, request):
     def legacy(*args, **kwargs):
         pytest.fail("Offline architecture fixture entered legacy native dispatch")
 
+    def fixture_native_input(path, *, optional=False):
+        assert case == "design-format-reentry-coverage-approved"
+        assert optional and path == tmp_path / "synthetic-linux-home/.codex/config.toml"
+        return native_input_bytes(path, optional=optional)
+
     monkeypatch.setattr(engine.toolchain, "check", preflight)
     monkeypatch.setattr(engine, "_storage_boundary", no_storage_change)
     monkeypatch.setattr(engine, "_wait_prerequisite", prerequisite)
@@ -63,7 +73,7 @@ def workflow(tmp_path, monkeypatch, request):
     monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
     for name in ("_legacy_effective", "_session_overlay", "_ensure_material_read"):
         monkeypatch.setattr(engine.agent, name, legacy)
-    monkeypatch.setattr("auto_agents_2.transports.native_input_bytes", legacy)
+    monkeypatch.setattr("auto_agents_2.transports.native_input_bytes", fixture_native_input)
     return engine
 
 
@@ -783,7 +793,7 @@ async def test_native_corrected_negative_is_retained_and_blocks_design(workflow,
         assert sum(event["kind"] == "agent.spawned" for event in store.events(rid)) == spawn_count
 
 
-async def retained_design_defect(workflow, monkeypatch, *, parent_version=2):
+async def retained_design_defect(workflow, monkeypatch, *, parent_version=2, run_id=None):
     issue = design_rejection.issue_identities
 
     def issued(stage, context, *args):
@@ -800,11 +810,124 @@ async def retained_design_defect(workflow, monkeypatch, *, parent_version=2):
         setup.setattr(design_rejection, "issue_identities", issued)
         setup.setattr(workflow, "_ask", WorkflowEngine._ask.__get__(workflow))
         setup.setattr(workflow, "question_handler", approve_recheck)
-        run = await start(workflow)
+        run = await start(workflow) if run_id is None else await workflow.start(run_id=run_id)
     assert run["status"] == "PAUSED" and run["stage"] == "review"
     assert run["data"]["last_error"] == RecoveryPathExhausted.code
     assert workflow.store.get(run["id"], "replanning/pending") is None
     return run["id"]
+
+
+@pytest.fixture
+async def corrected_coverage_history(workflow, monkeypatch):
+    paused = await start(workflow)
+    rid = paused["id"]
+    assert paused["data"]["last_error"] == RecoveryPathExhausted.code
+    await authorize_coverage(workflow, rid)
+    await workflow.start(run_id=rid)
+    assert workflow.store.get(rid, COVERAGE_SLOT + "/finished")["disposition"] == "approved"
+    assert await retained_design_defect(workflow, monkeypatch, run_id=rid) == rid
+    return rid
+
+
+@pytest.mark.parametrize("workflow", ["design-format-reentry-coverage-approved"], indirect=True)
+async def test_corrected_design_reentry_preserves_retired_coverage_reservations(workflow, corrected_coverage_history):
+    store, rid = workflow.store, corrected_coverage_history
+    claims = rows(workflow, "infra/" + COVERAGE_PARENT + "/")
+    retired = [claims["infra/" + COVERAGE_PARENT + suffix + "/codex"]
+               for suffix in ("", "/response-retry/1")]
+    assert all((row["pending"], row["status"], row["role"]) == (True, "reserved", "read_only") for row in retired)
+    evidence = {**claims, **rows(workflow, COVERAGE_SLOT),
+                **rows(workflow, "invocation/" + COVERAGE_PARENT),
+                **rows(workflow, "provider-result/" + COVERAGE_PARENT),
+                **rows(workflow, "provider-failure/"), **rows(workflow, "provider-cleanup/")}
+    quote = design_rejection.design_reentry_quote(workflow.project, rid)
+    for claim in claims.values():
+        key = "provider-cleanup/" + claim["attempt"]
+        assert quote["quote"]["managed_cleanup"][key] == digest(evidence[key])
+    design_rejection.design_reentry_quote(workflow.project, rid, expected=quote["sha256"])
+
+    before = [ev for ev in store.events(rid) if ev["kind"] == "agent.started"]
+    result = await workflow.start(run_id=rid)
+    assert result["data"]["pause_reason"] == "corrected_design_reentry_approved"
+    assert result["data"]["replans"] == 1
+    assert await workflow.start(run_id=rid) == result
+    starts = [ev["data"]["stage"] for ev in store.events(rid) if ev["kind"] == "agent.started"]
+    assert starts[len(before):] == ["design", "review"]
+    assert {key: store.get(rid, key) for key in evidence} == evidence
+    assert not any(store.get(rid, key) for key in ("design", "plan", "authority/accepted/design"))
+
+
+@pytest.mark.parametrize("workflow", ["design-format-reentry-coverage-approved"], indirect=True)
+async def test_corrected_design_reentry_requires_current_coverage_proof(workflow, corrected_coverage_history, monkeypatch):
+    from test_coverage_rereview import CHILD as coverage_child
+
+    store, rid = workflow.store, corrected_coverage_history
+    claim_key = f"infra/{COVERAGE_PARENT}/response-retry/1/codex"
+    claim = store.get(rid, claim_key)
+    finish_key = COVERAGE_SLOT + "/finished"
+    finished = store.get(rid, finish_key)
+    cleanup_key = "provider-cleanup/" + claim["attempt"]
+    cleanup = store.get(rid, cleanup_key)
+    unresolved = "An unrelated managed provider call remains unresolved"
+    read_checkpoint, read_rows = Store.checkpoint_get_db, Store.checkpoint_rows_db
+
+    def check_guards(check, *, missing_cleanup, changed_cleanup):
+        faults = (
+            ({finish_key: None}, {}, "Another operator review owns this run"),
+            ({finish_key: {**finished, "review_hash": digest("stale review")}}, {}, unresolved),
+            ({"provider-result/" + coverage_child: None}, {}, unresolved),
+            ({cleanup_key: None}, {}, missing_cleanup),
+            ({cleanup_key: {**cleanup, "command_pid": cleanup["command_pid"] + 1}}, {}, changed_cleanup),
+            ({}, {claim_key: {**claim, "attempt": "different-fixture-attempt"}}, unresolved),
+            ({}, {claim_key: {**claim, "status": "running"}}, unresolved),
+            ({}, {"infra/unknown": {"pending": True}}, unresolved),
+            ({}, {"infra/coverage-review/1/codex": {**claim, "operation": "coverage-review/1"}}, unresolved),
+        )
+        for checkpoints, claims, diagnostic in faults:
+            def checkpoint(db, run, key, *args, **kwargs):
+                if run == rid and key in checkpoints:
+                    return checkpoints[key]
+                return read_checkpoint(db, run, key, *args, **kwargs)
+
+            def infra(db, run, **kwargs):
+                values = read_rows(db, run, **kwargs)
+                if run == rid and kwargs.get("prefix") == "infra/":
+                    return list((dict(values) | claims).items())
+                return values
+
+            with monkeypatch.context() as fault, pytest.raises(StateConflict, match=diagnostic):
+                fault.setattr(Store, "checkpoint_get_db", staticmethod(checkpoint))
+                fault.setattr(Store, "checkpoint_rows_db", staticmethod(infra))
+                check()
+
+    def quote():
+        return design_rejection.design_reentry_quote(workflow.project, rid)
+
+    check_guards(quote, missing_cleanup="skill_origin_managed_launch_cleanup_unproven", changed_cleanup=unresolved)
+    receipt = design_rejection.design_reentry_quote(workflow.project, rid, expected=quote()["sha256"])
+    complete = store.complete_replan
+
+    def pause_after_reset(*args, **kwargs):
+        complete(*args, **kwargs)
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "complete_replan", pause_after_reset)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow.start(run_id=rid)
+
+    key = design_rejection.CORRECTED + receipt["quote"]["rejection"]["parent"] + "/authorized"
+    owner = design_rejection.CorrectedDesignRejection(workflow, rid, key, receipt)
+
+    def successor():
+        with store.connect() as db:
+            db.execute("BEGIN")
+            return owner.successor(db)
+
+    assert successor()["review"]["approved"] is False
+    lost_binding = "Design successor lost its original rejection, reset or upstream inputs"
+    check_guards(successor, missing_cleanup=lost_binding, changed_cleanup=lost_binding)
+    assert store.get(rid, "candidate/design") is None
 
 
 @pytest.mark.parametrize("workflow", ["design-format-reentry-approved"], indirect=True)
