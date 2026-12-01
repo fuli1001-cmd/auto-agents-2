@@ -43,3 +43,28 @@ def test_known_codex_workspace_write_is_narrowed_only_for_review(
     assert _codex_review_argv(ticket, effective, app, argv) == expected
     if config is not None:
         assert (app / "config.toml").read_text() == config
+
+
+@pytest.mark.parametrize("settings, legacy, narrowed", [
+    ('model = "EXAMPLE_MODEL"\nmodel_reasoning_effort = "medium"', "", True),
+    ('sandbox_mode = "read-only"', "", False),
+    ('default_permissions = "custom"', "", False),
+    ('approval_policy = "never"', "", False),
+    ('invalid [', "", False),
+    ('model = "EXAMPLE_MODEL"', '\n[profiles.review]\nsandbox_mode = "workspace-write"', False),
+])
+def test_codex_preserves_profile_selection_when_narrowing_model_only_review(tmp_path, settings, legacy, narrowed):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "config.toml").write_text('sandbox_mode = "workspace-write"' + legacy)
+    profile = app / "review.config.toml"
+    profile.write_text(settings)
+    workspace = tmp_path / "candidate"
+    workspace.mkdir()
+    ticket = SimpleNamespace(kind="codex", role="read_only", workspace=workspace)
+    effective = {"native_profile": "review", "args": []}
+    argv = ("/native/bin", "exec", "-p", "review", "-C", str(workspace), "-")
+    expected = (*argv[:2], "-s", "read-only", *argv[2:]) if narrowed else argv
+    assert _codex_review_argv(ticket, effective, app, argv) == expected
+    assert profile.read_text() == settings
+    assert not (workspace / ".codex").exists()

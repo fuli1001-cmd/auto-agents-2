@@ -1,7 +1,7 @@
 """Opaque normal-Linux app-state input for ordinary bwrap argument preparation.
 
 This does not resolve native policies or login readiness and grants no dispatch.
-Only the explicit Codex reviewer compatibility check reads native config.toml.
+Only the explicit Codex reviewer compatibility check reads selected settings.
 Authentication, sessions and unrelated app-state entries are not inspected.
 """
 
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import stat
 import sys
 import sysconfig
@@ -126,28 +127,31 @@ def _system_rows():
             ] + [ProviderMount(source=str(_resolver()), target=str(_RESOLVER), permission="read", purpose="system")], links
 
 
-def _codex_review_argv(ticket, effective, app, argv):
-    """Narrow the known legacy writable default only for a sealed Codex reader.
-
-    Do not replace a selected config profile, custom permissions, explicit CLI
-    overrides or repository native config. The outer projection does not change.
-    """
-    if (ticket.kind, ticket.role) != ("codex", "read_only"):
-        return argv
-    if effective["native_profile"] or effective["args"]:
-        return argv
-    if os.path.lexists(ticket.workspace / ".codex" / "config.toml"):
-        return argv
+def _codex_review_mode_is_compatible(workspace, app, profile):
+    if os.path.lexists(workspace / ".codex" / "config.toml"):
+        return False
     from .errors import ConfigurationError
     from .transports import native_input_bytes
 
     try:
         config = tomllib.loads(native_input_bytes(app / "config.toml", optional=True).decode())
-    except (ConfigurationError, PolicyViolation, UnicodeError, ValueError):
-        # Let the installed client validate its own config without replacing it.
-        return argv
-    if (config.get("sandbox_mode") != "workspace-write"
-            or config.keys() & {"permissions", "default_permissions", "sandbox_read_only"}):
+        if profile:
+            if (not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", profile)
+                    or profile in config.get("profiles", {})):
+                return False
+            selected = tomllib.loads(native_input_bytes(app / (profile + ".config.toml")).decode())
+            if selected.keys() - {"model", "model_reasoning_effort", "model_provider", "service_tier"}:
+                return False
+    except (ConfigurationError, PolicyViolation, TypeError, ValueError):
+        return False
+    return (config.get("sandbox_mode") == "workspace-write"
+            and not config.keys() & {"permissions", "default_permissions", "sandbox_read_only"})
+
+
+def _codex_review_argv(ticket, effective, app, argv):
+    """Narrow a legacy writable default while preserving the selected model profile."""
+    if ((ticket.kind, ticket.role) != ("codex", "read_only") or effective["args"]
+            or not _codex_review_mode_is_compatible(ticket.workspace, app, effective["native_profile"])):
         return argv
     return (*argv[:2], "-s", "read-only", *argv[2:])
 
@@ -229,6 +233,7 @@ class NativeProjectionBinding:
     kind: str
     resolver: Path
     rows: tuple[tuple[Path, bool, tuple], ...]
+    review_mode: tuple[Path, str] | None
 
     def require(self, runner, command, paths):
         _, home = _linux_login()
@@ -239,6 +244,10 @@ class NativeProjectionBinding:
                 or ExecutableObservation.read(self.command[0]) != self.sandbox
                 or any(_identity(path, dependency=dep) != identity for path, dep, identity in self.rows)):
             raise PolicyViolation("Ordinary native runtime or projection changed before subprocess creation")
+        if self.review_mode is not None:
+            workspace, profile = self.review_mode
+            if not _codex_review_mode_is_compatible(workspace, app, profile):
+                raise PolicyViolation("Codex review settings changed before subprocess creation")
 
 
 def bind_projection(runner, argv, cwd, env, policy, *, selected_binary):
@@ -256,8 +265,12 @@ def bind_projection(runner, argv, cwd, env, policy, *, selected_binary):
     if command[-len(argv)-1:] != ("--", *argv) or command[0] != runner.binary:
         raise PolicyViolation("Normal native compiler returned a different executable command")
     sandbox = ExecutableObservation.read(command[0])
+    review_mode = None
+    if (policy.kind, policy.role, argv[1:4]) == ("codex", "read_only", ("exec", "-s", "read-only")):
+        profile = argv[5] if argv[4:5] == ("-p",) else ""
+        review_mode = (cwd, profile)
     return NativeProjectionBinding(command, tuple(dict.fromkeys(path for path, _ in sources)),
-                                   selected_binary, executable, sandbox, app, policy.kind, resolver, rows)
+                                   selected_binary, executable, sandbox, app, policy.kind, resolver, rows, review_mode)
 
 
 def normal_app_state(policy, argv, env, *, state, cwd, mounts, forbidden):

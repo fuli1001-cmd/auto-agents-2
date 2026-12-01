@@ -270,3 +270,20 @@ def test_actual_linux_projection_with_only_synthetic_app_state(projection, tmp_p
     assert (projection.git / "HEAD").read_text() == "synthetic public Git data"
     assert (projection.frozen / "SKILL.md").read_text() == "synthetic frozen skill"
     assert (projection.source / "scoped-fixture").is_file() is (role == "author")
+
+
+def test_bound_codex_reader_refuses_new_custom_profile_before_spawn(projection, tmp_path, monkeypatch):
+    fixture = _fixture(projection, tmp_path, monkeypatch, role="read_only")
+    (fixture.app / "config.toml").write_text('sandbox_mode = "workspace-write"')
+    profile = fixture.app / "review.config.toml"
+    profile.write_text('model = "EXAMPLE_MODEL"')
+    argv = (str(fixture.binary), "exec", "-p", "review", "-C", str(projection.source), "-")
+    ticket = SimpleNamespace(kind="codex", role="read_only", workspace=projection.source)
+    effective = {"native_profile": "review", "args": []}
+    narrowed = native._codex_review_argv(ticket, effective, fixture.app, argv)
+    quote = native.bind_projection(fixture.runner, narrowed, projection.source, fixture.env,
+                                   fixture.policy, selected_binary=str(fixture.binary))
+    quote.require(fixture.runner, quote.command, quote.paths)
+    profile.write_text('default_permissions = "EXAMPLE_PERMISSION_PROFILE"')
+    with pytest.raises(PolicyViolation, match="review settings changed"):
+        quote.require(fixture.runner, quote.command, quote.paths)
