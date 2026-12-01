@@ -416,7 +416,7 @@ def _admitted_prototype_review_owner(router, get, rows, context, schema, operati
 
 
 def _phase_owner(router, get, rows, stage, context, schema, workspace, run, operation, access, data, *,
-                 cached_design=None):
+                 cached_design=None, research_answers=None):
     spec, ref = data["spec"], access.candidate
     author = access.mode == "candidate_write"
     if author:
@@ -444,10 +444,13 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
         if not isinstance(pending.get("request"), dict):
             raise PolicyViolation("Ordinary phase writer lost its staged request")
         expected = author_context(SimpleNamespace(**spec), pending["request"])
+        # Research preparation refreshes formal answers for the provider wire.
+        # The staged request and the writer lease still bind the original input.
+        prepared = {**expected, "submitted_answers": research_answers} if research_answers is not None else expected
         if (not request or request.get("status") != "dispatched" or not request.get("attempt")
                 or request.get("candidate") != ref.model_dump() or request.get("access") != access.model_dump()
                 or request.get("context") != expected
-                or any(context.get(key) != value for key, value in expected.items())):
+                or any(context.get(key) != value for key, value in prepared.items())):
             raise PolicyViolation("Ordinary phase writer lost its original dispatched request or lease")
         rows[producer] = request
         return producer, request["attempt"]
@@ -595,6 +598,7 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
                 or cancel not in (None, False) or any(get(key) != value for key, value in rows.items())):
             raise PolicyViolation("Ordinary provider request no longer owns the running stage")
         rows["control/cancel"] = cancel
+        research_author = stage == "provider_research" and access.mode == "candidate_write"
         from .ordinary_coverage_recovery import owner as coverage_recovery_owner
         recovery = coverage_recovery_owner(router, db, get, rows, stage, context, schema, workspace, run,
                                            operation, access, data, _phase_owner)
@@ -618,7 +622,7 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
 
             parent, child_attempt = ticket_parent(router, db, get, rows, run, stage, operation, request_hash, access)
             producer, attempt = _phase_owner(router, get, rows, stage, context, schema, workspace, run, parent,
-                                             access, data)
+                access, data, research_answers=store._submitted_answers(db, run) if research_author else None)
             if child_attempt is not None:
                 attempt = child_attempt
         if data.get("parent"):
@@ -648,6 +652,10 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
                              else context["controller_review_basis"]["source_identity"])
             if source_inputs != dict(review_sources):
                 raise PolicyViolation("Ordinary review authority inputs changed during ownership capture")
+        elif research_author:
+            review_sources = _review_sources(store, db, run, get)
+            if rows["candidate/provider_research"].get("authority_sources") != dict(review_sources):
+                raise PolicyViolation("Ordinary research writer lost its current requirements or answers")
         from .design_rejection import bind_corrected_ticket
 
         bind_corrected_ticket(router, get, rows, stage, context, schema, run, operation, access, data)

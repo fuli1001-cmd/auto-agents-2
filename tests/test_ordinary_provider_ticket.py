@@ -321,3 +321,37 @@ async def test_invalid_visual_brief_replans_from_retained_clarification(product,
     engine._controller_replan(run, error.value)
     pending = store.get(run, "replanning/pending")
     assert (pending["stage"], pending["reason"]) == ("clarify", reason)
+
+
+async def test_research_writer_accepts_current_formal_answers_with_a_frozen_request(product, monkeypatch):
+    engine, source, _, _, _ = product
+    store, run = engine.store, source.run
+    integration = engine.workspaces.allocate(run, "integration", source.base)
+    question = store.request(run, "clarify/0/0", "Share across devices?", "fixture",
+                             choice_spec(["Share", "Keep local"]))
+    store.answer(question["id"], "1")
+    context = {"raw_requirements": "Record bookings.", "submitted_answers": []}
+    observed = []
+
+    async def inspect(stage, prepared, schema, work, rid, operation, fresh, *, access):
+        args = (stage, prepared, schema, work, rid, operation, fresh, access)
+        assert prepared["submitted_answers"] == store.submitted_answers(run)
+        ticket = engine.agent.ordinary_ticket(*args)
+        assert store.get(run, ticket.producer)["context"]["submitted_answers"] == []
+        assert store.get(run, "candidate/provider_research")["request"] == context
+        with pytest.raises(PolicyViolation, match="original dispatched request"):
+            engine.agent.ordinary_ticket(stage, {**prepared, "submitted_answers": []}, *args[2:])
+        observed.append(ticket)
+        raise StopBeforeAnyTransport
+
+    monkeypatch.setattr(engine.agent, "invoke", inspect)
+    for _ in range(2):
+        with pytest.raises(StopBeforeAnyTransport):
+            await engine._candidate_research(run, integration, context)
+    first, restarted = observed
+    assert first == restarted
+    with store.connect() as db:
+        assert first.owns_db(store, db)
+    store.supersede_questions(run, "clarify/0/0", include_answered=True)
+    with store.connect() as db:
+        assert not first.owns_db(store, db)
