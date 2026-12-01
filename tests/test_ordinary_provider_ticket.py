@@ -6,13 +6,15 @@ from authority_review_fixtures import seed_original
 from test_candidate_workspace import sealed
 from test_skill_policy import freeze, source  # noqa: F401
 
+from auto_agents_2.authoring import author_instructions
 from auto_agents_2.candidate_workspace import CandidateSpec, WorkspaceAccess, source_identity_scope
-from auto_agents_2.engine import WorkflowEngine
+from auto_agents_2.engine import Replan, WorkflowEngine
 from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.interaction import choice_spec
 from auto_agents_2.models import ImplementationMetadata, IntakeMetadata, ReviewResult, strict_schema
 from auto_agents_2.ordinary_provider_ticket import coverage_source
 from auto_agents_2.util import digest, write_json
+from auto_agents_2.visual_design import BRIEF_FIELDS
 
 
 class StopBeforeAnyTransport(Exception):
@@ -281,3 +283,41 @@ async def test_answered_clarification_successor_keeps_writer_and_independent_rev
     assert not review.owns(lambda key: store.get(run, key))
     with pytest.raises(PolicyViolation, match="clarification parent"):
         await engine._candidate_intake_review(run, second, context, turn=0)
+
+
+async def test_invalid_visual_brief_replans_from_retained_clarification(product, monkeypatch):
+    engine, source, _, _, _ = product
+    store, run = engine.store, source.run
+    work = engine.workspaces.allocate(run, "integration", source.base)
+    context = {"raw_requirements": "Record meeting room reservations.", "submitted_answers": []}
+    calls = []
+
+    async def author(stage, prepared, schema, workspace, rid, operation, fresh, *, access):
+        ticket = engine.agent.ordinary_ticket(stage, prepared, schema, workspace, rid, operation, fresh, access)
+        calls.append(ticket)
+        instructions = author_instructions(stage, access.purpose)
+        for reference in ("user:original", "answer:<submitted ID>", "requirement:<current requirement ID>"):
+            assert reference in instructions
+        store.checkpoint(rid, "candidate-cleanup/" + ticket.logical_attempt, {
+            "version": 1, "status": "cleaned", "attempt": ticket.logical_attempt,
+            "supervisor": "fixture-supervisor", "lease": access.lease,
+        })
+        return IntakeMetadata(summary="Invalid source reference", frontend=True, visual_brief={
+            **{field: {"text": "Meeting reservations", "source_refs": ["input:goals"]} for field in BRIEF_FIELDS},
+            "design_update": "unchanged", "design_update_reason": "Retain the layout.",
+        })
+
+    monkeypatch.setattr(engine.agent, "invoke", author)
+    reason = "visual_brief has unknown or duplicate source_refs: audience"
+    with pytest.raises(Replan, match=reason) as error:
+        await engine._candidate_intake(run, work, context)
+    retained = store.get(run, "candidate/clarify")
+    assert retained["phase"] == "authored"
+    assert retained["metadata"]["visual_brief"]["audience"]["source_refs"] == ["input:goals"]
+    assert store.get(run, "clarify") is None
+    with pytest.raises(Replan, match=reason):
+        await engine._candidate_intake(run, work, context)
+    assert len(calls) == 1
+    engine._controller_replan(run, error.value)
+    pending = store.get(run, "replanning/pending")
+    assert (pending["stage"], pending["reason"]) == ("clarify", reason)

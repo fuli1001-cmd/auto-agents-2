@@ -629,6 +629,11 @@ def author_instructions(stage, purpose=None):
     }
     if stage not in roles:
         raise StateConflict("Unknown direct author stage")
+    if stage == "clarify":
+        from .prompts import ROLES
+        from .visual_design import visual_instructions
+
+        roles[stage] += "\n" + ROLES[stage] + visual_instructions(stage)
     if (stage, purpose) == ("implement", "implementation"):
         from .prompts import LOGIN_CREDENTIAL_REMINDER
 

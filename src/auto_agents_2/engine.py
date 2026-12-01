@@ -3710,8 +3710,12 @@ class WorkflowEngine:
         metadata = IntakeMetadata.model_validate(pending["metadata"])
         if ProjectProfile.detect(integration, self.config.load().project_profile).has_frontend:
             metadata.frontend = True
-        validate_brief(metadata.model_dump(), context.get("raw_requirements", ""), context.get("submitted_answers", []),
-                       required=not metadata.questions)
+        try:
+            validate_brief(metadata.model_dump(), context.get("raw_requirements", ""),
+                           context.get("submitted_answers", []), required=not metadata.questions)
+        except InvalidStructuredResponse as exc:
+            # The completed author and its sealed source remain available to replan history.
+            raise Replan("clarify", str(exc)) from exc
         ref = CandidateRef.model_validate(pending["candidate"])
         lifecycle = self.store.get(rid, candidates._key(ref.id))
         current = CandidateRef.model_validate(lifecycle["ref"])
