@@ -811,6 +811,7 @@ class WorkflowEngine:
         _, permit = await self.recovery_policy.authorize(rid, failure, proposed, work, None, action,
             operation="controller-replan", established=pending["decision"].get("improved", False),
             candidates={stage: action}, controller_owned=True, supersede_keys=pending.get("supersede_keys", []),
+            compare_reentry_reason=bool(pending.get("controller_owned") and not review_evidence and rejection is None),
             **({"design_rejection": rejection} if rejection is not None else {}))
         PlanReviewRecovery(self).evidence(rid, pending, work)
         if rejection is not None:

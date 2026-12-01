@@ -1,4 +1,4 @@
-"""Recovery status must survive event redaction and identify cached decisions."""
+"""Audit events survive redaction and stay out of ordinary progress output."""
 import asyncio
 import sqlite3
 from io import StringIO
@@ -24,33 +24,31 @@ def render(events):
     return output.getvalue()
 
 
-@pytest.mark.parametrize("route,reason,flag,expected", [
-    ("decision", "recovery_assessment", False, "交由决策代理"),
-    ("rule", "established_recovery", False, "控制器规则"),
-    ("human", "automation_disabled", False, "需要人工授权"),
-    ("human", "recorded_authorization", True, "复用人工授权"),
-    ("human", "recorded_answer", True, "核对已保存的人工回答"),
-    ("decision", "recovery_assessment", "<redacted>", "交由决策代理"),
-    ("human", "automation_disabled", "false", "需要人工授权"),
+@pytest.mark.parametrize("route,reason,flag", [
+    ("decision", "recovery_assessment", False),
+    ("rule", "established_recovery", False),
+    ("human", "automation_disabled", False),
+    ("human", "recorded_authorization", True),
+    ("human", "recorded_answer", True),
+    ("decision", "recovery_assessment", "<redacted>"),
+    ("human", "automation_disabled", "false"),
 ])
-def test_routing_uses_controller_route_after_event_redaction(tmp_path, route, reason, flag, expected):
+def test_routing_is_retained_and_redacted_without_terminal_output(tmp_path, route, reason, flag):
     store = Store(tmp_path)
     store.event(None, "recovery.routing", {"phase": "task", "action": "diagnose", "route": route,
         "reason_code": reason, "recorded_authorization": flag,
         "authorization": "EXAMPLE_AUTHORIZATION_PLACEHOLDER"})
     events = store.events(None)
     assert events[0]["data"]["authorization"] == "<redacted>"
-    output = render(events)
-    assert expected in output and "EXAMPLE_AUTHORIZATION_PLACEHOLDER" not in output
-    if expected != "复用人工授权":
-        assert "复用人工授权" not in output
+    assert events[0]["data"]["route"] == route
+    assert render(events) == ""
 
 
 @pytest.mark.parametrize("value", ["<redacted>", "false", "true", 1, None, False, True])
-def test_only_explicit_boolean_can_report_an_applied_grant(value):
+def test_classification_is_hidden_for_all_authorization_states(value):
     output = render([{"kind": "recovery.classified", "time": 1, "data": {
         "phase": "task", "reason_code": "review", "route": "human", "authorized": value}}])
-    assert ("用户已授权" in output) is (value is True)
+    assert output == ""
 
 
 async def test_pause_resume_reports_cached_decision_then_consumes_only_explicit_approval(tmp_path):
@@ -87,7 +85,7 @@ async def test_pause_resume_reports_cached_decision_then_consumes_only_explicit_
     assert len(reused) == 1 and reused[0]["data"]["action"] == "ask_user"
     assert reused[0]["data"]["request_key"] == key
     output = render(events)
-    assert "复用已保存的决策" in output and "等待用户确认" in output
+    assert "复用已保存的决策" not in output and "等待用户输入" in output
     assert "复用人工授权" not in output
     assert workflow.store.get(rid, key) == saved
     assert workflow.agent.calls == [("decision", True)]
@@ -130,7 +128,9 @@ async def test_recorded_answer_is_reconciled_before_claiming_a_grant(tmp_path, a
         assert workflow.store.get(rid, key)["actor"] == "human"
     events = [row for row in workflow.store.events(rid) if row["seq"] > before]
     output = render(events)
-    assert "核对已保存的人工回答" in output and "复用人工授权" not in output
+    assert "核对已保存的人工回答" not in output and "复用人工授权" not in output
+    routing, = [row for row in events if row["kind"] == "recovery.routing"]
+    assert routing["data"]["reason_code"] == "recorded_answer"
     assert not workflow.agent.calls
 
 

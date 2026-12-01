@@ -10,7 +10,7 @@ from rich.console import Group
 from rich.live import Live
 from rich.text import Text
 
-from .interaction import user_text
+from .interaction import question_for_display, user_text
 
 STAGE_LABELS = {"clarify": "需求澄清", "coverage_review": "需求覆盖审查", "provider_research": "外部服务研究",
                 "prototype": "生成界面原型", "design": "架构设计", "plan": "任务规划", "implement": "开发实现",
@@ -141,8 +141,9 @@ class ProgressDisplay:
         elif kind == "question.waiting":
             self.message(data["label"])
             if not self.tty:
-                self.message(data["prompt"])
-                for option in data.get("interaction", {}).get("options", []):
+                prompt, interaction = question_for_display(data["prompt"], data.get("interaction", {}))
+                self.message(prompt)
+                for option in interaction.get("options", []):
                     self.message(f"{option['key']}. {option['label']}")
                 self.message(data["reply_hint"])
         elif kind in {"resources.space_low", "resources.space_unknown"}:
@@ -172,75 +173,18 @@ class ProgressDisplay:
             self.message(f"更新任务依赖基线｜{data['task']}｜{action}")
         elif kind == "provider.changed":
             self.message(f"provider 已切换：{data['to']}")
-        elif kind == "recovery.requested":
-            self.message(f"记录故障｜归属：{data['owner']}｜{data['component']}｜{data['kind']}")
-        elif kind == "recovery.observed":
-            checks = sorted(data["checks"], key=lambda row: row["passed"])
-            for row in checks:
-                label = "通过" if row["passed"] else "未通过" if row["valid"] else "待核验"
-                count = f"｜{row['passed_tests']}/{row['total_tests']} 用例通过" if row["total_tests"] else ""
-                self.message(f"检查证据｜{data['scope']}｜{row['cwd']}｜{' '.join(row['argv'])}｜{label}{count}")
-                if row["unpassed_test_ids"]:
-                    self.message("未通过用例：\n" + "\n".join(row["unpassed_test_ids"][:6]))
-        elif kind == "recovery.decided":
-            action = {"recheck": "重新采集证据", "repair": "修复责任任务", "plan_patch": "局部计划修订",
-                      "blocked": "缺少证据，等待处理"}.get(data["action"], STAGE_LABELS.get(data["action"], data["action"]))
-            owners = ", ".join(data.get("budget_owners", [])) or data["budget_owner"]
-            self.message(f"恢复裁决｜{action}｜影响任务：{', '.join(data['task_ids']) or '最终验收'}｜预算归属：{owners}\n{data['reason']}")
-        elif kind == "decision.applied":
-            actor = {"human": "用户", "rule": "控制器规则", "agent": "决策代理"}.get(data["actor"], data["actor"])
-            budget = data.get("budget", {})
-            detail = f"｜本次授权第 {budget['grant']} 次" if "grant" in budget else ""
-            self.message(f"决策已应用｜{actor}｜{data['owner']}{detail}\n{data['reason']}")
-        elif kind == "recovery.authorized":
-            actor = {"rule": "控制器规则", "agent": "决策代理", "human": "用户"}[data["actor"]]
-            self.message(f"恢复授权｜{data['owner']}｜{data['action']}｜{actor}\n{data['reason']}")
         elif kind == "design_reentry.blocked" and data.get("code") == "CANDIDATE_WORKSPACE_PREPARATION":
-            self.message(f"候选工作区准备暂停｜{data['reason']}")
-        elif kind == "evidence.invalidated":
-            codes = ", ".join(row["code"] for row in data.get("issues", [])) or data.get("code", "evidence_unavailable")
-            self.message(f"证据待复验｜{data['phase']}｜{codes}｜候选及原始证据已保留")
+            self.message("准备工作区时暂停。项目进度已保存。")
         elif kind == "delivery.inputs_preserved":
             self.message(f"发布输入已核对｜保留 {data['retained_inputs']} 个原有输入｜继续主目录运行验收")
-        elif kind == "recovery.classified":
-            route = {"rule": "可按规则评估", "decision": "需决策评估", "human": "需要外部处理"}.get(data["route"], data["route"])
-            if data.get("authorized") is True:
-                route = {"rule": "规则已授权", "decision": "决策已授权", "human": "用户已授权"}.get(data["route"], route)
-            self.message(f"故障分类｜{data['phase']}｜{data['reason_code']}｜{route}")
-        elif kind == "recovery.routing":
-            # Legacy recorded_authorization flags were redacted into a nonempty
-            # string even when false. The controller's route and reason are the
-            # authority; presentation must never infer consent from truthiness.
-            reused = data["route"] == "human" and data.get("reason_code") == "recorded_authorization"
-            route = ("复用人工授权" if reused else
-                     "核对已保存的人工回答" if data["route"] == "human" and data.get("reason_code") == "recorded_answer" else
-                     {"rule": "控制器规则", "decision": "交由决策代理", "human": "需要人工授权"}[data["route"]])
-            self.message(f"恢复路由｜{data['phase']}｜{data['action']}｜{route}")
-        elif kind == "decision.reused":
-            outcome = {"approve": "待核验并应用原决定", "answer": "复用技术事实回答",
-                       "ask_user": "等待用户确认"}[data["action"]]
-            self.message(f"复用已保存的决策｜{data['owner']}｜{outcome}")
         elif kind == "workflow.internal_error":
             self.message(f"aa2 内部错误｜{data['exception_type']}｜故障编号 {data['incident_id']}｜已保留现场并停止本次执行")
-        elif kind == "automation.engineering":
-            if data["improved"]:
-                self.message(f"工程进展｜{data['owner']}｜{data['milestone']}｜业务验收仍须独立验证")
-        elif kind == "automation.progress":
-            self.message(f"进度评估｜{data['owner']}｜连续无新增通过 {data['stalled']} 次"
-                         f"｜连续缺少有效证据 {data['missing']} 次")
-        elif kind == "decision.deferred":
-            self.message(f"转人工处理｜{data['owner']}｜{data['reason']}")
         elif kind == "plan.patch_activated":
             self.message(f"计划修订已生效｜版本 {data['revision']}｜复验任务：{', '.join(data['affected'])}")
-        elif kind == "replan.assessed":
-            outcome = ("已建立验证基线" if data["baseline"] else
-                       f"新增通过 {len(data['gains'])} 项" if data["improved"] else
-                       f"连续 {data['stalled']} 次无可验证改进")
-            if data["regressions"]:
-                outcome += f"｜{len(data['regressions'])} 项退步或缺失"
-            if data.get("deferred"):
-                outcome += f"｜{len(data['deferred'])} 个范围证据待复验"
-            self.message(f"回退评估｜{STAGE_LABELS.get(data['stage'], data['stage'])}｜{outcome}")
+        elif kind == "replan.completed":
+            stage = STAGE_LABELS.get(data["stage"])
+            if stage:
+                self.message(f"返回「{stage}」继续修订")
         elif kind == "run.updated" and data.get("delivery_phase"):
             self.message("交付｜" + {"ready": "核对目标分支", "reintegrating": "隔离集成与复测", "publishing": "更新主目录",
                 "published": "主目录已更新", "runtime": "准备主目录运行环境", "repairing_runtime": "隔离修复运行检查",

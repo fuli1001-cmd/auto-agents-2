@@ -79,10 +79,49 @@ def wrap_prompt(text, columns):
     return "\n".join(lines)
 
 
+def question_for_display(prompt, interaction):
+    """Present recovery choices without rewriting their stored question or answer identity."""
+    if not prompt.startswith("当前故障：\n") or [o["key"] for o in interaction.get("options", [])] != ["y", "n"]:
+        return prompt, interaction
+    values = dict(re.findall(r"(?m)^(原恢复请求|允许范围|先执行)：([^\n]+)", prompt))
+    action = {
+        "clarify": "修订需求", "provider_research": "重新核对外部服务",
+        "prototype": "修订原型", "design": "修订架构设计",
+        "plan": "修订任务计划", "plan_patch": "修订任务计划", "readme": "更新项目文档",
+        "diagnose": "检查问题原因", "recheck": "重新检查", "repair": "修复当前问题",
+        "prototype_recheck": "重新检查已批准的原型", "preview_recheck": "重新检查应用预览",
+    }.get(values.get("先执行"))
+    if not action or "恢复需要人工决定：" not in prompt:
+        return prompt, interaction
+    reason = values.get("原恢复请求", "")
+    if reason.startswith("visual_brief has unknown or duplicate source_refs: "):
+        reason = "界面设计简报使用了无法核对的需求来源。"
+    elif reason == "UI clarification requires a source-bound visual_brief":
+        reason = "需求里缺少界面设计简报。"
+    elif reason and not re.search(r"[\u4e00-\u9fff]", reason):
+        reason = "上一轮的结果需要调整。"
+    repeated = "上一轮返回这个阶段后，同一个问题仍然存在。" in prompt
+    lines = [f"是否允许再{action}一轮？"]
+    if repeated:
+        lines.append("上一轮处理后，同一个问题仍然存在。")
+    if reason:
+        lines.append(reason)
+    scope = values.get("允许范围")
+    if scope and scope != "控制器声明的当前操作":
+        lines.append(f"涉及范围为 {scope}。")
+    if repeated:
+        lines.append("建议暂停，先核对为什么上一轮没有解决问题。")
+    elif reason and values["先执行"] == "clarify":
+        lines.append("建议继续，让 AA2 修订后重新审查。")
+    labels = [f"继续一轮，{action}", "保存进度，暂时退出"]
+    options = [{**option, "label": label} for option, label in zip(interaction["options"], labels, strict=True)]
+    return "\n".join(lines), {**interaction, "options": options}
+
+
 async def prompt_answer(session, question: dict) -> str:
-    interaction = question.get("interaction", {})
+    prompt, interaction = question_for_display(question["prompt"], question.get("interaction", {}))
     choice = interaction.get("kind") == "choice"
-    message = "\n" + user_text(question["prompt"]) + "\n"
+    message = "\n" + user_text(prompt) + "\n"
     bindings = KeyBindings()
     if choice:
         for option in interaction["options"]:

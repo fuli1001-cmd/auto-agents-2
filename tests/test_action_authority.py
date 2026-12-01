@@ -7,7 +7,10 @@ from test_decisions import ApprovingAgent, configure
 from test_recovery_policy import ready
 
 from auto_agents_2.action_authority import STAGE_REENTRY_ACTIONS, route_action
+from auto_agents_2.decisions import DecisionResult
 from auto_agents_2.display import ProgressDisplay
+from auto_agents_2.engine import Replan
+from auto_agents_2.interaction import question_for_display
 from auto_agents_2.faults import HumanIntervention, StateConflict
 from auto_agents_2.recovery import Diagnosis, RecoveryDecision
 
@@ -148,13 +151,77 @@ def test_controller_rules_still_work_when_model_decisions_are_disabled(tmp_path)
     assert route_action(failure, "design", enabled=False, rule=True).reason_code == "automation_disabled"
 
 
-def test_classification_does_not_claim_a_decision_agent_ran():
+def test_terminal_shows_stage_return_instead_of_classification_and_routing():
     output = StringIO()
     display = ProgressDisplay(Console(file=output, width=180), False)
     display.event({"kind": "recovery.classified", "time": 1, "data": {
         "route": "decision", "phase": "task", "reason_code": "proposal/candidate"}})
-    assert "需决策评估" in output.getvalue() and "自动决策" not in output.getvalue()
     display.event({"kind": "recovery.routing", "time": 1, "data": {
         "route": "decision", "phase": "task", "action": "design"}})
-    assert "交由决策代理" in output.getvalue()
+    assert output.getvalue() == ""
+    display.event({"kind": "replan.completed", "time": 1, "data": {"stage": "clarify"}})
+    assert "返回「需求澄清」继续修订" in output.getvalue()
     display.close()
+
+
+async def test_controller_replan_uses_reason_instead_of_stall_count(tmp_path, monkeypatch):
+    from test_decisions import setup
+
+    class DeferringAgent(ApprovingAgent):
+        async def invoke(self, stage, *args, **kwargs):
+            assert stage == "decision"
+            self.calls.append((stage, True))
+            return DecisionResult(action="ask_user", reason="Needs a user decision")
+
+    workflow, rid = setup(tmp_path, DeferringAgent())
+    store = workflow.store
+    base = workflow.workspaces.committed_baseline(rid, "main")
+    workflow.workspaces.allocate(rid, "integration", base)
+    store.checkpoint(rid, "rounds/T3", {"round": 12})
+
+    workflow._controller_replan(rid, Replan("clarify", "Correct the empty project's coverage"))
+    await workflow._resume_replan(rid)
+    history = store.get(rid, "recovery/gate-history/0")
+    assert store.get(rid, history["pending"]["permit"])["actor"] == "rule"
+
+    workflow._controller_replan(rid, Replan("clarify", "visual_brief has unknown or duplicate source_refs: audience"))
+    authorize = workflow.recovery_policy.authorize
+
+    async def old_rule(*args, **kwargs):
+        return await authorize(*args, **{**kwargs, "compare_reentry_reason": False})
+
+    async def pause(question):
+        return "n"
+
+    workflow.question_handler = pause
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow.recovery_policy, "authorize", old_rule)
+        with pytest.raises(asyncio.CancelledError):
+            await workflow._resume_replan(rid)
+    assert workflow.agent.calls == [("decision", True)]
+
+    async def unexpected_question(question):
+        pytest.fail("A different correction should resume without a second authorization question")
+
+    workflow.question_handler = unexpected_question
+    await workflow._resume_replan(rid)
+    history = store.get(rid, "recovery/gate-history/1")
+    assert store.get(rid, history["pending"]["permit"])["actor"] == "rule"
+    assert not store.pending(rid)
+
+    async def approve(question):
+        prompt, interaction = question_for_display(question["prompt"], question["interaction"])
+        assert "同一个问题仍然存在" in prompt and "建议暂停" in prompt
+        assert "界面设计简报使用了无法核对的需求来源" in prompt
+        assert "source_refs" not in prompt
+        assert [row["value"] for row in interaction["options"]] == ["continue", "pause"]
+        return "y"
+
+    workflow.question_handler = approve
+    workflow._controller_replan(rid, Replan("clarify", "visual_brief has unknown or duplicate source_refs: density"))
+    await workflow._resume_replan(rid)
+    history = store.get(rid, "recovery/gate-history/2")
+    assert store.get(rid, history["pending"]["permit"])["actor"] == "human"
+    assert store.run(rid)["data"]["replans"] == 3
+    assert store.get(rid, "rounds/T3") == {"round": 12}
+    assert workflow.agent.calls == [("decision", True)]

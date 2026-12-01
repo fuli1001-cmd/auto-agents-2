@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 from typing import Literal
 
-from .action_authority import STAGE_REENTRY_ACTIONS, route_action, transition_effects
+from .action_authority import STAGE_REENTRY_ACTIONS, reentry_reason, route_action, transition_effects
 from .decisions import DecisionRequest, DecisionResult, decision_request_identity
 from .execution_stages import stage_contract
 from .faults import HumanIntervention, HumanRequirement, StateConflict, route_failure
@@ -203,7 +203,7 @@ class RecoveryPolicy:
     async def authorize(self, rid, failure, active, work, plan, suggested, *, operation,
                         established=False, correction=False, force_decision=False, candidates=None, controller_owned=False,
                         diagnosis_assessment=False, prerequisite_resolved=False, supersede_keys=(), publication=None,
-                        workspace_access=None, design_rejection=None):
+                        workspace_access=None, design_rejection=None, compare_reentry_reason=False):
         """Reserve a concrete action and its audit receipt in one CAS transaction."""
         decision_source = None
         if design_rejection is not None:
@@ -363,6 +363,7 @@ class RecoveryPolicy:
             suggested = choices.get("repair") or choices.get("plan_patch") or next(iter(choices.values()))
             force_decision = True
         transition = suggested.action in STAGE_REENTRY_ACTIONS
+        controller_return = compare_reentry_reason and (transition or suggested.action == "plan_patch")
         rule_key = "recovery/rules/" + digest([failure.origin_id, failure.step,
             sorted(failure.obligations), suggested.action])
         legacy = self.legacy_questions(rid, failure, active) if design_rejection is None else {}
@@ -450,10 +451,23 @@ class RecoveryPolicy:
         guards[binding_key] = bound if bound is not None else binding
         grant = dict(cycle.human_grant)
         slot = "diagnosis" if suggested.action == "diagnose" else "dispatch"
-        human_cycle = (not transition and suggested.action not in {"prototype_recheck", "preview_recheck"} and grant.get("scope_hash") == scope_hash
+        human_cycle = (not (transition or controller_return) and suggested.action not in {"prototype_recheck", "preview_recheck"} and grant.get("scope_hash") == scope_hash
                        and grant.get(slot, 0) > 0)
+        rule = established or correction or not self.store.get(rid, rule_key)
+        repeated_reentry = False
+        if controller_return and not force_decision:
+            pending = failure.evidence["pending"]
+            history_key = f"recovery/gate-history/{pending['generation'] - 1}"
+            history = self.store.get(rid, history_key)
+            previous = (history or {}).get("pending") or {}
+            repeated_reentry = (previous.get("generation") == pending["generation"] - 1
+                and previous.get("granted") is True and previous.get("stage") == pending["stage"]
+                and isinstance(previous.get("reason"), str)
+                and reentry_reason(previous["reason"]) == reentry_reason(pending["reason"]))
+            guards.update({"replanning/pending": pending, history_key: history})
+            rule = not repeated_reentry
         routing = route_action(failure, suggested.action, enabled=cfg.enabled,
-            rule=established or correction or not self.store.get(rid, rule_key),
+            rule=rule, repeated_reentry=repeated_reentry,
             granted=human_cycle, answered=bool(answered), controller_owned=controller_owned,
             force_decision=force_decision,
             published=bool((self.store.get(rid, "delivery/journal") or {}).get("publication_started")),
@@ -580,8 +594,9 @@ class RecoveryPolicy:
         if manual:
             if not legacy_answer:
                 requirement = routing.human_requirement or HumanRequirement(
-                    kind="authorization" if not cfg.enabled else "decision_unavailable",
-                    reason=result.reason, action=f"决定是否执行 {suggested.action}，范围仅限下列已核对的任务与路径。",
+                    kind="authorization" if repeated_reentry or not cfg.enabled else "decision_unavailable",
+                    reason=("上一轮返回这个阶段后，同一个问题仍然存在。" if repeated_reentry else result.reason),
+                    action=f"决定是否执行 {suggested.action}，范围仅限下列已核对的任务与路径。",
                     resume_condition="取得对应范围的明确授权，且源码、计划及检查依据仍与本请求一致。",
                     evidence_refs=failure.evidence_refs)
                 self.store.checkpoint(rid, "recovery/human-requirement", requirement.model_dump())
@@ -592,7 +607,7 @@ class RecoveryPolicy:
                         validation_error=failure.evidence.get("validation_error"),
                         review=failure.evidence.get("review"), environment_error=failure.evidence.get("environment_error"))
                     + "\n恢复需要人工决定：" + requirement.prompt()
-                    + ("\n原恢复请求：" + suggested.reason if result.reason != suggested.reason else "")
+                    + ("\n原恢复请求：" + suggested.reason if repeated_reentry or result.reason != suggested.reason else "")
                     + "\n允许范围：" + ("; ".join(t.id + ": " + ", ".join(t.allowed_paths) for t in scoped)
                                                or ", ".join(paths) or "控制器声明的当前操作")
                     + "\n先执行：" + suggested.action
@@ -608,7 +623,7 @@ class RecoveryPolicy:
                 interaction["pause_on"] = "n"
                 if not answered_cycle:
                     await self.engine._ask(rid, question_key, prompt, digest([request.model_dump(), prompt]), interaction)
-                grant = {} if transition or suggested.action in {"prototype_recheck", "preview_recheck"} else {"scope_hash": scope_hash, "diagnosis": 2, "dispatch": 1}
+                grant = {} if transition or controller_return or suggested.action in {"prototype_recheck", "preview_recheck"} else {"scope_hash": scope_hash, "diagnosis": 2, "dispatch": 1}
                 if grant:
                     grant[slot] -= 1
             actor = "human"
