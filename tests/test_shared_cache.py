@@ -101,6 +101,41 @@ def test_legacy_projects_do_not_enable_or_create_shared_cache(tmp_path):
     assert config.load().shared_cache.root == ""
 
 
+def test_cli_initializes_new_projects_with_sharing_and_keeps_existing_configuration(tmp_path):
+    from typer.testing import CliRunner
+
+    from auto_agents_2.cli import app
+
+    existing = tmp_path / "existing"
+    ConfigStore(existing).initialize()
+    fresh = tmp_path / "fresh"
+    for project_path, enabled in ((existing, False), (fresh, True)):
+        result = CliRunner().invoke(app, ["init", "--project", str(project_path)])
+        assert result.exit_code == 0, result.output
+        assert ConfigStore(project_path).load().shared_cache.enabled is enabled
+
+
+async def test_design_catalog_uses_one_shared_pinned_index(tmp_path, monkeypatch):
+    from auto_agents_2.design import DesignCatalog
+    from auto_agents_2.resources import ResourceManager
+
+    shared_root = tmp_path / "shared"
+    calls = []
+
+    async def fetch(catalog):
+        calls.append(catalog.cache)
+        return {"source": "git-commit", "sha": "a" * 40, "tree": [{"path": "sample/DESIGN.md"}]}
+
+    monkeypatch.setattr(DesignCatalog, "_git_catalog", fetch)
+    for name in ("first", "second"):
+        config, store, rid = project(tmp_path / name, shared_root)
+        resources = ResourceManager(store, config.load().cleanup)
+        rows = await DesignCatalog.project_candidates(SharedCache(config), resources, None, rid, "sample")
+        assert rows[0]["revision"] == "a" * 40
+        assert not (store.root / "cache/design").exists()
+    assert len(calls) == 1 and calls[0].is_relative_to(tmp_path / "first/.aa2/tmp")
+
+
 @pytest.mark.parametrize("unsafe", ["symlink", "writable_by_others"])
 def test_unsafe_cache_root_is_rejected(tmp_path, unsafe):
     config, _, _ = project(tmp_path / "project", tmp_path / "shared")

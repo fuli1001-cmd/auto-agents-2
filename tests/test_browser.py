@@ -1,10 +1,10 @@
 import base64
-import os
 import struct
 import sys
 from pathlib import Path
 
 import pytest
+from browser_fixtures import browser_cache_path
 
 from auto_agents_2.config import ConfigStore
 from auto_agents_2.design import inspect_application, inspect_prototype, prototype_routes
@@ -17,9 +17,9 @@ from auto_agents_2.sandbox import SandboxRunner
 @pytest.fixture
 def browser_cache(monkeypatch):
     pytest.importorskip("playwright")
-    cache = Path(os.environ.get("AA2_BROWSER_CACHE", Path(__file__).parents[1] / ".cache/browsers"))
-    if not list(cache.glob("chromium-*")):
-        pytest.skip("Install Chromium into AA2_BROWSER_CACHE to run real browser tests")
+    cache = browser_cache_path()
+    if cache is None or not list(cache.glob("chromium-*")):
+        pytest.skip("Prepare a matching browser with aa2 cache-browser")
     monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(cache))
 
 

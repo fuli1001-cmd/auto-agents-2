@@ -8,6 +8,7 @@ import os
 import tempfile
 from pathlib import Path
 
+from browser_fixtures import browser_cache_path
 from manual_frontend import fixture
 from manual_support import finalize
 
@@ -137,7 +138,10 @@ async def smoke(root, framework):
 async def main():
     root = Path(tempfile.mkdtemp(prefix="aa2-delivery-smoke-"))
     print(f"Evidence: {root}", flush=True)
-    cache = os.environ.get("AA2_BROWSER_CACHE", str(Path(__file__).parents[1] / ".cache/browsers"))
+    selected_cache = browser_cache_path()
+    if selected_cache is None:
+        raise RuntimeError("Prepare a matching browser with aa2 cache-browser")
+    cache = str(selected_cache)
     # WorkflowEngine resets browser_environment, so copy only its browser lookup binding per fixture.
     from auto_agents_2 import engine
     engine.browser_environment = lambda _: os.environ.update(PLAYWRIGHT_BROWSERS_PATH=cache)

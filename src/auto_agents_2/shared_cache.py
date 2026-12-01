@@ -103,11 +103,11 @@ def remove_object(path, root):
 
 
 class SharedCache:
-    def __init__(self, config):
+    def __init__(self, config=None):
         self.config = config
-        settings = config.load().shared_cache
-        self.enabled = settings.enabled
-        self.root = Path(settings.root).expanduser() if settings.root else Path.home() / ".cache/auto-agents-2/v1"
+        settings = config.load().shared_cache if config is not None else None
+        self.enabled = settings is not None and settings.enabled
+        self.root = Path(settings.root).expanduser() if settings and settings.root else Path.home() / ".cache/auto-agents-2/v1"
         if self.enabled and (not self.root.is_absolute() or self.root == Path.home() or self.root == Path("/")
                 or self.root.is_relative_to(config.project) or config.project.is_relative_to(self.root)):
             raise PolicyViolation("Shared cache requires a dedicated absolute directory outside the project")
@@ -121,7 +121,8 @@ class SharedCache:
             raise PolicyViolation("Shared cache requires explicit configuration")
         root = self.root if owned_root is None else Path(owned_root)
         if (not root.is_absolute() or root in {Path.home(), Path("/")}
-                or root.is_relative_to(self.config.project) or self.config.project.is_relative_to(root)):
+                or (self.config is not None and
+                    (root.is_relative_to(self.config.project) or self.config.project.is_relative_to(root)))):
             raise PolicyViolation("Shared cache requires a dedicated absolute directory outside the project")
         root = local_directory(root, private=True)
         if read_json(root / "cache.json") != self._ownership_marker():
@@ -144,7 +145,7 @@ class SharedCache:
                 if any(p.name != ".initialization.lock" for p in self.root.iterdir()):
                     raise PolicyViolation("Refusing to adopt a nonempty unmanaged shared cache directory")
                 write_json(marker, expected)
-            for name in ("downloads", "objects", "index", "references", "locks", "staging"):
+            for name in ("downloads", "objects", "index", "references", "locks", "staging", "catalogs"):
                 local_directory(self.root / name, create=True)
 
     def download_path(self, kind):

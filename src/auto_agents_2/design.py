@@ -11,13 +11,14 @@ import stat
 import sys
 import tempfile
 import threading
+from contextlib import AsyncExitStack
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
 from .cleanup import finalize_async
-from .errors import AA2Error, PrototypeBrowserError
+from .errors import AA2Error, PrototypeBrowserError, PrototypeBrowserStartupError
 from .evidence import NODE_RUNTIME_CACHES
 from .models import validate_browser_actions
 from .network import OWNERSHIP_FAILURE, PreviewProxy, preview_owner
@@ -27,7 +28,7 @@ from .prototype_contract import PROTOTYPE_VIEWPORTS
 from .prototype_downloads import DownloadBudget, PassiveDownloads
 from .safe_files import directory_fd, regular_file
 from .sandbox import SandboxRunner
-from .util import atomic_write, digest, scrub_text
+from .util import async_file_lock, atomic_write, digest, identifier, scrub_text
 
 PROTOTYPE_BROWSER_VERSION = 13
 BROWSER_RUNTIME = {}
@@ -45,12 +46,44 @@ class DesignCatalog:
         if data.get("source") != "git-commit":
             data = await self._git_catalog()
             atomic_write(index, json.dumps(data))
+        return self._candidates(data, requirement_text)
+
+    @classmethod
+    async def project_candidates(cls, shared, resources, sandbox, rid, requirement_text):
+        if not shared.enabled:
+            path = resources.store.root / "cache/design"
+            resources.register(path, "cache", rid)
+            return await cls(path, sandbox).candidates(requirement_text)
+        from .shared_cache import read_json
+
+        shared.initialize()
+        target = shared.root / "catalogs/awesome-design-md"
+        async with async_file_lock(shared.root / "locks/design-catalog.lock"):
+            if target.exists():
+                data = read_json(target / "index.json")
+            else:
+                with resources.temporary("design-catalog") as scratch:
+                    data = await cls(scratch, sandbox)._git_catalog()
+                    candidates = cls._candidates(data, requirement_text)
+                    atomic_write(scratch / "index.json", json.dumps(data))
+                    stage = shared.root / "staging" / identifier("design-catalog")
+                    shutil.copytree(scratch, stage)
+                    stage.rename(target)
+                    return candidates
+        return cls._candidates(data, requirement_text)
+
+    @staticmethod
+    def _candidates(data, requirement_text):
+        import re
+
+        sha = data.get("sha", "")
+        if data.get("source") != "git-commit" or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise AA2Error("Design catalog lacks a pinned Git commit")
         paths = [n["path"] for n in data.get("tree", []) if n["path"].endswith("DESIGN.md")]
         if not paths:
             raise AA2Error("Design catalog contains no DESIGN.md files")
         words = requirement_text.lower().split()
         paths.sort(key=lambda p: (-sum(w in p.lower() for w in words if len(w) > 2), p))
-        sha = data["sha"]
         return [{"path": p, "url": f"https://raw.githubusercontent.com/VoltAgent/awesome-design-md/{sha}/{quote(p)}",
                  "revision": sha} for p in paths]
 
@@ -422,7 +455,7 @@ async def inspect_prototype(directory: Path, output: Path, actions=()) -> list[d
     try:
         from playwright.async_api import async_playwright
     except ImportError as exc:
-        raise AA2Error("Install aa2[browser] in the aa2 environment for prototype verification") from exc
+        raise PrototypeBrowserStartupError("Install aa2[browser] in the aa2 environment for prototype verification", []) from exc
     try:
         routes = prototype_routes(directory, actions)
     except (AA2Error, ValueError) as exc:
@@ -436,11 +469,12 @@ async def inspect_prototype(directory: Path, output: Path, actions=()) -> list[d
     source_tree = tree_hash(directory)
     budget = DownloadBudget()
     with PreviewServer(directory) as server, tempfile.TemporaryDirectory(prefix="aa2-prototype-download-") as spool:
-        async with async_playwright() as playwright:
+        async with AsyncExitStack() as stack:
             try:
+                playwright = await stack.enter_async_context(async_playwright())
                 browser = await playwright.chromium.launch(downloads_path=spool)
             except Exception as exc:
-                raise PrototypeBrowserError("Prototype browser startup failed: " + scrub_text(str(exc)), []) from exc
+                raise PrototypeBrowserStartupError("Prototype browser startup failed: " + scrub_text(str(exc)), []) from exc
             try:
                 for route, resolved in routes:
                     for width, height in PROTOTYPE_VIEWPORTS:

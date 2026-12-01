@@ -48,6 +48,46 @@ def explicit(url):
     return {"HTTP_PROXY": url, "HTTPS_PROXY": url, "NO_PROXY": "" if url else "*"}
 
 
+@pytest.mark.parametrize(("old_registry", "shell_path"), [
+    (True, "chrome-linux/headless_shell"),
+    (False, "chrome-headless-shell-linux64/chrome-headless-shell"),
+])
+def test_local_cache_requires_the_selected_drivers_complete_headless_install(tmp_path, monkeypatch,
+                                                                           old_registry, shell_path):
+    from auto_agents_2.browser_cache import local_chromium_ready
+
+    cache, package = tmp_path / "browsers", tmp_path / "driver"
+    package.mkdir()
+    browsers = [
+        {"name": "chromium", "revision": "123"},
+        {"name": "ffmpeg", "revision": "125", "revisionOverrides": {"mac12": "122"}},
+    ]
+    shell_revision = "123" if old_registry else "124"
+    if not old_registry:
+        browsers.append({"name": "chromium-headless-shell", "revision": shell_revision})
+    write_json(package / "browsers.json", {"browsers": browsers})
+    monkeypatch.delenv("PLAYWRIGHT_HOST_PLATFORM_OVERRIDE", raising=False)
+    monkeypatch.setattr("auto_agents_2.browser_cache.controller_driver", lambda: (None, package, None))
+
+    def component(name, path, *, complete=True):
+        directory = cache / name
+        binary = directory / path
+        binary.parent.mkdir(parents=True)
+        binary.touch(mode=0o755)
+        if complete:
+            (directory / "INSTALLATION_COMPLETE").touch()
+
+    component("chromium-123", "chrome-linux/chrome")
+    component("ffmpeg-125", "ffmpeg-linux")
+    component("chromium_headless_shell-122", shell_path)
+    assert not local_chromium_ready(cache)
+    shell = f"chromium_headless_shell-{shell_revision}"
+    component(shell, shell_path, complete=False)
+    assert not local_chromium_ready(cache)
+    (cache / shell / "INSTALLATION_COMPLETE").touch()
+    assert local_chromium_ready(cache)
+
+
 def test_chromium_switch_is_strict_independent_and_not_a_model_input(tmp_path):
     config = default_config()
     body = config.model_dump()
@@ -94,6 +134,9 @@ async def test_local_controller_browser_uses_only_its_own_switch(tmp_path, monke
     config_bytes = manager.config.path.read_bytes()
     cache, scratch = tmp_path / "browsers", tmp_path / "scratch"
     calls = []
+    ready = []
+    monkeypatch.setattr("auto_agents_2.browser_cache.local_chromium_ready",
+                        lambda root: root == cache and ready == [True])
 
     async def command(argv, cwd, env, writes, **options):
         calls.append(argv)
@@ -105,9 +148,7 @@ async def test_local_controller_browser_uses_only_its_own_switch(tmp_path, monke
         assert routes(env) == (explicit(url) if enabled else AMBIENT)
         assert env["PLAYWRIGHT_BROWSERS_PATH"] == str(cache)
         assert env["TMPDIR"] == str(scratch)
-        binary = cache / "chromium-123/chrome-linux/chrome"
-        binary.parent.mkdir(parents=True)
-        binary.touch()
+        ready.append(True)
 
     monkeypatch.setattr(manager, "_command", command)
     await manager.install_browser(work, cache, scratch)

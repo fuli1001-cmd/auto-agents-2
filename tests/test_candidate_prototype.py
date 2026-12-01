@@ -10,6 +10,7 @@ from test_recovery_policy import ready
 from auto_agents_2.candidate_workspace import CandidateRef, current_execution
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import BrowserAction, DocumentMetadata, IntakeResult
+from auto_agents_2.util import digest
 from auto_agents_2.workspace import git
 
 
@@ -104,6 +105,82 @@ async def test_author_browser_review_consent_use_same_candidate_then_git(tmp_pat
     assert (work / "design/prototypes/index.html").read_bytes() == (source / "design/prototypes/index.html").read_bytes()
     ref = CandidateRef.model_validate(pending["candidate"])
     assert engine.authoring.candidates.record(ref)["status"] == "INTEGRATED"
+
+
+async def test_browser_preparation_pause_resumes_same_sealed_candidate(tmp_path, monkeypatch):
+    case = setup(tmp_path, monkeypatch)
+    engine, rid, _, _, author, seen = case
+    ensure = engine._ensure_browser
+
+    async def interrupted(*args):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(engine, "_ensure_browser", interrupted)
+    with pytest.raises(asyncio.CancelledError):
+        await run(case)
+    pending = engine.store.get(rid, "prototype/pending")
+    assert "browser_started" not in pending
+
+    monkeypatch.setattr(engine, "_ensure_browser", ensure)
+    await run(case)
+    assert engine.store.get(rid, "prototype/pending")["candidate"] == pending["candidate"]
+    assert [stage for stage, _, _ in author.calls] == ["prototype", "review"]
+    assert len(seen["human"]) == 1
+
+
+@pytest.mark.parametrize("historical", [False, True])
+async def test_browser_startup_failure_reobserves_the_same_candidate(tmp_path, monkeypatch, historical):
+    from auto_agents_2 import engine as engine_module
+    from auto_agents_2.engine import Replan
+    from auto_agents_2.errors import PrototypeBrowserError, PrototypeBrowserStartupError
+    from auto_agents_2.faults import HumanIntervention
+
+    case = setup(tmp_path, monkeypatch)
+    engine, rid, _, _, author, seen = case
+    render = engine_module.inspect_prototype
+    answer = engine.question_handler
+    missing = engine.store.root / "cache/browsers/chromium_headless_shell-123/chrome-linux/headless_shell"
+    message = f"Prototype browser startup failed: BrowserType.launch: Executable doesn't exist at {missing}\nFixture"
+    failure = PrototypeBrowserError if historical else PrototypeBrowserStartupError
+
+    async def no_browser(*args):
+        raise failure(message, [])
+
+    monkeypatch.setattr("auto_agents_2.engine.inspect_prototype", no_browser)
+    with pytest.raises(Replan if historical else HumanIntervention) as interrupted:
+        await run(case)
+    pending = engine.store.get(rid, "prototype/pending")
+    old_ref = engine.store.get(rid, "prototype_browser_report")
+    assert engine.artifacts.json(old_ref)["error"] == message
+    assert not seen["browser"] and not seen["human"]
+    if historical:
+        engine._controller_replan(rid, interrupted.value)
+        replan = engine.store.get(rid, "replanning/pending")
+        async def wrong_recovery(*args, **kwargs):
+            pytest.fail("A missing shell must not authorize a stage rollback")
+        monkeypatch.setattr(engine, "_grant_replan", wrong_recovery)
+    else:
+        assert engine.store.get(rid, "replanning/pending") is None
+        assert engine.store.get(rid, "environment/prerequisite-wait")
+        async def confirm_retry(question):
+            assert question["key"].startswith("prerequisite/")
+            return "y"
+        engine.question_handler = confirm_retry
+        await engine._resume_environment_waits(rid)
+        engine.question_handler = answer
+
+    monkeypatch.setattr("auto_agents_2.engine.inspect_prototype", render)
+    if historical:
+        await engine._resume_replan(rid)
+        retained = engine.store.get(rid, "recovery/prototype-browser-startup/" + digest(old_ref))
+        assert retained["replan"] == replan and retained["previous_report"] == old_ref
+        assert engine.store.get(rid, "replanning/pending") is None
+        assert not engine.store.run(rid)["data"].get("replans")
+    await run(case)
+    assert engine.store.get(rid, "prototype/pending")["candidate"] == pending["candidate"]
+    assert engine.artifacts.json(old_ref)["error"] == message
+    assert [stage for stage, _, _ in author.calls] == ["prototype", "review"]
+    assert len(seen["browser"]) == len(seen["human"]) == 1
 
 
 @pytest.mark.parametrize("boundary", ["acceptance", "handoff", "publication"])

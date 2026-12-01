@@ -9,6 +9,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from browser_fixtures import browser_cache_path
 from manual_support import finalize
 
 from auto_agents_2.config import ConfigStore
@@ -81,7 +82,10 @@ async def main():
     root = store.root
     runner = SandboxRunner(root)
     manager = EnvironmentManager(config, runner)
-    cache = os.environ.get("AA2_BROWSER_CACHE", str(Path(__file__).parents[1] / ".cache/browsers"))
+    selected_cache = browser_cache_path()
+    if selected_cache is None:
+        raise RuntimeError("Prepare a matching browser with aa2 cache-browser")
+    cache = str(selected_cache)
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = cache
     results = {}
     try:

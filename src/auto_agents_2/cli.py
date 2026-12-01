@@ -76,7 +76,7 @@ def init(project: Project = Path("."), from_config: Annotated[Path | None, typer
             try:
                 imported = json.loads(from_config.expanduser().read_text())
                 with file_lock(config.path.with_suffix(".lock")):
-                    selected = config.load() if config.path.exists() else default_config()
+                    selected = config.load() if config.path.exists() else default_config(shared_cache=True)
                     selected.require_current_provider_settings()
                     if imported.get("isolated_provider_login") is True:
                         raise AA2Error("The import uses retired isolated_provider_login=true; migrate it explicitly")
@@ -91,12 +91,37 @@ def init(project: Project = Path("."), from_config: Annotated[Path | None, typer
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 raise AA2Error("Cannot read, validate or persist imported provider configuration") from exc
         else:
-            config.initialize()
+            config.initialize(shared_cache=True)
         Store(project)
         WorkspaceManager(project).initialize()
         console.print(f"配置已创建：{config.path}")
         console.print("请检查 providers/profile_map，然后运行 aa2 doctor。")
     except AA2Error as exc:
+        fail(exc)
+
+
+@app.command("cache-browser")
+def cache_browser(project: Project = Path("."),
+                  import_from: Annotated[Path | None, typer.Option("--import-from")] = None):
+    """准备与当前 AA2 驱动匹配的共享浏览器，可导入明确指定的完整旧缓存。"""
+    from .browser_cache import BrowserCache
+    from .environment import EnvironmentManager
+    from .ordinary_managed_launch import controller_lock
+
+    async def prepare(config):
+        manager = EnvironmentManager(config, SandboxRunner(config.path.parent, config.load().sandbox_binary))
+        with controller_lock(manager.root):
+            if not manager.shared.enabled:
+                raise AA2Error("请先为项目启用 shared_cache")
+            with manager.resources.temporary("controller-browser-cache") as work:
+                cache = BrowserCache(manager)
+                record = (await cache.import_controller(work, import_from.expanduser().absolute())
+                          if import_from is not None else await cache.prototype(work))
+                return record["path"]
+
+    try:
+        console.print(Text(asyncio.run(prepare(configuration(project.resolve())))))
+    except (AA2Error, OSError, ValueError) as exc:
         fail(exc)
 
 

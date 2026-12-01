@@ -1,6 +1,10 @@
 """Refresh automatic prototype evidence without regenerating an approved design."""
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
+from .approvals import prototype_identity
 from .faults import StateConflict
 from .issues import IssueLedger
 from .models import ReviewResult, parse_document
@@ -8,6 +12,66 @@ from .prototype_review import PrototypeReview, review_valid
 from .recovery import FailureRecord
 from .util import digest
 from .workspace import tree_hash
+
+
+async def recover_missing_headless_shell(engine, rid, replan, integration):
+    """Reobserve the sealed candidate behind an obsolete missing-shell replan."""
+    from .candidate_prototype import KEY, CandidatePrototype
+    from .candidate_workspace import CandidateRef, execution_scope
+
+    store = engine.store
+    if (replan.get("stage") != "prototype" or not replan.get("controller_owned")
+            or replan.get("granted") or replan.get("permit") or replan.get("correction_request")
+            or replan.get("supersede_keys") or store.get(rid, "plan") is not None):
+        return False
+    first_line = replan["reason"].split("\n", 1)[0]
+    cache = store.root / "cache/browsers"
+    if not re.fullmatch(re.escape(f"Prototype browser startup failed: BrowserType.launch: Executable doesn't exist at {cache}/")
+                        + r"chromium_headless_shell-[0-9]+/(?:chrome-linux/headless_shell|"
+                          r"chrome-headless-shell-linux(?:64|-arm64)/chrome-headless-shell)", first_line):
+        return False
+    pending = store.get(rid, KEY, {})
+    if (not pending.get("report") or not pending.get("browser_started") or pending.get("phase") != "sealed"
+            or pending.get("review") or pending.get("integrated")):
+        raise StateConflict("Missing headless shell replan lost its original unreviewed candidate")
+    candidate = CandidatePrototype(engine)
+    ref = CandidateRef.model_validate(pending["candidate"])
+    document = parse_document(pending["document"])
+    old = engine.artifacts.json(pending["report"])
+    if (old.get("error") != replan["reason"] or old.get("results") != []
+            or pending.get("visuals") != [] or old.get("version") != pending.get("browser_version")
+            or not candidate.browser_report_matches(old, pending, ref, document)):
+        raise StateConflict("Missing headless shell replan lost its exact failed browser report")
+    candidate.require_inputs(rid, integration, pending)
+    binding = candidate.candidates.execution_binding(ref, [])
+    work = Path(ref.source)
+    if binding.model_dump() != pending["browser_started"] or engine._prototype_hash(work) != pending["fingerprint"]:
+        raise StateConflict("Missing headless shell recheck lost its sealed source or execution binding")
+    questions = store.decision_questions(rid, [f"replan-stalled/{replan['evaluation']}"])
+    report_ref = store.get(rid, "prototype_browser_report")
+    report = engine.artifacts.json(report_ref) if report_ref and report_ref != pending["report"] else {}
+    if (not candidate.browser_report_matches(report, pending, ref, document)
+            or report.get("version") != engine.browser_check_version() or report.get("failure_kind") == "browser_startup"):
+        with execution_scope(binding, candidate.candidates):
+            report = await engine._prototype_browser_report(rid, work, document)
+        report_ref = store.get(rid, "prototype_browser_report")
+    candidate.require_inputs(rid, integration, pending)
+    version = engine.browser_check_version()
+    if not candidate.browser_report_matches(report, pending, ref, document) or report.get("version") != version:
+        raise StateConflict("Headless shell recheck did not produce an exact candidate browser report")
+    actions = document.model_dump()["browser_actions"]
+    if not report["error"] and not engine.approvals.browser_report_current(
+            report, prototype_identity(work, actions), actions, version,
+            expected_routes=engine.approvals.routes(work, actions)):
+        raise StateConflict("Headless shell recheck produced incomplete browser evidence")
+    updated = {**pending, "report": report_ref, "visuals": report["results"], "browser_version": report["version"]}
+    store.recover_task_replan(rid, replan, KEY, pending, updated,
+        "recovery/prototype-browser-startup/" + digest(pending["report"]),
+        {"replan": replan, "previous_report": pending["report"], "current_report": report_ref,
+         "outcome": "failed" if report["error"] else "verified"},
+        "prototype.browser_reobserved", guards={"plan": None, "prototype_browser_report": report_ref},
+        authority_sources=pending["authority_sources"], questions=questions)
+    return True
 
 
 async def recheck_prototype(engine, rid, work, permit_key, failure):

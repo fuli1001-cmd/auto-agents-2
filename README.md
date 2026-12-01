@@ -7,13 +7,13 @@
 支持 Linux / WSL2、Python 3.11+、Git 和 Conda。使用独立环境，避免系统 Python、Conda base 和全局 npm 安装。
 
 ```bash
-CONDA_PKGS_DIRS="$PWD/.cache/conda/pkgs" conda env create --prefix ./.conda-env --file environment.yml
+conda env create --prefix ./.conda-env --file environment.yml
 conda activate ./.conda-env
-python -m pip install --cache-dir ./.cache/pip -r requirements-dev.lock
-python -m pip install --no-deps --no-build-isolation --cache-dir ./.cache/pip -e .
+python -m pip install --no-cache-dir -r requirements-dev.lock
+python -m pip install --no-deps --no-build-isolation --no-cache-dir -e .
 ```
 
-也可在已有 `autoagents` 环境安装。首次安装浏览器时，将 `PLAYWRIGHT_BROWSERS_PATH` 指向目标项目内的浏览器缓存目录；不要使用安装系统包的 `--with-deps`。
+也可在已有 `autoagents` 环境安装。AA2 初始化后的浏览器与依赖下载缓存由共享目录管理。
 
 ## 使用
 
@@ -239,13 +239,15 @@ Chromium 开关只作用于实际安装命令。已验证的共享缓存命中�
 
 顶层 `chromium_download_timeout_seconds` 为 AA2 实际安装 Chromium 的整个命令设置时限，接受 60–3600 秒的整数，默认 900 秒，独立于代理开关。混装命令里的 Chromium 和其他浏览器共用一个总时限，包括按代理路由分进程的情况。只安装 Firefox、WebKit 或两者时，命令时限为 900 秒。Playwright 单独管理下载连接的空闲超时。
 
-新旧项目默认保持项目内缓存。在新项目的 `.aa2/config.json` 显式启用：
+新建项目默认使用共享缓存。已有项目保留已保存的缓存配置。启用时在项目的 `.aa2/config.json` 设置：
 
 ```json
 "shared_cache": {"enabled": true, "root": ""}
 ```
 
-空 `root` 使用本用户的 `~/.cache/auto-agents-2/v1`。自定义根必须是项目之外的专属绝对目录，不能是项目的祖先，不能经过符号链接；根权限为 `0700`。aa2 不收编非空未登记目录、不搬移旧浏览器，也不自动升级依赖。
+空 `root` 使用本用户的 `~/.cache/auto-agents-2/v1`。自定义根必须是项目之外的专属绝对目录，不能是项目的祖先，不能经过符号链接；根权限为 `0700`。共享范围也包括固定 Git 版本的设计目录缓存。
+
+已有项目应在暂停边界启用。用 `aa2 cache-browser --project ./demo --import-from /path/to/complete/browser-cache` 导入明确指定的完整旧缓存。导入核对当前驱动的安装清单及实际浏览器启动，随后发布经完整性校验的只读对象。验证新入口后再清理旧副本。
 
 共享内容为 npm/pip/Conda 下载缓存和经完整清单校验的不可变 Playwright 浏览器。匹配实际驱动、浏览器清单、平台及下载来源配置身份才命中；不同驱动可能需要不同构建。项目 Conda 前缀和 node_modules 仍独立，Conda 使用复制安装。Node 只把专用 `.local-browsers` 入口链接到只读制品；检查沙箱只能读取本项目登记对象，不能写对象或读取其它缓存元数据。安装器只取得相应下载区写权限。
 
@@ -303,10 +305,10 @@ conda run --no-capture-output -p ./.conda-env python -m ruff check src tests
 
 `aa2 doctor --live` 会调用真实 provider，产生实际用量；普通 doctor 只检查配置与沙箱。自动测试使用可控 provider 和真实 Git / 子进程，避免依赖模型输出偶然性。
 
-运行真实浏览器测试前，可将 Chromium 安装到本项目目录：
+真实浏览器测试默认从用户级共享缓存读取与当前驱动匹配的 Chromium。若缓存未就绪，可通过已初始化项目准备：
 
 ```bash
-PLAYWRIGHT_BROWSERS_PATH="$PWD/.cache/browsers" python -m playwright install chromium
+aa2 cache-browser --project ./demo
 python -m pytest -q
 ```
 

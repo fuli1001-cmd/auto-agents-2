@@ -45,6 +45,7 @@ from .errors import (
     PostCommitError,
     ProtectedChange,
     PrototypeBrowserError,
+    PrototypeBrowserStartupError,
     ProviderError,
     RecoveryPathExhausted,
     RetryableInfrastructureError,
@@ -492,7 +493,9 @@ class WorkflowEngine:
             boundary = HumanIntervention(requirement, reason_code=pending["reason_code"], phase=pending["phase"])
             valid = (pending["version"] == 1 and pending["identity"] ==
                      digest([boundary.reason_code, boundary.phase, requirement.model_dump()]) and
-                     requirement.evidence.get("authority") == "external_command_observation")
+                     (requirement.evidence.get("authority") == "external_command_observation"
+                      or boundary.reason_code == "prototype_browser_startup_failed"
+                      and requirement.evidence.get("authority") == "controller_browser_startup"))
         except (KeyError, TypeError, ValueError):
             valid = False
         if not valid:
@@ -553,14 +556,17 @@ class WorkflowEngine:
         # A recorded external failure must await its original answer before a
         # restart runs the installer again and manufactures a second observation.
         # Legacy unrelated prerequisite behavior is deliberately unchanged.
-        observed_environment = error.requirement.evidence.get("authority") == "external_command_observation"
+        command_failure = error.requirement.evidence.get("authority") == "external_command_observation"
+        observed_environment = command_failure or (error.reason_code == "prototype_browser_startup_failed"
+            and error.requirement.evidence.get("authority") == "controller_browser_startup")
         wait_key = "environment/prerequisite-wait"
         if observed_environment:
             pending = {"version": 1, "identity": identity, "reason_code": error.reason_code,
                        "phase": error.phase, "requirement": requirement}
-            from .resolution_diagnosis import admit
-            if admit(self, rid, pending):
-                return
+            if command_failure:
+                from .resolution_diagnosis import admit
+                if admit(self, rid, pending):
+                    return
             previous = self.store.get(rid, wait_key)
             if previous and previous != pending:
                 raise StateConflict("Another environment observation is awaiting its original answer")
@@ -582,7 +588,7 @@ class WorkflowEngine:
                 prompt = self.store.question(prior["id"])["prompt"]
         preparation_question = None
         answer_receipt = {}
-        if observed_environment:
+        if command_failure:
             from .candidate_environment_prerequisite import bind_question
             preparation_question = bind_question(self, rid, pending, question_key, prompt, interaction)
         if preparation_question is None:
@@ -825,11 +831,15 @@ class WorkflowEngine:
 
     async def _resume_replan(self, rid):
         from .design_rejection import CorrectedDesignRejection, DesignRejection
+        from .prototype_recheck import recover_missing_headless_shell
 
-        pending = await self._grant_replan(rid, self.store.get(rid, "replanning/pending"))
+        pending = self.store.get(rid, "replanning/pending")
         work = self.store.root / "worktrees" / rid / "integration"
         if not work.is_dir():
             work = self.project
+        if await recover_missing_headless_shell(self, rid, pending, work):
+            return
+        pending = await self._grant_replan(rid, pending)
         pending = prepare_reentry(self.store, rid, pending, work)
         corrected = CorrectedDesignRejection.load(self, rid, pending)
         if corrected is not None:
@@ -1895,17 +1905,21 @@ class WorkflowEngine:
                     return DocumentResult.model_validate(data)
         return None
 
-    async def _prototype_browser_report(self, rid, work, document):
+    async def _prototype_browser_report(self, rid, work, document, *, before_observation=None):
         await self._ensure_browser(rid, work)
+        if before_observation:
+            before_observation()
         fingerprint = self._prototype_hash(work)
         browser_identity = self.browser_check_version()
         results, error = [], ""
+        startup_failed = False
         output = self.store.root / "visuals" / rid / "prototype" / identifier("check")
         try:
             with observe_activity(self.store, rid, "原型浏览器检查"):
                 results = await inspect_prototype(work / "design/prototypes", output, document.browser_actions)
         except PrototypeBrowserError as exc:
             results, error = exc.results, str(exc)
+            startup_failed = isinstance(exc, PrototypeBrowserStartupError)
         if self._prototype_hash(work) != fingerprint or self.browser_check_version() != browser_identity:
             raise StateConflict("原型或浏览器环境在检查期间被修改，需要重新检查")
         from .prototype_downloads import archive_downloads
@@ -1916,6 +1930,8 @@ class WorkflowEngine:
         report = {"version": self.browser_check_version(), "source_hash": fingerprint,
                   "actions_hash": digest([a.model_dump() for a in document.browser_actions]),
                   "results": results, "error": error}
+        if startup_failed:
+            report["failure_kind"] = "browser_startup"
         from .candidate_workspace import current_execution
         execution = current_execution()
         if execution is not None and Path(execution.candidate.source) == work:
@@ -1924,6 +1940,19 @@ class WorkflowEngine:
         artifact = self.artifacts.put(report, "prototype-browser")
         self.store.event(rid, "artifact.created", {"stage": "prototype", "operation": "prototype-browser", "artifact": artifact})
         # Keep the report across prototype replans, so the next proposal gets actual failures.
+        if startup_failed:
+            boundary = HumanIntervention(HumanRequirement(kind="external_input",
+                reason="原型检查未能启动 Chromium。",
+                action="核对本项目浏览器缓存、控制器依赖及保留的启动错误。",
+                resume_condition="处理实际启动前提后，重新检查同一份原型。",
+                evidence_refs=["prototype_browser_report"],
+                evidence={"authority": "controller_browser_startup", "report": artifact}),
+                reason_code="prototype_browser_startup_failed", phase="prototype")
+            requirement = boundary.requirement.model_dump()
+            self.store.checkpoints(rid, {"prototype_browser_report": artifact, "environment/prerequisite-wait": {
+                "version": 1, "reason_code": boundary.reason_code, "phase": boundary.phase, "requirement": requirement,
+                "identity": digest([boundary.reason_code, boundary.phase, requirement])}})
+            raise boundary
         self.store.checkpoint(rid, "prototype_browser_report", artifact)
         self._replan_evidence(rid, "prototype-browser", browser_criteria(document.browser_actions, results),
                               source_hash=fingerprint)
@@ -2117,10 +2146,9 @@ class WorkflowEngine:
             if (work / "DESIGN.md").is_file():
                 context["design_baseline"] = (work / "DESIGN.md").read_text()
             else:
-                self.resources.register(self.store.root / "cache/design", "cache", rid)
                 with observe_activity(self.store, rid, "准备原型设计参考"):
                     context["design_candidates"] = (frozen_design_candidates if frozen_design_candidates is not None else
-                        await DesignCatalog(self.store.root / "cache/design", self.sandbox).candidates(original))
+                        await DesignCatalog.project_candidates(self.environments.shared, self.resources, self.sandbox, rid, original))
             if document is None:
                 # A new candidate has complete current inputs; do not accumulate
                 # prior rounds in the native session. Saved invocation/pending
@@ -5409,9 +5437,10 @@ class WorkflowEngine:
         return f"{PROTOTYPE_BROWSER_VERSION}:" + digest(BrowserCache(self.environments).current_identity())
 
     async def _ensure_browser(self, rid, workspace):
+        from .browser_cache import BrowserCache, local_chromium_ready
+
         shared = self.environments.shared.enabled
         if shared:
-            from .browser_cache import BrowserCache
             record = BrowserCache(self.environments).prototype_ready()
             if record:
                 browser_environment(Path(record["path"]), BrowserCache(self.environments).current_identity())
@@ -5421,7 +5450,7 @@ class WorkflowEngine:
             cache.mkdir(parents=True, exist_ok=True)
             self.resources.register(cache, "cache", rid)
         key = "infrastructure/browser/" + digest([str(workspace), tree_hash(workspace)])
-        while shared or not any(cache.glob("chromium-*/chrome-linux*/chrome")):
+        while shared or not local_chromium_ready(cache):
             previous = self.store.get(rid, key, {"attempts": 0})
             attempt = previous["attempts"] + 1
             permit = None

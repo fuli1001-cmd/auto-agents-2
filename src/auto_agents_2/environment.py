@@ -313,6 +313,7 @@ class EnvironmentManager:
 
     async def install_browser(self, workspace, cache, scratch):
         """One project-local install. The recovery controller decides subsequent attempts."""
+        from .browser_cache import local_chromium_ready
         from .candidate_workspace import require_execution_access
         require_execution_access(workspace, self.root)
         env = {**os.environ, "PLAYWRIGHT_BROWSERS_PATH": str(cache), "TMPDIR": str(scratch)}
@@ -328,10 +329,10 @@ class EnvironmentManager:
                 # Preserve this caller's existing bounded installer-retry policy;
                 # the shared observation itself grants no such authority.
                 raise RetryableInfrastructureError(str(exc), evidence=exc.evidence) from exc
-            if not any(cache.glob("chromium-*/chrome-linux*/chrome")):
+            if not local_chromium_ready(cache):
                 secrets = [*proxy_secrets, *(v for k, v in env.items() if SECRET.search(k)),
                            *sensitive_values(workspace, config.sensitive_paths)]
-                raise RetryableInfrastructureError("Browser installation produced no usable executable",
+                raise RetryableInfrastructureError("Browser installation is missing complete controller Chromium components",
                     evidence=command_failure(argv, workspace, outcome="postcondition_failed", exit_code=0,
                         capture_status="complete", logs=operation.logs[start:], secrets=secrets))
 

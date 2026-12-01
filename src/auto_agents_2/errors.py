@@ -391,6 +391,10 @@ class PrototypeBrowserError(AA2Error):
         self.results = results
 
 
+class PrototypeBrowserStartupError(PrototypeBrowserError):
+    """The controller failed to start Chromium before observing any page."""
+
+
 class BusyProject(AA2Error):
     code = "PROJECT_BUSY"
 

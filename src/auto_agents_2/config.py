@@ -245,12 +245,12 @@ class Config(Record):
         return url
 
 
-def default_config() -> Config:
+def default_config(*, shared_cache: bool = False) -> Config:
     native = Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser()
     mapping = {}
     for level, effort in (("balanced", "medium"), ("deep", "high"), ("max", "max")):
         mapping[level] = level if (native / f"{level}.config.toml").is_file() else Profile(effort=effort)
-    return Config(providers={
+    return Config(shared_cache=SharedCacheConfig(enabled=shared_cache), providers={
         "codex": ProviderConfig(kind="codex", binary="codex", environment={
             "CODEX_HOME": str(native), "CODEX_API_KEY": None, "OPENAI_API_KEY": None,
         }, profile_map=mapping),
@@ -268,10 +268,10 @@ class ConfigStore:
         if self.path.parent.is_symlink():
             raise ConfigurationError("Project configuration must use a local .aa2 directory")
 
-    def initialize(self) -> Config:
+    def initialize(self, *, shared_cache: bool = False) -> Config:
         with file_lock(self.path.with_suffix(".lock")):
             if not self.path.exists():
-                write_json(self.path, default_config().model_dump(mode="json"))
+                write_json(self.path, default_config(shared_cache=shared_cache).model_dump(mode="json"))
         return self.load()
 
     def load(self) -> Config:

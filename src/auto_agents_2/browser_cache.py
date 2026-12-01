@@ -32,6 +32,45 @@ def controller_driver():
     return node, package, package / "cli.js"
 
 
+def local_chromium_ready(cache):
+    """Check the components of the selected controller driver on Linux/WSL."""
+    _, package, _ = controller_driver()
+    components = {
+        "chromium": ("chrome-linux*/chrome",),
+        "chromium-headless-shell": ("chrome-linux/headless_shell", "chrome-headless-shell-linux*/chrome-headless-shell"),
+        "ffmpeg": ("ffmpeg-linux",),
+    }
+    try:
+        rows = read_json(package / "browsers.json")["browsers"]
+        revisions = {row["name"]: row for row in rows}
+        # Older drivers derive the headless shell entry from Chromium.
+        revisions.setdefault("chromium-headless-shell", revisions["chromium"])
+        platform_override = os.environ.get("PLAYWRIGHT_HOST_PLATFORM_OVERRIDE")
+        for name, patterns in components.items():
+            row = revisions[name]
+            overrides = row.get("revisionOverrides", {})
+            if not platform_override and any(not host.startswith(("mac", "win")) for host in overrides):
+                raise ValueError("Unsupported Chromium component revision")
+            override = overrides.get(platform_override)
+            revision = override or row["revision"]
+            prefix = name
+            if override:
+                if not re.fullmatch(r"[a-z0-9.-]+", platform_override):
+                    raise ValueError("Invalid Chromium component platform")
+                prefix = f"{name}_{platform_override}_special"
+            if not re.fullmatch(r"[0-9]+", revision):
+                raise ValueError("Invalid Chromium component revision")
+            directory = cache / f"{prefix.replace('-', '_')}-{revision}"
+            if (directory.is_symlink() or not (directory / "INSTALLATION_COMPLETE").is_file()
+                    or not any(path.is_file() and os.access(path, os.X_OK)
+                               for pattern in patterns for path in directory.glob(pattern))):
+                return False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ToolchainUnavailable("controller Playwright", "metadata_unavailable",
+                                   "恢复所选环境中的完整 Playwright 浏览器清单") from exc
+    return True
+
+
 def driver_identity(package, families, environment):
     try:
         metadata = read_json(package / "package.json")
@@ -48,6 +87,13 @@ def driver_identity(package, families, environment):
             "download_configuration_hash": digest(download_configuration(environment)),
             **({"host_platform_override": environment["PLAYWRIGHT_HOST_PLATFORM_OVERRIDE"]}
                if environment.get("PLAYWRIGHT_HOST_PLATFORM_OVERRIDE") else {})}
+
+
+def cached_controller_browser():
+    """Resolve the browser for local tests through the same verified index as AA2."""
+    _, package, _ = controller_driver()
+    cache = SharedCache()
+    return cache.lookup_cached(driver_identity(package, ["chromium"], os.environ), owned_root=cache.root)
 
 
 def expected_directories(output, root):
@@ -235,9 +281,80 @@ class BrowserCache:
         node, package, cli = controller_driver()
         consumer = self.manager.root / "browser-bindings/controller.json"
         record = await self.acquire(workspace, node, package, cli, ["chromium"], dict(os.environ), consumer, runtime=node.parent)
-        write_json(consumer, {key: record[key] for key in ("object_id", "path", "content_hash", "spec_key", "spec")})
         run = self.manager.store.current(unfinished=True)
-        self.cache.activate(record, consumer, run["id"] if run else None)
+        self.bind_controller(record, consumer, run["id"] if run else None)
+        return record
+
+    def bind_controller(self, record, consumer, rid):
+        write_json(consumer, {key: record[key] for key in ("object_id", "path", "content_hash", "spec_key", "spec")})
+        self.cache.activate(record, consumer, rid)
+
+    async def import_controller(self, workspace, source):
+        """Explicitly adopt a working same-driver local installation."""
+        node, package, cli = controller_driver()
+        from playwright.async_api import Error, async_playwright
+
+        source = local_directory(source)
+        variables = dict(os.environ)
+        if download_configuration(variables):
+            raise PolicyViolation("Legacy browser import requires the default Playwright download identity")
+        spec = driver_identity(package, ["chromium"], variables)
+        cache, manager = self.cache, self.manager
+        consumer = manager.root / "browser-bindings/controller.json"
+        run = manager.store.current(unfinished=True)
+        rid = run["id"] if run else None
+        cache.initialize()
+        lock = cache.root / "locks" / ("browser-" + digest(browser_payload_spec(spec)) + ".lock")
+        async with async_file_lock(lock):
+            with manager.resources.temporary("browser-import") as scratch:
+                staged = scratch / "browser"
+                staged.mkdir()
+                environment = {**variables, "PLAYWRIGHT_BROWSERS_PATH": str(staged), "TMPDIR": str(scratch)}
+                output = await manager._command([str(node), str(cli), "install", "--dry-run", "chromium"],
+                    workspace, environment, [scratch], [node.parent, package], timeout=60, machine=True)
+                expected = expected_directories(output, staged)
+                if (source == cache.root or source.is_relative_to(cache.root)
+                        or {path.name for path in source.iterdir()} - {".links", "__dirlock"} != set(expected)):
+                    raise PolicyViolation("The old browser cache must contain exactly the selected driver's components")
+                for name in expected:
+                    component = local_directory(source / name)
+                    before = manifest_tree(component)
+                    shutil.copytree(component, staged / name, symlinks=True)
+                    if manifest_tree(staged / name) != before or manifest_tree(component) != before:
+                        raise PolicyViolation("The old browser component changed while being copied")
+                validate_installation(staged, expected)
+                if not local_chromium_ready(staged):
+                    raise PolicyViolation("The old cache lacks executable controller browser components")
+                previous = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(staged)
+                try:
+                    async with async_playwright() as playwright:
+                        browser = await playwright.chromium.launch()
+                        try:
+                            chromium = next(row for row in spec["browsers"] if row["name"] == "chromium")
+                            if browser.version != chromium["browserVersion"]:
+                                raise PolicyViolation("The old browser does not report the selected driver's version")
+                        finally:
+                            await browser.close()
+                except Error as exc:
+                    raise ToolchainUnavailable("controller Chromium", "legacy_cache_launch_failed",
+                                               "核对旧缓存和宿主依赖后再导入") from exc
+                finally:
+                    if previous is None:
+                        os.environ.pop("PLAYWRIGHT_BROWSERS_PATH")
+                    else:
+                        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = previous
+                if driver_identity(package, ["chromium"], os.environ) != spec:
+                    raise PolicyViolation("Controller Playwright changed during browser import")
+                manifest = manifest_tree(staged)
+                existing = cache.lookup_cached(spec)
+                if existing and existing["files"] != manifest:
+                    raise PolicyViolation("The old browser differs from the verified shared object for this driver")
+                # Local import establishes exact-driver operation, without a
+                # native download-source witness for cross-source reuse.
+                record = cache.publish(spec, staged, consumer, rid, expected_manifest=manifest)
+        self.bind_controller(record, consumer, rid)
+        self.event(rid, record)
         return record
 
     def prototype_ready(self):
@@ -248,8 +365,7 @@ class BrowserCache:
         rid = run["id"] if run else None
         record = self.cache.lookup(spec, consumer, rid)
         if record:
-            write_json(consumer, {key: record[key] for key in ("object_id", "path", "content_hash", "spec_key", "spec")})
-            self.cache.activate(record, consumer, rid)
+            self.bind_controller(record, consumer, rid)
             self.event(rid, record)
         return record
 

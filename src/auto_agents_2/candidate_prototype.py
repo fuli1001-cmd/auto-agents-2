@@ -27,6 +27,13 @@ class CandidatePrototype:
         self.engine, self.store = engine, engine.store
         self.candidates = engine.authoring.candidates
 
+    @staticmethod
+    def browser_report_matches(report, pending, ref, document):
+        return (report.get("candidate") == ref.model_dump()
+                and report.get("execution_binding") == digest(pending["browser_started"])
+                and report.get("source_hash") == pending["fingerprint"]
+                and report.get("actions_hash") == digest(document.model_dump()["browser_actions"]))
+
     def accepted_source(self, rid, work, prototype):
         """Resolve original accepted bytes for cached observation and consent."""
         import os
@@ -134,9 +141,8 @@ class CandidatePrototype:
             if (integration / "DESIGN.md").is_file():
                 request["design_baseline"] = (integration / "DESIGN.md").read_text()
             else:
-                engine.resources.register(self.store.root / "cache/design", "cache", rid)
                 request["design_candidates"] = (frozen_design_candidates if frozen_design_candidates is not None else
-                    await DesignCatalog(self.store.root / "cache/design", engine.sandbox).candidates(original))
+                    await DesignCatalog.project_candidates(engine.environments.shared, engine.resources, engine.sandbox, rid, original))
             base = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/prototype",
                                                 "aa2: accepted prototype inputs")
             parent, parent_sync = None, None
@@ -244,21 +250,21 @@ class CandidatePrototype:
             self.store.checkpoint(rid, KEY, pending)
             engine._replan_contract(rid, "prototype_scope", True)
             if "report" not in pending:
+                report = None
                 if pending.get("browser_started"):
                     retained = self.store.get(rid, "prototype_browser_report")
                     report = engine.artifacts.json(retained) if retained else {}
-                    if (report.get("candidate") != ref.model_dump()
-                            or report.get("execution_binding") != digest(pending["browser_started"])
-                            or report.get("source_hash") != pending["fingerprint"]
-                            or report.get("actions_hash") != digest(document.model_dump()["browser_actions"])
-                            or report.get("version") != engine.browser_check_version()):
+                    if (not self.browser_report_matches(report, pending, ref, document)
+                            or (report.get("failure_kind") != "browser_startup"
+                                and report.get("version") != engine.browser_check_version())):
                         raise StateConflict("Prototype browser observation was interrupted without its exact receipt; reconcile before retry")
-                else:
+                if report is None or report.get("failure_kind") == "browser_startup":
                     binding = candidates.execution_binding(ref, [])
-                    pending["browser_started"] = binding.model_dump()
-                    self.store.checkpoint(rid, KEY, pending)
+                    def start_observation():
+                        pending["browser_started"] = binding.model_dump()
+                        self.store.checkpoint(rid, KEY, pending)
                     with execution_scope(binding, candidates):
-                        report = await engine._prototype_browser_report(rid, work, document)
+                        report = await engine._prototype_browser_report(rid, work, document, before_observation=start_observation)
                 self.require_inputs(rid, integration, pending)
                 pending.update(report=engine.artifacts.put(report, "prototype-browser"),
                     visuals=report["results"], browser_version=report["version"])
