@@ -3,6 +3,7 @@
 A ticket records ownership only. It does not qualify a native runtime, reserve a
 physical attempt, publish a result, or authorize a provider process.
 """
+import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -133,6 +134,12 @@ def bind_protection_wire(store, stage, run, operation, access, raw, context, sch
 
 
 _PROTOTYPE_REVIEW_OPERATION = "prototype-review"
+
+
+def prototype_review_operation(ref, pending):
+    if pending.get("parent"):
+        return _PROTOTYPE_REVIEW_OPERATION + "/candidate/" + ref.seal["hash"]
+    return _PROTOTYPE_REVIEW_OPERATION
 _PROTOTYPE_REVIEW_INPUTS = (
     "prototype_browser_report", "provider_research", "ui_design/brief",
     "ui_design/sources", "ui_design/inheritance", "ui_design/source-inheritance",
@@ -324,12 +331,12 @@ def _prototype_review_owner(router, get, rows, context, schema, operation, acces
     spec = data["spec"]
     if (source is None or source.state != router.store.root or source.ref != digest(ref.model_dump())
             or source.pending != digest(pending) or source.prepared_request != request_hash
-            or operation != _PROTOTYPE_REVIEW_OPERATION or schema is not PrototypeReview
+            or operation != prototype_review_operation(ref, pending) or schema is not PrototypeReview
             or access.mode != "read_only" or data["status"] != "EXECUTION_AUTHORIZED"
             or (spec["stage"], spec["purpose"], spec["operation"]) != ("prototype", "prototype", "prototype")
             or pending.get("output_protocol") != "workspace-files-v1" or pending.get("phase") != "sealed"
             or pending.get("spec") != spec or pending.get("candidate") != ref.model_dump()
-            or pending.get("parent") or pending.get("refreshed_question_hash")
+            or pending.get("refreshed_question_hash")
             or pending.get("integrated") or "review" in pending
             or context.get("review_kind") != "prototype"
             or "controller_review_basis" in context or "controller_review_reading" in context):
@@ -545,6 +552,51 @@ def _bind_clarification_parent(store, db, get, rows, ref, data, candidates):
     raise PolicyViolation("Ordinary provider request lost its archived clarification parent")
 
 
+def _bind_prototype_reentry_parent(db, get, rows, ref, data, candidates):
+    """Bind a normal rollback successor to the original authorized prototype."""
+    pending = rows["prototype/pending"]
+    parent = data["parent"]
+    run_data, = db.execute("SELECT data FROM runs WHERE id = ?", (ref.run,)).fetchone()
+    generation = json.loads(run_data).get("replans", 0) - 1
+    history_key = f"recovery/gate-history/{generation}"
+    history = get(history_key) or {}
+    reset = history.get("pending") or {}
+    archived = history.get("checkpoints", {}).get("prototype/pending") or {}
+    feedback = get("replan_feedback") or {}
+    permit_key = reset.get("permit") or ""
+    permit = get(permit_key) or {}
+    source = reset.get("correction_source") or {}
+    outcome = {"status": "gate_reset", "stage": "prototype"}
+    if (history.get("version") != 1 or generation < 0 or reset.get("generation") != generation
+            or reset.get("stage") != "prototype" or reset.get("granted") is not True
+            or feedback.get("stage") != "prototype" or feedback.get("reason") != reset.get("reason")
+            or not reset.get("correction_request") or feedback.get("correction_request") != reset["correction_request"]
+            or reset["correction_request"].get("permit") != permit_key
+            or permit.get("phase") != "completed" or permit.get("outcome") != outcome
+            or permit.get("outcome_hash") != digest(outcome)
+            or permit.get("action", {}).get("action") != "prototype"
+            or source != {"workspace": pending.get("integration"), "hash": pending.get("baseline_hash")}
+            or permit.get("source_hash") != source["hash"]
+            or pending.get("followup") != 0 or pending.get("refreshed_question_hash")
+            or pending.get("parent") != parent or parent.get("run") != ref.run
+            or archived.get("candidate") != parent or archived.get("phase") != "sealed"
+            or archived.get("base") != pending.get("base") or pending["base"] != data["baseline_commit"]
+            or archived.get("design_application") != pending.get("parent_design_application")):
+        raise PolicyViolation("Ordinary prototype successor lost its authorized rollback and parent")
+
+    parent_key = candidates._key(parent["id"])
+    previous = get(parent_key) or {}
+    initial = candidates.artifacts.json(data["input_seal"])
+    if (parent["id"] == ref.id or previous.get("ref") != parent
+            or previous.get("spec") != archived.get("spec") or previous.get("spec", {}).get("stage") != "prototype"
+            or previous.get("skill_policy_ref") != data["skill_policy_ref"]
+            or previous.get("baseline_commit") != data["baseline_commit"]
+            or initial.get("origin") != "baseline" or initial.get("candidate") != ref.id
+            or initial.get("predecessor") != parent.get("seal")):
+        raise PolicyViolation("Ordinary prototype successor lost its exact inherited seal")
+    rows.update({history_key: history, permit_key: permit, parent_key: previous, "replan_feedback": feedback})
+
+
 def issue(router, stage, context, schema, workspace, run, operation, fresh, access):
     """Issue an exact ticket or refuse; never replace a missing or retained owner."""
     if not fresh or access is None or access.candidate is None or access.input_seal is None:
@@ -631,9 +683,12 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             }
             coverage_decision = ((stage, access.purpose) == ("decision", "decision")
                                  and recovery is not None and "candidate/clarify" in rows)
-            if not (ordinary_clarification or coverage_decision):
+            if ordinary_clarification or coverage_decision:
+                _bind_clarification_parent(store, db, get, rows, ref, data, candidates)
+            elif (stage, access.purpose) in {("prototype", "prototype"), ("review", "prototype_review")}:
+                _bind_prototype_reentry_parent(db, get, rows, ref, data, candidates)
+            else:
                 raise PolicyViolation("Ordinary provider request cannot borrow a specialized candidate")
-            _bind_clarification_parent(store, db, get, rows, ref, data, candidates)
         occupied = ["infra/" + operation + "/" + selected["provider"], "invocation/" + operation,
                     "provider-result/" + operation]
         if access.mode == "candidate_write":

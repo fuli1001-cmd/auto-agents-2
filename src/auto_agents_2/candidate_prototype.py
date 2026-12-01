@@ -273,13 +273,14 @@ class CandidatePrototype:
                 raise StateConflict("Prototype browser evidence is stale or incomplete")
             basis, source = engine.approvals.review_inputs(rid, work, actions, pending["visuals"])
             if "review" not in pending:
-                from .ordinary_provider_ticket import prototype_review_source
+                from .ordinary_provider_ticket import prototype_review_operation, prototype_review_source
                 review_context = {"specification": assessment, "prototype": document.model_dump(),
                     "review_kind": "prototype", "design_evidence": pending["retrieved"],
                     "browser_evidence": pending["visuals"], "controller_browser_report": report,
                     "project": engine.contexts.build(work)}
-                with prototype_review_source(self.store, ref, pending, review_context):
-                    review = await engine._invoke("review", review_context, ReviewResult, work, rid, "prototype-review", fresh=True,
+                operation = prototype_review_operation(ref, pending)
+                with prototype_review_source(self.store, ref, pending, review_context, operation=operation):
+                    review = await engine._invoke("review", review_context, ReviewResult, work, rid, operation, fresh=True,
                         interactive_retry=False,
                         workspace_access=WorkspaceAccess(mode="read_only", purpose="prototype_review", candidate=ref, input_seal=ref.seal))
                 pending["review"] = review.model_dump()

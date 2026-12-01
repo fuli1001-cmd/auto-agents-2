@@ -6,13 +6,13 @@ from authority_review_fixtures import seed_original
 from test_candidate_workspace import sealed
 from test_skill_policy import freeze, source  # noqa: F401
 
-from auto_agents_2.authoring import author_instructions
+from auto_agents_2.authoring import author_context, author_instructions
 from auto_agents_2.candidate_workspace import CandidateSpec, WorkspaceAccess, source_identity_scope
 from auto_agents_2.engine import Replan, WorkflowEngine
 from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.interaction import choice_spec
-from auto_agents_2.models import ImplementationMetadata, IntakeMetadata, ReviewResult, strict_schema
-from auto_agents_2.ordinary_provider_ticket import coverage_source
+from auto_agents_2.models import DocumentMetadata, ImplementationMetadata, IntakeMetadata, ReviewResult, strict_schema
+from auto_agents_2.ordinary_provider_ticket import coverage_source, prototype_review_operation
 from auto_agents_2.util import digest, write_json
 from auto_agents_2.visual_design import BRIEF_FIELDS
 
@@ -355,3 +355,53 @@ async def test_research_writer_accepts_current_formal_answers_with_a_frozen_requ
     store.supersede_questions(run, "clarify/0/0", include_answered=True)
     with store.connect() as db:
         assert not first.owns_db(store, db)
+
+
+def test_prototype_successor_writer_binds_archived_candidate_and_completed_reset(product):
+    engine, source, _, _, _ = product
+    store, run = engine.store, source.run
+    candidates = engine.authoring.candidates
+    integration = engine.workspaces.allocate(run, "integration", source.base)
+    from auto_agents_2.workspace import tree_hash
+
+    def spec(generation):
+        return CandidateSpec.for_run(store, run=run, generation=generation, stage="prototype", operation="prototype",
+                                     purpose="prototype", allowed_paths=["design/prototypes", "DESIGN.md"])
+
+    previous_spec = spec(1)
+    parent = sealed(candidates, candidates.create(previous_spec, source.base), lambda work: None)
+    ref = candidates.create(spec(2), source.base, parent=parent)
+    access = candidates.begin_write(ref, attempt="fixture-prototype-successor")
+    staged = {"raw_requirements": "Show shared reservations."}
+    wire = author_context(spec(2), staged)
+    author = "authoring/" + digest(["prototype", 2])
+    history_key = "recovery/gate-history/0"
+    permit_key = "recovery/permits/fixture"
+    outcome = {"status": "gate_reset", "stage": "prototype"}
+    correction = {"permit": permit_key}
+    feedback = {"stage": "prototype", "reason": "Complete reference traceability", "correction_request": correction}
+    reset = {**feedback, "generation": 0, "granted": True, "permit": permit_key,
+             "correction_source": {"workspace": str(integration), "hash": tree_hash(integration)}}
+    pending = {"spec": spec(2).model_dump(), "phase": "prepared", "base": source.base, "followup": 0,
+               "integration": str(integration), "baseline_hash": tree_hash(integration), "request": staged,
+               "parent": parent.model_dump()}
+    store.update(run, replans=1)
+    store.checkpoints(run, {"prototype/pending": pending, "replan_feedback": feedback, author: {
+        "status": "dispatched", "attempt": "fixture-prototype-successor", "candidate": ref.model_dump(),
+        "access": access.model_dump(), "context": wire,
+    }, history_key: {"version": 1, "pending": reset, "checkpoints": {"prototype/pending": {
+        "spec": previous_spec.model_dump(), "phase": "sealed", "base": source.base, "candidate": parent.model_dump(),
+    }}}, permit_key: {"phase": "completed", "outcome": outcome, "outcome_hash": digest(outcome),
+                     "action": {"action": "prototype"}, "source_hash": tree_hash(integration)}})
+    args = ("prototype", wire, DocumentMetadata, Path(ref.source), run, "prototype/workspace/2", True, access)
+    ticket = engine.agent.ordinary_ticket(*args)
+    assert ticket.role == "author"
+    assert prototype_review_operation(ref, pending) == "prototype-review/candidate/" + ref.seal["hash"]
+    assert prototype_review_operation(parent, {}) == "prototype-review"
+    with store.connect() as db:
+        assert ticket.owns_db(store, db)
+    store.checkpoint(run, "replan_feedback", {**feedback, "reason": "Different correction"})
+    with store.connect() as db:
+        assert not ticket.owns_db(store, db)
+    with pytest.raises(PolicyViolation, match="authorized rollback and parent"):
+        engine.agent.ordinary_ticket(*args)

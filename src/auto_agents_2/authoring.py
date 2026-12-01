@@ -615,7 +615,9 @@ def author_instructions(stage, purpose=None):
         "provider_research": "Write the complete research report, with attributable primary sources, versions, claims "
                              "and limits. Return the full sources metadata; retrieval does not establish claim correctness.",
         "prototype": "Edit only the scoped static prototype, DESIGN.md and its explanation document. Keep assets local, "
-                     "preserve all UI obligations, and return complete browser actions. Independent browser review and "
+                     "preserve all UI obligations, and return complete browser actions. For a new design, cite an exact "
+                     "pinned DESIGN.md URL from design_candidates in sources and include the matching design_selection entry. "
+                     "Independent browser review and "
                      "original human approval still follow. Never approve your own prototype.",
         "design": "Write the scoped architecture Markdown: boundaries, invariants, APIs, concurrency, migrations and "
                   "verification contracts. Preserve accepted requirements and architecture obligations.",
