@@ -166,23 +166,37 @@ def test_built_in_uses_only_selected_node_release_and_public_system_mounts(proje
     script = node_dir / "codex"
     script.write_text("#!/usr/bin/env node\n")
     script.chmod(0o700)
-    (root / "v99-not-selected").mkdir()
+    other_interpreter = root / "v99-not-selected" / "bin" / "node"
+    other_interpreter.parent.mkdir(parents=True)
+    shutil.copyfile(interpreter, other_interpreter)
+    other_interpreter.chmod(0o700)
+    conda_bin = tmp_path / "conda-env" / "bin"
+    conda_bin.mkdir(parents=True)
+    conda_node = conda_bin / "node"
+    conda_node.symlink_to(interpreter)
     alias = f.home / "selected-native-command"
     alias.symlink_to(script)
     base = business(projection)
-    effective = {"kind": "codex", "binary": str(alias), "command_path": str(node_dir)}
-    argv, env, policy = native.prepare_adapter_inputs(SimpleNamespace(kind="codex", role="read_only", workspace=projection.source),
-                                                       {**effective, "native_profile": "", "args": []}, base,
-                                                       (str(alias), "exec"))
+    ticket = SimpleNamespace(kind="codex", role="read_only", workspace=projection.source)
+    effective = {"kind": "codex", "binary": str(alias), "command_path": str(conda_bin),
+                 "native_profile": "", "args": []}
+    selected_argv = (str(alias), "exec")
+    argv, env, policy = native.prepare_adapter_inputs(ticket, effective, base, selected_argv)
     assert argv == (str(script), "exec")
-    assert {Path(row.source) for row in policy.mounts if row.purpose == "runtime"} == {version}
+    assert [row for row in policy.mounts if row.purpose == "runtime"] == [_row(version)]
     assert env["PATH"].split(os.pathsep) == [str(node_dir), "/usr/bin"]
     command = f.runner.prepare_normal_native_projection(argv, projection.source, env, policy)
+    assert ("--ro-bind", version, version) in _mounts(command)
     assert ("--ro-bind", native._resolver(), Path("/etc/resolv.conf")) in _mounts(command)
     assert ("--bind", f.app, f.app) in _mounts(command)
     tmpfs = [command[i + 1] for i, arg in enumerate(command) if arg == "--tmpfs"]
     assert tmpfs == ["/", "/tmp"]
     assert not any(Path(arg).is_relative_to(Path("/mnt/wsl")) and arg != str(native._resolver()) for arg in command)
+
+    conda_node.unlink()
+    conda_node.symlink_to(other_interpreter)
+    with pytest.raises(PolicyViolation, match="does not use its selected Linux Node version"):
+        native.prepare_adapter_inputs(ticket, effective, base, selected_argv)
 
 
 @pytest.mark.parametrize("change", ["dependency", "alias", "app-directory", "resolver"])
