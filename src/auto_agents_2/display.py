@@ -187,8 +187,6 @@ class ProgressDisplay:
             budget = data.get("budget", {})
             detail = f"｜本次授权第 {budget['grant']} 次" if "grant" in budget else ""
             self.message(f"决策已应用｜{actor}｜{data['owner']}{detail}\n{data['reason']}")
-        elif kind == "automation.policy":
-            self.message(data["message"])
         elif kind == "recovery.authorized":
             actor = {"rule": "控制器规则", "agent": "决策代理", "human": "用户"}[data["actor"]]
             self.message(f"恢复授权｜{data['owner']}｜{data['action']}｜{actor}\n{data['reason']}")
