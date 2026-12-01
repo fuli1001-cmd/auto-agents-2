@@ -506,6 +506,42 @@ def _protection_owner(router, stage, context, schema, workspace, run, operation,
     return "workspace-candidate/" + ref.id, digest([operation, source.raw_request])
 
 
+def _bind_clarification_parent(store, db, get, rows, ref, data, candidates):
+    """Admit only the ordinary clarification loop's archived predecessor."""
+    spec, parent = data["spec"], data["parent"]
+    owner_key = "candidate/clarify"
+    owner = get(owner_key) or {}
+    if ((spec["stage"], spec["purpose"], spec["operation"]) != ("clarify", "specification", "clarify")
+            or owner.get("spec") != spec or owner.get("parent") != parent
+            or owner.get("base") != data["baseline_commit"] or parent.get("run") != ref.run):
+        raise PolicyViolation("Ordinary provider request cannot borrow a specialized candidate")
+
+    parent_key = candidates._key(parent["id"])
+    previous = get(parent_key) or {}
+    previous_spec = previous.get("spec") or {}
+    initial_seal = candidates.artifacts.json(data["input_seal"])
+    generation = previous_spec.get("generation")
+    if (parent["id"] == ref.id or previous.get("ref") != parent
+            or previous.get("skill_policy_ref") != data["skill_policy_ref"]
+            or previous_spec.get("stage") != "clarify"
+            or type(generation) is not int or generation >= spec["generation"]
+            or initial_seal.get("origin") != "baseline"
+            or initial_seal.get("candidate") != ref.id
+            or initial_seal.get("predecessor") != parent.get("seal")):
+        raise PolicyViolation("Ordinary provider request lost its exact clarification parent")
+
+    prefix = owner_key + "-history/"
+    for key in store.checkpoint_keys_db(db, ref.run, prefix=prefix):
+        archived = get(key)
+        if (isinstance(archived, dict) and archived.get("candidate") == parent
+                and archived.get("spec") == previous_spec and archived.get("base") == owner["base"]
+                and archived.get("phase") in {"answered", "review_rejected", "sealed", "accepted"}
+                and key == prefix + digest(archived)):
+            rows.update({owner_key: owner, parent_key: previous, key: archived})
+            return
+    raise PolicyViolation("Ordinary provider request lost its archived clarification parent")
+
+
 def issue(router, stage, context, schema, workspace, run, operation, fresh, access):
     """Issue an exact ticket or refuse; never replace a missing or retained owner."""
     if not fresh or access is None or access.candidate is None or access.input_seal is None:
@@ -525,7 +561,7 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
     candidates = CandidateWorkspace(store, None)
     data = candidates.record(ref)
     if (data.get("skill_policy_ref") != policy_ref or any(data.get(name) for name in
-            ("parent", "initialization", "inspection_owner", "pending_derivation"))
+            ("initialization", "inspection_owner", "pending_derivation"))
             or any(data["spec"]["contracts"].get(name) for name in
                    ("delivery_scope_successor", "delivery_plan_reentry", "delivery_final_reentry"))):
         raise PolicyViolation("Ordinary provider request cannot borrow a specialized candidate")
@@ -585,6 +621,15 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
                                              access, data)
             if child_attempt is not None:
                 attempt = child_attempt
+        if data.get("parent"):
+            ordinary_clarification = (stage, access.purpose) in {
+                ("clarify", "specification"), ("coverage_review", "coverage_review"),
+            }
+            coverage_decision = ((stage, access.purpose) == ("decision", "decision")
+                                 and recovery is not None and "candidate/clarify" in rows)
+            if not (ordinary_clarification or coverage_decision):
+                raise PolicyViolation("Ordinary provider request cannot borrow a specialized candidate")
+            _bind_clarification_parent(store, db, get, rows, ref, data, candidates)
         occupied = ["infra/" + operation + "/" + selected["provider"], "invocation/" + operation,
                     "provider-result/" + operation]
         if access.mode == "candidate_write":

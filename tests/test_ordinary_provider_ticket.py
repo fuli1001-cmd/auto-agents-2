@@ -9,6 +9,7 @@ from test_skill_policy import freeze, source  # noqa: F401
 from auto_agents_2.candidate_workspace import CandidateSpec, WorkspaceAccess, source_identity_scope
 from auto_agents_2.engine import WorkflowEngine
 from auto_agents_2.errors import PolicyViolation
+from auto_agents_2.interaction import choice_spec
 from auto_agents_2.models import ImplementationMetadata, IntakeMetadata, ReviewResult, strict_schema
 from auto_agents_2.ordinary_provider_ticket import coverage_source
 from auto_agents_2.util import digest, write_json
@@ -216,3 +217,67 @@ async def test_protected_change_only_issues_from_exact_prechecked_producer(produ
     assert candidates.record(ref)["status"] == "PRECHECKED"
     assert candidates.record(ref).get("protection_observation") is None
     assert engine.store.get(run, "provider-result/" + ticket.operation) is None
+
+
+async def test_answered_clarification_successor_keeps_writer_and_independent_review_owners(product, monkeypatch):
+    engine, source, _, _, _ = product
+    store, run = engine.store, source.run
+    work = engine.workspaces.allocate(run, "integration", source.base)
+    context = {"raw_requirements": "Record meeting room reservations.", "submitted_answers": []}
+    question = {"prompt": "Share reservations across devices?", "options": ["Yes", "No"]}
+    writers = []
+    reviews = []
+
+    async def inspect(stage, prepared, schema, workspace, rid, operation, fresh, *, access):
+        ticket = engine.agent.ordinary_ticket(stage, prepared, schema, workspace, rid, operation, fresh, access)
+        if stage == "coverage_review":
+            assert operation == "coverage-review/1"
+            assert (ticket.role, ticket.producer) == ("read_only", "candidate/clarify")
+            reviews.append(ticket)
+            raise StopBeforeAnyTransport
+        writers.append(ticket)
+        owner = store.get(rid, ticket.producer)
+        if operation == "clarify/workspace/2" and len(writers) == 2:
+            raise StopBeforeAnyTransport
+        doc = workspace / owner["context"]["workspace_authoring"]["allowed_paths"][0]
+        doc.parent.mkdir(parents=True, exist_ok=True)
+        doc.write_text("# Meeting room reservations\n")
+        store.checkpoint(rid, "candidate-cleanup/" + owner["attempt"], {
+            "version": 1, "status": "cleaned", "attempt": owner["attempt"],
+            "supervisor": "fixture-supervisor", "lease": access.lease,
+        })
+        if operation == "clarify/workspace/1":
+            return IntakeMetadata(summary="Needs a storage decision", questions=[question])
+        assert prepared["submitted_answers"][0]["raw_answer"] == "1"
+        return IntakeMetadata(summary="Shared reservations", requirements=[{
+            "id": "R1", "description": "Share reservations across devices.",
+            "acceptance": ["A second device sees the reservation."],
+        }], coverage=[{"requirement_id": "R1", "status": "changed", "rationale": "New feature"}])
+
+    monkeypatch.setattr(engine.agent, "invoke", inspect)
+    first = await engine._candidate_intake(run, work, context)
+    assert len(first.questions) == 1
+    row = store.request(run, "clarify/0/0", question["prompt"], digest(first.model_dump()),
+                        choice_spec(question["options"]))
+    store.answer(row["id"], "1")
+    pending = store.get(run, "candidate/clarify")
+    store.checkpoint(run, "candidate/clarify", {**pending, "phase": "answered"})
+    context = {**context, "submitted_answers": store.submitted_answers(run)}
+
+    with pytest.raises(StopBeforeAnyTransport):
+        await engine._candidate_intake(run, work, context)
+    second = await engine._candidate_intake(run, work, context)
+    assert [ticket.operation for ticket in writers] == [
+        "clarify/workspace/1", "clarify/workspace/2", "clarify/workspace/2",
+    ]
+    assert writers[1] == writers[2]
+    assert store.get(run, "candidate/clarify")["parent"] == pending["candidate"]
+    with pytest.raises(StopBeforeAnyTransport):
+        await engine._candidate_intake_review(run, second, context, turn=0)
+    review, = reviews
+    assert review.owns(lambda key: store.get(run, key))
+    history_key, = (key for key, _ in review.guards if key.startswith("candidate/clarify-history/"))
+    store.checkpoint(run, history_key, None)
+    assert not review.owns(lambda key: store.get(run, key))
+    with pytest.raises(PolicyViolation, match="clarification parent"):
+        await engine._candidate_intake_review(run, second, context, turn=0)
