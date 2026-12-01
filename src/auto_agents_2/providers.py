@@ -45,7 +45,7 @@ from .resources import ResourceManager
 from .review_materials import ReviewMaterialChanged, ReviewMaterials
 from .sandbox import SandboxRunner
 from .store import Store
-from .transports import BUILTIN_TRANSPORTS, CLITransport
+from .transports import BUILTIN_TRANSPORTS, CLITransport, CodexTransport
 from .util import atomic_write, digest, identifier, scrub_text, write_json
 from .workspace import file_digest
 
@@ -902,7 +902,10 @@ class ProviderRouter:
                 presentation_owner + (aid if access or read_access else "") + VIEW_VERSION + PROMPT_VERSION + prepared.version
                 + eff["fingerprint"] + digest(self.config.load().sensitive_paths),cache_invocation=cache_invocation)
             secret_values = [v for k, v in env.items() if any(s in k.upper() for s in ("TOKEN", "SECRET", "API_KEY", "PASSWORD"))]
+            display_settings = (transport.display_profile_settings(eff, env)
+                                if isinstance(transport, CodexTransport) else {})
             self.store.event(run_id, "agent.started", {"attempt": aid, "operation": operation, "stage": stage,
+                             **display_settings,
                              "provider": eff["provider"], "level": eff["level"], "model": eff["model"],
                              "effort": eff["effort"],
                              "repair_kind": repair_kind, "task_title": task_title,

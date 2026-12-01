@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Protocol
 
@@ -48,6 +49,30 @@ class CodexTransport:
 
     def native_home(self, environment):
         return Path(environment.get("CODEX_HOME", "~/.codex")).expanduser()
+
+    def display_profile_settings(self, effective, environment):
+        """Best-effort display of public settings, without changing the launch."""
+        import tomllib
+
+        from .errors import ConfigurationError, PolicyViolation
+
+        name = effective.get("native_profile") or ""
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", name):
+            return {}
+        try:
+            path = self.native_home(environment) / (name + ".config.toml")
+            settings = tomllib.loads(native_input_bytes(path, optional=True).decode())
+        except (ConfigurationError, PolicyViolation, ValueError, OSError):
+            return {}
+        model, effort = settings.get("model"), settings.get("model_reasoning_effort")
+        result = {}
+        if not effective.get("model") and isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", model):
+            result["display_model"] = model
+        if not effective.get("effort") and isinstance(effort, str) and effort in {
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        }:
+            result["display_effort"] = effort
+        return result
 
     def input_files(self, effective):
         # The ordinary CLI needs its base settings, credentials and selected profile,

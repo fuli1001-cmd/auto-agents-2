@@ -51,8 +51,11 @@ def agent_label(data):
             label = value
     if data.get("task_title"):
         label += "（" + user_text(data["task_title"]) + "）"
-    return (f"{label}｜{data['provider']}｜模型：{data.get('model') or 'CLI 默认（未知）'}"
-            f"｜推理：{data.get('effort') or 'CLI 默认（未知）'}")
+    model = data.get("model") or data.get("display_model")
+    effort = data.get("effort") or data.get("display_effort")
+    settings = (f"{model or '模型未知'} {effort or '推理未知'}"
+                if model or effort else "CLI 默认（未知）")
+    return f"{label}｜{data['provider']}｜{data.get('level') or '档位未知'}｜{settings}"
 
 
 @dataclass
@@ -63,6 +66,7 @@ class Step:
     detail: str = ""
     done: int = 0
     total: int | None = None
+    provider_step: bool = False
 
     def line(self, now, outcome=None):
         stamp = time.strftime("%H:%M:%S", time.localtime(self.started))
@@ -71,7 +75,8 @@ class Step:
         if outcome:
             state = {"success": "完成", "error": "失败", "interrupted": "已暂停",
                      "verified": "检查通过", "unpassed": "复测结束，仍有检查未通过"}.get(outcome, outcome)
-            return f"{prefix}｜{state}｜耗时 {duration}s"
+            separator = " | " if self.provider_step else "｜"
+            return f"{prefix}{separator}{state}｜耗时 {duration}s"
         suffix = f"｜已运行 {duration}s"
         if self.total is not None:
             suffix += f"｜进度 {self.done}/{self.total}"
@@ -100,8 +105,8 @@ class ProgressDisplay:
             text = f"[{time.strftime('%H:%M:%S')}] {text}"
         self.console.print(Text(user_text(text)))
 
-    def start(self, key, label, when, total=None):
-        self.steps[key] = Step(label, when, total=total)
+    def start(self, key, label, when, total=None, *, provider_step=False):
+        self.steps[key] = Step(label, when, total=total, provider_step=provider_step)
         if not self.tty:
             self.message(f"[{time.strftime('%H:%M:%S', time.localtime(when))}] {label}")
 
@@ -114,7 +119,7 @@ class ProgressDisplay:
         kind, data, when = event["kind"], event["data"], event["time"]
         key = data.get("attempt", data.get("activity", "agent"))
         if kind == "agent.started":
-            self.start(key, agent_label(data), when)
+            self.start(key, agent_label(data), when, provider_step=True)
         elif kind == "activity.started":
             self.start(key, data["label"], when, data.get("total"))
         elif kind in {"agent.output", "activity.output", "activity.progress"}:
