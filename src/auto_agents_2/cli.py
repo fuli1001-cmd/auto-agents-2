@@ -16,7 +16,8 @@ from rich.text import Text
 from .config import Config, ConfigStore, default_config
 from .display import ProgressDisplay, runtime_instructions
 from .engine import WorkflowEngine
-from .errors import AA2Error, BusyProject, IncompleteIteration
+from .errors import AA2Error, BusyProject, ConfigurationError, IncompleteIteration
+from .faults import HumanIntervention, InternalWorkflowError
 from .interaction import choice_spec, prompt_answer
 from .models import PreviewSpec, ReviewResult
 from .providers import ProviderRouter
@@ -45,6 +46,21 @@ def configuration(project: Path):
 
 def fail(exc: Exception):
     console.print(f"[red]{getattr(exc, 'code', 'ERROR')}[/red]: {exc}", markup=True)
+    raise typer.Exit(2)
+
+
+def fail_run(exc: AA2Error):
+    if isinstance(exc, InternalWorkflowError):
+        message = "AA2 遇到程序错误，本次运行已停止。请联系维护人员。"
+    elif isinstance(exc, ConfigurationError):
+        message = "项目设置暂时无法读取或使用，请检查设置后再试。"
+    elif isinstance(exc, HumanIntervention):
+        message = "继续前需要处理一个问题。请查看项目状态，确认需要采取的操作。"
+    elif isinstance(exc, (BusyProject, IncompleteIteration)) or str(exc).startswith(("项目尚未初始化。", "尚无可恢复迭代")):
+        message = str(exc)
+    else:
+        message = "AA2 暂时无法继续。请查看项目状态或联系维护人员。"
+    console.print(Text(message))
     raise typer.Exit(2)
 
 
@@ -192,14 +208,13 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
                 else:
                     raise AA2Error("Progress display failed during shutdown") from exc
     if result:
-        summary = store.usage_summary(result["id"])
         stamp = time.strftime("%H:%M:%S")
-        outcome = result["data"].get("outcome")
-        label = "需求已经实现，无需重复开发" if outcome == "NO_CHANGES" else result["data"].get("branch") or result["status"]
-        console.print(f"[{stamp}] {label}｜{result['id']}", markup=False)
-        qualifier = "" if summary["complete"] else "至少 "
-        missing = "" if summary["complete"] else "（部分调用未提供完整用量）"
-        console.print(f"[{stamp}] Token：{qualifier}{summary['total_tokens']:,}；输入 {summary['input_tokens']:,}，输出 {summary['output_tokens']:,}，缓存命中 {summary['cached_tokens']:,}{missing}", markup=False)
+        status = result["status"]
+        label = {"SUCCEEDED": "交付完成", "PAUSED": "已暂停，进度已保存",
+                 "CANCELLED": "本次运行已停止"}.get(status, "本次运行已结束")
+        if result["data"].get("outcome") == "NO_CHANGES":
+            label = "需求已经实现，无需重复开发"
+        console.print(f"[{stamp}] {label}", markup=False)
         if result["status"] == "SUCCEEDED":
             plan = store.get(result["id"], "plan") or {}
             preview = PreviewSpec.model_validate(plan["preview"]) if plan.get("preview") else None
@@ -253,9 +268,9 @@ def run(project: Project = Path("."), requirements: Annotated[str | None, typer.
     try:
         asyncio.run(run_session(project.resolve(), requirements, provider))
     except AA2Error as exc:
-        fail(exc)
+        fail_run(exc)
     except (KeyboardInterrupt, asyncio.CancelledError):
-        console.print("已暂停并保存检查点；使用相同项目的 aa2 run 续跑。")
+        console.print("已暂停，进度已保存。再次运行同一项目即可继续。")
 
 
 @app.command()
@@ -266,9 +281,9 @@ def resume(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
     try:
         asyncio.run(execute(project.resolve(), provider=provider, run_id=run_id, stop_after=stop_after))
     except AA2Error as exc:
-        fail(exc)
+        fail_run(exc)
     except (KeyboardInterrupt, asyncio.CancelledError):
-        console.print("已保存检查点。")
+        console.print("已暂停，进度已保存。")
 
 
 @app.command("admit-prototype")

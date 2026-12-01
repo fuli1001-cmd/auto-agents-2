@@ -11,12 +11,8 @@ from auto_agents_2.transports import CodexTransport
 
 
 @pytest.mark.parametrize("tty", [False, True])
-@pytest.mark.parametrize("settings, expected", [
-    ({"model": "custom-model", "effort": "high"}, "custom-model high"),
-    ({"model": "", "effort": ""}, "CLI 默认（未知）"),
-    ({"model": "old-model"}, "old-model 推理未知"),
-])
-async def test_runtime_displays_call_level_and_settings(tmp_path, monkeypatch, tty, settings, expected):
+async def test_runtime_shows_only_stage_and_progress(tmp_path, monkeypatch, tty):
+    settings = {"model": "custom-model", "effort": "high"}
     store = Store(tmp_path)
     store.event(None, "agent.started", {
         "stage": "implement", "provider": "custom-provider", "level": "custom-level", **settings,
@@ -34,7 +30,8 @@ async def test_runtime_displays_call_level_and_settings(tmp_path, monkeypatch, t
     monkeypatch.setattr(cli.asyncio, "sleep", stop_after_render)
     await cli.render(store, stop, asyncio.Event(), 0)
     rendered = output.getvalue()
-    assert f"开发实现｜custom-provider｜custom-level｜{expected}" in rendered
+    assert "开发实现" in rendered
+    assert all(field not in rendered for field in ("custom-provider", "custom-level", "custom-model", "high"))
     assert policy_message not in rendered
 
 
@@ -56,7 +53,8 @@ def test_clarification_completion_uses_selected_native_profile_settings(tmp_path
         "stage": "clarify", "provider": "codex", "level": "deep", **effective, **settings,
     }})
     display.event({"kind": "agent.finished", "time": 1132, "data": {"outcome": "success"}})
-    assert "需求澄清｜codex｜deep｜gpt-6.2-sol max | 完成｜耗时 132s" in output.getvalue()
+    assert "需求澄清｜完成｜耗时 132 秒" in output.getvalue()
+    assert "gpt-6.2-sol" not in output.getvalue()
     assert "not_for_the_log" not in output.getvalue()
 
 

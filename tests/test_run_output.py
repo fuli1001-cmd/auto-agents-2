@@ -59,9 +59,10 @@ async def test_task_numbers_survive_parallel_failure_and_resume(tmp_path, monkey
     display.close()
     rendered = output.getvalue()
     assert "共 3 个任务｜已验收 1/3" in rendered
-    assert rendered.count("正在执行第 2/3 个任务｜T2｜任务 2") == 2
-    assert "正在执行第 3/3 个任务｜T3｜任务 3" in rendered
+    assert rendered.count("正在执行第 2/3 个任务") == 2
+    assert "正在执行第 3/3 个任务" in rendered
     assert "任务验收 3/3" in rendered
+    assert "T2" not in rendered and "T3" not in rendered
 
 
 @pytest.mark.parametrize("status, outcome, preview, runtime_ready", [
@@ -101,7 +102,7 @@ async def test_execute_prints_launch_guidance_only_after_success(
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: False)
     await cli.execute(project)
     rendered = output.getvalue()
-    assert "Token：" in rendered
+    assert "Token：" not in rendered and rid not in rendered
     if status != "SUCCEEDED":
         assert "如何运行项目" not in rendered
         return

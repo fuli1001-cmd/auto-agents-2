@@ -11,6 +11,7 @@ from test_recovery_policy import authorize, ready
 
 from auto_agents_2.decisions import DecisionRequest, DecisionResult, DecisionService
 from auto_agents_2.display import ProgressDisplay
+from auto_agents_2.interaction import choice_spec, question_for_display
 from auto_agents_2.store import Store
 from auto_agents_2.util import digest
 
@@ -154,3 +155,20 @@ async def test_cached_decision_survives_progress_event_failure(tmp_path, monkeyp
     service = DecisionService(SimpleNamespace(store=store, _invoke=unexpected))
     assert await service.propose(rid, request, tmp_path) == (key, result)
     assert store.get(rid, key) == saved
+
+
+def test_retained_research_prompt_explains_why_without_audit_description():
+    correction = "Source-bound correction " + "1" * 64 + ": 暂不批准研究报告。S01 和 S22 仍需修改。"
+    prompt = ("当前故障：\n当前没有已执行的检查记录。\n"
+              "恢复需要人工决定：上一轮返回这个阶段后，同一个问题仍然存在。\n"
+              f"原恢复请求：{correction}\n允许范围：控制器声明的当前操作\n先执行：provider_research")
+    choices = choice_spec(["授权展示的一轮恢复", "暂停，稍后续跑"], ["continue", "pause"], yes_no=True)
+    displayed, options = question_for_display(prompt, choices)
+    output = render([{"kind": "question.waiting", "time": 1, "data": {
+        "label": "等待用户输入", "prompt": prompt, "interaction": choices, "reply_hint": "aa2 respond",
+    }}])
+    for text in (displayed, output):
+        assert "重新核对外部服务" in text and "上一轮审查还有资料没有核实" in text
+        assert "Source-bound correction" not in text and "S01" not in text
+    assert [(item["key"], item["value"]) for item in options["options"]] == [("y", "continue"), ("n", "pause")]
+    assert correction in prompt and choices["options"][0]["label"] == "授权展示的一轮恢复"

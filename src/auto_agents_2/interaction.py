@@ -81,7 +81,15 @@ def wrap_prompt(text, columns):
 
 def question_for_display(prompt, interaction):
     """Present recovery choices without rewriting their stored question or answer identity."""
-    if not prompt.startswith("当前故障：\n") or [o["key"] for o in interaction.get("options", [])] != ["y", "n"]:
+    if [o["key"] for o in interaction.get("options", [])] != ["y", "n"]:
+        return prompt, interaction
+    if prompt.startswith("当前操作未通过路径、权限或候选完整性核对"):
+        return ("AA2 无法确认当前文件和保存的进度一致，已保留进度。\n"
+                "建议先暂停，查明问题后再重新检查。", interaction)
+    if not prompt.startswith("当前故障：\n"):
+        if "\n需要处理：" in prompt and "\n继续条件：" in prompt:
+            return ("有一项准备工作未能完成，项目进度已保存。\n"
+                    "建议先暂停，查看项目状态或请维护人员检查。处理好后可重新检查。", interaction)
         return prompt, interaction
     values = dict(re.findall(r"(?m)^(原恢复请求|允许范围|先执行)：([^\n]+)", prompt))
     action = {
@@ -94,14 +102,16 @@ def question_for_display(prompt, interaction):
     if not action or "恢复需要人工决定：" not in prompt:
         return prompt, interaction
     reason = values.get("原恢复请求", "")
-    if reason.startswith("visual_brief has unknown or duplicate source_refs: "):
+    if values["先执行"] == "provider_research" and reason.startswith("Source-bound correction "):
+        reason = "上一轮审查还有资料没有核实，需要补充核对后再审查。"
+    elif reason.startswith("visual_brief has unknown or duplicate source_refs: "):
         reason = "界面设计简报使用了无法核对的需求来源。"
     elif reason == "UI clarification requires a source-bound visual_brief":
         reason = "需求里缺少界面设计简报。"
-    elif reason and not re.search(r"[\u4e00-\u9fff]", reason):
-        reason = "上一轮的结果需要调整。"
+    else:
+        reason = "上一轮遇到的问题需要处理，完成后会重新检查。"
     repeated = "上一轮返回这个阶段后，同一个问题仍然存在。" in prompt
-    lines = [f"是否允许再{action}一轮？"]
+    lines = [f"是否继续一轮，{action}？"]
     if repeated:
         lines.append("上一轮处理后，同一个问题仍然存在。")
     if reason:

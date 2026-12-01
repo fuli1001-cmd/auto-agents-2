@@ -15,7 +15,7 @@ from .interaction import question_for_display, user_text
 STAGE_LABELS = {"clarify": "需求澄清", "coverage_review": "需求覆盖审查", "provider_research": "外部服务研究",
                 "prototype": "生成界面原型", "design": "架构设计", "plan": "任务规划", "implement": "开发实现",
                 "review": "独立审查", "verify": "最终验收", "readme": "更新文档",
-                "recovery_diagnosis": "故障独立诊断", "decision": "自动决策"}
+                "recovery_diagnosis": "检查问题原因", "decision": "确定下一步"}
 
 
 def runtime_instructions(project, preview=None, *, runtime_ready=True):
@@ -40,22 +40,16 @@ def runtime_instructions(project, preview=None, *, runtime_ready=True):
 
 def agent_label(data):
     stage, operation = data["stage"], data.get("operation", "")
-    label = STAGE_LABELS.get(stage, stage)
+    label = STAGE_LABELS.get(stage, "正在处理项目")
     if stage == "implement":
         label = {"dependencies": "修复依赖清单", "checks": "修复检查问题"}.get(data.get("repair_kind"), label)
     for key, value in (("prototype-review", "原型自动审查"), ("reintegration-prototype", "集成后原型审查"),
-                       ("recovery/diagnose", "故障独立诊断"), ("recovery/patch-review", "局部计划修订审查"),
+                       ("recovery/diagnose", "检查问题原因"), ("recovery/patch-review", "局部计划修订审查"),
                        ("recovery/patch/", "修订局部计划"),
-                       ("plan-review", "任务规划审查"), ("test-change-review", "测试与配置变更审查")):
+                       ("plan-review", "任务规划审查"), ("test-change-review", "复核项目检查")):
         if key in operation:
             label = value
-    if data.get("task_title"):
-        label += "（" + user_text(data["task_title"]) + "）"
-    model = data.get("model") or data.get("display_model")
-    effort = data.get("effort") or data.get("display_effort")
-    settings = (f"{model or '模型未知'} {effort or '推理未知'}"
-                if model or effort else "CLI 默认（未知）")
-    return f"{label}｜{data['provider']}｜{data.get('level') or '档位未知'}｜{settings}"
+    return label
 
 
 @dataclass
@@ -63,10 +57,8 @@ class Step:
     title: str
     started: float
     output: float | None = None
-    detail: str = ""
     done: int = 0
     total: int | None = None
-    provider_step: bool = False
 
     def line(self, now, outcome=None):
         stamp = time.strftime("%H:%M:%S", time.localtime(self.started))
@@ -74,16 +66,13 @@ class Step:
         duration = max(0, int(now - self.started))
         if outcome:
             state = {"success": "完成", "error": "失败", "interrupted": "已暂停",
-                     "verified": "检查通过", "unpassed": "复测结束，仍有检查未通过"}.get(outcome, outcome)
-            separator = " | " if self.provider_step else "｜"
-            return f"{prefix}{separator}{state}｜耗时 {duration}s"
-        suffix = f"｜已运行 {duration}s"
+                     "verified": "检查通过", "unpassed": "复测结束，仍有检查未通过"}.get(outcome, "已结束")
+            return f"{prefix}｜{state}｜耗时 {duration} 秒"
+        suffix = f"｜已运行 {duration} 秒"
         if self.total is not None:
             suffix += f"｜进度 {self.done}/{self.total}"
         suffix += ("｜尚未收到输出" if self.output is None
                    else f"｜最近输出 {max(0, int(now - self.output))} 秒前")
-        if self.detail:
-            suffix += "｜" + user_text(self.detail)
         if now - (self.output or self.started) >= 300:
             suffix += "｜⚠ 长时间无输出，状态待确认"
         return prefix + suffix
@@ -105,8 +94,8 @@ class ProgressDisplay:
             text = f"[{time.strftime('%H:%M:%S')}] {text}"
         self.console.print(Text(user_text(text)))
 
-    def start(self, key, label, when, total=None, *, provider_step=False):
-        self.steps[key] = Step(label, when, total=total, provider_step=provider_step)
+    def start(self, key, label, when, total=None):
+        self.steps[key] = Step(label, when, total=total)
         if not self.tty:
             self.message(f"[{time.strftime('%H:%M:%S', time.localtime(when))}] {label}")
 
@@ -119,25 +108,21 @@ class ProgressDisplay:
         kind, data, when = event["kind"], event["data"], event["time"]
         key = data.get("attempt", data.get("activity", "agent"))
         if kind == "agent.started":
-            self.start(key, agent_label(data), when, provider_step=True)
+            self.start(key, agent_label(data), when)
         elif kind == "activity.started":
-            self.start(key, data["label"], when, data.get("total"))
+            label = re.sub(r"（[^）]+）(?:｜.*)?$", "", user_text(data["label"]))
+            self.start(key, label, when, data.get("total"))
         elif kind in {"agent.output", "activity.output", "activity.progress"}:
             step = self.steps.get(key)
             if step:
                 if data.get("last_output") is not None:
                     step.output = data["last_output"]
-                if data.get("detail"):
-                    step.detail = data["detail"]
                 step.done = data.get("done", step.done)
                 step.total = data.get("total", step.total)
-        elif kind == "agent.spawned" and key in self.steps:
-            self.steps[key].detail = "进程已启动"
         elif kind in {"agent.finished", "activity.finished"}:
             self.finish(key, when, data.get("outcome", "success" if data.get("complete") else "error"))
         elif kind == "agent.retrying":
-            self.message(f"[{time.strftime('%H:%M:%S', time.localtime(when))}] 调用失败，准备重试"
-                         f"｜{data['provider']}｜第 {data['retry']} 次｜等待 {data['delay']}s")
+            self.message(f"当前步骤暂时未完成，{data['delay']} 秒后自动重试。")
         elif kind == "question.waiting":
             self.message(data["label"])
             if not self.tty:
@@ -154,50 +139,40 @@ class ProgressDisplay:
                 if (isinstance(row, dict) and isinstance(row.get("name"), str)
                         and re.fullmatch(r"filesystem|host:[A-Z]", row["name"])
                         and type(row.get("free")) is int and row["free"] >= 0):
-                    name = "项目文件系统" if row["name"] == "filesystem" else row["name"]
+                    name = "项目文件系统" if row["name"] == "filesystem" else row["name"].removeprefix("host:") + " 盘"
                     volumes.append(f"{name} 剩余 {row['free'] / 1024**3:.2f} GiB")
             minimum = data.get("minimum_free_bytes")
             floor = f"{minimum / 1024**3:.2f} GiB" if type(minimum) is int and minimum >= 0 else "待核验"
-            reason = "实际存储空间不足" if kind.endswith("_low") else "实际存储卷空间待核验"
+            reason = "实际存储空间不足" if kind.endswith("_low") else "暂时无法确认剩余空间"
             details = "；".join(volumes)
             self.message(f"存储空间告警｜{reason}｜{details}｜最低 {floor}"
-                         "｜请释放所列卷空间或恢复宿主探测；新工作派发前重新核验。")
+                         "｜请检查磁盘空间，AA2 会在继续前重新确认。")
         elif kind == "tasks.planned":
             self.message(f"任务计划｜共 {data['total']} 个任务｜已验收 {data['done']}/{data['total']}")
         elif kind == "task.started":
-            self.message(f"正在执行第 {data['index']}/{data['total']} 个任务｜{data['task']}｜{data['title']}")
+            self.message(f"正在执行第 {data['index']}/{data['total']} 个任务")
         elif kind == "task.integrated":
             self.message(f"任务验收 {data['done']}/{data['total']}")
         elif kind == "task.baseline_refreshed":
-            action = "保留实现并重新验证" if data["action"] == "reverify" else "保留旧候选并在新基线上修复"
-            self.message(f"更新任务依赖基线｜{data['task']}｜{action}")
-        elif kind == "provider.changed":
-            self.message(f"provider 已切换：{data['to']}")
+            self.message("前面的任务有更新，正在检查当前任务。")
         elif kind == "design_reentry.blocked" and data.get("code") == "CANDIDATE_WORKSPACE_PREPARATION":
-            self.message("准备工作区时暂停。项目进度已保存。")
-        elif kind == "delivery.inputs_preserved":
-            self.message(f"发布输入已核对｜保留 {data['retained_inputs']} 个原有输入｜继续主目录运行验收")
-        elif kind == "workflow.internal_error":
-            self.message(f"aa2 内部错误｜{data['exception_type']}｜故障编号 {data['incident_id']}｜已保留现场并停止本次执行")
+            self.message("准备工作时暂停，已保存进度。")
         elif kind == "plan.patch_activated":
-            self.message(f"计划修订已生效｜版本 {data['revision']}｜复验任务：{', '.join(data['affected'])}")
+            self.message("任务计划已更新，将重新检查受影响的任务。")
         elif kind == "replan.completed":
             stage = STAGE_LABELS.get(data["stage"])
             if stage:
                 self.message(f"返回「{stage}」继续修订")
         elif kind == "run.updated" and data.get("delivery_phase"):
-            self.message("交付｜" + {"ready": "核对目标分支", "reintegrating": "隔离集成与复测", "publishing": "更新主目录",
-                "published": "主目录已更新", "runtime": "准备主目录运行环境", "repairing_runtime": "隔离修复运行检查",
-                "complete": "交付完成"}.get(data["delivery_phase"], data["delivery_phase"]))
-        elif kind == "delivery.completed":
-            self.message(f"交付完成｜{data['target']}｜{data['commit'][:12]}")
+            self.message("交付｜" + {"ready": "准备交付", "reintegrating": "合并成果并检查", "publishing": "保存项目成果",
+                "published": "项目成果已保存", "runtime": "准备运行环境", "repairing_runtime": "修复运行问题",
+                "complete": "交付完成"}.get(data["delivery_phase"], "正在处理"))
 
     def refresh(self, now=None):
         now = time.time() if now is None else now
         if not self.tty:
             return
-        # Let Rich account for wrapped rows on narrow terminals; never hide the
-        # output age or warning behind a long model/profile name.
+        # Let Rich wrap long progress rows without losing the activity warning.
         lines = Group(*(Text(s.line(now), overflow="fold") for s in self.steps.values()))
         if not self.steps:
             self.pause()

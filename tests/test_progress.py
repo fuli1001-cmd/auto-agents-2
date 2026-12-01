@@ -50,7 +50,7 @@ def test_live_steps_keep_history_and_isolate_parallel_output(monkeypatch):
     assert "尚未收到输出" in frames[-1][1]
     display.event(event("activity.finished", 120, activity="a", outcome="success"))
     display.refresh(121)
-    assert "原型检查｜完成｜耗时 20s" in output.getvalue()
+    assert "原型检查｜完成｜耗时 20 秒" in output.getvalue()
     assert len(frames[-1]) == 1 and "独立审查" in frames[-1][0]
     display.event(event("activity.output", 122, activity="a", last_output=122))  # Late event ignored.
     display.refresh(450)
@@ -72,7 +72,7 @@ def test_plain_output_only_records_step_transitions():
         display.refresh(now)
     assert output.getvalue() == before
     display.event(event("activity.finished", 110, activity="a", outcome="success"))
-    assert "执行测试｜完成｜耗时 10s" in output.getvalue()
+    assert "执行测试｜完成｜耗时 10 秒" in output.getvalue()
     assert "最近输出" not in output.getvalue()
 
 

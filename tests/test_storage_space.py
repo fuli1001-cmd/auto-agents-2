@@ -329,8 +329,8 @@ def test_storage_notice_is_visible_and_omits_native_details(tty, kind):
     payload["volumes"].append({"name": "EXAMPLE_PRIVATE_UNVERIFIED_LABEL", "free": 0})
     display.event({"kind": kind, "time": 101, "data": payload})
     result = output.getvalue()
-    assert "存储空间告警" in result and "host:E 剩余 4.00 GiB" in result
-    assert "最低 5.00 GiB" in result and "新工作派发前重新核验" in result
+    assert "存储空间告警" in result and "E 盘 剩余 4.00 GiB" in result
+    assert "最低 5.00 GiB" in result and "AA2 会在继续前重新确认" in result
     assert "EXAMPLE_PRIVATE" not in result
     assert display.steps == before
     display.close()
