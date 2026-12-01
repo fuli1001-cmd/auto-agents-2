@@ -460,10 +460,24 @@ class RecoveryPolicy:
             history_key = f"recovery/gate-history/{pending['generation'] - 1}"
             history = self.store.get(rid, history_key)
             previous = (history or {}).get("pending") or {}
-            repeated_reentry = (previous.get("generation") == pending["generation"] - 1
-                and previous.get("granted") is True and previous.get("stage") == pending["stage"]
-                and isinstance(previous.get("reason"), str)
-                and reentry_reason(previous["reason"]) == reentry_reason(pending["reason"]))
+            same_stage = (previous.get("generation") == pending["generation"] - 1
+                          and previous.get("granted") is True and previous.get("stage") == pending["stage"]
+                          and isinstance(previous.get("reason"), str))
+            if same_stage:
+                repeated_reentry = reentry_reason(previous["reason"]) == reentry_reason(pending["reason"])
+                correction = failure.evidence.get("authority_correction")
+                previous_permit = previous.get("permit")
+                if correction and previous_permit:
+                    receipt = self.store.get(rid, previous_permit) or {}
+                    prior = receipt.get("authority_failure", {}).get("evidence", {}).get("authority_correction") or {}
+                    # A new review ID can describe the same source correction.
+                    if (receipt.get("outcome") == {"status": "gate_reset", "stage": pending["stage"]}
+                            and prior.get("owner") == correction.get("owner") == pending["stage"]
+                            and prior.get("reason") == previous["reason"]
+                            and correction.get("lineage") and prior.get("lineage") == correction["lineage"]
+                            and prior.get("progress_facts") == correction.get("progress_facts")):
+                        repeated_reentry = True
+                    guards[previous_permit] = receipt or None
             guards.update({"replanning/pending": pending, history_key: history})
             rule = not repeated_reentry
         routing = route_action(failure, suggested.action, enabled=cfg.enabled,
