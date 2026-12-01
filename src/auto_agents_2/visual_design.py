@@ -70,7 +70,10 @@ def validate_brief(assessment, raw, answers, *, required=False):
         raise InvalidStructuredResponse("A visual_brief requires frontend=true")
     sources = brief_sources(raw, answers, assessment.get("requirements", []))
     for field in BRIEF_FIELDS:
-        refs = brief[field]["source_refs"]
+        # The original input field is an unambiguous alias only when supplied.
+        # Normalize for validation, not in retained metadata or its identity.
+        refs = ["user:original" if ref == "raw_requirements" and "user:original" in sources else ref
+                for ref in brief[field]["source_refs"]]
         if len(refs) != len(set(refs)) or not set(refs) <= set(sources):
             raise InvalidStructuredResponse("visual_brief has unknown or duplicate source_refs: " + field)
     if (brief["design_update"] == "required" and assessment.get("prototype_paths")

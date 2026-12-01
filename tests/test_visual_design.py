@@ -65,6 +65,33 @@ def test_external_material_cannot_mint_brief_sources(field):
         validate_brief(spec, "A workspace", [], required=True)
 
 
+def test_original_requirements_field_alias_preserves_retained_brief(tmp_path):
+    workflow, rid, spec, service, source = setup(tmp_path)
+    assessment = spec.model_dump()
+    assessment["visual_brief"]["audience"]["source_refs"] = ["raw_requirements"]
+    before = copy.deepcopy(assessment)
+    validate_brief(assessment, source["raw_requirements"], [], required=True)
+    service.bind_brief(rid, assessment, source)
+    retained = service.brief(rid, assessment, source)
+    assert assessment == before
+    assert retained["specification_hash"] == digest(before)
+    assert retained["visual_brief"] == before["visual_brief"]
+    assert workflow.store.get(rid, "ui_design/brief") == retained
+
+
+@pytest.mark.parametrize(("raw", "refs"), [
+    ("", ["raw_requirements"]),
+    ("UI", ["raw_requirements", "user:original"]),
+    ("UI", ["raw_requirements", "raw_requirements"]),
+])
+def test_original_requirements_field_alias_cannot_mint_or_duplicate_source(raw, refs):
+    assessment = IntakeResult(summary="UI", document="UI", frontend=True,
+                              visual_brief=visual_brief()).model_dump()
+    assessment["visual_brief"]["audience"]["source_refs"] = refs
+    with pytest.raises(InvalidStructuredResponse, match="unknown or duplicate source_refs: audience"):
+        validate_brief(assessment, raw, [], required=True)
+
+
 def test_new_ui_requires_brief_but_backend_and_unchanged_ui_do_not():
     legacy = IntakeResult(summary="UI", document="UI", frontend=True)
     with pytest.raises(InvalidStructuredResponse, match="requires"):
