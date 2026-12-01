@@ -299,6 +299,11 @@ class BrowserCache:
         if download_configuration(variables):
             raise PolicyViolation("Legacy browser import requires the default Playwright download identity")
         spec = driver_identity(package, ["chromium"], variables)
+        version = next((row.get("browserVersion") for row in spec["browsers"]["browsers"]
+                        if row["name"] == "chromium"), None)
+        if not isinstance(version, str) or not version:
+            raise ToolchainUnavailable("controller Chromium", "metadata_unavailable",
+                                       "恢复所选 Playwright 的 Chromium 版本清单")
         cache, manager = self.cache, self.manager
         consumer = manager.root / "browser-bindings/controller.json"
         run = manager.store.current(unfinished=True)
@@ -331,8 +336,7 @@ class BrowserCache:
                     async with async_playwright() as playwright:
                         browser = await playwright.chromium.launch()
                         try:
-                            chromium = next(row for row in spec["browsers"] if row["name"] == "chromium")
-                            if browser.version != chromium["browserVersion"]:
+                            if browser.version != version:
                                 raise PolicyViolation("The old browser does not report the selected driver's version")
                         finally:
                             await browser.close()

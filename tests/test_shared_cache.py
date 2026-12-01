@@ -136,6 +136,44 @@ async def test_design_catalog_uses_one_shared_pinned_index(tmp_path, monkeypatch
     assert len(calls) == 1 and calls[0].is_relative_to(tmp_path / "first/.aa2/tmp")
 
 
+async def test_controller_browser_import_matches_native_version_before_publication(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from auto_agents_2.browser_cache import BrowserCache
+
+    playwright = pytest.importorskip("playwright.async_api")
+    manager, _, work, calls, _ = fake_installer(tmp_path / "project", tmp_path / "shared")
+    package = work / "node_modules/playwright-core"
+    cli = work / "node_modules/playwright/cli.js"
+    write_json(package / "browsers.json", {"browsers": [{"name": "chromium", "revision": "123",
+                                                        "browserVersion": "123.0.0.0"}]})
+    monkeypatch.setattr("auto_agents_2.browser_cache.controller_driver", lambda: (Path(sys.executable), package, cli))
+    monkeypatch.setattr("auto_agents_2.browser_cache.local_chromium_ready", lambda path: True)
+    source = browser_source(tmp_path / "legacy")
+    version = "other"
+
+    async def launch():
+        assert Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"]) != source
+        async def close():
+            pass
+        return SimpleNamespace(version=version, close=close)
+
+    @asynccontextmanager
+    async def run_playwright():
+        yield SimpleNamespace(chromium=SimpleNamespace(launch=launch))
+
+    monkeypatch.setattr(playwright, "async_playwright", run_playwright)
+    browser = BrowserCache(manager)
+    with pytest.raises(PolicyViolation, match="selected driver's version"):
+        await browser.import_controller(work, source)
+    assert not list((browser.cache.root / "objects").iterdir())
+    version = "123.0.0.0"
+    record = await browser.import_controller(work, source)
+    assert browser.prototype_ready()["object_id"] == record["object_id"]
+    assert record["provenance"] is None and len(calls) == 2
+
+
 @pytest.mark.parametrize("unsafe", ["symlink", "writable_by_others"])
 def test_unsafe_cache_root_is_rejected(tmp_path, unsafe):
     config, _, _ = project(tmp_path / "project", tmp_path / "shared")
