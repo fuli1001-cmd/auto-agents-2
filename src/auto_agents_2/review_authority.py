@@ -314,6 +314,21 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
         "project", "implementation", "candidate_changes", "checks", "evidence", "browser_evidence",
         "implemented_visuals", "verification_observation", "source_history", "retrieved_sources",
         "design_documents", "preview_contracts", "retained_candidates", "failure", "assessment"}}
+    if mapping := context.get("ui_comparison_mapping"):
+        observations["ui_comparison_mapping"] = digest(mapping)
+        criteria.append({"id": "stage:ui_mapping", "kind": "controller_rule", "owner": owner,
+                         "source": "controller", "statement":
+                         "Check that the mapped production preview preserves every approved UI scenario, fixture, "
+                         "and ordering of actions, and starts with a reproducible representative page."})
+    if comparison := context.get("ui_comparison"):
+        for pair in comparison["pairs"]:
+            name = "ui-comparison:" + pair["id"]
+            observations[name] = digest(pair)
+            criteria.append({"id": "stage:" + name, "kind": "controller_rule", "owner": owner,
+                             "source": "controller", "statement":
+                             f"Assess comparable real prototype/production screenshots for {pair['id']} at both "
+                             "viewports. Cite concrete UI observations and map blocking differences to the actual "
+                             "accepted requirement. This criterion records that the comparison was performed."})
     observations["candidate"] = digest(candidate)
     from .recovery import check_rows
     execution = check_rows(context)

@@ -10,10 +10,12 @@ from .candidate_workspace import (
     source_identity_scope,
 )
 from .design import DesignCatalog
+from .errors import AA2Error
 from .faults import StateConflict
 from .models import DocumentMetadata, ReviewResult
 from .prototype_contract import design_selection_feedback
 from .prototype_review import review_valid
+from .ui_comparison import PROTOTYPE_WIRE, REFERENCE, document_text, enabled, observed_reference
 from .util import digest
 from .visual_design import UIDesign
 from .workspace import git, tree_hash
@@ -138,6 +140,8 @@ class CandidatePrototype:
             if specification.visual_brief and specification.visual_brief.design_update == "required" and "DESIGN.md" not in paths:
                 raise Replan("clarify", "Required DESIGN.md synchronization needs formal prototype_paths revision")
             request = dict(context)
+            if enabled(self.store, rid):
+                request["controller_ui_scenarios"] = PROTOTYPE_WIRE
             if (integration / "DESIGN.md").is_file():
                 request["design_baseline"] = (integration / "DESIGN.md").read_text()
             else:
@@ -277,6 +281,19 @@ class CandidatePrototype:
             if not engine.approvals.browser_report_current(report, binding, actions, engine.browser_check_version(),
                     expected_routes=engine.approvals.routes(work, actions)):
                 raise StateConflict("Prototype browser evidence is stale or incomplete")
+            reference = None
+            if "controller_ui_scenarios" in pending["request"]:
+                try:
+                    reference = observed_reference(document_text(engine, document.model_dump()), actions,
+                        pending["visuals"], [r.id for r in specification.requirements], binding["identity"])
+                except StateConflict:
+                    raise
+                except AA2Error as error:
+                    raise Replan("prototype", str(error)) from error
+                if pending.get("ui_reference") not in (None, reference):
+                    raise StateConflict("The reviewed UI comparison scenarios changed")
+                pending["ui_reference"] = reference
+                self.store.checkpoint(rid, KEY, pending)
             basis, source = engine.approvals.review_inputs(rid, work, actions, pending["visuals"])
             if "review" not in pending:
                 from .ordinary_provider_ticket import prototype_review_operation, prototype_review_source
@@ -284,6 +301,11 @@ class CandidatePrototype:
                     "review_kind": "prototype", "design_evidence": pending["retrieved"],
                     "browser_evidence": pending["visuals"], "controller_browser_report": report,
                     "project": engine.contexts.build(work)}
+                if reference:
+                    review_context["ui_reference"] = reference
+                    review_context["controller_ui_scenarios"] = (
+                        "Check that scenarios cover material affected UI states and that actual browser assertions "
+                        "support the declared synthetic fixture. Report deficiencies against accepted requirements.")
                 operation = prototype_review_operation(ref, pending)
                 with prototype_review_source(self.store, ref, pending, review_context, operation=operation):
                     review = await engine._invoke("review", review_context, ReviewResult, work, rid, operation, fresh=True,
@@ -321,6 +343,8 @@ class CandidatePrototype:
             self.require_inputs(rid, integration, pending)
             engine.workspaces.handoff_candidate(candidates, ref, integration)
             updates.update({"prototype": stage_data, KEY: {**pending, "integrated": True}})
+            if reference is not None:
+                updates[REFERENCE] = reference
             self.store.publish_candidate_stage(rid, "prototype", pending, candidates.record(ref),
                                                pending["authority_sources"], updates)
             context["prototype_approval"] = engine.approvals.context(updates["prototype_approval"], actions=actions)

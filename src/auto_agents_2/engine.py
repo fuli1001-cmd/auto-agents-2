@@ -87,6 +87,7 @@ from .plan_review_recovery import PlanReviewRecovery
 from .plan_revision import materialize_plan
 from .planning import ready_batch, validate_plan
 from .preview_evidence import PreviewEvidence
+from .ui_comparison import MAPPING, PLAN_WIRE, UIComparison
 from .profiles import ProjectProfile
 from .progress import observe_activity, safe_event
 from .proposal_recovery import ProposalRecovery
@@ -1383,11 +1384,24 @@ class WorkflowEngine:
             context = {**context, "controller_research_output": research_output_contract(
                 research.get("output_protocol") if isinstance(research, dict) else None)}
         purpose = context.get("review_kind", "implementation") if stage == "review" else stage
+        from .web_guidance import guidance_context
+        guidance = guidance_context(self, rid, purpose, context)
+        if guidance:
+            context = {**context, "web_guidance": guidance}
+        if stage == "verify" and "implemented_visuals" in context and "ui_comparison" not in context:
+            plan = self.store.get(rid, "plan")
+            if plan:
+                context = {**context, **UIComparison(self).final(rid, parse_plan(plan), context["implemented_visuals"])}
         if purpose in UI_PURPOSES and not (stage == "review" and purpose == "prototype"):
             spec = self.store.get(rid, "clarify", {})
             controlled = prototype_context(self, rid)
             context = {**context, **UIDesign(self.store, self.artifacts).context(
                 rid, spec, controlled["prototype_requirement_source"])}
+        if purpose == "design" and UIComparison(self).reference(rid):
+            context = {**context, "controller_formal_ui_selection": (
+                "Determine the formal framework and components from accepted user requirements, the existing app "
+                "and project needs. The approved static prototype supplies the visual and interaction baseline. "
+                "Prototype asset choices are only mandatory when an accepted formal requirement specifies them.")}
         if stage == "prototype":
             context = {**context, **prototype_context(self, rid),
                        "controller_prototype_output": prototype_output_contract(
@@ -3066,9 +3080,11 @@ class WorkflowEngine:
         context.update(self._task_design_context(rid, work))
         context["source_history"] = SourceHistory(self).collect_plan(rid, work, plan)
         context["preview_contracts"] = PreviewEvidence(self).contracts(rid, plan)
+        comparison = UIComparison(self).final(rid, plan, visuals)
+        context.update(comparison)
         review_key = digest([verify_key, [r.model_dump() for r in evidence], visuals,
                              context["design_review"], context["source_history"], context["preview_contracts"],
-                             context["verification_observation"]])
+                             context["verification_observation"], *([comparison] if comparison else [])])
         cached_review = self.store.get(rid, "verify/review") if self.store.get(rid, "verify/review_identity") == review_key else None
         if cached_review and not self.authority.reusable(rid, cached_review):
             cached_review = None
@@ -3173,6 +3189,12 @@ class WorkflowEngine:
             return environment
 
     async def _develop(self, rid, integration, plan, context):
+        try:
+            UIComparison(self).current(rid, plan)
+        except StateConflict:
+            raise
+        except AA2Error as error:
+            raise Replan("plan", str(error)) from error
         cfg = self.config.load()
         from .codex_ordinary_scope import active as ordinary_codex
         from .codex_project_scope import active as first_codex_project
@@ -4270,6 +4292,9 @@ class WorkflowEngine:
             if context["specification"] != self.store.get(rid, "clarify"):
                 raise StateConflict("Planner context differs from the accepted specification")
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/plan", "aa2: accepted planning inputs")
+            reference = UIComparison(self).reference(rid)
+            if reference:
+                context = {**context, "ui_reference": reference, "controller_ui_mapping": PLAN_WIRE}
             spec = CandidateSpec.for_run(self.store, run=rid, operation="plan", stage="plan", purpose="initial_plan",
                 generation=self.store.run(rid)["data"].get("replans", 0) + 1, allowed_paths=["docs/aa2/plan.md"],
                 sensitive_paths=self.config.load().sensitive_paths, contracts={"authority": digest(sources)})
@@ -4333,11 +4358,16 @@ class WorkflowEngine:
             review_context = dict(pending["request"])
             try:
                 validate_plan(document, unmet, coverage_verified=verification_only)
+                mapping = UIComparison(self).prepare_mapping(rid, document)
+                if mapping:
+                    review_context["ui_comparison_mapping"] = mapping
                 review_context["unsupported_evidence_obligations"] = validate_obligations(document, review_context)
                 for task in document.tasks:
                     verification_commands(task.checks, work, document.runtime_prepare)
                 review_context["verification_contract"] = self._verification_contract(verification_commands(
                     [*document.final_checks, *document.runtime_probes], work, document.runtime_prepare, prepare_all=True))
+            except StateConflict:
+                raise
             except AA2Error as exc:
                 # Invalid authored metadata returns to its existing owner before
                 # origin registration or independent acceptance, as in legacy planning.
@@ -4399,6 +4429,8 @@ class WorkflowEngine:
             candidates.verify_seal(ref, ref.seal)
             updates = {"plan": document.model_dump(), key: {**pending, "commit": commit, "integrated": True},
                        **activation_updates(admission), **authority_updates}
+            if mapping:
+                updates[MAPPING] = mapping
             if rebuilding:
                 self.authority.commit(rid, "plan", document.model_dump(), review, updates, work)
             else:
@@ -4565,7 +4597,17 @@ class WorkflowEngine:
             raise RecoveryNeeded(self._task_failure(rid, task, saved, kind="evidence", step="preview_stale",
                                                    record_outcome=record_outcome))
         review_context.update(preview)
+        review_context.update(UIComparison(self).first_context(rid, task, plan, ref, environment))
         return review_context
+
+    async def _first_ui_preview(self, rid, task, plan, ref, environment, saved):
+        try:
+            await UIComparison(self).first_page(rid, task, plan, ref, environment)
+        except PrototypeBrowserError as error:
+            updated = {**saved, "phase": "rejected", "ui_comparison_error": str(error)}
+            self.store.checkpoint(rid, "develop/task/" + task.id, updated)
+            raise RecoveryNeeded(self._task_failure(rid, task, updated, kind="checks", step="ui_comparison",
+                                                   verification_error=str(error))) from error
 
     async def _candidate_task(self, rid, task, base, plan, context, *, legacy_reassessment=None):
         from .candidate_workspace import (
@@ -4982,6 +5024,9 @@ class WorkflowEngine:
                 from .candidate_preparation_task import publish_tested
                 saved = publish_tested(self, rid, task, plan, saved, environment, preparation_observation)
                 from .candidate_preparation_review import review as review_preparation
+                with execution_scope(candidates.execution_binding(ref,
+                        self._task_commands(rid, task, work, plan), environment=environment.execution_binding()), candidates):
+                    await self._first_ui_preview(rid, task, plan, ref, environment, saved)
                 preparation_review = await review_preparation(self, rid, task, plan, saved, environment, context)
                 from .candidate_preparation_task import publish_reviewed
                 saved = publish_reviewed(self, rid, task, plan, saved, environment, preparation_review, context)
@@ -5035,6 +5080,7 @@ class WorkflowEngine:
                         "kind": failure.kind, "evidence": key, "observation": digest(failure.evidence)})
                     raise RecoveryNeeded(failure)
                 observation = self._require_task_evidence(rid, task, saved, commands, checks, work, environment)
+                await self._first_ui_preview(rid, task, plan, ref, environment, saved)
                 review_context = self._implementation_review_context(rid, task, saved, plan, context,
                     change.model_dump(), ref, observation, environment)
                 review_key = key + "/candidate-review/" + digest([ref.seal, saved.get("observation_id"), saved.get("recovery_permit")])

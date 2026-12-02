@@ -621,6 +621,9 @@ class Store:
                 raise IncompleteIteration("上一轮迭代尚未完成")
             rid = identifier("run")
             data = {"source": source, "config": redact(config), "outcome": "", "replans": 0}
+            if original_project is not None:
+                from .ui_comparison import VERSION
+                data["ui_comparison_version"] = VERSION
             db.execute("INSERT INTO runs VALUES(?,?,?,?,?,?)",
                        (rid, "RUNNING", "capture", now(), now(), json.dumps(data)))
             if original_project is not None:
@@ -1530,6 +1533,11 @@ class Store:
                         or approval.get("actions_hash") != digest(updates[owner].get("browser_actions", []))
                         or {k: v for k, v in updates[owner].items() if k != "verified_sources"} != pending["document"]):
                     raise StateConflict("Prototype publication lost its exact review, consent or upstream source")
+                from .ui_comparison import REFERENCE
+                reference = pending.get("ui_reference")
+                if reference is not None and (updates.get(REFERENCE) != reference
+                        or reference["prototype_identity"] != binding["identity"]):
+                    raise StateConflict("Prototype UI scenarios lost their approval binding")
                 validate_prototype(review["review"], review["basis"], review["source"])
                 if review["review"].get("approved") is not True:
                     raise StateConflict("A rejected prototype review cannot publish")
