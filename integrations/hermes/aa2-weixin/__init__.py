@@ -125,13 +125,15 @@ def resolve(text, live, items, event):
         code, text = found[1], quoted[2].strip()
     elif selected:
         code, text = selected[1].lower(), selected[2].strip()
-    elif previous and (re.fullmatch(CODE, text, re.I) or text in {"确认", "确认提交"}):
+    elif previous and not previous.get("unresolved") and (re.fullmatch(CODE, text, re.I) or text in {"确认", "确认提交"}):
         code = text[1:].lower() if text.lower().startswith("q") else previous.get("code")
         if not code or code not in previous["codes"]:
             return {"reply": handled("请用上条消息列出的问题短码选择题目。")}
         text = previous["answer"]
     if draft.exists():
         draft.unlink()
+    if previous.get("unresolved") and text in {"确认", "确认提交"} and not code:
+        return {"reply": handled("请说明要提交哪条答案，以免把聊天误记为答复。")}
     if text.rstrip("？?") in STATUS:
         return {"reply": handled(describe(live, True))}
     candidates = [item for item in items if not code or item[2]["code"] == code]
@@ -151,6 +153,14 @@ def resolve(text, live, items, event):
         value = explicit[1].strip()
         choice = [(item, o["key"]) for item in candidates for o in item[2]["options"]
                   if value in {o["key"], o["label"]}]
+    # A user may name the subject as well as the choice, e.g. 导出格式选 Excel.
+    if not choice:
+        named = re.fullmatch(r"(.{1,80}?)(?:选择|就用|选用|用|选)\s*(.+?)[。！!]?", text, re.S)
+        if named:
+            subject, value = (v.strip() for v in named.groups())
+            choice = [(item, o["key"]) for item in candidates for o in item[2]["options"]
+                      if (subject in item[2]["prompt"] or subject == item[1]["project"])
+                      and value in {o["key"], o["label"]}]
     confirmed = bool(previous and text == previous.get("answer") and code in previous.get("codes", []))
     recent_change = any((d / "retired").exists() and time.time() - (d / "retired").stat().st_mtime < LEASE
                         for d, _, _ in candidates)
@@ -173,8 +183,7 @@ def resolve(text, live, items, event):
         # as a possible answer, never let model-generated text become a user's answer.
         codes = [i[2]["code"] for i in candidates if not i[2]["options"]]
         if codes:
-            atomic_json(draft, {"code": codes[0] if len(codes) == 1 else None,
-                                "codes": codes, "answer": text, "event": event})
+            atomic_json(draft, {"codes": codes, "answer": text, "event": event, "unresolved": True})
         return {}
     directory, state, q = item
     frozen = {key: q[key] for key in ("binding", "id", "artifact")}
@@ -201,6 +210,8 @@ def incoming(platform, source, message_id, text, **kwargs):
     peer = owner()
     if (platform == "weixin" and peer and source.get("chat_type") == "dm" and source.get("chat_id") == peer
             and source.get("user_id") == peer and message_id):
+        root().mkdir(mode=0o700, parents=True, exist_ok=True)
+        (root() / "inbound").touch(mode=0o600)
         explicit_lane = re.match(r"普通聊天[：:]\s*(Q[a-f0-9]{10}\b.*)", text, re.S | re.I)
         if explicit_lane:
             text = explicit_lane[1]
@@ -224,8 +235,51 @@ def context(platform="", sender_id="", user_message="", **kwargs):
     if draft.exists():
         prior = json.loads(draft.read_text())
         if prior.get("answer") == user_message:
-            guide += "如果本条确实像答案或意图不清，可请用户回复确认或对应的Q短码，提交上条原话。"
+            guide += ("如果用户明确在回答唯一匹配的自由文本问题，用 aa2_reply_intent 绑定用户这条原话。"
+                      "目标或意图有歧义时选择 clarify，引导用户确认。聊天和追问不要调用。"
+                      f" 当前入站编号 {prior['event']}。")
     return {"context": guide + "\n" + describe(live, True)}
+
+
+def bound_dm():
+    from gateway.session_context import get_session_env
+    peer = owner()
+    return (get_session_env("HERMES_SESSION_PLATFORM") == "weixin" and peer
+            and get_session_env("HERMES_SESSION_CHAT_TYPE") == "dm"
+            and get_session_env("HERMES_SESSION_USER_ID") == peer
+            and get_session_env("HERMES_SESSION_CHAT_ID") == peer
+            and not get_session_env("HERMES_CRON_SESSION"))
+
+
+def interpret(args, **kwargs):
+    """The model can select a question, but cannot supply or edit a user's answer."""
+    if not bound_dm():
+        return "仅限绑定微信私聊。"
+    with locked(root()):
+        draft = root() / "clarification"
+        if not draft.exists() or time.time() - draft.stat().st_mtime > 1800:
+            return "当前没有可关联的原话。"
+        prior = json.loads(draft.read_text())
+        code = str(args.get("question", "")).removeprefix("Q").lower()
+        if (not prior.get("unresolved") or args.get("event") != prior.get("event")
+                or code not in prior["codes"] or args.get("intent") not in {"answer", "clarify"}):
+            return "消息或问题已变化。"
+        matches = [item for item in offered(states()) if item[2]["code"] == code and not item[2]["options"]]
+        if len(matches) != 1:
+            return "问题已变化。"
+        item = matches[0]
+        if args["intent"] == "clarify" or len(prior["codes"]) != 1:
+            atomic_json(draft, dict(prior, unresolved=False, code=code, codes=[code]))
+            return f"请问用户是否将其上一条原话提交给 Q{code}，回复确认即可。"
+        directory, state, q = item
+        event = prior["event"]
+        frozen = {k: q[k] for k in ("id", "binding", "artifact")}
+        result = {"enqueue": {"project_id": directory.name, "run": state["run"], "q": frozen},
+                  "answer": prior["answer"]}
+        atomic_json(root() / ("msg-" + event), result)
+        submitted = submit(item, event, prior["answer"])
+        draft.unlink()
+        return submitted["reply"]
 
 
 def register(ctx):
@@ -234,3 +288,10 @@ def register(ctx):
         return
     ctx.register_hook("post_gateway_admission", incoming)
     ctx.register_hook("pre_llm_call", context)
+    name = "aa2_reply_intent"
+    schema = {"name": name, "description": "关联当前已认证用户对 aa2 自由文本题的原始答复。有歧义时请求确认。",
+              "parameters": {"type": "object", "required": ["event", "question", "intent"],
+                             "additionalProperties": False, "properties": {
+                                 "event": {"type": "string"}, "question": {"type": "string"},
+                                 "intent": {"type": "string", "enum": ["answer", "clarify"]}}}}
+    ctx.register_tool(name=name, toolset="aa2-weixin", schema=schema, handler=interpret)

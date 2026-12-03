@@ -97,11 +97,15 @@ def test_expired_quote_and_unauthorized_sources(relay, tmp_path):
     assert valid_host("user@example.test") and not valid_host("-oProxyCommand=untrusted")
 
 
-def test_free_text_question_confirmation_and_quote(relay, tmp_path):
+def test_free_text_question_confirmation_and_quote(relay, tmp_path, monkeypatch):
     _, state, directory = pending(relay, tmp_path, options=False)
     assert inbound(relay, "这两种有什么区别？", "m1") is None
     assert not list(directory.glob("in-*"))
     inbound(relay, "深蓝色，保留表头", "m2")
+    monkeypatch.setattr(relay, "bound_dm", lambda: True)
+    event = hashlib.sha256(b"m2").hexdigest()
+    code = state["questions"][0]["code"]
+    assert "回复确认" in relay.interpret({"intent": "clarify", "event": event, "question": code})
     inbound(relay, "确认", "m3")
     req, = sync(directory.name, state)
     assert req["answer"] == "深蓝色，保留表头"
@@ -187,3 +191,37 @@ async def test_worker_loss_isolated_and_parent_shutdown(tmp_path, monkeypatch):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert children[-1].returncode == 0
+
+
+def test_hermes_can_only_route_the_bound_original_utterance(relay, tmp_path, monkeypatch):
+    store, state, directory = pending(relay, tmp_path, options=False)
+    assert inbound(relay, "一家人共用，保留多账号", "m1") is None
+    event = hashlib.sha256(b"m1").hexdigest()
+    args = {"intent": "answer", "event": event, "question": state["questions"][0]["code"]}
+    monkeypatch.setattr(relay, "bound_dm", lambda: False)
+    assert "仅限" in relay.interpret(args)
+    monkeypatch.setattr(relay, "bound_dm", lambda: True)
+    assert "变化" in relay.interpret(dict(args, event="stale"))
+    assert "已转交" in relay.interpret(dict(args, answer="模型生成的另一条答案"))
+    req, = sync(directory.name, state)
+    assert req["answer"] == "一家人共用，保留多账号"
+    assert handle_reply(store, state["run"], req) == "已保存"
+    assert "没有" in relay.interpret(args)
+
+
+def test_weixin_context_rejection_waits_for_new_owner_message(relay, tmp_path):
+    _, _, directory = pending(relay, tmp_path)
+    exe = Path.home() / ".local/bin/hermes"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("#!/bin/sh\ncat >/dev/null\necho 'ret=-2 prepare failed' >&2\nexit 1\n")
+    exe.chmod(0o700)
+    args = [PLUGIN / "exchange", "notify", directory.name, "b" * 64]
+    def send():
+        return subprocess.run(args, input="example", text=True, capture_output=True).returncode
+    assert send() == 1
+    exe.write_text("#!/bin/sh\ncat >/dev/null\n")
+    assert send() == 75
+    inbound(relay, "在吗", "wake", user_id="other")
+    assert send() == 75
+    inbound(relay, "在吗", "wake")
+    assert send() == 0

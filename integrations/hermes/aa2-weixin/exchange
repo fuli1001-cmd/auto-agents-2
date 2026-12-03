@@ -33,8 +33,19 @@ notify|result)
     flock -w 2 8
     if [[ ! -f "$dir/sent-$key" ]]; then
         # Escape Hermes media directives, including user supplied question prose.
-        sed -E 's/[Mm][Ee][Dd][Ii][Aa]:/MEDIA：/g' |
-            HERMES_HOME="$HOME/.hermes" timeout 40 "$HOME/.local/bin/hermes" send --to weixin --file - >/dev/null
+        wait_marker="$dir/wait-$key"
+        if [[ -f "$wait_marker" && ! "$root/inbound" -nt "$wait_marker" ]]; then
+            exit 75
+        fi
+        stamp=$(mktemp "$dir/.attempt.XXXXXXXX")
+        trap 'rm -f "$stamp"' EXIT
+        if ! result=$(sed -E 's/[Mm][Ee][Dd][Ii][Aa]:/MEDIA：/g' |
+            HERMES_HOME="$HOME/.hermes" timeout 40 "$HOME/.local/bin/hermes" send --to weixin --file - 2>&1); then
+            if [[ $result == *"prepare failed"* || $result == *"ret=-2 "* ]]; then
+                mv "$stamp" "$wait_marker"
+            fi
+            exit 1
+        fi
         touch "$dir/sent-$key"
     fi
     if [[ $1 == result ]]; then rm -f "$dir/in-$key"; fi

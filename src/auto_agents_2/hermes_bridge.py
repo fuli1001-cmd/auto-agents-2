@@ -130,9 +130,10 @@ def bridge(project, rid, host):
                         failures[key] = time.monotonic() + 30
                         raise
                     sent.add(key)
-                if offline:
+                still_pending = any(q["binding"] not in sent for q in questions)
+                if offline and not still_pending:
                     store.event(rid, "weixin.connected", {})
-                offline = False
+                    offline = False
             except (OSError, ValueError, subprocess.SubprocessError):
                 if not offline:
                     store.event(rid, "weixin.unavailable", {"label": "微信通道暂不可用，可从终端回答"})
