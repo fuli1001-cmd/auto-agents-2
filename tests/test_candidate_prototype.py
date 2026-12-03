@@ -315,6 +315,9 @@ async def test_browser_failure_inherits_sealed_design_only_after_completed_repla
     history = engine.store.get(rid, "recovery/gate-history/0")
     assert history["checkpoints"]["prototype/pending"] == first
     author.omit_design = True
+    async def no_second_study(*args):
+        pytest.fail("A browser-only correction should reuse the parent's frozen visual direction")
+    monkeypatch.setattr("auto_agents_2.candidate_prototype.prepare_study", no_second_study)
     monkeypatch.setattr(engine, "_prototype_browser_report", original)
     await run(case)
     second = engine.store.get(rid, "prototype/pending")

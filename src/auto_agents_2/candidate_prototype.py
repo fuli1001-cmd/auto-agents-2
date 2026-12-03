@@ -182,8 +182,22 @@ class CandidatePrototype:
                     raise StateConflict("Retained prototype needs explicit baseline reconciliation before inheritance")
             study_ref = None
             if specification.frontend and specification.ui_changes and specification.visual_brief:
-                study = await prepare_study(engine, rid, integration, base, assessment, request, cfg)
-                study_ref = engine.artifacts.put(study, "design-study")
+                # A full-page correction inherits the already selected direction when its
+                # authorized parent, brief and requirements still have the same identity.
+                prior_study = previous.get("visual_study") if parent else None
+                same_inputs = (previous.get("authority_sources") == engine.authority.identity(rid)
+                               and previous.get("research") == digest(self.store.get(rid, "provider_research"))
+                               and previous["request"].get("design_baseline") == request.get("design_baseline")
+                               and previous.get("brief") == digest(self.store.get(rid, "ui_design/brief"))
+                               and previous.get("spec", {}).get("contracts", {}).get("specification") == digest(assessment))
+                if prior_study and same_inputs:
+                    if previous["spec"]["contracts"].get("visual_study") != prior_study["hash"]:
+                        raise StateConflict("Inherited visual direction lost its candidate binding")
+                    study_ref = prior_study
+                    study = engine.artifacts.json(study_ref)
+                else:
+                    study = await prepare_study(engine, rid, integration, base, assessment, request, cfg)
+                    study_ref = engine.artifacts.put(study, "design-study")
                 choices = [row for row in request.get("design_candidates", []) if row["url"] == study["primary"]]
                 request["design_candidates"] = choices
             sequence = self.store.get(rid, "author-sequence/prototype", 0) + 1
