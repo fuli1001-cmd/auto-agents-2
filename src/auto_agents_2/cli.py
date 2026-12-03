@@ -195,6 +195,7 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
 
     try:
         engine = WorkflowEngine(project, question_handler=question if session else None)
+        engine.weixin_notifications = True
         try:
             text_input = {"requirements_text": requirements_text} if requirements_text is not None else {}
             if stop_after is not None:

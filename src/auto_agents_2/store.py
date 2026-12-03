@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .diagnostics import adopt_logs
 from .errors import AA2Error, IncompleteIteration
-from .interaction import validate_answer
+from .interaction import question_binding, validate_answer
 from .models import parse_plan
 from .recovery import implemented_candidate
 from .replanning import assess
@@ -2045,12 +2045,22 @@ class Store:
             return self.submitted_answers(rid)
         return self.get(rid, key)
 
-    def answer(self, qid, answer, artifact_hash: str | None = None):
+    def answer(self, qid, answer, artifact_hash: str | None = None, *, weixin_receipt=None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM questions WHERE id=?", (qid,)).fetchone()
             if not row or row["answer"] is not None or row["superseded"]:
                 raise AA2Error("问题不存在或已经处理")
+            if weixin_receipt is not None:
+                run = db.execute("SELECT status FROM runs WHERE id=?", (row["run_id"],)).fetchone()
+                if (run["status"] not in {"RUNNING", "WAITING_USER"} or weixin_receipt["run"] != row["run_id"]
+                        or weixin_receipt["question"] != qid or weixin_receipt["answer_hash"] != digest(answer)
+                        or weixin_receipt["binding"] != question_binding(self._question(row))):
+                    raise AA2Error("该问题已变化，请重新核对")
+                receipt_key = "weixin/answer/" + weixin_receipt["event"]
+                if self.checkpoint_get_db(db, row["run_id"], receipt_key) is not None:
+                    raise AA2Error("微信回复已处理")
+                self._put(db, row["run_id"], receipt_key, weixin_receipt)
             if artifact_hash is not None and row["artifact_hash"] != artifact_hash:
                 raise AA2Error("审批版本不匹配")
             if row["key"] == "prototype-approval" and artifact_hash != row["artifact_hash"]:

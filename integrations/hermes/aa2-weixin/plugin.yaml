@@ -1,0 +1,6 @@
+name: aa2-weixin
+version: 1.0.0
+description: "Route the bound owner's Weixin questions and replies to running aa2 projects."
+provides_hooks:
+  - post_gateway_admission
+  - pre_llm_call
