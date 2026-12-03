@@ -76,7 +76,10 @@ INSTRUCTIONS = (
     "according to the project. Use the project's own branding, styles, content and accepted workflow. "
     "Do not copy source assets, screens, UI text, sample data or unsupported features. Record each reference "
     "ID that influenced a view, the concrete layout adaptation and any important limits in the prototype "
-    "explanation. If DESIGN.md is writable, record the resulting shared layout and component rules there. "
+    "explanation. Cite layout screenshot IDs and public URLs in the explanation Markdown only. "
+    "Keep layout screenshot and source-page URLs out of structured sources and design_selection. "
+    "Those fields use the existing pinned DESIGN.md source contract. If DESIGN.md is writable, record the "
+    "resulting shared layout and component rules there. "
     "For independent review, compare actual desktop and mobile prototype images against those decisions "
     "and report meaningful differences using the existing hierarchy and consistency observations. External "
     "examples, missing references and aesthetic differences alone do not create acceptance criteria."
@@ -114,7 +117,7 @@ def _reference_bytes(row):
 
 def prepare_layouts(store, artifacts, rid, specification, design_baseline):
     choices = list(select_layouts(specification, design_baseline))
-    key = "ui_design/layout-references/" + digest([[asdict(row) for row in rows] for rows in choices])
+    key = "ui_design/layout-references/" + digest([INSTRUCTIONS, [[asdict(row) for row in rows] for rows in choices]])
     saved = store.get(rid, key)
     if saved is not None:
         layout_context(artifacts, saved)
