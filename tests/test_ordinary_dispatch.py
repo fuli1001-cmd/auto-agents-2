@@ -78,7 +78,9 @@ if case.startswith("plan-response-"):
         retained = [row["criterion_id"] for row in completion["retained_criteria"]]
         assert set(pending).isdisjoint(retained)
         assert set(pending) | set(retained) == set(basis["response_contract"]["criterion_ids"])
-        base = authority_review(context, approved=not case.endswith("-progress"))
+        first_revision = (workspace / "docs/aa2/plan.md").read_text() == "# Fixture plan"
+        reject = case.endswith("-progress") or first_revision and case.endswith("-invalid-twice")
+        base = authority_review(context, approved=not reject)
         verdict = evidence_review(context, base).model_dump(mode="json")
         verdict["evidence_assessment"]["candidate_hash"] = context["evidence_candidate_hash"]
         proof = verdict.pop("authority")
@@ -1048,7 +1050,7 @@ async def test_readonly_branch_requires_original_review_authority(product, monke
         assert claim["pending"] is True and inv is None
 
 
-def plan_review_case(product, monkeypatch, case):
+def plan_review_case(product, monkeypatch, case, *, generation=1):
     from evidence_test_fixtures import evidence_plan, seed_requirements
     from test_candidate_workspace import sealed
     from test_recovery_contracts import plan
@@ -1061,18 +1063,21 @@ def plan_review_case(product, monkeypatch, case):
     store, run = engine.store, source.run
     candidates = engine.authoring.candidates
     spec = CandidateSpec.for_run(store, run=run, operation="plan", stage="plan", purpose="initial_plan",
-                                generation=1, allowed_paths=["docs/aa2/plan.md"])
+                                generation=generation, allowed_paths=["docs/aa2/plan.md"])
 
     def write_plan(work):
         path = work / "docs/aa2/plan.md"
         path.parent.mkdir(parents=True)
-        path.write_text("# Fixture plan")
+        path.write_text("# Fixture plan" if generation == 1 else f"# Fixture plan revision {generation}")
 
     ref = sealed(candidates, candidates.create(spec, source.base), write_plan)
     candidates.precheck(ref)
     candidates.authorize_execution(ref)
     candidate_state = candidates.record(ref)
-    fixture_runtime(engine, alias, kind, monkeypatch, response="", case=case)
+    if generation == 1:
+        fixture_runtime(engine, alias, kind, monkeypatch, response="", case=case)
+    else:
+        store.update(run, replans=generation - 1)
     work, stage, operation = Path(ref.source), "review", "plan-review"
     draft = plan()
     seed_requirements(engine, run, draft)
@@ -1156,13 +1161,43 @@ async def test_native_plan_review_recovers_its_rejected_response(product, monkey
         if case.endswith("invalid-twice"):
             monkeypatch.setattr(plan_review_completion, "applies", applies)
             result = await review()
-            assert result.approved and (await review()) == result
+            assert not result.approved and (await review()) == result
             assert store.get(run, proposal_key) == final and store.get(run, final["permit"]) == permit
             assert store.get(run, f"infra/{operation}/{alias}") == parent
             launched = [event["data"]["operation"] for event in store.events(run) if event["kind"] == "agent.started"]
             assert launched[:3] == expected and len(launched) == 4
             assert launched[-1].startswith("plan-review/completion/")
         assert engine.authoring.candidates.record(ref) == candidate_state and store.get(run, "plan") is None
+        if case.endswith("invalid-twice"):
+            original = store.get(run, "invocation/" + operation)
+            cleanup_key = "provider-cleanup/" + parent["attempt"]
+            cleanup = store.get(run, cleanup_key)
+            error = StateConflict("Plan review still has a retained original dispatch")
+            identity = digest([error.reason_code, error.phase, error.requirement.model_dump()])
+            wait = store.request(run, "prerequisite/" + identity + "/0", error.requirement.prompt(), identity)
+            other = store.request(run, "prerequisite/unrelated/0", "An unrelated prerequisite", "unrelated")
+            for generation in (2, 3):
+                _, _, _, successor, _, successor_scope, review_successor = plan_review_case(
+                    product, monkeypatch, case, generation=generation)
+                with successor_scope:
+                    if generation == 2:
+                        store.checkpoint(run, cleanup_key, {**cleanup, "outcome": "interrupted"})
+                        with pytest.raises(StateConflict):
+                            await review_successor()
+                        assert not store.question(wait["id"])["superseded"]
+                        assert store.get(run, "invocation/" + operation) == original
+                        store.checkpoint(run, cleanup_key, cleanup)
+                    assert (await review_successor()).approved
+                current = store.get(run, "invocation/" + operation)
+                assert current["generation"] == generation - 1 and current["candidate_seal"] == successor.seal
+            archive = "invocation/" + operation + "/history/" + digest(original)
+            assert store.get(run, archive) == original
+            assert store.get(run, proposal_key) == final and store.get(run, final["permit"]) == permit
+            assert store.get(run, f"infra/{operation}/{alias}") == parent
+            assert store.question(wait["id"])["superseded"] and store.question(wait["id"])["answer"] is None
+            assert not store.question(other["id"])["superseded"]
+            launched = [event["data"]["operation"] for event in store.events(run) if event["kind"] == "agent.started"]
+            assert len(launched) == 6 and len(set(launched)) == 6
 
 
 @pytest.mark.parametrize("case", ["plan-response-progress", "plan-response-stalled"])

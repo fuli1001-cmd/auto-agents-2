@@ -252,6 +252,8 @@ Provider cancellation accounting distinguishes a confirmed pause from an unknown
 
 升级前已经完成或仍在执行的旧式规划审查沿原回执恢复。旧式失败若缺少已核验的逐项结果，在核对精确请求、原调用及已执行纠错的拒绝和清理回执后，可以进入新格式审查。旧许可、累计失败次数及拒绝记录保持原样。
 
+补审完成后若工作流生成新版规划，控制器以新候选封印和重规划代次派发独立审查。旧式原调用的槽位仅在能绑定到较早已完成的审查、已核验的拒绝与清理回执时可作为历史保留。持有中的调用、未知拒绝和无法归因的占用仍阻止派发。已修复的同一衔接问题可撤销待答提示，保留其历史记录和已有答复。
+
 Local plan amendment authors and independent reviewers receive the selected recovery decision, accepted design and scoped SourceHistory together. These inputs freeze under the existing amendment identity before generation and survive interruption unchanged. The review must assess whether structured contracts address the evidenced recovery objective, not merely whether the old contract survives. Historical proposals remain unverified, and plan approval does not accept an implementation or discharge fresh verification obligations.
 
 验证批次按逻辑操作保存 started、completed 或已清理的 interrupted 状态。completed 结果在消费方保存前发生中断也可复用；消费者仍核对当前验证身份。started 且无法核实完成的批次保留占用，不能自动执行第二次。已确认取消清理的批次形成证据恢复请求，由新动作决定是否复验。主目录运行在同一个预约上接续已完成检查，不重复消费运行次数；完成证据真正失效时归档旧回执，并在原发布后预算内预约新检查。
