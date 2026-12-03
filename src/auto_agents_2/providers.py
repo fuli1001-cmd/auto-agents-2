@@ -22,7 +22,14 @@ from .context_plan import (
     purpose_for,
     remap_references,
 )
-from .errors import ConfigurationError, InvalidStructuredResponse, PolicyViolation, PostCommitError, ProviderError
+from .errors import (
+    ConfigurationError,
+    ControllerContractError,
+    InvalidStructuredResponse,
+    PolicyViolation,
+    PostCommitError,
+    ProviderError,
+)
 from .evidence import invocation_identity
 from .faults import StateConflict
 from .materials import bundle, prepare_prompt, render_attachments
@@ -306,7 +313,9 @@ class ProviderRouter:
         if CALL.get() is not None or Incident(self.store, run_id).active():
             raise SharedProviderUnqualified("Ordinary dispatch cannot replace the retained native incident owner")
         if request is None:
-            raise SharedProviderUnqualified("Ordinary dispatch needs its exact current controller action")
+            raise ControllerContractError("metadata_correction_registration"
+                                          if access.purpose == "metadata_correction"
+                                          else "failed_source_reader_registration")
         cfg = self.config.load()
         cfg.require_current_provider_settings()
         require_supported_ordinary_selection(select_provider(cfg))

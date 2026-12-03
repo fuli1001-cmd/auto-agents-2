@@ -1,7 +1,7 @@
 """Resume schema-invalid proposals through the shared action policy, without recursive decisions."""
 from __future__ import annotations
 
-from .errors import InvalidStructuredResponse, RecoveryPathExhausted
+from .errors import ControllerContractError, InvalidStructuredResponse, RecoveryPathExhausted
 from .faults import StateConflict
 from .recovery import FailureRecord, RecoveryDecision
 from .util import digest
@@ -17,6 +17,7 @@ class ProposalRecovery:
         from pathlib import Path
 
         from .candidate_workspace import WorkspaceAccess
+        from .providers import ProviderRouter
         from .recovery import RecoveryNeeded
         engine, store = self.engine, self.engine.store
         candidates = engine.authoring.candidates
@@ -45,6 +46,8 @@ class ProposalRecovery:
         failure = FailureRecord.model_validate(state["active"]["failure"])
         if state["phase"] == "exhausted":
             raise RecoveryNeeded(failure)
+        if isinstance(engine.agent, ProviderRouter):
+            raise ControllerContractError("metadata_correction_registration")
         if not state.get("permit"):
             suggested = RecoveryDecision(failure_id=failure.id, action="recheck", budget_owner=owner,
                 evidence_refs=["failure.evidence.response_contract"], reason="Correct metadata once without reopening the author writer")

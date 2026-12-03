@@ -54,7 +54,7 @@ def fail_run(exc: AA2Error):
     if isinstance(exc, ReviewCompletionStopped):
         message = str(exc)
     elif isinstance(exc, InternalWorkflowError):
-        message = str(exc)
+        message = f"[{exc.code}] {exc}"
     elif isinstance(exc, ConfigurationError):
         message = "项目设置暂时无法读取或使用，请检查设置后再试。"
     elif isinstance(exc, HumanIntervention):

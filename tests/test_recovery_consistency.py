@@ -7,6 +7,7 @@ from test_verification_input_identity import task_fixture
 from test_workflow import CodingAgent, engine
 
 from auto_agents_2.decisions import DecisionResult, DecisionService, DecisionValidationError
+from auto_agents_2.errors import ControllerContractError
 from auto_agents_2.evidence_refs import controller_context_catalog
 from auto_agents_2.faults import InternalWorkflowError, StateConflict
 from auto_agents_2.recovery import Diagnosis, adjudicate
@@ -32,6 +33,49 @@ async def test_unknown_internal_error_exits_without_question_and_resumes_same_ru
         assert rid == current["id"]
         workflow.store.update(rid, status="SUCCEEDED")
         return workflow.store.run(rid)
+    monkeypatch.setattr(workflow, "_execute", finish)
+    assert (await workflow.start())["status"] == "SUCCEEDED"
+
+
+@pytest.mark.parametrize("stage,reason", [
+    ("clarify", "writer_registration"),
+    ("coverage_review", "review_registration"),
+    ("provider_research", "review_registration"),
+    ("prototype", "native_adapter_plan"),
+    ("design", "writer_registration"),
+    ("plan", "review_registration"),
+    ("develop", "native_adapter_policy"),
+    ("readme", "writer_registration"),
+    ("verify", "verification_output_mapping"),
+    ("deliver", "delivery_evidence_validator"),
+])
+async def test_controller_contract_fault_preserves_stage_and_resumes_without_question(tmp_path, monkeypatch, stage, reason):
+    workflow = engine(tmp_path, CodingAgent())
+    failure = ControllerContractError(reason)
+
+    async def crash(rid):
+        workflow.store.update(rid, stage=stage)
+        workflow.store.checkpoint(rid, "fixture/last-completed-step", "sealed")
+        raise failure
+
+    async def unexpected_question(*args, **kwargs):
+        pytest.fail("Controller contract failures must exit without asking a question")
+
+    workflow.question_handler = unexpected_question
+    monkeypatch.setattr(workflow, "_execute", crash)
+    with pytest.raises(InternalWorkflowError, match=str(failure)):
+        await workflow.start(str(tmp_path / "requirements.md"))
+    current = workflow.store.current()
+    assert (current["status"], current["stage"]) == ("PAUSED", stage)
+    assert not workflow.store.pending(current["id"])
+    fault = workflow.store.get(current["id"], "recovery/current-fault")
+    assert (fault["route"], fault["reason_code"]) == ("internal_error", reason)
+
+    async def finish(rid):
+        assert rid == current["id"] and workflow.store.get(rid, "fixture/last-completed-step") == "sealed"
+        workflow.store.update(rid, status="SUCCEEDED")
+        return workflow.store.run(rid)
+
     monkeypatch.setattr(workflow, "_execute", finish)
     assert (await workflow.start())["status"] == "SUCCEEDED"
 

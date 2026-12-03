@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .config import ConfigStore
 from .environment import Environment
-from .errors import AA2Error
+from .errors import AA2Error, ControllerContractError
 from .faults import ResourceBoundary, StateConflict
 from .models import parse_plan
 from .util import digest, identifier, write_json
@@ -38,13 +38,13 @@ class DeliveryCoordinator:
 
     def require_final_evidence(self, rid, journal, *, fresh=False):
         if self.final_evidence is None:
-            raise StateConflict("Final delivery evidence validator is unavailable", phase="delivery")
+            raise ControllerContractError("delivery_evidence_validator")
         return self.final_evidence(rid, journal, fresh=fresh)
 
     def application_browser_version(self):
         version = self.browser_version() if self.browser_version else None
         if not isinstance(version, (str, int)) or not version or isinstance(version, bool):
-            raise StateConflict("Application browser checker identity is unavailable", phase="completion")
+            raise ControllerContractError("completion_browser_identity")
         return version
 
     def save(self, rid, journal, phase=None):

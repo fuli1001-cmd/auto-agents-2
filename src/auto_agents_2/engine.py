@@ -36,6 +36,7 @@ from .design_documents import DesignDocuments
 from .environment import Environment, EnvironmentManager
 from .errors import (
     AA2Error,
+    ControllerContractError,
     DependencyResolutionError,
     EnvironmentCommandError,
     IncompleteIteration,
@@ -419,6 +420,8 @@ class WorkflowEngine:
                         await self._wait_prerequisite(rid, exc)
                     except ReviewCompletionStopped:
                         raise
+                    except ControllerContractError as exc:
+                        raise self._internal_error(rid, exc) from None
                     except Exception as exc:
                         if incident.active():
                             if isinstance(exc, PostCommitError):
@@ -656,6 +659,10 @@ class WorkflowEngine:
                   for frame in traceback.extract_tb(error.__traceback__)]
         record = {"route": "internal_error", "reason_code": "unclassified_exception", "incident_id": incident,
                   "exception_type": type(error).__name__, "frames": frames}
+        reason = None
+        if isinstance(error, ControllerContractError):
+            reason = str(error)
+            record.update(reason_code=error.reason_code, reason=reason)
         recording = getattr(error, "acquisition_recording_failure", None)
         if recording is not None:
             record["research_recording_failure"] = recording
@@ -663,8 +670,8 @@ class WorkflowEngine:
             record["phase"] = self.store.run(rid)["stage"]
             self.store.record_fault(rid, record, pause=True)
         except Exception:
-            return InternalWorkflowError(incident, type(error).__name__, saved=False)
-        return InternalWorkflowError(incident, type(error).__name__)
+            return InternalWorkflowError(incident, type(error).__name__, saved=False, reason=reason)
+        return InternalWorkflowError(incident, type(error).__name__, reason=reason)
 
     def _replan_evidence(self, rid, scope, criteria, **identity):
         self.store.checkpoint(rid, f"replanning/evidence/{scope}", {"criteria": criteria, **identity})

@@ -15,7 +15,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from .errors import PolicyViolation
+from .errors import ControllerContractError, PolicyViolation
 from .models import Record
 from .util import digest
 
@@ -136,7 +136,7 @@ def invocation_role(stage, access, candidates, *, run, operation, attempt):
     from .authoring import AUTHOR_SCHEMAS
     correction = access.purpose == 'metadata_correction' and stage in {key[0] for key in AUTHOR_SCHEMAS}
     if not correction and access.purpose not in READ_PURPOSES.get(stage, set()):
-        raise PolicyViolation('Unregistered read-only provider purpose')
+        raise ControllerContractError("read_only_role_registration")
     if access.lease:
         raise PolicyViolation('Read-only provider policy cannot inherit a writer lease')
     if access.candidate:

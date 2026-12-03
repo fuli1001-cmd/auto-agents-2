@@ -164,10 +164,11 @@ def known_exception(error, phase):
 class InternalWorkflowError(AA2Error):
     code = "INTERNAL_ERROR"
 
-    def __init__(self, incident, exception_type, *, saved=True):
+    def __init__(self, incident, exception_type, *, saved=True, reason=None):
         self.incident = incident
         state = "已保留现场" if saved else "故障记录写入失败；已有现场保留"
-        super().__init__(f"aa2 内部错误 {exception_type}（故障编号 {incident}）；{state}。"
+        description = reason or f"异常类型为 {exception_type}。"
+        super().__init__(f"AA2 内部错误（故障编号 {incident}）。{description}{state}。"
                          "修复后使用相同项目的 aa2 run 续跑。")
 
 

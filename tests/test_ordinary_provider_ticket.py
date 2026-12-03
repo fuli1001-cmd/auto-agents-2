@@ -9,7 +9,7 @@ from test_skill_policy import freeze, source  # noqa: F401
 from auto_agents_2.authoring import author_context, author_instructions
 from auto_agents_2.candidate_workspace import CandidateSpec, WorkspaceAccess, source_identity_scope
 from auto_agents_2.engine import Replan, WorkflowEngine
-from auto_agents_2.errors import PolicyViolation
+from auto_agents_2.errors import ControllerContractError, PolicyViolation
 from auto_agents_2.interaction import choice_spec
 from auto_agents_2.models import DocumentMetadata, ImplementationMetadata, IntakeMetadata, ReviewResult, strict_schema
 from auto_agents_2.ordinary_provider_ticket import coverage_source, prototype_review_operation
@@ -54,6 +54,28 @@ def make_spec(source, *, implementation=False):
               {"stage": "clarify", "purpose": "specification", "operation": "clarify"})
     return CandidateSpec.for_run(source.store, run=source.run, generation=1,
                                  allowed_paths=["README.md", "tests"], **values)
+
+
+async def test_unregistered_metadata_correction_stops_before_authorization(product, monkeypatch):
+    from auto_agents_2.proposal_recovery import ProposalRecovery
+
+    engine, source, _, _, _ = product
+    spec = make_spec(source)
+    candidates = engine.authoring.candidates
+    ref = sealed(candidates, candidates.create(spec, source.base), lambda work: None)
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("An unregistered metadata correction cannot request authority")
+
+    monkeypatch.setattr(engine.recovery_policy, "authorize", forbidden)
+    invalid = {"response": engine.artifacts.put({"summary": []}, "unaccepted_author_metadata")}
+    with pytest.raises(ControllerContractError, match="候选元数据修正入口"):
+        await ProposalRecovery(engine).correct_candidate(spec, {}, IntakeMetadata, ref, invalid)
+    with engine.store.connect() as db:
+        key, = engine.store.checkpoint_keys_db(db, source.run, prefix="proposal-recovery/candidate/")
+    saved = engine.store.get(source.run, key)
+    assert saved["phase"] == "rejected" and not saved.get("permit")
+    assert saved["active"]["failure"]["evidence"]["response_contract"]["unaccepted_response"] == invalid
 
 
 @pytest.mark.parametrize("action", ["phase", "implementation"])

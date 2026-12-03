@@ -11,6 +11,7 @@ from auto_agents_2.decisions import DecisionRequest, DecisionResult, FactAnswer
 from auto_agents_2.errors import (
     AA2Error,
     ConfigurationError,
+    ControllerContractError,
     InvalidStructuredResponse,
     PostCommitError,
     ProviderError,
@@ -246,6 +247,36 @@ async def test_decision_failure_is_bounded_and_never_approves_its_retry(tmp_path
     with pytest.raises(asyncio.CancelledError):
         await grant(workflow, rid)
     assert count == calls
+
+
+@pytest.mark.parametrize("error", [ValueError("controller fault"), AA2Error("controller fault"), None])
+async def test_decision_controller_fault_keeps_pending_attempt_without_a_question(tmp_path, monkeypatch, error):
+    workflow, rid = setup(tmp_path)
+    original = workflow._invoke
+
+    async def broken(*args, **kwargs):
+        if error is not None:
+            raise error
+        return ReviewResult(approved=True, summary="Wrong controller result type")
+
+    async def unexpected_question(*args, **kwargs):
+        pytest.fail("A controller failure must not ask the user to authorize a retry")
+
+    workflow.question_handler = unexpected_question
+    monkeypatch.setattr(workflow, "_invoke", broken)
+    with pytest.raises(type(error) if error is not None else ControllerContractError):
+        await grant(workflow, rid)
+    with workflow.store.connect() as db:
+        key, = workflow.store.checkpoint_keys_db(db, rid, prefix="decisions/requests/")
+    saved = workflow.store.get(rid, key)
+    assert saved["pending"] and saved["attempts"] == 1 and "result" not in saved
+    assert "rejections" not in saved and not workflow.store.pending(rid)
+
+    monkeypatch.setattr(workflow, "_invoke", original)
+    await grant(workflow, rid)
+    resumed = workflow.store.get(rid, key)
+    assert resumed["attempts"] == 1 and resumed["result"]["action"] == "approve"
+    assert workflow.store.get(rid, "budget_grants/T1") == 5
 
 
 @pytest.mark.asyncio

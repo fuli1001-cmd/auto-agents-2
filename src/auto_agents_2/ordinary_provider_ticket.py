@@ -14,7 +14,7 @@ from . import research_acquisition
 from .artifacts import ArtifactStore
 from .authoring import AUTHOR_SCHEMAS
 from .candidate_workspace import CandidateWorkspace
-from .errors import PolicyViolation
+from .errors import ControllerContractError, PolicyViolation
 from .models import EvidencePlanReview, ReviewResult, strict_schema
 from .native_ordinary_owner import ordinary_owner
 from .provider_permissions import invocation_role
@@ -452,10 +452,18 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
                     or AUTHOR_SCHEMAS.get(action) is not schema):
                 raise PolicyViolation("Ordinary phase writer lost its exact stage or schema")
         else:
-            raise PolicyViolation("No ordinary phase writer producer is registered")
+            raise ControllerContractError("writer_registration")
     else:
         review = _STAGE_REVIEWS.get((stage, access.purpose))
         if review is None:
+            if stage != "decision":
+                raise ControllerContractError("review_registration")
+            failure = context.get("decision_request", {}).get("evidence", {}).get("failure", {})
+            response = failure.get("evidence", {}).get("response_contract", {})
+            if ((spec["stage"], spec["purpose"]) != ("design", "architecture")
+                    or response.get("operation") != "design/review/" + ref.seal["hash"]):
+                raise ControllerContractError("decision_registration")
+            # The original architecture format correction requires human consent.
             raise PolicyViolation("No ordinary phase review producer is registered")
         source_stage, field, metadata_key, wire = review
     purpose, phase_key = _STAGE_WRITERS[source_stage]

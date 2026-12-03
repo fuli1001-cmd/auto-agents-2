@@ -334,6 +334,30 @@ class PolicyViolation(AA2Error):
     code = "POLICY_VIOLATION"
 
 
+class ControllerContractError(AA2Error):
+    """A controller-owned dispatch or result contract failed before acceptance."""
+
+    code = "CONTROLLER_CONTRACT_ERROR"
+    _reasons = {
+        "decision_result_type": "自动决策接口返回了错误的结果类型。",
+        "writer_registration": "AA2 没有为本阶段登记作者派发入口。",
+        "review_registration": "AA2 没有为本阶段登记只读审查派发入口。",
+        "read_only_role_registration": "AA2 没有登记当前阶段的只读执行角色。",
+        "decision_registration": "AA2 没有为当前恢复操作登记自动决策入口。",
+        "metadata_correction_registration": "AA2 尚未为当前 provider 登记候选元数据修正入口。",
+        "failed_source_reader_registration": "AA2 尚未为启动失败的候选登记只读诊断入口。",
+        "native_adapter_plan": "AA2 没有生成内置 provider 派发方案。",
+        "native_adapter_policy": "内置 provider 适配器生成的方案与 AA2 声明的执行范围不一致。",
+        "verification_output_mapping": "AA2 没有为验证命令的已声明输出建立运行目录映射。",
+        "delivery_evidence_validator": "AA2 没有连接交付证据校验器。",
+        "completion_browser_identity": "AA2 的交付浏览器校验器未返回有效版本标识。",
+    }
+
+    def __init__(self, reason_code):
+        self.reason_code = reason_code
+        super().__init__(self._reasons[reason_code])
+
+
 class CandidatePathScopeViolation(PolicyViolation):
     """An actual sealed candidate delta crossed its permitted source scope."""
 

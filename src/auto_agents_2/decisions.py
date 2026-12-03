@@ -5,7 +5,14 @@ from typing import Literal
 
 from pydantic import Field, ValidationError
 
-from .errors import AA2Error, InvalidStructuredResponse, PostCommitError
+from .errors import (
+    AA2Error,
+    ConfigurationError,
+    ControllerContractError,
+    InvalidStructuredResponse,
+    PolicyViolation,
+    ProviderError,
+)
 from .evidence_refs import controller_context_catalog
 from .execution_stages import stage_contract
 from .interaction import choice_spec, is_prototype_approval
@@ -87,7 +94,6 @@ class DecisionService:
     async def propose(self, rid, request, work, *, workspace_access=None):
         """At most one response and one correction, including across restarts."""
         from .design_rejection import current_decision
-        from .faults import StateConflict
 
         wire = request.model_dump()
         owner = current_decision(self.engine, rid, wire)
@@ -131,9 +137,9 @@ class DecisionService:
                     DecisionResult, work, rid, key + f"/{saved['attempts']}", fresh=True, interactive_retry=False,
                     **({"workspace_access": workspace_access} if workspace_access is not None else {}))
                 if not isinstance(result, DecisionResult):
-                    raise ValueError("Expected DecisionResult")
+                    raise ControllerContractError("decision_result_type")
                 self.validate(request, result)
-            except (ValueError, ValidationError, InvalidStructuredResponse) as exc:
+            except (DecisionValidationError, InvalidStructuredResponse) as exc:
                 if owner is not None:
                     owner.check_attempt(wire, key, saved, rejected=True)
                 saved["pending"] = False
@@ -141,13 +147,11 @@ class DecisionService:
                 saved.setdefault("rejections", []).append({"attempt": saved["attempts"], "feedback": saved["error"]})
                 self.store.checkpoint(rid, key, saved)
                 continue
-            except PostCommitError:
-                raise  # Resume the same durable result; never spend a new decision attempt.
-            except AA2Error as exc:
-                # No decision-agent recursion for authentication, provider or drift failures.
+            except (ConfigurationError, ProviderError, PolicyViolation) as exc:
+                # Only established provider and policy boundaries can defer to
+                # an existing human decision. Controller defects preserve this
+                # pending invocation and exit through the workflow fault path.
                 if owner is not None:
-                    if isinstance(exc, StateConflict):
-                        raise
                     owner.check_attempt(wire, key, saved, terminal_error=True)
                 saved.update(failed=True, error=type(exc).__name__)
                 if owner is None:

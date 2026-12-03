@@ -6,7 +6,7 @@ from uuid import UUID
 
 from . import ordinary_managed_launch, ordinary_native_runtime
 from .candidate_workspace import CandidateWorkspace
-from .errors import PolicyViolation
+from .errors import ControllerContractError, PolicyViolation
 from .faults import StateConflict
 from .managed_process import ManagedProcess, spawn_managed
 from .ordinary_business_mounts import prepare_business_policy, require_adapter_outside_project
@@ -50,13 +50,13 @@ async def prepare(router, ticket, effective, request, *, attempt, attempt_root, 
     business = prepare_business_policy(candidates, draft, access, transport_attempt=attempt, materials=materials)
     native = _verified_adapter(ticket, effective, business.model_copy(deep=True), tuple(argv))
     if type(native) is not _NativeAdapterPlan:
-        raise PolicyViolation("Ordinary dispatch lacks its built-in native adapter plan")
+        raise ControllerContractError("native_adapter_plan")
     if (any(getattr(native.policy, key) != getattr(business, key) for key in (
             "version", "role", "stage", "purpose", "run", "operation", "attempt", "access_hash",
             "provider", "kind", "model", "effort", "base_config", "authorization_ref", "skill_projection",
             "tool_network"))
             or native.policy.mounts[:len(business.mounts)] != business.mounts):
-        raise PolicyViolation("Native adapter changed the owned ordinary business policy")
+        raise ControllerContractError("native_adapter_policy")
     require_adapter_outside_project(router.config.project, native.policy.mounts[len(business.mounts):],
                                     normal_resolver=True)
     projection = await asyncio.to_thread(ordinary_native_runtime.bind_projection,

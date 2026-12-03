@@ -13,7 +13,7 @@ from .builds import output_hashes, overlaps, verification_commands
 from .cleanup import finalize_async
 from .config import Cleanup
 from .environment import Environment
-from .errors import CollectionError, PolicyViolation, VerificationPreparationError
+from .errors import CollectionError, ControllerContractError, PolicyViolation, VerificationPreparationError
 from .evidence import (
     CHECKER_VERSION,
     NODE_RUNTIME_CACHES,
@@ -111,7 +111,7 @@ class VerificationService:
             raise StateConflict("Formal verification binding changed")
         declared_outputs = {row["path"] for row in binding.mounts if row["role"] == "output"}
         if any(output not in declared_outputs for command in binding.commands for output in command.get("outputs", [])):
-            raise PolicyViolation("Candidate build output has no registered runtime mapping")
+            raise ControllerContractError("verification_output_mapping")
         if binding.environment != (environment.execution_binding() if environment else {"fingerprint": "host"}):
             raise StateConflict("Formal verification environment does not match its binding")
         if environment and environment.candidate_source:
