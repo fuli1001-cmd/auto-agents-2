@@ -299,3 +299,22 @@ def test_study_pages_resolve_identical_media_by_project_path_or_alias(tmp_path, 
         == (parent / alias).read_bytes()
         == b"fixture media"
     )
+
+
+async def test_unchanged_project_design_skips_discovery_and_study(tmp_path, monkeypatch):
+    from auto_agents_2.visual_study import prepare_study
+
+    workflow, rid, work, spec, author, _ = setup(tmp_path, monkeypatch)
+    spec.visual_brief = visual_brief(update="unchanged")
+    inputs = (
+        workflow,
+        rid,
+        work,
+        "frozen-base",
+        spec.model_dump(),
+        {"design_baseline": "# Approved project style"},
+        workflow.config.load(),
+    )
+    result = await prepare_study(*inputs)
+    assert result["primary"] == "project" and result["materials"]["images"] == []
+    assert not author.calls and await prepare_study(*inputs) == result

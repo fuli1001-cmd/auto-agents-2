@@ -213,6 +213,22 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg):
     saved = store.get(rid, key, {})
     if saved.get("result"):
         return engine.artifacts.json(saved["result"])
+    common = {
+        "specification": specification,
+        "design_baseline": baseline,
+        "project": request.get("project", {}),
+        "feedback": store.get(rid, "replan_feedback"),
+    }
+    if not saved and baseline_required(common):
+        result = {
+            "version": 2,
+            "primary": "project",
+            "reason": "Retain the existing project design as specified.",
+            "materials": {"source_ids": ["project"], "sources": [], "images": [], "gaps": []},
+            "instruction": DIRECTION,
+        }
+        store.checkpoint(rid, key, {"result": engine.artifacts.put(result, "design-study")})
+        return result
     acquisition = DesignAcquisition(engine, rid, cfg)
     if cfg.design_reference_use_proxy and not cfg.download_proxy_url:
         store.event(rid, "design.network", {"label": "代理地址为空，本次直连"})
@@ -229,12 +245,6 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg):
                 saved["catalog_description_gap"] = type(exc).__name__
         saved["catalog"] = catalog_descriptions(markdown, choices)
         store.checkpoint(rid, key, saved)
-    common = {
-        "specification": specification,
-        "design_baseline": baseline,
-        "project": request.get("project", {}),
-        "feedback": store.get(rid, "replan_feedback"),
-    }
     with observe_activity(store, rid, "选择视觉参考"):
         if "nomination" not in saved:
             outcome = await _author(
