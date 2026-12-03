@@ -130,6 +130,7 @@ class ProposalRecovery:
                     return coverage.replay_design(engine, rid, operation, context, schema, work, workspace_access,
                                                   key, state)
                 if (coverage.applies(engine, stage, operation, workspace_access, state)
+                        or coverage.plan_review(engine, stage, operation, workspace_access, state)
                         or coverage.research_review(engine, stage, operation, workspace_access, state)):
                     return await coverage.replay(engine, rid, stage, operation, context, schema, work,
                                                  workspace_access, key, state)
