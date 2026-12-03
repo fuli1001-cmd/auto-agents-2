@@ -2,7 +2,7 @@
 from pathlib import Path
 
 import pytest
-from authority_review_fixtures import seed_original
+from authority_review_fixtures import authority_review, seed_original
 from test_candidate_workspace import sealed
 from test_skill_policy import freeze, source  # noqa: F401
 
@@ -13,6 +13,7 @@ from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.interaction import choice_spec
 from auto_agents_2.models import DocumentMetadata, ImplementationMetadata, IntakeMetadata, ReviewResult, strict_schema
 from auto_agents_2.ordinary_provider_ticket import coverage_source, prototype_review_operation
+from auto_agents_2.research_acquisition import CONTEXT, CURRENT, PREFIX, ResearchRecoveryMetadata, claim_rows
 from auto_agents_2.util import digest, write_json
 from auto_agents_2.visual_design import BRIEF_FIELDS
 
@@ -355,6 +356,72 @@ async def test_research_writer_accepts_current_formal_answers_with_a_frozen_requ
     store.supersede_questions(run, "clarify/0/0", include_answered=True)
     with store.connect() as db:
         assert not first.owns_db(store, db)
+
+
+async def test_research_recovery_resumes_reserved_writer_and_requires_independent_review(product, monkeypatch):
+    engine, source, _, _, _ = product
+    store, run = engine.store, source.run
+    integration = engine.workspaces.allocate(run, "integration", source.base)
+    original = DocumentMetadata(summary="Original research", sources=[
+        {"url": "https://example.invalid/spec", "claim": "An optional integration detail"},
+    ]).model_dump()
+    episode_id = digest(original)
+    episode_key = PREFIX + episode_id
+    original_ref = engine.artifacts.put(original, "research-acquisition-candidate")
+    episode = {"version": 2, "id": episode_id, "run_id": run, "collecting": False, "attempts": [],
+               "binding": {name: digest(store.get(run, name)) for name in ("capture", "clarify")},
+               "claims": claim_rows(original), "original_candidate": original_ref,
+               "document_ledger_version": 1, "documents": {}}
+    store.checkpoints(run, {CURRENT: {"id": episode_id, "key": episode_key}, episode_key: episode})
+    context = {"raw_requirements": "Preserve the existing local project."}
+    tickets = []
+
+    async def inspect(stage, prepared, schema, work, rid, operation, fresh, *, access):
+        args = (stage, prepared, schema, work, rid, operation, fresh, access)
+        ticket = engine.agent.ordinary_ticket(*args)
+        with store.connect() as db:
+            assert ticket.owns_db(store, db)
+        changed = {**prepared, CONTEXT: {**prepared[CONTEXT], "claims": []}}
+        with pytest.raises(PolicyViolation, match="prepared acquisition evidence"):
+            engine.agent.ordinary_ticket(stage, changed, *args[2:])
+        tickets.append(ticket)
+        if stage == "review":
+            assert (ticket.role, ticket.purpose) == ("read_only", "research_review")
+            assert store.get(run, "provider_research") is None
+            assert prepared["controller_review_basis"]["observations"][CONTEXT] == digest(prepared[CONTEXT])
+            return authority_review(prepared)
+        assert schema is ResearchRecoveryMetadata
+        assert (ticket.role, ticket.purpose) == ("author", "research_recovery")
+        with pytest.raises(PolicyViolation, match="exact stage or schema"):
+            engine.agent.ordinary_ticket(stage, prepared, DocumentMetadata, *args[3:])
+        if len(tickets) == 1:
+            raise StopBeforeAnyTransport
+        report = work / "docs/aa2/provider_research.md"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("# Research\nThis optional integration is outside the local project.\n")
+        store.checkpoint(run, "candidate-cleanup/" + ticket.logical_attempt, {
+            "version": 1, "status": "cleaned", "attempt": ticket.logical_attempt,
+            "supervisor": "fixture-supervisor", "lease": access.lease,
+        })
+        return schema(summary="Research recovery", sources=[], acquisition_resolution={
+            "episode_id": episode_id, "status": "ready", "missing_information": [],
+            "claims": [{"claim_id": episode["claims"][0]["id"], "disposition": "not_required",
+                        "requirement_ids": [], "source_indexes": [], "reason": "The project remains local."}],
+        })
+
+    monkeypatch.setattr(engine.agent, "invoke", inspect)
+    with pytest.raises(StopBeforeAnyTransport):
+        await engine._candidate_research(run, integration, context)
+    original_writer, = tickets
+    store.checkpoint(run, episode_key, {**episode, "completed": True})
+    with store.connect() as db:
+        assert not original_writer.owns_db(store, db)
+    store.checkpoint(run, episode_key, episode)
+    result = await engine._candidate_research(run, integration, context)
+    first, resumed, _ = tickets
+    assert first == resumed
+    assert store.get(run, episode_key)["completed"]["review_key"]
+    assert engine.authority.accepted(run, "provider_research", result)
 
 
 def test_prototype_successor_writer_binds_archived_candidate_and_completed_reset(product):
