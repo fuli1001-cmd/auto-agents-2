@@ -49,7 +49,8 @@ def visual_binding(value):
     return {"version": value.get("version"), "brief": (value.get("brief") or {}).get("hash"),
             "sources": (value.get("sources") or {}).get("hash"),
             "methods": (value.get("method") or {}).get("manifest_hash"),
-            "adaptation": (value.get("method") or {}).get("adaptation_hash")}
+            "adaptation": (value.get("method") or {}).get("adaptation_hash"),
+            **({"layout_references": value["layout_references"]["hash"]} if "layout_references" in value else {})}
 
 
 def brief_sources(raw, answers, requirements):
@@ -248,17 +249,28 @@ class UIDesign:
                                    selections=value.get("document", {}).get("design_selection"), publish=migrate)
         return None
 
-    def context(self, rid, specification, source):
+    def context(self, rid, specification, source, *, prototype=False):
         if not specification.get("frontend"):
             return {}
         retained = self.sources(rid)
         brief = self.brief(rid, specification, source)
-        return {"ui_design": {"version": VERSION, "brief": brief,
+        result = {"ui_design": {"version": VERSION, "brief": brief,
                 "sources": retained, "method": method_bundle(),
                 "inherited_from": self.store.get(rid, "ui_design/inheritance"),
                 "source_inherited_from": self.store.get(rid, "ui_design/source-inheritance"),
                 "authority": "Brief interprets accepted requirements; external references are advisory. "
                              "Review source conflicts in clarify; synchronize DESIGN.md only within prototype_paths."}}
+        if prototype:
+            from .layout_references import layout_context
+
+            pending = self.store.get(rid, "prototype/pending", {})
+            layout = pending.get("layout_references")
+            expected = pending.get("spec", {}).get("contracts", {}).get("layout_references")
+            if expected or layout is not None:
+                if not layout or layout.get("hash") != expected:
+                    raise StateConflict("Prototype candidate lost its frozen layout references")
+                result["ui_design"]["layout_references"] = layout_context(self.artifacts, layout)
+        return result
 
 
 def visual_instructions(purpose):

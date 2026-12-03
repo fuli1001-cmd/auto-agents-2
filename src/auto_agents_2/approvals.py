@@ -144,7 +144,7 @@ class PrototypeApprovals:
     def review_inputs(self, rid, work, actions, visuals):
         source = source_context(self.store, self.artifacts, rid)["prototype_requirement_source"]
         specification = self.store.get(rid, "clarify", {})
-        visual = UIDesign(self.store, self.artifacts).context(rid, specification, source)
+        visual = UIDesign(self.store, self.artifacts).context(rid, specification, source, prototype=True)
         basis = review_basis(source, specification, prototype_identity(work, actions), visuals, visual.get("ui_design"),
                              document_reader=self.document_reader)
         return basis, source

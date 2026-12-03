@@ -12,6 +12,7 @@ from .candidate_workspace import (
 from .design import DesignCatalog
 from .errors import AA2Error
 from .faults import StateConflict
+from .layout_references import prepare_layouts
 from .models import DocumentMetadata, ReviewResult
 from .prototype_contract import design_selection_feedback
 from .prototype_review import review_valid
@@ -147,6 +148,9 @@ class CandidatePrototype:
             else:
                 request["design_candidates"] = (frozen_design_candidates if frozen_design_candidates is not None else
                     await DesignCatalog.project_candidates(engine.environments.shared, engine.resources, engine.sandbox, rid, original))
+            layout = {}
+            if specification.frontend and specification.ui_changes:
+                layout = prepare_layouts(self.store, engine.artifacts, rid, specification, request.get("design_baseline", ""))
             base = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/prototype",
                                                 "aa2: accepted prototype inputs")
             parent, parent_sync = None, None
@@ -168,13 +172,15 @@ class CandidatePrototype:
             sequence = self.store.get(rid, "author-sequence/prototype", 0) + 1
             spec = CandidateSpec.for_run(self.store, run=rid, operation="prototype", stage="prototype", purpose="prototype",
                 generation=sequence, allowed_paths=[*paths, REPORT], sensitive_paths=engine.config.load().sensitive_paths,
-                contracts={"specification": digest(assessment), "authority": digest(engine.authority.identity(rid))})
+                contracts={"specification": digest(assessment), "authority": digest(engine.authority.identity(rid)),
+                           **({"layout_references": layout["hash"]} if layout else {})})
             pending = {"output_protocol": "workspace-files-v1", "identity": digest([
                 assessment, self.store.get(rid, "baseline"), self.store.get(rid, "replan_feedback")]),
                 "spec": spec.model_dump(), "base": base, "baseline_hash": tree_hash(integration),
                 "integration": str(integration), "request": request, "authority_sources": engine.authority.identity(rid),
                 "research": digest(self.store.get(rid, "provider_research")),
                 "brief": digest(self.store.get(rid, "ui_design/brief")),
+                **({"layout_references": layout} if layout else {}),
                 "design_candidates": request.get("design_candidates", []), "followup": 0,
                 "parent": parent, "parent_design_application": parent_sync,
                 "refreshed_question_hash": self.store.get(rid, "prototype/legacy-successor", {}).get("refresh_hash")}

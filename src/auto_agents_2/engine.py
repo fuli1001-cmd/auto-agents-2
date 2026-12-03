@@ -1324,7 +1324,8 @@ class WorkflowEngine:
         controlled = prototype_context(self, rid)
         spec = self.store.get(rid, "clarify", {})
         actions = context.get("prototype", {}).get("browser_actions", [])
-        visual = UIDesign(self.store, self.artifacts).context(rid, spec, controlled["prototype_requirement_source"])
+        visual = UIDesign(self.store, self.artifacts).context(rid, spec, controlled["prototype_requirement_source"],
+                                                               prototype=True)
         basis = review_basis(controlled["prototype_requirement_source"], spec,
                              prototype_identity(work, actions), context.get("browser_evidence", []), visual.get("ui_design"),
                              document_reader=self.authority.document_text)
@@ -1396,7 +1397,7 @@ class WorkflowEngine:
             spec = self.store.get(rid, "clarify", {})
             controlled = prototype_context(self, rid)
             context = {**context, **UIDesign(self.store, self.artifacts).context(
-                rid, spec, controlled["prototype_requirement_source"])}
+                rid, spec, controlled["prototype_requirement_source"], prototype=stage == "prototype")}
         if purpose == "design" and UIComparison(self).reference(rid):
             context = {**context, "controller_formal_ui_selection": (
                 "Determine the formal framework and components from accepted user requirements, the existing app "
