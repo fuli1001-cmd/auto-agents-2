@@ -173,8 +173,10 @@ class WorkflowAuthority:
         return context, review_schema(schema, revision is not None)
 
     def validate(self, rid, result, context):
+        from .plan_review_completion import PlanReviewPart
+
         basis = context.get("controller_review_basis")
-        assessment = validate_review(result, basis)
+        assessment = None if isinstance(result, PlanReviewPart) else validate_review(result, basis)
         current_sources = self.identity(rid)
         if basis["source_identity"] != current_sources:
             # A valid response to an old request is not a schema-format failure.
@@ -193,6 +195,10 @@ class WorkflowAuthority:
         return assessment
 
     def record(self, rid, result, context, operation):
+        from .plan_review_completion import PlanReviewPart
+
+        if isinstance(result, PlanReviewPart):
+            return None
         basis = context.get("controller_review_basis")
         if not basis:
             prototype_basis = context.get("prototype_review_basis")

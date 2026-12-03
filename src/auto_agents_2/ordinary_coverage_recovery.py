@@ -104,7 +104,7 @@ def _observation(source):
     return 1
 
 
-def _failure(source, get, *, observation="active", count=None, validation=None):
+def _failure(source, get, *, observation="active", count=None, validation=None, rejections=1):
     if count is None:
         count = _observation(source)
     state = source.state
@@ -128,7 +128,8 @@ def _failure(source, get, *, observation="active", count=None, validation=None):
         obligation = digest(source.schema.model_json_schema())
         basis = source.request["controller_review_basis"]
         validation = state.get("authority_validation") or {}
-        if (not _one_rejection(state) or get("proposal-recovery/count/" + owner) != count
+        if (state.get("authority_rejections") != rejections or validation.get("contract") != "review_authority"
+                or get("proposal-recovery/count/" + owner) != count
                 or failure.get("obligations") != [obligation]
                 or failure.get("id") != digest([owner, "structured_response", [obligation]])
                 or validation.get("version") != basis["version"]

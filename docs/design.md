@@ -237,7 +237,9 @@ Provider cancellation accounting distinguishes a confirmed pause from an unknown
 
 恢复身份分为血缘／观察、授权动作和模型调用三层。授权动作按源码、计划契约、任务范围和动作效果绑定，展示理由和引用别名不改变动作身份。决策请求冻结原事实快照，自身 token 记账不产生新请求；真实事实或范围变化仍拒绝旧授权。已完成许可和结果不可覆盖，任务结果、复验及计划派发沿用原回执。模型调用的传输／提示版本改变不能重新生成已完成的诊断或决策。
 
-普通规划的独立审查若未通过响应契约校验，控制器核对原调用的拒绝证据、受管进程清理回执、候选封印和完整输入，再按既有恢复策略授权一次只读纠错。续跑沿用原决策请求和累计失败次数；原生拒绝或无法核实的调用继续阻塞。纠错结果仍须通过独立审查和规划准入校验，第二次响应校验失败时保存现场并停止该请求。
+普通规划的独立审查按审查准则返回结论，各条意见与其依据放在同一条内。控制器逐项核对准则、意见和依据，将已经核验的结果绑定到同一候选封印和完整审查输入。后续只读补审仅返回待核验项，并使用保留的结果判断总体结论。控制器统一生成原有审查记录的意见编号，按完整准则校验总体结论、阻断意见和全局义务，随后执行原有规划准入校验。尚未应用的逐项结果和拒绝记录保持可追溯。自动补审按新增可核验项判断进展，连续两轮无新增且总体结论仍未通过时停止，同一输入续跑保留停点。模型、权限、原生拒绝和无法核实的调用沿原有边界处理。
+
+升级前已经完成或仍在执行的旧式规划审查沿原回执恢复。旧式失败若缺少已核验的逐项结果，在核对精确请求、原调用及已执行纠错的拒绝和清理回执后，可以进入新格式审查。旧许可、累计失败次数及拒绝记录保持原样。
 
 Local plan amendment authors and independent reviewers receive the selected recovery decision, accepted design and scoped SourceHistory together. These inputs freeze under the existing amendment identity before generation and survive interruption unchanged. The review must assess whether structured contracts address the evidenced recovery objective, not merely whether the old contract survives. Historical proposals remain unverified, and plan approval does not accept an implementation or discharge fresh verification obligations.
 
