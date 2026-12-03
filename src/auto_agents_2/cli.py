@@ -5,6 +5,7 @@ import json
 import shlex
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated
 
@@ -150,6 +151,10 @@ async def render(store: Store, stop: asyncio.Event, paused: asyncio.Event, last:
         display.close()
 
 
+class ProgressDisplayError(AA2Error):
+    """An unexpected renderer exit stops the workflow."""
+
+
 async def execute(project, requirements=None, provider=None, run_id=None, *, requirements_text=None, stop_after=None):
     if requirements_text is not None and (requirements is not None or run_id is not None):
         raise AA2Error("需求文本不能与需求文件或恢复迭代 ID 同时提供")
@@ -188,8 +193,8 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
                 try:
                     await display
                 except Exception as exc:
-                    raise AA2Error("Progress display failed; workflow paused") from exc
-                raise AA2Error("Progress display stopped before the workflow")
+                    raise ProgressDisplayError("Progress display failed; workflow paused") from exc
+                raise ProgressDisplayError("Progress display stopped before the workflow")
             return await owner
         finally:
             if not owner.done():
@@ -235,7 +240,7 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
                 if original is not None:
                     original.add_note("Progress display shutdown failed: " + type(exc).__name__)
                 else:
-                    raise AA2Error("Progress display failed during shutdown") from exc
+                    raise ProgressDisplayError("Progress display failed during shutdown") from exc
     if result:
         stamp = time.strftime("%H:%M:%S")
         status = result["status"]
@@ -290,16 +295,33 @@ async def run_session(project, requirements=None, provider=None):
 
 
 
+@contextmanager
+def workflow_command(project, pause_message):
+    try:
+        yield
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        console.print(pause_message)
+    except Exception as exc:
+        if not isinstance(exc, AA2Error) or isinstance(exc, (InternalWorkflowError, ProgressDisplayError)):
+            try:
+                from .hermes_bridge import notify_abnormal_exit
+                if isinstance(exc, InternalWorkflowError):
+                    notify_abnormal_exit(project, exc.code, incident=exc.incident)
+                else:
+                    notify_abnormal_exit(project, type(exc).__name__)
+            except Exception:
+                typer.echo("本次异常退出的微信通知发送失败。", err=True)
+        if isinstance(exc, AA2Error):
+            fail_run(exc)
+        raise
+
+
 @app.command()
 def run(project: Project = Path("."), requirements: Annotated[str | None, typer.Option("--requirements")] = None,
         provider: Annotated[str | None, typer.Option("--provider")] = None):
     """带 --requirements 开启新迭代；省略时续跑，已完成项目可交互输入新需求。"""
-    try:
+    with workflow_command(project, "已暂停，进度已保存。再次运行同一项目即可继续。"):
         asyncio.run(run_session(project.resolve(), requirements, provider))
-    except AA2Error as exc:
-        fail_run(exc)
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        console.print("已暂停，进度已保存。再次运行同一项目即可继续。")
 
 
 @app.command()
@@ -307,12 +329,8 @@ def resume(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
            provider: Annotated[str | None, typer.Option("--provider")] = None,
            stop_after: Annotated[str | None, typer.Option("--stop-after", help="本次运行在 provider_research 或 prototype 发布后暂停；不保存为配置")] = None):
     """显式恢复入口，RUN_ID 可省略。"""
-    try:
+    with workflow_command(project, "已暂停，进度已保存。"):
         asyncio.run(execute(project.resolve(), provider=provider, run_id=run_id, stop_after=stop_after))
-    except AA2Error as exc:
-        fail_run(exc)
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        console.print("已暂停，进度已保存。")
 
 
 @app.command("admit-prototype")
