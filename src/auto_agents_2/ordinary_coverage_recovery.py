@@ -1,4 +1,4 @@
-"""Bind the one-shot correction of ordinary coverage and sealed design reviews."""
+"""Bind one-shot corrections of ordinary reviews to their sealed requests."""
 import os
 import re
 from contextlib import contextmanager, nullcontext
@@ -12,6 +12,7 @@ from .errors import ConfigurationError
 from .evidence import invocation_identity
 from .faults import StateConflict
 from .provider_cleanup import require as require_cleanup
+from .research_review_operation import LEGACY, SUCCESSOR, scope as research_scope
 from .util import digest
 from .workspace import tree_hash
 
@@ -59,6 +60,13 @@ def _one_rejection(state):
             and state.get("authority_validation", {}).get("contract") == "review_authority")
 
 
+def research_review(engine, stage, operation, access, state):
+    return (_read_only_review(engine, access) and (stage, access.purpose) == ("review", "research_review")
+            and access.input_seal is not None
+            and operation in {LEGACY, SUCCESSOR + access.input_seal["hash"]}
+            and _one_rejection(state))
+
+
 def applies(engine, stage, operation, access, state):
     return (_read_only_review(engine, access) and (stage, access.purpose) == ("coverage_review", "coverage_review")
             and re.fullmatch(r"coverage-review/[0-9]+", operation) is not None and _one_rejection(state))
@@ -67,7 +75,9 @@ def applies(engine, stage, operation, access, state):
 @contextmanager
 def dispatch_scope(engine, run, stage, operation, request, schema, work, access, key, state, route):
     if not (applies(engine, stage, operation, access, state)
-            or route == "retry" and state.get("attempt") and design_review(engine, stage, operation, access)):
+            or route == "retry" and state.get("attempt") and (
+                design_review(engine, stage, operation, access)
+                or research_review(engine, stage, operation, access, state))):
         yield
         return
     token = _SOURCE.set(_Source(engine, run, operation, deepcopy(request), schema, work,
@@ -83,7 +93,7 @@ def _failure(source, get, *, observation="active", count=1, validation=None):
     active = state.get(observation, {})
     failure = active.get("failure", {})
     contract = (failure.get("evidence") or {}).get("response_contract") or {}
-    owner = "proposal/" + digest([source.stage, source.operation])
+    owner = "proposal/" + digest([source.stage, research_scope(source.operation)])
     work_hash = tree_hash(source.work)
     if (get(source.key) != state or source.key != state_key(source.engine, source.run,
             source.stage, source.operation, source.request, source.schema, source.work, source.access)
@@ -105,7 +115,7 @@ def _failure(source, get, *, observation="active", count=1, validation=None):
                 or failure.get("id") != digest([owner, "structured_response", [obligation]])
                 or validation.get("version") != basis["version"]
                 or validation.get("basis_hash", basis["hash"]) != basis["hash"]):
-            raise StateConflict("Ordinary design correction lost its original validation failure")
+            raise StateConflict("Ordinary review correction lost its original validation failure")
     return failure, work_hash
 
 
@@ -128,7 +138,8 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
             or not claim.get("attempt")):
         raise StateConflict("Ordinary review correction lost its failed managed attempt")
     attempt = claim["attempt"]
-    if stage == "review":
+    design = design_review(source.engine, stage, operation, source.access)
+    if design:
         from .design_rejection import issued_config
         from .ordinary_provider_ticket import legacy_design_owner
 
@@ -143,6 +154,14 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
                 or claim.get("owner") != legacy_design_owner(store, db, get, run, operation, source.request,
                     source.schema, source.work, source.access, selected, cached_owner_rows=cached_owner_rows)):
             raise StateConflict("Ordinary design correction lost its exact pre-issuance review owner")
+    elif source.access.purpose == "research_review":
+        # Bind the retry to the actual selected profile, including on replay.
+        selection = router.config.resolve_ordinary(stage, config=cfg)["fingerprint"]
+        prefix = "infra/" + operation + "/"
+        parent_claims = [key for key in store.checkpoint_keys_db(db, run, prefix=prefix)
+                         if "/" not in key.removeprefix(prefix)]
+        if parent_claims != [claim_key] or "issuance" in claim:
+            raise StateConflict("Research correction lost its single original transport claim")
     else:
         selection = selection or ((get("provider-cleanup/" + attempt) or {}).get("config_hash") if persisted else
                                  router.config.resolve_ordinary(stage, config=cfg)["fingerprint"])
@@ -153,7 +172,7 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
     execution = digest([ORDINARY_EXECUTION_PROTOCOL, stage, selection])
     original_identity = invocation_identity(stage, source.request, source.schema, source.work, cfg, work_hash,
                                             execution)
-    if stage == "review" and "issuance" in claim and claim["issuance"] != {
+    if design and "issuance" in claim and claim["issuance"] != {
             "revision": cfg.config_revision, "selection": selection, "engine_identity": original_identity,
             "transport_identity": identity}:
         raise StateConflict("Ordinary design correction lost its originally issued review")
@@ -174,6 +193,12 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
                 "projection_complete": True, "result_seen": True, "decoder_finished": True}
     if not isinstance(evidence, dict) or any(evidence.get(key) != value for key, value in expected.items()):
         raise StateConflict("Ordinary review correction did not follow a completed response rejection")
+    if source.access.purpose == "research_review":
+        from .clarify_anchor_recovery import _native_refusal
+
+        if (evidence.get("tool_error_count") != 0 or evidence.get("errors_truncated")
+                or evidence.get("terminal_failures_truncated") or _native_refusal(evidence)):
+            raise StateConflict("Research correction cannot replay a refused or uncertain provider operation")
     if persisted:
         # Engine normalization links its logical operation to the corrected
         # child, but that alias is never a second physical provider result.
@@ -270,7 +295,7 @@ def _permit(source, db, get, rows, failure, work_hash, *, completed=False, repla
                 or (cycle.get("outcomes"), permit.get("outcome_hash")) != (
                     (permit.get("outcome"), digest(permit.get("outcome"))) if finished else ({}, ""))
                 or not finished and permit.get("outcome") != {}):
-            raise StateConflict("Ordinary design correction lost its authorized recheck lineage")
+            raise StateConflict("Ordinary review correction lost its authorized recheck lineage")
         rows.update({snapshot_key: snapshot, applied_key: applied,
                      "proposal-recovery/count/" + failure["origin_id"]: 1})
     rows.update({permit_key: permit, cycle_key: cycle})
@@ -308,9 +333,9 @@ def owner(router, db, get, rows, stage, context, schema, work, run, operation, a
     return source.key, digest([operation, access.input_seal, failure["id"]]), source.request["controller_review_basis"]["source_identity"]
 
 
-async def replay(engine, run, operation, request, schema, work, access, key, state):
+async def replay(engine, run, stage, operation, request, schema, work, access, key, state):
     """A completed correction still needs its exact signed provider result and cleanup."""
-    source = _Source(engine, run, operation, request, schema, work, access, key, state, "completed")
+    source = _Source(engine, run, operation, request, schema, work, access, key, state, "completed", stage=stage)
     with engine.store.connect() as db:
         db.execute("BEGIN")
 
@@ -321,7 +346,7 @@ async def replay(engine, run, operation, request, schema, work, access, key, sta
         _rejected_transport(source, engine.agent, db, get, {}, digest([operation, access.input_seal]),
                             work_hash, persisted=True)
         permit = _permit(source, db, get, {}, failure, work_hash, completed=True)
-    result = await engine._invoke_once("coverage_review", retry_request(request, schema, state, 1), schema,
+    result = await engine._invoke_once(stage, retry_request(request, schema, state, 1), schema,
         work, run, operation + "/response-retry/1", True, logical_operation=operation, logical_context=request,
         workspace_access=access, interactive_retry=False, _persisted_only=True)
     body = result.model_dump()

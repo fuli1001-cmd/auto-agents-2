@@ -49,6 +49,7 @@ import hashlib, json, pathlib, sys
 from authority_review_fixtures import authority_review
 from auto_agents_2.decisions import DecisionResult
 from auto_agents_2.models import DocumentMetadata, IntakeMetadata, SourceEvidence
+from auto_agents_2.research_acquisition import ResearchRecoveryMetadata
 from auto_agents_2.review_authority import TechnicalChoice
 workspace = pathlib.Path(argv[argv.index("--chdir") + 1])
 case = sys.argv[4]
@@ -62,6 +63,7 @@ first_review = pathlib.Path(__file__).with_name("inert-first-coverage-review")
 bad_method = "Research requires an invented implementation method."
 research_lineage = case.startswith("research-lineage")
 mixed_history = case == "research-lineage-mixed"
+acquisition_format = case == "research-lineage-format-acquisition"
 revised_method = ("Research now requires a different invented implementation method." if mixed_history
                   else "Any suitable implementation method can satisfy the requirement.")
 if design and "controller_research_output" in context and "workspace_authoring" in context:
@@ -202,8 +204,17 @@ elif research_lineage and "workspace_authoring" in context and "controller_resea
     doc = workspace / path
     doc.parent.mkdir(parents=True, exist_ok=True)
     doc.write_text(revised_method if correction else bad_method)
+    acquisition = context.get("controller_research_acquisition")
+    url = "https://docs.example.test/replacement" if acquisition_format and acquisition else "https://docs.example.test/spec"
     result = DocumentMetadata(summary="Offline research", sources=[SourceEvidence(
-        url="https://docs.example.test/spec", claim="The README is preserved", version="fixture-v1")]).model_dump(mode="json")
+        url=url, claim="The README is preserved", version="fixture-v1")]).model_dump(mode="json")
+    if acquisition_format and acquisition:
+        result = ResearchRecoveryMetadata(**result, acquisition_resolution={
+            "episode_id": acquisition["episode_id"], "status": "ready", "missing_information": [],
+            "claims": [{"claim_id": row["id"], "disposition": "supported", "requirement_ids": ["R1"],
+                        "source_indexes": [0], "reason": "The replacement supports the same fixture fact."}
+                       for row in acquisition["claims"]],
+        }).model_dump(mode="json")
 elif research_lineage and context.get("review_kind") == "research":
     basis = context["controller_review_basis"]
     correction = basis["correction"]
@@ -223,11 +234,19 @@ elif research_lineage and context.get("review_kind") == "research":
     assert supplied.read_bytes() == RESEARCH_RESPONSE
     assert supplied.stat().st_size == raw["bytes"]
     assert hashlib.sha256(supplied.read_bytes()).hexdigest() == raw["hash"] == location.name
-    result = authority_review(context, approved=bool(correction) and not mixed_history).model_dump(mode="json")
+    result = authority_review(context, approved=acquisition_format or bool(correction) and not mixed_history).model_dump(mode="json")
     if result["approved"]:
-        assert correction["clauses"] == [bad_method] and revised_method in basis["sources"]["candidate"]["text"]
-        result["authority"]["amendments"] = [{"source": "previous_contract", "old_quote": bad_method,
-            "new_quote": revised_method, "preserve_ids": correction["preserve_ids"], "reason": "Preserve the original goal"}]
+        if not acquisition_format:
+            assert correction["clauses"] == [bad_method] and revised_method in basis["sources"]["candidate"]["text"]
+            result["authority"]["amendments"] = [{"source": "previous_contract", "old_quote": bad_method,
+                "new_quote": revised_method, "preserve_ids": correction["preserve_ids"], "reason": "Preserve the original goal"}]
+        if case.startswith("research-lineage-format"):
+            feedback = context.get("validation_feedback")
+            if feedback:
+                assert feedback["attempt"] == 1
+                assert feedback["authority_validation"]["code"] == "incomplete_or_duplicate_coverage"
+            else:
+                result["authority"]["coverage"].pop()
     else:
         method = revised_method if correction else bad_method
         assert method in basis["sources"]["candidate"]["text"]
@@ -383,6 +402,129 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     substitute.write_text(script)
     substitute.chmod(0o700)
     monkeypatch.setattr(engine.sandbox, "binary", str(substitute))
+
+
+@pytest.mark.parametrize("scenario", ["successor", "acquisition", "native-denial"])
+async def test_research_review_response_correction_resumes_only_after_human_authorization(tmp_path, monkeypatch, scenario):
+    import asyncio
+    import base64
+
+    import httpx
+    from test_research_document_ledger import status_error
+
+    from auto_agents_2.collection_worker import execute
+    from auto_agents_2.config import ConfigStore
+    from auto_agents_2.engine import WorkflowEngine
+    from auto_agents_2.research import ResearchService
+    from auto_agents_2.workspace import WorkspaceManager, git
+
+    project = tmp_path / "research-project"
+    project.mkdir()
+    (project / "README.md").write_text("Offline baseline")
+    ConfigStore(project).initialize()
+    WorkspaceManager(project).initialize()
+    git(project, "add", "README.md")
+    git(project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Fixture")
+    engine = WorkflowEngine(project)
+    store = engine.store
+    acquisition = scenario == "acquisition"
+    case = "research-lineage-format-acquisition" if acquisition else "research-lineage-format"
+    fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}", case=case)
+    captures, prompts = [], []
+
+    async def offline_capture(service, url):
+        captures.append(url)
+        if acquisition and url.endswith("/spec"):
+            raise status_error(url, 404)
+        return execute(service.artifacts.store.root, {"action": "research", "source": url, "final_url": url,
+            "mime": "text/html", "raw": base64.b64encode(_RESEARCH_RESPONSE).decode()})
+
+    async def preflight(*args, **kwargs):
+        return {"version": 1, "ok": True, "checks": {}, "fixture": True}
+
+    async def no_storage_change(*args, **kwargs):
+        pass
+
+    async def forbid(*args, **kwargs):
+        pytest.fail("Offline research correction attempted real network access")
+
+    async def prerequisite(run, error):
+        pytest.fail(f"Offline research correction hit an unexpected prerequisite: {error}")
+
+    async def answer(question):
+        assert question["key"].startswith("recovery-cycle/")
+        assert "先执行：recheck" in question["prompt"]
+        prompts.append(question["id"])
+        return "n" if len(prompts) == 1 else "y"
+
+    monkeypatch.setattr(ResearchService, "capture", offline_capture)
+    monkeypatch.setattr(httpx.AsyncClient, "send", forbid)
+    monkeypatch.setattr(engine.toolchain, "check", preflight)
+    monkeypatch.setattr(engine, "_storage_boundary", no_storage_change)
+    monkeypatch.setattr(engine, "_wait_prerequisite", prerequisite)
+    engine.question_handler = answer
+    started = dict(requirements_text="Preserve the committed README.", stop_after="provider_research")
+    with pytest.raises(asyncio.CancelledError):
+        await engine.start(**started)
+    run = store.current()["id"]
+    assert store.run(run)["status"] == "PAUSED"
+    pending = store.get(run, "candidate/provider_research")
+    parent = "research-review" if acquisition else "research-review/candidate/" + pending["candidate"]["seal"]["hash"]
+    child = parent + "/response-retry/1"
+    original = store.get(run, "infra/" + parent + "/codex")
+    assert original["pending"] and store.get(run, "provider-cleanup/" + original["attempt"])["outcome"] == "error"
+    assert store.get(run, "infra/" + child + "/codex") is None
+    captured = list(captures)
+    assert len(captured) == (2 if acquisition else 1) and store.get(run, "provider_research") is None
+
+    if scenario == "native-denial":
+        failure_key = "provider-failure/" + original["attempt"]
+        evidence = engine.artifacts.json(store.get(run, failure_key))
+        evidence["errors"].append({"code": {"value": "ACCESS_DENIED"}})
+        store.checkpoint(run, failure_key, engine.artifacts.put(evidence, "provider_failure"))
+
+        async def preserve_refusal(rid, error):
+            assert error.requirement.reason == "Research correction cannot replay a refused or uncertain provider operation"
+            raise asyncio.CancelledError("native denial retained")
+
+        monkeypatch.setattr(engine, "_wait_prerequisite", preserve_refusal)
+        with pytest.raises(asyncio.CancelledError, match="native denial retained"):
+            await engine.start(run_id=run, stop_after="provider_research")
+        assert store.get(run, "infra/" + child + "/codex") is None
+        assert store.get(run, "infra/" + parent + "/codex") == original
+        assert captures == captured and store.get(run, "provider_research") is None
+        return
+
+    save = store.checkpoints
+
+    def interrupt_after_child(run, values, **kwargs):
+        result = save(run, values, **kwargs)
+        if "provider-result/" + child in values:
+            raise asyncio.CancelledError("research correction committed")
+        if any(key.startswith("proposal-recovery/requests/") and row.get("phase") == "completed"
+               and row["active"]["failure"]["evidence"]["response_contract"]["operation"] == parent
+               for key, row in values.items()):
+            raise asyncio.CancelledError("research correction normalized")
+        return result
+
+    monkeypatch.setattr(store, "checkpoints", interrupt_after_child)
+    with pytest.raises(asyncio.CancelledError, match="research correction committed"):
+        await engine.start(run_id=run, stop_after="provider_research")
+    assert store.get(run, "provider_research") is None
+    child_receipt = store.get(run, "provider-result/" + child)
+    assert prompts[0] != prompts[1] and len(prompts) == 2
+    with pytest.raises(asyncio.CancelledError, match="research correction normalized"):
+        await engine.start(run_id=run, stop_after="provider_research")
+    assert store.get(run, "provider_research") is None
+    await engine.start(run_id=run, stop_after="provider_research")
+    assert store.get(run, "infra/" + parent + "/codex") == original
+    assert store.get(run, "provider-result/" + parent) is None
+    assert store.get(run, "provider-result/" + child) == child_receipt
+    assert store.get(run, "invocation/" + parent)["recovered_from"] == child
+    assert store.get(run, "candidate/provider_research")["candidate"] == pending["candidate"]
+    assert store.get(run, "candidate/provider_research")["retrieved"] == pending["retrieved"]
+    assert engine.authority.accepted(run, "provider_research", store.get(run, "provider_research"))
+    assert captures == captured and len(prompts) == 2
 
 
 @pytest.mark.parametrize("mixed_history", [False, True], ids=["original", "mixed-history"])
