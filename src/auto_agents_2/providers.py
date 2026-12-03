@@ -747,7 +747,7 @@ class ProviderRouter:
             write_json(schema_file, strict_schema(schema))
             original_workspace = workspace
             # Progress describes controller facts; the model view may replace them with references.
-            feedback = context.get("feedback", {})
+            feedback = context.get("feedback") or {}
             repair_kind = ("dependencies" if feedback.get("environment_error") else
                            "checks" if any(c.get("exit_code") for c in feedback.get("checks", [])) else "")
             task_title = context["task"].get("title", "") if isinstance(context.get("task"), dict) else ""

@@ -30,6 +30,13 @@ class Author:
                 selected_action=next(iter(context["decision_request"]["scope"]["candidates"])),
                 expected_result="Observe the bounded prototype continuation")
         assert access is not None
+        if access.purpose == "visual_nomination":
+            from auto_agents_2.visual_study import Nomination
+            writer = self.engine.authoring.candidates.record(access.candidate)["writer"]["attempt"]
+            self.engine.store.checkpoint(rid, "candidate-cleanup/" + writer, {"version": 1,
+                "status": "cleaned", "attempt": writer, "supervisor": "fixture", "lease": access.lease})
+            return Nomination(explore=False, reason="The fixture has a defined visual direction.", key_page="Index",
+                              catalog_urls=[], public_examples=[], search_terms="")
         self.calls.append((stage, work, access.mode))
         if stage == "prototype":
             assert access.mode == "candidate_write" and schema is DocumentMetadata
