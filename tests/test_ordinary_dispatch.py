@@ -241,12 +241,17 @@ elif research_lineage and context.get("review_kind") == "research":
             result["authority"]["amendments"] = [{"source": "previous_contract", "old_quote": bad_method,
                 "new_quote": revised_method, "preserve_ids": correction["preserve_ids"], "reason": "Preserve the original goal"}]
         if case.startswith("research-lineage-format"):
-            feedback = context.get("validation_feedback")
-            if feedback:
-                assert feedback["attempt"] == 1
-                assert feedback["authority_validation"]["code"] == "incomplete_or_duplicate_coverage"
+            completion = context.get("research_review_completion")
+            coverage = result["authority"]["coverage"]
+            if completion:
+                wanted = completion["pending_criterion_ids"]
+                retained = {row["criterion_id"] for row in completion["retained_coverage"]}
+                assert retained.isdisjoint(wanted) and retained | set(wanted) == {row["criterion_id"] for row in coverage}
+                selected = [row for row in coverage if row["criterion_id"] in wanted]
+                result["authority"]["coverage"] = [] if case.endswith("-stalled") else selected[:1]
             else:
-                result["authority"]["coverage"].pop()
+                assert len(coverage) > 2
+                del coverage[-2:]
     else:
         method = revised_method if correction else bad_method
         assert method in basis["sources"]["candidate"]["text"]
@@ -404,8 +409,8 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setattr(engine.sandbox, "binary", str(substitute))
 
 
-@pytest.mark.parametrize("scenario", ["successor", "acquisition", "native-denial"])
-async def test_research_review_response_correction_resumes_only_after_human_authorization(tmp_path, monkeypatch, scenario):
+@pytest.mark.parametrize("scenario", ["successor", "acquisition", "native-denial", "stalled"])
+async def test_research_review_completion_resumes_without_rechecking_verified_items(tmp_path, monkeypatch, scenario):
     import asyncio
     import base64
 
@@ -416,6 +421,7 @@ async def test_research_review_response_correction_resumes_only_after_human_auth
     from auto_agents_2.config import ConfigStore
     from auto_agents_2.engine import WorkflowEngine
     from auto_agents_2.research import ResearchService
+    from auto_agents_2.research_review_completion import ReviewCompletionStopped
     from auto_agents_2.workspace import WorkspaceManager, git
 
     project = tmp_path / "research-project"
@@ -429,8 +435,10 @@ async def test_research_review_response_correction_resumes_only_after_human_auth
     store = engine.store
     acquisition = scenario == "acquisition"
     case = "research-lineage-format-acquisition" if acquisition else "research-lineage-format"
+    if scenario == "stalled":
+        case += "-stalled"
     fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}", case=case)
-    captures, prompts = [], []
+    captures = []
 
     async def offline_capture(service, url):
         captures.append(url)
@@ -451,26 +459,31 @@ async def test_research_review_response_correction_resumes_only_after_human_auth
     async def prerequisite(run, error):
         pytest.fail(f"Offline research correction hit an unexpected prerequisite: {error}")
 
-    async def answer(question):
-        assert question["key"].startswith("recovery-cycle/")
-        assert "先执行：recheck" in question["prompt"]
-        prompts.append(question["id"])
-        return "n" if len(prompts) == 1 else "y"
-
     monkeypatch.setattr(ResearchService, "capture", offline_capture)
     monkeypatch.setattr(httpx.AsyncClient, "send", forbid)
     monkeypatch.setattr(engine.toolchain, "check", preflight)
     monkeypatch.setattr(engine, "_storage_boundary", no_storage_change)
     monkeypatch.setattr(engine, "_wait_prerequisite", prerequisite)
-    engine.question_handler = answer
+    engine.question_handler = forbid
+    save = store.checkpoints
+
+    def interrupt_after_initial(run, values, **kwargs):
+        result = save(run, values, **kwargs)
+        if any(key.startswith("proposal-recovery/requests/") and row.get("initial_review_response")
+               for key, row in values.items()):
+            raise asyncio.CancelledError("initial malformed review recorded")
+        return result
+
+    monkeypatch.setattr(store, "checkpoints", interrupt_after_initial)
     started = dict(requirements_text="Preserve the committed README.", stop_after="provider_research")
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError, match="initial malformed review recorded"):
         await engine.start(**started)
     run = store.current()["id"]
     assert store.run(run)["status"] == "PAUSED"
     pending = store.get(run, "candidate/provider_research")
     parent = "research-review" if acquisition else "research-review/candidate/" + pending["candidate"]["seal"]["hash"]
-    child = parent + "/response-retry/1"
+    child = parent + "/coverage-completion/1"
+    second = parent + "/coverage-completion/2"
     original = store.get(run, "infra/" + parent + "/codex")
     assert original["pending"] and store.get(run, "provider-cleanup/" + original["attempt"])["outcome"] == "error"
     assert store.get(run, "infra/" + child + "/codex") is None
@@ -483,26 +496,28 @@ async def test_research_review_response_correction_resumes_only_after_human_auth
         evidence["errors"].append({"code": {"value": "ACCESS_DENIED"}})
         store.checkpoint(run, failure_key, engine.artifacts.put(evidence, "provider_failure"))
 
-        async def preserve_refusal(rid, error):
-            assert error.requirement.reason == "Research correction cannot replay a refused or uncertain provider operation"
-            raise asyncio.CancelledError("native denial retained")
-
-        monkeypatch.setattr(engine, "_wait_prerequisite", preserve_refusal)
-        with pytest.raises(asyncio.CancelledError, match="native denial retained"):
+        with pytest.raises(ReviewCompletionStopped, match="无法核对派发"):
             await engine.start(run_id=run, stop_after="provider_research")
         assert store.get(run, "infra/" + child + "/codex") is None
         assert store.get(run, "infra/" + parent + "/codex") == original
         assert captures == captured and store.get(run, "provider_research") is None
         return
 
-    save = store.checkpoints
+    if scenario == "stalled":
+        monkeypatch.setattr(store, "checkpoints", save)
+        for _ in range(2):
+            with pytest.raises(ReviewCompletionStopped, match="连续两轮没有进展"):
+                await engine.start(run_id=run, stop_after="provider_research")
+        assert store.get(run, "provider-result/" + second)
+        assert not store.get(run, "infra/" + parent + "/coverage-completion/3/codex")
+        assert store.get(run, "provider_research") is None
+        return
 
     def interrupt_after_child(run, values, **kwargs):
         result = save(run, values, **kwargs)
         if "provider-result/" + child in values:
             raise asyncio.CancelledError("research correction committed")
-        if any(key.startswith("proposal-recovery/requests/") and row.get("phase") == "completed"
-               and row["active"]["failure"]["evidence"]["response_contract"]["operation"] == parent
+        if any(key.startswith("research-review-completion/") and row.get("result")
                for key, row in values.items()):
             raise asyncio.CancelledError("research correction normalized")
         return result
@@ -512,7 +527,6 @@ async def test_research_review_response_correction_resumes_only_after_human_auth
         await engine.start(run_id=run, stop_after="provider_research")
     assert store.get(run, "provider_research") is None
     child_receipt = store.get(run, "provider-result/" + child)
-    assert prompts[0] != prompts[1] and len(prompts) == 2
     with pytest.raises(asyncio.CancelledError, match="research correction normalized"):
         await engine.start(run_id=run, stop_after="provider_research")
     assert store.get(run, "provider_research") is None
@@ -520,11 +534,12 @@ async def test_research_review_response_correction_resumes_only_after_human_auth
     assert store.get(run, "infra/" + parent + "/codex") == original
     assert store.get(run, "provider-result/" + parent) is None
     assert store.get(run, "provider-result/" + child) == child_receipt
-    assert store.get(run, "invocation/" + parent)["recovered_from"] == child
+    assert store.get(run, "provider-result/" + second)
+    assert store.get(run, "research-review-completed/" + parent)["result"]["approved"]
     assert store.get(run, "candidate/provider_research")["candidate"] == pending["candidate"]
     assert store.get(run, "candidate/provider_research")["retrieved"] == pending["retrieved"]
     assert engine.authority.accepted(run, "provider_research", store.get(run, "provider_research"))
-    assert captures == captured and len(prompts) == 2
+    assert captures == captured and not store.pending(run)
 
 
 @pytest.mark.parametrize("mixed_history", [False, True], ids=["original", "mixed-history"])

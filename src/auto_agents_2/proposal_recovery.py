@@ -94,6 +94,7 @@ class ProposalRecovery:
             start_publication,
         )
         from .research_review_operation import scope as research_review_scope
+        from . import research_review_completion
 
         engine, store = self.engine, self.engine.store
         exceptional = await coverage_rereview.invoke(engine, rid, stage, operation, context, schema, work,
@@ -131,6 +132,9 @@ class ProposalRecovery:
                                                  workspace_access, key, state)
                 return engine._validate_stage_response(schema.model_validate(engine.artifacts.json(state["result"])), stage, context, rid)
             if state.get("phase") == "rejected":
+                if not state.get("permit") and coverage.research_review(engine, stage, operation, workspace_access, state):
+                    return await research_review_completion.resume(
+                        engine, rid, operation, context, schema, work, workspace_access, key, state)
                 if state.get("permit"):
                     outcome = {"status": "invalid_structured_response"}
                     if not finish_attempt(engine, rid, stage, operation, workspace_access, state, outcome):
@@ -197,6 +201,10 @@ class ProposalRecovery:
                 if authority:
                     state["authority_validation"] = authority
                     state["authority_rejections"] = state.get("authority_rejections", 0) + 1
+                    if (authority["code"] == "incomplete_or_duplicate_coverage"
+                            and coverage.research_review(engine, stage, operation, workspace_access, state)):
+                        state["initial_review_response"] = engine.artifacts.put(
+                            exc.response, "unaccepted_research_review")
                 failure = FailureRecord.create(kind="proposal", component="provider_response", origin_id=owner,
                     step="structured_response", phase=stage, obligations=[digest(schema.model_json_schema())],
                     evidence_refs=[key], evidence={"response_contract": {

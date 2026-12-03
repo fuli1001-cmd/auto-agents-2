@@ -110,7 +110,7 @@ def _failure(source, get, *, observation="active", count=1, validation=None):
         obligation = digest(source.schema.model_json_schema())
         basis = source.request["controller_review_basis"]
         validation = state.get("authority_validation") or {}
-        if (not _one_rejection(state) or get("proposal-recovery/count/" + owner) != 1
+        if (not _one_rejection(state) or get("proposal-recovery/count/" + owner) != count
                 or failure.get("obligations") != [obligation]
                 or failure.get("id") != digest([owner, "structured_response", [obligation]])
                 or validation.get("version") != basis["version"]

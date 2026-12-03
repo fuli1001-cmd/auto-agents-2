@@ -259,6 +259,12 @@ class PromptCompiler:
         if context.get("controller_review_basis"):
             from .review_authority import instructions as authority_instructions
             task += authority_instructions()
+        if context.get("research_review_completion"):
+            task += (
+                "\nFor this research completion request, the coverage and finding rows cover only the pending IDs "
+                "listed in research_review_completion. Apply the original review rules to each pending item. "
+                "Use the retained assessments and findings when returning the overall verdict and obligation mappings."
+            )
         if context.get("controller_authority_scope"):
             task += ("\nRespect controller_authority_scope: propose only owned artifacts. Suggested review procedures "
                      "or optional methods are not user instructions or controller capabilities. A correction must "

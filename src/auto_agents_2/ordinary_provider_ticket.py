@@ -698,6 +698,11 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         from .ordinary_coverage_recovery import owner as coverage_recovery_owner
         recovery = coverage_recovery_owner(router, db, get, rows, stage, context, schema, workspace, run,
                                            operation, access, data, _phase_owner)
+        if recovery is None:
+            from .research_review_completion import owner as research_completion_owner
+
+            recovery = research_completion_owner(router, db, get, rows, stage, context, schema, workspace, run,
+                                                   operation, access, data, _phase_owner)
         if recovery is None and (stage, access.purpose) == ("decision", "decision"):
             from .design_rejection import decision_owner
 

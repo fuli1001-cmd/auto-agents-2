@@ -71,6 +71,7 @@ from .faults import (
 )
 from .interaction import choice_spec, is_prototype_approval, question_text
 from .issues import IssueLedger
+from .research_review_completion import ReviewCompletionStopped
 from .models import (
     CheckResult,
     DocumentResult,
@@ -416,6 +417,8 @@ class WorkflowEngine:
                         if recording is not None and not recording["audit_recorded"]:
                             raise self._internal_error(rid, exc) from None
                         await self._wait_prerequisite(rid, exc)
+                    except ReviewCompletionStopped:
+                        raise
                     except Exception as exc:
                         if incident.active():
                             if isinstance(exc, PostCommitError):
@@ -455,7 +458,8 @@ class WorkflowEngine:
                 self.store.update(rid, status="PAUSED")
                 raise
             except BaseException as exc:
-                if isinstance(exc, Exception) and not isinstance(exc, (InternalWorkflowError, HumanIntervention)):
+                if isinstance(exc, Exception) and not isinstance(
+                        exc, (InternalWorkflowError, HumanIntervention, ReviewCompletionStopped)):
                     exc = self._internal_error(rid, exc)
                 try:
                     self.store.update(rid, status="PAUSED", last_error=str(exc)[:2000] if isinstance(exc, InternalWorkflowError)

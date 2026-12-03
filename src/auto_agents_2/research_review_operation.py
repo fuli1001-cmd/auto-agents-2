@@ -15,7 +15,7 @@ def scope(operation):
 def candidate_operation(get, ref, replans):
     # Keep the original slot for its own candidate, including raw completions
     # and claims awaiting recovery. A request mismatch cannot open a new slot.
-    receipt = get("invocation/" + LEGACY)
+    receipt = get("invocation/" + LEGACY) or get("research-review-completed/" + LEGACY)
     if not isinstance(receipt, dict) or receipt.get("candidate_seal") in (None, ref.seal):
         return LEGACY
     pending = get(PENDING) or {}

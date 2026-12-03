@@ -22,6 +22,7 @@ from .interaction import choice_spec, prompt_answer
 from .models import PreviewSpec, ReviewResult
 from .providers import ProviderRouter
 from .requirements import validate_requirements_text
+from .research_review_completion import ReviewCompletionStopped
 from .resources import ResourceManager
 from .sandbox import SandboxRunner
 from .state_connection import check_project_format, migration_gate
@@ -50,8 +51,10 @@ def fail(exc: Exception):
 
 
 def fail_run(exc: AA2Error):
-    if isinstance(exc, InternalWorkflowError):
-        message = "AA2 遇到程序错误，本次运行已停止。请联系维护人员。"
+    if isinstance(exc, ReviewCompletionStopped):
+        message = str(exc)
+    elif isinstance(exc, InternalWorkflowError):
+        message = str(exc)
     elif isinstance(exc, ConfigurationError):
         message = "项目设置暂时无法读取或使用，请检查设置后再试。"
     elif isinstance(exc, HumanIntervention):
