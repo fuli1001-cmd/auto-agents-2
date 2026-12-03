@@ -707,6 +707,11 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         recovery = coverage_recovery_owner(router, db, get, rows, stage, context, schema, workspace, run,
                                            operation, access, data, _phase_owner)
         if recovery is None:
+            from .plan_review_completion import owner as plan_completion_owner
+
+            recovery = plan_completion_owner(router, db, get, rows, stage, context, schema, workspace, run,
+                                             operation, access, data, _phase_owner)
+        if recovery is None:
             from .research_review_completion import owner as research_completion_owner
 
             recovery = research_completion_owner(router, db, get, rows, stage, context, schema, workspace, run,

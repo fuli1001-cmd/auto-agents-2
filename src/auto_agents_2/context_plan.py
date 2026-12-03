@@ -47,7 +47,7 @@ CONTRACTS = {
                "design_review_evidence", "design_documents"},
     "plan": {"specification", "project", "design", "provider_research", "prototype", "plan",
              "planning_mode", "coverage_verification", "task_origins", "task_budgets", "task_origin_validation",
-             "unresolved_issues", "plan_answer"},
+             "unresolved_issues", "plan_answer", "plan_review_completion"},
     "plan_patch": {"plan_patch", "base_revision", "plan", "previous_plan", "patch", "failure", "task_origins",
                    "specification", "project", "retained_candidates", "affected", "reopen", "recovery_decision", "design"},
     "implement": {"specification", "project", "design", "verification_contract", "execution_contract",

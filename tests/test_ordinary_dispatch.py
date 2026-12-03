@@ -71,7 +71,36 @@ if case.startswith("plan-response-"):
 
     assert str(workspace) in [argv[i + 2] for i, arg in enumerate(argv[:-2]) if arg == "--ro-bind"]
     assert str(workspace) not in [argv[i + 2] for i, arg in enumerate(argv[:-2]) if arg == "--bind"]
-    if request := context.get("decision_request"):
+    if completion := context.get("plan_review_completion"):
+        basis = context["controller_review_basis"]
+        assert "findings maps every top-level finding" not in prompt
+        pending = completion["pending_criterion_ids"]
+        retained = [row["criterion_id"] for row in completion["retained_criteria"]]
+        assert set(pending).isdisjoint(retained)
+        assert set(pending) | set(retained) == set(basis["response_contract"]["criterion_ids"])
+        base = authority_review(context, approved=not case.endswith("-progress"))
+        verdict = evidence_review(context, base).model_dump(mode="json")
+        verdict["evidence_assessment"]["candidate_hash"] = context["evidence_candidate_hash"]
+        proof = verdict.pop("authority")
+        rows = {row["criterion_id"]: {**row, "findings": []} for row in proof["coverage"]}
+        for entry in proof["findings"]:
+            index, cid = entry["finding_index"], entry["criterion_id"]
+            evidence = {k: v for k, v in entry.items() if k not in {"finding_index", "criterion_id"}}
+            rows[cid]["findings"].append({**verdict["findings"][index], "proof": evidence})
+        verdict.pop("findings")
+        verdict.update({k: proof[k] for k in ("choices_complete", "requirements_preserved", "explanation",
+                                            "obligations", "amendments")}, revision_dispositions=[])
+        if case.endswith("-progress"):
+            assert len(rows) >= 3
+            pending = pending[:1]
+            # Reassessing the overall verdict as approved cannot discard the earlier blocker.
+            if len(retained) == len(rows) - 1:
+                verdict["approved"] = True
+        elif case.endswith("-stalled"):
+            pending = pending[:1] if not retained else retained
+        result = {"basis_hash": basis["hash"], "candidate_hash": basis["candidate_hash"],
+                  "criteria": [rows[cid] for cid in pending], "verdict": verdict}
+    elif request := context.get("decision_request"):
         contract = request["evidence"]["failure"]["evidence"]["response_contract"]
         assert contract["operation"] == "plan-review" and request["scope"]["one_action"]
         assert set(request["scope"]["candidates"]) == {"recheck"}
@@ -1019,16 +1048,12 @@ async def test_readonly_branch_requires_original_review_authority(product, monke
         assert claim["pending"] is True and inv is None
 
 
-@pytest.mark.parametrize(("case", "prior_count"), [
-    ("plan-response-resume", 0), ("plan-response-invalid-twice", 2),
-])
-async def test_native_plan_review_recovers_its_rejected_response(product, monkeypatch, case, prior_count):
+def plan_review_case(product, monkeypatch, case):
     from evidence_test_fixtures import evidence_plan, seed_requirements
     from test_candidate_workspace import sealed
     from test_recovery_contracts import plan
 
     from auto_agents_2.candidate_workspace import CandidateSpec, WorkspaceAccess, source_identity_scope
-    from auto_agents_2.errors import RecoveryPathExhausted
     from auto_agents_2.evidence_admission import admission_context
     from auto_agents_2.models import EvidencePlanReview, PlanMetadata
 
@@ -1049,8 +1074,6 @@ async def test_native_plan_review_recovers_its_rejected_response(product, monkey
     candidate_state = candidates.record(ref)
     fixture_runtime(engine, alias, kind, monkeypatch, response="", case=case)
     work, stage, operation = Path(ref.source), "review", "plan-review"
-    counter = "proposal-recovery/count/proposal/" + digest([stage, operation])
-    store.checkpoint(run, counter, prior_count)
     draft = plan()
     seed_requirements(engine, run, draft)
     context = admission_context(lambda key: store.get(run, key))
@@ -1059,26 +1082,45 @@ async def test_native_plan_review_recovers_its_rejected_response(product, monkey
     }).model_dump()
     store.checkpoint(run, "candidate/plan", {"spec": spec.model_dump(), "phase": "sealed",
                                            "candidate": ref.model_dump(), "metadata": metadata})
-    context.update(review_kind="plan", plan=metadata, project=engine.contexts.build(work), candidate_seal=ref.seal)
+    context.update(review_kind="plan", plan=metadata, project=engine.contexts.build(work),
+                   candidate_seal=ref.seal, evidence_candidate_hash=digest(metadata))
     access = WorkspaceAccess(mode="read_only", purpose="plan_review", candidate=ref, input_seal=ref.seal)
-    ticket = engine.agent.ordinary_ticket
 
     async def unexpected_question(*args, **kwargs):
         pytest.fail("The bounded, valid recovery decision unexpectedly went to the user")
 
     monkeypatch.setattr(engine, "_ask", unexpected_question)
 
+    async def review():
+        return await engine._invoke(stage, context, EvidencePlanReview, work, run, operation, fresh=True,
+                                    interactive_retry=False, workspace_access=access)
+
+    scope = source_identity_scope(ref, candidate_state["spec"]["sensitive_paths"], candidate_state["placeholders"])
+    return engine, store, run, ref, candidate_state, scope, review
+
+
+@pytest.mark.parametrize(("case", "prior_count"), [
+    ("plan-response-resume", 0), ("plan-response-invalid-twice", 2),
+])
+async def test_native_plan_review_recovers_its_rejected_response(product, monkeypatch, case, prior_count):
+    from auto_agents_2 import plan_review_completion
+    from auto_agents_2.errors import RecoveryPathExhausted
+
+    engine, store, run, ref, candidate_state, scope, review = plan_review_case(product, monkeypatch, case)
+    _, _, alias, _, _ = product
+    operation = "plan-review"
+    counter = "proposal-recovery/count/proposal/" + digest(["review", operation])
+    store.checkpoint(run, counter, prior_count)
+    ticket = engine.agent.ordinary_ticket
+    applies = plan_review_completion.applies
+    monkeypatch.setattr(plan_review_completion, "applies", lambda *args: False)
+
     def interrupt_before_decision_dispatch(stage, *args, **kwargs):
         if stage == "decision":
             raise RuntimeError("Interrupted before the reserved decision could dispatch")
         return ticket(stage, *args, **kwargs)
 
-    async def review():
-        return await engine._invoke(stage, context, EvidencePlanReview, work, run, operation, fresh=True,
-                                    interactive_retry=False, workspace_access=access)
-
-    with (launch.controller_lock(store.root),
-          source_identity_scope(ref, candidate_state["spec"]["sensitive_paths"], candidate_state["placeholders"])):
+    with launch.controller_lock(store.root), scope:
         with monkeypatch.context() as original:
             original.setattr(engine.agent, "ordinary_ticket", interrupt_before_decision_dispatch)
             with pytest.raises(RuntimeError, match="Interrupted before the reserved decision"):
@@ -1111,7 +1153,54 @@ async def test_native_plan_review_recovers_its_rejected_response(product, monkey
         assert permit["actor"] == "agent" and permit["phase"] == "completed"
         assert store.get(run, decision_key)["attempts"] == 1
         assert store.get(run, f"infra/{operation}/{alias}") == parent
-        assert candidates.record(ref) == candidate_state and store.get(run, "plan") is None
+        if case.endswith("invalid-twice"):
+            monkeypatch.setattr(plan_review_completion, "applies", applies)
+            result = await review()
+            assert result.approved and (await review()) == result
+            assert store.get(run, proposal_key) == final and store.get(run, final["permit"]) == permit
+            assert store.get(run, f"infra/{operation}/{alias}") == parent
+            launched = [event["data"]["operation"] for event in store.events(run) if event["kind"] == "agent.started"]
+            assert launched[:3] == expected and len(launched) == 4
+            assert launched[-1].startswith("plan-review/completion/")
+        assert engine.authoring.candidates.record(ref) == candidate_state and store.get(run, "plan") is None
+
+
+@pytest.mark.parametrize("case", ["plan-response-progress", "plan-response-stalled"])
+async def test_plan_review_only_rechecks_unverified_criteria(product, monkeypatch, case):
+    import asyncio
+
+    from auto_agents_2.plan_review_completion import INVOCATION, PREFIX, PlanReviewStopped
+
+    engine, store, run, ref, candidate_state, scope, review = plan_review_case(product, monkeypatch, case)
+    with launch.controller_lock(store.root), scope:
+        if case.endswith("-stalled"):
+            for _ in range(2):
+                with pytest.raises(PlanReviewStopped, match="连续两轮"):
+                    await review()
+            assert store.get(run, INVOCATION) is None
+        else:
+            save = store.checkpoints
+
+            def interrupt_after_raw_review(run, updates, **kwargs):
+                save(run, updates, **kwargs)
+                if any(name.startswith("provider-result/plan-review/completion/") for name in updates):
+                    raise asyncio.CancelledError("Fixture interruption after the durable provider result")
+
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(store, "checkpoints", interrupt_after_raw_review)
+                with pytest.raises(asyncio.CancelledError, match="durable provider result"):
+                    await review()
+            result = await review()
+            assert not result.approved and len(result.findings) == 1
+            assert result.authority.findings[0].finding_index == 0
+            assert (await review()) == result
+        with store.connect() as db:
+            key, = store.checkpoint_keys_db(db, run, prefix=PREFIX)
+        saved = store.get(run, key)
+        operations = [event["data"]["operation"] for event in store.events(run) if event["kind"] == "agent.started"]
+        assert all(operation.startswith("plan-review/completion/") for operation in operations)
+        assert len(operations) == (3 if case.endswith("-stalled") else len(saved["items"]) + 1)
+        assert engine.authoring.candidates.record(ref) == candidate_state and store.get(run, "plan") is None
 
 
 @pytest.mark.parametrize(("kind", "flow"), [

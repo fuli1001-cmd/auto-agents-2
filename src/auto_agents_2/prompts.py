@@ -88,7 +88,22 @@ class PromptCompiler:
             "claude": "Follow the explicit success criteria and scope. When ordering matters, respect prerequisites. Do not add unrequested features or broaden the verification beyond meaningful checks.",
             "generic": "Use clear, direct decisions backed by the provided evidence.",
         }.get(family, "Follow the task contract precisely.")
-        data = json.dumps(request_documents(context), ensure_ascii=False, indent=2)
+        documents = request_documents(context)
+        joined_plan = bool(context.get("plan_review_completion"))
+        if joined_plan:
+            basis = documents["controller_review_basis"]
+            contract = basis["response_contract"]
+            rules = [
+                ("Return one criteria item for each pending criterion. Put each finding and its proof in the "
+                 "same item; the criterion ID comes from the enclosing criteria item. "
+                 "Non-advisory findings must be major/blocking; advisory is minor.")
+                if rule.startswith("coverage contains every criterion_id") else rule
+                for rule in contract["rules"]
+            ]
+            documents = {**documents, "controller_review_basis": {
+                **basis, "response_contract": {**contract, "rules": rules},
+            }}
+        data = json.dumps(documents, ensure_ascii=False, indent=2)
         task = ROLES[stage] + visual_instructions(purpose)
         if stage == "material_probe" and not context.get("screenshot"):
             task = ('Read only the complete text files explicitly listed in context_files through your native tools. '
@@ -258,7 +273,15 @@ class PromptCompiler:
             task += REVIEW_RESPONSIBILITY
         if context.get("controller_review_basis"):
             from .review_authority import instructions as authority_instructions
-            task += authority_instructions()
+            task += authority_instructions(joined_plan=joined_plan)
+        if joined_plan:
+            task += (
+                "\nUse plan_review_completion.pending_criterion_ids to choose which criteria to return. "
+                "Use retained_criteria in the overall verdict and preserve their evidence. Put the overall "
+                "assessment, obligations, amendments, revision dispositions and evidence_assessment under verdict. "
+                "Use verdict=null if a complete overall assessment is premature. When only the verdict remains, "
+                "return criteria=[]. A retained blocking finding prevents approval."
+            )
         if context.get("research_review_completion"):
             task += (
                 "\nFor this research completion request, the coverage and finding rows cover only the pending IDs "
