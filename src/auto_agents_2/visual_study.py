@@ -87,8 +87,8 @@ async def _materials(engine, rid, acquisition, nomination, choices, baseline, wo
             gaps.append({"source": url, "status": type(exc).__name__})
             continue
         sources.append(source)
-    if sources:
-        entry = urls[sources[0]["url"]].get("entry")
+    for source in sources:
+        entry = urls[source["url"]].get("entry")
         if entry:
             try:
                 page_url, _, raw = await acquisition.fetch(entry)
@@ -98,7 +98,8 @@ async def _materials(engine, rid, acquisition, nomination, choices, baseline, wo
                 preview = next((link for link in page.links if "/preview" in link), None)
                 if preview:
                     await engine._ensure_browser(rid, workspace)
-                    images.append(await acquisition.capture(preview))
+                    images.append({**await acquisition.capture(preview), "purpose": "style preview",
+                                   "catalog_url": source["url"]})
             except HumanIntervention:
                 raise
             except (httpx.HTTPError, TimeoutError, AA2Error) as exc:
@@ -107,7 +108,7 @@ async def _materials(engine, rid, acquisition, nomination, choices, baseline, wo
         for url in dict.fromkeys(examples):
             try:
                 await engine._ensure_browser(rid, workspace)
-                images.append(await acquisition.capture(url))
+                images.append({**await acquisition.capture(url), "purpose": "public page"})
                 return True
             except HumanIntervention:
                 raise
@@ -122,7 +123,7 @@ async def _materials(engine, rid, acquisition, nomination, choices, baseline, wo
             gaps.append({"status": type(exc).__name__, "source": "configured search"})
         else:
             await capture_examples(examples)
-    ids = [row["url"] for row in sources] + [row["source_url"] for row in images]
+    ids = [row["url"] for row in sources] + [row["source_url"] for row in images if row["purpose"] == "public page"]
     if baseline or not ids:
         ids.insert(0, "project")
     return {"source_ids": ids, "sources": sources, "images": images, "gaps": gaps}
@@ -162,9 +163,12 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg):
                  "up to three catalog entries; explain fit, select a representative page. Reuse established "
                  "visual identity for local edits. Explore for new ambiguous style or explicit redesign. "
                  "Supply public references only for concrete gaps. Return metadata; no file edits needed."})
-            sealed = engine.authoring.candidates.verify_seal(outcome.candidate_ref, outcome.candidate_ref.seal)
-            if sealed.author_delta:
-                raise StateConflict("Source nomination unexpectedly changed project files")
+            nomination_ref = outcome.candidate_ref
+            candidates = engine.authoring.candidates
+            record = candidates.record(nomination_ref)
+            with source_identity_scope(nomination_ref, record["spec"]["sensitive_paths"], record["placeholders"]):
+                if record["status"] == "AUTHOR_SEALED":
+                    candidates.precheck(nomination_ref)
             saved["nomination"] = outcome.metadata.model_dump()
             store.checkpoint(rid, key, saved)
         nomination = Nomination.model_validate(saved["nomination"])
