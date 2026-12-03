@@ -72,9 +72,15 @@ def applies(engine, stage, operation, access, state):
             and re.fullmatch(r"coverage-review/[0-9]+", operation) is not None and _one_rejection(state))
 
 
+def plan_review(engine, stage, operation, access, state):
+    return (_read_only_review(engine, access) and (stage, access.purpose) == ("review", "plan_review")
+            and operation == "plan-review" and _one_rejection(state))
+
+
 @contextmanager
 def dispatch_scope(engine, run, stage, operation, request, schema, work, access, key, state, route):
     if not (applies(engine, stage, operation, access, state)
+            or plan_review(engine, stage, operation, access, state)
             or route == "retry" and state.get("attempt") and (
                 design_review(engine, stage, operation, access)
                 or research_review(engine, stage, operation, access, state))):
@@ -88,7 +94,19 @@ def dispatch_scope(engine, run, stage, operation, request, schema, work, access,
         _SOURCE.reset(token)
 
 
-def _failure(source, get, *, observation="active", count=1, validation=None):
+def _observation(source):
+    # Planning re-entry retains this counter across different sealed candidates.
+    if source.access.purpose == "plan_review":
+        count = source.state.get("active", {}).get("attempt")
+        if type(count) is not int or count < 1:
+            raise StateConflict("Plan review correction lost its failure observation number")
+        return count
+    return 1
+
+
+def _failure(source, get, *, observation="active", count=None, validation=None):
+    if count is None:
+        count = _observation(source)
     state = source.state
     active = state.get(observation, {})
     failure = active.get("failure", {})
@@ -110,7 +128,7 @@ def _failure(source, get, *, observation="active", count=1, validation=None):
         obligation = digest(source.schema.model_json_schema())
         basis = source.request["controller_review_basis"]
         validation = state.get("authority_validation") or {}
-        if (not _one_rejection(state) or get("proposal-recovery/count/" + owner) != 1
+        if (not _one_rejection(state) or get("proposal-recovery/count/" + owner) != count
                 or failure.get("obligations") != [obligation]
                 or failure.get("id") != digest([owner, "structured_response", [obligation]])
                 or validation.get("version") != basis["version"]
@@ -154,14 +172,14 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
                 or claim.get("owner") != legacy_design_owner(store, db, get, run, operation, source.request,
                     source.schema, source.work, source.access, selected, cached_owner_rows=cached_owner_rows)):
             raise StateConflict("Ordinary design correction lost its exact pre-issuance review owner")
-    elif source.access.purpose == "research_review":
+    elif source.access.purpose in {"research_review", "plan_review"}:
         # Bind the retry to the actual selected profile, including on replay.
         selection = router.config.resolve_ordinary(stage, config=cfg)["fingerprint"]
         prefix = "infra/" + operation + "/"
         parent_claims = [key for key in store.checkpoint_keys_db(db, run, prefix=prefix)
                          if "/" not in key.removeprefix(prefix)]
         if parent_claims != [claim_key] or "issuance" in claim:
-            raise StateConflict("Research correction lost its single original transport claim")
+            raise StateConflict("Review correction lost its single original transport claim")
     else:
         selection = selection or ((get("provider-cleanup/" + attempt) or {}).get("config_hash") if persisted else
                                  router.config.resolve_ordinary(stage, config=cfg)["fingerprint"])
@@ -193,16 +211,16 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
                 "projection_complete": True, "result_seen": True, "decoder_finished": True}
     if not isinstance(evidence, dict) or any(evidence.get(key) != value for key, value in expected.items()):
         raise StateConflict("Ordinary review correction did not follow a completed response rejection")
-    if source.access.purpose == "research_review":
+    if source.access.purpose in {"research_review", "plan_review"}:
         from .clarify_anchor_recovery import _native_refusal
 
         if (evidence.get("tool_error_count") != 0 or evidence.get("errors_truncated")
                 or evidence.get("terminal_failures_truncated") or _native_refusal(evidence)):
-            raise StateConflict("Research correction cannot replay a refused or uncertain provider operation")
+            raise StateConflict("Review correction cannot replay a refused or uncertain provider operation")
     if persisted:
         # Engine normalization links its logical operation to the corrected
         # child, but that alias is never a second physical provider result.
-        retry = operation + "/response-retry/1"
+        retry = f"{operation}/response-retry/{_observation(source)}"
         corrected = get("invocation/" + retry)
         # A design alias was normalized with the child's issued configuration.
         alias_identity = (original_identity if alias_config is None else invocation_identity(
@@ -238,7 +256,7 @@ def _decision(source, get, rows, stage, operation, context, schema, access, fail
             or choices["recheck"].get("budget_owner") != failure["origin_id"]
             or request_scope.get("one_action") is not True or request_scope.get("tasks")
             or request_scope.get("allowed_paths")):
-        raise StateConflict("Ordinary coverage correction cannot borrow a different decision")
+        raise StateConflict("Ordinary review correction cannot borrow a different decision")
     owner[0]()
     raw = {"decision_request": request, **row["attempt_context"]}
     prepared, exact = source.engine._prepare_invocation_context(stage, raw, DecisionResult, source.work,
@@ -247,19 +265,20 @@ def _decision(source, get, rows, stage, operation, context, schema, access, fail
     frozen = get(frozen_key) or {}
     if (exact is not schema or prepared != context or frozen.get("context") != context
             or frozen.get("source_hash") != work_hash):
-        raise StateConflict("Ordinary coverage correction decision lost its frozen wire request")
+        raise StateConflict("Ordinary review correction decision lost its frozen wire request")
     rows.update({key: row, frozen_key: frozen})
 
 
 def _permit(source, db, get, rows, failure, work_hash, *, completed=False, replay=False):
     state = source.state
     permit_key = state.get("permit")
+    count = _observation(source)
     proposal_phase = "completed" if completed else "authorized"
     if (not isinstance(permit_key, str) or state.get("permit_active") != state.get("active")
-            or state.get("attempt") != 1 or state.get("phase") != proposal_phase):
+            or state.get("attempt") != count or state.get("phase") != proposal_phase):
         raise StateConflict("Ordinary review correction lacks its one reserved follow-up")
     permit = source.engine.recovery_policy.validate_consumption(source.run, permit_key, expected={"recheck"}, db=db)
-    cycle_id = digest([failure["origin_id"], failure["id"], 1])
+    cycle_id = digest([failure["origin_id"], failure["id"], count])
     cycle_key = "recovery/cycles/" + cycle_id
     cycle = get(cycle_key) or {}
     permit_phases = {"completed"} if completed else {"started", "completed"} if replay else {"started"}
@@ -269,7 +288,7 @@ def _permit(source, db, get, rows, failure, work_hash, *, completed=False, repla
             or permit.get("source_hash") != work_hash or permit["action"].get("failure_id") != failure["id"]
             or permit["action"].get("budget_owner") != failure["origin_id"]
             or cycle.get("id") != cycle_id or cycle.get("failure_id") != failure["id"]
-            or cycle.get("owner") != failure["origin_id"] or cycle.get("observation") != 1
+            or cycle.get("owner") != failure["origin_id"] or cycle.get("observation") != count
             or permit_key not in cycle.get("permits", [])):
         raise StateConflict("Ordinary review correction lost its exact same-source recheck permit")
     finished = permit["phase"] == "completed"
@@ -280,7 +299,9 @@ def _permit(source, db, get, rows, failure, work_hash, *, completed=False, repla
         scope = request.get("scope") or {}
         applied_key = "decisions/applied/" + digest([permit_key, request])
         applied = get(applied_key) or {}
-        if (permit.get("actor") != "human" or applied.get("actor") != "human"
+        actor = permit.get("actor")
+        allowed = {"human", "agent"} if source.access.purpose == "plan_review" else {"human"}
+        if (actor not in allowed or applied.get("actor") != actor
                 or applied.get("applied") is not True or applied.get("request") != request
                 or (applied.get("result") or {}).get("selected_action") != "recheck"
                 or (applied.get("result") or {}).get("action") != "approve"
@@ -296,8 +317,16 @@ def _permit(source, db, get, rows, failure, work_hash, *, completed=False, repla
                     (permit.get("outcome"), digest(permit.get("outcome"))) if finished else ({}, ""))
                 or not finished and permit.get("outcome") != {}):
             raise StateConflict("Ordinary review correction lost its authorized recheck lineage")
+        if actor == "agent":
+            decision_key = applied.get("result_key")
+            decision = get(decision_key) if isinstance(decision_key, str) else None
+            if (decision_key != "decisions/requests/" + digest(request) or not isinstance(decision, dict)
+                    or decision.get("request") != request or decision.get("result") != applied["result"]
+                    or decision.get("pending") is not True or decision.get("failed")):
+                raise StateConflict("Plan review correction lost its applied decision response")
+            rows[decision_key] = decision
         rows.update({snapshot_key: snapshot, applied_key: applied,
-                     "proposal-recovery/count/" + failure["origin_id"]: 1})
+                     "proposal-recovery/count/" + failure["origin_id"]: count})
     rows.update({permit_key: permit, cycle_key: cycle})
     return permit
 
@@ -324,11 +353,12 @@ def owner(router, db, get, rows, stage, context, schema, work, run, operation, a
         _decision(source, get, rows, stage, operation, context, schema, access, failure, work_hash)
     elif source.route == "retry":
         _permit(source, db, get, rows, failure, work_hash)
-        if ((stage, operation, access, schema) != (source.stage, source.operation + "/response-retry/1",
-                source.access, source.schema) or context != retry_request(source.request, schema, source.state, 1)):
+        count = _observation(source)
+        if ((stage, operation, access, schema) != (source.stage, f"{source.operation}/response-retry/{count}",
+                source.access, source.schema) or context != retry_request(source.request, schema, source.state, count)):
             raise StateConflict("Ordinary review correction changed its exact one-shot review")
     else:
-        raise StateConflict("Unknown ordinary coverage recovery route")
+        raise StateConflict("Unknown ordinary review recovery route")
     rows[source.key] = source.state
     return source.key, digest([operation, access.input_seal, failure["id"]]), source.request["controller_review_basis"]["source_identity"]
 
@@ -346,13 +376,14 @@ async def replay(engine, run, stage, operation, request, schema, work, access, k
         _rejected_transport(source, engine.agent, db, get, {}, digest([operation, access.input_seal]),
                             work_hash, persisted=True)
         permit = _permit(source, db, get, {}, failure, work_hash, completed=True)
-    result = await engine._invoke_once(stage, retry_request(request, schema, state, 1), schema,
-        work, run, operation + "/response-retry/1", True, logical_operation=operation, logical_context=request,
+    count = _observation(source)
+    result = await engine._invoke_once(stage, retry_request(request, schema, state, count), schema,
+        work, run, f"{operation}/response-retry/{count}", True, logical_operation=operation, logical_context=request,
         workspace_access=access, interactive_retry=False, _persisted_only=True)
     body = result.model_dump()
     if (engine.artifacts.json(state["result"]) != body
             or permit.get("outcome") != {"status": "response_validated", "response_hash": digest(body)}):
-        raise StateConflict("Completed ordinary coverage correction differs from its managed result")
+        raise StateConflict("Completed ordinary review correction differs from its managed result")
     return result
 
 

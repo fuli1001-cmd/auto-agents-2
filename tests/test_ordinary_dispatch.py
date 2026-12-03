@@ -66,7 +66,32 @@ mixed_history = case == "research-lineage-mixed"
 acquisition_format = case == "research-lineage-format-acquisition"
 revised_method = ("Research now requires a different invented implementation method." if mixed_history
                   else "Any suitable implementation method can satisfy the requirement.")
-if design and "controller_research_output" in context and "workspace_authoring" in context:
+if case.startswith("plan-response-"):
+    from evidence_test_fixtures import evidence_review
+
+    assert str(workspace) in [argv[i + 2] for i, arg in enumerate(argv[:-2]) if arg == "--ro-bind"]
+    assert str(workspace) not in [argv[i + 2] for i, arg in enumerate(argv[:-2]) if arg == "--bind"]
+    if request := context.get("decision_request"):
+        contract = request["evidence"]["failure"]["evidence"]["response_contract"]
+        assert contract["operation"] == "plan-review" and request["scope"]["one_action"]
+        assert set(request["scope"]["candidates"]) == {"recheck"}
+        result = DecisionResult(action="approve", reason="One sealed plan review correction",
+            selected_action="recheck", evidence_refs=["failure"],
+            expected_result="A valid independent plan review").model_dump(mode="json")
+    else:
+        assert context["review_kind"] == "plan"
+        feedback = context.get("validation_feedback")
+        if feedback:
+            assert feedback["authority_validation"]["code"] == "invalid_source_dispute_owner_or_method"
+        base = authority_review(context, approved=bool(feedback) and case != "plan-response-invalid-twice")
+        if not base.approved:
+            finding, = base.authority["findings"]
+            finding.update(kind="source_dispute", owner="develop", method_source="candidate", method_quote="Fixture plan")
+            for row in base.authority["coverage"]:
+                if row["criterion_id"] == finding["criterion_id"]:
+                    row["status"] = "unverified"
+        result = evidence_review(context, base).model_dump(mode="json")
+elif design and "controller_research_output" in context and "workspace_authoring" in context:
     path, = context["workspace_authoring"]["allowed_paths"]
     doc = workspace / path
     doc.parent.mkdir(parents=True, exist_ok=True)
@@ -379,7 +404,7 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
     substitute = engine.project.parent / "inert-bwrap"
     workflow = case in {"workflow", "design-replan", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
-        ("coverage-rereview-", "design-format", "research-lineage", "research-rereview-"))
+        ("coverage-rereview-", "design-format", "plan-response-", "research-lineage", "research-rereview-"))
     script = (
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"
@@ -977,6 +1002,101 @@ async def test_readonly_branch_requires_original_review_authority(product, monke
         assert claim["status"] == "completed" and inv["workspace_access"] == digest(access.model_dump())
     else:
         assert claim["pending"] is True and inv is None
+
+
+@pytest.mark.parametrize(("case", "prior_count"), [
+    ("plan-response-resume", 0), ("plan-response-invalid-twice", 2),
+])
+async def test_native_plan_review_recovers_its_rejected_response(product, monkeypatch, case, prior_count):
+    from evidence_test_fixtures import evidence_plan, seed_requirements
+    from test_candidate_workspace import sealed
+    from test_recovery_contracts import plan
+
+    from auto_agents_2.candidate_workspace import CandidateSpec, WorkspaceAccess, source_identity_scope
+    from auto_agents_2.errors import RecoveryPathExhausted
+    from auto_agents_2.evidence_admission import admission_context
+    from auto_agents_2.models import EvidencePlanReview, PlanMetadata
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    candidates = engine.authoring.candidates
+    spec = CandidateSpec.for_run(store, run=run, operation="plan", stage="plan", purpose="initial_plan",
+                                generation=1, allowed_paths=["docs/aa2/plan.md"])
+
+    def write_plan(work):
+        path = work / "docs/aa2/plan.md"
+        path.parent.mkdir(parents=True)
+        path.write_text("# Fixture plan")
+
+    ref = sealed(candidates, candidates.create(spec, source.base), write_plan)
+    candidates.precheck(ref)
+    candidates.authorize_execution(ref)
+    candidate_state = candidates.record(ref)
+    fixture_runtime(engine, alias, kind, monkeypatch, response="", case=case)
+    work, stage, operation = Path(ref.source), "review", "plan-review"
+    counter = "proposal-recovery/count/proposal/" + digest([stage, operation])
+    store.checkpoint(run, counter, prior_count)
+    draft = plan()
+    seed_requirements(engine, run, draft)
+    context = admission_context(lambda key: store.get(run, key))
+    metadata = PlanMetadata.model_validate({**evidence_plan(draft, context).model_dump(exclude={"document"}),
+        "output_protocol": spec.protocol, "document_refs": [candidates.document(ref, "docs/aa2/plan.md").model_dump()]
+    }).model_dump()
+    store.checkpoint(run, "candidate/plan", {"spec": spec.model_dump(), "phase": "sealed",
+                                           "candidate": ref.model_dump(), "metadata": metadata})
+    context.update(review_kind="plan", plan=metadata, project=engine.contexts.build(work), candidate_seal=ref.seal)
+    access = WorkspaceAccess(mode="read_only", purpose="plan_review", candidate=ref, input_seal=ref.seal)
+    ticket = engine.agent.ordinary_ticket
+
+    async def unexpected_question(*args, **kwargs):
+        pytest.fail("The bounded, valid recovery decision unexpectedly went to the user")
+
+    monkeypatch.setattr(engine, "_ask", unexpected_question)
+
+    def interrupt_before_decision_dispatch(stage, *args, **kwargs):
+        if stage == "decision":
+            raise RuntimeError("Interrupted before the reserved decision could dispatch")
+        return ticket(stage, *args, **kwargs)
+
+    async def review():
+        return await engine._invoke(stage, context, EvidencePlanReview, work, run, operation, fresh=True,
+                                    interactive_retry=False, workspace_access=access)
+
+    with (launch.controller_lock(store.root),
+          source_identity_scope(ref, candidate_state["spec"]["sensitive_paths"], candidate_state["placeholders"])):
+        with monkeypatch.context() as original:
+            original.setattr(engine.agent, "ordinary_ticket", interrupt_before_decision_dispatch)
+            with pytest.raises(RuntimeError, match="Interrupted before the reserved decision"):
+                await review()
+        with store.connect() as db:
+            decision_key, = store.checkpoint_keys_db(db, run, prefix="decisions/requests/")
+            proposal_key, = store.checkpoint_keys_db(db, run, prefix="proposal-recovery/requests/")
+        stale = store.get(run, decision_key)
+        rejected = store.get(run, proposal_key)
+        parent = store.get(run, f"infra/{operation}/{alias}")
+        assert stale["attempts"] == 1 and stale["pending"] is True
+        assert rejected["authority_validation"]["code"] == "invalid_source_dispute_owner_or_method"
+        assert store.get(run, "plan") is None and store.get(run, "invocation/" + operation) is None
+
+        child = f"{operation}/response-retry/{prior_count + 1}"
+        expected = [operation, decision_key + "/1", child]
+        if case.endswith("invalid-twice"):
+            for _ in range(2):
+                with pytest.raises(RecoveryPathExhausted):
+                    await review()
+            assert store.get(run, proposal_key)["authority_rejections"] == 2
+        else:
+            result = await review()
+            assert result.approved and (await review()) == result
+            assert store.get(run, "invocation/" + operation)["recovered_from"] == child
+        assert [event["data"]["operation"] for event in store.events(run)
+                if event["kind"] == "agent.started"] == expected
+        final = store.get(run, proposal_key)
+        permit = store.get(run, final["permit"])
+        assert permit["actor"] == "agent" and permit["phase"] == "completed"
+        assert store.get(run, decision_key)["attempts"] == 1
+        assert store.get(run, f"infra/{operation}/{alias}") == parent
+        assert candidates.record(ref) == candidate_state and store.get(run, "plan") is None
 
 
 @pytest.mark.parametrize(("kind", "flow"), [
