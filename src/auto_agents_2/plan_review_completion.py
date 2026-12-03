@@ -26,6 +26,7 @@ OPERATION = "plan-review"
 INVOCATION = "invocation/" + OPERATION
 _CURRENT = ContextVar(CONTEXT, default=None)
 _NO_PROGRESS = 2
+_RETAINED_DISPATCH = "Plan review still has a retained original dispatch"
 
 FindingEvidence = create_model(
     "PlanFindingEvidence",
@@ -172,18 +173,72 @@ def _logical_attempt(child, source):
     return digest([child, source.access.input_seal])
 
 
-def _original_evidence(source, router, db, get, rows, parent_attempt, work_hash):
+def _prior_dispatch(source, db, get, rows, generation, parent_attempt):
+    """A successor may leave a proven, retired transport in its original slot."""
+    from .ordinary_coverage_recovery import _managed_rejection
+
+    store, run = source.engine.store, source.run
+    prefix = "infra/" + OPERATION + "/"
+    original_slots = [key for key in store.checkpoint_keys_db(db, run, prefix=prefix)
+                      if "/" not in key.removeprefix(prefix)]
+    if not original_slots:
+        return False
+    if len(original_slots) != 1:
+        raise StateConflict(_RETAINED_DISPATCH)
+    slot, = original_slots
+    claim = get(slot) or {}
+    if (not isinstance(claim, dict) or claim.get("logical_attempt") in (None, parent_attempt) or not claim.get("attempt")
+            or any(claim.get(key) != value for key, value in {
+                "version": 1, "kind": "ordinary_shared_provider", "status": "reserved", "pending": True,
+                "run": run, "stage": "review", "operation": OPERATION, "provider": slot.removeprefix(prefix),
+                "role": "read_only"}.items())):
+        raise StateConflict(_RETAINED_DISPATCH)
+    history_prefix = INVOCATION + "/history/"
+    for receipt_key in [INVOCATION, *store.checkpoint_keys_db(db, run, prefix=history_prefix)]:
+        receipt = get(receipt_key) or {}
+        seal = receipt.get("candidate_seal")
+        old_generation = receipt.get("generation")
+        if (not seal or type(old_generation) is not int or old_generation >= generation
+                or digest([OPERATION, seal]) != claim["logical_attempt"]):
+            continue
+        key = receipt.get("plan_review_completion")
+        if (not key or key != PREFIX + str(receipt.get("identity"))
+                or receipt_key != INVOCATION and receipt_key != history_prefix + digest(receipt)):
+            raise StateConflict(_RETAINED_DISPATCH)
+        completion = get(key) or {}
+        proposal_key = "proposal-recovery/requests/" + receipt["identity"]
+        proposal = get(proposal_key)
+        raw = receipt.get("result")
+        proof_key = "authority/reviews/" + digest(raw)
+        proof = get(proof_key) or {}
+        if (not proposal or proposal.get("phase") != "rejected" or completion.get("legacy") != digest(proposal)
+                or completion.get("generation") != old_generation or not receipt.get("artifact")
+                or completion.get("result") != receipt["artifact"] or proof.get("review") != raw
+                or proof.get("operation") != OPERATION or (proof.get("basis") or {}).get("hash") != completion.get("basis")):
+            raise StateConflict(_RETAINED_DISPATCH)
+        cleanup = get("provider-cleanup/" + claim["attempt"]) or {}
+        rows.update(_managed_rejection(store, source.engine.artifacts, db, get, claim,
+                                       cleanup.get("config_hash"), cleanup.get("input_identity"),
+                                       reject_refusal=True))
+        rows.update({slot: claim, receipt_key: receipt, key: completion, proposal_key: proposal, proof_key: proof})
+        return True
+    raise StateConflict(_RETAINED_DISPATCH)
+
+
+def _original_evidence(source, router, db, get, rows, parent_attempt, work_hash, generation):
     from .delivery_review_correction import retry_request
     from .ordinary_coverage_recovery import _failure, _permit, _rejected_transport
 
     state = source.state
     if not state:
-        for key in (source.key, "provider-result/" + OPERATION,
-                    "infra/" + OPERATION + "/" + router.config.load().active_provider):
+        for key in (source.key, "provider-result/" + OPERATION):
             if get(key) is not None:
-                raise StateConflict("Plan review still has a retained original dispatch")
+                raise StateConflict(_RETAINED_DISPATCH)
             rows[key] = None
-        return
+        historical = _prior_dispatch(source, db, get, rows, generation, parent_attempt)
+        active_slot = "infra/" + OPERATION + "/" + router.config.load().active_provider
+        rows.setdefault(active_slot, None)
+        return historical
     count = state["authority_rejections"]
     _failure(source, get, rejections=count)
     _rejected_transport(source, router, db, get, rows, parent_attempt, work_hash, allow_alias=True)
@@ -204,6 +259,27 @@ def _original_evidence(source, router, db, get, rows, parent_attempt, work_hash)
     rows[source.key] = state
 
 
+def _retire_handoff_question(source, generation):
+    """Retire only the old unanswered handoff prompt after proving its dispatch retired."""
+    if source.state:
+        return
+    store, run = source.engine.store, source.run
+    error = StateConflict(_RETAINED_DISPATCH)
+    identity = digest([error.reason_code, error.phase, error.requirement.model_dump()])
+    prefix = "prerequisite/" + identity
+    question = f"{prefix}/{store.get(run, prefix, 0)}"
+    if not any(row["key"] == question and row["artifact_hash"] == identity for row in store.pending(run)):
+        return
+    with store.connect() as db:
+        db.execute("BEGIN")
+        def get(key):
+            return store.checkpoint_get_db(db, run, key)
+        historical = _original_evidence(source, source.engine.agent, db, get, {},
+                                        _logical_attempt(OPERATION, source), tree_hash(source.work), generation)
+    if historical:
+        store.supersede_questions(run, question)
+
+
 def owner(router, db, get, rows, stage, context, schema, work, run, operation, access, data, verify_parent):
     registration = _CURRENT.get()
     if registration is None:
@@ -217,7 +293,7 @@ def owner(router, db, get, rows, stage, context, schema, work, run, operation, a
         raise StateConflict("Plan review completion lost its exact read-only request or prior evidence")
     _, parent_attempt = verify_parent(router, get, rows, source.stage, source.request, source.schema,
                                       work, run, source.operation, source.access, data)
-    _original_evidence(source, router, db, get, rows, parent_attempt, tree_hash(work))
+    _original_evidence(source, router, db, get, rows, parent_attempt, tree_hash(work), state["generation"])
     rows.update({key: state, **{name: get(name) for name in state["observations"]}})
     return key, _logical_attempt(operation, source), source.request["controller_review_basis"]["source_identity"]
 
@@ -291,6 +367,8 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
     if state is None:
         state = {**binding, "round": 1, "items": {}, "observations": {}, "no_progress": 0}
         store.checkpoint(rid, key, state)
+    engine.authoring.candidates.verify_seal(access.candidate, access.input_seal)
+    _retire_handoff_question(source, generation)
     while True:
         engine.authoring.candidates.verify_seal(access.candidate, access.input_seal)
         if (any(state.get(name) != value for name, value in binding.items())

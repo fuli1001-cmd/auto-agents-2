@@ -184,8 +184,6 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
     else:
         selection = selection or ((get("provider-cleanup/" + attempt) or {}).get("config_hash") if persisted else
                                  router.config.resolve_ordinary(stage, config=cfg)["fingerprint"])
-    cleanup = require_cleanup(store, run, {"attempt": attempt, "operation": operation, "stage": stage,
-                                            "provider": provider, "config_hash": selection}, db=db)
     identity = invocation_identity(stage, source.request, source.schema, source.work, cfg, work_hash,
                                     digest(["ordinary-shared-transport-v1", provider, selection]))
     execution = digest([ORDINARY_EXECUTION_PROTOCOL, stage, selection])
@@ -195,29 +193,8 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
             "revision": cfg.config_revision, "selection": selection, "engine_identity": original_identity,
             "transport_identity": identity}:
         raise StateConflict("Ordinary design correction lost its originally issued review")
-    failure_key = "provider-failure/" + attempt
-    pointer = get(failure_key)
-    if (cleanup["outcome"] != "error" or cleanup["supervisor"] != claim.get("process_record")
-            or os.path.lexists(cleanup["supervisor"]) or cleanup["input_identity"] != identity
-            or not isinstance(pointer, dict) or pointer.get("kind") != "provider_failure"):
-        raise StateConflict("Ordinary review correction lost its actual managed cleanup")
-    try:
-        evidence = source.engine.artifacts.json(pointer)
-    except (KeyError, OSError, TypeError, ValueError) as exc:
-        raise StateConflict("Ordinary review correction lost its managed failure evidence") from exc
-    expected = {"version": 1, "authority": "provider_failure_observation", "run_id": run, "attempt": attempt,
-                "stage": stage, "operation": operation, "provider": provider,
-                "input_identity": identity, "phase": "structured_response", "category": "controller_rejected",
-                "returncode": 0, "terminal_count": 1, "terminal_failure_count": 0,
-                "projection_complete": True, "result_seen": True, "decoder_finished": True}
-    if not isinstance(evidence, dict) or any(evidence.get(key) != value for key, value in expected.items()):
-        raise StateConflict("Ordinary review correction did not follow a completed response rejection")
-    if source.access.purpose in {"research_review", "plan_review"}:
-        from .clarify_anchor_recovery import _native_refusal
-
-        if (evidence.get("tool_error_count") != 0 or evidence.get("errors_truncated")
-                or evidence.get("terminal_failures_truncated") or _native_refusal(evidence)):
-            raise StateConflict("Review correction cannot replay a refused or uncertain provider operation")
+    rows.update(_managed_rejection(store, source.engine.artifacts, db, get, claim, selection, identity,
+                                  reject_refusal=source.access.purpose in {"research_review", "plan_review"}))
     if persisted:
         # Engine normalization links its logical operation to the corrected
         # child, but that alias is never a second physical provider result.
@@ -229,9 +206,40 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
         if (not isinstance(corrected, dict) or alias != {**corrected, "recovered_from": retry,
                                                          "identity": alias_identity}):
             raise StateConflict("Completed ordinary review correction lost its exact logical link")
-    rows.update({claim_key: claim, "provider-cleanup/" + attempt: cleanup, failure_key: pointer,
-                 "invocation/" + operation: alias if allow_alias else None, "provider-result/" + operation: None})
+    rows.update({claim_key: claim, "invocation/" + operation: alias if allow_alias else None,
+                 "provider-result/" + operation: None})
     return identity, attempt
+
+
+def _managed_rejection(store, artifacts, db, get, claim, selection, identity, *, reject_refusal):
+    run, attempt, operation, stage, provider = (claim[name] for name in
+                                                ("run", "attempt", "operation", "stage", "provider"))
+    cleanup = require_cleanup(store, run, {"attempt": attempt, "operation": operation, "stage": stage,
+                                            "provider": provider, "config_hash": selection}, db=db)
+    failure_key = "provider-failure/" + attempt
+    pointer = get(failure_key)
+    if (cleanup["outcome"] != "error" or cleanup["supervisor"] != claim.get("process_record")
+            or os.path.lexists(cleanup["supervisor"]) or cleanup["input_identity"] != identity
+            or not isinstance(pointer, dict) or pointer.get("kind") != "provider_failure"):
+        raise StateConflict("Ordinary review correction lost its actual managed cleanup")
+    try:
+        evidence = artifacts.json(pointer)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise StateConflict("Ordinary review correction lost its managed failure evidence") from exc
+    expected = {"version": 1, "authority": "provider_failure_observation", "run_id": run, "attempt": attempt,
+                "stage": stage, "operation": operation, "provider": provider,
+                "input_identity": identity, "phase": "structured_response", "category": "controller_rejected",
+                "returncode": 0, "terminal_count": 1, "terminal_failure_count": 0,
+                "projection_complete": True, "result_seen": True, "decoder_finished": True}
+    if not isinstance(evidence, dict) or any(evidence.get(key) != value for key, value in expected.items()):
+        raise StateConflict("Ordinary review correction did not follow a completed response rejection")
+    if reject_refusal:
+        from .clarify_anchor_recovery import _native_refusal
+
+        if (evidence.get("tool_error_count") != 0 or evidence.get("errors_truncated")
+                or evidence.get("terminal_failures_truncated") or _native_refusal(evidence)):
+            raise StateConflict("Review correction cannot replay a refused or uncertain provider operation")
+    return {"provider-cleanup/" + attempt: cleanup, failure_key: pointer}
 
 
 def _decision(source, get, rows, stage, operation, context, schema, access, failure, work_hash):
