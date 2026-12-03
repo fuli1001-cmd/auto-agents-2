@@ -80,6 +80,29 @@ def exchange(host, op, project_id, data="", key=None):
     return subprocess.run(args, input=data, capture_output=True, text=True, check=True, timeout=48).stdout
 
 
+def project_identity(project):
+    return digest([socket.gethostname(), str(project.resolve())])[:32]
+
+
+def notify_abnormal_exit(project, error_type, *, incident=None):
+    """Send once at the CLI boundary, even if the bridge or state store never started."""
+    try:
+        host = binding_path().read_text().strip()
+    except FileNotFoundError:
+        return
+    if not host:
+        return
+    if not valid_host(host):
+        raise ValueError("Invalid Hermes SSH binding")
+
+    message = f"aa2 · {project.resolve().name} · 程序异常退出\n错误类型：{error_type}"
+    if incident:
+        message += f"\n故障编号：{incident}"
+    message += "\n请查看本次运行的终端输出。"
+    key = digest(["abnormal-exit", incident or uuid.uuid4().hex])
+    exchange(host, "notify", project_identity(project), message, key)
+
+
 def handle_reply(store, rid, request):
     """Only a matching transaction receipt can acknowledge a replay."""
     event = request["event"]
@@ -101,7 +124,7 @@ def handle_reply(store, rid, request):
 
 def bridge(project, rid, host):
     store = Store(project)
-    project_id = digest([socket.gethostname(), str(project.resolve())])[:32]
+    project_id = project_identity(project)
     session = uuid.uuid4().hex
     sent = set()
     failures = {}
