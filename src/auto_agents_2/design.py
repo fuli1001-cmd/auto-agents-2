@@ -35,6 +35,10 @@ BROWSER_RUNTIME = {}
 APPLICATION_VIEWPORTS = ((1440, 900), (390, 844))
 
 
+class CatalogUnavailable(AA2Error):
+    """An optional catalog source is temporarily unreachable."""
+
+
 class DesignCatalog:
     def __init__(self, cache: Path, sandbox: SandboxRunner | None = None, *, proxy=None):
         self.proxy = proxy
@@ -107,7 +111,12 @@ class DesignCatalog:
                 async with asyncio.timeout(120):
                     stdout, stderr = await capture_output(process)
                 if process.returncode:
-                    raise AA2Error("Design catalog Git fetch failed: " + stderr.decode(errors="replace")[-1500:])
+                    detail = stderr.decode(errors="replace")[-1500:]
+                    if any(message in detail.lower() for message in (
+                            "could not resolve", "failed to connect", "connection timed out",
+                            "connection reset", "couldn't connect", "502", "503", "504")):
+                        raise CatalogUnavailable("Design catalog could not be reached on the selected route")
+                    raise AA2Error("Design catalog Git fetch failed: " + detail)
                 return stdout.decode()
             finally:
                 await self.sandbox.stop(process)

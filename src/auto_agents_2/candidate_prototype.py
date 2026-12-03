@@ -9,7 +9,7 @@ from .candidate_workspace import (
     execution_scope,
     source_identity_scope,
 )
-from .design import DesignCatalog
+from .design import CatalogUnavailable, DesignCatalog
 from .design_references import selected_proxy
 from .errors import AA2Error
 from .faults import StateConflict
@@ -106,10 +106,10 @@ class CandidatePrototype:
         prior = {row["url"]: row for row in (visual.sources(rid) or {}).get("sources", [])}
         choices = {row["url"] for row in pending["design_candidates"]}
         selected = [row for row in document.sources if row.url in choices | set(prior)]
-        if choices and not selected:
+        if choices and (not selected or ("visual_study" in pending and not choices.intersection(r.url for r in selected))):
             raise Replan("prototype", "Cite the chosen pinned DESIGN.md candidate URL before producing a new design")
         selections = [row.model_dump() for row in document.design_selection]
-        if selected and (len({row["url"] for row in selections}) != len(selections)
+        if (selected or "visual_study" in pending) and (len({row["url"] for row in selections}) != len(selections)
                          or {row["url"] for row in selections} != {row.url for row in selected}):
             raise Replan("prototype", design_selection_feedback({row.url for row in selected}, selections, choices))
         if "visual_study" in pending:
@@ -151,8 +151,17 @@ class CandidatePrototype:
             if (integration / "DESIGN.md").is_file():
                 request["design_baseline"] = (integration / "DESIGN.md").read_text()
             else:
-                request["design_candidates"] = (frozen_design_candidates if frozen_design_candidates is not None else
-                    await DesignCatalog.project_candidates(engine.environments.shared, engine.resources, engine.sandbox, rid, original, proxy=selected_proxy(cfg)))
+                if frozen_design_candidates is not None:
+                    request["design_candidates"] = frozen_design_candidates
+                else:
+                    try:
+                        request["design_candidates"] = await DesignCatalog.project_candidates(
+                            engine.environments.shared, engine.resources, engine.sandbox, rid, original, proxy=selected_proxy(cfg))
+                    except (CatalogUnavailable, TimeoutError):
+                        if not specification.visual_brief:
+                            raise
+                        request["design_candidates"] = []
+                        self.store.event(rid, "design.reference_unavailable", {"label": "设计目录不可达，继续项目视觉选型"})
             base = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/prototype",
                                                 "aa2: accepted prototype inputs")
             parent, parent_sync = None, None

@@ -1,4 +1,5 @@
 """Project-bound source nomination, two key-page compositions and independent selection."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -34,21 +35,48 @@ class Nomination(WorkspaceMetadata):
     explore: bool = Field(description="True for unresolved visual style or requested design exploration.")
     reason: str = Field(min_length=1)
     key_page: str = Field(min_length=1)
-    catalog_urls: list[str] = Field(max_length=3, description="Ordered shortlist of suitable supplied catalog URLs.")
-    public_examples: list[str] = Field(max_length=2, description="Public official demo or documentation pages for layout gaps.")
-    search_terms: str = Field(max_length=120, description="Generic public page type and task only; empty if unnecessary.")
+    catalog_urls: list[str] = Field(
+        max_length=3, description="Ordered shortlist of suitable supplied catalog URLs."
+    )
+    public_examples: list[str] = Field(
+        max_length=2, description="Public official demo or documentation pages for layout gaps."
+    )
+    search_terms: str = Field(
+        max_length=120, description="Generic public page type and task only; empty if unnecessary."
+    )
 
 
 class Compositions(WorkspaceMetadata):
     primary: str = Field(description="One exact source ID from the supplied available directions.")
     fixture: str = Field(min_length=1, description="Content, assets and state shared by both compositions.")
-    difference: str = Field(min_length=1, description="Concrete differences in hierarchy, proportion, spacing or density.")
+    difference: str = Field(
+        min_length=1, description="Concrete differences in hierarchy, proportion, spacing or density."
+    )
 
 
 class Comparison(Record):
     winner: Literal["a", "b", "revise"]
-    observations: str = Field(min_length=1, description="Contrast both desktop and mobile compositions using visible content.")
+    observations: str = Field(
+        min_length=1, description="Contrast both desktop and mobile compositions using visible content."
+    )
     tradeoff: str = Field(min_length=1)
+
+
+def baseline_required(common):
+    return bool(
+        common.get("design_baseline")
+        and (common["specification"].get("visual_brief") or {}).get("design_update") == "unchanged"
+    )
+
+
+def material_view(materials):
+    """Pass the verified text once as a mounted artifact; retain full acquisition receipts in Store."""
+    return {
+        **materials,
+        "sources": [
+            {"url": row["url"], "document": row["retrieval"]["artifact"]} for row in materials["sources"]
+        ],
+    }
 
 
 def owner_slot(spec):
@@ -56,11 +84,23 @@ def owner_slot(spec):
 
 
 async def _author(engine, rid, base, operation, purpose, paths, request):
-    spec = CandidateSpec.for_run(engine.store, run=rid, operation=operation, stage="prototype", purpose=purpose,
-        generation=1, allowed_paths=paths, sensitive_paths=engine.config.load().sensitive_paths,
-        contracts={"visual_study": digest(request), "authority": digest(engine.authority.identity(rid))})
+    spec = CandidateSpec.for_run(
+        engine.store,
+        run=rid,
+        operation=operation,
+        stage="prototype",
+        purpose=purpose,
+        generation=1,
+        allowed_paths=paths,
+        sensitive_paths=engine.config.load().sensitive_paths,
+        contracts={"visual_study": digest(request), "authority": digest(engine.authority.identity(rid))},
+    )
     slot = owner_slot(spec.model_dump())
-    owner = {"spec": spec.model_dump(), "request": request, "authority_sources": engine.authority.identity(rid)}
+    owner = {
+        "spec": spec.model_dump(),
+        "request": request,
+        "authority_sources": engine.authority.identity(rid),
+    }
     previous = engine.store.get(rid, slot)
     if previous is None:
         engine.store.checkpoint(rid, slot, owner)
@@ -76,14 +116,31 @@ async def _materials(engine, rid, acquisition, nomination, choices, baseline, wo
         ResearchDestinationRejected,
         ResearchResolverUnavailable,
     )
+
     sources, images, gaps = [], [], []
     urls = {row["url"]: row for row in choices}
     if not set(nomination.catalog_urls) <= urls.keys():
         raise AA2Error("Visual shortlist contains an unknown catalog document")
     for url in dict.fromkeys(nomination.catalog_urls):
         try:
-            [source] = await acquisition.service.verify([SourceEvidence(url=url, claim="Candidate visual reference")])
-        except (DocumentAcquisitionTimeout, DocumentAcquisitionUnavailable, ResearchResolverUnavailable, ResearchDestinationRejected) as exc:
+            from .visual_design import UIDesign
+
+            cache_key = "ui_design/pinned-source/" + digest(url)
+            source = engine.store.get(rid, cache_key)
+            if source is None:
+                [source] = await acquisition.service.verify(
+                    [SourceEvidence(url=url, claim="Candidate visual reference")]
+                )
+                source = UIDesign(engine.store, engine.artifacts)._source(source)
+                engine.store.checkpoint(rid, cache_key, source)
+            elif UIDesign(engine.store, engine.artifacts)._source(source) != source or source["url"] != url:
+                raise StateConflict("Cached design source differs from its acquisition")
+        except (
+            DocumentAcquisitionTimeout,
+            DocumentAcquisitionUnavailable,
+            ResearchResolverUnavailable,
+            ResearchDestinationRejected,
+        ) as exc:
             gaps.append({"source": url, "status": type(exc).__name__})
             continue
         sources.append(source)
@@ -93,17 +150,24 @@ async def _materials(engine, rid, acquisition, nomination, choices, baseline, wo
             try:
                 page_url, _, raw = await acquisition.fetch(entry)
                 from .design_references import StaticPage
+
                 page = StaticPage(page_url)
                 page.feed(raw.decode("utf-8", errors="replace"))
                 preview = next((link for link in page.links if "/preview" in link), None)
                 if preview:
                     await engine._ensure_browser(rid, workspace)
-                    images.append({**await acquisition.capture(preview), "purpose": "style preview",
-                                   "catalog_url": source["url"]})
+                    images.append(
+                        {
+                            **await acquisition.capture(preview),
+                            "purpose": "style preview",
+                            "catalog_url": source["url"],
+                        }
+                    )
             except HumanIntervention:
                 raise
             except (httpx.HTTPError, TimeoutError, AA2Error) as exc:
                 gaps.append({"source": entry, "status": type(exc).__name__})
+
     async def capture_examples(examples):
         for url in dict.fromkeys(examples):
             try:
@@ -115,15 +179,18 @@ async def _materials(engine, rid, acquisition, nomination, choices, baseline, wo
             except (ValueError, httpx.HTTPError, TimeoutError, AA2Error) as exc:
                 gaps.append({"source_hash": digest(url), "status": type(exc).__name__})
         return False
+
     found = await capture_examples(nomination.public_examples)
     if not found and nomination.search_terms and acquisition.search_url:
         try:
             examples = await acquisition.search(nomination.search_terms)
-        except (ValueError, TypeError, KeyError, httpx.HTTPError, TimeoutError, AA2Error) as exc:
+        except (OSError, ValueError, TypeError, KeyError, httpx.HTTPError, TimeoutError, AA2Error) as exc:
             gaps.append({"status": type(exc).__name__, "source": "configured search"})
         else:
             await capture_examples(examples)
-    ids = [row["url"] for row in sources] + [row["source_url"] for row in images if row["purpose"] == "public page"]
+    ids = [row["url"] for row in sources] + [
+        row["source_url"] for row in images if row["purpose"] == "public page"
+    ]
     if baseline or not ids:
         ids.insert(0, "project")
     return {"source_ids": ids, "sources": sources, "images": images, "gaps": gaps}
@@ -133,8 +200,9 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg):
     baseline = request.get("design_baseline", "")
     choices = request.get("design_candidates", [])
     authority = engine.authority.identity(rid)
-    key = "ui_design/study/" + digest([1, base, specification, authority, choices, baseline,
-                                        engine.store.get(rid, "replan_feedback")])
+    key = "ui_design/study/" + digest(
+        [1, base, specification, authority, choices, baseline, engine.store.get(rid, "replan_feedback")]
+    )
     store = engine.store
     saved = store.get(rid, key, {})
     if saved.get("result"):
@@ -149,37 +217,86 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg):
             try:
                 _, _, data = await acquisition.fetch(readme)
                 markdown = data.decode()
-            except (ValueError, AA2Error, httpx.HTTPError, TimeoutError):
-                pass
+            except HumanIntervention:
+                raise
+            except (ValueError, AA2Error, httpx.HTTPError, TimeoutError) as exc:
+                saved["catalog_description_gap"] = type(exc).__name__
         saved["catalog"] = catalog_descriptions(markdown, choices)
         store.checkpoint(rid, key, saved)
-    common = {"specification": specification, "design_baseline": baseline,
-              "project": request.get("project", {}), "feedback": store.get(rid, "replan_feedback")}
+    common = {
+        "specification": specification,
+        "design_baseline": baseline,
+        "project": request.get("project", {}),
+        "feedback": store.get(rid, "replan_feedback"),
+    }
     with observe_activity(store, rid, "选择视觉参考"):
         if "nomination" not in saved:
-            outcome = await _author(engine, rid, base, key + "/select", SELECT, ["design/prototypes/aa2-study/selection.md"],
-                {**common, "reference_catalog": saved["catalog"], "instruction":
-                 "Inspect project styles/assets, audience, main task, page type and desired density. Nominate "
-                 "up to three catalog entries; explain fit, select a representative page. Reuse established "
-                 "visual identity for local edits. Explore for new ambiguous style or explicit redesign. "
-                 "Supply public references only for concrete gaps. Return metadata; no file edits needed."})
+            outcome = await _author(
+                engine,
+                rid,
+                base,
+                key + "/select",
+                SELECT,
+                ["design/prototypes/aa2-study/selection.md"],
+                {
+                    **common,
+                    "reference_catalog": saved["catalog"],
+                    "instruction": "Inspect project styles/assets, audience, main task, page type and desired density. Nominate "
+                    "up to three catalog entries; explain fit, select a representative page. Reuse established "
+                    "visual identity for local edits. Explore for new ambiguous style or explicit redesign. "
+                    "Supply public references only for concrete gaps. Return metadata; no file edits needed.",
+                },
+            )
             nomination_ref = outcome.candidate_ref
             candidates = engine.authoring.candidates
             record = candidates.record(nomination_ref)
-            with source_identity_scope(nomination_ref, record["spec"]["sensitive_paths"], record["placeholders"]):
+            with source_identity_scope(
+                nomination_ref, record["spec"]["sensitive_paths"], record["placeholders"]
+            ):
                 if record["status"] == "AUTHOR_SEALED":
                     candidates.precheck(nomination_ref)
+            seal = candidates.verify_seal(nomination_ref, nomination_ref.seal)
+            assets = {}
+            size = 0
+            for name, entry in sorted(seal.entries.items()):
+                suffix = Path(name).suffix.lower()
+                if (
+                    entry.get("kind") != "file"
+                    or suffix not in {".png", ".jpg", ".jpeg", ".webp"}
+                    or any(part.startswith(".") for part in Path(name).parts)
+                ):
+                    continue
+                obj = entry["object"]
+                if obj["bytes"] <= 0 or obj["bytes"] > 4 * 1024**2 or size + obj["bytes"] > 12 * 1024**2:
+                    continue
+                filename = "assets/" + obj["hash"] + suffix
+                assets[filename] = {"original_path": name, "object": obj}
+                size += obj["bytes"]
+                if len(assets) == 12:
+                    break
+            saved["project_assets"] = assets
             saved["nomination"] = outcome.metadata.model_dump()
             store.checkpoint(rid, key, saved)
         nomination = Nomination.model_validate(saved["nomination"])
         if "materials" not in saved:
-            saved["materials"] = await _materials(engine, rid, acquisition, nomination, saved["catalog"], baseline, work)
+            saved["materials"] = await _materials(
+                engine, rid, acquisition, nomination, saved["catalog"], baseline, work
+            )
             store.checkpoint(rid, key, saved)
     materials = saved["materials"]
-    result = {"version": 2, "nomination": saved["nomination"], "primary": materials["source_ids"][0],
-              "materials": materials, "instruction": DIRECTION}
-    if nomination.explore:
-        result.update(await compositions(engine, rid, work, base, key, common, nomination, materials))
+    result = {
+        "version": 2,
+        "nomination": saved["nomination"],
+        "primary": materials["source_ids"][0],
+        "materials": materials,
+        "instruction": DIRECTION,
+    }
+    if nomination.explore and not baseline_required(common):
+        result.update(
+            await compositions(
+                engine, rid, work, base, key, common, nomination, materials, saved.get("project_assets", {})
+            )
+        )
     if engine.authority.identity(rid) != authority:
         raise StateConflict("Visual study authority changed before completion")
     saved["result"] = engine.artifacts.put(result, "design-study")
@@ -187,9 +304,10 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg):
     return result
 
 
-async def compositions(engine, rid, work, base, key, common, nomination, materials):
+async def compositions(engine, rid, work, base, key, common, nomination, materials, project_assets):
     from .candidate_workspace import CandidateRef
     from .engine import Replan
+
     candidates = engine.authoring.candidates
     directory = "design/prototypes/aa2-study/" + key.rsplit("/", 1)[1][:16]
     paths = [directory + "/" + label + ".html" for label in ("a", "b")]
@@ -198,20 +316,30 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
     feedback = ""
     for iteration in range(2):
         op = key + "/draw/" + str(iteration)
-        request = {**common, "reference_materials": materials, "key_page": nomination.key_page,
-                   "feedback_from_comparison": feedback, "instruction":
-                   "Write two self-contained static HTML key pages at the supplied paths in one call. Use "
-                   "identical content, assets, time, state, core palette and type roles from ONE primary source. "
-                   "Vary composition, hierarchy, proportions or density substantially. No external resources."}
+        request = {
+            **common,
+            "project_image_paths": {k: v["original_path"] for k, v in project_assets.items()},
+            "reference_materials": material_view(materials),
+            "key_page": nomination.key_page,
+            "feedback_from_comparison": feedback,
+            "instruction": "Write two self-contained static HTML key pages at the supplied paths in one call. Use "
+            "identical content, assets, time, state, core palette and type roles from ONE primary source. "
+            "Use the supplied assets/ paths for existing project images. Vary composition, hierarchy, proportions or density substantially. No external resources.",
+        }
         record = engine.store.get(rid, op, {})
         with observe_activity(engine.store, rid, "生成并渲染两张关键页样稿"):
             if "candidate" not in record:
                 outcome = await _author(engine, rid, base, op, DRAW, paths, request)
-                record = {"candidate": outcome.candidate_ref.model_dump(), "metadata": outcome.metadata.model_dump()}
+                record = {
+                    "candidate": outcome.candidate_ref.model_dump(),
+                    "metadata": outcome.metadata.model_dump(),
+                }
                 engine.store.checkpoint(rid, op, record)
             ref = CandidateRef.model_validate(record["candidate"])
             metadata = Compositions.model_validate(record["metadata"])
-            if metadata.primary not in materials["source_ids"]:
+            if metadata.primary not in materials["source_ids"] or (
+                baseline_required(common) and metadata.primary != "project"
+            ):
                 raise Replan("prototype", "Select one supplied primary visual reference")
             data = candidates.record(ref)
             with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
@@ -224,9 +352,21 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                     await engine.authoring.review_protection(ref, request)
                 if "views" not in record:
                     binding = candidates.execution_binding(ref, [])
-                    with execution_scope(binding, candidates), engine.resources.temporary("visual-study") as scratch:
+                    with (
+                        execution_scope(binding, candidates),
+                        engine.resources.temporary("visual-study") as scratch,
+                    ):
                         await engine._ensure_browser(rid, Path(ref.source))
-                        rows = await inspect_prototype(Path(ref.source) / directory, scratch, [])
+                        preview = scratch / "pages"
+                        preview.mkdir()
+                        for path in paths:
+                            raw = engine.artifacts.bytes(seal.entries[path]["object"])
+                            (preview / Path(path).name).write_bytes(raw)
+                        for filename, asset in project_assets.items():
+                            target = preview / filename
+                            target.parent.mkdir(exist_ok=True)
+                            target.write_bytes(engine.artifacts.bytes(asset["object"]))
+                        rows = await inspect_prototype(preview, scratch / "images", [])
                         record["views"] = engine._archive_visuals(rows)
                     candidates.verify_seal(ref, ref.seal)
                     engine.store.checkpoint(rid, op, record)
@@ -234,26 +374,54 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
         with observe_activity(engine.store, rid, "比较桌面与手机样稿"):
             if "choice" not in record:
                 views = record["views"]
-                if {(v["page"], v["viewport"]) for v in views if v["status"] == 200 and not v["errors"]
-                     and v.get("image_artifact")} != {(p, w) for p in ("a.html", "b.html") for w in (1440, 390)}:
-                    raise Replan("prototype", "Both visual compositions need verified desktop and mobile views")
-                query = {"study_views": views, "directions": materials, "brief": common["specification"],
-                         "composition": metadata.model_dump(), "instruction": "Inspect the actual desktop and mobile "
-                         "images. Select the composition with stronger hierarchy, fit and responsive behavior. "
-                         "Use revise when the fixture differs or only colors/copy change. Explain the tradeoff."}
-                producer = {"candidate": ref.model_dump(), "request": query, "authority_sources": engine.authority.identity(rid)}
+                if {
+                    (v["page"], v["viewport"])
+                    for v in views
+                    if v["status"] == 200 and not v["errors"] and v.get("image_artifact")
+                } != {(p, w) for p in ("a.html", "b.html") for w in (1440, 390)}:
+                    raise Replan(
+                        "prototype", "Both visual compositions need verified desktop and mobile views"
+                    )
+                query = {
+                    "study_views": views,
+                    "directions": material_view(materials),
+                    "brief": common["specification"],
+                    "composition": metadata.model_dump(),
+                    "instruction": "Inspect the actual desktop and mobile "
+                    "images. Select the composition with stronger hierarchy, fit and responsive behavior. "
+                    "Use revise when the fixture differs or only colors/copy change. Explain the tradeoff.",
+                }
+                producer = {
+                    "candidate": ref.model_dump(),
+                    "request": query,
+                    "authority_sources": engine.authority.identity(rid),
+                }
                 engine.store.checkpoint(rid, compare + "/owner", producer)
                 with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
-                    answer = await engine._invoke("review", query, Comparison, Path(ref.source), rid, compare,
-                        fresh=True, interactive_retry=False, workspace_access=WorkspaceAccess(
-                            purpose=COMPARE, mode="read_only", candidate=ref, input_seal=ref.seal))
+                    answer = await engine._invoke(
+                        "review",
+                        query,
+                        Comparison,
+                        Path(ref.source),
+                        rid,
+                        compare,
+                        fresh=True,
+                        interactive_retry=False,
+                        workspace_access=WorkspaceAccess(
+                            purpose=COMPARE, mode="read_only", candidate=ref, input_seal=ref.seal
+                        ),
+                    )
                 record["choice"] = answer.model_dump()
                 engine.store.checkpoint(rid, op, record)
         choice = Comparison.model_validate(record["choice"])
         if choice.winner != "revise":
             winner = choice.winner + ".html"
-            return {"primary": metadata.primary, "composition_choice": choice.model_dump(),
-                    "winning_source": seal.entries[directory + "/" + winner]["object"],
-                    "winning_views": [v for v in record["views"] if v["page"] == winner]}
+            return {
+                "primary": metadata.primary,
+                "composition_choice": choice.model_dump(),
+                "project_assets": project_assets,
+                "winning_source": seal.entries[directory + "/" + winner]["object"],
+                "winning_views": [v for v in record["views"] if v["page"] == winner],
+            }
         feedback = choice.observations + " " + choice.tradeoff
     raise Replan("prototype", "Visual compositions need correction: " + feedback)

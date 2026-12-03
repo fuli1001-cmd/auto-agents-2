@@ -270,7 +270,11 @@ class UIDesign:
             if study or expected_study:
                 if not study or study["hash"] != expected_study:
                     raise StateConflict("Visual study binding changed")
-                result["ui_design"].update(study=self.artifacts.json(study), study_hash=expected_study)
+                from .visual_study import material_view
+
+                direction = self.artifacts.json(study)
+                direction["materials"] = material_view(direction["materials"])
+                result["ui_design"].update(study=direction, study_hash=expected_study)
             layout = pending.get("layout_references")
             expected = pending.get("spec", {}).get("contracts", {}).get("layout_references")
             if expected or layout is not None:
