@@ -323,6 +323,10 @@ class WorkflowEngine:
                 if not task.cancelled() and task.exception() is not None:
                     owner.cancel()
             collector.add_done_callback(supervise_monitor)
+            bridge = None
+            if getattr(self, "weixin_notifications", False):
+                from .hermes_bridge import supervise
+                bridge = asyncio.create_task(supervise(self.project, rid))
             preflight_complete = False
             coverage_scope = coverage_rereview.restrict_controller(coverage_recovery)
             legacy_design_scope = _SAME_PROVIDER_DESIGN_RESUME.set(
@@ -462,6 +466,9 @@ class WorkflowEngine:
             finally:
                 _SAME_PROVIDER_DESIGN_RESUME.reset(legacy_design_scope)
                 coverage_rereview.release_controller(coverage_scope)
+                if bridge is not None:
+                    bridge.cancel()
+                    await asyncio.gather(bridge, return_exceptions=True)
                 collector.cancel()
                 await asyncio.gather(collector, return_exceptions=True)
                 errors = []

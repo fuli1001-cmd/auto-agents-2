@@ -10,6 +10,7 @@ from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.validation import ValidationError, Validator
 
 from .errors import AA2Error
+from .util import digest
 
 
 def user_text(text: str) -> str:
@@ -38,6 +39,10 @@ def choice_spec(labels: list[str], values: list[str] | None = None, *, yes_no=Fa
         {"key": k, "label": user_text(label), "value": value}
         for k, label, value in zip(keys, labels, values if values is not None else labels, strict=True)
     ]}
+
+
+def question_binding(q):
+    return digest([q["run_id"], q["id"], q["key"], q["artifact_hash"], q["prompt"], q["interaction"]])
 
 
 def validate_answer(answer: str, interaction: dict) -> str:
