@@ -32,15 +32,13 @@ notify|result)
     exec 8>"$dir/send-$key.lock"
     flock -w 2 8
     if [[ ! -f "$dir/sent-$key" ]]; then
-        # Escape Hermes media directives, including user supplied question prose.
         wait_marker="$dir/wait-$key"
         if [[ -f "$wait_marker" && ! "$root/inbound" -nt "$wait_marker" ]]; then
             exit 75
         fi
         stamp=$(mktemp "$dir/.attempt.XXXXXXXX")
         trap 'rm -f "$stamp"' EXIT
-        if ! result=$(sed -E 's/[Mm][Ee][Dd][Ii][Aa]:/MEDIA：/g' |
-            HERMES_HOME="$HOME/.hermes" timeout 40 "$HOME/.local/bin/hermes" send --to weixin --file - 2>&1); then
+        if ! result=$(HERMES_HOME="$HOME/.hermes" timeout 40 "$HOME/.local/bin/hermes" aa2-weixin-send 2>&1); then
             if [[ $result == *"prepare failed"* || $result == *"ret=-2 "* ]]; then
                 mv "$stamp" "$wait_marker"
             fi

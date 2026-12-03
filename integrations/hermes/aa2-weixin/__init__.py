@@ -1,14 +1,17 @@
 """Hermes v0.23 extension for the already paired owner's private Weixin chat."""
+import asyncio
 import fcntl
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import sys
 import time
+import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 LEASE = 90
 CODE = r"Q([a-f0-9]{10})"
@@ -81,7 +84,7 @@ def submit(item, event, answer):
         target = directory / ("in-" + event)
         if not (directory / ("sent-" + event)).exists() and not target.exists():
             atomic_json(target, data)
-    return handled("已转交 aa2，稍后回报保存结果。")
+    return handled(None)
 
 
 def route(text, message_id):
@@ -277,16 +280,89 @@ def interpret(args, **kwargs):
         result = {"enqueue": {"project_id": directory.name, "run": state["run"], "q": frozen},
                   "answer": prior["answer"]}
         atomic_json(root() / ("msg-" + event), result)
-        submitted = submit(item, event, prior["answer"])
+        submit(item, event, prior["answer"])
         draft.unlink()
-        return submitted["reply"]
+        return "已转交 aa2，最终结果由 aa2 单独回执。"
+
+
+async def send_notice(adapter, peer, text):
+    """Deliver one literal aa2 message, retaining iLink retry and session handling."""
+    if len(text) <= adapter.MAX_MESSAGE_LENGTH:
+        await adapter._send_text_chunk(chat_id=peer, chunk=text,
+                                       context_token=adapter._token_store.get(adapter._account_id, peer),
+                                       client_id=f"hermes-weixin-{uuid.uuid4().hex}")
+    else:
+        # The text channel has a hard limit. Send the full prompt and choices
+        # in one document, with no caption (Hermes sends captions separately).
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "aa2-通知.txt"
+            path.write_text(text, encoding="utf-8")
+            result = await adapter.send_document(peer, str(path))
+            if not result.success:
+                raise RuntimeError(result.error or "Document delivery failed")
+
+
+def notice_destination():
+    from gateway.config import Platform, load_gateway_config
+    from plugins.platforms.weixin.adapter import WeixinAdapter
+
+    config = load_gateway_config().platforms.get(Platform.WEIXIN)
+    peer = owner()
+    if not peer or not config or not config.enabled:
+        raise RuntimeError("A bound Weixin gateway is required")
+    adapter = WeixinAdapter(config)
+    if not adapter._token or not adapter._account_id:
+        raise RuntimeError("Weixin binding is incomplete")
+    adapter._token_store.restore(adapter._account_id)
+    return adapter, peer
+
+
+async def deliver_notice(text):
+    from plugins.platforms.weixin.adapter import _new_session
+
+    adapter, peer = notice_destination()
+    async with _new_session() as session:
+        adapter._send_session = session
+        await send_notice(adapter, peer, text)
+
+
+async def gateway_incoming(**kwargs):
+    result = incoming(**kwargs)
+    reply = result and result.get("reply")
+    if reply and ("\n" in reply or len(reply) > 2000):
+        try:
+            await deliver_notice(reply)
+        except Exception:
+            return handled("aa2 暂时无法发送完整答复，请稍后再试。")
+        return handled(None)
+    return result
+
+
+def send_command(args):
+    try:
+        if args.check:
+            notice_destination()
+            return
+        text = sys.stdin.read().rstrip("\n")
+        if not text.strip():
+            raise SystemExit("Empty aa2 notification")
+        asyncio.run(deliver_notice(text))
+    except Exception as exc:
+        # The SSH endpoint uses this category to wait for a fresh inbound token.
+        message = str(exc)
+        stale = "prepare failed" in message or "ret=-2 " in message
+        raise SystemExit("prepare failed" if stale else "aa2 Weixin delivery failed") from None
 
 
 def register(ctx):
     from hermes_constants import get_hermes_home
     if get_hermes_home().resolve() != Path.home() / ".hermes":
         return
-    ctx.register_hook("post_gateway_admission", incoming)
+    ctx.register_cli_command("aa2-weixin-send", help="Send one aa2 notification from stdin",
+                             setup_fn=lambda parser: parser.add_argument("--check", action="store_true",
+                                                                         help="Check the binding without sending"),
+                             handler_fn=send_command)
+    ctx.register_hook("post_gateway_admission", gateway_incoming)
     ctx.register_hook("pre_llm_call", context)
     name = "aa2_reply_intent"
     schema = {"name": name, "description": "关联当前已认证用户对 aa2 自由文本题的原始答复。有歧义时请求确认。",

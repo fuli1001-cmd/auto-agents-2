@@ -53,8 +53,8 @@ def inbound(relay, body, mid, **changes):
 
 def test_single_choice_round_trip_and_ack_loss(relay, tmp_path):
     store, state, directory = pending(relay, tmp_path)
-    assert "已转交" in inbound(relay, "1", "m1")["reply"]
-    assert "已转交" in inbound(relay, "1", "m1")["reply"]
+    assert inbound(relay, "1", "m1") == {"action": "handled", "reply": None}
+    assert inbound(relay, "1", "m1") == {"action": "handled", "reply": None}
     req, = sync(directory.name, state)
     assert handle_reply(store, state["run"], req) == "已保存"
     assert handle_reply(store, state["run"], req) == "已保存"
@@ -121,7 +121,7 @@ def test_topic_conflict_uses_other_consumers_escape(relay, tmp_path):
     assert inbound(relay, "1", "m1") is None
     assert not list(directory.glob("in-*"))
     code = state["questions"][0]["code"]
-    assert "已转交" in inbound(relay, f"普通聊天：Q{code} 1", "m2")["reply"]
+    assert inbound(relay, f"普通聊天：Q{code} 1", "m2") == {"action": "handled", "reply": None}
 
 
 def test_changed_question_requires_confirmation_and_old_quote_fails(relay, tmp_path):
@@ -152,7 +152,7 @@ def test_delivery_failure_and_retry_use_text_only(relay, tmp_path):
     assert not (directory / ("sent-" + "a" * 64)).exists()
     exe.write_text("#!/bin/sh\ncat > \"$HOME/sent\"\n")
     assert deliver().returncode == 0
-    assert (Path.home() / "sent").read_text() == "MEDIA：/example\n"
+    assert (Path.home() / "sent").read_text() == "MEDIA:/example\n"
     exe.write_text("#!/bin/sh\nexit 1\n")
     assert deliver().returncode == 0
 
@@ -225,3 +225,91 @@ def test_weixin_context_rejection_waits_for_new_owner_message(relay, tmp_path):
     assert send() == 75
     inbound(relay, "在吗", "wake")
     assert send() == 0
+
+
+def test_weixin_displays_terminal_recovery_wording_with_original_binding():
+    from auto_agents_2.interaction import question_binding, question_for_display
+
+    for raw in ("当前操作未通过路径、权限或候选完整性核对；保留未应用提案及现场。",
+                "当前故障：\n原恢复请求：Source-bound correction fixture\n允许范围：范围\n先执行：provider_research\n恢复需要人工决定："):
+        interaction = {"kind": "choice", "options": [
+            {"key": "y", "value": "continue", "label": "已处理，重新核对"},
+            {"key": "n", "value": "pause", "label": "暂停，稍后续跑"}]}
+        q = dict(run_id="run", id="id", key="recovery", artifact_hash="version", prompt=raw, interaction=interaction)
+        binding = question_binding(q)
+        prompt, choices = question_for_display(raw, interaction)
+        view = question_view(q)
+        assert view["prompt"] == prompt != raw
+        assert view["options"] == [{"key": o["key"], "label": o["label"]} for o in choices["options"]]
+        assert view["binding"] == binding == question_binding(q)
+
+
+@pytest.mark.parametrize("length", [2000, 2001])
+async def test_single_delivery_even_for_multiline_or_oversized_notices(relay, length):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    text = "aa2 · example · Q0123456789\n说明\nMEDIA:/example.png\ny. 重新核对\nn. 暂停\n".ljust(length, "字")
+    documents = []
+    async def document(peer, filename):
+        assert peer == "fixture-owner"
+        documents.append(Path(filename).read_text(encoding="utf-8"))
+        return SimpleNamespace(success=True)
+    adapter = SimpleNamespace(MAX_MESSAGE_LENGTH=2000, _token_store=Mock(), _account_id="account",
+                              _send_text_chunk=AsyncMock(), send_document=document)
+    await relay.send_notice(adapter, "fixture-owner", text)
+    if length == 2000:
+        adapter._send_text_chunk.assert_awaited_once()
+        assert adapter._send_text_chunk.await_args.kwargs["chunk"] == text
+        assert not documents
+    else:
+        adapter._send_text_chunk.assert_not_awaited()
+        assert documents == [text]
+
+
+async def test_gateway_status_and_ambiguity_each_send_one_reply(relay, tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    pending(relay, tmp_path)
+    pending(relay, tmp_path, "two")
+    send = AsyncMock()
+    monkeypatch.setattr(relay, "deliver_notice", send)
+    for mid, text in [("m1", "进度"), ("m2", "1")]:
+        result = await relay.gateway_incoming(platform="weixin", source={
+            "chat_type": "dm", "chat_id": "fixture-owner", "user_id": "fixture-owner"},
+            message_id=mid, text=text)
+        assert result == {"action": "handled", "reply": None}
+        send.assert_awaited_once()
+        assert "one" in send.await_args.args[0] and "two" in send.await_args.args[0]
+        send.reset_mock()
+
+
+def test_bridge_posts_whole_terminal_question_and_only_one_final_receipt(tmp_path, monkeypatch):
+    from auto_agents_2 import hermes_bridge
+
+    store = Store(tmp_path)
+    rid = store.admit("fixture", {})["id"]
+    options = [{"key": key, "value": key, "label": label} for key, label in
+               [("y", "已处理，重新核对"), ("n", "暂停，稍后续跑")]]
+    q = store.request(rid, "recovery", "当前操作未通过路径、权限或候选完整性核对；保留现场。",
+                      "version", {"kind": "choice", "options": options})
+    store.update(rid, status="WAITING_USER")
+    view = question_view(q)
+    body = {"event": "b" * 64, "run": rid, "binding": view["binding"], "question": q["id"],
+            "artifact": "version", "answer": "n"}
+    inbox = iter([[], [body]])
+    sent = []
+    def exchange(host, op, project_id, data="", key=None):
+        if op == "sync":
+            return json.dumps(next(inbox))
+        if op in {"notify", "result"}:
+            sent.append((op, data))
+    monkeypatch.setattr(hermes_bridge, "exchange", exchange)
+    monkeypatch.setattr(hermes_bridge.select, "select", lambda *args: ([1] if len(sent) == 2 else [], [], []))
+    hermes_bridge.bridge(tmp_path, rid, "fixture")
+    header = f"aa2 · {tmp_path.name} · Q{view['code']}"
+    assert sent == [
+        ("notify", header + "\nAA2 无法确认当前文件和保存的进度一致，已保留进度。\n建议先暂停，查明问题后再重新检查。"
+                   "\ny. 已处理，重新核对\nn. 暂停，稍后续跑\n请选择 [y/n]："),
+        ("result", header + " · 已保存"),
+    ]
