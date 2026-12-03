@@ -159,6 +159,7 @@ class Config(Record):
     attachment_capture: AttachmentCapture = AttachmentCapture()
     environment: EnvironmentConfig = EnvironmentConfig()
     download_proxy_url: str = ""
+    design_reference_use_proxy: bool = Field(default=False, strict=True)
     conda_download_use_proxy: bool = Field(default=False, strict=True)
     chromium_download_use_proxy: bool = Field(default=False, strict=True)
     chromium_download_timeout_seconds: int = Field(
@@ -206,6 +207,8 @@ class Config(Record):
             value.pop("research_resolver", None)
         if not self.research_document_authorizations:
             value.pop("research_document_authorizations", None)
+        if not self.design_reference_use_proxy:
+            value.pop("design_reference_use_proxy", None)
         if not self.conda_download_use_proxy:
             value.pop("conda_download_use_proxy", None)
         if not self.chromium_download_use_proxy:

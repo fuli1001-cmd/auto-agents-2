@@ -13,6 +13,7 @@ from .models import DocumentMetadata, ImplementationMetadata, IntakeMetadata, Pl
 from .plan_proposals import EvidencePlanMetadata
 from .research_acquisition import ResearchRecoveryMetadata
 from .util import digest, identifier
+from .visual_study import DRAW, SELECT, Compositions, Nomination
 
 # An explicit stage AND purpose are required. Design question reconciliation and
 # metadata corrections are intentionally absent from the writer registry.
@@ -22,6 +23,8 @@ AUTHOR_SCHEMAS = {
     ("provider_research", "research"): DocumentMetadata,
     ("provider_research", "research_recovery"): ResearchRecoveryMetadata,
     ("prototype", "prototype"): DocumentMetadata,
+    ("prototype", SELECT): Nomination,
+    ("prototype", DRAW): Compositions,
     ("design", "architecture"): DocumentMetadata,
     ("plan", "initial_plan"): PlanMetadata,
     ("plan", "plan_amendment"): EvidencePlanMetadata,
@@ -615,7 +618,7 @@ def author_instructions(stage, purpose=None):
         "provider_research": "Write the complete research report, with attributable primary sources, versions, claims "
                              "and limits. Return the full sources metadata; retrieval does not establish claim correctness.",
         "prototype": "Edit only the scoped static prototype, DESIGN.md and its explanation document. Keep assets local, "
-                     "preserve all UI obligations, and return complete browser actions. For a new design, cite an exact "
+                     "preserve all UI obligations, and return complete browser actions. When design_candidates is nonempty, cite an exact "
                      "pinned DESIGN.md URL from design_candidates in sources and include the matching design_selection entry. "
                      "Independent browser review and "
                      "original human approval still follow. Never approve your own prototype.",
@@ -629,6 +632,8 @@ def author_instructions(stage, purpose=None):
         "readme": "Edit scoped project documentation and placeholder configuration examples, with reproducible local "
                   "environment setup, locked dependencies, startup and checks. Preserve upstream contracts and product code.",
     }
+    if purpose in (SELECT, DRAW):
+        roles["prototype"] = "Follow the scoped visual study instruction and return the supplied metadata schema."
     if stage not in roles:
         raise StateConflict("Unknown direct author stage")
     if stage == "clarify":

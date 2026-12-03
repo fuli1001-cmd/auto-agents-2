@@ -10,15 +10,16 @@ from .candidate_workspace import (
     source_identity_scope,
 )
 from .design import DesignCatalog
+from .design_references import selected_proxy
 from .errors import AA2Error
 from .faults import StateConflict
-from .layout_references import prepare_layouts
 from .models import DocumentMetadata, ReviewResult
 from .prototype_contract import design_selection_feedback
 from .prototype_review import review_valid
 from .ui_comparison import PROTOTYPE_WIRE, REFERENCE, document_text, enabled, observed_reference
 from .util import digest
 from .visual_design import UIDesign
+from .visual_study import prepare_study
 from .workspace import git, tree_hash
 
 KEY = "prototype/pending"
@@ -111,11 +112,14 @@ class CandidatePrototype:
         if selected and (len({row["url"] for row in selections}) != len(selections)
                          or {row["url"] for row in selections} != {row.url for row in selected}):
             raise Replan("prototype", design_selection_feedback({row.url for row in selected}, selections, choices))
+        if "visual_study" in pending:
+            study = self.engine.artifacts.json(pending["visual_study"])
+            prior.update({row["url"]: row for row in study["materials"]["sources"]})
         fresh = [row for row in selected if row.url not in prior]
         acquired = await self.engine._research_service(rid).verify(fresh) if fresh else []
         available = {**prior, **{row["url"]: row for row in acquired}}
         retrieved = ([{**available[row.url], **row.model_dump()} for row in selected]
-                     if selected else list(prior.values()))
+                     if selected else list((visual.sources(rid) or {}).get("sources", [])))
         if retrieved:
             retrieved = visual.retain(rid, retrieved, selections=selections,
                 origin={"prototype_candidate": digest(document.model_dump()),
@@ -141,16 +145,14 @@ class CandidatePrototype:
             if specification.visual_brief and specification.visual_brief.design_update == "required" and "DESIGN.md" not in paths:
                 raise Replan("clarify", "Required DESIGN.md synchronization needs formal prototype_paths revision")
             request = dict(context)
+            cfg = engine.config.load()
             if enabled(self.store, rid):
                 request["controller_ui_scenarios"] = PROTOTYPE_WIRE
             if (integration / "DESIGN.md").is_file():
                 request["design_baseline"] = (integration / "DESIGN.md").read_text()
             else:
                 request["design_candidates"] = (frozen_design_candidates if frozen_design_candidates is not None else
-                    await DesignCatalog.project_candidates(engine.environments.shared, engine.resources, engine.sandbox, rid, original))
-            layout = {}
-            if specification.frontend and specification.ui_changes:
-                layout = prepare_layouts(self.store, engine.artifacts, rid, specification, request.get("design_baseline", ""))
+                    await DesignCatalog.project_candidates(engine.environments.shared, engine.resources, engine.sandbox, rid, original, proxy=selected_proxy(cfg)))
             base = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/prototype",
                                                 "aa2: accepted prototype inputs")
             parent, parent_sync = None, None
@@ -169,18 +171,24 @@ class CandidatePrototype:
                     parent, parent_sync = previous_ref.model_dump(), previous.get("design_application")
                 elif not previous.get("integrated"):
                     raise StateConflict("Retained prototype needs explicit baseline reconciliation before inheritance")
+            study_ref = None
+            if specification.frontend and specification.ui_changes and specification.visual_brief:
+                study = await prepare_study(engine, rid, integration, base, assessment, request, cfg)
+                study_ref = engine.artifacts.put(study, "design-study")
+                choices = [row for row in request.get("design_candidates", []) if row["url"] == study["primary"]]
+                request["design_candidates"] = choices
             sequence = self.store.get(rid, "author-sequence/prototype", 0) + 1
             spec = CandidateSpec.for_run(self.store, run=rid, operation="prototype", stage="prototype", purpose="prototype",
                 generation=sequence, allowed_paths=[*paths, REPORT], sensitive_paths=engine.config.load().sensitive_paths,
                 contracts={"specification": digest(assessment), "authority": digest(engine.authority.identity(rid)),
-                           **({"layout_references": layout["hash"]} if layout else {})})
+                           **({"visual_study": study_ref["hash"]} if study_ref else {})})
             pending = {"output_protocol": "workspace-files-v1", "identity": digest([
                 assessment, self.store.get(rid, "baseline"), self.store.get(rid, "replan_feedback")]),
                 "spec": spec.model_dump(), "base": base, "baseline_hash": tree_hash(integration),
                 "integration": str(integration), "request": request, "authority_sources": engine.authority.identity(rid),
                 "research": digest(self.store.get(rid, "provider_research")),
                 "brief": digest(self.store.get(rid, "ui_design/brief")),
-                **({"layout_references": layout} if layout else {}),
+                **({"visual_study": study_ref} if study_ref else {}),
                 "design_candidates": request.get("design_candidates", []), "followup": 0,
                 "parent": parent, "parent_design_application": parent_sync,
                 "refreshed_question_hash": self.store.get(rid, "prototype/legacy-successor", {}).get("refresh_hash")}

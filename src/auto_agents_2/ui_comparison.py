@@ -24,7 +24,7 @@ In docs/aa2/prototype.md include one fenced aa2-ui-scenarios block containing a 
 id, route (the exact prototype browser route), requirements (applicable accepted requirement IDs), fixture
 (a short synthetic-data and clock description, or empty for a data-independent view), and fixture_actions
 (zero-based indexes into your complete browser_actions array for expect_text assertions proving that data).
-Use a leading slash and a path relative to design/prototypes, e.g. /meeting-room/index.html.
+Use a leading slash and a path relative to design/prototypes, e.g. /app/index.html.
 Provide distinct routes including query strings for distinct terminal states. Cover the affected primary,
 narrow-screen, and important error or empty states. Assertions should use reproducible demo data. Existing
 browser checks, independent review, and human approval still apply."""

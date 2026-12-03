@@ -58,7 +58,8 @@ class ResearchService:
     """Preserve the response and provenance; acquisition is not proof of a claim."""
 
     def __init__(self, artifacts: ArtifactStore, *, resolver_config=None, excluded_hosts=(),
-                 document_authorizations=None):
+                 document_authorizations=None, proxy_settings=None):
+        self.proxy_settings = proxy_settings
         self.document_authorizations = document_authorizations
         self.artifacts = artifacts
         self.ledger = None
@@ -118,11 +119,13 @@ class ResearchService:
                 digest(self.resolver_config.model_dump()) if self.resolver_config is not None else None):
             raise AA2Error("Research resolver policy changed within its frozen batch")
         if self.resolver_config is None:
+            if self.proxy_settings is not None:
+                transport_options['proxy_settings'] = batch.proxy_settings if batch else self.proxy_settings
             transport = PublicHTTPTransport(**transport_options)
         else:
             from .network_proxy import ProxySettings
             from .research_dns import HTTPSJSONResolver
-            proxy_settings = batch.proxy_settings if batch is not None else ProxySettings()
+            proxy_settings = batch.proxy_settings if batch is not None else (self.proxy_settings or ProxySettings())
             resolver = HTTPSJSONResolver(self.resolver_config, proxy_settings)
             transport = PublicHTTPTransport(resolver=resolver, proxy_settings=proxy_settings, **transport_options)
         final = attempted_url = url
@@ -214,6 +217,8 @@ class ResearchService:
                 from .research_destinations import parse_document_url
                 parse_document_url(url)
         batch = ResearchBatch(self.resolver_config)
+        if self.proxy_settings is not None:
+            batch.proxy_settings.proxies = dict(self.proxy_settings.proxies)
         token = current_batch.set(batch)
         try:
             return await self._verify(sources, batch)

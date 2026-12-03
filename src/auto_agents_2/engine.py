@@ -1372,6 +1372,8 @@ class WorkflowEngine:
 
     def _prepare_invocation_context(self, stage, context, schema, workspace, rid, key, workspace_access=None):
         """The same controlled input preparation is used for calls and exact receipt checks."""
+        if workspace_access and workspace_access.purpose in {"visual_nomination", "visual_compositions", "visual_comparison"}:
+            return context, schema
         if stage == "provider_research":
             # Refresh only at a new logical call. ProposalRecovery keeps this input frozen.
             context = {**context, "submitted_answers": self.store.submitted_answers(rid),

@@ -16,6 +16,12 @@ class ProxySettings:
     def __init__(self, trust_env=True):
         self.proxies = getproxies_environment() if trust_env else {}
 
+    @classmethod
+    def explicit(cls, url):
+        settings = cls(trust_env=False)
+        settings.proxies = {"all": url} if url else {}
+        return settings
+
     def for_origin(self, origin):
         host = origin.host.decode("ascii")
         authority = f"[{host}]:{origin.port}" if ":" in host else f"{host}:{origin.port}"

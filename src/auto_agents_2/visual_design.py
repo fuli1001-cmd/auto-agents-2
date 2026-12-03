@@ -48,6 +48,7 @@ def visual_binding(value):
         return {}
     return {"version": value.get("version"), "brief": (value.get("brief") or {}).get("hash"),
             "sources": (value.get("sources") or {}).get("hash"),
+            **({"visual_study": value["study_hash"]} if "study_hash" in value else {}),
             "methods": (value.get("method") or {}).get("manifest_hash"),
             "adaptation": (value.get("method") or {}).get("adaptation_hash"),
             **({"layout_references": value["layout_references"]["hash"]} if "layout_references" in value else {})}
@@ -264,6 +265,12 @@ class UIDesign:
             from .layout_references import layout_context
 
             pending = self.store.get(rid, "prototype/pending", {})
+            study = pending.get("visual_study")
+            expected_study = pending.get("spec", {}).get("contracts", {}).get("visual_study")
+            if study or expected_study:
+                if not study or study["hash"] != expected_study:
+                    raise StateConflict("Visual study binding changed")
+                result["ui_design"].update(study=self.artifacts.json(study), study_hash=expected_study)
             layout = pending.get("layout_references")
             expected = pending.get("spec", {}).get("contracts", {}).get("layout_references")
             if expected or layout is not None:

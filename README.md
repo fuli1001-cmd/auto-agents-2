@@ -230,10 +230,13 @@ pytest 验证保存控制器生成的 JUnit 报告与用例清单；只跳过测
 
 `aa2 doctor --project ...` 和运行/恢复的首次派发检查当前控制器 Python、Git、Conda、provider 启动解释器及实际沙箱权限。缺失工具会给出明确环境前提；不会安装软件、改 PATH/代理/TLS 或调用模型。项目环境准备另核验自己的 Python 前缀和 Node/npm；预检通过不代替依赖安装、测试或审批。
 
-项目 `.aa2/config.json` 顶层的 `download_proxy_url` 默认为空，可设置无凭据的 HTTP(S) 代理地址，例如 `http://proxy.example.test:8080`。两个布尔开关可独立设置，默认均为 `false`。
+项目 `.aa2/config.json` 顶层的 `download_proxy_url` 默认为空，可设置无凭据的 HTTP(S) 代理地址，例如 `http://proxy.example.test:8080`。三个布尔开关可独立设置，默认均为 `false`。
 
 - `conda_download_use_proxy` 为 `true` 且地址非空时，AA2 创建 Conda 环境使用指定代理，其余情况直连。已有显式 `CONDARC` 或受保护的 `#!final` 代理策略无法兼容时，下载前报错。
 - `chromium_download_use_proxy` 为 `false` 时，AA2 管理的 Playwright Chromium 安装继续遵循原有进程环境代理。为 `true` 时，非空地址覆盖安装进程的环境代理与绕过设置，地址为空则强制直连。配置的代理失败时不会自动改为直连。混合安装中的 Firefox 和 WebKit 继续使用原有进程环境代理。
+
+- `design_reference_use_proxy` 为 `true` 且已有 `download_proxy_url` 时，原型视觉参考采集使用该 HTTP(S) 代理。关闭或地址为空时直连，终端环境代理不覆盖项目选择。缓存命中与本地样稿渲染无需外网。代理失败时按本次选定路由记录缺失。
+- 部署者可在控制器环境设置 `AA2_DESIGN_SEARCH_URL`，指向支持 JSON 的 SearXNG 查询端点。目录和已知演示缺少匹配材料时才提交通用查询词。仅显式指定的本机或内网搜索端点直连，结果网页继续遵循公网检查和项目代理设置。
 
 Chromium 开关只作用于实际安装命令。已验证的共享缓存命中直接复用，离线缓存流程保持离线。Dry-run、可执行文件验证、npm、pip 和模型请求沿用原有环境。两项下载路由设置均不修改全局配置或环境，也不改变缓存身份。
 

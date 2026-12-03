@@ -196,6 +196,7 @@ def invocation_identity(stage, context, schema, workspace, config, source_hash=N
     # Acquisition settings apply to new retrievals without changing Native logical inputs.
     settings.pop("research_resolver", None)
     settings.pop("research_document_authorizations", None)
+    settings.pop("design_reference_use_proxy", None)
     settings.pop("conda_download_use_proxy", None)
     settings.pop("chromium_download_use_proxy", None)
     settings.pop("chromium_download_timeout_seconds", None)

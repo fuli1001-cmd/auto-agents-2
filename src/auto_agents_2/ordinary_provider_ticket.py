@@ -426,6 +426,22 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
                  cached_design=None, research_answers=None):
     spec, ref = data["spec"], access.candidate
     author = access.mode == "candidate_write"
+    if author and stage == "prototype" and access.purpose in {"visual_nomination", "visual_compositions"}:
+        from .authoring import author_context
+        from .visual_study import owner_slot
+        owner = owner_slot(spec)
+        pending = get(owner) or {}
+        slot = "authoring/" + digest([spec["operation"], spec["generation"]])
+        writer = get(slot) or {}
+        if (pending.get("spec") != spec or spec["purpose"] != access.purpose
+                or spec["contracts"].get("visual_study") != digest(pending.get("request"))
+                or schema is not AUTHOR_SCHEMAS[(stage, access.purpose)]
+                or context != author_context(SimpleNamespace(**spec), pending["request"])
+                or writer.get("context") != context or writer.get("candidate") != ref.model_dump()
+                or writer.get("access") != access.model_dump() or writer.get("status") != "dispatched"):
+            raise PolicyViolation("Visual study lost its registered author input")
+        rows.update({owner: pending, slot: writer})
+        return slot, writer["attempt"]
     if author:
         source_stage = stage
         if registered := _STAGE_WRITERS.get(source_stage):
@@ -660,6 +676,21 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             recovery = decision_owner(router, db, get, rows, context, schema, workspace, run, operation, access)
         if recovery is not None:
             producer, attempt, recovery_sources = recovery
+        elif access.purpose == "visual_comparison":
+            from .visual_study import Comparison
+            producer = operation + "/owner"
+            pending = get(producer) or {}
+            study_op = data["spec"]["operation"]
+            drawn = get(study_op) or {}
+            if (stage != "review" or operation != study_op + "/compare" or schema is not Comparison
+                    or access.mode != "read_only" or data["status"] != "EXECUTION_AUTHORIZED"
+                    or data["spec"]["purpose"] != "visual_compositions" or data.get("parent")
+                    or pending.get("candidate") != ref.model_dump() or pending.get("request") != context
+                    or drawn.get("candidate") != ref.model_dump() or "choice" in drawn
+                    or not drawn.get("views") or drawn["views"] != context.get("study_views")):
+                raise PolicyViolation("Visual comparison lost its rendered candidate and exact request")
+            rows.update({producer: pending, study_op: drawn})
+            attempt = digest([operation, ref.seal])
         elif access.purpose == "protection_review":
             producer, attempt = _protection_owner(router, stage, context, schema, workspace, run, operation,
                                                   access, data, request_hash)
@@ -703,7 +734,7 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         if role == "read_only":
             review_sources = _review_sources(store, db, run, get)
             source_inputs = (recovery_sources if recovery is not None else
-                             rows[producer].get("authority_sources") if access.purpose == "prototype_review"
+                             rows[producer].get("authority_sources") if access.purpose in {"prototype_review", "visual_comparison"}
                              else context["controller_review_basis"]["source_identity"])
             if source_inputs != dict(review_sources):
                 raise PolicyViolation("Ordinary review authority inputs changed during ownership capture")

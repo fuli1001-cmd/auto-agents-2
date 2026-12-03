@@ -36,7 +36,8 @@ APPLICATION_VIEWPORTS = ((1440, 900), (390, 844))
 
 
 class DesignCatalog:
-    def __init__(self, cache: Path, sandbox: SandboxRunner | None = None):
+    def __init__(self, cache: Path, sandbox: SandboxRunner | None = None, *, proxy=None):
+        self.proxy = proxy
         self.cache = cache
         self.sandbox = sandbox or SandboxRunner(cache)
 
@@ -49,11 +50,11 @@ class DesignCatalog:
         return self._candidates(data, requirement_text)
 
     @classmethod
-    async def project_candidates(cls, shared, resources, sandbox, rid, requirement_text):
+    async def project_candidates(cls, shared, resources, sandbox, rid, requirement_text, *, proxy=None):
         if not shared.enabled:
             path = resources.store.root / "cache/design"
             resources.register(path, "cache", rid)
-            return await cls(path, sandbox).candidates(requirement_text)
+            return await cls(path, sandbox, proxy=proxy).candidates(requirement_text)
         from .shared_cache import read_json
 
         shared.initialize()
@@ -63,7 +64,7 @@ class DesignCatalog:
                 data = read_json(target / "index.json")
             else:
                 with resources.temporary("design-catalog") as scratch:
-                    data = await cls(scratch, sandbox)._git_catalog()
+                    data = await cls(scratch, sandbox, proxy=proxy)._git_catalog()
                     candidates = cls._candidates(data, requirement_text)
                     atomic_write(scratch / "index.json", json.dumps(data))
                     stage = shared.root / "staging" / identifier("design-catalog")
@@ -93,8 +94,14 @@ class DesignCatalog:
         repo = self.cache / "repository"
         variables = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
+        route = []
+        if self.proxy is not None:
+            variables = {k: v for k, v in variables.items() if k.lower() not in {
+                'all_proxy', 'http_proxy', 'https_proxy', 'no_proxy', 'git_config_parameters', 'git_config_count'}}
+            route = ['-c', 'http.proxy=' + self.proxy, '-c', 'http.followRedirects=false']
+
         async def command(args):
-            process = await self.sandbox.spawn(["git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", *args],
+            process = await self.sandbox.spawn(["git", *route, "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", *args],
                                                self.cache, variables, [repo])
             try:
                 async with asyncio.timeout(120):
