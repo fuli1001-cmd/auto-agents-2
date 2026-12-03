@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 from .errors import AA2Error
-from .interaction import question_binding
+from .interaction import question_binding, question_for_display, user_text
 from .store import Store
 from .util import digest
 
@@ -63,9 +63,10 @@ async def supervise(project, rid):
 
 
 def question_view(q):
-    options = [{k: o[k] for k in ("key", "label")} for o in q["interaction"].get("options", [])]
+    prompt, interaction = question_for_display(q["prompt"], q["interaction"])
+    options = [{k: o[k] for k in ("key", "label")} for o in interaction.get("options", [])]
     binding = question_binding(q)
-    return {"id": q["id"], "code": binding[:10], "binding": binding, "prompt": q["prompt"],
+    return {"id": q["id"], "code": binding[:10], "binding": binding, "prompt": user_text(prompt),
             "artifact": q["artifact_hash"], "approval": q["key"] == "prototype-approval", "options": options}
 
 
@@ -115,13 +116,16 @@ def bridge(project, rid, host):
                 replies = json.loads(exchange(host, "sync", project_id, json.dumps(state, ensure_ascii=False)))
                 for req in replies:
                     result = handle_reply(store, rid, req)
-                    exchange(host, "result", project_id, f"aa2 · {project.name} · {req['binding'][:10]}\n{result}", req["event"])
+                    exchange(host, "result", project_id, f"aa2 · {project.name} · Q{req['binding'][:10]} · {result}", req["event"])
                 for q in questions:
                     key = q["binding"]
                     if key in sent or time.monotonic() < failures.get(key, 0):
                         continue
-                    options = "\n".join(f"{o['key']}  {o['label']}" for o in q["options"])
-                    notice = f"aa2 · {project.name} · Q{q['code']}\n{q['prompt']}\n{options}"
+                    options = "\n".join(f"{o['key']}. {o['label']}" for o in q["options"])
+                    notice = f"aa2 · {project.name} · Q{q['code']}\n{q['prompt']}"
+                    if options:
+                        keys = "/".join(option["key"] for option in q["options"])
+                        notice += f"\n{options}\n请选择 [{keys}]："
                     if q["approval"]:
                         notice += f"\n审批版本 {q['artifact']}"
                     try:

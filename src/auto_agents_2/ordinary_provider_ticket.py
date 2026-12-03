@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
+from . import research_acquisition
 from .artifacts import ArtifactStore
 from .authoring import AUTHOR_SCHEMAS
 from .candidate_workspace import CandidateWorkspace
@@ -40,6 +41,7 @@ _STAGE_REVIEWS = {
     ("review", "plan_review"): ("plan", "plan", "metadata", EvidencePlanReview),
 }
 _TASK_ACTIONS = {("implement", "implementation"), ("review", "implementation_review")}
+_RESEARCH_RECOVERY = ("provider_research", "research_recovery")
 
 
 @dataclass(frozen=True)
@@ -445,7 +447,9 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
     if author:
         source_stage = stage
         if registered := _STAGE_WRITERS.get(source_stage):
-            if access.purpose != registered[0] or AUTHOR_SCHEMAS.get((stage, access.purpose)) is not schema:
+            action = stage, access.purpose
+            if ((access.purpose != registered[0] and action != _RESEARCH_RECOVERY)
+                    or AUTHOR_SCHEMAS.get(action) is not schema):
                 raise PolicyViolation("Ordinary phase writer lost its exact stage or schema")
         else:
             raise PolicyViolation("No ordinary phase writer producer is registered")
@@ -455,6 +459,8 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
             raise PolicyViolation("No ordinary phase review producer is registered")
         source_stage, field, metadata_key, wire = review
     purpose, phase_key = _STAGE_WRITERS[source_stage]
+    if (spec["stage"], spec["purpose"]) == _RESEARCH_RECOVERY and source_stage == "provider_research":
+        purpose = "research_recovery"
     pending = get(phase_key)
     if (not pending or pending.get("spec") != spec or pending.get("integrated")
             or (spec["stage"], spec["purpose"], spec["operation"]) != (source_stage, purpose, source_stage)):
@@ -517,7 +523,7 @@ def _protection_owner(router, stage, context, schema, workspace, run, operation,
     expected_operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
     source_action = data["spec"]["stage"], data["spec"]["purpose"]
     if (source_action not in {(name, producer[0]) for name, producer in _STAGE_WRITERS.items()}
-            and source_action != ("implement", "implementation")):
+            and source_action not in {("implement", "implementation"), _RESEARCH_RECOVERY}):
         raise PolicyViolation("Ordinary protection review cannot borrow an unsupported source action")
     if (source is None or access.mode != "read_only" or stage != "review"
             or (source.state, source.run, source.operation, source.candidate, source.seal_hash)
@@ -530,6 +536,25 @@ def _protection_owner(router, stage, context, schema, workspace, run, operation,
         raise PolicyViolation("Ordinary protection review requires its exact prechecked protection producer")
     _review_basis(router, stage, run, operation, workspace, context, schema, ReviewResult, "test_changes")
     return "workspace-candidate/" + ref.id, digest([operation, source.raw_request])
+
+
+def _bind_research_recovery(get, rows, context):
+    pointer = get(research_acquisition.CURRENT) or {}
+    episode_id = pointer.get("id")
+    key = pointer.get("key")
+    episode = get(key) if episode_id and key == research_acquisition.PREFIX + episode_id else None
+    binding = {name: digest(get(name)) for name in ("capture", "clarify")}
+    if (not episode or episode.get("id") != episode_id or episode.get("completed") or episode.get("collecting")
+            or episode.get("binding") != binding):
+        raise PolicyViolation("Ordinary research recovery lost its active acquisition episode")
+    if context is not None:
+        wire = context.get(research_acquisition.CONTEXT) or {}
+        fields = ("binding", "claims", "original_candidate", "attempts")
+        if episode.get("document_ledger_version") == 1:
+            fields += ("documents",)
+        if wire.get("episode_id") != episode_id or any(wire.get(name) != episode[name] for name in fields):
+            raise PolicyViolation("Ordinary research recovery lost its prepared acquisition evidence")
+    rows.update({research_acquisition.CURRENT: pointer, key: episode})
 
 
 def _bind_clarification_parent(store, db, get, rows, ref, data, candidates):
@@ -667,6 +692,9 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             raise PolicyViolation("Ordinary provider request no longer owns the running stage")
         rows["control/cancel"] = cancel
         research_author = stage == "provider_research" and access.mode == "candidate_write"
+        spec = data["spec"]
+        if (spec["stage"], spec["purpose"]) == _RESEARCH_RECOVERY:
+            _bind_research_recovery(get, rows, None if access.purpose == "protection_review" else context)
         from .ordinary_coverage_recovery import owner as coverage_recovery_owner
         recovery = coverage_recovery_owner(router, db, get, rows, stage, context, schema, workspace, run,
                                            operation, access, data, _phase_owner)
