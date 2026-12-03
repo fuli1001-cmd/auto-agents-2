@@ -688,7 +688,11 @@ class WorkflowAuthority:
                 raise StateConflict("Source correction has a malformed attempt receipt")
             owner_attempts += receipt["owner"] == owner
         if request["id"] not in attempts:
-            if owner_attempts >= 2:
+            from .plan_repair_progress import assess, current_review
+
+            plan_review = (current_review(self.engine, rid, raw)
+                           if owner == "plan" and basis["scope"] == "plan" else None)
+            if owner_attempts >= 2 and not (plan_review and assess(plan_review)):
                 raise RecoveryPathExhausted({owner: {"evidence": key}},
                     SOURCE_CORRECTION_EXHAUSTED)
             self.store.checkpoint(rid, key, [*attempts, request["id"]])

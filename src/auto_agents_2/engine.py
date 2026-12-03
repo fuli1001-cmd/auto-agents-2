@@ -829,6 +829,10 @@ class WorkflowEngine:
         stage = "plan_patch" if pending["stage"] == "plan" else pending["stage"]
         correction = self.store.get(rid, "authority/correction", {}) or {}
         authority_evidence = self.authority.correction_evidence(rid, pending, correction)
+        from .plan_repair_progress import evaluate as evaluate_plan_repair
+
+        plan_repair = (evaluate_plan_repair(self, rid, pending, correction)
+                       if not review_evidence and rejection is None else None)
         failure = self._upstream_replan_failure(pending, {**authority_evidence, **review_evidence,
             **({"review": rejection.phase["review"]} if rejection is not None else {})})
         action = RecoveryDecision(failure_id=failure.id, action=stage, budget_owner="gates",
@@ -838,9 +842,10 @@ class WorkflowEngine:
             work = self.project
         proposed = {"attempt": pending["evaluation"], "failure": failure.model_dump()}
         _, permit = await self.recovery_policy.authorize(rid, failure, proposed, work, None, action,
-            operation="controller-replan", established=pending["decision"].get("improved", False),
+            operation="controller-replan", established=bool(plan_repair or pending["decision"].get("improved", False)),
             candidates={stage: action}, controller_owned=True, supersede_keys=pending.get("supersede_keys", []),
-            compare_reentry_reason=bool(pending.get("controller_owned") and not review_evidence and rejection is None),
+            compare_reentry_reason=bool(pending.get("controller_owned") and not review_evidence
+                                        and rejection is None and not plan_repair),
             **({"design_rejection": rejection} if rejection is not None else {}))
         PlanReviewRecovery(self).evidence(rid, pending, work)
         if rejection is not None:
@@ -4305,6 +4310,7 @@ class WorkflowEngine:
         return stage_data
 
     async def _candidate_plan(self, rid, integration, context, assessment, verification_only=False, rebuilding=False):
+        from . import plan_repair_progress
         from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, source_identity_scope
         from .check_production import activation_updates
         from .models import PlanMetadata
@@ -4322,6 +4328,8 @@ class WorkflowEngine:
             reference = UIComparison(self).reference(rid)
             if reference:
                 context = {**context, "ui_reference": reference, "controller_ui_mapping": PLAN_WIRE}
+            if repair := plan_repair_progress.author_context(self, rid):
+                context = {**context, **repair}
             spec = CandidateSpec.for_run(self.store, run=rid, operation="plan", stage="plan", purpose="initial_plan",
                 generation=self.store.run(rid)["data"].get("replans", 0) + 1, allowed_paths=["docs/aa2/plan.md"],
                 sensitive_paths=self.config.load().sensitive_paths, contracts={"authority": digest(sources)})
@@ -4381,7 +4389,8 @@ class WorkflowEngine:
             if not verification_only and not unmet:
                 unmet = {r.id for r in assessment.requirements}
             if verification_only and document.mode != "verification_only":
-                raise Replan("plan", "Satisfied coverage requires a verification-only contract without implementation tasks")
+                raise plan_repair_progress.rejected_candidate(
+                    self, rid, pending, "Satisfied coverage requires a verification-only contract without implementation tasks")
             review_context = dict(pending["request"])
             try:
                 validate_plan(document, unmet, coverage_verified=verification_only)
@@ -4398,11 +4407,13 @@ class WorkflowEngine:
             except AA2Error as exc:
                 # Invalid authored metadata returns to its existing owner before
                 # origin registration or independent acceptance, as in legacy planning.
-                raise Replan("plan", str(exc)) from exc
+                raise plan_repair_progress.rejected_candidate(self, rid, pending, str(exc)) from exc
             if not document.runtime_probes:
-                raise Replan("plan", "Declare lightweight runtime probes without user or production data writes")
+                raise plan_repair_progress.rejected_candidate(
+                    self, rid, pending, "Declare lightweight runtime probes without user or production data writes")
             if assessment.frontend and document.preview is None:
-                raise Replan("plan", "Frontend plan requires a runnable preview and route mapping")
+                raise plan_repair_progress.rejected_candidate(
+                    self, rid, pending, "Frontend plan requires a runnable preview and route mapping")
             origin_state = self.store.task_origin_state(rid)
             prior = pending["origin_state"]["origins"]
             if (origin_state["budgets"] != pending["origin_state"]["budgets"]
@@ -4413,10 +4424,15 @@ class WorkflowEngine:
                 if task.id in prior:
                     task.origin_id = prior[task.id]
                 elif prior and task.origin_id not in set(prior.values()):
-                    raise Replan("plan", f"Replacement task {task.id} must retain an existing origin_id")
+                    raise plan_repair_progress.rejected_candidate(
+                        self, rid, pending, f"Replacement task {task.id} must retain an existing origin_id")
                 else:
                     task.origin_id = task.origin_id or task.id
                 origins[task.id] = task.origin_id
+            try:
+                plan_repair_progress.validate_scope(pending["request"].get(plan_repair_progress.CONTEXT), document.model_dump())
+            except AA2Error as exc:
+                raise plan_repair_progress.rejected_candidate(self, rid, pending, str(exc)) from exc
             pending.update(metadata=document.model_dump(), registered_origins=origins)
             self.store.checkpoints(rid, {key: pending, "task_origins": origins})
             review_context.update(task_origins=origins, task_origin_validation={
@@ -4442,7 +4458,9 @@ class WorkflowEngine:
                 PlanReviewRecovery(self).route(rid, work, document.model_dump(), review, upstream_context=review_context)
                 details = "".join(f"\n\n[{finding.severity}] {finding.location}\n{finding.description}"
                                   f"\n证据：{finding.evidence}\n修复要求：{finding.resolution}" for finding in review.findings)
-                raise Replan("plan", str(exc) + "\n" + review.summary + details) from exc
+                reason = str(exc) + "\n" + review.summary + details
+                plan_repair_progress.record_admission_rejection(self, rid, review, reason)
+                raise Replan("plan", reason) from exc
             authority_updates = self.authority.acceptance(rid, "plan", document.model_dump(), review)
             admission = admission_record(document, review, review_context)
             review_ref = self.artifacts.put(review.model_dump(), "review")

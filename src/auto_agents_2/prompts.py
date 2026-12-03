@@ -223,6 +223,13 @@ class PromptCompiler:
                      "such as environment.yml and requirements.txt, never file contents or package lists. "
                      "Empty values select automatic discovery. Assign creation of declared manifests to the "
                      "appropriate implementation task before environment preparation; planning does not write these files.")
+        if context.get("controller_plan_repair"):
+            task += (
+                " Use controller_plan_repair.previous_plan and its complete retained plan document as the base. "
+                "Repair only the listed findings, tasks and global fields. Preserve unaffected structured contracts "
+                "and all obligations in the plan document. A full output document still contains the preserved sections. "
+                "The independent review checks both the repairs and preservation of earlier verified obligations."
+            )
         if stage == "review":
             kind = context.get("review_kind", "implementation")
             if kind == "recovery_diagnosis":

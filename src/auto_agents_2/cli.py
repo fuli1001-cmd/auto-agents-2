@@ -17,7 +17,7 @@ from rich.text import Text
 from .config import Config, ConfigStore, default_config
 from .display import ProgressDisplay, runtime_instructions
 from .engine import WorkflowEngine
-from .errors import AA2Error, BusyProject, ConfigurationError, IncompleteIteration
+from .errors import AA2Error, BusyProject, ConfigurationError, IncompleteIteration, PlanRepairStopped
 from .faults import HumanIntervention, InternalWorkflowError
 from .interaction import choice_spec, prompt_answer
 from .models import PreviewSpec, ReviewResult
@@ -54,7 +54,7 @@ def fail(exc: Exception):
 def fail_run(exc: AA2Error):
     if isinstance(exc, ReviewCompletionStopped):
         message = str(exc)
-    elif isinstance(exc, InternalWorkflowError):
+    elif isinstance(exc, (InternalWorkflowError, PlanRepairStopped)):
         message = f"[{exc.code}] {exc}"
     elif isinstance(exc, ConfigurationError):
         message = "项目设置暂时无法读取或使用，请检查设置后再试。"
@@ -244,6 +244,9 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
     if result:
         stamp = time.strftime("%H:%M:%S")
         status = result["status"]
+        if (status == "PAUSED" and result["data"].get("last_error") == PlanRepairStopped.code
+                and result["data"].get("pause_reason") == PlanRepairStopped.reason):
+            raise PlanRepairStopped({})
         label = {"SUCCEEDED": "交付完成", "PAUSED": "已暂停，进度已保存",
                  "CANCELLED": "本次运行已停止"}.get(status, "本次运行已结束")
         if result["data"].get("outcome") == "NO_CHANGES":

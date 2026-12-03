@@ -11,6 +11,14 @@ class RecoveryPathExhausted(AA2Error):
         super().__init__(reason)
 
 
+class PlanRepairStopped(RecoveryPathExhausted):
+    code = "PLAN_REPAIR_NO_PROGRESS"
+    reason = "任务规划连续两轮没有可核验进展，已保存候选和审查记录。"
+
+    def __init__(self, evidence):
+        super().__init__(evidence, self.reason)
+
+
 class IncompleteIteration(AA2Error):
     code = "ITERATION_INCOMPLETE"
 
