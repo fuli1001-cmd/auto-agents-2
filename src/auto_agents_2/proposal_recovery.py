@@ -125,8 +125,10 @@ class ProposalRecovery:
                 if design_correction:
                     return coverage.replay_design(engine, rid, operation, context, schema, work, workspace_access,
                                                   key, state)
-                if coverage.applies(engine, stage, operation, workspace_access, state):
-                    return await coverage.replay(engine, rid, operation, context, schema, work, workspace_access, key, state)
+                if (coverage.applies(engine, stage, operation, workspace_access, state)
+                        or coverage.research_review(engine, stage, operation, workspace_access, state)):
+                    return await coverage.replay(engine, rid, stage, operation, context, schema, work,
+                                                 workspace_access, key, state)
                 return engine._validate_stage_response(schema.model_validate(engine.artifacts.json(state["result"])), stage, context, rid)
             if state.get("phase") == "rejected":
                 if state.get("permit"):
