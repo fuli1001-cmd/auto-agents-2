@@ -128,7 +128,7 @@ async def test_render_and_choose_in_normal_candidate_flow(tmp_path, monkeypatch)
     async def render(source, output, actions):
         return [
             {
-                "page": name,
+                "page": next(source.rglob(name)).relative_to(source).as_posix(),
                 "viewport": width,
                 "status": 200,
                 "errors": [],
@@ -274,3 +274,28 @@ async def test_static_visual_reference_is_served_locally_and_archived(tmp_path, 
     result = await acquisition.capture("https://example.test/style")
     assert Path(result["screenshot"]).read_bytes() == PNG + b"synthetic-frame"
     assert result["content_hash"] == digest(docs["https://example.test/style"][1])
+
+
+def test_study_pages_resolve_identical_media_by_project_path_or_alias(tmp_path, monkeypatch):
+    from auto_agents_2.visual_study import materialize_pages
+
+    workflow, *_ = setup(tmp_path, monkeypatch)
+    image = workflow.artifacts.put(b"fixture media", "source_file")
+    markup = workflow.artifacts.put('<img src="../../../../media/work.jpg">', "source_file")
+    paths = ["design/prototypes/aa2-study/key/" + name for name in ("a.html", "b.html")]
+    entries = {name: {"object": markup} for name in paths}
+    alias = "assets/" + image["hash"] + ".jpg"
+    output = tmp_path / "render"
+    materialize_pages(
+        workflow.artifacts,
+        output,
+        paths,
+        entries,
+        {alias: {"original_path": "media/work.jpg", "object": image}},
+    )
+    parent = (output / paths[0]).parent
+    assert (
+        (parent / "../../../../media/work.jpg").read_bytes()
+        == (parent / alias).read_bytes()
+        == b"fixture media"
+    )

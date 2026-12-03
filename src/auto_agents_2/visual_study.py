@@ -8,7 +8,13 @@ from typing import Literal
 import httpx
 from pydantic import Field
 
-from .candidate_workspace import CandidateSpec, WorkspaceAccess, execution_scope, source_identity_scope
+from .candidate_workspace import (
+    CandidateSpec,
+    WorkspaceAccess,
+    canonical,
+    execution_scope,
+    source_identity_scope,
+)
 from .design import inspect_prototype
 from .design_references import DesignAcquisition, catalog_descriptions
 from .errors import AA2Error
@@ -304,6 +310,21 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg):
     return result
 
 
+def materialize_pages(artifacts, preview, paths, entries, assets):
+    """Mirror only the sealed pages and admitted media, preserving project-relative resource URLs."""
+    parent = Path(canonical(paths[0])).parent
+    for name in paths:
+        destination = preview / canonical(name)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(artifacts.bytes(entries[name]["object"]))
+    for alias, asset in assets.items():
+        data = artifacts.bytes(asset["object"])
+        for relative in (parent / canonical(alias), Path(canonical(asset["original_path"]))):
+            destination = preview / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(data)
+
+
 async def compositions(engine, rid, work, base, key, common, nomination, materials, project_assets):
     from .candidate_workspace import CandidateRef
     from .engine import Replan
@@ -358,15 +379,12 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                     ):
                         await engine._ensure_browser(rid, Path(ref.source))
                         preview = scratch / "pages"
-                        preview.mkdir()
-                        for path in paths:
-                            raw = engine.artifacts.bytes(seal.entries[path]["object"])
-                            (preview / Path(path).name).write_bytes(raw)
-                        for filename, asset in project_assets.items():
-                            target = preview / filename
-                            target.parent.mkdir(exist_ok=True)
-                            target.write_bytes(engine.artifacts.bytes(asset["object"]))
+                        materialize_pages(engine.artifacts, preview, paths, seal.entries, project_assets)
                         rows = await inspect_prototype(preview, scratch / "images", [])
+                        for row in rows:
+                            if row["page"] not in paths:
+                                raise StateConflict("Visual study browser observed an unexpected page")
+                            row["page"] = Path(row["page"]).name
                         record["views"] = engine._archive_visuals(rows)
                     candidates.verify_seal(ref, ref.seal)
                     engine.store.checkpoint(rid, op, record)
@@ -421,6 +439,7 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                 "composition_choice": choice.model_dump(),
                 "project_assets": project_assets,
                 "winning_source": seal.entries[directory + "/" + winner]["object"],
+                "winning_source_path": directory + "/" + winner,
                 "winning_views": [v for v in record["views"] if v["page"] == winner],
             }
         feedback = choice.observations + " " + choice.tradeoff
