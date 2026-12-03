@@ -14,6 +14,55 @@ from .util import digest
 from .workspace import tree_hash
 
 
+def recover_missing_page_scope(engine, rid, replan, integration):
+    """Retire an obsolete browser replan so the normal scope check can run."""
+    from .candidate_prototype import KEY, CandidatePrototype, missing_page_scope
+    from .candidate_workspace import CandidateRef
+
+    store = engine.store
+    if (replan.get("stage") != "prototype" or replan.get("reason") != "Prototype has no HTML pages"
+            or not replan.get("controller_owned") or replan.get("granted")
+            or any(replan.get(key) for key in ("permit", "correction_permit", "correction_request", "supersede_keys"))
+            or store.get(rid, "plan") is not None or store.get(rid, "recovery/active")):
+        return False
+    pending = store.get(rid, KEY, {})
+    if (pending.get("output_protocol") != "workspace-files-v1" or pending.get("phase") != "sealed"
+            or not pending.get("report") or not pending.get("browser_started")
+            or pending.get("review") or pending.get("integrated")):
+        return False
+    ref = CandidateRef.model_validate(pending["candidate"])
+    candidate = CandidatePrototype(engine)
+    if not missing_page_scope(pending["spec"]["allowed_paths"], Path(ref.source)):
+        return False
+    candidate.require_inputs(rid, integration, pending)
+    document = parse_document(pending["document"])
+    old = engine.artifacts.json(pending["report"])
+    if (old.get("error") != replan["reason"] or old.get("results") != [] or pending.get("visuals") != []
+            or old.get("version") != pending["browser_version"] or document.browser_actions
+            or not candidate.browser_report_matches(old, pending, ref, document)
+            or pending["browser_started"] != candidate.candidates.execution_binding(ref, []).model_dump()
+            or pending["fingerprint"] != engine._prototype_hash(Path(ref.source))):
+        raise StateConflict("Missing prototype page scope lost its exact failed browser observation")
+    assessment = store.get(rid, "clarify")
+    if pending["spec"]["contracts"]["specification"] != digest(assessment):
+        raise StateConflict("Missing prototype page scope lost its accepted specification")
+    failure = engine._upstream_replan_failure(replan)
+    cycle = engine.recovery_policy.cycle_id(failure, {"attempt": replan["evaluation"]})
+    authorization = digest([cycle, "controller-replan"])
+    permit_key = "recovery/permits/" + authorization
+    question_key = "recovery-cycle/" + authorization
+    questions = store.decision_questions(rid, [f"replan-stalled/{replan['evaluation']}", question_key])
+    if store.get(rid, permit_key) is not None or any(question["answer"] is not None for question in questions):
+        return False
+    store.recover_task_replan(rid, replan, KEY, pending, pending,
+        "recovery/prototype-page-scope/" + digest(pending["report"]),
+        {"replan": replan, "report": pending["report"], "outcome": "scope_correction_required"},
+        "prototype.scope_reassessed", guards={"plan": None, "recovery/active": None, "clarify": assessment,
+            permit_key: None, "prototype_browser_report": pending["report"]},
+        authority_sources=pending["authority_sources"], questions=questions, additional_question_keys=[question_key])
+    return True
+
+
 async def recover_missing_headless_shell(engine, rid, replan, integration):
     """Reobserve the sealed candidate behind an obsolete missing-shell replan."""
     from .candidate_prototype import KEY, CandidatePrototype

@@ -1655,7 +1655,8 @@ class Store:
         """Replace obsolete checker feedback atomically, retaining budgets and history."""
         self.recover_task_replan(rid, pending, task_key, previous, updated, recovery_key, record, "verification.recovered")
 
-    def _task_replan_inputs(self, db, rid, pending, task_key, previous, guards, authority_sources, questions):
+    def _task_replan_inputs(self, db, rid, pending, task_key, previous, guards, authority_sources, questions,
+                            additional_question_keys=()):
         from .faults import StateConflict
         from .review_authority import source_identity
         def get(key):
@@ -1665,7 +1666,8 @@ class Store:
             raise StateConflict("Task recovery inputs changed; preserve the original request and observation")
         if authority_sources is not None and source_identity(get) != authority_sources:
             raise StateConflict("Task recovery authority or submitted answers changed before publication")
-        if questions is not None and self._decision_questions(db, rid, [f"replan-stalled/{pending['evaluation']}"]) != questions:
+        question_keys = [f"replan-stalled/{pending['evaluation']}", *additional_question_keys]
+        if questions is not None and self._decision_questions(db, rid, question_keys) != questions:
             raise StateConflict("Task recovery question changed before publication; preserve the answer")
 
     def observe_task_replan(self, rid, pending, task_key, previous, observation, *,
@@ -1677,17 +1679,18 @@ class Store:
             self._put(db, rid, "replanning/pending", {**pending, "verification_recheck": observation})
 
     def recover_task_replan(self, rid, pending, task_key, previous, updated, recovery_key, record, event, *,
-                            guards=None, authority_sources=None, questions=None):
+                            guards=None, authority_sources=None, questions=None, additional_question_keys=()):
         """Reassess an unchanged proposal with repaired evidence, preserving all budgets."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            self._task_replan_inputs(db, rid, pending, task_key, previous, guards, authority_sources, questions)
+            self._task_replan_inputs(db, rid, pending, task_key, previous, guards, authority_sources, questions,
+                                     additional_question_keys)
             for key, value in ((recovery_key, {**record, "recovered": True}), (task_key, updated)):
                 put_wire_db(db, *(rid, key, json.dumps(value, ensure_ascii=True)))
                 adopt_logs(db, self.root, value)
             delete_query_db(db, "SELECT slot_order FROM checkpoint_records WHERE run_id=? AND key='replanning/pending'", (rid,))
-            db.execute("UPDATE questions SET superseded=1 WHERE run_id=? AND key=?",
-                       (rid, f"replan-stalled/{pending['evaluation']}"))
+            db.executemany("UPDATE questions SET superseded=1 WHERE run_id=? AND key=?",
+                           [(rid, key) for key in (f"replan-stalled/{pending['evaluation']}", *additional_question_keys)])
             self._event(db, rid, event, {"task": task_key, "recovery": recovery_key})
 
     @staticmethod

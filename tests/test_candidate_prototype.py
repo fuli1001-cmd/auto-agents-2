@@ -18,6 +18,7 @@ class Author:
     def __init__(self):
         self.calls = []
         self.omit_design = False
+        self.omit_page = False
         self.questions = []
 
     async def invoke(self, stage, context, schema, work, rid, operation, fresh=False, *, access=None):
@@ -44,6 +45,8 @@ class Author:
             for name, text in {"design/prototypes/index.html": "<h1>Fixture</h1>",
                                "DESIGN.md": "# Fixture UI",
                                "docs/aa2/prototype.md": "# Complete prototype explanation"}.items():
+                if self.omit_page and name.startswith("design/prototypes/"):
+                    continue
                 if name == "DESIGN.md" and self.omit_design:
                     assert (work / name).read_text() == "# Fixture UI"
                     continue
@@ -54,7 +57,7 @@ class Author:
             self.engine.store.checkpoint(rid, "candidate-cleanup/" + writer["attempt"], {
                 "version": 1, "status": "cleaned", "attempt": writer["attempt"],
                 "supervisor": "controlled-prototype-fixture", "lease": access.lease})
-            return DocumentMetadata(summary="Fixture UI", questions=self.questions, browser_actions=[
+            return DocumentMetadata(summary="Fixture UI", questions=self.questions, browser_actions=[] if self.omit_page else [
                 BrowserAction(route="/index.html", action="expect_text", selector="h1", value="Fixture")])
         assert stage == "review" and access.mode == "read_only"
         assert "document" not in context["prototype"] and "files" not in context["prototype"]
@@ -112,6 +115,81 @@ async def test_author_browser_review_consent_use_same_candidate_then_git(tmp_pat
     assert (work / "design/prototypes/index.html").read_bytes() == (source / "design/prototypes/index.html").read_bytes()
     ref = CandidateRef.model_validate(pending["candidate"])
     assert engine.authoring.candidates.record(ref)["status"] == "INTEGRATED"
+
+
+async def test_design_only_scope_without_html_returns_to_clarify_before_authoring(tmp_path, monkeypatch):
+    from auto_agents_2.engine import Replan
+
+    case = setup(tmp_path, monkeypatch)
+    engine, rid, _, spec, author, seen = case
+    spec.prototype_paths = ["DESIGN.md"]
+    engine.store.checkpoint(rid, "clarify", spec.model_dump())
+
+    with pytest.raises(Replan, match="prototype_paths grants no paths") as caught:
+        await run(case)
+
+    assert caught.value.stage == "clarify"
+    assert not author.calls and not seen["browser"] and not seen["human"]
+    assert engine.store.get(rid, "prototype/pending") is None
+    assert not engine.store.get(rid, "replanning/evidence/contracts")["criteria"]["prototype_scope"]
+
+
+@pytest.mark.parametrize("answered", [False, True])
+async def test_retained_missing_html_replan_keeps_evidence_and_revises_scope(tmp_path, monkeypatch, answered):
+    from auto_agents_2 import candidate_prototype
+    from auto_agents_2.design import inspect_prototype
+    from auto_agents_2.engine import Replan
+    from auto_agents_2.interaction import choice_spec
+    from auto_agents_2.prototype_recheck import recover_missing_page_scope
+
+    case = setup(tmp_path, monkeypatch)
+    engine, rid, work, spec, author, seen = case
+    spec.prototype_paths = ["DESIGN.md"]
+    engine.store.checkpoint(rid, "clarify", spec.model_dump())
+    with monkeypatch.context() as old_version:
+        old_version.setattr(candidate_prototype, "missing_page_scope", lambda *_: False)
+        old_version.setattr("auto_agents_2.engine.inspect_prototype", inspect_prototype)
+        author.omit_page = True
+        with pytest.raises(Replan, match="Prototype has no HTML pages") as caught:
+            await run(case)
+        engine._controller_replan(rid, caught.value)
+
+    pending = engine.store.get(rid, "prototype/pending")
+    replan = engine.store.get(rid, "replanning/pending")
+    failure = engine._upstream_replan_failure(replan)
+    cycle = engine.recovery_policy.cycle_id(failure, {"attempt": replan["evaluation"]})
+    key = "recovery-cycle/" + digest([cycle, "controller-replan"])
+    question = engine.store.request(rid, key, "Retry prototype?", digest(replan),
+                                    choice_spec(["Continue", "Pause"], ["continue", "pause"], yes_no=True))
+    if answered:
+        engine.store.answer(question["id"], "y")
+        assert not recover_missing_page_scope(engine, rid, replan, work)
+        assert engine.store.get(rid, "replanning/pending") == replan
+        assert engine.store.question(question["id"])["answer"] == "y"
+        return
+
+    await engine._resume_replan(rid)
+    assert engine.store.get(rid, "replanning/pending") is None
+    assert engine.store.get(rid, "prototype/pending") == pending
+    assert engine.store.decision_questions(rid, [key]) == []
+    assert engine.artifacts.json(pending["report"])["error"] == "Prototype has no HTML pages"
+    assert not engine.store.run(rid)["data"].get("replans")
+    with pytest.raises(Replan, match="prototype_paths grants no paths") as caught:
+        await run(case)
+    assert caught.value.stage == "clarify"
+    assert len(author.calls) == 1 and not seen["browser"] and not seen["human"]
+    engine._controller_replan(rid, caught.value)
+    await engine._resume_replan(rid)
+    assert engine.store.get(rid, "recovery/gate-history/0")["checkpoints"]["prototype/pending"] == pending
+
+    spec.prototype_paths = ["DESIGN.md", "design/prototypes/index.html"]
+    engine.store.checkpoint(rid, "clarify", spec.model_dump())
+    (work / "revised-specification.md").write_text("Authorized entry point added to the specification.")
+    author.omit_page = False
+    await run(case)
+    assert engine.store.get(rid, "prototype/pending")["parent"] is None
+    assert engine.store.get(rid, "prototype_approval") is not None
+    assert len(seen["browser"]) == len(seen["human"]) == 1
 
 
 async def test_browser_preparation_pause_resumes_same_sealed_candidate(tmp_path, monkeypatch):

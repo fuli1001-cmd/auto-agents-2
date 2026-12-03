@@ -24,6 +24,17 @@ from .workspace import git, tree_hash
 
 KEY = "prototype/pending"
 REPORT = "docs/aa2/prototype.md"
+MISSING_PAGE_SCOPE = (
+    "The prototype source has no HTML pages and prototype_paths grants no paths under design/prototypes/. "
+    "Amend the specification to include the affected HTML entry points and required local assets, "
+    "then review the revised scope through the requirements coverage gate."
+)
+
+
+def missing_page_scope(paths, source):
+    if any(path.rstrip("/") == "design/prototypes" or path.startswith("design/prototypes/") for path in paths):
+        return False
+    return not any(page.is_file() for page in (source / "design/prototypes").rglob("*.html"))
 
 
 class CandidatePrototype:
@@ -148,6 +159,30 @@ class CandidatePrototype:
             cfg = engine.config.load()
             if enabled(self.store, rid):
                 request["controller_ui_scenarios"] = PROTOTYPE_WIRE
+            base = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/prototype",
+                                                "aa2: accepted prototype inputs")
+            parent, parent_sync = None, None
+            generation = self.store.run(rid)["data"].get("replans", 0) - 1
+            history_key = f"recovery/gate-history/{generation}"
+            history = self.store.get(rid, history_key, {})
+            previous = history.get("checkpoints", {}).get(KEY, {})
+            if previous.get("output_protocol") == "workspace-files-v1":
+                from .prototype_reentry import PrototypeReentry
+                reentry = PrototypeReentry(engine)
+                feedback = self.store.get(rid, "replan_feedback", {})
+                if not reentry._transition(rid, integration, history, generation, feedback):
+                    raise StateConflict("Prototype inheritance requires its exact completed gate-reset authorization")
+                inherited = reentry._candidate(history_key, history, [])
+                previous_ref = CandidateRef.model_validate(inherited["candidate"])
+                if candidates.record(previous_ref)["baseline"]["commit"] == base:
+                    parent, parent_sync = previous_ref.model_dump(), previous.get("design_application")
+                elif not previous.get("integrated") and not (
+                        feedback["stage"] == "clarify" and feedback["reason"] == MISSING_PAGE_SCOPE
+                        and missing_page_scope(previous["spec"]["allowed_paths"], Path(previous_ref.source))):
+                    raise StateConflict("Retained prototype needs explicit baseline reconciliation before inheritance")
+            if missing_page_scope(paths, Path(parent["source"]) if parent else integration):
+                engine._replan_contract(rid, "prototype_scope", False)
+                raise Replan("clarify", MISSING_PAGE_SCOPE)
             if (integration / "DESIGN.md").is_file():
                 request["design_baseline"] = (integration / "DESIGN.md").read_text()
             else:
@@ -162,24 +197,6 @@ class CandidatePrototype:
                             raise
                         request["design_candidates"] = []
                         self.store.event(rid, "design.reference_unavailable", {"label": "设计目录不可达，继续项目视觉选型"})
-            base = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/prototype",
-                                                "aa2: accepted prototype inputs")
-            parent, parent_sync = None, None
-            generation = self.store.run(rid)["data"].get("replans", 0) - 1
-            history_key = f"recovery/gate-history/{generation}"
-            history = self.store.get(rid, history_key, {})
-            previous = history.get("checkpoints", {}).get(KEY, {})
-            if previous.get("output_protocol") == "workspace-files-v1":
-                from .prototype_reentry import PrototypeReentry
-                reentry = PrototypeReentry(engine)
-                if not reentry._transition(rid, integration, history, generation, self.store.get(rid, "replan_feedback", {})):
-                    raise StateConflict("Prototype inheritance requires its exact completed gate-reset authorization")
-                inherited = reentry._candidate(history_key, history, [])
-                previous_ref = CandidateRef.model_validate(inherited["candidate"])
-                if candidates.record(previous_ref)["baseline"]["commit"] == base:
-                    parent, parent_sync = previous_ref.model_dump(), previous.get("design_application")
-                elif not previous.get("integrated"):
-                    raise StateConflict("Retained prototype needs explicit baseline reconciliation before inheritance")
             study_ref = None
             if specification.frontend and specification.ui_changes and specification.visual_brief:
                 # A full-page correction inherits the already selected direction when its
@@ -217,6 +234,14 @@ class CandidatePrototype:
                 "refreshed_question_hash": self.store.get(rid, "prototype/legacy-successor", {}).get("refresh_hash")}
             self.store.checkpoints(rid, {KEY: pending, "author-sequence/prototype": sequence})
         self.require_inputs(rid, integration, pending)
+        input_candidate = pending.get("candidate") or pending.get("parent")
+        source = Path(input_candidate["source"]) if input_candidate else integration
+        if missing_page_scope(pending["spec"]["allowed_paths"], source):
+            if input_candidate and not pending.get("candidate"):
+                ref = CandidateRef.model_validate(input_candidate)
+                candidates.verify_seal(ref, ref.seal)
+            engine._replan_contract(rid, "prototype_scope", False)
+            raise Replan("clarify", MISSING_PAGE_SCOPE)
         if pending.get("phase") == "answered":
             if pending["followup"] >= 2:
                 raise StateConflict("Prototype still has unresolved questions; retain its candidates and answers")

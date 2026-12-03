@@ -752,6 +752,13 @@ class WorkflowEngine:
         self.store.event(rid, "recovery.observed", {"scope": scope,
             "checks": updates["recovery/observations/" + scope.removeprefix("task/")]})
 
+    @staticmethod
+    def _upstream_replan_failure(pending, evidence=None):
+        return FailureRecord.create(kind="contract", component="controller", origin_id="gates",
+            step="upstream", obligations=["accepted_requirements"], evidence_refs=["replanning/pending"],
+            evidence={"pending": pending, "checks": pending.get("verification_recheck", {}).get("checks", []),
+                      **(evidence or {})})
+
     async def _grant_replan(self, rid, pending):
         from .design_rejection import CorrectedDesignRejection, DesignRejection
 
@@ -804,11 +811,8 @@ class WorkflowEngine:
         stage = "plan_patch" if pending["stage"] == "plan" else pending["stage"]
         correction = self.store.get(rid, "authority/correction", {}) or {}
         authority_evidence = self.authority.correction_evidence(rid, pending, correction)
-        failure = FailureRecord.create(kind="contract", component="controller", origin_id="gates",
-            step="upstream", obligations=["accepted_requirements"], evidence_refs=["replanning/pending"],
-            evidence={"pending": pending, "checks": pending.get("verification_recheck", {}).get("checks", []),
-                      **authority_evidence, **review_evidence,
-                      **({"review": rejection.phase["review"]} if rejection is not None else {})})
+        failure = self._upstream_replan_failure(pending, {**authority_evidence, **review_evidence,
+            **({"review": rejection.phase["review"]} if rejection is not None else {})})
         action = RecoveryDecision(failure_id=failure.id, action=stage, budget_owner="gates",
                                   reason=pending["reason"], evidence_refs=failure.evidence_refs)
         work = self.store.root / "worktrees" / rid / "integration"
@@ -832,12 +836,14 @@ class WorkflowEngine:
 
     async def _resume_replan(self, rid):
         from .design_rejection import CorrectedDesignRejection, DesignRejection
-        from .prototype_recheck import recover_missing_headless_shell
+        from .prototype_recheck import recover_missing_headless_shell, recover_missing_page_scope
 
         pending = self.store.get(rid, "replanning/pending")
         work = self.store.root / "worktrees" / rid / "integration"
         if not work.is_dir():
             work = self.project
+        if recover_missing_page_scope(self, rid, pending, work):
+            return
         if await recover_missing_headless_shell(self, rid, pending, work):
             return
         pending = await self._grant_replan(rid, pending)
