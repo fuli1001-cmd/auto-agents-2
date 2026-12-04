@@ -504,8 +504,11 @@ class RecoveryController:
                         "控制器已保留冲突候选，在当前依赖基线按原任务范围修复"})
                 if capture_retry:
                     suggested = suggested.model_copy(update={"action": "recheck", "reason": "Attachment capture configuration changed"})
+                from .environment_plan_repair import is_gap as generator_input_gap
+                corrections = {"plan_patch": suggested} if generator_input_gap(failure) else None
                 decision, permit = await policy.authorize(rid, failure, active, work, plan, suggested,
                     operation=f"choose/{budget['round']}/{active.get('diagnosis_errors', 0)}",
+                    candidates=corrections,
                     correction=active.get("diagnosis_errors", 0) == 1, prerequisite_resolved=capture_retry,
                     force_decision=failure.component == "preview_verification" or active.get("diagnosis_errors", 0) >= 2
                         or suggested.action == "recheck" and repeated_recheck())
@@ -941,6 +944,10 @@ class RecoveryController:
             if journal and journal.get("final_source_input") != final_binding:
                 raise StateConflict("Plan journal lost its exact unaccepted final source")
         plans = PlanCandidates(engine)
+        from .environment_plan_repair import is_gap as generator_input_gap, require_source as require_generator_source
+        generator_gap = failure.evidence if generator_input_gap(failure) else None
+        if generator_gap and journal is None:
+            require_generator_source(engine, rid, failure, plan)
         from . import recording_recovery
         recording = recording_recovery.current(engine, rid, failure.task_id) if failure.task_id else None
         recording_proof = self.store.get(rid, active.get('permit', ''), {}).get('recording') if recording else None
@@ -1058,6 +1065,10 @@ class RecoveryController:
                                 "correction_request": request, "original_capture": capture,
                                 "original_requirements": engine.artifacts.read(capture["artifact"]) if capture else None,
                                 "controller_stage_contract": stage_contract(), "recovery_decision": active["decision"], "design": self.store.get(rid, "design"),
+                                **({"generator_input_gap": generator_gap,
+                                    "generator_input_instruction": "Only add the listed generated paths to the existing task check inputs. "
+                                    "Keep commands, tasks and scopes intact. Synchronize the value of existing evidence obligations "
+                                    "for checks whose inputs change, preserving all other fields."} if generator_gap else {}),
                                 "source_history": SourceHistory(engine).collect_plan(
                                     rid, work, plan, task_ids=targets or None)}
             # Author and reviewer must share the same selected recovery objective
@@ -1173,7 +1184,7 @@ class RecoveryController:
             candidate, affected, reopen = apply_patch(plan, patch, revision, {failure.id},
                 self.store.get(rid, "task_origins", {}), coverage_verified=coverage_verified,
                 source_correction=plan_source_correction(lambda name: self.store.authority_get(rid, name), plan),
-                recording_scope=recording)
+                recording_scope=recording, generator_gap=generator_gap)
             if recording:
                 recording_recovery.validate_patch(recording, plan, patch, candidate, affected, reopen)
             unsupported = validate_obligations(candidate, patch_context)
@@ -1299,7 +1310,7 @@ class RecoveryController:
         journal = {"version": 1, "phase": "prepared", "base_revision": revision, "previous_plan": plan.model_dump(),
             "plan": candidate.model_dump(), "patch": patch.model_dump(), "review": review.model_dump(),
             "affected": sorted(affected), "reopen": sorted(reopen), "reason": patch.reason,
-            "snapshots": snapshots, **baseline,
+            "snapshots": snapshots, **baseline, **({"generator_input_gap": generator_gap} if generator_gap else {}),
             "document_preimage": {"path": "docs/aa2/plan.md", "before": digest(document.read_bytes()) if document.is_file() else None,
                                   "mode": document.stat().st_mode & 0o7777 if document.is_file() else 0o644}}
         if materialization:

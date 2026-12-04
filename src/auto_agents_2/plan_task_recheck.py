@@ -50,11 +50,15 @@ def inputs(engine, rid, task, base, plan, previous, contracts):
     journal = engine.store.get(rid, journal_key, {}) if journal_key else {}
     old = previous.get("previous_evidence", {})
     state = engine.store.get(rid, "task_state/" + task.id, {})
-    if (previous.get("phase") != "reverify" or not old.get("commit")
+    gap = journal.get("generator_input_gap")
+    pre_execution = bool(gap and gap["task"]["id"] == task.id and gap["candidate"] == old.get("candidate")
+                         and old.get("phase") == "sealed" and not old.get("commit"))
+    if (previous.get("phase") != "reverify" or (not pre_execution and not old.get("commit"))
             or journal.get("output_protocol") != "workspace-files-v1" or journal.get("phase") != "activated"
             or not journal.get("handoff_completed") or journal.get("candidate_commit") != base
             or journal.get("plan") != plan.model_dump() or task.id not in journal.get("affected", [])
-            or task.id in journal.get("reopen", []) or state.get("implementation") != "accepted"
+            or task.id in journal.get("reopen", [])
+            or state.get("implementation") != ("pending" if pre_execution else "accepted")
             or not permit or permit.get("phase") != "started"
             or task.id not in permit.get("outcome", {}).get("expected_tasks", [])
             or task.id in permit.get("outcome", {}).get("tasks", {})
@@ -92,8 +96,10 @@ def inputs(engine, rid, task, base, plan, previous, contracts):
     if (old_task is None or implementation_changed(old_task, task)
             or old != history.get("tasks", {}).get("develop/task/" + task.id)
             or snapshot.get("state_hash") != digest(old) or snapshot.get("candidate") != parent.model_dump()
-            or old.get("candidate") != parent.model_dump() or data.get("commit") != old["commit"]
-            or not data.get("acceptance") or old.get("review", {}).get("approved") is not True
+            or old.get("candidate") != parent.model_dump()
+            or (data.get("acceptance") or data.get("derivations") or data.get("pending_derivation")
+                or data.get("status") != "EXECUTION_AUTHORIZED" if pre_execution else
+                data.get("commit") != old["commit"] or not data.get("acceptance") or old.get("review", {}).get("approved") is not True)
             or old.get("contracts") != previous.get("contracts") or data["spec"]["contracts"] != old["contracts"]
             or data["spec"]["task"] != task.id or data["spec"]["origin"] != (task.origin_id or task.id)
             or data["spec"]["allowed_paths"] != task.allowed_paths
@@ -108,6 +114,11 @@ def inputs(engine, rid, task, base, plan, previous, contracts):
     validate_integrated_source(engine.store, rid, journal, Path(journal["integration"]))
     if permit.get("source_hash") != tree_hash(Path(journal["integration"])):
         raise StateConflict("Plan task inspection permit does not bind the handed-off plan source")
+    if pre_execution:
+        from .environment_plan_repair import validate_plan_change
+        from .plan_revision import parse_plan_patch
+        validate_plan_change(old_plan, plan, parse_plan_patch(journal["patch"]), gap)
+        return parent, permit, journal_key, journal
     gate = engine.artifacts.json(data["gates"]["formal_checks"])
     checked = engine.artifacts.json(gate["evidence"][0])
     review_gate = engine.artifacts.json(data["gates"]["implementation_review"])
@@ -150,7 +161,11 @@ def require(engine, rid, task, base, plan, saved, *, db=None):
             or engine.store.task_origin_state(rid) != origins):
         raise StateConflict("Plan task inspection authority, activation, scope or cumulative budget changed")
     state = engine.store.get(rid, "task_state/" + task.id, {})
-    if {k: v for k, v in state.items() if k != "evidence"} != {k: v for k, v in record["task_state"].items() if k != "evidence"}:
+    expected_state = record["task_state"]
+    gap = record["journal"].get("generator_input_gap") or {}
+    if saved.get("commit") and gap and gap["candidate"] == record["parent"]:
+        expected_state = {**expected_state, "implementation": "accepted"}
+    if {k: v for k, v in state.items() if k != "evidence"} != {k: v for k, v in expected_state.items() if k != "evidence"}:
         raise StateConflict("Plan task inspection implementation state or revision changed")
     validate_snapshot(engine.store, rid, record["journal"]["snapshots"][task.id])
     if not saved.get("commit"):
@@ -328,10 +343,19 @@ def prepare(engine, rid, task, base, plan, saved, contracts, context):
         raise StateConflict("Plan task inspection merge conflicts require a separately scoped repair")
     new_source = "spec" not in record
     if new_source:
+        generated = candidates.record(parent)["spec"]["generated_paths"]
+        gap = journal.get("generator_input_gap") or {}
+        if gap and gap["candidate"] == parent.model_dump():
+            from .environment_generation import required_outputs
+            from .profiles import ProjectProfile
+            original = Path(parent.source)
+            profile = ProjectProfile.detect(original, engine.config.load().project_profile)
+            registered_inputs = {path for command in [*plan.runtime_prepare, *task.checks] for path in command.inputs}
+            generated = sorted(set(generated) | (required_outputs(original, profile).keys() & registered_inputs))
         spec = CandidateSpec.for_run(store, run=rid, operation=key, stage="implement", purpose="task_plan_recheck",
             generation=saved["generation"], task=task.id, origin=task.origin_id or task.id,
             revision=str(saved["revision"]), allowed_paths=task.allowed_paths,
-            generated_paths=candidates.record(parent)["spec"]["generated_paths"],
+            generated_paths=generated,
             sensitive_paths=engine.config.load().sensitive_paths, permits=[saved["recovery_permit"]], contracts=contracts)
         record.update(spec=spec.model_dump(), phase="creating")
         store.checkpoint(rid, key, record)

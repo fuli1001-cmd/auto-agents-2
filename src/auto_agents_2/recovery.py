@@ -236,6 +236,9 @@ def adjudicate(failure: FailureRecord, *, attempts=0, diagnosis=None, plan=None,
     collection_failure = any(COLLECTION_FAILURES.intersection(row["failure_reasons"]) for row in rows)
     if (failure.kind in {"evidence", "build"} or collection_failure) and attempts == 0:
         action, reason = "recheck", "重新准备声明的构建产物并采集原始检查证据"
+    from .environment_plan_repair import REASON as GENERATOR_INPUT_REASON, is_gap
+    if is_gap(failure):
+        action, reason = "plan_patch", GENERATOR_INPUT_REASON
     if not recording and any("evidence_collection_failed" in row["failure_reasons"] for row in rows):
         return RecoveryDecision(failure_id=failure.id, action="blocked", task_ids=tasks, evidence_refs=refs,
             reason="附件证据采集失败；调整采集上限或测试录制配置后复验，保留候选代码和原始现场", budget_owner=failure.origin_id)

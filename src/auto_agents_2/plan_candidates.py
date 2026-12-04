@@ -294,8 +294,9 @@ class PlanCandidates:
             return await call_design_plan_review(self.engine, rid, pending, context, schema, operation)
         data = self.candidates.record(ref)
         from .candidate_environment_failure import plan_review_scope
+        from .environment_plan_repair import review_source as generator_plan_review
         key = self.key(pending['spec']['operation'].removeprefix('recovery/patch/'))
-        with plan_review_scope(self.engine, rid, key, pending), source_identity_scope(
+        with plan_review_scope(self.engine, rid, key, pending), generator_plan_review(self.store, ref, operation, context), source_identity_scope(
                 ref, data["spec"]["sensitive_paths"], data["placeholders"]):
             result = await self.engine._invoke("review", context, schema, Path(ref.source), rid, operation,
                 fresh=True, interactive_retry=False,
@@ -350,6 +351,8 @@ def validate_candidate_journal(store, rid, journal, get):
     from .candidate_workspace import CandidateWorkspace
     if journal["output_protocol"] != "workspace-files-v1":
         raise StateConflict("Unknown plan activation output protocol")
+    from .environment_plan_repair import require_activation as require_generator_activation
+    require_generator_activation(journal, get)
     candidates = CandidateWorkspace(store, None)
     try:
         ref = CandidateRef.model_validate(journal["candidate"])

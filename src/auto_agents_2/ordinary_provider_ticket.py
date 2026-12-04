@@ -532,7 +532,8 @@ def _protection_owner(router, stage, context, schema, workspace, run, operation,
     expected_operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
     source_action = data["spec"]["stage"], data["spec"]["purpose"]
     if (source_action not in {(name, producer[0]) for name, producer in _STAGE_WRITERS.items()}
-            and source_action not in {("implement", "implementation"), ("implement", "task_repair"), _RESEARCH_RECOVERY}):
+            and source_action not in {("implement", "implementation"), ("implement", "task_repair"),
+                                      ("implement", "task_plan_recheck"), _RESEARCH_RECOVERY}):
         raise PolicyViolation("Ordinary protection review cannot borrow an unsupported source action")
     if (source is None or access.mode != "read_only" or stage != "review"
             or (source.state, source.run, source.operation, source.candidate, source.seal_hash)
@@ -667,8 +668,9 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         raise PolicyViolation("Ordinary provider is outside the frozen controller selection")
     candidates = CandidateWorkspace(store, None)
     data = candidates.record(ref)
+    generator_recheck = (data["spec"]["stage"], data["spec"]["purpose"]) == ("implement", "task_plan_recheck")
     if (data.get("skill_policy_ref") != policy_ref or any(data.get(name) for name in
-            ("initialization", "inspection_owner", "pending_derivation"))
+            ("inspection_owner", "pending_derivation")) or data.get("initialization") and not generator_recheck
             or any(data["spec"]["contracts"].get(name) for name in
                    ("delivery_scope_successor", "delivery_plan_reentry", "delivery_final_reentry"))):
         raise PolicyViolation("Ordinary provider request cannot borrow a specialized candidate")
@@ -681,7 +683,7 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
     task_repair = (data["spec"]["stage"], data["spec"]["purpose"]) == ("implement", "task_repair")
     if task_action:
         owner = ordinary_owner(router, stage, context, schema, workspace, run, operation, fresh, access,
-                               policy_ref, rows=rows, task_repair=task_repair)
+                               policy_ref, rows=rows, task_repair=task_repair, generator_recheck=generator_recheck)
         if (not owner or owner["provider"] != selected["provider"] or owner["kind"] != selected["kind"]
                 or owner["level"] != selected["level"]):
             raise PolicyViolation("Ordinary provider request lost its implementation task owner")
@@ -724,6 +726,12 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             from .design_rejection import decision_owner
 
             recovery = decision_owner(router, db, get, rows, context, schema, workspace, run, operation, access)
+        if recovery is None and spec["purpose"] == "plan_amendment":
+            from .environment_plan_repair import amendment_owner
+            recovery = amendment_owner(store, get, rows, stage, context, schema, operation, access, data)
+            if recovery is not None and stage == "review":
+                from .plan_revision import EvidencePatchReview
+                _review_basis(router, stage, run, operation, workspace, context, schema, EvidencePatchReview, "plan_patch")
         diagnosis = (stage, access.purpose) == ("recovery_diagnosis", "diagnosis")
         if (recovery is None and diagnosis
                 and (spec["stage"], spec["purpose"]) in {("implement", "implementation"), ("implement", "task_repair")}):
@@ -767,6 +775,9 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         repair_sources = None
         if task_repair and (task_action or diagnosis or access.purpose == "protection_review"):
             repair_sources = bind_task_repair(candidates, get, rows, ref, data, diagnosing=diagnosis)
+        elif generator_recheck and stage == "review" and access.purpose in {"implementation_review", "protection_review"}:
+            from .environment_plan_repair import task_review_owner
+            task_review_owner(get, rows, ref, data)
         elif data.get("parent"):
             ordinary_clarification = (stage, access.purpose) in {
                 ("clarify", "specification"), ("coverage_review", "coverage_review"),
@@ -790,6 +801,10 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         if not task_action:
             role = invocation_role(stage, access, candidates, run=run, operation=operation, attempt=attempt)
         review_sources = ()
+        if stage == "plan" and recovery is not None and spec["purpose"] == "plan_amendment":
+            review_sources = _review_sources(store, db, run, get)
+            if dict(review_sources) != recovery_sources:
+                raise StateConflict("Ordinary plan amendment authority sources changed")
         if role == "read_only" or repair_sources is not None:
             review_sources = _review_sources(store, db, run, get)
             if repair_sources is not None and repair_sources != dict(review_sources):

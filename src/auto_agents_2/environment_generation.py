@@ -60,8 +60,12 @@ def reserve(candidates, ref, profile, plan):
             or store.get(ref.run, "plan") != plan_data or spec["contracts"].get("plan") != digest(plan_data)
             or owner.get("candidate") != ref.model_dump() or owner.get("contracts") != spec["contracts"]
             or owner.get("phase") != "sealed"
-            or any(path not in inputs or sensitive(Path(path), spec["sensitive_paths"]) for path in missing)):
+            or any(sensitive(Path(path), spec["sensitive_paths"]) for path in missing)):
         raise ControllerContractError("environment_generator_output_registration")
+    undeclared = {path: generator for path, generator in missing.items() if path not in inputs}
+    if undeclared:
+        from .environment_plan_repair import plan_gap
+        raise plan_gap(task, ref, plan, undeclared)
     value = {"version": 1, "candidate": ref.model_dump(), "spec": digest(spec), "plan": digest(plan_data),
              "outputs": dict(sorted(missing.items()))}
     pointer = candidates.artifacts.put(value, KIND)

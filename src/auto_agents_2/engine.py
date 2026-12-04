@@ -1515,6 +1515,9 @@ class WorkflowEngine:
         elif workspace_access is not None and workspace_access.purpose == "final_review":
             from .ordinary_provider_ticket import bind_final_review_wire
             bind_final_review_wire(self.store, stage, rid, key, workspace_access, raw_context, context, schema)
+        elif workspace_access is not None and workspace_access.purpose == "plan_review":
+            from .environment_plan_repair import bind_review_wire
+            bind_review_wire(self.store, workspace_access.candidate, key, raw_context, context, schema)
         from .candidate_initial_repair import require_dispatch as require_initial_repair_entry
         require_initial_repair_entry(self.store, stage, context, schema, workspace, rid, key, workspace_access)
         from .output_limit_recovery import Incident
@@ -4554,11 +4557,11 @@ class WorkflowEngine:
                    **({"inspection_owner": inspection_owner} if inspection_owner else {})}
         environment_file = plan.environment_file if plan else ""
         requirements_file = plan.requirements_file if plan else ""
+        reserve_outputs(candidates, ref, profile, plan)
         if reuse_ready:
             binding = candidates.execution_binding(ref, [])
             environment = await self.environments.ready_candidate(binding, profile.name, environment_file, requirements_file)
             current()
-        reserve_outputs(candidates, ref, profile, plan)
         if not reuse_ready:
             self.store.checkpoint(rid, key, started)
         mounts = []

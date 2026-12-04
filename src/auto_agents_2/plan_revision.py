@@ -336,7 +336,7 @@ def local_obligation_value_sync(previous, candidate, patch):
 
 
 def apply_patch(plan: PlanResult, patch: PlanPatch, revision: int, failures: set[str], origins: dict, *, coverage_verified=False,
-                source_correction=None, recording_scope=None):
+                source_correction=None, recording_scope=None, generator_gap=None):
     if patch.base_revision != revision:
         raise AA2Error("Stale plan patch base_revision")
     if not set(patch.failure_ids) <= failures:
@@ -380,7 +380,11 @@ def apply_patch(plan: PlanResult, patch: PlanPatch, revision: int, failures: set
     if patch.evidence_contract is not None:
         candidate.evidence_contract = patch.evidence_contract.model_copy(deep=True)
     from .evidence_admission import preserve_obligations
-    preserve_obligations(plan, candidate, patch, source_correction=source_correction)
+    if generator_gap is None:
+        preserve_obligations(plan, candidate, patch, source_correction=source_correction)
+    else:
+        from .environment_plan_repair import validate_plan_change
+        validate_plan_change(plan, candidate, patch, generator_gap)
     if not contract:
         _retain_checks(plan.final_checks, candidate.final_checks)
         _retain_checks(plan.runtime_prepare, candidate.runtime_prepare)
@@ -390,7 +394,8 @@ def apply_patch(plan: PlanResult, patch: PlanPatch, revision: int, failures: set
     affected = descendants(candidate, changed) | descendants(plan, changed)
     old_obligations = plan.evidence_contract.obligations if plan.evidence_contract else []
     new_obligations = candidate.evidence_contract.obligations if candidate.evidence_contract else []
-    if changes or (old_obligations != new_obligations and not (recording_scope and local_obligation_value_sync(plan, candidate, patch))):
+    if changes or (old_obligations != new_obligations and generator_gap is None
+                   and not (recording_scope and local_obligation_value_sync(plan, candidate, patch))):
         affected |= tasks.keys()  # preparation/verification contract: conservative recheck
     reopen = set()
     for key, task in updates.items():

@@ -522,10 +522,13 @@ class Store:
                                 "generation", "request", "implementation", "author_input") if k in owner}
                         else:
                             retained["resume_base"] = inherited[0]["commit"]
+                gap = journal.get("generator_input_gap") or {}
+                generator_continuation = (gap and gap["task"]["id"] == task_id
+                                          and gap["candidate"] == previous.get("candidate"))
                 self._put(db, rid, "develop/task/" + task_id, {
                     **retained,
                     "phase": ("rejected" if task_id in journal["reopen"] else "reverify"
-                              if implemented_candidate(previous, accepted) else "pending"),
+                              if generator_continuation or implemented_candidate(previous, accepted) else "pending"),
                     "feedback": {"controller_recovery": journal["reason"]},
                     "previous_evidence": previous, "revision": state["revision"]})
             for prefix in ("readme", "candidate/readme", "verify"):

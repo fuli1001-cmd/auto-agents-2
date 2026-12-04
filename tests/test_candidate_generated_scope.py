@@ -23,6 +23,7 @@ async def test_preparation_registers_finite_outputs_before_environment_commands(
     from auto_agents_2.environment_generation import reserve
     from auto_agents_2.models import Command, PlanResult, TaskSpec
     from auto_agents_2.profiles import ProjectProfile
+    from auto_agents_2.recovery import RecoveryNeeded, adjudicate
     from auto_agents_2.util import digest
 
     service, initial, project = candidate
@@ -102,8 +103,10 @@ async def test_preparation_registers_finite_outputs_before_environment_commands(
     monkeypatch.setattr(workflow.environments, "with_resolution", resolution)
     monkeypatch.setattr(workflow.authoring, "review_protection", review)
     if case == "missing-types":
-        with pytest.raises(ControllerContractError, match="环境生成文件"):
+        with pytest.raises(RecoveryNeeded) as gap:
             await workflow._candidate_environment(ref, run, plan, {})
+        assert adjudicate(gap.value.failure).action == "plan_patch"
+        assert gap.value.failure.evidence["generator_outputs"] == {"frontend/next-env.d.ts": "next-typegen"}
         assert store.get(run, key) is None and operations == []
         with pytest.raises(ControllerContractError, match="目标文件"):
             service.begin_derivation(ref, generator="future-generator", version="1", outputs=["unknown.txt"])

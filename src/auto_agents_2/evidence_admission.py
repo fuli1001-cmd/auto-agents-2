@@ -269,7 +269,8 @@ def validate_admission_journal(journal, get, *, shared_browsers=False, design_im
     from .review_authority import plan_source_correction
     candidate, affected, reopen = apply_patch(previous, patch, journal["base_revision"], set(patch.failure_ids),
         {t.id: t.origin_id for t in previous.tasks}, coverage_verified=coverage_verified,
-        source_correction=plan_source_correction(get, previous), recording_scope=journal_scope(journal, get))
+        source_correction=plan_source_correction(get, previous), recording_scope=journal_scope(journal, get),
+        generator_gap=journal.get("generator_input_gap"))
     if journal.get("delivery_design_reentry"):
         from .plan_proposals import DesignPlanReview
         if design_impact is None or design_impact.get("unassigned_repair_obligations"):

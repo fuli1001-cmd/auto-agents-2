@@ -15,15 +15,17 @@ from .workspace import tree_hash
 
 
 def ordinary_owner(router, stage, context, schema, workspace, run, operation, fresh, access, policy_ref, *, rows=None,
-                   task_repair=False):
+                   task_repair=False, generator_recheck=False):
     """Bind existing task, writer or independent review; issue no authority."""
     if access is None or access.candidate is None:
         return None
-    purpose = 'task_repair' if task_repair else 'implementation'
+    purpose = 'task_plan_recheck' if generator_recheck else 'task_repair' if task_repair else 'implementation'
     role = {('implement', purpose): 'author',
             ('review', 'implementation_review'): 'read_only'}.get((stage, access.purpose))
     if role is None:
         return None
+    if generator_recheck and role != 'read_only':
+        raise PolicyViolation('Generator plan continuation only permits ordinary review')
     if not fresh or role == 'author' and schema is not ImplementationMetadata:
         raise PolicyViolation('Ordinary native owner requires its exact schema and a fresh session')
     store = router.store
@@ -41,11 +43,12 @@ def ordinary_owner(router, stage, context, schema, workspace, run, operation, fr
     spec = data['spec']
     if ((spec['stage'], spec['purpose']) != ('implement', purpose)
             or spec['run'] != run or data.get('skill_policy_ref') != policy_ref
-            or bool(data.get('parent')) != task_repair or data.get('initialization') or data.get('inspection_owner')):
+            or bool(data.get('parent')) != (task_repair or generator_recheck)
+            or bool(data.get('initialization')) != generator_recheck or data.get('inspection_owner')):
         raise PolicyViolation('Ordinary native owner cannot borrow a special candidate purpose')
     task = context.get('task', {})
     task_key = 'develop/task/' + spec['task']
-    if task.get('id') != spec['task'] or spec['operation'] != task_key:
+    if task.get('id') != spec['task'] or not generator_recheck and spec['operation'] != task_key:
         raise PolicyViolation('Ordinary native owner lost the original task')
     cfg = router.config.load()
     selection = cfg.active_provider
