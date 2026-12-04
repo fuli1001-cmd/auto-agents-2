@@ -206,6 +206,14 @@ class RecoveryPolicy:
                         workspace_access=None, design_rejection=None, compare_reentry_reason=False):
         """Reserve a concrete action and its audit receipt in one CAS transaction."""
         decision_source = None
+        from .providers import ProviderRouter
+        from .task_recovery_decision import dispatch_scope as task_dispatch, task_source, upgrade_unlaunched_fallback
+
+        ordinary_task = None
+        if (workspace_access is None and design_rejection is None and isinstance(self.engine.agent, ProviderRouter)):
+            ordinary_task = task_source(self.engine, rid, work, failure)
+            if ordinary_task is not None:
+                workspace_access = ordinary_task.access
         if design_rejection is not None:
             if (workspace_access is not None or publication is not None
                     or (design_rejection.engine, design_rejection.run, design_rejection.integration)
@@ -289,9 +297,12 @@ class RecoveryPolicy:
                 available_source = self.progress.author_source(rid, failure, work, plan)
             operation = self.progress.resume_operation(rid, failure, work, plan, cid, operation,
                 author_materials={"prototype_approval": available_source} if available_source else {})
+        source, plan_hash = tree_hash(work), digest(plan.model_dump() if plan else None)
+        if ordinary_task is not None:
+            operation, retired = upgrade_unlaunched_fallback(self.store, rid, cid, operation, failure, source, plan_hash)
+            supersede_keys = tuple(dict.fromkeys([*supersede_keys, *retired]))
         cycle_key = "recovery/cycles/" + cid
         permit_key = "recovery/permits/" + digest([cid, operation])
-        source, plan_hash = tree_hash(work), digest(plan.model_dump() if plan else None)
         prior = self.store.get(rid, permit_key)
         if prior:
             permit = ActionPermit.model_validate(prior)
@@ -589,8 +600,9 @@ class RecoveryPolicy:
             else:
                 token = _decision_source.set(decision_source)
                 try:
-                    result_key, result = await self.engine.decisions.propose(rid, request, work,
-                        **({"workspace_access": workspace_access} if workspace_access is not None else {}))
+                    with task_dispatch(ordinary_task, request.model_dump(), snapshot_key, question_keys):
+                        result_key, result = await self.engine.decisions.propose(rid, request, work,
+                            **({"workspace_access": workspace_access} if workspace_access is not None else {}))
                 finally:
                     _decision_source.reset(token)
             if decision_source is not None:

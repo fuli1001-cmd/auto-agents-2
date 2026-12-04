@@ -652,6 +652,10 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
     """Issue an exact ticket or refuse; never replace a missing or retained owner."""
     if stage == "recovery_diagnosis" and access is None:
         raise ControllerContractError("diagnosis_access_registration")
+    if stage == "decision" and access is None:
+        from .task_recovery_decision import dispatching_task
+        if dispatching_task():
+            raise ControllerContractError("task_decision_registration")
     if not fresh or access is None or access.candidate is None or access.input_seal is None:
         raise PolicyViolation("Ordinary provider requires an exact fresh candidate action")
     ref, store = access.candidate, router.store
@@ -722,10 +726,15 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
 
             recovery = research_completion_owner(router, db, get, rows, stage, context, schema, workspace, run,
                                                    operation, access, data, _phase_owner)
+        task_decision = False
         if recovery is None and (stage, access.purpose) == ("decision", "decision"):
             from .design_rejection import decision_owner
 
             recovery = decision_owner(router, db, get, rows, context, schema, workspace, run, operation, access)
+            if recovery is None:
+                from .task_recovery_decision import decision_owner as ordinary_task_decision
+                recovery = ordinary_task_decision(candidates, db, get, rows, context, schema, operation, access, data)
+                task_decision = recovery is not None
         if recovery is None and spec["purpose"] == "plan_amendment":
             from .environment_plan_repair import amendment_owner
             recovery = amendment_owner(store, get, rows, stage, context, schema, operation, access, data)
@@ -778,8 +787,8 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             if task.get("unfinished_recheck"):
                 from .task_rechecks import unfinished_guards
                 rows.update(unfinished_guards(get, ref, task, data))
-        if task_repair and (task_action or diagnosis or access.purpose == "protection_review"):
-            repair_sources = bind_task_repair(candidates, get, rows, ref, data, diagnosing=diagnosis)
+        if task_repair and (task_action or diagnosis or task_decision or access.purpose == "protection_review"):
+            repair_sources = bind_task_repair(candidates, get, rows, ref, data, diagnosing=diagnosis or task_decision)
         elif generator_recheck and stage == "review" and access.purpose in {"implementation_review", "protection_review"}:
             from .environment_plan_repair import task_review_owner
             task_review_owner(get, rows, ref, data)

@@ -990,6 +990,113 @@ async def test_marked_retained_author_cannot_skip_engine_receipt_or_quiesce(prod
     assert candidates.record(ref)["status"] == "WRITING"
 
 
+@pytest.mark.parametrize("case", ["fresh", "legacy", "answered", "reserved"])
+async def test_ordinary_task_decision_uses_the_rejected_candidate(product, monkeypatch, case):
+    import asyncio
+
+    from authority_review_fixtures import authority_review
+    from evidence_test_fixtures import seed_requirements
+    from test_candidate_workspace import sealed
+    from test_recovery_contracts import plan
+
+    from auto_agents_2 import task_recovery_decision
+    from auto_agents_2.authoring import ProtectionRejected
+    from auto_agents_2.decisions import DecisionResult
+    from auto_agents_2.recovery import adjudicate
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    contract = plan()
+    task = contract.tasks[0]
+    seed_requirements(engine, run, contract)
+    store.checkpoint(run, "plan", contract.model_dump())
+    result = DecisionResult(action="approve", selected_action="diagnose", reason="Inspect the retained task",
+                            expected_result="Determine the cause of the protected test rejection", evidence_refs=["failure"])
+    fixture_runtime(engine, alias, kind, monkeypatch, response=result.model_dump_json(), case="success")
+    candidates = engine.authoring.candidates
+    spec = make_spec(source, implementation=True).model_copy(update={"allowed_paths": task.allowed_paths})
+
+    def edit(work):
+        (work / "tests").mkdir()
+        (work / "tests/test_1.py").write_text("def test_example():\n    assert True\n")
+
+    ref = sealed(candidates, candidates.create(spec, source.base), edit)
+    candidates.precheck(ref)
+    request = {"task": task.model_dump()}
+
+    async def reject(stage, context, schema, *args, **kwargs):
+        assert stage == "review" and kwargs["access"].purpose == "protection_review"
+        return schema.model_validate(authority_review(context, approved=False).model_dump())
+
+    with monkeypatch.context() as review:
+        review.setattr(engine.agent, "invoke", reject)
+        with pytest.raises(ProtectionRejected) as rejected:
+            await engine.authoring.review_protection(ref, request)
+    saved = {"output_protocol": spec.protocol, "phase": "rejected", "generation": spec.generation,
+             "contracts": spec.contracts, "candidate": ref.model_dump(), "workspace": ref.source,
+             "request": request, "authority_sources": engine.authority.identity(run), "candidate_error": str(rejected.value)}
+    store.checkpoint(run, spec.operation, saved)
+    engine.recovery.submit(run, engine._task_failure(run, task, saved, kind="proposal", step="candidate"))
+    active = store.get(run, "recovery/active")
+    from auto_agents_2.recovery import FailureRecord
+    failure = FailureRecord.model_validate(active["failure"])
+    work = Path(ref.source)
+    operation = "choose/1/0"
+    cycle = engine.recovery_policy.cycle_id(failure, active)
+    old_suffix = digest([cycle, operation])
+    question_key = "recovery-cycle/" + old_suffix
+
+    async def decide():
+        return await engine.recovery_policy.authorize(run, failure, active, work, contract,
+            adjudicate(failure), operation=operation, force_decision=True)
+
+    async def preserve_question(question):
+        raise asyncio.CancelledError
+
+    async def unexpected_question(question):
+        pytest.fail("A supported ordinary decision fell back to user input")
+
+    with launch.controller_lock(store.root):
+        if case != "fresh":
+            engine.question_handler = preserve_question
+            with monkeypatch.context() as legacy:
+                legacy.setattr(task_recovery_decision, "task_source", lambda *args: None)
+                with pytest.raises(asyncio.CancelledError):
+                    await decide()
+            question, = store.decision_questions(run, [question_key])
+            snapshot = store.get(run, "recovery/request-snapshots/" + old_suffix)
+            old_key = "decisions/requests/" + digest(snapshot["request"])
+            old_result = store.get(run, old_key)
+            assert question["answer"] is None and old_result["error"] == "PolicyViolation"
+            store.update(run, status="RUNNING")
+            if case == "answered":
+                store.answer(question["id"], "y", question["artifact_hash"])
+            elif case == "reserved":
+                store.checkpoint(run, f"infra/{old_key}/1/{alias}", {"pending": True})
+                assert task_recovery_decision.upgrade_unlaunched_fallback(store, run, cycle, operation, failure,
+                    snapshot["binding"]["source_hash"], snapshot["binding"]["plan_hash"]) == (operation, ())
+                assert not store.question(question["id"])["superseded"] and store.get(run, old_key) == old_result
+                return
+        engine.question_handler = unexpected_question
+        choice, permit = await decide()
+        assert await decide() == (choice, permit)
+    actor = "human" if case == "answered" else "agent"
+    assert choice.action == "diagnose" and store.get(run, permit)["actor"] == actor
+    assert not store.pending(run)
+    assert store.get(run, spec.operation) == saved and candidates.record(ref)["status"] == "PRECHECKED"
+    decisions = [event for event in store.events(run) if event["kind"] == "agent.started"
+                 and event["data"].get("stage") == "decision"]
+    if case == "answered":
+        assert not decisions and store.question(question["id"])["answer"] == "y"
+    else:
+        event, = decisions
+        assert store.get(run, "invocation/" + event["data"]["operation"])["result"] == result.model_dump()
+    if case == "legacy":
+        assert store.get(run, old_key) == old_result
+        assert store.question(question["id"])["superseded"] and store.question(question["id"])["answer"] is None
+        assert store.get(run, "recovery/permits/" + old_suffix) is None
+
+
 async def test_resume_frozen_task_protection_diagnosis(product, monkeypatch):
     from contextlib import nullcontext
     from authority_review_fixtures import authority_review
