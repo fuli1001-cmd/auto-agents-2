@@ -773,6 +773,11 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             if child_attempt is not None:
                 attempt = child_attempt
         repair_sources = None
+        if (stage, access.purpose) == ("review", "implementation_review"):
+            task = get("develop/task/" + spec["task"]) or {}
+            if task.get("unfinished_recheck"):
+                from .task_rechecks import unfinished_guards
+                rows.update(unfinished_guards(get, ref, task, data))
         if task_repair and (task_action or diagnosis or access.purpose == "protection_review"):
             repair_sources = bind_task_repair(candidates, get, rows, ref, data, diagnosing=diagnosis)
         elif generator_recheck and stage == "review" and access.purpose in {"implementation_review", "protection_review"}:

@@ -48,6 +48,10 @@ def python_module(argv: list[str]) -> str:
     return _python_module_target(argv)[0]
 
 
+NODE_RUNNER_ENTRIES = {"vitest/vitest.mjs": "vitest", "@playwright/test/cli.js": "playwright",
+                       "playwright/cli.js": "playwright"}
+
+
 def _node_runner_target(argv: list[str], cwd: Path) -> tuple[str, int]:
     """Recognize package-owned entry points, never -e code or arbitrary script arguments."""
     if not argv or Path(argv[0]).name not in {"node", "nodejs"}:
@@ -61,8 +65,7 @@ def _node_runner_target(argv: list[str], cwd: Path) -> tuple[str, int]:
         return "", 0
     from .candidate_workspace import execution_path
     target = execution_path(cwd / argv[index]).resolve()
-    entries = {"vitest/vitest.mjs": "vitest", "@playwright/test/cli.js": "playwright", "playwright/cli.js": "playwright"}
-    for entry, runner in entries.items():
+    for entry, runner in NODE_RUNNER_ENTRIES.items():
         if target == execution_path(cwd / "node_modules" / entry).resolve():
             if runner == "playwright" and argv[index + 1:index + 2] != ["test"]:
                 return "", 0
@@ -123,6 +126,52 @@ def _npm_script(argv: list[str], cwd: Path) -> list[str]:
         return []
 
 
+def node_launcher(argv):
+    name = Path(argv[0]).name
+    operation = argv[1:2]
+    return (name == "npx" or name in {"npm", "pnpm", "yarn"} and operation == ["exec"]
+            or name == "npm" and operation == ["x"] or name in {"pnpm", "yarn"} and operation == ["dlx"])
+
+
+def _local_runner_words(argv):
+    """Support only literal, local-only invocations of registered runners."""
+    name = Path(argv[0]).name
+    tail = []
+    if name == "npx" and argv[1:2] == ["--no-install"]:
+        tail = argv[2:]
+        if tail[:1] == ["--"]:
+            tail = tail[1:]
+    elif name == "npm" and argv[1:4] == ["exec", "--no", "--"]:
+        tail = argv[4:]
+    if tail[:1] == ["vitest"] or tail[:2] == ["playwright", "test"]:
+        return tail
+    return []
+
+
+def resolve_node_launcher(argv, cwd):
+    """Resolve an admitted launcher directly to the installed runner, without invoking npm."""
+    if not node_launcher(argv):
+        return list(argv)
+    words = _local_runner_words(argv)
+    if not words:
+        raise VerificationPreparationError(
+            "Unsupported Node test launcher; use a local-only launcher or a direct Playwright/Vitest command")
+    from .candidate_workspace import execution_path
+
+    name = words[0]
+    modules = execution_path(cwd / "node_modules")
+    binary = execution_path(cwd / "node_modules" / ".bin" / name)
+    try:
+        target = binary.resolve(strict=True)
+        entries = {modules / entry for entry, runner in NODE_RUNNER_ENTRIES.items() if runner == name}
+        if modules.absolute() != modules.resolve() or target not in entries or not target.is_file():
+            raise ValueError
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise VerificationPreparationError(
+            "The local test launcher does not resolve to its installed Playwright/Vitest entry point") from exc
+    return [str(binary), *words[1:]]
+
+
 def test_runner(argv: list[str], cwd: Path) -> str:
     name = Path(argv[0]).name
     if name in {"pytest", "py.test"} or python_module(argv) == "pytest":
@@ -131,6 +180,9 @@ def test_runner(argv: list[str], cwd: Path) -> str:
         return "vitest"
     if name == "playwright" and argv[1:2] == ["test"]:
         return "playwright"
+    if node_launcher(argv):
+        words = _local_runner_words(argv)
+        return words[0] if words else ""
     node_runner, _ = _node_runner_target(argv, cwd)
     if node_runner:
         return node_runner
@@ -240,6 +292,10 @@ def _playwright_options(args, script, report):
 def report_command(argv: list[str], runner: str, report: Path, *, cwd: Path | None = None) -> tuple[list[str], dict[str, str]]:
     if not runner:
         return list(argv), {}
+    if node_launcher(argv):
+        if cwd is None:
+            raise VerificationPreparationError("Local test launcher requires its project directory")
+        argv = resolve_node_launcher(argv, cwd)
     result = list(argv)
     script = []
     if Path(argv[0]).name == "npm":

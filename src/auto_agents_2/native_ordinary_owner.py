@@ -150,7 +150,8 @@ def bind_task_repair(candidates, get, rows, ref, data, *, diagnosing=False):
         raise StateConflict("Task repair ancestry or archived failure changed")
     candidates.verify_seal(parent, parent.seal)
 
-    permit_key = task.get("recovery_permit")
+    rechecking = bool(task.get("unfinished_recheck"))
+    permit_key = spec["permits"][0] if rechecking and len(spec["permits"]) == 1 else task.get("recovery_permit")
     if not permit_key or spec["permits"] != [permit_key] or not permit_key.startswith("recovery/permits/"):
         raise StateConflict("Task repair lost its original permit")
     permit = get(permit_key) or {}
@@ -159,7 +160,7 @@ def bind_task_repair(candidates, get, rows, ref, data, *, diagnosing=False):
     action = permit.get("action") or {}
     outcome = permit.get("outcome") or {}
     results = outcome.get("tasks", {})
-    if diagnosing:
+    if diagnosing or rechecking:
         current_outcome = results.get(task_id, {}).get("status") == "failed"
     else:
         current_outcome = permit.get("phase") == "started" and task_id not in results

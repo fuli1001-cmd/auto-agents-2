@@ -8,8 +8,63 @@ from test_candidate_task import fixture
 from auto_agents_2.candidate_workspace import CandidateRef, source_identity_scope
 from auto_agents_2.decisions import DecisionResult
 from auto_agents_2.faults import StateConflict
-from auto_agents_2.recovery import RecoveryDecision
+from auto_agents_2.recovery import RecoveryDecision, RecoveryNeeded
 from auto_agents_2.review_evidence import ReviewEvidence
+
+
+@pytest.mark.parametrize("fault", [None, "source", "after_commit"])
+async def test_unaccepted_recheck_finishes_the_first_acceptance(tmp_path, monkeypatch, fault):
+    engine, run, base, task, plan, agent, prepared = fixture(tmp_path, monkeypatch)
+    store, key = engine.store, "develop/task/" + task.id
+    context = {"specification": {}}
+    check = engine.verifier._check
+    calls = []
+
+    async def observe(*args, **kwargs):
+        result = await check(*args, **kwargs)
+        calls.append(result)
+        if len(calls) == 1:
+            return result.model_copy(update={"exit_code": 1, "failure_reasons": ["test_report_missing"],
+                "report_status": "missing", "tests": 0, "test_ids": [], "passed_test_ids": [], "report": {}})
+        return result
+
+    monkeypatch.setattr(engine.verifier, "_check", observe)
+    with pytest.raises(RecoveryNeeded) as failure:
+        await engine._task(run, task, base, plan, context)
+    original = store.get(run, key)
+    ref = CandidateRef.model_validate(original["candidate"])
+    assert not engine.authoring.candidates.record(ref).get("acceptance")
+    engine.recovery.submit(run, failure.value.failure)
+    await engine.recovery.resume(run)
+    dispatched = store.get(run, key)
+    permit = dispatched["recovery_permit"]
+    assert dispatched["phase"] == "reverify"
+    if fault == "source":
+        (Path(ref.source) / "part.py").write_text("preserve changed source")
+        with pytest.raises(StateConflict):
+            await engine._task(run, task, base, plan, context)
+        assert len(calls) == 1 and store.get(run, key) == dispatched
+        return
+    if fault == "after_commit":
+        def interrupt(*args, **kwargs):
+            assert engine.authoring.candidates.record(ref)["status"] == "COMMITTED"
+            raise asyncio.CancelledError
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(ReviewEvidence, "complete", interrupt)
+            with pytest.raises(asyncio.CancelledError):
+                await engine._task(run, task, base, plan, context)
+        assert not store.get(run, key).get("commit")
+    commit = await engine._task(run, task, base, plan, context)
+    completed = store.get(run, key)
+    assert completed["commit"] == commit and completed["candidate"] == ref.model_dump()
+    assert completed["checks"][0]["tests"] == 1 and completed["review"]["approved"]
+    assert store.get(run, permit)["outcome"]["tasks"][task.id]["status"] == "verified"
+    assert sum(call[0] == "implement" for call in agent.calls) == 1 and prepared == [ref.source]
+    history = store.get(run, completed["unfinished_recheck"]["dispatch"])
+    assert history["previous_tasks"][key]["checks"] == original["checks"]
+    assert await engine._task(run, task, base, plan, context) == commit
+    assert len(calls) == 2 and not store.pending(run)
 
 
 @pytest.mark.parametrize("fault", [None, "after_review", "publication_authority", "completed_permit", "source",

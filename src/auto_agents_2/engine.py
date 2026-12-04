@@ -4857,6 +4857,9 @@ class WorkflowEngine:
             elif saved.get("phase") == "reverify" and saved["base"] == base:
                 from .task_rechecks import prepare_recheck
                 saved = prepare_recheck(self, rid, task, saved, base)
+            if saved.get("unfinished_recheck") and saved.get("phase") != "rejected" and not saved.get("commit"):
+                from .task_rechecks import require_unfinished
+                require_unfinished(self, rid, task, saved, base)
             if saved["base"] != base and scope_refusal is None:
                 from .task_baselines import prepare_candidate_recheck, prepare_candidate_repair
                 if saved.get("phase") == "sealed" and not saved.get("recovery_permit"):
@@ -5214,6 +5217,9 @@ class WorkflowEngine:
                     if saved.get("plan_recheck"):
                         from .plan_task_recheck import require
                         require(self, rid, task, base, plan, saved)
+                    if saved.get("unfinished_recheck"):
+                        from .task_rechecks import require_unfinished
+                        require_unfinished(self, rid, task, saved, base)
                     if saved.get("pending_baseline"):
                         from .task_pending_baseline import require_current
                         require_current(self, rid, saved)
@@ -5234,6 +5240,12 @@ class WorkflowEngine:
             cycle_key = "recovery/cycles/" + guards[saved["recovery_permit"]]["cycle_id"]
             cycle_snapshot = (cycle_key, self.store.get(rid, cycle_key))
             guards[cycle_key] = cycle_snapshot[1]
+        if saved.get("unfinished_recheck"):
+            from .task_rechecks import require_unfinished
+            guards, sources = require_unfinished(self, rid, task, saved, base)
+            cycle_key = "recovery/cycles/" + guards[saved["recovery_permit"]]["cycle_id"]
+            cycle_snapshot = (cycle_key, self.store.get(rid, cycle_key))
+            guards[cycle_key] = cycle_snapshot[1]
         saved.update(commit=commit, phase="accepted", candidate=ref.model_dump(), workspace=ref.source)
         if saved.get('legacy_report_author'):
             from .legacy_report_author import complete_success
@@ -5247,7 +5259,8 @@ class WorkflowEngine:
         ReviewEvidence(self.store).complete(rid, consumer_key(task), saved.get("checks", []), updates=updates,
             guards=guards, authority_sources=sources, origin_state=origin_guard,
             **({"publication": terminal_publication} if terminal_publication is not None else {}),
-            source_candidate=ref.model_dump() if saved.get("candidate_recheck") or saved.get("plan_recheck") else None)
+            source_candidate=ref.model_dump() if any(saved.get(name) for name in
+                ("candidate_recheck", "plan_recheck", "unfinished_recheck")) else None)
         self._task_progress(rid, task, saved, checked=True, approved=True)
         return commit
 

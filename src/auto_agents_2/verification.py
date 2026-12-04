@@ -31,7 +31,7 @@ from .safe_files import read_regular
 from .sandbox import SandboxRunner
 from .state_codec import checkpoint_query_db
 from .store import Store
-from .test_reports import is_python, read_junit, report_command, test_runner
+from .test_reports import is_python, read_junit, report_command, resolve_node_launcher, test_runner
 from .util import SECRET, contained, digest, scrub_text
 from .workspace import tree_hash
 
@@ -242,6 +242,8 @@ class VerificationService:
         failed_outputs, unsafe_source = set(), False
         try:
             for command in commands:
+                self._report_launcher(command, workspace)
+            for command in commands:
                 blocked = unsafe_source or any(
                     overlaps(workspace, declared, output)
                     for declared in command.inputs for output in failed_outputs)
@@ -291,6 +293,21 @@ class VerificationService:
         else:
             store.checkpoint(rid, key, batch)
 
+    @staticmethod
+    def _report_launcher(command, workspace):
+        cwd = workspace if command.cwd == "." else contained(workspace, command.cwd)
+        try:
+            runner = test_runner(command.argv, cwd)
+            if command.expected_tests and not runner:
+                raise VerificationPreparationError(
+                    "Cannot collect the declared test count for this command; use a supported test runner and launcher")
+            return resolve_node_launcher(command.argv, cwd), runner
+        except VerificationPreparationError as error:
+            attempt = _candidate_verification_attempt.get()
+            if attempt is not None and not attempt["spawn_attempted"]:
+                attempt["error"] = error
+            raise
+
     async def _check(self, command, workspace, environment, baseline, scratch, activity=None, log_root=None):
         from .candidate_workspace import current_execution, execution_path
         from .collection import capture_policy, run_collection
@@ -298,7 +315,8 @@ class VerificationService:
         policy_hash = digest(["attachment-capture-v1", policy])
         inputs_before = input_identity(workspace, command)
         cwd = workspace if command.cwd == "." else contained(workspace, command.cwd)
-        executable = Path(command.argv[0]).name
+        argv, runner = self._report_launcher(command, workspace)
+        executable = Path(argv[0]).name
         if executable in {"sh", "bash", "zsh", "sudo", "conda", "pip", "pip3", "curl", "wget"}:
             raise PolicyViolation("Verification requires a direct test/build executable")
         if executable in {"npm", "pnpm", "yarn"} and len(command.argv) > 1 and command.argv[1] in {"install", "add", "update", "remove", "ci", "exec"}:
@@ -307,7 +325,6 @@ class VerificationService:
         runtime_config = runtime_configuration(workspace, command, environment)
         for declared in command.inputs:
             contained(workspace, declared)
-        argv = list(command.argv)
         if environment:
             if executable in {"pytest", "py.test"}:
                 argv = [str(environment.prefix / "bin/python"), "-m", "pytest", *argv[1:]]
@@ -333,11 +350,7 @@ class VerificationService:
                 argv[0] = resolved
             if not Path(argv[0]).is_file():
                 raise PolicyViolation("Verification interpreter is missing from the selected environment")
-        runner = test_runner(command.argv, cwd)
         try:
-            if executable == "npm" and command.expected_tests and not runner:
-                raise VerificationPreparationError(
-                    "Unsupported npm test script for report collection; use a simple Vitest/Playwright script or direct runner command")
             report_file = scratch / "junit.xml"
             argv, report_env = report_command(argv, runner, report_file, cwd=cwd)
         except VerificationPreparationError as error:
@@ -473,8 +486,6 @@ class VerificationService:
                     self.resources.store.checkpoint(run["id"], "evidence/capture/" + scratch.name, capture)
         if runner and report_status != "valid":
             reasons.append("test_report_" + report_status)
-        if not runner and command.expected_tests:
-            reasons.append("unsupported_test_runner")
         if tests < max(command.expected_tests, int(bool(runner))):
             reasons.append("insufficient_test_cases")
         if timed_out:

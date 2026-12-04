@@ -2,9 +2,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from test_candidate_workspace import candidate, sealed  # noqa: F401
 from test_runtime import configured
 
 from auto_agents_2.environment import Environment
+from auto_agents_2.errors import VerificationPreparationError
 from auto_agents_2.evidence import CHECKER_VERSION, reusable
 from auto_agents_2.models import Command
 from auto_agents_2.sandbox import SandboxRunner
@@ -110,13 +112,92 @@ async def test_raw_process_status_is_preserved_when_evidence_gate_rejects(tmp_pa
         assert service.artifacts.read(result.report) == report
 
 
-async def test_unsupported_test_wrapper_reports_the_collection_gap(tmp_path):
+async def test_unsupported_test_wrapper_stops_the_batch_before_any_process(tmp_path):
     _, store = configured(tmp_path)
     service = VerificationService(store.root, SandboxRunner(store.root))
-    result = (await service.run([Command(argv=[sys.executable, "-c", "print('171 passed')"],
-                                        expected_tests=1)], tmp_path))[0]
-    assert result.process_exit_code == 0 and result.tests == 0 and result.exit_code == 1
-    assert "unsupported_test_runner" in result.failure_reasons
+    marker = tmp_path / "ran"
+    first = Command(argv=[sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"])
+    counted = Command(argv=[sys.executable, "-c", "print('171 passed')"], expected_tests=1)
+    with pytest.raises(VerificationPreparationError, match="declared test count"):
+        await service.run([first, counted], tmp_path)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("launcher", [["npx", "--no-install"], ["npx", "--no-install", "--"], ["npm", "exec", "--no", "--"]])
+@pytest.mark.parametrize("runner,subcommand,entry", [
+    ("playwright", "test", "playwright/cli.js"), ("vitest", "run", "vitest/vitest.mjs"),
+])
+async def test_local_launcher_runs_only_the_instrumented_installed_runner(tmp_path, launcher, runner, subcommand, entry):
+    _, store = configured(tmp_path)
+    modules = tmp_path / "node_modules"
+    binary = modules / ".bin" / runner
+    binary.parent.mkdir(parents=True)
+    target = modules / entry
+    target.parent.mkdir()
+    target.write_text(f"#!{sys.executable}\nimport os, pathlib, sys\n"
+        "assert sys.argv[1] in {'test', 'run'} and sys.argv[-2:] == ['--', 'one-case']\n"
+        "if sys.argv[1] == 'test':\n"
+        "    output = pathlib.Path(next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--output=')))\n"
+        "    assert output.name == 'playwright-results' and not output.is_relative_to(pathlib.Path.cwd() / 'playwright-results')\n"
+        "    report = os.environ['PLAYWRIGHT_JUNIT_OUTPUT_FILE']\n"
+        "else:\n"
+        "    report = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--outputFile.junit='))\n"
+        "pathlib.Path(report).write_text(\"<testsuite><testcase name='observed'/></testsuite>\")\n")
+    target.chmod(0o755)
+    binary.symlink_to(target)
+    command = Command(argv=[*launcher, runner, subcommand, "--", "one-case"], expected_tests=1)
+    service = VerificationService(store.root, SandboxRunner(store.root))
+    result, = await service.run([command], tmp_path, Environment(Path(sys.prefix), "runtime"))
+    assert result.argv == command.argv and result.effective_argv[0] == str(binary)
+    assert result.test_runner == runner and result.tests == 1 and passed([result])
+
+
+@pytest.mark.parametrize("launcher", [["npx"], ["npx", "--yes"], ["npm", "exec", "--"], ["pnpm", "exec"]])
+async def test_unqualified_package_launcher_cannot_spawn(tmp_path, launcher):
+    _, store = configured(tmp_path)
+    service = VerificationService(store.root, SandboxRunner(store.root))
+    with pytest.raises(VerificationPreparationError, match="Unsupported Node test launcher"):
+        await service.run([Command(argv=[*launcher, "playwright", "test"])], tmp_path)
+
+
+async def test_local_launcher_refuses_a_binary_outside_its_installed_package(tmp_path):
+    _, store = configured(tmp_path)
+    binary = tmp_path / "node_modules/.bin/playwright"
+    binary.parent.mkdir(parents=True)
+    binary.symlink_to(sys.executable)
+    service = VerificationService(store.root, SandboxRunner(store.root))
+    with pytest.raises(VerificationPreparationError, match="installed Playwright/Vitest entry point"):
+        await service.run([Command(argv=["npx", "--no-install", "playwright", "test"], expected_tests=1)], tmp_path)
+
+
+async def test_local_playwright_launcher_runs_through_the_candidate_mount(candidate):
+    from test_candidate_runtime import protect
+
+    candidates, ref, _ = candidate
+    ref = sealed(candidates, ref, lambda work: None)
+    await protect(candidates, ref)
+    mounts = candidates.prepare_runtime(ref, [{"path": "node_modules", "role": "dependency"}])
+    modules = Path(mounts[0]["backing"])
+    target = modules / "playwright/cli.js"
+    target.parent.mkdir()
+    executable = modules / ".bin/playwright"
+    executable.parent.mkdir()
+    executable.symlink_to("../playwright/cli.js")
+    target.write_text(f"#!{sys.executable}\nimport os,pathlib,sys\n"
+        "assert pathlib.Path('node_modules/playwright/cli.js').is_file()\n"
+        "out = pathlib.Path(next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--output=')))\n"
+        "out.mkdir()\n(out/'observation.json').write_text('{}')\n"
+        "pathlib.Path(os.environ['PLAYWRIGHT_JUNIT_OUTPUT_FILE']).write_text("
+        "\"<testsuite><testcase name='observed'/></testsuite>\")\n")
+    target.chmod(0o755)
+    command = Command(argv=["npx", "--no-install", "playwright", "test"], expected_tests=1)
+    environment = Environment(Path(sys.prefix), "runtime")
+    binding = candidates.execution_binding(ref, [command], environment=environment.execution_binding())
+    service = VerificationService(candidates.store.root, SandboxRunner(candidates.store.root), candidates.resources)
+    result, = await service.run_candidate(binding, environment)
+    assert result.tests == 1 and passed([result]) and result.effective_argv[0] == str(executable)
+    assert [row["path"] for row in result.attachments] == ["observation.json"]
+    assert not (Path(ref.source) / "playwright-results").exists()
 
 
 @pytest.mark.asyncio

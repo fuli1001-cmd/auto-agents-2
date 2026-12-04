@@ -120,6 +120,11 @@ def _assess_observation(command, result, workspace, environment, artifacts, inva
     for previous, current, reason, code in identities:
         if previous != current():
             return EvidenceAssessment(False, False, reason, code)
+    from .test_reports import node_launcher, test_runner
+    if node_launcher(command.argv):
+        cwd = workspace if command.cwd == "." else contained(workspace, command.cwd)
+        if not result.test_runner or result.test_runner != test_runner(command.argv, cwd):
+            return EvidenceAssessment(False, False, "local launcher report binding unavailable", "execution_incomplete")
     if result.process_exit_code is None or result.timed_out or invalid.intersection(result.failure_reasons):
         code = ("source_changed" if "source_changed" in result.failure_reasons else
                 "execution_timeout" if result.timed_out else
