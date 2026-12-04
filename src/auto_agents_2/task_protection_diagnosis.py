@@ -77,7 +77,8 @@ def owner(candidates, get, rows, context, schema, operation, access, data):
     active = get("recovery/active") or {}
     failure = active.get("failure") or {}
     if (schema is not Diagnosis or access.mode != "read_only" or access.input_seal != ref.seal
-            or (spec["stage"], spec["purpose"], spec["operation"]) != ("implement", "implementation", task_key)
+            or spec["stage"] != "implement" or spec["purpose"] not in {"implementation", "task_repair"}
+            or spec["operation"] != task_key
             or task.get("phase") != "rejected" or task.get("output_protocol") != PROTOCOL
             or task.get("candidate") != ref.model_dump() or task.get("workspace") != ref.source
             or task.get("generation") != spec["generation"] or task.get("contracts") != spec["contracts"]

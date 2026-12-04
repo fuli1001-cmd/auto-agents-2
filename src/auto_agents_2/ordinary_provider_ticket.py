@@ -16,7 +16,8 @@ from .authoring import AUTHOR_SCHEMAS
 from .candidate_workspace import CandidateWorkspace
 from .errors import ControllerContractError, PolicyViolation
 from .models import EvidencePlanReview, ReviewResult, strict_schema
-from .native_ordinary_owner import ordinary_owner
+from .faults import StateConflict
+from .native_ordinary_owner import bind_task_repair, ordinary_owner
 from .provider_permissions import invocation_role
 from .prototype_review import PrototypeReview, context_basis_current
 from .review_authority import source_identity
@@ -40,7 +41,7 @@ _STAGE_REVIEWS = {
     ("review", "design_review"): ("design", "design", "metadata", ReviewResult),
     ("review", "plan_review"): ("plan", "plan", "metadata", EvidencePlanReview),
 }
-_TASK_ACTIONS = {("implement", "implementation"), ("review", "implementation_review")}
+_TASK_ACTIONS = {("implement", "implementation"), ("implement", "task_repair"), ("review", "implementation_review")}
 _RESEARCH_RECOVERY = ("provider_research", "research_recovery")
 
 
@@ -531,7 +532,7 @@ def _protection_owner(router, stage, context, schema, workspace, run, operation,
     expected_operation = "candidate-protection/" + ref.id + "/" + ref.seal["hash"]
     source_action = data["spec"]["stage"], data["spec"]["purpose"]
     if (source_action not in {(name, producer[0]) for name, producer in _STAGE_WRITERS.items()}
-            and source_action not in {("implement", "implementation"), _RESEARCH_RECOVERY}):
+            and source_action not in {("implement", "implementation"), ("implement", "task_repair"), _RESEARCH_RECOVERY}):
         raise PolicyViolation("Ordinary protection review cannot borrow an unsupported source action")
     if (source is None or access.mode != "read_only" or stage != "review"
             or (source.state, source.run, source.operation, source.candidate, source.seal_hash)
@@ -677,9 +678,10 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
     candidate_key = candidates._key(ref.id)
     rows = {candidate_key: data, "skills/policy": policy_ref}
     task_action = (stage, access.purpose) in _TASK_ACTIONS
+    task_repair = (data["spec"]["stage"], data["spec"]["purpose"]) == ("implement", "task_repair")
     if task_action:
         owner = ordinary_owner(router, stage, context, schema, workspace, run, operation, fresh, access,
-                               policy_ref, rows=rows)
+                               policy_ref, rows=rows, task_repair=task_repair)
         if (not owner or owner["provider"] != selected["provider"] or owner["kind"] != selected["kind"]
                 or owner["level"] != selected["level"]):
             raise PolicyViolation("Ordinary provider request lost its implementation task owner")
@@ -722,8 +724,9 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             from .design_rejection import decision_owner
 
             recovery = decision_owner(router, db, get, rows, context, schema, workspace, run, operation, access)
-        if (recovery is None and (stage, access.purpose) == ("recovery_diagnosis", "diagnosis")
-                and (spec["stage"], spec["purpose"]) == ("implement", "implementation")):
+        diagnosis = (stage, access.purpose) == ("recovery_diagnosis", "diagnosis")
+        if (recovery is None and diagnosis
+                and (spec["stage"], spec["purpose"]) in {("implement", "implementation"), ("implement", "task_repair")}):
             from .task_protection_diagnosis import owner as task_diagnosis_owner
 
             recovery = task_diagnosis_owner(candidates, get, rows, context, schema, operation, access, data)
@@ -761,7 +764,10 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
                 access, data, research_answers=store._submitted_answers(db, run) if research_author else None)
             if child_attempt is not None:
                 attempt = child_attempt
-        if data.get("parent"):
+        repair_sources = None
+        if task_repair and (task_action or diagnosis or access.purpose == "protection_review"):
+            repair_sources = bind_task_repair(candidates, get, rows, ref, data, diagnosing=diagnosis)
+        elif data.get("parent"):
             ordinary_clarification = (stage, access.purpose) in {
                 ("clarify", "specification"), ("coverage_review", "coverage_review"),
             }
@@ -784,8 +790,11 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         if not task_action:
             role = invocation_role(stage, access, candidates, run=run, operation=operation, attempt=attempt)
         review_sources = ()
-        if role == "read_only":
+        if role == "read_only" or repair_sources is not None:
             review_sources = _review_sources(store, db, run, get)
+            if repair_sources is not None and repair_sources != dict(review_sources):
+                raise StateConflict("Task repair authority inputs changed before dispatch")
+        if role == "read_only":
             source_inputs = (recovery_sources if recovery is not None else
                              rows[producer].get("authority_sources") if access.purpose in {"prototype_review", "visual_comparison"}
                              else context["controller_review_basis"]["source_identity"])

@@ -999,9 +999,12 @@ async def test_resume_frozen_task_protection_diagnosis(product, monkeypatch):
 
     from auto_agents_2 import recovery_controller
     from auto_agents_2.authoring import ProtectionRejected
-    from auto_agents_2.candidate_workspace import WorkspaceAccess
+    from auto_agents_2.candidate_workspace import CandidateRef, WorkspaceAccess, source_identity_scope
     from auto_agents_2.errors import ControllerContractError, PostCommitError
+    from auto_agents_2.models import ImplementationMetadata, ReviewResult
     from auto_agents_2.recovery import Diagnosis
+    from auto_agents_2.review_evidence import consumer_key
+    from auto_agents_2.workspace import tree_hash
 
     engine, source, alias, kind, _ = product
     store, run = engine.store, source.run
@@ -1013,6 +1016,10 @@ async def test_resume_frozen_task_protection_diagnosis(product, monkeypatch):
                           reason="Correct the rejected test")
     fixture_runtime(engine, alias, kind, monkeypatch, response=diagnosis.model_dump_json(), case="success")
     spec = make_spec(source, implementation=True)
+    original_round = store.get(run, "rounds/T1")["round"]
+    spec = spec.model_copy(update={"allowed_paths": task.allowed_paths, "generation": original_round, "contracts": {
+        **spec.contracts, "task": digest(task.model_dump()), "plan": digest(contract.model_dump()),
+        "authority": digest(engine.authority.identity(run))}})
     candidates = engine.authoring.candidates
 
     def edit(work):
@@ -1031,7 +1038,7 @@ async def test_resume_frozen_task_protection_diagnosis(product, monkeypatch):
         review.setattr(engine.agent, "invoke", reject)
         with pytest.raises(ProtectionRejected) as rejected:
             await engine.authoring.review_protection(ref, request)
-    saved = {"output_protocol": spec.protocol, "phase": "rejected", "generation": spec.generation,
+    saved = {"output_protocol": spec.protocol, "phase": "rejected", "generation": spec.generation, "base": source.base,
              "contracts": spec.contracts, "candidate": ref.model_dump(), "workspace": ref.source,
              "request": request, "authority_sources": engine.authority.identity(run), "candidate_error": str(rejected.value)}
     store.checkpoint(run, spec.operation, saved)
@@ -1087,6 +1094,82 @@ async def test_resume_frozen_task_protection_diagnosis(product, monkeypatch):
     assert store.get(run, permit_key)["outcome"]["status"] == "validated"
     assert store.get(run, "recovery/budgets/diagnosis/" + task.id)["round"] == 1
     assert candidates.record(ref)["status"] == "PRECHECKED"
+
+    repair_round = original_round + 1
+    operation = spec.operation + "/workspace/" + str(repair_round)
+    writer_key = "authoring/" + digest([spec.operation, repair_round])
+    normal_invoke = engine.agent.invoke
+    context = {"specification": store.get(run, "clarify")}
+
+    async def missing_repair_writer(stage, *args, **kwargs):
+        assert stage == "implement" and kwargs["access"].purpose == "task_repair"
+        raise ControllerContractError("writer_registration")
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(engine.agent, "invoke", missing_repair_writer)
+        with pytest.raises(ControllerContractError, match="作者派发入口"):
+            await engine._candidate_task(run, task, source.base, contract, context)
+    writer = store.get(run, writer_key)
+    assert writer["status"] == "dispatched" and store.get(run, "invocation/" + operation) is None
+    successor = CandidateRef.model_validate(writer["candidate"])
+    repair_key = store.get(run, spec.operation)["recovery_permit"]
+    permit = store.get(run, repair_key)
+    repair = ImplementationMetadata(summary="Repaired protected test")
+    program = Path(engine.sandbox.binary)
+    script = program.read_text().replace(repr(diagnosis.model_dump_json()), repr(repair.model_dump_json()))
+    replacement = "def test_example():\n    assert 1 + 1 == 2\n"
+    repaired_file = Path(successor.source) / "tests/test_1.py"
+    program.write_text(script.replace("result = json.loads(response)",
+        f"pathlib.Path({str(repaired_file)!r}).write_text({replacement!r})\nresult = json.loads(response)"))
+
+    class ReachedEnvironment(Exception):
+        pass
+
+    async def stop_at_environment(*args, **kwargs):
+        raise ReachedEnvironment
+
+    async def invoke_repair(stage, wire, schema, work, rid, op, fresh, *, access):
+        ticket = engine.agent.ordinary_ticket(stage, wire, schema, work, rid, op, fresh, access)
+        assert access.candidate.id == successor.id
+        if stage == "review":
+            assert (ticket.purpose, ticket.role) == ("protection_review", "read_only")
+            return schema.model_validate(authority_review(wire).model_dump())
+        assert (ticket.purpose, ticket.role) == ("task_repair", "author")
+        return await normal_invoke(stage, wire, schema, work, rid, op, fresh, access=access)
+
+    monkeypatch.setattr(engine.agent, "invoke", invoke_repair)
+    monkeypatch.setattr(engine, "_candidate_environment", stop_at_environment)
+    with launch.controller_lock(store.root):
+        store.checkpoint(run, repair_key, {**permit, "task_scopes": {task.id: ["unrelated.py"]}})
+        with pytest.raises(StateConflict, match="repair permit"):
+            await engine._candidate_task(run, task, source.base, contract, context)
+        assert store.get(run, writer_key) == writer and store.get(run, "invocation/" + operation) is None
+        store.checkpoint(run, repair_key, permit)
+        with pytest.raises(ReachedEnvironment):
+            await engine._candidate_task(run, task, source.base, contract, context)
+    assert store.get(run, "invocation/" + operation)["result"] == repair.model_dump()
+    assert store.get(run, "rounds/T1")["round"] == repair_round
+    assert test_file.read_bytes() == original and repaired_file.read_text() == replacement
+    task_record = store.get(run, spec.operation)
+    repaired = CandidateRef.model_validate(task_record["candidate"])
+    data = candidates.record(repaired)
+    assert data["status"] == "EXECUTION_AUTHORIZED"
+
+    # Check the later dispatch independently of fixture environment execution.
+    work = Path(repaired.source)
+    access = WorkspaceAccess(mode="read_only", purpose="implementation_review", candidate=repaired, input_seal=repaired.seal)
+    with source_identity_scope(repaired, data["spec"]["sensitive_paths"], data["placeholders"]):
+        checks, source_hash = [{"exit_code": 0}], tree_hash(work)
+        task_record.update(phase="tested", checks=checks, source_hash=source_hash)
+        store.checkpoints(run, {spec.operation: task_record,
+            consumer_key(task): {"phase": "pending", "checks": checks, "observation": digest(checks)}})
+        op = spec.operation + "/candidate-review/" + digest([repaired.seal, task_record["observation_id"], repair_key])
+        raw = {**task_record["request"], "review_kind": "implementation", "implementation": task_record["implementation"],
+               "candidate_seal": repaired.seal, "checks": checks, "source_hash": source_hash,
+               "verification_observation": {"checks_hash": digest(checks), "source_hash": source_hash}}
+        wire, schema = engine._prepare_invocation_context("review", raw, ReviewResult, work, run, op, access)
+        ticket = engine.agent.ordinary_ticket("review", wire, schema, work, run, op, True, access)
+        assert (ticket.role, ticket.purpose) == ("read_only", "implementation_review")
 
 
 @pytest.mark.parametrize("valid_authority", [True, False])

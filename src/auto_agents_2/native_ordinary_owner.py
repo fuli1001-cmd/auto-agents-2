@@ -3,19 +3,24 @@
 from pathlib import Path
 from types import SimpleNamespace
 
-from .candidate_workspace import CandidateWorkspace
+from .candidate_workspace import CandidateRef, CandidateWorkspace, SourceSeal
 from .errors import PolicyViolation
+from .faults import StateConflict
 from .models import ImplementationMetadata, ReviewResult, strict_schema
 from .provider_permissions import invocation_role
+from .recovery_identity import binding_matches_failure
 from .review_evidence import consumer_key
 from .util import digest
+from .workspace import tree_hash
 
 
-def ordinary_owner(router, stage, context, schema, workspace, run, operation, fresh, access, policy_ref, *, rows=None):
+def ordinary_owner(router, stage, context, schema, workspace, run, operation, fresh, access, policy_ref, *, rows=None,
+                   task_repair=False):
     """Bind existing task, writer or independent review; issue no authority."""
     if access is None or access.candidate is None:
         return None
-    role = {('implement', 'implementation'): 'author',
+    purpose = 'task_repair' if task_repair else 'implementation'
+    role = {('implement', purpose): 'author',
             ('review', 'implementation_review'): 'read_only'}.get((stage, access.purpose))
     if role is None:
         return None
@@ -34,9 +39,9 @@ def ordinary_owner(router, stage, context, schema, workspace, run, operation, fr
     candidates = CandidateWorkspace(store, None)
     data = candidates.record(ref)
     spec = data['spec']
-    if (spec['stage'] != 'implement' or spec['purpose'] != 'implementation'
+    if ((spec['stage'], spec['purpose']) != ('implement', purpose)
             or spec['run'] != run or data.get('skill_policy_ref') != policy_ref
-            or data.get('parent') or data.get('initialization') or data.get('inspection_owner')):
+            or bool(data.get('parent')) != task_repair or data.get('initialization') or data.get('inspection_owner')):
         raise PolicyViolation('Ordinary native owner cannot borrow a special candidate purpose')
     task = context.get('task', {})
     task_key = 'develop/task/' + spec['task']
@@ -114,3 +119,57 @@ def ordinary_owner(router, stage, context, schema, workspace, run, operation, fr
                 'policy': policy_ref, 'access': digest(access.model_dump()), 'source_seal': access.input_seal,
                 'request': digest([context, strict_schema(schema)]), 'candidate': digest(data),
                 'task': digest(saved), 'state': digest(state), 'producer': key, 'producer_hash': digest(record)}
+
+
+def bind_task_repair(candidates, get, rows, ref, data, *, diagnosing=False):
+    """Only a same-baseline successor with its own controller-issued repair permit."""
+    spec = data["spec"]
+    task_id = spec["task"]
+    task_key = "develop/task/" + task_id
+    task = get(task_key) or {}
+    previous = task.get("previous_evidence") or {}
+    parent_data = data.get("parent")
+    if (not parent_data or parent_data != task.get("parent_candidate") or parent_data != previous.get("candidate")
+            or task.get("generation") != spec["generation"] or task.get("contracts") != spec["contracts"]
+            or spec["operation"] != task_key or task.get("output_protocol") != spec["protocol"]
+            or task.get("base") != data.get("baseline_commit") or previous.get("base") != task.get("base")
+            or previous.get("phase") != "rejected" or previous.get("scope_refusal")
+            or task.get("baseline_initialization") or data.get("initialization")):
+        raise StateConflict("Task repair lost its exact predecessor or normal task owner")
+    parent = CandidateRef.model_validate(parent_data)
+    parent_key = candidates._key(parent.id)
+    predecessor = candidates.record(parent)
+    input_seal = SourceSeal.model_validate(candidates.artifacts.json(data["input_seal"]))
+    history_key = "candidate/task-history/" + task_id + "/" + digest(previous)
+    if (parent.run != ref.run or get(parent_key) != predecessor or get(history_key) != previous
+            or predecessor["baseline_commit"] != task["base"] or predecessor["spec"]["task"] != task_id
+            or predecessor["spec"]["origin"] != spec["origin"] or input_seal.predecessor != parent.seal):
+        raise StateConflict("Task repair ancestry or archived failure changed")
+    candidates.verify_seal(parent, parent.seal)
+
+    permit_key = task.get("recovery_permit")
+    if not permit_key or spec["permits"] != [permit_key] or not permit_key.startswith("recovery/permits/"):
+        raise StateConflict("Task repair lost its original permit")
+    permit = get(permit_key) or {}
+    binding_key = permit_key.replace("/permits/", "/authorization-inputs/", 1)
+    binding = get(binding_key) or {}
+    action = permit.get("action") or {}
+    outcome = permit.get("outcome") or {}
+    results = outcome.get("tasks", {})
+    if diagnosing:
+        current_outcome = results.get(task_id, {}).get("status") == "failed"
+    else:
+        current_outcome = permit.get("phase") == "started" and task_id not in results
+    failure = (previous.get("feedback") or {}).get("failure") or {}
+    source = tree_hash(Path(parent.source))
+    if (action.get("action") != "repair" or task_id not in action.get("task_ids", [])
+            or task_id not in outcome.get("expected_tasks", []) or not current_outcome
+            or action.get("failure_id") != failure.get("id") or not binding_matches_failure(binding, failure)
+            or permit.get("source_hash") != source or binding.get("source_hash") != source
+            or permit.get("plan_hash") != digest(get("plan")) or binding.get("plan_hash") != permit.get("plan_hash")
+            or permit.get("task_scopes", {}).get(task_id) != spec["allowed_paths"]
+            or permit.get("authority_sources") != task.get("authority_sources")):
+        raise StateConflict("Task repair permit no longer matches its source, plan and task scope")
+    rows.update({task_key: task, parent_key: predecessor, history_key: previous,
+                 permit_key: permit, binding_key: binding})
+    return permit["authority_sources"]
