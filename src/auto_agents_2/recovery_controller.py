@@ -473,11 +473,30 @@ class RecoveryController:
         budget = self.store.get(rid, budget_key,
             self.store.get(rid, "recovery/diagnosis/" + failure.id, {"round": 0}))
 
+        if not active.get("decision") and not active.get("selection"):
+            from .verification_recovery import launcher_path_repair, superseded_diagnosis
+            path_repair = launcher_path_repair(engine, rid, failure, active, work)
+            if path_repair:
+                previous = superseded_diagnosis(engine, rid, active, failure)
+                if previous is not False:
+                    repair = RecoveryDecision(failure_id=failure.id, action="recheck", task_ids=[failure.task_id],
+                        budget_owner=failure.origin_id, evidence_refs=failure.evidence_refs,
+                        reason="使用已核对的候选依赖挂载路径重新执行未完成的 Playwright 检查")
+                    _, permit = await policy.authorize(rid, failure, active, work, plan, repair,
+                        operation="verification-launch-path-recheck", established=True, candidates={"recheck": repair})
+                    outcome = {"status": "superseded_before_dispatch", "verification_launcher": path_repair}
+                    updates = policy.completion_updates(rid, previous, outcome) if previous else {}
+                    active.update(decision=repair.model_dump(), permit=permit, verification_launcher=path_repair)
+                    self.store.checkpoints(rid, {**updates, "recovery/active": active})
+
         def recheck_identity():
-            return digest([failure.origin_id, tree_hash(work), failure.evidence.get("commands"),
+            facts = [failure.origin_id, tree_hash(work), failure.evidence.get("commands"),
                 [{k: c.get(k) for k in ("cwd", "argv", "environment_hash", "input_hash", "runtime_config_hash",
                     "checker_version", "capture_policy_hash")} for c in failure.evidence.get("checks", [])],
-                policy_identity(self.store.root)])
+                policy_identity(self.store.root)]
+            if active.get("verification_launcher"):
+                facts.append(active["verification_launcher"])
+            return digest(facts)
 
         def repeated_recheck():
             previous = self.store.get(rid, "recovery/rechecks/" + recheck_identity())

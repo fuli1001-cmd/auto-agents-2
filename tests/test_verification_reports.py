@@ -184,7 +184,7 @@ async def test_local_playwright_launcher_runs_through_the_candidate_mount(candid
     executable.parent.mkdir()
     executable.symlink_to("../playwright/cli.js")
     target.write_text(f"#!{sys.executable}\nimport os,pathlib,sys\n"
-        "assert pathlib.Path('node_modules/playwright/cli.js').is_file()\n"
+        "assert pathlib.Path(__file__).resolve() == pathlib.Path('node_modules/playwright/cli.js').resolve()\n"
         "out = pathlib.Path(next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--output=')))\n"
         "out.mkdir()\n(out/'observation.json').write_text('{}')\n"
         "pathlib.Path(os.environ['PLAYWRIGHT_JUNIT_OUTPUT_FILE']).write_text("
@@ -195,7 +195,8 @@ async def test_local_playwright_launcher_runs_through_the_candidate_mount(candid
     binding = candidates.execution_binding(ref, [command], environment=environment.execution_binding())
     service = VerificationService(candidates.store.root, SandboxRunner(candidates.store.root), candidates.resources)
     result, = await service.run_candidate(binding, environment)
-    assert result.tests == 1 and passed([result]) and result.effective_argv[0] == str(executable)
+    assert result.tests == 1 and passed([result])
+    assert result.effective_argv[0] == str(Path(ref.source) / "node_modules/.bin/playwright")
     assert [row["path"] for row in result.attachments] == ["observation.json"]
     assert not (Path(ref.source) / "playwright-results").exists()
 

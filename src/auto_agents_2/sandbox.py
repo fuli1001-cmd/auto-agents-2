@@ -338,10 +338,16 @@ class SandboxRunner:
 
     async def spawn(self, argv, cwd, env, writable, readable=None, overlays=None, hidden=None, cache_writes=None,
                     readonly_overlays=None, _incident_launch=None, discover_git=True, network=True):
-        executable = shutil.which(argv[0], path=env.get("PATH", os.defpath))
+        from .candidate_workspace import execution_path
+
+        requested = Path(argv[0])
+        backing = execution_path(requested)
+        executable = shutil.which(str(backing) if backing != requested else argv[0], path=env.get("PATH", os.defpath))
         if not executable:
             raise PolicyViolation(f"Executable unavailable in selected environment: {argv[0]}")
-        argv = [executable, *argv[1:]]
+        # Use the in-sandbox name for a mounted executable. Its host backing
+        # proves availability but gives dependency imports a second identity.
+        argv = [argv[0] if backing != requested and not self.test_unconfined else executable, *argv[1:]]
         env = {**env, "GIT_OPTIONAL_LOCKS": "0"}
         command = await asyncio.to_thread(self.command, argv, cwd, writable, readable, overlays, hidden, cache_writes,
                                           readonly_overlays, discover_git=discover_git,

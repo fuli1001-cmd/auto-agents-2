@@ -7,9 +7,72 @@ from test_candidate_task import fixture
 
 from auto_agents_2.candidate_workspace import CandidateRef, source_identity_scope
 from auto_agents_2.decisions import DecisionResult
+from auto_agents_2.errors import ControllerContractError
 from auto_agents_2.faults import StateConflict
-from auto_agents_2.recovery import RecoveryDecision, RecoveryNeeded
+from auto_agents_2.recovery import Diagnosis, RecoveryDecision, RecoveryNeeded
 from auto_agents_2.review_evidence import ReviewEvidence
+from auto_agents_2.util import digest
+
+
+@pytest.mark.parametrize("path_repair", [False, True])
+async def test_frozen_formal_failure_diagnoses_or_rechecks_after_verified_launcher_fix(tmp_path, monkeypatch, path_repair):
+    from auto_agents_2 import verification_recovery
+    from auto_agents_2.task_protection_diagnosis import owner
+
+    workflow, run, base, task, plan, agent, _ = fixture(tmp_path, monkeypatch)
+    store, key = workflow.store, "develop/task/" + task.id
+    context = {"specification": {}}
+    real_check, real_invoke = workflow.verifier._check, agent.invoke
+    checks, calls = [], []
+
+    async def failed_once(*args, **kwargs):
+        result = await real_check(*args, **kwargs)
+        checks.append(result)
+        if len(checks) == 1:
+            return result.model_copy(update={"exit_code": 1, "failure_reasons": ["process_failed"]})
+        return result
+
+    async def diagnose(stage, wire, schema, work, rid, operation, fresh=False, *, access):
+        if stage != "recovery_diagnosis":
+            return await real_invoke(stage, wire, schema, work, rid, operation, fresh, access=access)
+        assert schema is Diagnosis and access.mode == "read_only" and access.candidate.source == str(work)
+        get = lambda name: store.get(rid, name)
+        if not calls:
+            calls.append("stopped before provider dispatch")
+            raise ControllerContractError("diagnosis_access_registration")
+        candidates = workflow.authoring.candidates
+        rows = {}
+        permit, _, _ = owner(candidates, get, rows, wire, schema, operation, access, candidates.record(access.candidate))
+        assert permit == get("recovery/active")["diagnosis_permit"]
+        assert any(name.startswith("candidate-verification/") for name in rows)
+        calls.append("completed read-only diagnosis")
+        return Diagnosis(action="recheck", task_ids=[task.id], evidence_refs=["failure.evidence.checks"],
+                         reason="Verify the existing checks on the same sealed source")
+
+    monkeypatch.setattr(workflow.verifier, "_check", failed_once)
+    monkeypatch.setattr(agent, "invoke", diagnose)
+    with pytest.raises(RecoveryNeeded) as failure:
+        await workflow._task(run, task, base, plan, context)
+    before = store.get(run, key)
+    workflow.recovery.submit(run, failure.value.failure)
+    with pytest.raises(ControllerContractError):
+        await workflow.recovery.resume(run)
+    active = store.get(run, "recovery/active")
+    old_permit = active["diagnosis_permit"]
+    operation = f"recovery/diagnose/{failure.value.failure.id}/{active['diagnosis_round']}"
+    frozen_key = "recovery/invocation-inputs/" + digest(["recovery_diagnosis", operation])
+    frozen = store.get(run, frozen_key)
+    assert frozen is not None and store.get(run, "invocation/" + operation) is None
+    if path_repair:
+        proof = {"version": 1, "verification": "fixture-observation", "checks": digest(before["checks"])}
+        monkeypatch.setattr(verification_recovery, "launcher_path_repair", lambda *args: proof)
+    await workflow.recovery.resume(run)
+    assert store.get(run, frozen_key) == frozen
+    assert store.get(run, old_permit)["outcome"]["status"] == ("superseded_before_dispatch" if path_repair else "validated")
+    assert len(calls) == (1 if path_repair else 2)
+    assert await workflow._task(run, task, base, plan, context)
+    assert len(checks) == 2 and not store.pending(run)
+    assert store.get(run, key)["candidate"] == before["candidate"]
 
 
 @pytest.mark.parametrize("fault", [None, "source", "after_commit"])

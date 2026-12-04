@@ -160,9 +160,9 @@ def resolve_node_launcher(argv, cwd):
 
     name = words[0]
     modules = execution_path(cwd / "node_modules")
-    binary = execution_path(cwd / "node_modules" / ".bin" / name)
+    binary = cwd / "node_modules" / ".bin" / name
     try:
-        target = binary.resolve(strict=True)
+        target = execution_path(binary).resolve(strict=True)
         entries = {modules / entry for entry, runner in NODE_RUNNER_ENTRIES.items() if runner == name}
         if modules.absolute() != modules.resolve() or target not in entries or not target.is_file():
             raise ValueError

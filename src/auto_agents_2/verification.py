@@ -341,15 +341,21 @@ class VerificationService:
                     local = cwd / "node_modules/.bin" / executable
                     if execution_path(local).is_file():
                         requested = str(local)
-                resolved = shutil.which(str(execution_path(Path(requested))), path=env["PATH"])
+                execution_name = Path(requested)
+                backing = execution_path(execution_name)
+                resolved = shutil.which(str(backing), path=env["PATH"])
                 allowed = (environment.prefix.resolve(), workspace.resolve())
                 if current_execution():
                     allowed += (Path(current_execution().candidate.source).parent / "runtime",)
                 if not resolved or not any(Path(resolved).resolve().is_relative_to(p) for p in allowed):
                     raise PolicyViolation("Verification executable is not owned by the selected environment or workspace")
-                argv[0] = resolved
-            if not Path(argv[0]).is_file():
+                # Validate the backing on the host, but launch inside the same
+                # namespace the candidate uses for module resolution.
+                argv[0] = str(execution_name) if backing != execution_name else resolved
+            if not execution_path(Path(argv[0])).is_file():
                 raise PolicyViolation("Verification interpreter is missing from the selected environment")
+        if self.sandbox.test_unconfined:
+            argv[0] = str(execution_path(Path(argv[0])))
         try:
             report_file = scratch / "junit.xml"
             argv, report_env = report_command(argv, runner, report_file, cwd=cwd)
