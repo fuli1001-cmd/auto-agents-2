@@ -517,6 +517,22 @@ class RecoveryController:
                 decision = adjudicate(failure).model_copy(update={"action": "diagnose"})
                 permit = active.get("diagnosis_permit")
             else:
+                from .nested_pytest_recovery import PREFIX, REASON, recovery_proof, unused_decision_question
+                proof = recovery_proof(engine, rid, failure, work) if not recording and engine.config.load().automation.enabled else None
+                if proof:
+                    from .recovery import RepairTarget
+                    proof_key = PREFIX + digest(proof)
+                    self.store.checkpoint(rid, proof_key, proof)
+                    refs = [*failure.evidence_refs, proof_key]
+                    correction = RecoveryDecision(failure_id=failure.id, action="repair", task_ids=[failure.task_id],
+                        evidence_refs=refs, budget_owner=failure.origin_id, budget_owners=[failure.origin_id], reason=REASON,
+                        repair_targets=[RepairTarget(task_id=failure.task_id, paths=[proof["target"]],
+                            evidence_refs=refs, reason=REASON)])
+                    _, permit = await policy.authorize(rid, failure, active, work, plan, correction,
+                        operation="nested-pytest-root", established=True, candidates={"repair": correction},
+                        supersede_keys=unused_decision_question(engine, rid, failure, active, budget["round"]))
+                    self.store.checkpoint(rid, "recovery/active", {**active, "decision": correction.model_dump(), "permit": permit})
+                    return
                 suggested = adjudicate(failure, attempts=active["attempt"] - 1, recording=bool(recording))
                 if failure.kind == "integration" and failure.evidence.get("baseline_refresh", {}).get("retained_candidate"):
                     suggested = suggested.model_copy(update={"action": "repair", "reason":

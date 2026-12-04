@@ -13,6 +13,38 @@ from auto_agents_2.workspace import git
 candidate = candidate_fixture
 
 
+@pytest.mark.parametrize("change_lock", [False, True])
+async def test_task_repair_inherits_only_exact_controller_generated_lock(candidate, change_lock):
+    from test_candidate_runtime import protect
+
+    service, initial, project = candidate
+    base = git(project, "rev-parse", "HEAD")
+    spec = CandidateSpec(run=initial.run, operation="develop/task/fixture", stage="implement",
+        purpose="implementation", generation=1, task="fixture", origin="fixture",
+        allowed_paths=["app.py"], generated_paths=["package-lock.json"])
+    parent = sealed(service, service.create(spec, base), lambda work: None)
+    await protect(service, parent)
+    intent = service.begin_derivation(parent, generator="npm-package-lock-only", version="1",
+                                      outputs=["package-lock.json"], execution=True)
+    (Path(parent.source) / "package-lock.json").write_text('{"lockfileVersion":3}')
+    parent, _ = service.finish_derivation(parent, intent, cleanup={"status": "cleaned", "identity": "fixture"})
+    await protect(service, parent)
+    repair = spec.model_copy(update={"purpose": "task_repair", "generation": 2, "generated_paths": []})
+
+    def edit(work):
+        (work / ("package-lock.json" if change_lock else "app.py")).write_text("modified by fixture author")
+
+    ref = sealed(service, service.create(repair, base, parent=parent), edit)
+    if change_lock:
+        with pytest.raises(PolicyViolation, match="outside its accepted scope"):
+            service.precheck(ref)
+    else:
+        await protect(service, ref)
+        assert service.artifacts.json(service.record(ref)["precheck"])["inherited_generated"] == ["package-lock.json"]
+        service.execution_binding(ref, [])
+    assert (Path(parent.source) / "package-lock.json").read_text() == '{"lockfileVersion":3}'
+
+
 @pytest.mark.parametrize("case", ["fresh", "legacy-ready", "legacy-occupied", "legacy-registered", "missing-types"])
 async def test_preparation_registers_finite_outputs_before_environment_commands(candidate, monkeypatch, case):
     from test_candidate_runtime import protect
