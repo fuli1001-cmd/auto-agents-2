@@ -354,6 +354,8 @@ class ControllerContractError(AA2Error):
         "decision_registration": "AA2 没有为当前恢复操作登记自动决策入口。",
         "diagnosis_access_registration": "AA2 未为恢复诊断提供只读工作区绑定，诊断未启动。",
         "diagnosis_dispatch_registration": "AA2 未登记当前恢复诊断的派发入口，诊断未启动。",
+        "generator_output_registration": "AA2 未登记控制器生成器的目标文件，生成未启动。",
+        "environment_generator_output_registration": "AA2 无法从当前计划和候选登记环境生成文件，生成未启动。",
         "metadata_correction_registration": "AA2 尚未为当前 provider 登记候选元数据修正入口。",
         "failed_source_reader_registration": "AA2 尚未为启动失败的候选登记只读诊断入口。",
         "native_adapter_plan": "AA2 没有生成内置 provider 派发方案。",

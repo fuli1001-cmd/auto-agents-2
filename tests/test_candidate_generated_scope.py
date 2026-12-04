@@ -6,11 +6,120 @@ from test_candidate_workspace import candidate as candidate_fixture
 from test_candidate_workspace import sealed
 
 from auto_agents_2.candidate_workspace import CandidateSpec
-from auto_agents_2.errors import PolicyViolation
+from auto_agents_2.errors import ControllerContractError, PolicyViolation
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.workspace import git
 
 candidate = candidate_fixture
+
+
+@pytest.mark.parametrize("case", ["fresh", "legacy-ready", "legacy-occupied", "legacy-registered", "missing-types"])
+async def test_preparation_registers_finite_outputs_before_environment_commands(candidate, monkeypatch, case):
+    from test_candidate_runtime import protect
+    from test_workflow import CodingAgent
+
+    from auto_agents_2.engine import WorkflowEngine
+    from auto_agents_2.environment import Environment
+    from auto_agents_2.environment_generation import reserve
+    from auto_agents_2.models import Command, PlanResult, TaskSpec
+    from auto_agents_2.profiles import ProjectProfile
+    from auto_agents_2.util import digest
+
+    service, initial, project = candidate
+    run = initial.run
+    workflow = WorkflowEngine(project, agent=CodingAgent())
+    inputs = ["frontend/package-lock.json"]
+    if case != "missing-types":
+        inputs.append("frontend/next-env.d.ts")
+    check = Command(argv=["fixture-check"], inputs=inputs)
+    task = TaskSpec(id="app", title="app", description="Prepare checks", requirement_ids=["R1"],
+                    allowed_paths=["frontend/package.json", "frontend/tsconfig.json"], acceptance=["checks"], checks=[check])
+    plan = PlanResult(summary="prepare checks", document="Use managed generation", tasks=[task], final_checks=[check])
+    spec = CandidateSpec(run=run, operation="develop/task/app", stage="implement", purpose="implementation",
+                         generation=1, task="app", allowed_paths=task.allowed_paths,
+                         contracts={"plan": digest(plan.model_dump())})
+    ref = service.create(spec, git(project, "rev-parse", "HEAD"))
+
+    def write_inputs(work):
+        (work / "frontend").mkdir()
+        (work / "frontend/package.json").write_text('{"name":"example","dependencies":{"next":"15.5.0"}}')
+        (work / "frontend/tsconfig.json").write_text("{}")
+
+    ref = sealed(service, ref, write_inputs)
+    await protect(service, ref)
+    store = service.store
+    store.checkpoints(run, {"plan": plan.model_dump(), spec.operation: {"candidate": ref.model_dump(),
+        "phase": "sealed", "contracts": spec.contracts}})
+    key = "candidate-environment/" + ref.id
+    if case.startswith("legacy"):
+        store.checkpoint(run, key, {"version": 1, "status": "started", "input_seal": ref.seal,
+                                   "plan_hash": digest(plan.model_dump())})
+        service.prepare_runtime(ref, [{"path": "frontend/node_modules", "role": "dependency"}])
+        if case == "legacy-occupied":
+            Path(ref.source).parent.joinpath("runtime/frontend/node_modules/file").write_text("unreconciled write")
+        if case == "legacy-registered":
+            reserve(service, ref, ProjectProfile.detect(Path(ref.source)), plan)
+    operations = []
+    prepared = Environment(project, "fixture-verified-prefix")
+
+    async def ensure(*args):
+        operations.append("prepare")
+        return prepared
+
+    async def ready(*args):
+        operations.append("verify-ready")
+        return prepared
+
+    async def write_lock(argv, cwd, env, writes, reads, environment, *, completion):
+        operations.append("lock")
+        (cwd / "package-lock.json").write_text('{"lockfileVersion":3}')
+        completion.update(status="cleaned", identity="fixture-npm-command")
+
+    async def install(binding, environment, directory):
+        operations.append("install")
+        assert service.record(binding.candidate)["status"] == "EXECUTION_AUTHORIZED"
+        path = Path(ref.source).parent / "runtime/frontend/node_modules/next"
+        path.mkdir()
+        (path / "package.json").write_text('{"version":"15.5.0"}')
+
+    async def typegen(argv, cwd, env, writes, reads, *, timeout, completion):
+        operations.append("types")
+        (cwd / "next-env.d.ts").write_text("// This file should not be edited\n")
+        completion.update(status="cleaned", identity="fixture-types-command")
+
+    async def review(updated, context):
+        operations.append("review")
+        return await protect(service, updated)
+
+    async def resolution(work, environment):
+        return environment
+
+    monkeypatch.setattr(workflow.environments, "ensure_candidate", ensure)
+    monkeypatch.setattr(workflow.environments, "ready_candidate", ready)
+    monkeypatch.setattr(workflow.environments, "_npm_command", write_lock)
+    monkeypatch.setattr(workflow.environments, "install_candidate_node", install)
+    monkeypatch.setattr(workflow.environments, "_command", typegen)
+    monkeypatch.setattr(workflow.environments, "with_resolution", resolution)
+    monkeypatch.setattr(workflow.authoring, "review_protection", review)
+    if case == "missing-types":
+        with pytest.raises(ControllerContractError, match="环境生成文件"):
+            await workflow._candidate_environment(ref, run, plan, {})
+        assert store.get(run, key) is None and operations == []
+        with pytest.raises(ControllerContractError, match="目标文件"):
+            service.begin_derivation(ref, generator="future-generator", version="1", outputs=["unknown.txt"])
+        assert not service.record(ref).get("pending_derivation")
+    elif case == "legacy-occupied":
+        with pytest.raises(StateConflict, match="unfinished"):
+            await workflow._candidate_environment(ref, run, plan, {})
+        assert operations == [] and store.get(run, key)["status"] == "started"
+    else:
+        updated, result = await workflow._candidate_environment(ref, run, plan, {})
+        assert operations == ["prepare" if case == "fresh" else "verify-ready", "lock", "review", "install", "types", "review"]
+        assert result == prepared and updated.id == ref.id
+        record = service.record(updated)
+        assert record["spec"] == spec.model_dump()
+        assert store.get(run, key)["final_seal"] == updated.seal
+        assert [service.artifacts.json(item)["outputs"] for item in record["derivations"]] == [[name] for name in inputs]
 
 
 def plan_source(candidate, *, author_lock=False):

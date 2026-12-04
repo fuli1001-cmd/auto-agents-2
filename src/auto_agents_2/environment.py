@@ -30,6 +30,7 @@ from .errors import (
     RetryableInfrastructureError,
     ToolchainUnavailable,
 )
+from .environment_generation import LOCK as LOCK_GENERATOR, NAMES as GENERATOR_OUTPUTS, TYPES as TYPE_GENERATOR
 from .evidence import RUNTIME_CACHES
 from .installation_evidence import has_installation_record, save_installation
 from .installation_failure import command_failure
@@ -156,14 +157,14 @@ class EnvironmentManager:
         ref = binding.candidate
         source = Path(ref.source)
         work = source if directory == "." else contained(source, directory)
-        lock = work / "package-lock.json"
+        lock = work / GENERATOR_OUTPUTS[LOCK_GENERATOR]
         if lock.exists():
             raise PolicyViolation("Lock generation requires an absent declared output")
         expected = candidates.execution_binding(ref, binding.commands, mounts=binding.mounts,
                                                  environment=binding.environment)
         if binding != expected:
             raise PolicyViolation("Lock generation input binding changed")
-        intent = candidates.begin_derivation(ref, generator="npm-package-lock-only", version="1",
+        intent = candidates.begin_derivation(ref, generator=LOCK_GENERATOR, version="1",
             outputs=[lock.relative_to(source).as_posix()], execution=True)
         completion = {}
         # A file mount grants exactly this output, not its parent source directory.
@@ -230,10 +231,10 @@ class EnvironmentManager:
             version = json.loads(package.read_text())["version"]
         if tuple(int(n) for n in re.findall(r"\d+", version)[:2]) < (15, 5):
             return ref, None
-        declaration = work / "next-env.d.ts"
+        declaration = work / GENERATOR_OUTPUTS[TYPE_GENERATOR]
         if declaration.exists() and declaration.read_text().strip() and "This file should not be edited" not in declaration.read_text():
             raise PolicyViolation("Generated type target contains custom declarations")
-        intent = candidates.begin_derivation(ref, generator="next-typegen", version=version,
+        intent = candidates.begin_derivation(ref, generator=TYPE_GENERATOR, version=version,
             outputs=[declaration.relative_to(source).as_posix()], execution=True)
         if not declaration.exists():
             atomic_write(declaration, b"", 0o644)

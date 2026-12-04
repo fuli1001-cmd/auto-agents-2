@@ -46,6 +46,7 @@ async def test_unknown_internal_error_exits_without_question_and_resumes_same_ru
     ("plan", "review_registration"),
     ("develop", "native_adapter_policy"),
     ("recovery_diagnosis", "diagnosis_access_registration"),
+    ("develop", "generator_output_registration"),
     ("readme", "writer_registration"),
     ("verify", "verification_output_mapping"),
     ("deliver", "delivery_evidence_validator"),

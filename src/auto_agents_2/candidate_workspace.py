@@ -17,7 +17,7 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from .artifacts import ArtifactStore
-from .errors import CandidatePathScopeViolation, PolicyViolation
+from .errors import CandidatePathScopeViolation, ControllerContractError, PolicyViolation
 from .faults import StateConflict
 from .models import Record
 from .readview import sensitive
@@ -1078,8 +1078,11 @@ class CandidateWorkspace:
                 current = SourceSeal.model_validate(self.artifacts.json(receipt.output_seal))
                 changes = delta(previous.entries, current.entries)
                 from .candidate_exports import output_proof
+                from .environment_generation import output_proof as environment_output
                 output_proofs = {path: output_proof(self, ref, data, receipt.generator, receipt.generator_version, path)
                                  for path in receipt.outputs}
+                environment_proofs = {path: environment_output(self, ref, data, receipt.generator, path)
+                                      for path in receipt.outputs if path not in spec.generated_paths}
                 if (receipt.candidate != ref.id or receipt.input_seal != expected
                         or receipt.output_seal not in data["seals"] or current.predecessor != expected
                         or current.candidate != ref.id or current.source != ref.source
@@ -1088,7 +1091,8 @@ class CandidateWorkspace:
                         or receipt.cleanup.get("status") != "cleaned" or not receipt.cleanup.get("identity")
                         or current.cleanup != receipt.cleanup or receipt.delta != changes
                         or not receipt.outputs or len(set(receipt.outputs)) != len(receipt.outputs)
-                        or any(path not in spec.generated_paths and not output_proofs[path] for path in receipt.outputs)):
+                        or any(path not in spec.generated_paths and not (output_proofs[path] or environment_proofs.get(path))
+                               for path in receipt.outputs)):
                     raise StateConflict("Generated source does not match its exact completed derivation chain")
                 owned = False
                 if receipt.intent is not None:
@@ -1105,8 +1109,11 @@ class CandidateWorkspace:
                         if proof and (intent.get("output_reservation") != proof[0]
                                 or current.entries.get(path, {}).get("hash") != proof[1]["hash"]):
                             raise StateConflict("Environment export differs from its exact reserved bytes")
-                elif any(output_proofs.values()):
-                    raise StateConflict("Environment export lacks its owned generator intent")
+                    if any(proof and intent.get("environment_output_reservation") != proof
+                           for proof in environment_proofs.values()):
+                        raise StateConflict("Generated environment source differs from its reserved output")
+                elif any(output_proofs.values()) or any(environment_proofs.values()):
+                    raise StateConflict("Environment source lacks its owned generator intent")
                 for change in changes:
                     path, before, after = change["path"], change["before"], change["after"]
                     parent = (before is None and after and after["kind"] == "directory"
@@ -1574,20 +1581,26 @@ class CandidateWorkspace:
         if not outputs or len(set(outputs)) != len(outputs):
             raise PolicyViolation("A derivation requires exact, unique output paths")
         from .candidate_exports import output_proof
+        from .environment_generation import output_proof as environment_output
         reservations = []
+        environment_reservation = None
         for output in outputs:
             canonical(output)
             proof = output_proof(self, ref, data, generator, version, output)
             if proof and proof[0] not in reservations:
                 reservations.append(proof[0])
             if output not in data["spec"]["generated_paths"] and proof is None:
-                raise PolicyViolation("Generator output was not declared before authoring")
+                environment_reservation = environment_output(self, ref, data, generator, output)
+                if environment_reservation is None:
+                    raise ControllerContractError("generator_output_registration")
         intent = {"version": 1, "candidate": ref.id, "generator": generator, "generator_version": version,
                   "input_seal": ref.seal, "outputs": sorted(outputs), "execution": execution}
         if reservations:
             if len(reservations) != 1:
                 raise StateConflict("Static outputs belong to different controller reservations")
             intent["output_reservation"] = reservations[0]
+        if environment_reservation is not None:
+            intent["environment_output_reservation"] = environment_reservation
         data["pending_derivation"] = intent
         intent_ref = self.artifacts.put(intent, "candidate_derivation_intent")
         data["derivation_intents"] = [*data.get("derivation_intents", []), intent_ref]

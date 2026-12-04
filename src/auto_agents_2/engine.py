@@ -4490,6 +4490,7 @@ class WorkflowEngine:
         """Prepare dependencies and finite source generators on the authored directory."""
         from .candidate_workspace import execution_scope
         from .environment import Environment
+        from .environment_generation import ready_before_generation, reserve as reserve_outputs
         candidates = self.authoring.candidates
         inspection_owner = candidates.record(candidates.derived_ref(ref)).get("inspection_owner")
         def current():
@@ -4501,6 +4502,8 @@ class WorkflowEngine:
                          self._coverage_environment_contract(coverage_commands))
         key = "candidate-environment/" + ref.id
         saved = self.store.get(rid, key)
+        profile = None
+        reuse_ready = False
         if saved:
             from .candidate_environment_prerequisite import replay
             replayed = await replay(self, ref)
@@ -4520,8 +4523,12 @@ class WorkflowEngine:
                     from .candidate_install_failure import require_ci_failure
                     require_ci_failure(candidates, ref, failure["key"])
                     raise StateConflict("Captured npm-ci failure requires separate cache-only approval and verified runtime publication")
-            if saved.get("status") != "completed" or saved["plan_hash"] != contract_hash:
+                if plan is not None and not inspection_owner:
+                    profile = ProjectProfile.detect(work, self.config.load().project_profile)
+                    reuse_ready = ready_before_generation(candidates, ref, profile, saved)
+            if not reuse_ready and (saved.get("status") != "completed" or saved["plan_hash"] != contract_hash):
                 raise StateConflict("Candidate environment has an unfinished or changed operation; preserve it without reinstalling")
+        if saved and not reuse_ready:
             ref = candidates.derived_ref(ref)
             if saved["final_seal"] != ref.seal:
                 raise StateConflict("Environment completion belongs to another candidate source generation")
@@ -4534,7 +4541,8 @@ class WorkflowEngine:
             if completion_out is not None:
                 completion_out["receipt"] = saved
             return ref, environment
-        profile = ProjectProfile.detect(work, self.config.load().project_profile)
+        if profile is None:
+            profile = ProjectProfile.detect(work, self.config.load().project_profile)
         from .codex_project_scope import active as first_codex_project
         if first_codex_project(self.store,rid):
             from .environment import dependency_source_inputs
@@ -4544,7 +4552,15 @@ class WorkflowEngine:
                 raise PolicyViolation("First isolated Codex project cannot prepare external project dependencies")
         started = {"version": 1, "status": "started", "input_seal": ref.seal, "plan_hash": contract_hash,
                    **({"inspection_owner": inspection_owner} if inspection_owner else {})}
-        self.store.checkpoint(rid, key, started)
+        environment_file = plan.environment_file if plan else ""
+        requirements_file = plan.requirements_file if plan else ""
+        if reuse_ready:
+            binding = candidates.execution_binding(ref, [])
+            environment = await self.environments.ready_candidate(binding, profile.name, environment_file, requirements_file)
+            current()
+        reserve_outputs(candidates, ref, profile, plan)
+        if not reuse_ready:
+            self.store.checkpoint(rid, key, started)
         mounts = []
         for directory in profile.node_roots:
             relative = directory.relative_to(work)
@@ -4563,15 +4579,15 @@ class WorkflowEngine:
         current()
         from .candidate_environment_prerequisite import begin, retain
         preparation_input = begin(self, ref, binding, started)
-        try:
-            environment = await self.environments.ensure_candidate(binding, profile.name,
-                plan.environment_file if plan else "", plan.requirements_file if plan else "")
-        except EnvironmentCommandError as error:
-            current()
-            from .candidate_initial_resolution import retain as retain_initial_resolution
-            retain_initial_resolution(self, preparation_input, error)
-            retain(self, preparation_input, error)
-            raise
+        if not reuse_ready:
+            try:
+                environment = await self.environments.ensure_candidate(binding, profile.name, environment_file, requirements_file)
+            except EnvironmentCommandError as error:
+                current()
+                from .candidate_initial_resolution import retain as retain_initial_resolution
+                retain_initial_resolution(self, preparation_input, error)
+                retain(self, preparation_input, error)
+                raise
         current()
         for directory in profile.node_roots:
             name = directory.relative_to(work).as_posix()
