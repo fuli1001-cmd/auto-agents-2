@@ -1156,7 +1156,7 @@ class ProviderRouter:
                         from .prototype_review import validate_provider_review
                         validate_provider_review(result, semantic_context, store=self.store,
                                                  artifacts=artifact_store, run=run_id)
-                    elif shared.role == "read_only" and shared.purpose != "visual_comparison":
+                    elif shared.role == "read_only" and shared.purpose not in {"visual_comparison", "diagnosis"}:
                         from types import SimpleNamespace
                         from .workflow_authority import WorkflowAuthority
                         WorkflowAuthority(SimpleNamespace(store=self.store, config=self.config, artifacts=artifact_store)).validate(

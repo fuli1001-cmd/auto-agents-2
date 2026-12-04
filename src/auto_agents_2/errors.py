@@ -352,6 +352,8 @@ class ControllerContractError(AA2Error):
         "review_registration": "AA2 没有为本阶段登记只读审查派发入口。",
         "read_only_role_registration": "AA2 没有登记当前阶段的只读执行角色。",
         "decision_registration": "AA2 没有为当前恢复操作登记自动决策入口。",
+        "diagnosis_access_registration": "AA2 未为恢复诊断提供只读工作区绑定，诊断未启动。",
+        "diagnosis_dispatch_registration": "AA2 未登记当前恢复诊断的派发入口，诊断未启动。",
         "metadata_correction_registration": "AA2 尚未为当前 provider 登记候选元数据修正入口。",
         "failed_source_reader_registration": "AA2 尚未为启动失败的候选登记只读诊断入口。",
         "native_adapter_plan": "AA2 没有生成内置 provider 派发方案。",

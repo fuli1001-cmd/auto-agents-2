@@ -990,6 +990,105 @@ async def test_marked_retained_author_cannot_skip_engine_receipt_or_quiesce(prod
     assert candidates.record(ref)["status"] == "WRITING"
 
 
+async def test_resume_frozen_task_protection_diagnosis(product, monkeypatch):
+    from contextlib import nullcontext
+    from authority_review_fixtures import authority_review
+    from evidence_test_fixtures import seed_requirements
+    from test_candidate_workspace import sealed
+    from test_recovery_contracts import plan
+
+    from auto_agents_2 import recovery_controller
+    from auto_agents_2.authoring import ProtectionRejected
+    from auto_agents_2.candidate_workspace import WorkspaceAccess
+    from auto_agents_2.errors import ControllerContractError, PostCommitError
+    from auto_agents_2.recovery import Diagnosis
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    contract = plan()
+    task = contract.tasks[0]
+    seed_requirements(engine, run, contract)
+    store.checkpoint(run, "plan", contract.model_dump())
+    diagnosis = Diagnosis(action="repair", task_ids=[task.id], evidence_refs=["failure.evidence.candidate_error"],
+                          reason="Correct the rejected test")
+    fixture_runtime(engine, alias, kind, monkeypatch, response=diagnosis.model_dump_json(), case="success")
+    spec = make_spec(source, implementation=True)
+    candidates = engine.authoring.candidates
+
+    def edit(work):
+        (work / "tests").mkdir()
+        (work / "tests/test_1.py").write_text("def test_example():\n    assert True\n")
+
+    ref = sealed(candidates, candidates.create(spec, source.base), edit)
+    candidates.precheck(ref)
+    request = {"task": task.model_dump()}
+
+    async def reject(stage, context, schema, *args, **kwargs):
+        assert stage == "review" and kwargs["access"].purpose == "protection_review"
+        return schema.model_validate(authority_review(context, approved=False).model_dump())
+
+    with monkeypatch.context() as review:
+        review.setattr(engine.agent, "invoke", reject)
+        with pytest.raises(ProtectionRejected) as rejected:
+            await engine.authoring.review_protection(ref, request)
+    saved = {"output_protocol": spec.protocol, "phase": "rejected", "generation": spec.generation,
+             "contracts": spec.contracts, "candidate": ref.model_dump(), "workspace": ref.source,
+             "request": request, "authority_sources": engine.authority.identity(run), "candidate_error": str(rejected.value)}
+    store.checkpoint(run, spec.operation, saved)
+    failure = engine._task_failure(run, task, saved, kind="proposal", step="candidate")
+    engine.recovery.submit(run, failure)
+    operation = f"recovery/diagnose/{failure.id}/1"
+    frozen_key = "recovery/invocation-inputs/" + digest(["recovery_diagnosis", operation])
+    with monkeypatch.context() as missing:
+        missing.setattr(recovery_controller, "diagnosis_source", lambda *args: nullcontext())
+        with pytest.raises(ControllerContractError, match="只读工作区绑定"):
+            await engine.recovery.resume(run)
+    frozen = store.get(run, frozen_key)
+    active = store.get(run, "recovery/active")
+    permit_key = active["diagnosis_permit"]
+    assert frozen and active["diagnosis_round"] == 1
+    infra = "infra/" + operation + "/" + alias
+    assert store.get(run, infra) is None
+    access = WorkspaceAccess(mode="read_only", purpose="diagnosis", candidate=ref, input_seal=ref.seal)
+    with pytest.raises(ControllerContractError, match="诊断的派发入口"):
+        engine.agent.ordinary_ticket("recovery_diagnosis", frozen["context"], Diagnosis, Path(ref.source), run,
+                                     operation, True, access)
+
+    with launch.controller_lock(store.root):
+        permit = store.get(run, permit_key)
+        store.checkpoint(run, permit_key, {**permit, "owner": "other-task"})
+        with pytest.raises(StateConflict):
+            await engine.recovery.resume(run)
+        store.checkpoint(run, permit_key, permit)
+        test_file = Path(ref.source) / "tests/test_1.py"
+        original = test_file.read_bytes()
+        test_file.write_text("changed after rejection")
+        with pytest.raises(StateConflict):
+            await engine.recovery.resume(run)
+        assert store.get(run, infra) is None
+        test_file.write_bytes(original)
+        original_diagnose = engine.recovery._diagnose
+
+        async def interrupt_after_completion(*args):
+            assert await original_diagnose(*args) == (diagnosis, None)
+            raise PostCommitError("fixture interruption after the diagnostic response")
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(engine.recovery, "_diagnose", interrupt_after_completion)
+            with pytest.raises(PostCommitError):
+                await engine.recovery.resume(run)
+        completed = store.get(run, infra)
+        await engine.recovery.resume(run)
+    claim = store.get(run, infra)
+    assert claim == completed
+    assert (claim["role"], claim["status"]) == ("read_only", "completed")
+    assert store.get(run, "invocation/" + operation)["result"] == diagnosis.model_dump()
+    assert store.get(run, frozen_key) == frozen
+    assert store.get(run, permit_key)["outcome"]["status"] == "validated"
+    assert store.get(run, "recovery/budgets/diagnosis/" + task.id)["round"] == 1
+    assert candidates.record(ref)["status"] == "PRECHECKED"
+
+
 @pytest.mark.parametrize("valid_authority", [True, False])
 async def test_readonly_branch_requires_original_review_authority(product, monkeypatch, valid_authority):
     from authority_review_fixtures import authority_review

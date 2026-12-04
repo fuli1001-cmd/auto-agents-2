@@ -50,6 +50,7 @@ from .stage_responsibilities import (
     correction_request,
     validate_correction_request,
 )
+from .task_protection_diagnosis import diagnosis_source
 from .util import digest
 from .workspace import git, prepared_before_hash, tree_hash
 
@@ -847,8 +848,10 @@ class RecoveryController:
             return None, saved["validation_error"]
         try:
             catalog = controller_context_catalog(context)
-            return await self.engine._invoke("recovery_diagnosis", {**context,
-                "evidence_reference_contract": catalog.contract(context)}, Diagnosis, work, rid, key, fresh=True), None
+            with diagnosis_source(self.engine, rid, work, context["failure"], key) as access:
+                return await self.engine._invoke("recovery_diagnosis", {**context,
+                    "evidence_reference_contract": catalog.contract(context)}, Diagnosis, work, rid, key, fresh=True,
+                    workspace_access=access), None
         except InvalidEvidenceReference as exc:
             message = str(exc)
         except InvalidStructuredResponse:

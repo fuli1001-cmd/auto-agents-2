@@ -648,6 +648,8 @@ def _bind_prototype_reentry_parent(db, get, rows, ref, data, candidates):
 
 def issue(router, stage, context, schema, workspace, run, operation, fresh, access):
     """Issue an exact ticket or refuse; never replace a missing or retained owner."""
+    if stage == "recovery_diagnosis" and access is None:
+        raise ControllerContractError("diagnosis_access_registration")
     if not fresh or access is None or access.candidate is None or access.input_seal is None:
         raise PolicyViolation("Ordinary provider requires an exact fresh candidate action")
     ref, store = access.candidate, router.store
@@ -720,6 +722,11 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             from .design_rejection import decision_owner
 
             recovery = decision_owner(router, db, get, rows, context, schema, workspace, run, operation, access)
+        if (recovery is None and (stage, access.purpose) == ("recovery_diagnosis", "diagnosis")
+                and (spec["stage"], spec["purpose"]) == ("implement", "implementation")):
+            from .task_protection_diagnosis import owner as task_diagnosis_owner
+
+            recovery = task_diagnosis_owner(candidates, get, rows, context, schema, operation, access, data)
         if recovery is not None:
             producer, attempt, recovery_sources = recovery
         elif access.purpose == "visual_comparison":
