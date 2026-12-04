@@ -6,8 +6,10 @@ from pathlib import Path
 
 from .candidate_workspace import directory_identity
 from .faults import StateConflict
+from .readview import sensitive
 from .safe_files import directory_fd, read_regular, regular_file
 from .skill_origin import observe_git
+from .source_permissions import directory_access, public_mode
 from .util import digest
 from .workspace import CandidateGit
 
@@ -16,13 +18,28 @@ def observer(engine, work):
     return CandidateGit(engine.project, work, engine.store.root / 'candidate-control' / 'handoff-observer', readonly=True)
 
 
-def snapshot(engine, work, head):
+def snapshot(engine, work, head, *, comparison=1):
     """Compare complete disk membership/bytes to Git without archiving file bodies."""
     with directory_fd(work) as root:
-        return _snapshot(engine, work, head, root)
+        return _source_modes(engine, _snapshot(engine, work, head, root, comparison), comparison)
 
 
-def _snapshot(engine, work, head, root):
+def _source_modes(engine, value, comparison):
+    if comparison == 1:
+        return value
+    if comparison != 2:
+        raise StateConflict("Unknown task handoff comparison version")
+    private = directory_access(Path(value["path"]), engine.store.root)
+    excluded = engine.config.load().sensitive_paths
+    modes = dict(value["modes"])
+    for path, mode in modes.items():
+        entry = value["entries"].get(path)
+        if not sensitive(Path(path), excluded) and (entry is None or entry["mode"] in {"100644", "100755"}):
+            modes[path] = public_mode(mode, directory=entry is None, private=private)
+    return {**value, "modes": modes}
+
+
+def _snapshot(engine, work, head, root, comparison):
     root_before = os.fstat(root)
     fields = ('st_dev', 'st_ino', 'st_mode', 'st_size', 'st_mtime_ns', 'st_ctime_ns', 'st_nlink')
     if work != work.resolve() or observe_git(work, 'rev-parse', 'HEAD') != head:
@@ -73,7 +90,7 @@ def _snapshot(engine, work, head, root):
                 if (any(getattr(info, field) != getattr(before, field) or getattr(before, field) != getattr(after, field) for field in fields)
                         or any(getattr(leaf_after, field) != getattr(after, field) for field in fields)
                         or value.hexdigest() != expected['oid']
-                        or bool(info.st_mode & 0o111) != (expected['mode'] == '100755')):
+                        or bool(info.st_mode & (stat.S_IXUSR if comparison == 2 else 0o111)) != (expected['mode'] == '100755')):
                     raise StateConflict('Task integration bytes or mode differ from its Git tree')
             elif stat.S_ISLNK(info.st_mode) and expected.get('mode') == '120000':
                 raw = os.fsencode(os.readlink(name, dir_fd=parent))
@@ -149,7 +166,7 @@ def expected_modes(engine, consumer, before, entries):
 def verify_after(engine, record):
     work = Path(record['before']['path'])
     head = observe_git(work, 'rev-parse', 'HEAD')
-    actual = snapshot(engine, work, head)
+    actual = snapshot(engine, work, head, comparison=record["version"])
     before = record['before']
     parents = observer(engine, work).run('rev-list', '--parents', '-n', '1', head).decode().split()[1:]
     if (actual['root'] != before['root'] or actual['marker'] != before['marker'] or actual['marker_hash'] != before['marker_hash']
@@ -176,12 +193,15 @@ def integrate(engine, rid, task, consumer, work, before, *, observe_only=False, 
         commit = require_completed(engine, rid, task, consumer, transaction=db)
         existing = store.checkpoint_get_db(db, rid, key)
         if existing is None:
+            frozen = store.checkpoint_get_db(db, rid, key + '/intent') if _owner is not None else None
+            comparison = (engine.artifacts.json(frozen)['version'] if frozen else consumer['candidate'].get('version', 1))
+            before = _source_modes(engine, before, comparison)
             if observe_only:
                 raise StateConflict('Already-integrated recovery has no controller handoff intent')
-            if snapshot(engine, work, before['head']) != before:
+            if snapshot(engine, work, before['head'], comparison=comparison) != before:
                 raise StateConflict('Task integration changed while its batch was running')
             entries = expected_entries(engine, work, before, commit, consumer['base'])
-            proposal = {'version': 1, 'success': digest(success), 'consumer': consumer,
+            proposal = {'version': comparison, 'success': digest(success), 'consumer': consumer,
                         'before': before, 'commit': commit, 'expected_entries': entries,
                         'expected_modes': expected_modes(engine, consumer, before, entries)}
     if proposal is not None:
@@ -194,7 +214,7 @@ def integrate(engine, rid, task, consumer, work, before, *, observe_only=False, 
             require_completed(engine, rid, task, consumer, transaction=db)
             if (store.checkpoint_get_db(db, rid, key) is not None
                     or store.checkpoint_get_db(db, rid, key + '/intent') != reserved
-                    or snapshot(engine, work, before['head']) != before):
+                    or snapshot(engine, work, before['head'], comparison=comparison) != before):
                 raise StateConflict('Task handoff changed before its immutable intent reservation')
             existing = {**proposal, 'phase': 'prepared', 'intent': intent}
             store._put(db, rid, key + '/intent', intent)
@@ -213,7 +233,7 @@ def integrate(engine, rid, task, consumer, work, before, *, observe_only=False, 
             raise StateConflict('Task handoff intent changed')
         head = observe_git(work, 'rev-parse', 'HEAD')
         if existing['phase'] == 'prepared' and head == existing['before']['head']:
-            if observe_only or snapshot(engine, work, head) != existing['before']:
+            if observe_only or snapshot(engine, work, head, comparison=existing['version']) != existing['before']:
                 raise StateConflict('Task handoff has no matching completed Git result')
             engine.workspaces.integrate(work, commit)
         after = verify_after(engine, existing)

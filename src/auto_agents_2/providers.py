@@ -776,7 +776,9 @@ class ProviderRouter:
             elif read_access or shared is not None:
                 # This is the actual retained directory, always mounted readonly.
                 # It has no writer lease and cannot inherit author overlays.
-                review_materials = ReviewMaterials(workspace)
+                review_materials = (ReviewMaterials.for_candidate(self.store, selected_access.candidate, workspace)
+                                    if selected_access and selected_access.candidate and selected_access.candidate.version == 2
+                                    else ReviewMaterials(workspace))
                 public_git_materials = ReviewMaterials(workspace.parent / 'public-git')
             else:
                 workspace = create_view(workspace, root / "workspace", self.config.load().sensitive_paths,
@@ -844,7 +846,8 @@ class ProviderRouter:
                 raise ProviderError("Required context attachment cannot be delivered")
             reads = [schema_file, prompt_file, *assets, *context_files]
             if review_materials is not None:
-                review_materials.admit_files(reads)
+                review_materials.admit_files(reads, public_files=[*assets, *context_files],
+                                             archives=[p for p in reads if p.is_relative_to(artifact_store.root)])
             image_read = eff["kind"] == "antigravity" and bool(assets)
             source_read = isinstance(context.get("project"), dict) and bool(context["project"].get("read_on_demand"))
             if stage == "material_probe" and delivery.file:

@@ -14,6 +14,7 @@ from pathlib import Path
 from .errors import AA2Error, IntegrationConflict, PolicyViolation, ProtectedChange, ReplacementMismatch
 from .faults import StateConflict
 from .models import Change
+from .source_permissions import directory_access, observed_mode, public_directory, writeback_mode
 from .util import atomic_write, contained, digest, identifier
 
 EXCLUDED = {".git", ".aa2", ".conda-env", ".venv", "node_modules", ".next", "__pycache__",
@@ -124,7 +125,7 @@ def input_entry(path: Path, root: Path, seen=frozenset(), excluded=None, *, omit
             return ["link", target, ["cycle"]]
         return ["link", target, input_entry(resolved, root, seen | {path}, excluded, omitted=omitted, overlay=overlay)]
     if stat.S_ISREG(info.st_mode):
-        return ["file", bool(info.st_mode & 0o111), file_digest(path)]
+        return ["file", bool(info.st_mode & stat.S_IXUSR), file_digest(path)]
     if stat.S_ISDIR(info.st_mode):
         children = set(path.iterdir()) | {p for p, value in overlay.items() if p.parent == path and value is not None}
         return ["directory", [(p.name, input_entry(p, root, seen | {path}, excluded, omitted=omitted, overlay=overlay))
@@ -186,7 +187,7 @@ def prepared_before_hash(root: Path, prepared: list[dict]) -> str:
                 overrides[root / directory] = None
         else:
             paths.add(path)
-            overrides[root / path] = ["file", bool(item.get("mode", 0o644) & 0o111), item["before"]]
+            overrides[root / path] = ["file", bool(item.get("mode", 0o644) & stat.S_IXUSR), item["before"]]
     return digest(["execution-v2", [(p, input_entry(root / p, root, overlay=overrides)) for p in sorted(paths)]])
 
 
@@ -255,7 +256,7 @@ def prepare_changes(root: Path, changes: list[Change], scopes: list[str], *, pro
             # One before/after pair per file makes partially applied batches replayable.
             previous.update(content=content, after=digest(content))
         else:
-            item = {"path": canonical, "mode": stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644, "operation": change.operation, "content": content,
+            item = {"comparison": 2, "path": canonical, "mode": stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644, "operation": change.operation, "content": content,
                     "before": digest(original) if original is not None else None,
                     "after": None if change.operation == "delete" else digest(content)}
             item["created_parents"] = [p.relative_to(root).as_posix() for p in path.parents
@@ -274,6 +275,18 @@ def validate_patch_structure(prepared):
             raise PolicyViolation("Conflicting ancestor/descendant file changes")
 
 
+def prepared_mode_matches(path, item):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    comparison = item.get("comparison", 1)
+    mode = observed_mode(path, info, comparison)
+    expected = item.get("mode", 0o644)
+    if comparison == 2:
+        expected = 0o755 if expected & stat.S_IXUSR else 0o644
+    return mode == expected
+
+
 def validate_prepared(root: Path, prepared: list[dict]) -> list[dict]:
     """Check replay safety and return application order without writing files."""
     validate_patch_structure(prepared)
@@ -286,7 +299,7 @@ def validate_prepared(root: Path, prepared: list[dict]) -> list[dict]:
             owned = {row["path"] for row in prepared if row["after"] is not None}
             if children <= owned and any(Path(name).is_relative_to(item["path"]) for name in owned):
                 continue  # A partially applied, owned file-to-directory conversion.
-        if path.exists() and (not path.is_file() or stat.S_IMODE(path.stat().st_mode) != item.get("mode", 0o644)):
+        if path.exists() and not prepared_mode_matches(path, item):
             raise PolicyViolation(f"File type or mode changed after candidate preparation: {item['path']}")
         current = digest(path.read_bytes()) if path.is_file() else None
         if current not in {item["before"], item["after"]}:
@@ -308,7 +321,28 @@ def apply_prepared(root: Path, prepared: list[dict]):
             if path.is_file():
                 path.unlink()
         else:
-            atomic_write(path, content, item.get("mode", 0o644))
+            if item.get("comparison") == 2:
+                executable = bool(item["mode"] & stat.S_IXUSR)
+                write_public_file(path, content, executable, item["before"], executable)
+            else:
+                atomic_write(path, content, item.get("mode", 0o644))
+
+
+def write_public_file(path, content, executable, before_hash, before_executable):
+    from .safe_files import regular_file, write_regular
+
+    raw = content.encode() if isinstance(content, str) else content
+    with public_directory(path.parent, create=True) as (parent, _):
+        if before_hash is None:
+            write_regular(parent, path.name, raw, create_mode=0o777 if executable else 0o666)
+            return
+        with regular_file(parent, path.name) as stream:
+            info = os.fstat(stream.fileno())
+            observed_mode(path, info, 2)
+            if bool(info.st_mode & stat.S_IXUSR) != before_executable or digest(stream.read()) != before_hash:
+                raise StateConflict("Public file changed before replacement")
+        write_regular(parent, path.name, raw, mode=writeback_mode(stat.S_IMODE(info.st_mode), executable),
+                      expected=info)
 
 
 def apply_changes(root: Path, changes: list[Change], scopes: list[str], *, protected: bool = True, contracts: bool = False):
@@ -530,6 +564,15 @@ class CandidateGit:
         self.run("update-ref", "refs/heads/main", head, **opts)
         self.run("symbolic-ref", "HEAD", "refs/heads/main", **opts)
 
+    @staticmethod
+    def sealed_git_mode(entry):
+        """Both legacy admitted modes and v2 normalized entries encode one Git file class."""
+        modes = {0o644: "100644", 0o755: "100755"}
+        git_mode = modes.get(entry.get("mode"))
+        if entry["kind"] != "file" or git_mode is None or git_mode != entry.get("git_mode"):
+            raise PolicyViolation("Unsafe candidate entry cannot enter a Git tree")
+        return git_mode
+
     def build_tree(self, baseline, seal, artifacts):
         self.run("read-tree", baseline["tree"])
         expected = dict(baseline["inherited"])
@@ -539,14 +582,13 @@ class CandidateGit:
         for path, entry in sorted(seal.entries.items()):
             if entry["kind"] == "directory":
                 continue
-            if entry["kind"] != "file" or entry["mode"] not in {0o644, 0o755}:
-                raise PolicyViolation("Unsafe candidate entry cannot enter a Git tree")
+            mode = self.sealed_git_mode(entry)
             raw = artifacts.bytes(entry["object"])
             if digest(raw) != entry["hash"] or len(raw) != entry["size"]:
                 raise StateConflict("Candidate archive changed before Git tree construction")
             oid = self.run("hash-object", "-w", "--stdin", raw=raw).decode().strip()
-            expected[path] = {"mode": entry["git_mode"], "kind": "blob", "oid": oid}
-            rows.append(entry["git_mode"].encode() + b" " + oid.encode() + b"\t" + path.encode() + b"\0")
+            expected[path] = {"mode": mode, "kind": "blob", "oid": oid}
+            rows.append(mode.encode() + b" " + oid.encode() + b"\t" + path.encode() + b"\0")
         self.run("update-index", "-z", "--index-info", raw=b"".join(rows))
         tree = self.run("write-tree").decode().strip()
         if self.entries(tree) != expected:
@@ -564,13 +606,12 @@ class CandidateGit:
         for path, entry in seal.entries.items():
             if entry['kind'] == 'directory':
                 continue
-            if entry['kind'] != 'file' or entry['mode'] not in {0o644, 0o755}:
-                raise PolicyViolation('Unsafe candidate entry cannot verify a Git tree')
+            mode = self.sealed_git_mode(entry)
             raw = artifacts.bytes(entry['object'])
             if len(raw) != entry['size'] or digest(raw) != entry['hash']:
                 raise StateConflict('Candidate archive changed before tree verification')
             oid = algorithm(b'blob ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
-            expected[path] = {'mode': entry['git_mode'], 'kind': 'blob', 'oid': oid}
+            expected[path] = {'mode': mode, 'kind': 'blob', 'oid': oid}
         if self.entries(tree) != expected:
             raise StateConflict('Private tree differs from complete sealed and inherited membership')
 
@@ -884,6 +925,8 @@ class WorkspaceManager:
                 raise StateConflict("Stage integration baseline changed before handoff")
             intent = {"version": 1, "target": str(target), "before": before, "commit": commit,
                       "tree": data["commit_intent"]["tree"], "seal": ref.seal, "acceptance": data["acceptance"]}
+            if seal.version == 2:
+                intent["comparison"] = 2
             if omitted_anchors:
                 intent["git_omitted_anchors"] = omitted_anchors
             if legacy_mode:
@@ -893,7 +936,7 @@ class WorkspaceManager:
         if (intent["target"] != str(target) or intent["commit"] != commit or intent["seal"] != ref.seal
                 or intent["acceptance"] != data["acceptance"] or intent["before"] != data["baseline"]["commit"]
                 or intent.get("git_omitted_anchors", []) != omitted_anchors
-                or intent.get("legacy_plan_mode") != legacy_mode):
+                or intent.get("comparison", 1) != seal.version or intent.get("legacy_plan_mode") != legacy_mode):
             raise StateConflict("Stage handoff intent changed")
         if before_handoff is not None:
             before_handoff(ref, data)
@@ -914,7 +957,7 @@ class WorkspaceManager:
                         raise StateConflict("Stage handoff would overwrite an unowned path, including ignored user files")
                 elif before["kind"] == "directory":
                     with directory_fd(path) as directory:
-                        if stat.S_IMODE(os.fstat(directory).st_mode) != before["mode"]:
+                        if observed_mode(path, os.fstat(directory), seal.version, self.root) != before["mode"]:
                             raise StateConflict("Stage directory preimage mode changed")
                     if change["after"] and change["after"]["kind"] != "directory":
                         known = data["baseline"]["accepted_entries"]
@@ -922,7 +965,7 @@ class WorkspaceManager:
                             raise StateConflict("Stage directory replacement contains unowned user data")
                 else:
                     with directory_fd(path.parent) as parent, regular_file(parent, path.name) as stream:
-                        if (stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != before["mode"]
+                        if (observed_mode(path, os.fstat(stream.fileno()), seal.version, self.root) != before["mode"]
                                 or digest(stream.read()) != before["hash"]):
                             raise StateConflict("Stage source preimage changed before handoff")
             git(target, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
@@ -946,6 +989,9 @@ class WorkspaceManager:
             raise StateConflict("Stage handoff Git result differs from its fixed intent")
         # Check real checkout bytes and mode, not merely tree identity. This does
         # not read inherited secret bodies or copy source into the checkout.
+        if intent.get("comparison", 1) != seal.version:
+            raise StateConflict("Stage handoff has a different source comparison version")
+        private_root = Path(seal.source).parents[3]
         for name, entry in seal.entries.items():
             if name in intent.get("git_omitted_anchors", []):
                 if (entry["kind"] != "directory" or os.path.lexists(target / name)
@@ -955,7 +1001,7 @@ class WorkspaceManager:
                 continue
             if entry["kind"] == "directory":
                 with directory_fd(target / name) as directory:
-                    if stat.S_IMODE(os.fstat(directory).st_mode) != entry["mode"]:
+                    if observed_mode(target / name, os.fstat(directory), seal.version, private_root) != entry["mode"]:
                         raise StateConflict("Stage checkout directory mode differs from the accepted source")
                 continue
             if entry["kind"] != "file":
@@ -963,7 +1009,7 @@ class WorkspaceManager:
             path = target / name
             with directory_fd(path.parent) as parent, regular_file(parent, path.name) as stream:
                 info = os.fstat(stream.fileno())
-                if stat.S_IMODE(info.st_mode) != entry["mode"] or digest(stream.read()) != entry["hash"]:
+                if observed_mode(path, info, seal.version, private_root) != entry["mode"] or digest(stream.read()) != entry["hash"]:
                     raise StateConflict("Stage checkout bytes or mode differ from the accepted source")
         if observe_git(target, "status", "--porcelain", "--untracked-files=all"):
             raise StateConflict("Stage checkout changed during handoff verification")
@@ -1389,7 +1435,7 @@ class WorkspaceManager:
             mode = "120000"
         elif path.is_file():
             content = path.read_bytes()
-            mode = "100755" if path.stat().st_mode & 0o111 else "100644"
+            mode = "100755" if path.stat().st_mode & stat.S_IXUSR else "100644"
         elif path.exists():
             return {"directory": True}
         else:
@@ -1481,18 +1527,36 @@ class WorkspaceManager:
             raise StateConflict("Retained skill delivery lost its candidate run")
         return require(Store(self.project, readonly=True), run, journal)
 
-    def publish(self, target: str, old: str, candidate: str, *, publication=None):
+    def publish(self, target: str, old: str, candidate: str, journal=None, *, publication=None):
         self.clean_target(target, **({"publication": publication} if publication is not None else {}))
         if self.head(target) != old:
             raise StateConflict("Target advanced before publication; reintegration required")
+        if journal is None:
+            journal = {"target": target, "old": old, "candidate": candidate, "source_comparison": 2,
+                       "manifest": self.publication_manifest(old, candidate)}
+        if (journal["target"], journal["old"], journal["candidate"]) != (target, old, candidate):
+            raise StateConflict("Publication journal does not own the requested fast-forward")
         from .skill_origin import observe_git
-        (observe_git if publication is not None else git)(self.project, "merge", "--ff-only", "--no-overwrite-ignore", candidate)
+        self.check_publication_paths(journal["manifest"], git_observer=observe_git if publication else None)
+        # Use the same checked per-file writes on first publication and on
+        # replay. A Git checkout can recreate an existing private file as 0644.
+        self.recover_publication(journal)
 
     def recover_publication(self, journal: dict):
         """Repair only journal-attributable pre/post images; never reset a user's tree."""
         target, old, new = journal["target"], journal["old"], journal["candidate"]
         from .skill_origin import observe_git
         selected_git = observe_git if journal.get("retained_skill_inputs") else git
+        comparison = journal.get("source_comparison", 1)
+        if comparison not in (1, 2):
+            raise StateConflict("Unknown publication source comparison")
+        if comparison == 2:
+            if old:
+                try:
+                    selected_git(self.project, "merge-base", "--is-ancestor", old, new)
+                except AA2Error as exc:
+                    raise StateConflict("Public source publication requires a fast-forward") from exc
+            directory_access(self.project)
         retained_skills = self.retained_skill_paths(journal)
         observer = selected_git if journal.get("retained_skill_inputs") else None
         current = self.head(target)
@@ -1520,6 +1584,9 @@ class WorkspaceManager:
                 raise StateConflict("Publication conversion policy changed during recovery")
         for name, images in manifest.items():
             actual = self.publication_entry(name, manifest, git_observer=observer)
+            if comparison == 2 and actual and actual.get("mode") in {"100644", "100755"}:
+                path = self.project / name
+                observed_mode(path, path.lstat(), comparison)
             if actual == {"directory": True} and (images["before"] is None or images["after"] is None):
                 self._attributable_directory(name, manifest, recovery=True, git_observer=observer)
                 continue
@@ -1574,7 +1641,13 @@ class WorkspaceManager:
                 else:
                     if path.is_symlink():
                         path.unlink()
-                    atomic_write(path, content, 0o755 if after["mode"] == "100755" else 0o644)
+                    if comparison == 2:
+                        regular_before = (images["before"] or {}).get("mode") in {"100644", "100755"}
+                        write_public_file(path, content, after["mode"] == "100755",
+                                          images["before_bytes"] if regular_before else None,
+                                          regular_before and images["before"]["mode"] == "100755")
+                    else:
+                        atomic_write(path, content, 0o755 if after["mode"] == "100755" else 0o644)
         selected_git(self.project, "read-tree", new)
         selected_git(self.project, "update-ref", f"refs/heads/{target}", new, current or "0" * len(new))
         publication = ((journal["candidate_binding"]["candidate"]["run"], journal)

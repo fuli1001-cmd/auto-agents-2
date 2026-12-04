@@ -52,10 +52,10 @@ class CandidatePrototype:
     def accepted_source(self, rid, work, prototype):
         """Resolve original accepted bytes for cached observation and consent."""
         import os
-        import stat
 
         from .candidate_workspace import SourceSeal
         from .safe_files import directory_fd, regular_file
+        from .source_permissions import observed_mode
         refs = prototype.get("document_refs", [])
         if len(refs) != 1 or refs[0].get("path") != REPORT:
             raise StateConflict("Accepted prototype lacks its exact explanation document")
@@ -78,7 +78,7 @@ class CandidatePrototype:
                 continue
             path = work / name
             with directory_fd(path.parent) as parent, regular_file(parent, path.name) as stream:
-                if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != entry["mode"] or digest(stream.read()) != entry["hash"]:
+                if observed_mode(path, os.fstat(stream.fileno()), seal.version, self.store.root) != entry["mode"] or digest(stream.read()) != entry["hash"]:
                     raise StateConflict("Current prototype bytes or mode differ from their sealed acceptance")
         if prototype_identity(work, prototype.get("browser_actions", [])) != prototype_identity(Path(ref.source), prototype.get("browser_actions", [])):
             raise StateConflict("Current prototype membership differs from its sealed acceptance")

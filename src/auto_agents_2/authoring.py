@@ -371,6 +371,11 @@ class AuthoringService:
                 raise StateConflict("Author seal reconciliation changed candidate ownership")
             self.candidates.verify_seal(current, current.seal)
             ref = current
+        if saved["status"] == "sealed" and (lifecycle.get("mode_adoption") or {}).get("seal") == ref.seal:
+            adopted = ref.model_copy(update={"version": 2})
+            if adopted.model_dump() != lifecycle.get("ref"):
+                raise StateConflict("Migrated plan author no longer owns its original result")
+            ref = adopted
         data = self.candidates.record(ref)
         if initial_repair:
             from .candidate_initial_repair import require_author_initialization

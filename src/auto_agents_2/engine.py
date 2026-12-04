@@ -4354,6 +4354,9 @@ class WorkflowEngine:
                 or document.tasks[0].depends_on or document.preview or document.runtime_prepare
                 or document.environment_file or document.requirements_file or verification_only or rebuilding):
             raise PolicyViolation("First isolated Codex project requires one non-UI task without external dependencies")
+        if published_consumer is None and ref.version == 1 and pending.get("author_metadata"):
+            ref = candidates.adopt_plan_precheck(ref, pending)
+            pending = {**pending, "candidate": ref.model_dump()}
         data, work = candidates.record(ref), Path(ref.source)
         candidates.verify_seal(ref, ref.seal)
         if pending.get("integrated"):

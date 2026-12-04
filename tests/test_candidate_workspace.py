@@ -37,7 +37,8 @@ def candidate(tmp_path):
     service = CandidateWorkspace(store, resources)
     spec = CandidateSpec(run=rid, operation="task/1", stage="implement", purpose="implementation",
                          generation=1, allowed_paths=["*"])
-    ref = service.create(spec, git(project, "rev-parse", "HEAD"))
+    # This fixture exercises the persisted v1 lifecycle, including its exact-mode gate.
+    ref = service.create(spec, git(project, "rev-parse", "HEAD"), comparison=1)
     return service, ref, project
 
 

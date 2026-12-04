@@ -233,16 +233,15 @@ class DeliveryCoordinator:
             if expected is not None and policy != expected:
                 raise StateConflict("Publication conversion policy changed after verification")
             journal["checkout_policy"] = policy
+            journal["source_comparison"] = 2
             journal["manifest"] = self.workspaces.publication_manifest(journal["old"], journal["candidate"], Path(journal["work"]), **observation)
             self.workspaces.check_publication_paths(journal["manifest"], **observation)
             journal["index_before"] = (observe_git if observation else git)(project, "write-tree")
             journal["publication_started"] = True
             self.save(rid, journal, "publishing")
             try:
-                self.workspaces.publish(journal["target"], journal["old"], journal["candidate"],
+                self.workspaces.publish(journal["target"], journal["old"], journal["candidate"], journal,
                     **({"publication": (rid, journal)} if journal.get("retained_skill_inputs") else {}))
-                # Git may leave canonical-equal files untouched after an attribute change.
-                self.workspaces.recover_publication(journal)
             except AA2Error:
                 # A clean external commit won the race before Git touched our candidate.
                 current = self.workspaces.head(journal["target"])

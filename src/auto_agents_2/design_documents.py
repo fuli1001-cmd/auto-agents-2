@@ -79,10 +79,12 @@ class DesignDocuments:
             raise StateConflict("Design review artifact is unavailable or changed; preserve the candidate") from exc
 
     def verify(self, work, pending):
+        from .workspace import prepared_mode_matches
+
         for item in pending["prepared"]:
             path, _ = write_path(work, item["path"])
             current = digest(path.read_bytes()) if path.is_file() else None
-            if current != item["after"] or path.exists() and path.stat().st_mode & 0o777 != item["mode"]:
+            if current != item["after"] or path.exists() and not prepared_mode_matches(path, item):
                 raise StateConflict("Design document changed after review; preserve the candidate and user edits")
         if pending.get("review_documents") is not None and self.manifest(work) != pending["review_documents"]:
             raise StateConflict("Design document set changed after review; preserve the candidate and user edits")
