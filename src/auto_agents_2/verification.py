@@ -272,10 +272,13 @@ class VerificationService:
             if batch_key:
                 self._publish_batch(run["id"], batch_key, {**batch, "phase": "interrupted", "checks": [r.model_dump() for r in results]})
             raise
-        except Exception:
-            activity.finish("error")
+        except Exception as exc:
+            activity.fail(exc)
             raise
-        activity.finish("success" if passed(results) else "error")
+        if passed(results):
+            activity.finish()
+        else:
+            activity.finish("error", diagnostic="checks_failed")
         if batch_key:
             self._publish_batch(run["id"], batch_key, {**batch, "phase": "completed", "checks": [r.model_dump() for r in results]})
         return results

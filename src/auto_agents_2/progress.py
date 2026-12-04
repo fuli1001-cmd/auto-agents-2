@@ -49,8 +49,8 @@ def observe_activity(store, run_id, label):
     except (asyncio.CancelledError, KeyboardInterrupt):
         activity.finish("interrupted")
         raise
-    except BaseException:
-        activity.finish("error")
+    except BaseException as exc:
+        activity.fail(exc)
         raise
     else:
         if not activity.finished:
@@ -78,11 +78,17 @@ class Activity:
         self._event(self.run_id, "activity.progress", {"activity": self.id, "done": done, "total": total,
                                                           "last_output": self.last_output})
 
-    def finish(self, outcome="success"):
+    def fail(self, exc):
+        reason = next((code for cls, code in ((TimeoutError, "timeout"), (PermissionError, "permission"),
+                                              (FileNotFoundError, "missing_file")) if isinstance(exc, cls)), None)
+        self.finish("error", diagnostic=reason)
+
+    def finish(self, outcome="success", *, diagnostic=None):
         if self.finished:
             return
         self.finished = True
         self._event(self.run_id, "activity.finished", {"activity": self.id, "outcome": outcome,
+                                                          **({"diagnostic": diagnostic} if diagnostic else {}),
                                                           "last_output": self.last_output})
 
     def _event(self, *args):

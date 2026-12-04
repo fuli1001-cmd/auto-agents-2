@@ -156,3 +156,19 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":1,"output_toke
 
 def test_timeout_keyword_is_not_a_provider_timeout_verdict():
     assert diagnostic_summary("internal worker timed out; timeout=5") == "provider 诊断输出"
+
+
+@pytest.mark.parametrize("diagnostic, reason", [
+    ("provider 连接异常", "与模型服务的连接出现问题"),
+    ("EXAMPLE_PRIVATE_DETAIL", "具体原因尚未确认"),
+])
+def test_provider_switch_and_failure_message(diagnostic, reason):
+    output = StringIO()
+    display = ProgressDisplay(Console(file=output, width=200), False)
+    display.event(event("provider.changed", 99, to="alternate"))
+    display.event(event("agent.started", 100, stage="review"))
+    display.event(event("agent.finished", 101, outcome="error", diagnostic=diagnostic))
+    rendered = output.getvalue()
+    assert "当前 provider：alternate" in rendered
+    assert any("失败" in line and reason in line for line in rendered.splitlines())
+    assert diagnostic not in rendered

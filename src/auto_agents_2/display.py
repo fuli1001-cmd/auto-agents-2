@@ -49,7 +49,29 @@ def agent_label(data):
                        ("plan-review", "任务规划审查"), ("test-change-review", "复核项目检查")):
         if key in operation:
             label = value
-    return label
+    model = data.get("model") or data.get("display_model") or "模型未知"
+    effort = data.get("effort") or data.get("display_effort") or "思考深度未知"
+    return f"{label}｜{data.get('level') or '档位未知'} | {model} {effort}"
+
+
+FAILURE_REASONS = {
+    "provider response incomplete (max_output_tokens)": "模型回复过长，未能完整返回",
+    "provider 限流或容量不足": "模型服务当前繁忙",
+    "provider 连接异常": "与模型服务的连接出现问题",
+    "provider 认证或权限异常": "模型服务未能确认登录状态或访问权限",
+    "provider 配置或参数异常": "模型服务无法使用当前设置",
+    "provider 正在重试或重连": "模型服务重试期间未能完成请求",
+    "provider 输入超过 CLI 长度上限": "本次发送的内容过长",
+    "provider 会话超过模型上下文容量": "本次对话过长",
+    "provider 只读材料挂载超过沙箱参数上限": "本次需要读取的材料过多",
+    "provider 所选模型不可用或不受支持": "所选模型当前不可用",
+    "保留的原生证据包含命令操作拒绝，具体规则未明": "执行命令的请求被拒绝",
+    "保留的原生证据包含工具操作拒绝，具体规则未明": "使用工具的请求被拒绝",
+    "checks_failed": "有项目检查未通过",
+    "timeout": "等待时间过长",
+    "permission": "缺少完成此操作的权限",
+    "missing_file": "找不到需要的文件或程序",
+}
 
 
 @dataclass
@@ -99,16 +121,18 @@ class ProgressDisplay:
         if not self.tty:
             self.message(f"[{time.strftime('%H:%M:%S', time.localtime(when))}] {label}")
 
-    def finish(self, key, when, outcome):
+    def finish(self, key, when, outcome, reason=None):
         step = self.steps.pop(key, None)
         if step:
-            self.message(step.line(when, outcome))
+            self.message(step.line(when, outcome) + (f"｜{reason}" if reason else ""))
 
     def event(self, event):
         kind, data, when = event["kind"], event["data"], event["time"]
         key = data.get("attempt", data.get("activity", "agent"))
         if kind == "agent.started":
             self.start(key, agent_label(data), when)
+        elif kind == "provider.changed":
+            self.message(f"当前 provider：{data['to']}")
         elif kind == "activity.started":
             label = re.sub(r"（[^）]+）(?:｜.*)?$", "", user_text(data["label"]))
             self.start(key, label, when, data.get("total"))
@@ -120,7 +144,13 @@ class ProgressDisplay:
                 step.done = data.get("done", step.done)
                 step.total = data.get("total", step.total)
         elif kind in {"agent.finished", "activity.finished"}:
-            self.finish(key, when, data.get("outcome", "success" if data.get("complete") else "error"))
+            outcome = data.get("outcome", "success" if data.get("complete") else "error")
+            reason = None
+            if outcome == "error":
+                fallback = ("未取得可用的模型结果，具体原因尚未确认" if kind == "agent.finished"
+                            else "操作未能完成，具体原因尚未确认")
+                reason = FAILURE_REASONS.get(data.get("diagnostic"), fallback)
+            self.finish(key, when, outcome, reason)
         elif kind == "agent.retrying":
             self.message(f"当前步骤暂时未完成，{data['delay']} 秒后自动重试。")
         elif kind == "question.waiting":

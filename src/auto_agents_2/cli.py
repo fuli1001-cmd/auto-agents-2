@@ -158,7 +158,7 @@ class ProgressDisplayError(AA2Error):
 async def execute(project, requirements=None, provider=None, run_id=None, *, requirements_text=None, stop_after=None):
     if requirements_text is not None and (requirements is not None or run_id is not None):
         raise AA2Error("需求文本不能与需求文件或恢复迭代 ID 同时提供")
-    configuration(project)
+    config = configuration(project)
     store = Store(project)
     new_iteration = requirements is not None or requirements_text is not None
     if new_iteration and store.current(unfinished=True):
@@ -173,6 +173,7 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
     input_ready = asyncio.Event()
     with store.connect() as db:
         cursor = db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+    console.print(Text(f"当前 provider：{config.load().active_provider}"))
     session = PromptSession() if sys.stdin.isatty() and sys.stdout.isatty() else None
     display = asyncio.create_task(render(store, stop, paused, cursor, input_ready))
 

@@ -11,7 +11,7 @@ from auto_agents_2.transports import CodexTransport
 
 
 @pytest.mark.parametrize("tty", [False, True])
-async def test_runtime_shows_only_stage_and_progress(tmp_path, monkeypatch, tty):
+async def test_runtime_shows_stage_and_model_settings(tmp_path, monkeypatch, tty):
     settings = {"model": "custom-model", "effort": "high"}
     store = Store(tmp_path)
     store.event(None, "agent.started", {
@@ -31,7 +31,7 @@ async def test_runtime_shows_only_stage_and_progress(tmp_path, monkeypatch, tty)
     await cli.render(store, stop, asyncio.Event(), 0)
     rendered = output.getvalue()
     assert "开发实现" in rendered
-    assert all(field not in rendered for field in ("custom-provider", "custom-level", "custom-model", "high"))
+    assert "custom-level | custom-model high" in rendered
     assert policy_message not in rendered
 
 
@@ -53,8 +53,7 @@ def test_clarification_completion_uses_selected_native_profile_settings(tmp_path
         "stage": "clarify", "provider": "codex", "level": "deep", **effective, **settings,
     }})
     display.event({"kind": "agent.finished", "time": 1132, "data": {"outcome": "success"}})
-    assert "需求澄清｜完成｜耗时 132 秒" in output.getvalue()
-    assert "gpt-6.2-sol" not in output.getvalue()
+    assert "需求澄清｜deep | gpt-6.2-sol max｜完成｜耗时 132 秒" in output.getvalue()
     assert "not_for_the_log" not in output.getvalue()
 
 
