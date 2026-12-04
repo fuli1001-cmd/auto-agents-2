@@ -364,6 +364,7 @@ class ControllerContractError(AA2Error):
         "verification_output_mapping": "AA2 没有为验证命令的已声明输出建立运行目录映射。",
         "delivery_evidence_validator": "AA2 没有连接交付证据校验器。",
         "completion_browser_identity": "AA2 的交付浏览器校验器未返回有效版本标识。",
+        "preview_port_registration": "预览命令需要可核对的端口参数。请在计划中提供 {port} 或一个明确的 --port 数值，浏览器验收尚未启动。",
     }
 
     def __init__(self, reason_code):

@@ -5,6 +5,7 @@ from pathlib import PurePosixPath
 from .dependencies import manifest_reference
 from .errors import AA2Error
 from .models import PlanResult, TaskSpec
+from .preview_command import preview_argv_template
 from .workspace import path_allowed
 
 
@@ -13,6 +14,8 @@ def validate_plan(plan: PlanResult, requirement_ids: set[str], *, coverage_verif
         raise AA2Error("Verification-only planning requires controller-verified satisfied coverage")
     manifest_reference(plan.environment_file, "environment_file")
     manifest_reference(plan.requirements_file, "requirements_file")
+    if plan.preview is not None:
+        preview_argv_template(plan.preview.command.argv)
     tasks = {t.id: t for t in plan.tasks}
     if len(tasks) != len(plan.tasks):
         raise AA2Error("Duplicate task IDs")

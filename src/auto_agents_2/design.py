@@ -23,6 +23,7 @@ from .evidence import NODE_RUNTIME_CACHES
 from .models import validate_browser_actions
 from .network import OWNERSHIP_FAILURE, PreviewProxy, preview_owner
 from .process_ownership import PreviewOwnershipError
+from .preview_command import PORT, preview_argv_template
 from .progress import capture_output, current_activity
 from .prototype_contract import PROTOTYPE_VIEWPORTS
 from .prototype_downloads import DownloadBudget, PassiveDownloads
@@ -585,12 +586,11 @@ async def _inspect_application(spec, workspace, output, environment, sandbox, ro
 
     from .util import contained
 
+    template = preview_argv_template(spec.command.argv)
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    argv = [a.replace("{port}", str(port)) for a in spec.command.argv]
-    if not any("{port}" in a for a in spec.command.argv):
-        raise AA2Error("Preview command must contain a {port} placeholder")
+    argv = [arg.replace(PORT, str(port)) for arg in template]
     cwd = workspace if spec.command.cwd == "." else contained(workspace, spec.command.cwd)
     from .candidate_workspace import current_execution
     writes = [scratch, cwd / ".next", cwd / "dist",

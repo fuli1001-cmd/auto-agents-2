@@ -207,7 +207,10 @@ class CandidateFinal:
         from .diagnostics import references
         from .engine import inspect_application
         from .errors import PrototypeBrowserError
+        from .preview_command import PORT, preview_argv_template
+        from .preview_port_recovery import reserve_after_legacy_refusal
         self.candidates.verify_seal(ref, ref.seal)
+        template = list(preview_argv_template(preview.command.argv))
         identity = digest([ref.model_dump(), preview.model_dump(), environment.execution_binding(),
                            self.engine.delivery.application_browser_version()])
         key = "candidate-final-browser/" + ref.id
@@ -217,16 +220,27 @@ class CandidateFinal:
             key += "/" + digest(operation)
             output = output / digest(operation)
         saved = self.store.get(rid, key)
-        if saved is not None:
-            if saved.get("identity") != identity or saved.get("phase") != "completed":
+        record = {"version": 2, "phase": "started", "identity": identity,
+                  "candidate": ref.model_dump(), "preview_argv_template": template}
+        if saved is not None and saved.get("phase") == "completed":
+            if (saved.get("identity") != identity or saved.get("candidate") != ref.model_dump()
+                    or saved.get("version") not in {1, 2}
+                    or saved["version"] == 2 and saved.get("preview_argv_template") != template):
                 raise StateConflict("Final browser observation is unfinished or changed; preserve it without repeating browser work")
             for artifact in references(saved["results"]):
                 self.artifacts.bytes(artifact)
             if saved.get("error"):
                 raise PrototypeBrowserError(saved["error"], saved["results"])
             return saved["results"]
-        self.store.checkpoint(rid, key, {"version": 1, "phase": "started", "identity": identity,
-                                        "candidate": ref.model_dump()})
+        if saved is None:
+            self.store.checkpoint(rid, key, record)
+        else:
+            legacy = {field: record[field] for field in ("phase", "identity", "candidate")}
+            if (operation is not None or saved != {"version": 1, **legacy} or template == preview.command.argv
+                    or any(PORT in arg for arg in preview.command.argv)):
+                raise StateConflict("Final browser observation is unfinished or changed; preserve it without repeating browser work")
+            history = reserve_after_legacy_refusal(self.store, rid, key, output, saved, record)
+            record["preflight_history"] = history
         error = ""
         try:
             results = await inspect_application(preview, Path(ref.source),
@@ -236,8 +250,7 @@ class CandidateFinal:
             results, error = exc.results, str(exc)
         results = self.engine._archive_visuals(results)
         self.candidates.verify_seal(ref, ref.seal)
-        self.store.checkpoint(rid, key, {"version": 1, "phase": "completed", "identity": identity,
-            "candidate": ref.model_dump(), "results": results, "error": error})
+        self.store.checkpoint(rid, key, {**record, "phase": "completed", "results": results, "error": error})
         if error:
             raise PrototypeBrowserError(error, results)
         return results

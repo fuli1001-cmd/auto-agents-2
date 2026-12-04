@@ -1,4 +1,5 @@
 import base64
+import socket
 import struct
 import sys
 from pathlib import Path
@@ -72,6 +73,29 @@ async def test_backend_preview_reads_sibling_build_inside_real_sandbox(browser_c
                                      SandboxRunner(root), root)
     assert len(rows) == 2 and all(r["status"] == 200 and len(r["actions"]) == 1 for r in rows)
     assert not list((root / "processes").glob("*.json"))
+
+
+async def test_fixed_preview_port_uses_a_fresh_owned_loopback_port(browser_cache, tmp_path):
+    ConfigStore(tmp_path).initialize()
+    work = tmp_path / "site"
+    work.mkdir()
+    (work / "index.html").write_text('<h1 id="status">Owned preview</h1>')
+    (work / "serve.py").write_text(
+        "from argparse import ArgumentParser\nfrom http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler\n"
+        "parser=ArgumentParser(); parser.add_argument('--port',type=int,required=True)\n"
+        "ThreadingHTTPServer(('127.0.0.1',parser.parse_args().port),SimpleHTTPRequestHandler).serve_forever()\n")
+    state = tmp_path / ".aa2"
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        port = occupied.getsockname()[1]
+        preview = PreviewSpec(command=Command(argv=[sys.executable, "serve.py", "--port", str(port)]),
+                              actions=[BrowserAction(action="expect_text", selector="#status", value="Owned preview")])
+        rows = await inspect_application(preview, work, tmp_path / "images", Environment(Path(sys.prefix), "fixture"),
+                                         SandboxRunner(state), state)
+    assert len(rows) == 2 and all(row["status"] == 200 for row in rows)
+    assert preview.command.argv[-1] == str(port)
+    assert not list((state / "processes").glob("*.json"))
 
 
 @pytest.mark.asyncio
