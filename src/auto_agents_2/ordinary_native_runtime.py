@@ -156,6 +156,29 @@ def _codex_review_argv(ticket, effective, app, argv):
     return (*argv[:2], "-s", "read-only", *argv[2:])
 
 
+def selected_node_interpreter(target, command_path, *, home=None):
+    """Resolve the wrapper dependency used by the ordinary Linux launch."""
+    if _linux_elf(target):
+        return None
+    from .toolchain import interpreter_requirement
+
+    if home is None:
+        _, home = _linux_login()
+    nodes = home / ".nvm" / "versions" / "node"
+    if not target.is_relative_to(nodes) or len(target.relative_to(nodes).parts) < 2:
+        raise PolicyViolation("Ordinary provider wrapper has no supported exact Linux Node release")
+    version = nodes / target.relative_to(nodes).parts[0]
+    expected_interpreter = version / "bin" / "node"
+    try:
+        selected = interpreter_requirement(target, {"PATH": command_path})
+        interpreter = Path(selected).resolve(strict=True) if selected is not None else None
+    except (ToolchainUnavailable, OSError, RuntimeError, ValueError):
+        raise PolicyViolation("Selected ordinary Node interpreter is unavailable") from None
+    if interpreter != expected_interpreter or not _linux_elf(expected_interpreter):
+        raise PolicyViolation("Ordinary provider wrapper does not use its selected Linux Node version")
+    return expected_interpreter
+
+
 def prepare_adapter_inputs(ticket, effective, business, argv):
     """Compile only built-in native runtime dependencies and scoped transport variables."""
     if (ticket.kind not in {"codex", "antigravity"} or effective["kind"] != ticket.kind
@@ -169,25 +192,10 @@ def prepare_adapter_inputs(ticket, effective, business, argv):
     runtime = []
     path = [Path("/usr/bin")]
     releases = app / "packages" / "standalone" / "releases"
-    if not _linux_elf(target):
-        from .toolchain import interpreter_requirement
-
-        nodes = home / ".nvm" / "versions" / "node"
-        if not target.is_relative_to(nodes) or len(target.relative_to(nodes).parts) < 2:
-            raise PolicyViolation("Ordinary provider wrapper has no supported exact Linux Node release")
-        version = nodes / target.relative_to(nodes).parts[0]
-        expected_interpreter = version / "bin" / "node"
-        try:
-            selected = interpreter_requirement(target, {"PATH": effective["command_path"]})
-            interpreter = Path(selected).resolve(strict=True) if selected is not None else None
-        except (ToolchainUnavailable, OSError, RuntimeError, ValueError):
-            raise PolicyViolation("Selected ordinary Node interpreter is unavailable") from None
-        if interpreter != expected_interpreter or not _linux_elf(expected_interpreter):
-            raise PolicyViolation("Ordinary provider wrapper does not use its selected Linux Node version")
-        # Only this exact Node release is projected, never other versions,
-        # .nvm, or user bin directories.
-        runtime.append(version)
-        path.insert(0, expected_interpreter.parent)
+    interpreter = selected_node_interpreter(target, effective["command_path"], home=home)
+    if interpreter is not None:
+        runtime.append(interpreter.parent.parent)
+        path.insert(0, interpreter.parent)
     elif ticket.kind == "codex" and target.is_relative_to(releases):
         relative = target.relative_to(releases)
         if len(relative.parts) < 2:

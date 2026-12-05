@@ -22,7 +22,9 @@ from .design_documents import DesignDocuments
 from .errors import (
     AA2Error,
     BusyProject,
+    ConfigurationError,
     InvalidStructuredResponse,
+    PolicyViolation,
     PostCommitError,
     ProviderError,
     RecoveryPathExhausted,
@@ -539,9 +541,17 @@ def _require(condition, reason):
         raise StateConflict(reason, phase="design")
 
 
-def _selection(engine):
+class DesignSelectionChanged(StateConflict):
+    code = "DESIGN_REENTRY_SELECTION_CHANGED"
+
+
+class LegacyInvocationChanged(DesignSelectionChanged):
+    code = "DESIGN_REENTRY_LEGACY_INVOCATION_CHANGED"
+
+
+def _selection(engine, version):
     from .native_executable import ExecutableObservation
-    from .ordinary_native_runtime import selected_linux_executable
+    from .ordinary_native_runtime import selected_linux_executable, selected_node_interpreter
     from .provider_admission import require_supported_ordinary_selection, select_provider
     from .sandbox import SandboxRunner
 
@@ -559,13 +569,43 @@ def _selection(engine):
         "execution", "cleanup", "attachment_capture", "shared_cache", "prompting",
     })
     selected = {stage: engine.config.resolve_ordinary(stage, config=cfg) for stage in ("design", "review")}
-    executables = {binary: digest(asdict(selected_linux_executable(binary)))
+    executables = {binary: selected_linux_executable(binary)
                    for binary in dict.fromkeys(row["binary"] for row in selected.values())}
-    return {"provider": cfg.active_provider, "revision": cfg.config_revision, "sensitive_paths": digest(cfg.sensitive_paths),
-            "invocation": digest([redact(invocation), {stage: row["command_path"] for stage, row in selected.items()}]),
-            "sandbox": digest([cfg.sandbox_binary, asdict(sandbox)]),
-            "executables": {stage: executables[row["binary"]] for stage, row in selected.items()},
-            **{stage: row["fingerprint"] for stage, row in selected.items()}}
+    selection = {"provider": cfg.active_provider, "revision": cfg.config_revision, "sensitive_paths": digest(cfg.sensitive_paths),
+                 "sandbox": digest([cfg.sandbox_binary, asdict(sandbox)]),
+                 "executables": {stage: digest(asdict(executables[row["binary"]])) for stage, row in selected.items()},
+                 **{stage: row["fingerprint"] for stage, row in selected.items()}}
+    if version == 1:
+        paths = {stage: row["command_path"] for stage, row in selected.items()}
+        selection["invocation"] = digest([redact(invocation), paths])
+    elif version == 2:
+        interpreters = {}
+        observations = {}
+        for stage, row in selected.items():
+            target = Path(executables[row["binary"]].path)
+            node = selected_node_interpreter(target, row["command_path"])
+            if node is not None and node not in observations:
+                observations[node] = digest(asdict(ExecutableObservation.read(node)))
+            interpreters[stage] = observations.get(node)
+        selection["interpreters"] = interpreters
+        selection["invocation"] = digest(redact(invocation))
+    else:
+        raise StateConflict("Unknown design authorization version", phase="design")
+    return selection
+
+
+def _checked_selection(engine, version, expected):
+    try:
+        selection = _selection(engine, version)
+    except (ConfigurationError, PolicyViolation) as exc:
+        if expected is None:
+            raise
+        raise DesignSelectionChanged("Could not verify the authorized design launch configuration", phase="design") from exc
+    if expected is not None and selection != expected:
+        if version == 1 and {**selection, "invocation": expected.get("invocation")} == expected:
+            raise LegacyInvocationChanged("Legacy invocation settings or command search path changed", phase="design")
+        raise DesignSelectionChanged("Design authorization launch settings changed", phase="design")
+    return selection
 
 
 def _upstream(store, db, run, get):
@@ -679,7 +719,7 @@ def _prove_corrected_review(engine, db, run, phase, ref, record):
     return proof, documents
 
 
-def _quote(engine, db, run, direction, *, pending=None, permit=None):
+def _quote(engine, db, run, direction, *, version=2, expected_selection=None, pending=None, permit=None):
     from .design_documents import DESIGN_SCOPES
     from .review_authority import VERSION
     from .skill_origin import observe_git
@@ -696,6 +736,7 @@ def _quote(engine, db, run, direction, *, pending=None, permit=None):
              and review.get("approved") is False and not phase.get("integrated") and "native_rejection" not in phase
              and exhausted == _corrected_exhaustion(review),
              "Run has no recorded format-corrected architecture rejection")
+    selection = _checked_selection(engine, version, expected_selection)
     ref = CandidateRef.model_validate(phase["candidate"])
     record = candidates.record(ref)
     spec = record["spec"]
@@ -735,11 +776,11 @@ def _quote(engine, db, run, direction, *, pending=None, permit=None):
              and not get(f"recovery/gate-history/{generation}")
              and not get("authoring/" + successor) and not get("skills/candidate-reservation/" + successor),
              "The integration baseline or single successor slot is already occupied")
-    return {"version": 1, "run": run, "generation": generation, "rejection": proof,
+    return {"version": version, "run": run, "generation": generation, "rejection": proof,
             "phase_sha256": digest(phase), "exhaustion_sha256": digest(exhausted), "candidate": ref.id,
             "seal": ref.seal, "documents": documents, "integration": baseline, "upstream": upstream,
             "prototype_admission": digest(prototype), "managed_cleanup": {key: digest(row) for key, row in cleanup.items()},
-            "selection": _selection(engine), "direction": direction,
+            "selection": selection, "direction": direction,
             "scope": {"candidate_generation": generation + 2, "design_attempts": 1, "read_only_reviews": 1,
                       "allowed_paths": DESIGN_SCOPES, "stop_before": "design_acceptance"}}
 
@@ -753,7 +794,8 @@ def _authorization(store, db, run):
         receipt = store.checkpoint_get_db(db, run, key)
         quote = receipt["quote"]
         _require(receipt == {"actor": "human", "decision": "authorize", "quote": quote, "sha256": digest(quote)}
-                 and quote["version"] == 1 and quote["run"] == run
+                 and type(quote["version"]) is int and quote["version"] in (1, 2)
+                 and isinstance(quote["selection"], dict) and quote["run"] == run
                  and key == CORRECTED + quote["rejection"]["parent"] + "/authorized"
                  and all(record.startswith(key.removesuffix("authorized")) for record in records),
                  "Operator design re-entry receipt changed")
@@ -997,7 +1039,8 @@ class CorrectedDesignRejection:
                       get(_EXHAUSTED)["reason"], True, []) and not pending.get("correction_permit")
                       and pending.get("evaluation") == (get("replanning/progress") or {}).get("evaluations")),
                  "Design reset lost its exact operator authorization")
-        _require(_quote(self.engine, db, self.run, self.quote["direction"], pending=pending,
+        _require(_quote(self.engine, db, self.run, self.quote["direction"], version=self.quote["version"],
+                        expected_selection=self.quote["selection"], pending=pending,
                         permit=permit) == self.quote, "The authorized architecture rejection changed")
 
     def prepare(self):
@@ -1067,11 +1110,12 @@ class CorrectedDesignRejection:
                  and {key: digest(row) for key, row in cleanup.items()} == quote["managed_cleanup"]
                  and all(archived.get(key) == get(key) for key in self.preserve)
                  and digest(get(_EXHAUSTED)) == quote["exhaustion_sha256"]
-                 and _upstream(store, db, run, get) == quote["upstream"] and _selection(self.engine) == quote["selection"]
+                 and _upstream(store, db, run, get) == quote["upstream"]
                  and _integration(store, run, self.integration, quote["integration"]["head"],
                                   git_observer=observe_git, reject_gitlinks=True) == quote["integration"]
                  and digest(_prototype(self.engine, run, self.integration)) == quote["prototype_admission"],
                  "Design successor lost its original rejection, reset or upstream inputs")
+        _checked_selection(self.engine, quote["version"], quote["selection"])
         DesignDocuments(self.engine).verify_review_artifact(phase)
         _require(self.engine.artifacts.json(proof["proposal_artifact"]) == phase["review"],
                  "The corrected response artifact is unavailable")
@@ -1272,6 +1316,8 @@ class CorrectedDesignRejection:
                               artifact=phase["review_artifact"])
             if code:
                 result["code"] = code
+            if code in (DesignSelectionChanged.code, LegacyInvocationChanged.code):
+                store._event(db, run, "design_reentry.blocked", {"code": code})
             store._put(db, run, self.stop_key, result, corrected_design_reentry=True)
             store._update_run(db, run, status="PAUSED", pause_reason="corrected_design_reentry_" + status)
         return store.run(run)

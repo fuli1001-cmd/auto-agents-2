@@ -186,7 +186,11 @@ class ProgressDisplay:
         elif kind == "task.baseline_refreshed":
             self.message("前面的任务有更新，正在检查当前任务。")
         elif kind == "design_reentry.blocked" and data.get("code") == "CANDIDATE_WORKSPACE_PREPARATION":
-            self.message("准备工作时暂停，已保存进度。")
+            self.message("候选工作区准备暂停，已保存进度。")
+        elif kind == "design_reentry.blocked" and data.get("code") == "DESIGN_REENTRY_LEGACY_INVOCATION_CHANGED":
+            self.message("架构修订已暂停。启动配置或完整 PATH 与旧授权不符，请核对授权时使用的环境。")
+        elif kind == "design_reentry.blocked" and data.get("code") == "DESIGN_REENTRY_SELECTION_CHANGED":
+            self.message("架构修订已暂停。无法按授权记录确认当前启动配置或工具。")
         elif kind == "plan.patch_activated":
             self.message("任务计划已更新，将重新检查受影响的任务。")
         elif kind == "replan.completed":

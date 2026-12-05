@@ -2,10 +2,12 @@
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
 import tarfile
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -14,6 +16,7 @@ from test_design_rejection import design_review_attempts, retained_design_defect
 from test_design_rejection import workflow as workflow
 
 from auto_agents_2 import design_rejection
+from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.state_codec import checkpoint_wire_bytes_db
 from auto_agents_2.util import digest
 
@@ -255,6 +258,80 @@ def authorize(workflow, run):
     return design_rejection.CORRECTED + planned["quote"]["rejection"]["parent"], receipt
 
 
+def authorize_legacy(workflow, run):
+    # Serialize the v1 contract while allowing the fixture to use current candidate records.
+    with pytest.MonkeyPatch.context() as issuer:
+        issuer.setattr(design_rejection, "_quote", partial(design_rejection._quote, version=1))
+        return authorize(workflow, run)
+
+
+@pytest.mark.parametrize("workflow", ["design-format-reentry-approved"], indirect=True)
+@pytest.mark.parametrize("version", [1, 2])
+async def test_resume_design_after_search_path_change(workflow, monkeypatch, version):
+    run = await initial(workflow, monkeypatch)
+    store = workflow.store
+    slot, receipt = (authorize_legacy if version == 1 else authorize)(workflow, run)
+    assert receipt["quote"]["version"] == version
+    original_path = os.environ["PATH"]
+    started = events(store, run, "agent.started")
+    monkeypatch.setenv("PATH", str(workflow.project / "unused-bin") + os.pathsep + original_path)
+    if version == 1:
+        status, output = cli(workflow, run, 0o22)
+        assert status == 0 and "完整 PATH" in " ".join(output.split()), output
+        assert events(store, run, "design_reentry.blocked")[-1]["code"] == "DESIGN_REENTRY_LEGACY_INVOCATION_CHANGED"
+        assert events(store, run, "agent.started") == started
+        assert store.get(run, slot + "/reset") is None
+        monkeypatch.setenv("PATH", original_path)
+    else:
+        original_config = workflow.config.path.read_bytes()
+        config = json.loads(original_config)
+        config["execution"]["infra_retries"] += 1
+        workflow.config.path.write_text(json.dumps(config))
+        status, output = cli(workflow, run, 0o22)
+        assert status == 0 and "架构修订已暂停" in output, output
+        assert events(store, run, "design_reentry.blocked")[-1]["code"] == "DESIGN_REENTRY_SELECTION_CHANGED"
+        assert events(store, run, "agent.started") == started
+        workflow.config.path.write_bytes(original_config)
+    status, output = cli(workflow, run, 0o22)
+    assert status == 0, output
+    attempts = events(store, run, "agent.started")[len(started):]
+    assert [row["stage"] for row in attempts] == ["design", "review"]
+    assert store.get(run, slot + "/finished")["status"] == "approved"
+    assert store.get(run, slot + "/authorized") == receipt
+
+
+@pytest.mark.parametrize("workflow", ["design-format-reentry-approved"], indirect=True)
+def test_design_selection_tracks_the_selected_node(workflow, monkeypatch):
+    home = workflow.project.parent / "synthetic-linux-home"
+    bindir = home / ".nvm/versions/node/v22-fixture/bin"
+    bindir.mkdir(parents=True)
+    provider = bindir / "codex"
+    provider.write_text("#!/usr/bin/env node\n")
+    provider.chmod(0o700)
+    node = bindir / "node"
+    shutil.copy("/usr/bin/true", node)
+    config = json.loads(workflow.config.path.read_bytes())
+    config["providers"]["codex"]["binary"] = str(provider)
+    workflow.config.path.write_text(json.dumps(config))
+    original_path = os.environ["PATH"]
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + original_path)
+    expected = design_rejection._selection(workflow, 2)
+    assert expected["interpreters"]["design"] == expected["interpreters"]["review"]
+    assert expected["interpreters"]["design"]
+    unused = home / "unused"
+    unused.mkdir()
+    monkeypatch.setenv("PATH", os.pathsep.join(map(str, (unused, bindir, original_path))))
+    assert design_rejection._checked_selection(workflow, 2, expected) == expected
+    shutil.copy("/usr/bin/false", node)
+    with pytest.raises(design_rejection.DesignSelectionChanged):
+        design_rejection._checked_selection(workflow, 2, expected)
+    shutil.copy(node, unused / "node")
+    with pytest.raises(PolicyViolation, match="selected Linux Node version"):
+        design_rejection._selection(workflow, 2)
+    with pytest.raises(design_rejection.DesignSelectionChanged):
+        design_rejection._checked_selection(workflow, 2, expected)
+
+
 async def initial(workflow, monkeypatch, generations=0):
     launcher = workflow.project.parent / "inert-bwrap"
     script = launcher.read_text()
@@ -432,7 +509,7 @@ async def resume_legacy(workflow, run, legacy_source, *, generation, race=False)
     private_before = private_path.read_bytes(), private_path.stat()
     executables = [Path(workflow.sandbox.binary), Path(workflow.config.resolve_ordinary("design")["binary"]).resolve()]
     identities = [(path.stat().st_dev, path.stat().st_ino) for path in executables]
-    slot, receipt = authorize(workflow, run)
+    slot, receipt = authorize_legacy(workflow, run)
     started, spawned = (len(events(store, run, "agent." + kind)) for kind in ("started", "spawned"))
     assert old_stop(workflow, run, slot, legacy_source) == generation - 1
     assert len(events(store, run, "agent.started")) == started
@@ -458,7 +535,7 @@ async def resume_legacy(workflow, run, legacy_source, *, generation, race=False)
 async def test_legacy_requires_exact_unused_evidence(workflow, monkeypatch, legacy_source):
     run = await initial(workflow, monkeypatch)
     store = workflow.store
-    slot, receipt = authorize(workflow, run)
+    slot, receipt = authorize_legacy(workflow, run)
     old_stop(workflow, run, slot, legacy_source)
     starts = events(store, run, "agent.started")
     spawns = events(store, run, "agent.spawned")
@@ -500,7 +577,7 @@ async def test_legacy_requires_exact_unused_evidence(workflow, monkeypatch, lega
 async def test_legacy_process_cut(workflow, monkeypatch, legacy_source, fault, before, after, outcome):
     run = await initial(workflow, monkeypatch)
     store = workflow.store
-    slot, receipt = authorize(workflow, run)
+    slot, receipt = authorize_legacy(workflow, run)
     spawn_count = len(events(store, run, "agent.spawned"))
     start_count = len(events(store, run, "agent.started"))
     old_stop(workflow, run, slot, legacy_source)
@@ -540,7 +617,7 @@ async def test_legacy_process_cut(workflow, monkeypatch, legacy_source, fault, b
 async def test_legacy_refuses_new_launch_evidence_after_admission(workflow, monkeypatch, legacy_source, evidence):
     run = await initial(workflow, monkeypatch)
     store = workflow.store
-    slot, _ = authorize(workflow, run)
+    slot, _ = authorize_legacy(workflow, run)
     old_stop(workflow, run, slot, legacy_source)
     status, output = cli(workflow, run, 0o77, fault="before-review-slot")
     assert status == CUT, output
