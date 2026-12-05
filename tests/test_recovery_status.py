@@ -1,5 +1,6 @@
 """Audit events survive redaction and stay out of ordinary progress output."""
 import asyncio
+import json
 import sqlite3
 from io import StringIO
 from types import SimpleNamespace
@@ -8,12 +9,79 @@ import pytest
 from rich.console import Console
 from test_decisions import ApprovingAgent, configure
 from test_recovery_policy import authorize, ready
+from typer.testing import CliRunner
 
+from auto_agents_2.cli import app
+from auto_agents_2.config import ConfigStore
 from auto_agents_2.decisions import DecisionRequest, DecisionResult, DecisionService
 from auto_agents_2.display import ProgressDisplay
 from auto_agents_2.interaction import choice_spec, question_for_display
+from auto_agents_2.state_codec import CheckpointReader, put_wire_db
 from auto_agents_2.store import Store
 from auto_agents_2.util import digest
+
+
+def test_status_only_reads_current_state_and_history_metadata(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    ConfigStore(tmp_path).initialize()
+    rid = store.admit("fixture", {})["id"]
+    store.update(rid, status="PAUSED", stage="recovery_diagnosis", delivery_phase="prepared")
+    question = store.request(rid, "prototype-approval", "Review the prototype", "fixture-artifact")
+    applied_key = "decisions/applied/fixture"
+    applied = {"request": {"evidence": {"report": "fixture detail " * 10_000}}, "applied": True}
+    details = {applied_key: applied, "issues": {"fixture": {"status": "open"}},
+               "delivery/journal": {"completion_receipt": {"evidence": applied}}}
+    store.checkpoints(rid, {**details, "rounds/T1": {"round": 9}, "plan": {"tasks": [{"id": "T1"}]},
+                            "task_state/T1": {"status": "running"}, "recovery/active": {"attempt": 2}})
+    with store.connect() as db:
+        detail_slots = {row["slot_order"] for row in db.execute(
+            "SELECT slot_order, key FROM checkpoint_records WHERE run_id=?", (rid,)) if row["key"] in details}
+
+    original = CheckpointReader.iter_wire
+
+    def forbid_details(self, slot):
+        assert slot not in detail_slots, "Status opened a historical checkpoint body"
+        return original(self, slot)
+
+    runner = CliRunner()
+    options = ["--project", str(tmp_path), "--run", rid]
+    with monkeypatch.context() as patch:
+        patch.setattr(CheckpointReader, "iter_wire", forbid_details)
+        result = runner.invoke(app, ["status", *options])
+        assert result.exit_code == 0, result.exception
+        status = json.loads(result.stdout)
+        assert status["run"]["status"] == "PAUSED"
+        assert status["run"]["stage"] == "recovery_diagnosis"
+        assert status["questions"][0]["id"] == question["id"]
+        assert status["questions"][0]["artifact_hash"] == "fixture-artifact"
+        assert status["action_budgets"] == {"rounds/T1": {"round": 9}}
+        assert status["recovery_history_counts"] == {"applied_decisions": 1, "permits": 0, "cycles": 0}
+        assert status["recovery"] == {"attempt": 2}
+        assert status["tasks"] == {"T1": {"status": "running"}}
+        assert status["delivery"] == {"delivery_phase": "prepared"}
+
+        result = runner.invoke(app, ["status-history", *options, "--limit", "1"])
+        assert result.exit_code == 0, result.exception
+        page = json.loads(result.stdout)
+        assert page["records"][0]["key"] == applied_key
+        assert page["records"][0]["raw_bytes"] > 100_000
+        assert page["next_after"] == applied_key
+        result = runner.invoke(app, ["status-history", *options, "--after", page["next_after"]])
+        assert result.exit_code == 0, result.exception
+        assert [row["key"] for row in json.loads(result.stdout)["records"]] == [
+            "delivery/journal", "issues", "rounds/T1"]
+
+    result = runner.invoke(app, ["status-history", *options, "--key", applied_key])
+    assert result.exit_code == 0, result.exception
+    assert json.loads(result.stdout) == applied
+    result = runner.invoke(app, ["status-history", *options, "--key", "plan"])
+    assert result.exit_code == 2
+    with store.connect() as db:
+        put_wire_db(db, rid, "recovery/permits/opaque", 42)
+    result = runner.invoke(app, ["status-history", *options, "--key", "recovery/permits/opaque"])
+    assert result.exit_code == 2
+    assert "无法作为 UTF-8 JSON 输出" in result.stdout
+    assert store.run(rid)["status"] == "PAUSED"
 
 
 def render(events):

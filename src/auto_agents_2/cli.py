@@ -436,6 +436,7 @@ def reconcile_process_reboot(
 
 @app.command()
 def status(project: Project = Path("."), run_id: Annotated[str | None, typer.Option("--run")] = None):
+    """显示迭代当前进度。详细记录可用 status-history 查看。"""
     from . import prototype_admission as admission
 
     try:
@@ -446,6 +447,10 @@ def status(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
         prototype = ({"prototype_admission": {"selection": selection,
                      "receipt": store.get(current["id"], admission.RECEIPT),
                      "publication": store.get(current["id"], admission.PUBLICATION)}} if selection else {})
+        counters, history_counts = store.status_recovery_summary(current["id"]) if current else ({}, {})
+        tasks = ((store.get(current["id"], "plan", {}) or {}).get("tasks", []) if current else [])
+        delivery = ({name: current["data"][name] for name in ("delivery_phase", "delivery_commit")
+                     if name in current["data"]} if current else {})
         console.print_json(data={"run": current, "questions": store.pending(current["id"]) if current else [],
                                 **prototype,
                                 "automation_policy": {"enabled": cfg.automation.enabled,
@@ -459,15 +464,37 @@ def status(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
                                 "replanning": store.get(current["id"], "replanning/pending", {}) if current else {},
                                 "recovery": store.get(current["id"], "recovery/active", {}) if current else {},
                                 "fault": store.get(current["id"], "recovery/current-fault", {}) if current else {},
-                                "issues": store.get(current["id"], "issues", {}) if current else {},
-                                "action_budgets": store.recovery_budgets(current["id"]) if current else {},
-                                "recovery_observations": {t.get("origin_id") or t["id"]: store.get(current["id"],
-                                    "recovery/observations/" + (t.get("origin_id") or t["id"]), [])
-                                    for t in (store.get(current["id"], "plan", {}) or {}).get("tasks", [])} if current else {},
+                                "action_budgets": counters,
+                                "recovery_history_counts": history_counts,
                                 "plan_revision": store.get(current["id"], "plan_revision/current", {}) if current else {},
                                 "tasks": {t["id"]: store.get(current["id"], "task_state/" + t["id"], {})
-                                          for t in (store.get(current["id"], "plan", {}) or {}).get("tasks", [])} if current else {},
-                                "delivery": store.get(current["id"], "delivery/journal", store.get(current["id"], "delivery/receipt", {})) if current else {}})
+                                          for t in tasks},
+                                "delivery": delivery})
+    except AA2Error as exc:
+        fail(exc)
+
+
+@app.command("status-history")
+def status_history(
+    project: Project = Path("."),
+    run_id: Annotated[str | None, typer.Option("--run")] = None,
+    after: Annotated[str, typer.Option(help="上一页返回的 next_after")] = "",
+    limit: Annotated[int, typer.Option(min=1, max=100)] = 50,
+    key: Annotated[str | None, typer.Option(help="输出指定记录的完整 JSON")] = None,
+):
+    """分页列出状态详情的键和大小，或读取一条记录。"""
+    try:
+        configuration(project)
+        store = Store(project, readonly=True)
+        current = store.run(run_id) if run_id else store.current()
+        if key is not None:
+            if current is None:
+                raise AA2Error("项目没有迭代记录")
+            store.write_status_history_record(current["id"], key, sys.stdout.buffer)
+        else:
+            page = (store.status_history(current["id"], after=after, limit=limit) if current else
+                    {"records": [], "next_after": None})
+            console.print_json(data={"run_id": current["id"] if current else None, **page})
     except AA2Error as exc:
         fail(exc)
 

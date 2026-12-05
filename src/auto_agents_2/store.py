@@ -2170,6 +2170,60 @@ class Store:
         with self.connect() as db:
             return {row["key"]: json.loads(row["data"]) for row in checkpoint_query_db(db, "SELECT key,slot_order AS data FROM checkpoint_records WHERE run_id=? AND (key LIKE 'recovery/budgets/%' OR key LIKE 'rounds/%' OR key LIKE 'budget_grants/%' OR key LIKE 'automation/%' OR key LIKE 'decisions/applied/%' OR key LIKE 'recovery/diagnosis_grants/%' OR key LIKE 'recovery/cycles/%' OR key LIKE 'recovery/permits/%')", (rid,), wire_index=1)}
 
+    def status_recovery_summary(self, rid):
+        """Read current counters and count audit records without opening their bodies."""
+        with self.connect() as db:
+            rows = checkpoint_query_db(db, """
+                SELECT key, slot_order AS data FROM checkpoint_records
+                WHERE run_id=? AND (
+                    key GLOB 'rounds/*' OR key GLOB 'recovery/budgets/*'
+                    OR key GLOB 'automation/progress/*' OR key GLOB 'automation/engineering/*'
+                    OR key='automation/final-round')
+                """, (rid,), wire_index=1)
+            counters = {row["key"]: json.loads(row["data"]) for row in rows}
+            counts = db.execute("""
+                SELECT count(CASE WHEN key GLOB 'decisions/applied/*' THEN 1 END) AS applied_decisions,
+                       count(CASE WHEN key GLOB 'recovery/permits/*' THEN 1 END) AS permits,
+                       count(CASE WHEN key GLOB 'recovery/cycles/*' THEN 1 END) AS cycles
+                FROM checkpoint_records WHERE run_id=?
+                """, (rid,)).fetchone()
+        return counters, dict(counts)
+
+    _STATUS_HISTORY = """(
+        key='issues' OR key IN ('delivery/journal', 'delivery/receipt')
+        OR key GLOB 'recovery/observations/*' OR key GLOB 'decisions/applied/*'
+        OR key GLOB 'recovery/permits/*' OR key GLOB 'recovery/cycles/*'
+        OR key GLOB 'recovery/diagnosis_grants/*' OR key GLOB 'budget_grants/*'
+        OR key GLOB 'automation/*' OR key GLOB 'recovery/budgets/*' OR key GLOB 'rounds/*'
+    )"""
+
+    def status_history(self, rid, *, after, limit):
+        with self.connect() as db:
+            rows = [dict(row) for row in db.execute(f"""
+                SELECT key, raw_bytes FROM checkpoint_records
+                WHERE run_id=? AND key>? AND {self._STATUS_HISTORY}
+                ORDER BY key LIMIT ?
+                """, (rid, after, limit + 1))]
+        return {"records": rows[:limit], "next_after": rows[limit - 1]["key"] if len(rows) > limit else None}
+
+    def write_status_history_record(self, rid, key, output):
+        with self.connect() as db:
+            reader = checkpoint_reader(db)
+            row = db.execute(f"""
+                SELECT slot_order, parse_status FROM checkpoint_records
+                WHERE run_id=? AND key=? AND {self._STATUS_HISTORY}
+                """, (rid, key)).fetchone()
+            if row is None:
+                raise AA2Error("找不到指定的状态详情记录")
+            if row["parse_status"] not in {"valid", "duplicate_inline"}:
+                raise AA2Error("指定的状态详情记录无法作为 UTF-8 JSON 输出")
+            # Verify the complete record before publishing bytes from the same read snapshot.
+            for _ in reader.iter_wire(row[0]):
+                pass
+            for block in reader.iter_wire(row[0]):
+                output.write(block)
+            output.write(b"\n")
+
     def recovery_history(self, rid, owner):
         """Bound the decision context without discarding durable attempts or outcomes."""
         with self.connect() as db:
