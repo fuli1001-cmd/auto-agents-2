@@ -12,6 +12,7 @@ from .faults import StateConflict
 from .models import DocumentMetadata, ImplementationMetadata, IntakeMetadata, PlanMetadata
 from .plan_proposals import EvidencePlanMetadata
 from .research_acquisition import ResearchRecoveryMetadata
+from .research_contract import RESEARCH_SOURCE_RULE
 from .util import digest, identifier
 from .visual_study import DRAW, SELECT, Compositions, Nomination
 
@@ -621,7 +622,8 @@ def author_instructions(stage, purpose=None):
         "clarify": "Write the complete requirement document at the exact controller path. Preserve stable requirement IDs, "
                    "acceptance criteria and submitted answers; report coverage and genuine product questions in metadata.",
         "provider_research": "Write the complete research report, with attributable primary sources, versions, claims "
-                             "and limits. Return the full sources metadata; retrieval does not establish claim correctness.",
+                             "and limits. Return the full sources metadata; retrieval does not establish claim correctness. "
+                             + RESEARCH_SOURCE_RULE,
         "prototype": "Edit only the scoped static prototype, DESIGN.md and its explanation document. Keep assets local, "
                      "preserve all UI obligations, and return complete browser actions. When design_candidates is nonempty, cite an exact "
                      "pinned DESIGN.md URL from design_candidates in sources and include the matching design_selection entry. "

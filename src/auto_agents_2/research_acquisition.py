@@ -18,6 +18,7 @@ from .errors import (
 )
 from .faults import HumanIntervention, HumanRequirement, StateConflict
 from .models import DocumentMetadata, DocumentResult, Record
+from .research_contract import research_source_url_error
 from .util import digest
 
 CURRENT = "recovery/research-acquisition/current"
@@ -32,6 +33,13 @@ SOURCE_CODES = {"DOCUMENT_ACQUISITION_UNAVAILABLE", "RESEARCH_RESOLVER_UNAVAILAB
 
 class ResearchPrerequisiteAdmission(StateConflict):
     """An unresolved known prerequisite, not corrupt acquisition evidence."""
+
+
+def replan_invalid_source_urls(document, *, supersede_keys=()):
+    reason = research_source_url_error(document)
+    if reason:
+        from .engine import Replan
+        raise Replan("provider_research", reason, supersede_keys=supersede_keys)
 
 
 class ClaimDisposition(Record):
@@ -347,14 +355,34 @@ class ResearchAcquisitionRecovery:
                 and fault.get("reason_code") in SOURCE_CODES
                 and not (replacement and digest(fault) == replacement["original_fault_hash"])):
             requirement = fault.get("human_requirement", {})
-            category, automatic = http_failure_classification(
-                requirement.get("evidence", {}), document=fault["reason_code"] == "DOCUMENT_ACQUISITION_UNAVAILABLE")
+            diagnostic = requirement.get("evidence", {})
+            _, automatic = http_failure_classification(
+                diagnostic, document=fault["reason_code"] == "DOCUMENT_ACQUISITION_UNAVAILABLE")
             identity = digest([fault["reason_code"], fault["phase"], requirement])
             key = "prerequisite/" + identity + "/" + str(self.store.get(rid, "prerequisite/" + identity, 0))
-            if not automatic and self.store.decision_questions(rid, [key]) and not legacy_cached:
+            questions = self.store.decision_questions(rid, [key])
+            if not automatic and questions and not legacy_cached:
+                if (not network and fault["reason_code"] == ResearchDestinationRejected.code
+                        and diagnostic == {"operation": "research_url_admission", "hostname": "",
+                                           "reason": "invalid_document_url"}
+                        and len(questions) == 1 and questions[0]["answer"] is None
+                        and questions[0]["artifact_hash"] == identity
+                        and self._unstarted_url_rejection(rid, candidate)):
+                    replan_invalid_source_urls(candidate, supersede_keys=[key])
                 raise ResearchPrerequisiteAdmission("Legacy source prerequisite lacks a verified new dispatch binding; keep the "
                                     "original question and obtain an owner-verified bridge before reacquisition.",
                                     phase="provider_research")
+
+    def _unstarted_url_rejection(self, rid, candidate):
+        """Recognize the old batch preflight from its exact, unexecuted dispatch."""
+        record = self.episode(rid)
+        if (not record or record.get("run_id") != rid or record.get("collecting") is not True
+                or record.get("document_ledger_version") != 1 or record.get("attempts") != []
+                or record.get("documents") != {} or not record.get("dispatches")):
+            return False
+        dispatched = record["dispatches"][-1]
+        return (dispatched["stamp"] == self.dispatch_binding(rid, candidate)
+                and self.engine.artifacts.json(dispatched["candidate"]) == candidate)
 
     def episode(self, rid):
         pointer = self.store.get(rid, CURRENT)

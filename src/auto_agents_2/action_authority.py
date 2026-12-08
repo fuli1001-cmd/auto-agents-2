@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 from .faults import HumanRequirement, RecoveryRoute, route_failure
+from .research_contract import RESEARCH_SOURCE_URL_ERROR
 from .stage_responsibilities import GATES, STAGE_REENTRY_ACTIONS
 
 
@@ -27,6 +28,8 @@ def reentry_reason(reason):
     if re.fullmatch(r"visual_brief has unknown or duplicate source_refs: "
                     r"(audience|primary_task|hierarchy|density|language|components)", reason):
         return "visual_brief has unknown or duplicate source_refs"
+    if reason.startswith(RESEARCH_SOURCE_URL_ERROR + " "):
+        return RESEARCH_SOURCE_URL_ERROR
     return " ".join(reason.split())
 
 

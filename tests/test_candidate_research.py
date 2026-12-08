@@ -8,12 +8,16 @@ from authority_review_fixtures import authority_review
 from test_recovery_policy import ready
 from test_research_document_ledger import GOOD, URL, capture, status_error
 
+from auto_agents_2.action_authority import reentry_reason
 from auto_agents_2.candidate_workspace import CandidateRef
 from auto_agents_2.engine import Replan
-from auto_agents_2.faults import StateConflict
+from auto_agents_2.errors import ResearchURLRejected
+from auto_agents_2.faults import StateConflict, known_exception
+from auto_agents_2.interaction import choice_spec
 from auto_agents_2.models import DocumentMetadata, SourceEvidence
 from auto_agents_2.research import ResearchService
-from auto_agents_2.research_acquisition import ResearchAcquisitionRecovery
+from auto_agents_2.research_acquisition import ResearchAcquisitionRecovery, ResearchPrerequisiteAdmission
+from auto_agents_2.research_contract import research_source_url_error
 from auto_agents_2.util import digest
 from auto_agents_2.workspace import git
 
@@ -138,6 +142,74 @@ async def test_failed_source_preserves_successful_sibling_and_unaccepted_report(
         ResearchAcquisitionRecovery(workflow).prepare(rid)
     assert captures.count(URL) == captures.count(GOOD) == 1
     assert len(agent.calls) == 1
+
+
+@pytest.mark.parametrize("state", ["new", "legacy_wait", "legacy_paused"])
+async def test_local_requirement_source_revises_research_before_collection(tmp_path, monkeypatch, state):
+    workflow, rid, work, context, agent, captures = setup(
+        tmp_path, monkeypatch, urls=(URL, "docs/requirements/fixture.md"))
+    store = workflow.store
+    recovery = ResearchAcquisitionRecovery(workflow)
+    stage = "provider_research"
+    candidate_key = "candidate/" + stage
+    specification = store.get(rid, "clarify")
+    store.update(rid, stage=stage)
+    question = None
+    if state != "new":
+        with monkeypatch.context() as old:
+            old.setattr("auto_agents_2.engine.replan_invalid_source_urls", lambda document: None)
+            with pytest.raises(ResearchURLRejected) as rejected:
+                await workflow._candidate_research(rid, work, context)
+        boundary = known_exception(rejected.value, stage)
+        requirement = boundary.requirement.model_dump()
+        fault = {"route": "human", "reason_code": boundary.reason_code, "phase": stage,
+                 "human_requirement": requirement}
+        store.record_fault(rid, fault)
+        identity = digest([boundary.reason_code, stage, requirement])
+        question = store.request(rid, f"prerequisite/{identity}/0", boundary.requirement.prompt(), identity,
+                                 choice_spec(["Retry", "Pause"], ["retry", "pause"], yes_no=True))
+        store.update(rid, status="WAITING_USER")
+        with pytest.raises(ResearchPrerequisiteAdmission):
+            recovery.prepare_wait(rid, network=True)
+        original = store.get(rid, candidate_key)
+        store.checkpoint(rid, candidate_key, {**original, "document": {**original["document"], "summary": "Changed"}})
+        with pytest.raises(ResearchPrerequisiteAdmission):
+            recovery.prepare_wait(rid)
+        store.checkpoint(rid, candidate_key, original)
+        if state == "legacy_paused":
+            store.answer(question["id"], "n", identity)
+            store.supersede_questions(rid, question["key"], include_answered=True)
+            store.update(rid, status="PAUSED")
+            question = store.question(question["id"])
+
+    store.update(rid, status="RUNNING")
+    with pytest.raises(Replan, match=r"sources\[1\]\.url") as revision:
+        await workflow._candidate_research(rid, work, context)
+    assert revision.value.stage == stage
+    assert "docs/requirements/fixture.md" not in revision.value.reason
+    assert not captures
+    original = store.get(rid, candidate_key)
+    document = original["document"]
+    moved = research_source_url_error({**document, "sources": document["sources"][::-1]})
+    assert "sources[0].url" in moved and reentry_reason(moved) == reentry_reason(revision.value.reason)
+    episode = recovery.episode(rid)
+    if state != "new":
+        assert episode["attempts"] == [] and episode["documents"] == {}
+    else:
+        assert episode is None
+
+    workflow._controller_replan(rid, revision.value)
+    await workflow._resume_replan(rid)
+    assert store.get(rid, "recovery/gate-history/0")["checkpoints"][candidate_key] == original
+    assert store.get(rid, "clarify") == specification
+    if question:
+        assert store.get(rid, "recovery/faults/" + digest(fault)) == fault
+        assert store.question(question["id"]) == {**question, "superseded": 1}
+
+    agent.urls = (URL,)
+    result = await workflow._candidate_research(rid, work, {**context, "feedback": store.get(rid, "replan_feedback")})
+    assert [row["url"] for row in result["verified_sources"]] == captures == [URL]
+    assert [stage for stage, *_ in agent.calls] == ["provider_research", "provider_research", "review"]
 
 
 async def test_changed_answers_cannot_publish_research_or_complete_acquisition(tmp_path, monkeypatch):

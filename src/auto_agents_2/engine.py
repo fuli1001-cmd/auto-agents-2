@@ -123,7 +123,11 @@ from .requirements import (
 )
 from .research import ResearchService
 from .research_acquisition import CONTEXT as RESEARCH_ACQUISITION_CONTEXT
-from .research_acquisition import ResearchAcquisitionRecovery, ResearchRecoveryDocument
+from .research_acquisition import (
+    ResearchAcquisitionRecovery,
+    ResearchRecoveryDocument,
+    replan_invalid_source_urls,
+)
 from .research_contract import research_output_contract, validate_research_output
 from .resources import ResourceManager
 from .review_authority import InvalidAuthorityReview
@@ -2877,6 +2881,7 @@ class WorkflowEngine:
                     acquisition.block(rid, "Research could not find a useful permitted continuation.", document.model_dump())
                 if (document.sources or self.authority.author_scope(rid, stage)["correction"]
                         or PlanReviewRecovery(self).requires_research_review(rid) or acquisition.active(rid)):
+                    replan_invalid_source_urls(document.model_dump())
                     service = self._research_service(rid)
                     service.document_authorizations = tuple(self.config.load().research_document_authorizations)
                     dispatch = acquisition.dispatch_binding(rid, document)
@@ -4096,6 +4101,7 @@ class WorkflowEngine:
             if "retrieved" not in pending:
                 if self.authority.identity(rid) != pending["authority_sources"]:
                     raise StateConflict("Research authority changed before acquisition")
+                replan_invalid_source_urls(pending["document"])
                 service = self._research_service(rid)
                 service.document_authorizations = tuple(self.config.load().research_document_authorizations)
                 dispatch = recovery.dispatch_binding(rid, document)

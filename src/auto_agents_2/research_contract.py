@@ -1,5 +1,14 @@
 """The research stage publishes a complete replacement, not file changes."""
-from .errors import InvalidStructuredResponse
+from urllib.parse import urldefrag
+
+from .errors import InvalidStructuredResponse, ResearchURLRejected
+
+
+RESEARCH_SOURCE_URL_ERROR = "Invalid external research source URLs."
+RESEARCH_SOURCE_RULE = (
+    "sources[].url is reserved for external HTTP(S) documents that the controller can collect. "
+    "Cite project requirements and other local inputs in the report, outside the sources list."
+)
 
 RESEARCH_PUBLICATION_RULE = (
     "Research publication is a complete replacement: only document is written to "
@@ -33,6 +42,23 @@ def research_output_contract(protocol=None):
     return {"version": 1, "publication_path": "docs/aa2/provider_research.md",
             "mode": "complete_replacement", "complete_fields": ["document", "sources"],
             "files": "must_be_empty", "previous": "historical_reference_only"}
+
+
+def research_source_url_error(document) -> str | None:
+    """Name fields without copying potentially credential-bearing URL values."""
+    from .research_destinations import parse_document_url
+
+    invalid = []
+    for index, source in enumerate(document.get("sources", [])):
+        try:
+            parse_document_url(urldefrag(source["url"])[0])
+        except (ResearchURLRejected, ValueError):
+            invalid.append(f"sources[{index}].url")
+    if invalid:
+        return (RESEARCH_SOURCE_URL_ERROR + " " + ", ".join(invalid)
+                + " must use unambiguous absolute HTTP(S) document URLs without "
+                "credentials or path traversal. Cite project inputs in the report and return the complete external source set.")
+    return None
 
 
 def validate_research_output(document):

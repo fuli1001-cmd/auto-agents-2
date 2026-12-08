@@ -1005,6 +1005,18 @@ document authorization gaps and retained refusals remain in the existing
 independent per-document admission and ledger path. It does not authorize a
 request or clear any prior denial.
 
+The research author's `sources[].url` lists external HTTP(S) documents for
+controller collection. Project requirements can be cited in the report. The
+controller validates source syntax before registering an acquisition and returns
+the offending field indexes through the existing research replan. The new report
+and source set require collection and independent review. Reordering invalid
+URLs counts as the same failure. On resume, a
+matching unanswered legacy URL-syntax question can be superseded through that
+same replan when the exact candidate and registered dispatch prove zero capture
+attempts. The original fault, question and candidate remain in history. An
+unverified dispatch, observed capture, or shared prerequisite requires its own
+recovery evidence.
+
 Provider research uses one configured author, controller collection, and independent
 authority review. Provider/model comparison does not participate in this stage.
 A provider response remains a proposal. Downloading or caching a document never
