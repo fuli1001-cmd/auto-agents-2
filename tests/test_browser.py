@@ -155,6 +155,41 @@ async def test_failed_interaction_keeps_completed_prefix_and_failure(browser_cac
     assert row["errors"] and Path(row["screenshot"]).exists()
 
 
+@pytest.mark.parametrize(("action", "failure_kind"), [
+    (BrowserAction(route="/index.html", action="click", selector=".page"), "prototype_ambiguous_action"),
+    (BrowserAction(route="/index.html", action="expect_text", selector="#error", value="Bad page"),
+     "prototype_text_mismatch"),
+])
+async def test_prototype_action_failure_is_an_observed_check_result(browser_cache, tmp_path, action, failure_kind):
+    from auto_agents_2.errors import PrototypeBrowserError
+
+    (tmp_path / "index.html").write_text(
+        '<button class="page">Page 2</button><button class="page">Next</button>'
+        '<p id="error">Bad page <button>Back</button></p>')
+    with pytest.raises(PrototypeBrowserError) as failed:
+        await inspect_prototype(tmp_path, tmp_path / "images", [action])
+    assert failed.value.failure_kind == failure_kind
+    row = failed.value.results[0]
+    assert row["status"] == 200 and row["failed_action"] == action.model_dump()
+    assert Path(row["screenshot"]).is_file()
+
+
+async def test_prototype_capture_failure_keeps_completed_actions(browser_cache, tmp_path, monkeypatch):
+    from auto_agents_2.errors import PrototypeBrowserError
+
+    (tmp_path / "index.html").write_text('<p>Status</p>')
+    action = BrowserAction(route="/index.html", action="expect_text", selector="p", value="Status")
+
+    async def failed(*args):
+        raise OSError("fixture screenshot write refused")
+
+    monkeypatch.setattr("auto_agents_2.design.capture_page", failed)
+    with pytest.raises(PrototypeBrowserError) as exc:
+        await inspect_prototype(tmp_path, tmp_path / "images", [action])
+    assert exc.value.failure_kind == "browser_capture"
+    assert exc.value.results[0]["actions"] == [action.model_dump()]
+
+
 async def test_capture_preserves_responsive_end_state_and_collects_content_below_fold(browser_cache, tmp_path, monkeypatch):
     from auto_agents_2.design import capture_page
     (tmp_path / "index.html").write_text('''<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">

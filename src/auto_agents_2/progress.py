@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-from .errors import AA2Error
+from .errors import AA2Error, PROTOTYPE_BROWSER_INTERRUPTED, PrototypeBrowserError
 from .util import identifier
 
 current_activity = ContextVar("aa2_activity", default=None)
@@ -79,6 +79,10 @@ class Activity:
                                                           "last_output": self.last_output})
 
     def fail(self, exc):
+        if isinstance(exc, PrototypeBrowserError) and exc.failure_kind:
+            outcome = "error" if exc.failure_kind in PROTOTYPE_BROWSER_INTERRUPTED else "unpassed"
+            self.finish(outcome, diagnostic=exc.failure_kind)
+            return
         reason = next((code for cls, code in ((TimeoutError, "timeout"), (PermissionError, "permission"),
                                               (FileNotFoundError, "missing_file")) if isinstance(exc, cls)), None)
         self.finish("error", diagnostic=reason)

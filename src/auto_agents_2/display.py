@@ -10,6 +10,7 @@ from rich.console import Group
 from rich.live import Live
 from rich.text import Text
 
+from .errors import PROTOTYPE_BROWSER_INTERRUPTED
 from .interaction import question_for_display, user_text
 
 STAGE_LABELS = {"clarify": "需求澄清", "coverage_review": "需求覆盖审查", "provider_research": "外部服务研究",
@@ -71,7 +72,60 @@ FAILURE_REASONS = {
     "timeout": "等待时间过长",
     "permission": "缺少完成此操作的权限",
     "missing_file": "找不到需要的文件或程序",
+    "invalid_structured_response": "收到的模型回复无法使用",
+    "unavailable": "本次未能从模型服务取得结果",
+    "prototype_route": "需要检查的原型页面找不到或无法确定",
+    "prototype_ambiguous_action": "一个检查动作同时找到了多个页面元素",
+    "prototype_text_mismatch": "页面显示的文字与检查预期不一致",
+    "prototype_page_error": "原型页面运行时出错",
+    **PROTOTYPE_BROWSER_INTERRUPTED,
 }
+
+REPLAN_REASONS = {
+    **FAILURE_REASONS,
+    "prototype_review_scope": "独立审查发现需要先确认的产品要求",
+    "prototype_review_defect": "独立审查发现有页面或交互不符合要求",
+    "prototype_review_gap": "独立审查发现有要求缺少实际检查结果",
+    "prototype_review_defect_and_gap": "独立审查发现有页面或交互不符合要求，部分要求还缺少检查结果",
+    "prototype_user_feedback": "用户提出了原型修改意见",
+    "research_source": "部分资料无法核实，需要更换或补充来源",
+}
+
+REPLAN_STAGE_REASONS = {
+    "clarify": "有需求需要进一步明确或核对",
+    "coverage_review": "需要重新核对需求是否已有对应结果",
+    "provider_research": "外部服务的资料仍需核实或补充",
+    "prototype": "原型或检查结果尚未满足进入下一步的条件",
+    "design": "设计方案还需要补充或核对",
+    "plan": "当前任务安排需要补充或调整",
+    "readme": "项目说明仍需补充或核对",
+}
+
+
+def rollback_reason(data):
+    stage = data.get("stage")
+    return REPLAN_REASONS.get(data.get("diagnostic"),
+        REPLAN_STAGE_REASONS.get(stage, "当前结果需要修订后再核对"))
+
+
+def paused_reason(data):
+    reason = data.get("pause_reason")
+    if reason == "requested_stage_boundary":
+        return "已到达指定的停止位置"
+    if reason == "requested_stage_boundary_unavailable":
+        return "当前进度无法停在指定阶段"
+    if reason == "prototype_not_applicable":
+        return "这个项目没有需要生成的界面原型"
+    if reason == "corrected_design_reentry_preparation_blocked":
+        return "修订所需的文件没有准备好"
+    if reason == "corrected_design_reentry_blocked":
+        return "修订设计前需要先核对原有运行条件"
+    if data.get("last_error"):
+        return "继续前需要处理已记录的问题"
+    if reason:
+        return "继续条件尚未满足"
+    return "本次暂停的具体原因未记录"
+
 
 
 @dataclass
@@ -88,7 +142,7 @@ class Step:
         duration = max(0, int(now - self.started))
         if outcome:
             state = {"success": "完成", "error": "失败", "interrupted": "已暂停",
-                     "verified": "检查通过", "unpassed": "复测结束，仍有检查未通过"}.get(outcome, "已结束")
+                     "verified": "检查通过", "unpassed": "检查未通过"}.get(outcome, "已结束")
             return f"{prefix}｜{state}｜耗时 {duration} 秒"
         suffix = f"｜已运行 {duration} 秒"
         if self.total is not None:
@@ -124,6 +178,8 @@ class ProgressDisplay:
     def finish(self, key, when, outcome, reason=None):
         step = self.steps.pop(key, None)
         if step:
+            if reason is None:
+                reason = {"unpassed": "有检查结果未达到要求", "interrupted": "操作中途停止，当前结果待确认"}.get(outcome)
             self.message(step.line(when, outcome) + (f"｜{reason}" if reason else ""))
 
     def event(self, event):
@@ -150,9 +206,12 @@ class ProgressDisplay:
                 fallback = ("未取得可用的模型结果，具体原因尚未确认" if kind == "agent.finished"
                             else "操作未能完成，具体原因尚未确认")
                 reason = FAILURE_REASONS.get(data.get("diagnostic"), fallback)
+            elif outcome == "unpassed":
+                reason = FAILURE_REASONS.get(data.get("diagnostic"))
             self.finish(key, when, outcome, reason)
         elif kind == "agent.retrying":
-            self.message(f"当前步骤暂时未完成，{data['delay']} 秒后自动重试。")
+            reason = FAILURE_REASONS.get(data.get("diagnostic"), "刚才未能取得可用结果")
+            self.message(f"{reason}，{data['delay']} 秒后自动重试。")
         elif kind == "question.waiting":
             self.message(data["label"])
             if not self.tty:
@@ -186,20 +245,20 @@ class ProgressDisplay:
         elif kind == "task.baseline_refreshed":
             self.message("前面的任务有更新，正在检查当前任务。")
         elif kind == "design_reentry.blocked" and data.get("code") == "CANDIDATE_WORKSPACE_PREPARATION":
-            self.message("候选工作区准备暂停，已保存进度。")
+            self.message("已暂停｜修订所需的文件没有准备好，进度已保存。")
         elif kind == "design_reentry.blocked" and data.get("code") == "DESIGN_REENTRY_LEGACY_INVOCATION_CHANGED":
-            self.message("架构修订已暂停。启动配置或完整 PATH 与旧授权不符，请核对授权时使用的环境。")
+            self.message("架构修订已暂停｜当前运行设置与上次获准使用的设置不一致。")
         elif kind == "design_reentry.blocked" and data.get("code") == "DESIGN_REENTRY_SELECTION_CHANGED":
-            self.message("架构修订已暂停。无法按授权记录确认当前启动配置或工具。")
+            self.message("架构修订已暂停｜无法确认当前使用的工具和运行设置。")
         elif kind == "plan.patch_activated":
             self.message("任务计划已更新，将重新检查受影响的任务。")
         elif kind == "replan.completed":
-            stage = STAGE_LABELS.get(data["stage"])
-            if stage:
-                self.message(f"返回「{stage}」继续修订")
+            stage = STAGE_LABELS.get(data.get("stage"), "前一阶段")
+            self.message(f"返回「{stage}」继续修订｜{rollback_reason(data)}")
         elif kind == "run.updated" and data.get("delivery_phase"):
             self.message("交付｜" + {"ready": "准备交付", "reintegrating": "合并成果并检查", "publishing": "保存项目成果",
-                "published": "项目成果已保存", "runtime": "准备运行环境", "repairing_runtime": "修复运行问题",
+                "published": "项目成果已保存", "runtime": "准备运行环境",
+                "repairing_runtime": "修复运行问题｜项目未能通过运行检查",
                 "complete": "交付完成"}.get(data["delivery_phase"], "正在处理"))
 
     def refresh(self, now=None):

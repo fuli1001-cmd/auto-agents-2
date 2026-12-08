@@ -277,7 +277,7 @@ async def test_resume_design_after_search_path_change(workflow, monkeypatch, ver
     monkeypatch.setenv("PATH", str(workflow.project / "unused-bin") + os.pathsep + original_path)
     if version == 1:
         status, output = cli(workflow, run, 0o22)
-        assert status == 0 and "完整 PATH" in " ".join(output.split()), output
+        assert status == 0 and "当前运行设置与上次获准使用的设置不一致" in "".join(output.split()), output
         assert events(store, run, "design_reentry.blocked")[-1]["code"] == "DESIGN_REENTRY_LEGACY_INVOCATION_CHANGED"
         assert events(store, run, "agent.started") == started
         assert store.get(run, slot + "/reset") is None
@@ -440,7 +440,7 @@ async def test_prevention_real_cli(workflow, monkeypatch, mask):
     for wrong_mask, fault in [(0o27, ""), (0o77, "unsupported"), (0o77, "readback")]:
         status, output = cli(workflow, run, wrong_mask, fault=fault)
         assert status == 0 and "CANDIDATE_WORKSPACE_PREPARATION" == events(store, run, "design_reentry.blocked")[-1]["code"], output
-        assert "候选工作区准备暂停" in output
+        assert "修订所需的文件没有准备好" in "".join(output.split())
         assert (exact_checkpoints(store, run), store.run(run)) == before
         assert sorted(root.iterdir()) == dirs
         assert len(events(store, run, "agent.started")) == started
@@ -474,7 +474,7 @@ async def test_failed_workspace_probe_after_reset_cut(workflow, monkeypatch):
             assert checkpoints.get(key) == terminal.get(key)
 
     status, output = cli(workflow, run, 0o77, fault="unsupported")
-    assert status == 0 and "候选工作区准备暂停" in output, output
+    assert status == 0 and "修订所需的文件没有准备好" in "".join(output.split()), output
     assert events(store, run, "design_reentry.blocked")[-1]["code"] == "CANDIDATE_WORKSPACE_PREPARATION"
     paused = store.run(run)
     assert (paused["status"], paused["stage"]) == ("PAUSED", "design")

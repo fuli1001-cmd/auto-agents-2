@@ -1333,13 +1333,13 @@ class Store:
                 delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, key, len(key) + 1, key + '/'))
             self._event(db, rid, "checkpoints.invalidated", {"keys": keys})
 
-    def prepare_replan(self, rid, stage, reason, *, owner=None):
+    def prepare_replan(self, rid, stage, reason, *, owner=None, diagnostic=None):
         """Journal the decision and counters together, before asking or invalidating."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            return self._prepare_replan(db, rid, stage, reason, owner=owner)
+            return self._prepare_replan(db, rid, stage, reason, owner=owner, diagnostic=diagnostic)
 
-    def _prepare_replan(self, db, rid, stage, reason, *, owner=None):
+    def _prepare_replan(self, db, rid, stage, reason, *, owner=None, diagnostic=None):
         rows = {r["key"]: json.loads(r["data"]) for r in checkpoint_query_db(db, "SELECT key,slot_order AS data FROM checkpoint_records WHERE run_id=? AND key LIKE 'replanning/%'", (rid,), wire_index=1)}
         if rows.get("replanning/pending"):
             if owner is not None:
@@ -1353,6 +1353,8 @@ class Store:
         body = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (rid,)).fetchone()[0])
         pending = {"stage": stage, "reason": reason, "decision": decision,
                    "evaluation": state["evaluations"], "generation": body.get("replans", 0), "granted": False}
+        if diagnostic:
+            pending["display_diagnostic"] = diagnostic
         if owner is not None:
             pending = owner(db, pending)
         for key, data in (("replanning/progress", state), ("replanning/pending", pending)):
@@ -1450,7 +1452,8 @@ class Store:
                        (pending["stage"], now(), json.dumps(body), rid))
             delete_query_db(db, "SELECT slot_order FROM checkpoint_records WHERE run_id=? AND key='replanning/pending'", (rid,))
             self._event(db, rid, "replan.completed", {"stage": pending["stage"], "replans": body["replans"],
-                                                    "recovery_refs": recovery_refs, "granted": pending["granted"]})
+                "recovery_refs": recovery_refs, "granted": pending["granted"],
+                **({"diagnostic": pending["display_diagnostic"]} if pending.get("display_diagnostic") else {})})
 
     def ensure_contract_reentry(self, rid):
         """Conservative migration of an open pre-protocol rebuild, under one snapshot."""

@@ -35,6 +35,7 @@ from .design import (
 from .design_documents import DesignDocuments
 from .environment import Environment, EnvironmentManager
 from .errors import (
+    PROTOTYPE_BROWSER_INTERRUPTED,
     AA2Error,
     ControllerContractError,
     DependencyResolutionError,
@@ -46,7 +47,6 @@ from .errors import (
     PostCommitError,
     ProtectedChange,
     PrototypeBrowserError,
-    PrototypeBrowserStartupError,
     ProviderError,
     RecoveryPathExhausted,
     RetryableInfrastructureError,
@@ -165,8 +165,9 @@ _SAME_PROVIDER_DESIGN_RESUME = ContextVar("aa2_same_provider_design_resume", def
 
 
 class Replan(AA2Error):
-    def __init__(self, stage: str, reason: str, *, supersede_keys=(), design_rejection=None):
+    def __init__(self, stage: str, reason: str, *, supersede_keys=(), design_rejection=None, diagnostic=None):
         self.stage, self.reason = stage, reason
+        self.diagnostic = diagnostic
         self.supersede_keys = list(supersede_keys)
         self.design_rejection = design_rejection
         super().__init__(reason)
@@ -514,7 +515,9 @@ class WorkflowEngine:
                      digest([boundary.reason_code, boundary.phase, requirement.model_dump()]) and
                      (requirement.evidence.get("authority") == "external_command_observation"
                       or boundary.reason_code == "prototype_browser_startup_failed"
-                      and requirement.evidence.get("authority") == "controller_browser_startup"))
+                      and requirement.evidence.get("authority") == "controller_browser_startup"
+                      or boundary.reason_code == "prototype_browser_observation_failed"
+                      and requirement.evidence.get("authority") == "controller_browser_observation"))
         except (KeyError, TypeError, ValueError):
             valid = False
         if not valid:
@@ -577,7 +580,9 @@ class WorkflowEngine:
         # Legacy unrelated prerequisite behavior is deliberately unchanged.
         command_failure = error.requirement.evidence.get("authority") == "external_command_observation"
         observed_environment = command_failure or (error.reason_code == "prototype_browser_startup_failed"
-            and error.requirement.evidence.get("authority") == "controller_browser_startup")
+            and error.requirement.evidence.get("authority") == "controller_browser_startup") or (
+            error.reason_code == "prototype_browser_observation_failed"
+            and error.requirement.evidence.get("authority") == "controller_browser_observation")
         wait_key = "environment/prerequisite-wait"
         if observed_environment:
             pending = {"version": 1, "identity": identity, "reason_code": error.reason_code,
@@ -696,7 +701,7 @@ class WorkflowEngine:
             self.store.prepare_replan(rid, exc.stage, exc.reason,
                 owner=lambda db, pending: bind_pending(self, rid, db, pending, exc.design_rejection))
         else:
-            pending = self.store.prepare_replan(rid, exc.stage, exc.reason)
+            pending = self.store.prepare_replan(rid, exc.stage, exc.reason, diagnostic=exc.diagnostic)
             self.store.checkpoint(rid, "replanning/pending", {**pending, "controller_owned": True,
                 "supersede_keys": exc.supersede_keys})
 
@@ -1401,7 +1406,11 @@ class WorkflowEngine:
                 evidence_refs=[ref["hash"]], evidence={"review": ref}),
                 reason_code="prototype_evidence_capability_unavailable", phase="prototype")
         if product_replan or owner != "prototype":
-            raise Replan(owner, reason)
+            findings = {finding.kind for finding in review.findings}
+            diagnostic = ("prototype_review_scope" if owner == "clarify" else
+                          "prototype_review_defect_and_gap" if {"defect", "evidence_gap"} <= findings else
+                          "prototype_review_defect" if "defect" in findings else "prototype_review_gap")
+            raise Replan(owner, reason, diagnostic=diagnostic)
 
     def _prepare_invocation_context(self, stage, context, schema, workspace, rid, key, workspace_access=None):
         """The same controlled input preparation is used for calls and exact receipt checks."""
@@ -1965,14 +1974,14 @@ class WorkflowEngine:
         fingerprint = self._prototype_hash(work)
         browser_identity = self.browser_check_version()
         results, error = [], ""
-        startup_failed = False
+        failure_kind = None
         output = self.store.root / "visuals" / rid / "prototype" / identifier("check")
         try:
             with observe_activity(self.store, rid, "原型浏览器检查"):
                 results = await inspect_prototype(work / "design/prototypes", output, document.browser_actions)
         except PrototypeBrowserError as exc:
             results, error = exc.results, str(exc)
-            startup_failed = isinstance(exc, PrototypeBrowserStartupError)
+            failure_kind = exc.failure_kind
         if self._prototype_hash(work) != fingerprint or self.browser_check_version() != browser_identity:
             raise StateConflict("原型或浏览器环境在检查期间被修改，需要重新检查")
         from .prototype_downloads import archive_downloads
@@ -1983,8 +1992,8 @@ class WorkflowEngine:
         report = {"version": self.browser_check_version(), "source_hash": fingerprint,
                   "actions_hash": digest([a.model_dump() for a in document.browser_actions]),
                   "results": results, "error": error}
-        if startup_failed:
-            report["failure_kind"] = "browser_startup"
+        if failure_kind:
+            report["failure_kind"] = failure_kind
         from .candidate_workspace import current_execution
         execution = current_execution()
         if execution is not None and Path(execution.candidate.source) == work:
@@ -1993,16 +2002,23 @@ class WorkflowEngine:
         artifact = self.artifacts.put(report, "prototype-browser")
         self.store.event(rid, "artifact.created", {"stage": "prototype", "operation": "prototype-browser", "artifact": artifact})
         # Keep the report across prototype replans, so the next proposal gets actual failures.
-        if startup_failed:
+        if failure_kind in PROTOTYPE_BROWSER_INTERRUPTED:
+            startup = failure_kind == "browser_startup"
             boundary = HumanIntervention(HumanRequirement(kind="external_input",
-                reason="原型检查未能启动 Chromium。",
-                action="核对本项目浏览器缓存、控制器依赖及保留的启动错误。",
-                resume_condition="处理实际启动前提后，重新检查同一份原型。",
+                reason=("原型检查未能启动 Chromium。" if startup else
+                        PROTOTYPE_BROWSER_INTERRUPTED[failure_kind] + "。"),
+                action=("核对本项目浏览器缓存、控制器依赖及保留的启动错误。" if startup else
+                        "查看保存的检查记录，查明并处理故障。如仍有权限拒绝，请暂停。"),
+                resume_condition=("处理实际启动前提后，重新检查同一份原型。" if startup else
+                                  "确认原因并处理后，重新检查同一份原型。"),
                 evidence_refs=["prototype_browser_report"],
-                evidence={"authority": "controller_browser_startup", "report": artifact}),
-                reason_code="prototype_browser_startup_failed", phase="prototype")
+                evidence={"authority": "controller_browser_startup" if startup else "controller_browser_observation",
+                          "report": artifact}),
+                reason_code="prototype_browser_startup_failed" if startup else "prototype_browser_observation_failed",
+                phase="prototype")
             requirement = boundary.requirement.model_dump()
-            self.store.checkpoints(rid, {"prototype_browser_report": artifact, "environment/prerequisite-wait": {
+            history = {} if startup else {"recovery/prototype-browser-observation/" + artifact["hash"]: artifact}
+            self.store.checkpoints(rid, {**history, "prototype_browser_report": artifact, "environment/prerequisite-wait": {
                 "version": 1, "reason_code": boundary.reason_code, "phase": boundary.phase, "requirement": requirement,
                 "identity": digest([boundary.reason_code, boundary.phase, requirement])}})
             raise boundary
@@ -2010,6 +2026,13 @@ class WorkflowEngine:
         self._replan_evidence(rid, "prototype-browser", browser_criteria(document.browser_actions, results),
                               source_hash=fingerprint)
         return report
+
+    @staticmethod
+    def _require_prototype_browser_result(report):
+        if report["error"]:
+            if report.get("failure_kind") in PROTOTYPE_BROWSER_INTERRUPTED:
+                raise StateConflict("原型浏览器检查尚未恢复，请核对已保存的检查记录。", phase="prototype")
+            raise Replan("prototype", report["error"], diagnostic=report.get("failure_kind"))
 
     async def _record_prototype_approval(self, rid, work, document, review, visuals, *, defer_human=False):
         actions = [action.model_dump() for action in document.browser_actions]
@@ -2030,7 +2053,7 @@ class WorkflowEngine:
         if not human:
             feedback = await self._approve_prototype(rid, work, identity["identity"])
             if feedback is not None:
-                raise Replan("prototype", feedback)
+                raise Replan("prototype", feedback, diagnostic="prototype_user_feedback")
             human = self.approvals.human(rid, work, actions)
         record = self.approvals.publish(rid, work, actions, human, review, visuals, self.browser_check_version())
         return self.approvals.context(record, actions=actions)
@@ -2093,8 +2116,7 @@ class WorkflowEngine:
             if not self.approvals.browser_report_current(report, binding, actions, self.browser_check_version(),
                     expected_routes=self.approvals.routes(work, actions)):
                 report = await self._prototype_browser_report(rid, work, document)
-            if report["error"]:
-                raise Replan("prototype", report["error"])
+            self._require_prototype_browser_result(report)
             visuals = report["results"]
             review = (await self._invoke("review", {"review_kind": "prototype", "prototype": data,
                 "specification": self.store.get(rid, "clarify", {}), "browser_evidence": visuals,
@@ -2353,8 +2375,7 @@ class WorkflowEngine:
             self.store.checkpoint(rid, key, pending)
         if "visuals" not in pending:
             report = await self._prototype_browser_report(rid, work, document)
-            if report["error"]:
-                raise Replan("prototype", report["error"])
+            self._require_prototype_browser_result(report)
             pending["visuals"] = report["results"]
             pending["browser_version"] = self.browser_check_version()
             self.store.checkpoint(rid, key, pending)

@@ -268,6 +268,45 @@ async def test_browser_startup_failure_reobserves_the_same_candidate(tmp_path, m
     assert len(seen["browser"]) == len(seen["human"]) == 1
 
 
+@pytest.mark.parametrize("kind", ["browser_capture", "browser_observation_unconfirmed"])
+async def test_incomplete_browser_observation_requires_resolution_and_reuses_candidate(tmp_path, monkeypatch, kind):
+    from auto_agents_2 import engine as engine_module
+    from auto_agents_2.errors import PrototypeBrowserError
+    from auto_agents_2.faults import HumanIntervention
+
+    case = setup(tmp_path, monkeypatch)
+    engine, rid, _, _, author, seen = case
+    render, approve = engine_module.inspect_prototype, engine.question_handler
+
+    async def failed(*args):
+        raise PrototypeBrowserError("fixture browser observation details", [], failure_kind=kind)
+
+    monkeypatch.setattr(engine_module, "inspect_prototype", failed)
+    with pytest.raises(HumanIntervention) as stopped:
+        await run(case)
+    assert stopped.value.reason_code == "prototype_browser_observation_failed"
+    before = engine.store.get(rid, "prototype/pending")
+    retained = engine.store.get(rid, "prototype_browser_report")
+    assert engine.artifacts.json(retained)["failure_kind"] == kind
+    assert engine.store.get(rid, "replanning/pending") is None
+    assert [stage for stage, _, _ in author.calls] == ["prototype"]
+
+    async def confirm_retry(question):
+        assert question["key"].startswith("prerequisite/")
+        return "y"
+
+    engine.question_handler = confirm_retry
+    await engine._resume_environment_waits(rid)
+    engine.question_handler = approve
+    monkeypatch.setattr(engine_module, "inspect_prototype", render)
+    await run(case)
+    assert engine.store.get(rid, "prototype/pending")["candidate"] == before["candidate"]
+    assert engine.store.get(rid, "recovery/prototype-browser-observation/" + retained["hash"]) == retained
+    assert not engine.store.run(rid)["data"].get("replans")
+    assert [stage for stage, _, _ in author.calls] == ["prototype", "review"]
+    assert len(seen["browser"]) == len(seen["human"]) == 1
+
+
 @pytest.mark.parametrize("boundary", ["acceptance", "handoff", "publication"])
 async def test_restart_reuses_writer_browser_review_and_real_consent(tmp_path, monkeypatch, boundary):
     case = setup(tmp_path, monkeypatch)
@@ -378,7 +417,7 @@ async def test_browser_failure_inherits_sealed_design_only_after_completed_repla
     original = engine._prototype_browser_report
     async def failed(*args, **kwargs):
         async def capture_failure(directory, output, actions):
-            raise PrototypeBrowserError("Fixture browser observation failed", [])
+            raise PrototypeBrowserError("Fixture browser observation failed", [], failure_kind="prototype_text_mismatch")
         with monkeypatch.context() as patch:
             patch.setattr("auto_agents_2.engine.inspect_prototype", capture_failure)
             return await original(*args, **kwargs)
@@ -392,6 +431,9 @@ async def test_browser_failure_inherits_sealed_design_only_after_completed_repla
     await engine._resume_replan(rid)
     history = engine.store.get(rid, "recovery/gate-history/0")
     assert history["checkpoints"]["prototype/pending"] == first
+    event = next(event for event in engine.store.events(rid) if event["kind"] == "replan.completed")
+    assert event["data"]["diagnostic"] == "prototype_text_mismatch"
+    assert "Fixture browser observation failed" not in str(event["data"])
     author.omit_design = True
     async def no_second_study(*args):
         pytest.fail("A browser-only correction should reuse the parent's frozen visual direction")

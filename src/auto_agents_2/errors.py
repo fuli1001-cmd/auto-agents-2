@@ -438,13 +438,29 @@ class InvalidEvidenceReference(InvalidStructuredResponse):
 class PrototypeBrowserError(AA2Error):
     """Controller browser failure with the actual completed steps attached."""
 
-    def __init__(self, message: str, results: list[dict]):
+    failure_kind: str | None = None
+
+    def __init__(self, message: str, results: list[dict], *, failure_kind: str | None = None):
         super().__init__(message)
         self.results = results
+        if failure_kind is not None:
+            self.failure_kind = failure_kind
 
 
 class PrototypeBrowserStartupError(PrototypeBrowserError):
     """The controller failed to start Chromium before observing any page."""
+
+    failure_kind = "browser_startup"
+
+
+PROTOTYPE_BROWSER_INTERRUPTED = {
+    "browser_startup": "检查用的浏览器未能启动",
+    "browser_setup": "检查用的页面未能准备好",
+    "browser_navigation": "浏览器未能打开检查页面",
+    "browser_capture": "未能保存完整的页面截图",
+    "browser_cleanup": "浏览器检查结束后的清理未完成",
+    "browser_observation_unconfirmed": "检查未取得足够的结果，具体原因仍需核对",
+}
 
 
 class BusyProject(AA2Error):

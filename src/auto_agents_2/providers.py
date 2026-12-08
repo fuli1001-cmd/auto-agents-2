@@ -632,7 +632,8 @@ class ProviderRouter:
                     if not exc.retryable or retry == retries:
                         break
                     self.store.event(run_id, "agent.retrying", {"operation": operation, "provider": candidate,
-                                     "retry": retry + 1, "delay": min(2 ** retry, 15)})
+                                     "retry": retry + 1, "delay": min(2 ** retry, 15),
+                                     "diagnostic": kind})
                     await asyncio.sleep(min(2 ** retry, 15))
         error = InvalidStructuredResponse if set(error_kinds.values()) == {"invalid_structured_response"} else ProviderError
         failure = error("; ".join(errors)[-3000:], evidence=failure_evidence(failure_refs))

@@ -39,7 +39,7 @@ def replan_invalid_source_urls(document, *, supersede_keys=()):
     reason = research_source_url_error(document)
     if reason:
         from .engine import Replan
-        raise Replan("provider_research", reason, supersede_keys=supersede_keys)
+        raise Replan("provider_research", reason, supersede_keys=supersede_keys, diagnostic="research_source")
 
 
 class ClaimDisposition(Record):
@@ -508,7 +508,7 @@ class ResearchAcquisitionRecovery:
                ("research.document_grant_reentry", {"run_id": rid, "episode_id": record["id"],
                                                    "receipt": receipt, "receipt_hash": digest(receipt)}))
         from .engine import Replan
-        raise Replan("provider_research", reason)
+        raise Replan("provider_research", reason, diagnostic="research_source")
 
     def context(self, rid):
         record = self.active(rid)
@@ -569,7 +569,7 @@ class ResearchAcquisitionRecovery:
             # Durable observation precedes the normal Replan exception. Resume it,
             # rather than reacquiring the same failed candidate after a crash.
             from .engine import Replan
-            raise Replan("provider_research", pending["reason"])
+            raise Replan("provider_research", pending["reason"], diagnostic="research_source")
         if pending:
             history = self.store.get(rid, f"recovery/gate-history/{pending['generation']}", {})
             transition = history.get("pending", {})
@@ -728,7 +728,7 @@ class ResearchAcquisitionRecovery:
         if duplicate:
             self.block(rid, "The same research sources failed again with no new acquisition evidence.", raw)
         from .engine import Replan
-        raise Replan("provider_research", reason)
+        raise Replan("provider_research", reason, diagnostic="research_source")
 
     def validate(self, rid, document):
         record = self.active(rid)
@@ -802,7 +802,7 @@ class ResearchAcquisitionRecovery:
         if duplicate:
             self.block(rid, "Independent research review rejected the same evidence again without progress.", document)
         from .engine import Replan
-        raise Replan("provider_research", reason)
+        raise Replan("provider_research", reason, diagnostic="research_source")
 
     def block(self, rid, reason, document):
         record = self.active(rid)

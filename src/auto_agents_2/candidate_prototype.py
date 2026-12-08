@@ -11,7 +11,7 @@ from .candidate_workspace import (
 )
 from .design import CatalogUnavailable, DesignCatalog
 from .design_references import selected_proxy
-from .errors import AA2Error
+from .errors import AA2Error, PROTOTYPE_BROWSER_INTERRUPTED
 from .faults import StateConflict
 from .models import DocumentMetadata, ReviewResult
 from .prototype_contract import design_selection_feedback
@@ -321,14 +321,18 @@ class CandidatePrototype:
                     retained = self.store.get(rid, "prototype_browser_report")
                     report = engine.artifacts.json(retained) if retained else {}
                     if (not self.browser_report_matches(report, pending, ref, document)
-                            or (report.get("failure_kind") != "browser_startup"
+                            or (report.get("failure_kind") not in PROTOTYPE_BROWSER_INTERRUPTED
                                 and report.get("version") != engine.browser_check_version())):
                         raise StateConflict("Prototype browser observation was interrupted without its exact receipt; reconcile before retry")
-                if report is None or report.get("failure_kind") == "browser_startup":
+                if report is None or report.get("failure_kind") in PROTOTYPE_BROWSER_INTERRUPTED:
                     binding = candidates.execution_binding(ref, [])
                     def start_observation():
                         pending["browser_started"] = binding.model_dump()
-                        self.store.checkpoint(rid, KEY, pending)
+                        if report and report.get("failure_kind") != "browser_startup":
+                            # A previously acknowledged failure is not a completion receipt for this retry.
+                            self.store.checkpoints(rid, {KEY: pending, "prototype_browser_report": None})
+                        else:
+                            self.store.checkpoint(rid, KEY, pending)
                     with execution_scope(binding, candidates):
                         report = await engine._prototype_browser_report(rid, work, document, before_observation=start_observation)
                 self.require_inputs(rid, integration, pending)
@@ -336,8 +340,7 @@ class CandidatePrototype:
                     visuals=report["results"], browser_version=report["version"])
                 self.store.checkpoint(rid, KEY, pending)
             report = engine.artifacts.json(pending["report"])
-            if report["error"]:
-                raise Replan("prototype", report["error"])
+            engine._require_prototype_browser_result(report)
             actions = document.model_dump()["browser_actions"]
             binding = prototype_identity(work, actions)
             if not engine.approvals.browser_report_current(report, binding, actions, engine.browser_check_version(),
@@ -389,7 +392,7 @@ class CandidatePrototype:
                 with execution_scope(candidates.execution_binding(ref, []), candidates):
                     feedback = await engine._approve_prototype(rid, work, binding["identity"])
                 if feedback is not None:
-                    raise Replan("prototype", feedback)
+                    raise Replan("prototype", feedback, diagnostic="prototype_user_feedback")
                 human = engine.approvals.human(rid, work, actions)
             self.require_inputs(rid, integration, pending)
             updates = engine.approvals.publication(rid, work, actions, human, pending["review"], pending["visuals"],

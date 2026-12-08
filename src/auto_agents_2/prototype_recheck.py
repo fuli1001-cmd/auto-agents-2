@@ -231,7 +231,6 @@ async def refresh_controller_download_gap(engine, rid, work, document, pending):
     Existing prerequisite answers/counters authorize only reobservation. The
     negative review/report remain immutable history; no finding is waived.
     """
-    from .engine import Replan
     from .faults import HumanIntervention
     from .prototype_downloads import download_capture_profile, valid_downloads
     from .prototype_review import PrototypeReview, review_valid
@@ -337,8 +336,7 @@ async def refresh_controller_download_gap(engine, rid, work, document, pending):
         report = await engine._prototype_browser_report(rid, work, document)
         state["report"] = engine.store.get(rid, "prototype_browser_report")
         engine.store.checkpoint(rid, "prototype/pending", pending)
-    if report["error"]:
-        raise Replan("prototype", report["error"])
+    engine._require_prototype_browser_result(report)
     if not all(row.get("download_capture", {}).get("profile_hash") == profile for row in report["results"]):
         raise StateConflict("Prototype download reobservation did not produce the authorized profile")
     # The changed observations produce a new normal review basis and invocation.

@@ -172,3 +172,28 @@ def test_provider_switch_and_failure_message(diagnostic, reason):
     assert "当前 provider：alternate" in rendered
     assert any("失败" in line and reason in line for line in rendered.splitlines())
     assert diagnostic not in rendered
+
+
+
+@pytest.mark.parametrize("tty", [False, True])
+def test_workflow_explains_returns_and_failed_observations_without_printing_payloads(tty):
+    output = StringIO()
+    display = ProgressDisplay(Console(file=output, width=200), tty)
+    display.event(event("replan.completed", 100, stage="provider_research", diagnostic="research_source"))
+    display.event(event("replan.completed", 101, stage="plan", reason="diagnostic-secret"))
+    display.event(event("replan.completed", 102, stage="prototype", diagnostic="prototype_review_defect"))
+    for activity, outcome, diagnostic in (
+        ("one", "unpassed", "prototype_ambiguous_action"),
+        ("two", "error", "browser_capture"),
+    ):
+        display.event(event("activity.started", 103, activity=activity, label="原型浏览器检查"))
+        display.event(event("activity.finished", 104, activity=activity, outcome=outcome, diagnostic=diagnostic))
+    display.event(event("agent.retrying", 105, diagnostic="invalid_structured_response", delay=2))
+    rendered = output.getvalue()
+    assert "返回「外部服务研究」继续修订｜部分资料无法核实" in rendered
+    assert "返回「任务规划」继续修订｜当前任务安排需要补充或调整" in rendered
+    assert "返回「生成界面原型」继续修订｜独立审查发现有页面或交互不符合要求" in rendered
+    assert "检查未通过｜耗时 1 秒｜一个检查动作同时找到了多个页面元素" in rendered
+    assert "失败｜耗时 1 秒｜未能保存完整的页面截图" in rendered
+    assert "收到的模型回复无法使用，2 秒后自动重试" in rendered
+    assert "diagnostic-secret" not in rendered

@@ -15,7 +15,7 @@ from rich.console import Console
 from rich.text import Text
 
 from .config import Config, ConfigStore, default_config
-from .display import ProgressDisplay, runtime_instructions
+from .display import ProgressDisplay, paused_reason, runtime_instructions
 from .engine import WorkflowEngine
 from .errors import AA2Error, BusyProject, ConfigurationError, IncompleteIteration, PlanRepairStopped
 from .faults import HumanIntervention, InternalWorkflowError
@@ -58,6 +58,8 @@ def fail_run(exc: AA2Error):
         message = f"[{exc.code}] {exc}"
     elif isinstance(exc, ConfigurationError):
         message = "项目设置暂时无法读取或使用，请检查设置后再试。"
+    elif isinstance(exc, ProgressDisplayError):
+        message = "进度显示出错，本次运行已暂停。"
     elif isinstance(exc, HumanIntervention):
         message = "继续前需要处理一个问题。请查看项目状态，确认需要采取的操作。"
     elif isinstance(exc, (BusyProject, IncompleteIteration)) or str(exc).startswith(("项目尚未初始化。", "尚无可恢复迭代")):
@@ -248,8 +250,10 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
         if (status == "PAUSED" and result["data"].get("last_error") == PlanRepairStopped.code
                 and result["data"].get("pause_reason") == PlanRepairStopped.reason):
             raise PlanRepairStopped({})
-        label = {"SUCCEEDED": "交付完成", "PAUSED": "已暂停，进度已保存",
-                 "CANCELLED": "本次运行已停止"}.get(status, "本次运行已结束")
+        label = {"SUCCEEDED": "交付完成", "CANCELLED": "本次运行已停止｜已收到停止请求"}.get(
+            status, "本次运行已结束")
+        if status == "PAUSED":
+            label = f"已暂停，进度已保存｜{paused_reason(result['data'])}"
         if result["data"].get("outcome") == "NO_CHANGES":
             label = "需求已经实现，无需重复开发"
         console.print(f"[{stamp}] {label}", markup=False)
@@ -314,7 +318,7 @@ def workflow_command(project, pause_message):
                 else:
                     notify_abnormal_exit(project, type(exc).__name__)
             except Exception:
-                typer.echo("本次异常退出的微信通知发送失败。", err=True)
+                typer.echo("微信通知发送失败，具体原因尚未确认。", err=True)
         if isinstance(exc, AA2Error):
             fail_run(exc)
         raise
@@ -324,7 +328,7 @@ def workflow_command(project, pause_message):
 def run(project: Project = Path("."), requirements: Annotated[str | None, typer.Option("--requirements")] = None,
         provider: Annotated[str | None, typer.Option("--provider")] = None):
     """带 --requirements 开启新迭代；省略时续跑，已完成项目可交互输入新需求。"""
-    with workflow_command(project, "已暂停，进度已保存。再次运行同一项目即可继续。"):
+    with workflow_command(project, "已暂停，进度已保存｜本次运行被中断。再次运行同一项目即可继续。"):
         asyncio.run(run_session(project.resolve(), requirements, provider))
 
 
@@ -333,7 +337,7 @@ def resume(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
            provider: Annotated[str | None, typer.Option("--provider")] = None,
            stop_after: Annotated[str | None, typer.Option("--stop-after", help="本次运行在 provider_research 或 prototype 发布后暂停；不保存为配置")] = None):
     """显式恢复入口，RUN_ID 可省略。"""
-    with workflow_command(project, "已暂停，进度已保存。"):
+    with workflow_command(project, "已暂停，进度已保存｜本次运行被中断。"):
         asyncio.run(execute(project.resolve(), provider=provider, run_id=run_id, stop_after=stop_after))
 
 
