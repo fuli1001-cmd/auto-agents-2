@@ -95,6 +95,11 @@ def known_exception(error, phase):
     if isinstance(error, HumanIntervention):
         return error
     if isinstance(error, DocumentAcquisitionUnavailable):
+        if error.evidence.get("category") == "body_limit":
+            return HumanIntervention(HumanRequirement(kind="external_input", reason=str(error),
+                action="为同一声明提供可完整采集的权威来源。",
+                resume_condition="控制器完整采集替代来源并通过独立审查。",
+                evidence=error.evidence), reason_code=error.code, phase=phase)
         return HumanIntervention(HumanRequirement(kind="external_input", reason=str(error),
             action="核对本次文档来源的 HTTP 状态及 aa2 控制器连接、TLS 和代理前提；保留候选及安全诊断，不据未知原因放宽权限或自动重试。",
             resume_condition="原采集阶段对同一来源重新通过全部公网、TLS 和正文采集核验及独立来源审查；确认不能替代原有批准或忽略真实拒绝。",

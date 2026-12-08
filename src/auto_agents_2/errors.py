@@ -200,6 +200,8 @@ def http_failure_classification(evidence, *, document=False):
         return "unknown", False
     if evidence.get("category") == "timeout":
         return "network", True
+    if document and evidence.get("category") == "body_limit":
+        return "unavailable", False
     if document and status in {404, 410}:
         return "unavailable", True
     if status in {408, 429, 500, 502, 503, 504}:
@@ -211,6 +213,15 @@ def http_failure_classification(evidence, *, document=False):
     return "unknown", False
 
 
+class DocumentBodyLimitExceeded(AA2Error):
+    """A bounded transport read could not retain the complete document."""
+
+    def __init__(self, limit, representation, message):
+        self.details = {"category": "body_limit", "error_type": type(self).__name__,
+                        "limit_bytes": limit, "representation": representation}
+        super().__init__(message)
+
+
 class DocumentAcquisitionUnavailable(AA2Error):
     """An observed document HTTP failure, distinct from resolver/policy/collection errors."""
     code = "DOCUMENT_ACQUISITION_UNAVAILABLE"
@@ -219,12 +230,15 @@ class DocumentAcquisitionUnavailable(AA2Error):
         import httpx
 
         from .util import digest
-        details = http_failure_details(error)
+        details = dict(error.details) if isinstance(error, DocumentBodyLimitExceeded) else http_failure_details(error)
         status = details.pop("status_code", None)
         self.evidence = {"operation": "research_document", "source_origin": str(httpx.URL(source_url).copy_with(
             username="", password="", path="/", query=None, fragment=None)), "source_url_hash": digest(source_url), **details}
         if status is not None:
             self.evidence["http_status"] = status
+        if isinstance(error, DocumentBodyLimitExceeded):
+            super().__init__(f"Research document exceeds the {details['limit_bytes']} byte acquisition limit")
+            return
         suffix = f", HTTP {status}" if status is not None else ""
         super().__init__(f"Research document acquisition failed ({details['category']}, {details['error_type']}{suffix}); "
                          "check the source service and aa2 process network/proxy route")

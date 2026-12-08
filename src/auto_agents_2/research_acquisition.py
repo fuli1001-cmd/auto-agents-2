@@ -551,6 +551,9 @@ class ResearchAcquisitionRecovery:
                     "missing information; do not silently remove necessary facts or change the requirements."}
 
     def prepare(self, rid):
+        from .research_body_recovery import admit
+
+        admit(self, rid)
         self.prepare_wait(rid)
         episode = self.episode(rid)
         if episode and any(row.get("pending") for row in episode.get("documents", {}).values()):

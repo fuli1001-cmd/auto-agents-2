@@ -15,13 +15,16 @@ from auto_agents_2.artifacts import ArtifactStore
 from auto_agents_2.collection_worker import execute
 from auto_agents_2.engine import Replan, choice_spec
 from auto_agents_2.errors import (
+    AA2Error,
     DocumentAcquisitionTimeout,
     DocumentAcquisitionUnavailable,
+    DocumentBodyLimitExceeded,
     ResearchDestinationRejected,
     ResearchResolverUnavailable,
     preserve_http_connection_failure,
 )
 from auto_agents_2.faults import HumanIntervention, StateConflict
+from auto_agents_2.http_body import MAX_BODY
 from auto_agents_2.models import DocumentMetadata, DocumentResult, SourceEvidence
 from auto_agents_2.research import ResearchService
 from auto_agents_2.research_acquisition import (
@@ -34,6 +37,7 @@ from auto_agents_2.research_acquisition import (
     failure_observation,
 )
 from auto_agents_2.research_batch import ResearchBatch, ResearchRequestNotExecuted
+from auto_agents_2.research_body_recovery import LEGACY_FRAMES, RECEIPTS
 from auto_agents_2.research_documents import MAX_CAUSE_ATTEMPTS, RetainedDocumentFailure, stable_cause
 from auto_agents_2.store import Store
 
@@ -126,12 +130,15 @@ async def test_success_cache_survives_restart_generation_claim_and_declared_vers
     assert calls == [URL, URL + "?version=2"]
 
 
-async def test_failed_file_does_not_discard_or_redownload_successful_sibling(tmp_path, monkeypatch):
+@pytest.mark.parametrize("body_limit", [False, True])
+async def test_failed_file_does_not_discard_or_redownload_successful_sibling(tmp_path, monkeypatch, body_limit):
     store, rid, recovery, service, doc = setup(tmp_path)
     calls = Counter()
     async def fetch(self, url):
         calls[url] += 1
         if url == URL:
+            if body_limit:
+                raise DocumentAcquisitionUnavailable(url, DocumentBodyLimitExceeded(MAX_BODY, "decoded", "Fixture limit"))
             raise status_error(url, 404)
         return capture(self.artifacts, url)
     monkeypatch.setattr(ResearchService, "capture", fetch)
@@ -148,6 +155,62 @@ async def test_failed_file_does_not_discard_or_redownload_successful_sibling(tmp
     with pytest.raises(HumanIntervention):
         recovery.observe(rid, doc, repeated)
     assert calls == {URL: 1, GOOD: 1}  # Agent had a chance; identical terminal sources cannot spin.
+
+
+@pytest.mark.parametrize("matched_trace", [True, False])
+async def test_retained_decoded_limit_incident_uses_existing_research_replan(tmp_path, monkeypatch, matched_trace):
+    cancelled = "https://unavailable.example.test/cancelled"
+    store, rid, recovery, service, doc = setup(tmp_path, publication((URL, GOOD, cancelled)))
+    started = asyncio.Event()
+    calls = Counter()
+
+    async def fetch(self, url):
+        calls[url] += 1
+        if url == URL:
+            await started.wait()
+            raise AA2Error("Decoded document exceeds acquisition limit")
+        if url == cancelled:
+            started.set()
+            await asyncio.Future()
+        return capture(self.artifacts, url)
+
+    monkeypatch.setattr(ResearchService, "capture", fetch)
+    with pytest.raises(AA2Error) as failed:
+        await service.verify(doc.sources)
+    failed.value.acquisition_dispatch = service.ledger.dispatch
+    recovery.observe(rid, doc, failed.value)
+    record = recovery.episode(rid)
+    hold = store.get(rid, HARD)
+    assert [row["status"] for row in hold["observations"]] == ["failed", "retrieved", "cancelled"]
+    frames = LEGACY_FRAMES if matched_trace else [{**LEGACY_FRAMES[-1], "line": 64}]
+    store.record_fault(rid, {"route": "internal_error", "phase": "provider_research",
+        "reason_code": "unclassified_exception", "incident_id": "incident_fixture", "exception_type": "AA2Error",
+        "frames": frames}, pause=True)
+
+    if not matched_trace:
+        with pytest.raises(StateConflict, match="hard boundary"):
+            recovery.prepare(rid)
+        assert store.get(rid, HARD) == hold and recovery.episode(rid) == record
+        return
+
+    for _ in range(2):
+        with pytest.raises(Replan, match="decoded body limit"):
+            recovery.prepare(rid)
+    assert store.get(rid, HARD) is None
+    current = recovery.episode(rid)
+    assert current["attempts"] == record["attempts"] and current["documents"] == record["documents"]
+    original, = record["documents"][URL]["outcomes"]
+    receipt_key = RECEIPTS + original["id"]
+    receipt = store.get(rid, receipt_key)
+    assert receipt["original_hold"] == hold
+    assert service.ledger.previous(GOOD)["acquisition_receipt"]["reused"]
+    with pytest.raises(RetainedDocumentFailure) as terminal:
+        service.ledger.previous(URL)
+    assert terminal.value.evidence["category"] == "body_limit"
+    assert terminal.value.outcome == original and calls == {URL: 1, GOOD: 1, cancelled: 1}
+    store.checkpoint(rid, receipt_key, {**receipt, "failure": {**receipt["failure"], "automatic": True}})
+    with pytest.raises(StateConflict, match="lost its original outcome"):
+        service.ledger.previous(URL)
 
 
 @pytest.mark.parametrize("status", [404, 410])

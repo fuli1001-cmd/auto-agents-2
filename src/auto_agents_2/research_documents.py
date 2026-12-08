@@ -23,7 +23,7 @@ REF_KINDS = {"raw": "research_response", "artifact": "research_extracted",
              "manifest": "research_manifest", "section_index": "research_section_index"}
 CAUSE_FIELDS = ("category", "error_type", "connection_phase", "connection_scope",
                 "http_status", "proxy_status", "os_errno", "ssl_verify_code",
-                "connection_context_uncertain", "resolution")
+                "connection_context_uncertain", "resolution", "limit_bytes", "representation")
 
 
 def stable_cause(failure):
@@ -292,6 +292,7 @@ class ResearchDocumentLedger:
         return tuple(sorted(result))
 
     def previous(self, url, *, document_authorizations=None):
+        from .research_body_recovery import retained_failure
         from .research_destinations import matching_document_grant
         record = self.record()
         outcomes = self.entry(record, url)["outcomes"]
@@ -299,7 +300,8 @@ class ResearchDocumentLedger:
         if successful is not None:
             text = validate_capture(self.store, self.rid, url, successful["retrieval"])
             return self.evidence(successful, text, reused=True)
-        observed = [(row, failure) for row in outcomes for failure in self.failures(row)]
+        observed = [(row, retained_failure(self.store, self.rid, url, row, failure))
+                    for row in outcomes for failure in self.failures(row)]
         if observed:
             last, failure = observed[-1]
             # A consumed prerequisite covers only its exact old refusal.

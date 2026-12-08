@@ -11,6 +11,7 @@ from .errors import (
     AA2Error,
     DocumentAcquisitionTimeout,
     DocumentAcquisitionUnavailable,
+    DocumentBodyLimitExceeded,
     ResearchDestinationRejected,
     ResearchResolverUnavailable,
     ResearchURLRejected,
@@ -149,7 +150,10 @@ class ResearchService:
                                     final = urljoin(final, response.headers["location"])
                                     continue
                                 response.raise_for_status()
-                                data = await read_body(response)
+                                try:
+                                    data = await read_body(response)
+                                except DocumentBodyLimitExceeded as error:
+                                    raise history.document_failure(error) from None
                                 mime = response.headers.get("content-type", "")
                                 break
                             except Exception as error:

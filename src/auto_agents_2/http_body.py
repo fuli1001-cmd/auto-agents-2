@@ -3,7 +3,7 @@ import asyncio
 import zlib
 from contextlib import asynccontextmanager
 
-from .errors import AA2Error, DocumentAcquisitionTimeout
+from .errors import AA2Error, DocumentAcquisitionTimeout, DocumentBodyLimitExceeded
 
 MAX_BODY = 4 * 1024 * 1024
 ACQUISITION_TIMEOUT = 30
@@ -30,12 +30,12 @@ async def read_body(response, limit=MAX_BODY):
         if encoding != "identity":
             raise AA2Error("Encoded document requires a raw streaming response")
         if len(response.content) > limit:
-            raise AA2Error("Document exceeds acquisition limit")
+            raise DocumentBodyLimitExceeded(limit, "wire", "Document exceeds acquisition limit")
         wire.extend(response.content)
     else:
         async for chunk in response.aiter_raw(chunk_size=65536):
             if len(chunk) > limit - len(wire):
-                raise AA2Error("Encoded document exceeds acquisition limit")
+                raise DocumentBodyLimitExceeded(limit, "wire", "Encoded document exceeds acquisition limit")
             wire.extend(chunk)
     if encoding == "identity":
         return bytes(wire)
@@ -58,7 +58,7 @@ async def read_body(response, limit=MAX_BODY):
         else:
             return output
     if "limit" in failures:
-        raise AA2Error("Decoded document exceeds acquisition limit")
+        raise DocumentBodyLimitExceeded(limit, "decoded", "Decoded document exceeds acquisition limit")
     if "truncated" in failures:
         raise AA2Error("Truncated compressed document")
     raise AA2Error("Invalid compressed document or trailing data")

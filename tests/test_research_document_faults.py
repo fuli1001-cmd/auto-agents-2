@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import gzip
 import json
 import socket
 import ssl
@@ -17,6 +18,8 @@ from auto_agents_2.errors import (
     ResearchResolverUnavailable,
 )
 from auto_agents_2.faults import known_exception
+from auto_agents_2.http_body import MAX_BODY
+from auto_agents_2.models import SourceEvidence
 from auto_agents_2.research import ResearchService
 from auto_agents_2.store import Store
 from auto_agents_2.util import digest
@@ -33,6 +36,38 @@ class BrokenRead(httpx.AsyncByteStream):
 
     async def aclose(self):
         self.closed = True
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+async def test_oversized_document_leaves_valid_sibling_running(tmp_path, monkeypatch, compressed):
+    good = "https://docs.example/small"
+    document = b"a" * (MAX_BODY + 1)
+    calls = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield gzip.compress(document) if compressed else document
+
+    def respond(request):
+        calls.append(str(request.url))
+        if str(request.url) == good:
+            return httpx.Response(200, text="Independent fixture reference")
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"} if compressed else {}, stream=Body())
+
+    async def collect(root, request, **kwargs):
+        assert request["source"] == good
+        return {"artifact": {"hash": "fixture"}, "excerpt": "Independent fixture reference"}
+
+    monkeypatch.setattr("auto_agents_2.research.PublicHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
+    monkeypatch.setattr("auto_agents_2.collection.run_collection", collect)
+    service = ResearchService(SimpleNamespace(store=SimpleNamespace(root=tmp_path)))
+    with pytest.raises(DocumentAcquisitionUnavailable) as result:
+        await service.verify([SourceEvidence(url=url, claim="Fixture") for url in (URL, good)])
+    failed, retrieved = result.value.acquisition_observations
+    assert failed["failure"]["classification"] == "unavailable" and "global_error_type" not in failed
+    assert failed["failure"]["diagnostic"]["limit_bytes"] == MAX_BODY
+    assert failed["failure"]["diagnostic"]["representation"] == ("decoded" if compressed else "wire")
+    assert retrieved["status"] == "retrieved" and set(calls) == {URL, good}
 
 
 @pytest.mark.parametrize("kind,status", [

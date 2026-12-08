@@ -1074,6 +1074,15 @@ There is no new global diagnostic/model-call/correction ceiling or counter reset
 The per-cause default is internal MAX_CAUSE_ATTEMPTS, not an exposed configuration
 override.
 
+Exceeding the existing wire or decoded document size limit is a terminal outcome
+for that document. Independent files finish normally. Research may revise the
+affected claims against alternative sources and retain proven captures. On
+resume, the older decoded-limit incident can enter research revision only when
+its original traceback, batch, candidate, and per-document outcome events agree
+and account for all observations. An atomic receipt archives the old hold and
+binds the terminal size failure to the original document outcome. Unknown
+failures and recording errors require their own recovery evidence.
+
 A failed document does not cancel unrelated admitted files. Four captures may run
 at once; each keeps its original request and collection deadlines. Per-file URL
 admission now produces an explicit source refusal without stopping valid siblings.
