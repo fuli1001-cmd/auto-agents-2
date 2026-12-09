@@ -170,8 +170,19 @@ class WorkflowAuthority:
         if clauses is not None:
             context = {**context, "controller_acceptance_schedule": clauses}
         if kind == "research":
-            from . import research_dates
+            from . import research_dates, research_report
             context = research_dates.review_context(lambda k: self.store.get(rid, k), context)
+            context.pop("controller_research_report", None)
+            context.pop("research_revision", None)
+            pending = self.store.get(rid, "candidate/provider_research") or {}
+            if (research_report.active(pending) and pending.get("document") == context["research"]
+                    and pending.get("retrieved") == context.get("retrieved_sources")):
+                if not pending.get("capture_appendix"):
+                    raise StateConflict("研究报告尚未绑定自动生成的采集记录。")
+                research_report.collection_document(self.engine.artifacts, pending)
+                context["controller_research_report"] = research_report.VERSION
+                if revision_context := pending["request"].get("research_revision"):
+                    context["research_revision"] = revision_context
         basis = make_basis(kind, context, original=original, specification=specification,
             accepted_design=design if kind != "design" else None,
             accepted_plan=self.store.get(rid, "plan"), design_adoptions=choices,

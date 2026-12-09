@@ -4067,7 +4067,7 @@ class WorkflowEngine:
                 raise StateConflict("Accepted specification checkout changed; preserve user edits")
 
     async def _candidate_research(self, rid, integration, context):
-        from . import research_dates
+        from . import research_dates, research_report
         from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
         from .models import DocumentMetadata
         from .research_acquisition import ResearchRecoveryMetadata
@@ -4091,10 +4091,17 @@ class WorkflowEngine:
             recovery.prepare(rid)
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/research", "aa2: accepted research inputs")
             sequence = self.store.get(rid, "author-sequence/provider_research", 0) + 1
+            ordinary = not recovery.active(rid)
+            if ordinary:
+                generation = self.store.run(rid)["data"].get("replans", 0)
+                context = {**context, **research_report.context_for_repair(
+                    lambda name: self.store.get(rid, name), generation, upstream)}
             spec = CandidateSpec.for_run(self.store, run=rid, operation="provider_research", stage="provider_research",
-                purpose="research_recovery" if recovery.active(rid) else "research", generation=sequence,
-                allowed_paths=["docs/aa2/provider_research.md"], sensitive_paths=self.config.load().sensitive_paths,
-                contracts={"authority": digest(sources), "citation_policy": research_dates.VERSION})
+                purpose="research" if ordinary else "research_recovery", generation=sequence,
+                allowed_paths=[research_report.PATH], generated_paths=[research_report.PATH] if ordinary else [],
+                sensitive_paths=self.config.load().sensitive_paths,
+                contracts={"authority": digest(sources), "citation_policy": research_dates.VERSION,
+                           **({"research_report": research_report.VERSION} if ordinary else {})})
             pending = {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
                 "baseline_hash": tree_hash(integration), "integration": str(integration), "request": context,
                 "authority_sources": sources, "upstream_sources": upstream, "parent": parent, "followup": followup}
@@ -4115,6 +4122,10 @@ class WorkflowEngine:
             # source references and sources, never a second report body.
             pending.update(candidate=ref.model_dump(), document=document.model_dump(), phase="sealed")
             self.store.checkpoint(rid, key, pending)
+        if research_report.needs_appendix(pending) and not pending.get("integrated"):
+            pending = research_report.seal(self, rid, pending)
+        if pending.get("capture_appendix"):
+            research_report.collection_document(self.artifacts, pending)
         ref = CandidateRef.model_validate(pending["candidate"])
         document = schema.model_validate(pending["document"])
         validate_research_output(document.model_dump())
@@ -4198,6 +4209,8 @@ class WorkflowEngine:
                     raise
                 pending["retrieved"] = retrieved
                 self.store.checkpoint(rid, key, pending)
+                if research_report.needs_appendix(pending):
+                    return await self._candidate_research(rid, integration, context)
             if self.authority.identity(rid) != pending["authority_sources"]:
                 raise StateConflict("Research authority changed during acquisition")
             retrieved = pending["retrieved"]

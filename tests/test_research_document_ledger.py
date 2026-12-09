@@ -423,7 +423,11 @@ async def test_first_all_success_uses_normal_metadata_and_preserves_author_count
     assert "acquisition_resolution" not in workflow.store.get(rid, "provider_research")
     published = workflow.store.get(rid, "provider_research")
     assert "document" not in published and "files" not in published
-    assert workflow.artifacts.read(published["document_refs"][0]["object"]) == publication().document
+    from auto_agents_2.research_report import START
+    report = workflow.artifacts.read(published["document_refs"][0]["object"])
+    original, marker, appendix = report.partition(START)
+    assert marker and original.rstrip() == publication().document.rstrip()
+    assert all(row["retrieval"]["artifact"]["hash"] in appendix for row in published["verified_sources"])
     assert workflow.authority.accepted(rid, "provider_research", workflow.store.get(rid, "provider_research"))
 
 

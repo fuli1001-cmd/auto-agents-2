@@ -237,6 +237,7 @@ def citation_responses(workflow, invoke, material_gap=False):
             report = workspace / "docs/aa2/provider_research.md"
             if "citation_correction" in ctx:
                 assert "Updated December 8" in ctx["citation_correction"]["previous_report"]
+                assert ctx["retrieved_sources"][0]["retrieval"]["captured_at"] > 0
                 report.write_text("Complete report. The article has no verified update date. Fixture claim.")
                 value.sources[0].version = "API v1"
             else:
@@ -303,6 +304,7 @@ async def test_date_only_rejection_revises_report_in_stage_and_rechecks(tmp_path
                                       "unclassified_version"])
 def test_incidental_date_requires_scoped_readable_evidence(problem):
     from types import SimpleNamespace
+
     from auto_agents_2.research_dates import validate_citations
     from auto_agents_2.review_authority import FindingAuthority
 
@@ -329,3 +331,84 @@ def test_incidental_date_requires_scoped_readable_evidence(problem):
         f.observation_refs = ["candidate"]
     with pytest.raises(ValueError, match="research_"):
         validate_citations(result, basis, artifacts, fail)
+
+
+async def test_capture_appendix_resumes_after_seal_without_refetch(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from auto_agents_2 import research_report
+
+    workflow, rid, work, context, agent, captures = setup(tmp_path, monkeypatch)
+    persist = workflow.store.checkpoints
+    def interrupt(run, updates, **kwargs):
+        if (updates.get("candidate/provider_research") or {}).get("capture_appendix"):
+            raise RuntimeError("interrupt after deriving the appendix")
+        return persist(run, updates, **kwargs)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(workflow.store, "checkpoints", interrupt)
+        with pytest.raises(RuntimeError, match="interrupt after deriving"):
+            await workflow._candidate_research(rid, work, context)
+
+    accepted = await workflow._candidate_research(rid, work, context)
+    source, = accepted["verified_sources"]
+    captured_at = datetime.fromtimestamp(source["retrieval"]["captured_at"], timezone.utc).isoformat(timespec="seconds")
+    text = (work / research_report.PATH).read_text()
+    assert text.count(research_report.START) == text.count(research_report.END) == 1
+    assert captured_at in text and source["retrieval"]["artifact"]["hash"] in text
+    assert captures == [URL]
+    assert [stage for stage, *_ in agent.calls] == ["provider_research", "review"]
+
+
+async def test_research_repair_uses_archived_report_sources_and_checks_preservation(tmp_path, monkeypatch):
+    from auto_agents_2.context_plan import ContextPlanner
+    from auto_agents_2.research_rereview import _capture_evidence
+
+    workflow, rid, work, context, agent, captures = setup(tmp_path, monkeypatch)
+    invoke = agent.invoke
+    calls = []
+    first = None
+
+    async def respond(stage, ctx, schema, workspace, run, op, fresh=False, *, access):
+        value = await invoke(stage, ctx, schema, workspace, run, op, fresh, access=access)
+        calls.append(op)
+        if stage == "provider_research":
+            if first is not None:
+                old = ctx["research_revision"]
+                assert old["report"] == first["document"]["document_refs"][0]
+                assert old["feedback"] and ctx["retrieved_sources"] == first["retrieved"]
+                presentation = ContextPlanner(workflow.artifacts).prepare(stage, ctx, workspace, op, run_id=rid).payload
+                assert presentation["research_revision"]["report"]["required_read"]
+                assert "full_text" in presentation["retrieved_sources"][0]
+                assert "raw_response" not in presentation["retrieved_sources"][0]
+                (workspace / "docs/aa2/provider_research.md").write_text("Retained existing rules. Added upload format limit.\n")
+            return value
+        basis = ctx["controller_review_basis"]
+        criteria = {c["id"]: c for c in basis["criteria"]}
+        assert {key for key in criteria if key.startswith("stage:research-operation-")} == {
+            "stage:research-operation-input", "stage:research-operation-limits",
+            "stage:research-operation-rejections", "stage:research-operation-results"}
+        criterion = criteria["stage:research-operation-limits"]
+        if first is not None:
+            assert "stage:research-revision-retention" in criteria
+            assert "research_revision" in basis["observations"]
+            return value
+        review = authority_review(ctx, approved=False, summary="The upload limits are incomplete")
+        review.authority["findings"][0].update(criterion_id=criterion["id"], source_quote=criterion["statement"],
+                                             observation_refs=["retrieved_sources"])
+        for row in review.authority["coverage"]:
+            row["status"] = ("violated" if row["criterion_id"] == criterion["id"] else
+                             "later_stage" if criteria[row["criterion_id"]].get("later") else "satisfied")
+        return review
+
+    monkeypatch.setattr(agent, "invoke", respond)
+    with pytest.raises(Replan) as failed:
+        await workflow._candidate_research(rid, work, context)
+    first = workflow.store.get(rid, "candidate/provider_research")
+    assert _capture_evidence(workflow, rid, first, lambda name: workflow.store.get(rid, name), {})
+    workflow._controller_replan(rid, failed.value)
+    await workflow._resume_replan(rid)
+    accepted = await workflow._candidate_research(rid, work, context)
+    assert accepted["verified_sources"]
+    assert "Added upload format limit" in (work / "docs/aa2/provider_research.md").read_text()
+    assert len(calls) == 4 and len(captures) == 1

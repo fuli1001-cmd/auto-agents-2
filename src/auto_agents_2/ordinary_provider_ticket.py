@@ -490,6 +490,13 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
             or (spec["stage"], spec["purpose"], spec["operation"]) != (source_stage, purpose, source_stage)):
         raise PolicyViolation("Ordinary phase action lost its exact stage owner")
     rows[phase_key] = pending
+    if source_stage == "provider_research" and pending["request"].get("research_revision"):
+        from . import research_report
+        history_context = research_report.context_for_repair(get,
+            router.store.run(run)["data"].get("replans", 0), pending["upstream_sources"], guard=rows)
+        if not history_context or any(pending["request"].get(k) != v for k, v in history_context.items()
+                                     if k != "retrieved_sources" or not pending.get("citation_predecessor")):
+            raise StateConflict("研究返修丢失了上一稿或已核实的资料。")
     if source_stage == "provider_research" and pending.get("citation_predecessor"):
         from . import research_dates
         def prior_citation(key):

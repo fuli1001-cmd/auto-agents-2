@@ -365,6 +365,20 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
     if kind == "research":
         from .research_acquisition import extend_basis
         extend_basis(body, context)
+        if context.get("controller_research_report") and context.get("retrieved_sources"):
+            from .research_report import OPERATION_CHECKS
+            criteria.extend({"id": "stage:research-operation-" + key, "kind": "research_evidence",
+                "owner": "provider_research", "source": "candidate", "statement": statement,
+                "instruction": "Use exact official evidence for applicable rules. Distinguish an unsupported "
+                               "claim or missing evidence from dimensions that the project does not use."}
+                for key, statement in OPERATION_CHECKS.items())
+            if comparison := context.get("research_revision"):
+                observations["research_revision"] = digest(comparison)
+                criteria.append({"id": "stage:research-revision-retention", "kind": "research_evidence",
+                    "owner": "provider_research", "source": "candidate",
+                    "statement": "Compare the complete previous and current reports. Check each prior finding and "
+                                 "preservation of previously supported capability rules against the corresponding "
+                                 "official text. An omission or weakened fact needs a finding or grounded correction."})
         from . import research_dates
         if context.get("research_citation_policy") == research_dates.VERSION:
             body["citation_documents"] = research_dates.document_refs(context["retrieved_sources"])

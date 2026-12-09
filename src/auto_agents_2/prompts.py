@@ -142,6 +142,16 @@ class PromptCompiler:
                 "contracts", {}).get("citation_policy"):
             from .research_dates import SOURCE_RULE
             task += "\n" + SOURCE_RULE
+        if ((stage == "provider_research" and isinstance(workspace_contract, dict)
+             and workspace_contract.get("contracts", {}).get("research_report"))
+                or context.get("controller_research_report")):
+            from .research_report import SCOPE
+            task += "\n" + SCOPE
+            if context.get("research_revision"):
+                task += ("\nRead research_revision.report in full. Earlier pass or fail observations are evidence "
+                         "for comparison. Check the current contents against the actual independent sources.")
+            if stage == "provider_research" and context.get("citation_correction"):
+                task += "\nUse citation_correction.previous_report as the most recent draft for this edit."
         if stage == "review" and context.get("research_citation_policy"):
             from .research_dates import REVIEW_RULE
             task += "\n" + REVIEW_RULE

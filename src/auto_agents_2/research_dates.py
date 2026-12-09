@@ -105,6 +105,12 @@ def predecessor(get, pending):
     draft = old["draft"]
     request = dict(pending["request"])
     correction = request.pop("citation_correction", {})
+    from .research_report import active
+    if active(pending):
+        if request.pop("retrieved_sources", None) != draft["retrieved"]:
+            raise StateConflict("引用修订失去了上一稿已采集的资料。")
+        if "retrieved_sources" in draft["request"]:
+            request["retrieved_sources"] = draft["request"]["retrieved_sources"]
     report = correction.get("previous_report")
     if (request != draft["request"] or pending["spec"] != {**draft["spec"], "generation": draft["spec"]["generation"] + 1}
             or not isinstance(report, str) or digest(report.encode()) != draft["document"]["document_refs"][0]["object"]["hash"]
@@ -158,6 +164,9 @@ def reserve(engine, run, pending, review):
         "previous_sources": pending["document"]["sources"], "review": review,
         "verified_sources": proof["basis"]["citation_documents"],
         "instruction": CORRECTION}}
+    from .research_report import active
+    if active(pending):
+        request["retrieved_sources"] = pending["retrieved"]
     spec = {**pending["spec"], "generation": generation + 1}
     next_draft = {k: pending[k] for k in ("output_protocol", "base", "baseline_hash", "integration",
                                           "authority_sources", "upstream_sources")}

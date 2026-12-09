@@ -1538,6 +1538,15 @@ revise the full report and its source metadata within the stage. The independent
 review checks each original finding and the complete successor before publication.
 An explicitly required revision or a capability that depends on an unverified
 version remains a substantive obligation.
+
+New ordinary research reports receive a controller-generated source appendix
+before independent review. Each row is tied to the captured body and records its
+capture time in UTC. The acquisition receipt retains the original author seal
+and the verifier checks the controller's derived seal. A return backed by a
+completed stage permit supplies the previous full report, its findings and the
+matching captured bodies to the next author. The current independent review
+checks preservation and validates the required operations' input, limits,
+rejection and output rules against the authoritative sources.
 Progress accounting records partial gains and distinguishes missing or changed
 observations from a previously passing criterion that demonstrably failed.
 

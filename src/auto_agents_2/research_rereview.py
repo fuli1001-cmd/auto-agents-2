@@ -197,6 +197,8 @@ def _quiescent(engine, db, run, get):
 
 
 def _capture_evidence(engine, run, pending, get, history):
+    from .research_report import collection_document
+
     recovery = ResearchAcquisitionRecovery(engine)
     pointer = get(CURRENT)
     record = recovery.episode(run)
@@ -205,10 +207,11 @@ def _capture_evidence(engine, run, pending, get, history):
              and record["document_ledger_version"] == 1 and record["run_id"] == run
              and len(document["sources"]) == len(retrieved) and retrieved,
              "Research re-review requires an unchanged, completed set of ordinary captures")
-    stamp = recovery.dispatch_binding(run, document)
+    collection = collection_document(engine.artifacts, pending)
+    stamp = {**recovery.dispatch_binding(run, document), "candidate_hash": digest(collection)}
     ledger = ResearchDocumentLedger(recovery, run, pointer["key"], stamp)
     dispatch = record["dispatches"][-1]
-    _require(dispatch["stamp"] == stamp and engine.artifacts.json(dispatch["candidate"]) == document,
+    _require(dispatch["stamp"] == stamp and engine.artifacts.json(dispatch["candidate"]) == collection,
              "The current capture dispatch differs from the sealed research")
     entries = {url: ledger.entry(record, url) for url in record["documents"]}
     for source, row in zip(document["sources"], retrieved):
