@@ -18,10 +18,10 @@ class Convergence:
         return {"stalled": legacy["stalled"]} if legacy.get("stalled") else {}
 
     @staticmethod
-    def comparable_state(prior, observation, approved, *, canonical=False):
+    def comparable_state(prior, observation, approved, *, canonical=False, legacy_missing=False):
         """The ordinary comparable measurement, also usable for receipt validation."""
         actual = {"criteria": {**observation.get("progress_criteria", observation["criteria"]), "review/approved": approved}}
-        measured, decision = assess(prior, {"obligations": actual})
+        measured, decision = assess(prior, {"obligations": actual}, legacy_missing=legacy_missing)
         if canonical:
             decision = {**decision, "gains": sorted(decision["gains"]), "regressions": sorted(decision["regressions"])}
         state = {**prior, **measured}
@@ -64,7 +64,9 @@ class Convergence:
         valid = bool(observation and observation.get("criteria") and observation.get("comparable", True))
         if valid:
             state, decision = self.comparable_state(prior, observation, approved,
-                canonical=budget is None and publication is not None)
+                canonical=budget is None and publication is not None,
+                legacy_missing=bool(receipt_context and any(k in receipt_context for k in
+                    ("candidate_preparation_success", "delivery_design_reentry", "initial_resolution_repair"))))
         elif phase == "checks":
             # Unavailable check evidence is distinct from a failure before checks.
             state = {**prior, "missing": prior.get("missing", 0) + 1}

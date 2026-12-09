@@ -1333,13 +1333,13 @@ class Store:
                 delete_query_db(db, 'SELECT slot_order FROM checkpoint_records WHERE run_id=? AND (key=? OR substr(key,1,?)=?)', (rid, key, len(key) + 1, key + '/'))
             self._event(db, rid, "checkpoints.invalidated", {"keys": keys})
 
-    def prepare_replan(self, rid, stage, reason, *, owner=None, diagnostic=None):
+    def prepare_replan(self, rid, stage, reason, *, owner=None, diagnostic=None, repair_review=None):
         """Journal the decision and counters together, before asking or invalidating."""
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            return self._prepare_replan(db, rid, stage, reason, owner=owner, diagnostic=diagnostic)
+            return self._prepare_replan(db, rid, stage, reason, owner=owner, diagnostic=diagnostic, repair_review=repair_review)
 
-    def _prepare_replan(self, db, rid, stage, reason, *, owner=None, diagnostic=None):
+    def _prepare_replan(self, db, rid, stage, reason, *, owner=None, diagnostic=None, repair_review=None):
         rows = {r["key"]: json.loads(r["data"]) for r in checkpoint_query_db(db, "SELECT key,slot_order AS data FROM checkpoint_records WHERE run_id=? AND key LIKE 'replanning/%'", (rid,), wire_index=1)}
         if rows.get("replanning/pending"):
             if owner is not None:
@@ -1353,6 +1353,8 @@ class Store:
         body = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (rid,)).fetchone()[0])
         pending = {"stage": stage, "reason": reason, "decision": decision,
                    "evaluation": state["evaluations"], "generation": body.get("replans", 0), "granted": False}
+        if repair_review:
+            pending["repair_review"] = repair_review
         if diagnostic:
             pending["display_diagnostic"] = diagnostic
         if owner is not None:
@@ -1445,6 +1447,9 @@ class Store:
             if request:
                 feedback.update(correction_request=request, preserved_specification=records.get("clarify"),
                                 preserved_plan=records.get("plan"))
+            repair = records.get("repair/method/" + (pending.get("permit") or ""))
+            if repair:
+                feedback["repair_assessment"] = repair
             if pending.get("verification_recheck"):
                 feedback["verification_recheck"] = pending["verification_recheck"]
             put_wire_db(db, *(rid, 'replan_feedback', json.dumps(feedback, ensure_ascii=True)))
@@ -1554,6 +1559,8 @@ class Store:
                 raise StateConflict("Stage publication lost its exact independent authority review")
             if owner != "prototype":
                 validate_review(review["review"], review["basis"])
+            from .clause_migration import require_review_schedule
+            require_review_schedule(get, owner, review["basis"])
             self._research_publication_guard(db, rid, updates)
             if owner == "provider_research":
                 from .research_acquisition import PREFIX
@@ -1619,6 +1626,8 @@ class Store:
                 return  # Exact committed no-op; never append twice or reopen a closed chain.
             if not active:
                 raise StateConflict("Contract rebuild was already closed by a different acceptance")
+            from .clause_migration import require_review_schedule
+            require_review_schedule(rows.get, owner, rows[review_key]["basis"])
             new, action = acceptance_updates(rows.get, owner, document, review_key,
                 rows["authority/submitted-answers"])
             if updates.get(owner) != document or not updates.get(receipt_key):

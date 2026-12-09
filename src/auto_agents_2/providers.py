@@ -401,7 +401,7 @@ class ProviderRouter:
         return capability
 
     async def _invoke_author(self, stage, context, schema, workspace, run_id, operation, access, *, fresh=True):
-        from .authoring import AUTHOR_SCHEMAS
+        from .authoring import registered_author_schema
         from .candidate_workspace import CandidateWorkspace
         from .faults import StateConflict
         from .research_replacement import guard_provider
@@ -414,7 +414,7 @@ class ProviderRouter:
         if (workspace != Path(access.candidate.source) or run_id != access.candidate.run
                 or data["status"] != "WRITING" or data["writer"]["lease"] != access.lease
                 or data["input_seal"] != access.input_seal
-                or AUTHOR_SCHEMAS.get((stage, access.purpose)) is not schema):
+                or registered_author_schema(stage, access.purpose, data["spec"]) is not schema):
             raise StateConflict("Writer invocation does not match its controller capability")
         identity = digest([stage, context, strict_schema(schema), access.model_dump()])
         key = "candidate-dispatch/" + access.lease
@@ -457,7 +457,7 @@ class ProviderRouter:
 
     async def _correct_metadata(self, stage, context, schema, workspace, run_id, operation, access):
         """One explicitly authorized read-only correction; never writer retry/failover."""
-        from .authoring import AUTHOR_SCHEMAS
+        from .authoring import registered_author_schema
         from .candidate_workspace import CandidateWorkspace
         from .faults import StateConflict
         from .research_replacement import guard_provider
@@ -469,7 +469,7 @@ class ProviderRouter:
         data = candidates.record(access.candidate)
         if (workspace != Path(access.candidate.source) or run_id != access.candidate.run
                 or data["status"] != "AUTHOR_SEALED" or access.input_seal != access.candidate.seal
-                or AUTHOR_SCHEMAS.get((stage, data["spec"]["purpose"])) is not schema):
+                or registered_author_schema(stage, data["spec"]["purpose"], data["spec"]) is not schema):
             raise StateConflict("Metadata correction lacks its frozen author source/schema binding")
         candidates.verify_seal(access.candidate, access.input_seal)
         # The legacy resolver fingerprints native auth; unqualified recovery

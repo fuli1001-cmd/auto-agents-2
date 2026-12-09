@@ -38,17 +38,34 @@ AUTHOR_SCHEMAS = {
 }
 
 
+def registered_author_schema(stage, purpose, spec):
+    from .acceptance_clauses import VERSION
+    from .models import ScopedIntakeMetadata, repair_metadata
+    if hasattr(spec, "model_dump"):
+        spec = spec.model_dump()
+    schema = AUTHOR_SCHEMAS.get((stage, purpose))
+    if schema is IntakeMetadata and spec["contracts"].get("acceptance_schedule") == VERSION:
+        schema = ScopedIntakeMetadata
+    return repair_metadata(schema) if schema is not None and spec.get("repair_basis") else schema
+
+
 @dataclass(frozen=True)
 class AuthoringOutcome:
     metadata: object
     candidate_ref: CandidateRef
 
 
+def require_repair_account(metadata, basis_hash):
+    if basis_hash and getattr(metadata.repair_account, "basis_hash", None) != basis_hash:
+        raise InvalidStructuredResponse("Repair account does not match its reserved observation")
+    return metadata
+
+
 def author_context(spec, context):
     """Exact controller workspace contract supplied with a writer request."""
     return {**context, "workspace_authoring": {"protocol": spec.protocol, "stage": spec.stage,
         "purpose": spec.purpose, "allowed_paths": spec.allowed_paths, "generated_paths": spec.generated_paths,
-        "contracts": spec.contracts}}
+        "contracts": spec.contracts, **({"repair_basis": spec.repair_basis} if getattr(spec, "repair_basis", None) else {})}}
 
 
 class ProtectionRejected(PolicyViolation):
@@ -313,7 +330,7 @@ class AuthoringService:
 
     async def generate(self, spec: CandidateSpec, commit: str, context: dict, *, parent=None, initialization=None,
                        single_attempt=False, preparation=None):
-        schema = AUTHOR_SCHEMAS.get((spec.stage, spec.purpose))
+        schema = registered_author_schema(spec.stage, spec.purpose, spec)
         design_plan = (spec.contracts.get("delivery_plan_reentry")
                        or context.get("controller_plan_proposal", {}).get("version") == 3)
         if design_plan:
@@ -385,7 +402,7 @@ class AuthoringService:
             initial_record = require_author_initialization(self.candidates, ref, spec, commit, initialization, saved)
         if saved["status"] == "sealed":
             self.candidates.verify_seal(ref, ref.seal)
-            return AuthoringOutcome(schema.model_validate(saved["metadata"]), ref)
+            return AuthoringOutcome(require_repair_account(schema.model_validate(saved["metadata"]), spec.repair_basis), ref)
         operation = spec.operation + "/workspace/" + str(spec.generation)
         new_writer = data["status"] == "PREPARED"
         if new_writer:
@@ -476,6 +493,7 @@ class AuthoringService:
                 raise StateConflict("Invalid author response lacks its exact retained transport observation")
             metadata = await self.agent.correct_metadata(spec, context, schema, ref, invalid)
             self.candidates.verify_seal(ref, ref.seal)
+        require_repair_account(metadata, spec.repair_basis)
         saved.update(candidate=ref.model_dump(), metadata=metadata.model_dump(), status="sealed")
         self.store.checkpoint(spec.run, key, saved)
         return AuthoringOutcome(metadata, ref)
@@ -643,7 +661,10 @@ def author_instructions(stage, purpose=None):
         roles["prototype"] = "Follow the scoped visual study instruction and return the supplied metadata schema."
     if stage not in roles:
         raise StateConflict("Unknown direct author stage")
+    from .acceptance_clauses import INSTRUCTIONS, REPAIR_INSTRUCTIONS
+    roles[stage] += "\n" + REPAIR_INSTRUCTIONS
     if stage == "clarify":
+        roles[stage] += "\n" + INSTRUCTIONS
         from .prompts import ROLES
         from .visual_design import visual_instructions
 

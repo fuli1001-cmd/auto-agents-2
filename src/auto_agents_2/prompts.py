@@ -104,7 +104,30 @@ class PromptCompiler:
                 **basis, "response_contract": {**contract, "rules": rules},
             }}
         data = json.dumps(documents, ensure_ascii=False, indent=2)
+        def render(task):
+            rules = instructions(stage, context, purpose)
+            return f'{rules}\n{style}\n<context>\n{data}\n</context>\n<task stage="{stage}">\n{task}\n</task>', family
+
+        if stage == "coverage_review" and context.get("scope_allocation") in {"propose", "check"}:
+            from .acceptance_clauses import INSTRUCTIONS
+            return render(INSTRUCTIONS +
+                    "\nAllocate acceptance scope or independently verify the supplied allocation according to the schema. "
+                    "Inspect original sources and every acceptance item. A classification is not evidence of implementation.")
+        if stage == "recovery_diagnosis" and context.get("comparison_hash") and context.get("previous"):
+            from .acceptance_clauses import REPAIR_INSTRUCTIONS
+            return render(REPAIR_INSTRUCTIONS +
+                    "\nCompare the completed previous attempt with the current observation. Map each current observation in a repeated topic to its previous observation ID. "
+                    "Identify a genuinely different cause or a changed, testable method. Return "
+                    "insufficient_evidence when a safe justified correction cannot be identified.")
         task = ROLES[stage] + visual_instructions(purpose)
+        workspace_contract = context.get("workspace_authoring") or {}
+        scoped_author = isinstance(workspace_contract, dict) and (
+            workspace_contract.get("repair_basis") or "acceptance_schedule" in workspace_contract.get("contracts", {}))
+        if (scoped_author or "repair_assessment" in context or "controller_acceptance_schedule" in context or any(
+                isinstance(value, dict) and "acceptance_schedule" in value for value in
+                (context.get("controller_authority_scope"), context.get("specification"), context.get("assessment")))):
+            from .acceptance_clauses import INSTRUCTIONS, REPAIR_INSTRUCTIONS
+            task += "\n" + INSTRUCTIONS + "\n" + REPAIR_INSTRUCTIONS
         if stage == "material_probe" and not context.get("screenshot"):
             task = ('Read only the complete text files explicitly listed in context_files through your native tools. '
                     'Return the exact text token as text_token. No screenshot is supplied; '
@@ -302,5 +325,4 @@ class PromptCompiler:
         if stage == "review" and context.get("review_kind") == "implementation" and context.get("candidate_seal"):
             # Defense in depth for both transports, never a permission control.
             task += "\n" + LOGIN_CREDENTIAL_REMINDER
-        prompt = f"{instructions(stage, context, purpose)}\n{style}\n<context>\n{data}\n</context>\n<task stage=\"{stage}\">\n{task}\n</task>"
-        return prompt, family
+        return render(task)

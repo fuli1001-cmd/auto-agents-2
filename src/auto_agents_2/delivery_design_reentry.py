@@ -3138,7 +3138,7 @@ class DeliveryDesignReentry:
             raise StateConflict("Final accounting changed its source observation or token")
         prior = value["prior"] if value["prior"] is not None else (
             {"stalled": value["legacy_budget"]["stalled"]} if value["legacy_budget"] and value["legacy_budget"].get("stalled") else {})
-        state, decision = Convergence.comparable_state(prior, observation, True, canonical=True)
+        state, decision = Convergence.comparable_state(prior, observation, True, canonical=True, legacy_missing=True)
         state.update(observations=prior.get("observations", 0) + 1, last=decision)
         context = {"delivery_design_reentry": key, "input": pointer}
         receipt = {"token": token, "valid": True, "decision": decision, "version": 1, "state": state,

@@ -174,12 +174,19 @@ class CandidatePrototype:
                     raise StateConflict("Prototype inheritance requires its exact completed gate-reset authorization")
                 inherited = reentry._candidate(history_key, history, [])
                 previous_ref = CandidateRef.model_validate(inherited["candidate"])
+                from .prototype_scope_reassessment import restore
+                if restore(self, rid, integration, generation, history, inherited, previous, assessment):
+                    return await self.prepare(rid, integration, specification, assessment, context, original,
+                                              defer_human=defer_human, frozen_design_candidates=frozen_design_candidates)
                 if candidates.record(previous_ref)["baseline"]["commit"] == base:
                     parent, parent_sync = previous_ref.model_dump(), previous.get("design_application")
                 elif not previous.get("integrated") and not (
                         feedback["stage"] == "clarify" and feedback["reason"] == MISSING_PAGE_SCOPE
                         and missing_page_scope(previous["spec"]["allowed_paths"], Path(previous_ref.source))):
                     raise StateConflict("Retained prototype needs explicit baseline reconciliation before inheritance")
+            if (self.store.get(rid, "replan_feedback") or {}).get("stage") == "prototype":
+                from .clause_migration import ensure_at_boundary
+                await ensure_at_boundary(engine, rid, assessment, "prototype", archive_checked=True)
             if missing_page_scope(paths, Path(parent["source"]) if parent else integration):
                 engine._replan_contract(rid, "prototype_scope", False)
                 raise Replan("clarify", MISSING_PAGE_SCOPE)
@@ -359,6 +366,9 @@ class CandidatePrototype:
                     raise StateConflict("The reviewed UI comparison scenarios changed")
                 pending["ui_reference"] = reference
                 self.store.checkpoint(rid, KEY, pending)
+            if pending.get("scope_reassessment"):
+                from .clause_migration import ensure
+                await ensure(engine, rid, assessment)
             basis, source = engine.approvals.review_inputs(rid, work, actions, pending["visuals"])
             if "review" not in pending:
                 from .ordinary_provider_ticket import prototype_review_operation, prototype_review_source

@@ -282,6 +282,9 @@ class CandidateDelivery:
                     "source_history": SourceHistory(self.engine).collect(rid, Path(parent.source), scopes),
                     "execution_contract": ExecutionContract(task_id="delivery", origin_id="delivery", allowed_paths=scopes,
                         plan_revision=self.store.get(rid, "plan_revision/current", {}).get("revision", 1)).model_dump()}
+                method = self.store.get(rid, "repair/method/" + permit_key)
+                if method:
+                    request["repair_assessment"] = method
                 repair = {"version": 1, "output_protocol": "workspace-files-v1", "phase": "reserved",
                     "spec": spec.model_dump(), "base": journal["incoming"], "baseline_hash": tree_hash(target),
                     "integration": str(target), "parent": parent.model_dump(), **({"merge": merge} if merge else {}),

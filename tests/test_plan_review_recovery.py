@@ -4,7 +4,7 @@ import copy
 import pytest
 from authority_review_fixtures import authority_review
 from evidence_test_fixtures import evidence_plan, evidence_review
-from test_decisions import setup
+from test_decisions import ApprovingAgent, setup
 from test_recovery_contracts import plan as source_plan
 
 from auto_agents_2.context_plan import CONTEXT_VERSION, ContextPlanner
@@ -17,6 +17,23 @@ from auto_agents_2.issues import IssueLedger
 from auto_agents_2.models import EvidencePlanReview
 from auto_agents_2.plan_review_recovery import PREFIX, PlanReviewRecovery
 from auto_agents_2.util import digest
+
+
+RESEARCH_REQUEST = "Document the source of the addition rule before planning."
+
+
+class ResearchRequirementAgent(ApprovingAgent):
+    async def invoke(self, stage, *args, **kwargs):
+        result = await super().invoke(stage, *args, **kwargs)
+        if stage == "clarify":
+            from auto_agents_2.acceptance_clauses import AcceptanceClause
+            req = result.requirements[0]
+            result.acceptance_schedule.append(AcceptanceClause(
+                requirement_id=req.id, key="research", acceptance_index=len(req.acceptance),
+                behavior=RESEARCH_REQUEST, source_ref="input", quote=RESEARCH_REQUEST,
+                owner="provider_research", due="provider_research", evidence="document"))
+            req.acceptance.append(RESEARCH_REQUEST)
+        return result
 
 
 def fixture(tmp_path, owners=("provider_research",), *, presentation_version=CONTEXT_VERSION):
@@ -266,10 +283,9 @@ async def test_engine_routes_research_gap_and_reviews_source_free_research_befor
         tmp_path, monkeypatch, reject_first_research_review, restore_unreviewed_cache, interrupt_after_commit):
     import asyncio
 
-    from test_decisions import ApprovingAgent
     from test_workflow import engine
 
-    class Agent(ApprovingAgent):
+    class Agent(ResearchRequirementAgent):
         plans = 0
         research_calls = 0
         research_reviews = 0
@@ -313,7 +329,7 @@ async def test_engine_routes_research_gap_and_reviews_source_free_research_befor
             return await super()._respond(stage, context, schema, *args, **kwargs)
 
     requirements = tmp_path / "requirements.txt"
-    requirements.write_text("Implement addition")
+    requirements.write_text("Implement addition. " + RESEARCH_REQUEST)
     agent = Agent()
     project = tmp_path / "project"
     project.mkdir()
@@ -387,10 +403,9 @@ async def test_checkpoint_only_upstream_change_during_review_cannot_acquire_new_
 async def native_plan_gap(tmp_path, monkeypatch):
     import asyncio
 
-    from test_decisions import ApprovingAgent
     from test_workflow import engine
 
-    class Agent(ApprovingAgent):
+    class Agent(ResearchRequirementAgent):
         async def _respond(self, stage, context, schema, *args, **kwargs):
             if context.get("review_kind") == "plan":
                 base = authority_review(context, approved=False, summary="Research evidence is missing")
@@ -403,7 +418,7 @@ async def native_plan_gap(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     requirements = tmp_path / "requirements.md"
-    requirements.write_text("Implement addition")
+    requirements.write_text("Implement addition. " + RESEARCH_REQUEST)
     agent = Agent()
     workflow = engine(project, agent)
     grant = workflow._grant_replan

@@ -24,6 +24,7 @@ from .recovery_identity import (
     binding_matches_failure,
     failure_contract,
 )
+from .errors import RecoveryPathExhausted
 from .recovery_progress import RecoveryProgress
 from .stage_responsibilities import ACTION_OWNERS
 from .util import digest
@@ -500,6 +501,27 @@ class RecoveryPolicy:
         if routing.human_requirement:
             raise HumanIntervention(routing.human_requirement, reason_code=routing.reason_code, phase=failure.phase)
         rule = routing.route == "rule"
+        from . import repair_history
+        from .clause_migration import schedule
+        observed, assessment = {}, None
+        specification = self.store.get(rid, "clarify") or {}
+        if (schedule(self.store, rid, specification) and suggested.action not in {"diagnose", "blocked"}
+                and design_rejection is None and (snapshot is None or snapshot["request"]["evidence"].get("repair_observations"))):
+            observed = repair_history.observations(self.engine, rid, failure, suggested)
+        history_guards, previous_attempts = repair_history.previous_attempts(self.store, rid, observed, permit_key)
+        guards.update(history_guards)
+        if previous_attempts and not cfg.enabled and not answered and not human_cycle:
+            raise RecoveryPathExhausted({"repair_observations": list(previous_attempts)},
+                                        "上一轮修复后问题仍在，需要诊断新的修法。")
+        if previous_attempts and cfg.enabled and not answered and not human_cycle:
+            assessment = await repair_history.diagnose(self.engine, rid, failure, observed, previous_attempts,
+                                                       permit_key, choices, history_guards)
+            guards.update(history_guards)
+            if assessment.action != suggested.action and rule:
+                routing = route_action(failure, assessment.action, enabled=cfg.enabled, rule=False,
+                    controller_owned=controller_owned, force_decision=True, published=bool((self.store.get(rid, "delivery/journal") or {}).get("publication_started")),
+                    prerequisite_resolved=prerequisite_resolved)
+                rule = False
         from .plan_proposals import decision_protocol
         evidence = {**decision_protocol(snapshot, already_bound=bound is not None), "controller_stage_contract": stage_contract(), "failure": failure.model_dump(), "progress": self.engine.convergence.state(rid, failure.origin_id),
             "engineering": self.store.get(rid, "automation/engineering/" + failure.origin_id, {}),
@@ -508,6 +530,10 @@ class RecoveryPolicy:
             "consumption": {"implementation": self.store.get(rid, "rounds/" + failure.origin_id, {}),
                 "diagnosis": self.store.get(rid, "recovery/budgets/diagnosis/" + failure.origin_id, {}),
                 "tokens": self.store.usage_summary(rid)}}
+        if observed:
+            evidence["repair_observations"] = observed
+        if assessment:
+            evidence["repair_assessment"] = assessment.model_dump()
         if author_materials:
             evidence["author_materials"] = author_materials
         if recording:
@@ -683,6 +709,14 @@ class RecoveryPolicy:
         cycle.human_grant = grant
         updates = {permit_key: permit.model_dump(), cycle_key: cycle.model_dump(),
                    rule_key: {"permit": permit_key}, **binding_updates}
+        if observed and not assessment:
+            updates["repair/method/" + permit_key] = {"observations": observed, "instruction": repair_history.REPAIR_INSTRUCTIONS}
+        if assessment:
+            if assessment.action != choice.action:
+                raise StateConflict("诊断建议的下一步与本次授权不一致，须重新核对。")
+            updates["repair/method/" + permit_key] = assessment.model_dump()
+        updates.update(repair_history.record_attempts(observed, previous_attempts, assessment, permit_key,
+                                                      choice.action, result.reason))
         if legacy_answer:
             updates["recovery/legacy-answers/" + digest(legacy_answer)] = {"permit": permit_key}
         # New answers may be ours; concurrent answers to other bound questions still win.

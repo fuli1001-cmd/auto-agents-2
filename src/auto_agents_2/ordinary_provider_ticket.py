@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from . import research_acquisition
 from .artifacts import ArtifactStore
-from .authoring import AUTHOR_SCHEMAS
+from .authoring import AUTHOR_SCHEMAS, registered_author_schema
 from .candidate_workspace import CandidateWorkspace
 from .errors import ControllerContractError, PolicyViolation
 from .models import EvidencePlanReview, ReviewResult, strict_schema
@@ -140,6 +140,8 @@ _PROTOTYPE_REVIEW_OPERATION = "prototype-review"
 
 
 def prototype_review_operation(ref, pending):
+    if pending.get("scope_reassessment"):
+        return _PROTOTYPE_REVIEW_OPERATION + "/reassess/" + digest([ref.seal, pending["scope_reassessment"]])
     if pending.get("parent"):
         return _PROTOTYPE_REVIEW_OPERATION + "/candidate/" + ref.seal["hash"]
     return _PROTOTYPE_REVIEW_OPERATION
@@ -370,6 +372,19 @@ def _prototype_review_owner(router, get, rows, context, schema, operation, acces
     basis = context.get("prototype_review_basis")
     if not context_basis_current(basis, context) or basis["candidate_hash"] != digest([fingerprint, actions_hash]):
         raise PolicyViolation("Ordinary prototype review lost its exact prototype review basis")
+    from .clause_migration import schedule, slot
+    specification = get("clarify") or {}
+    expected_schedule = schedule(router.store, ref.run, specification, "prototype")
+    if context.get("controller_acceptance_schedule") != expected_schedule:
+        raise PolicyViolation("Prototype review lost the accepted clause schedule")
+    if expected_schedule and specification.get("acceptance_schedule") is None:
+        catalog_key = slot(specification)
+        rows.update({k: get(k) for k in (catalog_key, catalog_key + "/owner")})
+    if pending.get("scope_reassessment"):
+        from .prototype_scope_reassessment import bind
+        bind(get, rows, pending, ref, router.store.run(ref.run)["data"].get("replans", 0))
+        if expected_schedule is None:
+            raise PolicyViolation("Prototype re-review requires an independently accepted allocation")
     rows[phase_key] = pending
     for key, fingerprint in source.inputs:
         value = get(key)
@@ -450,7 +465,7 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
         if registered := _STAGE_WRITERS.get(source_stage):
             action = stage, access.purpose
             if ((access.purpose != registered[0] and action != _RESEARCH_RECOVERY)
-                    or AUTHOR_SCHEMAS.get(action) is not schema):
+                    or registered_author_schema(*action, spec) is not schema):
                 raise PolicyViolation("Ordinary phase writer lost its exact stage or schema")
         else:
             raise ControllerContractError("writer_registration")
@@ -505,6 +520,10 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
             return value
 
         expected_operation = candidate_operation(lineage, ref, router.store.run(run)["data"].get("replans", 0))
+    if pending.get("scope_reassessment"):
+        from .document_reassessment import bind, operation as scope_operation
+        bind(get, rows, pending, ref, router.store.run(ref.run)["data"].get("replans", 0))
+        expected_operation = scope_operation(expected_operation, pending)
     if cached_design is None:
         review_matches = not pending.get("review")
     else:
@@ -714,7 +733,14 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         if (spec["stage"], spec["purpose"]) == _RESEARCH_RECOVERY:
             _bind_research_recovery(get, rows, None if access.purpose == "protection_review" else context)
         from .ordinary_coverage_recovery import owner as coverage_recovery_owner
-        recovery = coverage_recovery_owner(router, db, get, rows, stage, context, schema, workspace, run,
+        from .clause_migration import ticket as allocation_ticket
+        recovery = allocation_ticket(store, db, get, rows, stage, context, schema, run, operation, access, data)
+        if recovery is None:
+            from .repair_history import ticket as repair_ticket
+            recovery = repair_ticket(store, db, get, rows, stage, context, schema, run, operation, access, data)
+        scoped_read = recovery is not None
+        if recovery is None:
+            recovery = coverage_recovery_owner(router, db, get, rows, stage, context, schema, workspace, run,
                                            operation, access, data, _phase_owner)
         if recovery is None:
             from .plan_review_completion import owner as plan_completion_owner
@@ -792,7 +818,7 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         elif generator_recheck and stage == "review" and access.purpose in {"implementation_review", "protection_review"}:
             from .environment_plan_repair import task_review_owner
             task_review_owner(get, rows, ref, data)
-        elif data.get("parent"):
+        elif data.get("parent") and not scoped_read:
             ordinary_clarification = (stage, access.purpose) in {
                 ("clarify", "specification"), ("coverage_review", "coverage_review"),
             }
@@ -801,7 +827,8 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             if ordinary_clarification or coverage_decision:
                 _bind_clarification_parent(store, db, get, rows, ref, data, candidates)
             elif (stage, access.purpose) in {("prototype", "prototype"), ("review", "prototype_review")}:
-                _bind_prototype_reentry_parent(db, get, rows, ref, data, candidates)
+                if not (access.mode == "read_only" and rows["prototype/pending"].get("scope_reassessment")):
+                    _bind_prototype_reentry_parent(db, get, rows, ref, data, candidates)
             else:
                 raise PolicyViolation("Ordinary provider request cannot borrow a specialized candidate")
         occupied = ["infra/" + operation + "/" + selected["provider"], "invocation/" + operation,

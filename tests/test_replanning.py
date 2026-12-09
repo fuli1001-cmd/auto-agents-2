@@ -26,6 +26,7 @@ def test_progress_compares_fixed_obligations_and_never_rewards_cycles():
     # Fixing B while regressing A is not progress.
     state, decision = assess(state, observation(a=False, b=True, c=False))
     assert not decision["improved"] and decision["regressions"]
+    assert decision["partial_gains"] == [["checks", "b"]]
     state, decision = assess(state, observation(a=True, b=False, c=False))
     assert not decision["improved"] and state["stalled"] == 2
     state, decision = assess(state, observation(a=True, b=True, c=False))
@@ -61,7 +62,18 @@ def test_browser_progress_requires_executed_matching_assertions():
     for row in rows:
         row["actions"] = [a.model_dump() for a in weakened]
     _, decision = assess(state, {"browser": {"criteria": browser_criteria(weakened, rows)}})
-    assert not decision["improved"] and decision["regressions"]
+    assert not decision["improved"] and decision["incomparable"] and not decision["regressions"]
+
+
+def test_browser_failure_preserves_passed_assertion_and_unobserved_suffix():
+    actions = [BrowserAction(route="/index.html", action="expect_text", selector="#step", value=s)
+               for s in ("ready", "open", "complete")]
+    sequence = [a.model_dump() for a in actions]
+    row = {"viewport": 390, "route": "/index.html", "status": 200, "errors": ["expected text absent"],
+           "actions": sequence[:1], "failed_action": sequence[1]}
+    actual = browser_criteria(actions, [row], failure_kind="prototype_text_mismatch")
+    assert [actual[f"assertion/390/{digest(sequence[:n])}"] for n in (1, 2, 3)] == [True, False, None]
+    assert all(value is None for key, value in actual.items() if "/1440" in key)
 
 
 def test_check_progress_requires_current_source_environment_and_actual_junit_cases():
@@ -73,6 +85,11 @@ def test_check_progress_requires_current_source_environment_and_actual_junit_cas
                          test_ids=["a", "b"], passed_test_ids=["a"], report={"hash": "report"})
     criteria = check_criteria([command], [result], "source", "env")
     assert sum(criteria.values()) == 1
+    skipped = result.model_copy(update={"skipped": 1})
+    scoped = check_criteria([command], [skipped], "source", "env", distinguish_unobserved=True)
+    assert scoped[f"test/{digest(command.model_dump(exclude={'inputs', 'outputs'}))}/b"] is None
+    missing = check_criteria([command], [], "source", "env", distinguish_unobserved=True)
+    assert list(missing.values()) == [None]
     for update in ({"checker_version": "verification-v2"}, {"failure_reasons": ["execution_inputs_changed"]},
                    {"failure_reasons": ["incomplete_log_capture"]}, {"report_status": "invalid"}):
         assert not any(check_criteria([command], [result.model_copy(update=update)], "source", "env").values())
@@ -89,7 +106,7 @@ def test_check_progress_requires_current_source_environment_and_actual_junit_cas
     result = result.model_copy(update={"argv": replacement.argv, "exit_code": 0,
                                       "command_hash": digest(replacement.model_dump())})
     _, decision = assess(state, {"tests": {"criteria": check_criteria([replacement], [result], "source", "env")}})
-    assert not decision["improved"] and decision["regressions"]
+    assert not decision["improved"] and decision["incomparable"] and not decision["regressions"]
 
 
 async def test_junit_records_only_passed_ids_even_in_a_failed_suite(tmp_path):

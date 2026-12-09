@@ -73,7 +73,7 @@ def _progress(engine, db, rid, record, checks, work, checked, environment, *, ap
                 'comparable': bool(rows) and all(row['valid'] for row in rows)}
     comparable = bool(evidence['criteria'] and evidence['comparable'])
     if comparable:
-        measured, decision = Convergence.comparable_state(baseline, evidence, approved, canonical=True)
+        measured, decision = Convergence.comparable_state(baseline, evidence, approved, canonical=True, legacy_missing=True)
     else:
         measured = {**baseline, 'missing': baseline.get('missing', 0) + 1}
         if baseline.get('evaluations'):

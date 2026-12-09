@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, model_serializer, model_validator
 from pydantic.json_schema import SkipJsonSchema
+
+from .acceptance_clauses import AcceptanceClause
 
 
 class Record(BaseModel):
@@ -245,7 +248,25 @@ class ImplementationResult(Record):
 
 # Author wire contracts. Legacy *Result classes above remain byte-compatible
 # readers for persisted json-changes-v1 operations, never file-transfer adapters.
+class RepairAccount(Record):
+    basis_hash: str = Field(min_length=1)
+    trigger: str = Field(min_length=1)
+    cause_and_evidence: str = Field(min_length=1)
+    affected_scope: str = Field(min_length=1)
+    change: str = Field(min_length=1)
+    original_case: str = Field(min_length=1)
+    related_case: str = Field(min_length=1)
+    counterexample: str = Field(min_length=1)
+    expected_observation: str = Field(min_length=1)
+
+
+@lru_cache(maxsize=None)
+def repair_metadata(schema):
+    return create_model("Repair" + schema.__name__, __base__=schema, repair_account=(RepairAccount, ...))
+
+
 class WorkspaceMetadata(Record):
+    repair_account: SkipJsonSchema[RepairAccount | None] = None
     output_protocol: SkipJsonSchema[Literal["workspace-files-v1"] | None] = None
     document_refs: SkipJsonSchema[list[dict]] = []
     verified_sources: SkipJsonSchema[list[dict] | None] = None
@@ -253,16 +274,21 @@ class WorkspaceMetadata(Record):
     @model_serializer(mode="wrap")
     def controller_references(self, handler):
         data = handler(self)
+        if self.repair_account is None:
+            data.pop("repair_account", None)
         if self.output_protocol is None:
             data.pop("output_protocol")
         if not self.document_refs:
             data.pop("document_refs")
+        if data.get("acceptance_schedule") is None:
+            data.pop("acceptance_schedule", None)
         if self.verified_sources is None:
             data.pop("verified_sources")
         return data
 
 
 class IntakeMetadata(WorkspaceMetadata):
+    acceptance_schedule: SkipJsonSchema[list[AcceptanceClause] | None] = None
     summary: str
     questions: list[str | UserQuestion] = []
     requirements: list[Requirement] = []
@@ -272,6 +298,12 @@ class IntakeMetadata(WorkspaceMetadata):
     ui_changes: bool = True
     prototype_paths: list[str] = []
     visual_brief: VisualBrief | None = None
+
+
+class ScopedIntakeMetadata(IntakeMetadata):
+    acceptance_schedule: list[AcceptanceClause] = Field(default_factory=list, description=(
+        "Map each complete acceptance item to one or more observable, sourced clauses with stable IDs. "
+        "For a question-only proposal supply an empty list."))
 
 
 class DocumentMetadata(WorkspaceMetadata):

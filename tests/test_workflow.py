@@ -75,6 +75,19 @@ class CodingAgent:
             "version": 1, "status": "cleaned", "attempt": writer["attempt"],
             "supervisor": "controlled-workflow-author", "lease": access.lease})
         raw = proposal.model_dump()
+        from auto_agents_2.models import ScopedIntakeMetadata
+        if issubclass(schema, ScopedIntakeMetadata):
+            raw["acceptance_schedule"] = [{"requirement_id": req["id"], "key": str(i),
+                "acceptance_index": i, "behavior": value, "source_ref": "specification",
+                "quote": proposal.document.strip().splitlines()[0], "owner": "develop",
+                "due": "verify", "evidence": "source"} for req in raw["requirements"]
+                for i, value in enumerate(req["acceptance"])]
+        repair_basis = context.get("workspace_authoring", {}).get("repair_basis")
+        if repair_basis:
+            raw["repair_account"] = dict(basis_hash=repair_basis, trigger="rejected fixture case",
+                cause_and_evidence="inspect failed fixture observation", affected_scope="fixture task",
+                change="correct the evidenced behavior", original_case="original input", related_case="neighbor",
+                counterexample="unchanged case", expected_observation="all three cases verified")
         if raw.get("replan_stage") and not raw.get("recovery_request"):
             raw["recovery_request"] = {"reason": raw["replan_reason"],
                 "suggested_action": "plan_patch" if raw["replan_stage"] == "plan" else raw["replan_stage"],

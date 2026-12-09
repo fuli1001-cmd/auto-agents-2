@@ -798,6 +798,9 @@ class RecoveryController:
                 feedback["upstream_recovery"] = decision.model_dump()
             else:
                 feedback.update(controller_recovery=decision.model_dump(), failure=failure.model_dump())
+                method = self.store.get(rid, "repair/method/" + (active.get("permit") or ""))
+                if method:
+                    feedback["repair_assessment"] = method
             detection = feedback.get("failure", {})
             if detection.get("task_id") == task_id and detection.get("evidence", {}).get("checks"):
                 feedback["checks"] = detection["evidence"]["checks"]
@@ -1108,6 +1111,9 @@ class RecoveryController:
                                     rid, work, plan, task_ids=targets or None)}
             # Author and reviewer must share the same selected recovery objective
             # and evidence, including after snapshot creation or interruption.
+            method = self.store.get(rid, "repair/method/" + (active.get("permit") or ""))
+            if method:
+                recovery_context["repair_assessment"] = method
             self.store.checkpoint(rid, context_key, recovery_context)
         if ("controller_stage_contract" in recovery_context
                 and not current_stage_contract(recovery_context["controller_stage_contract"])):

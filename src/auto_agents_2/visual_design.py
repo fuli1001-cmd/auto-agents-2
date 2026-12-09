@@ -250,7 +250,7 @@ class UIDesign:
                                    selections=value.get("document", {}).get("design_selection"), publish=migrate)
         return None
 
-    def context(self, rid, specification, source, *, prototype=False):
+    def context(self, rid, specification, source, *, prototype=False, prototype_pending=None):
         if not specification.get("frontend"):
             return {}
         retained = self.sources(rid)
@@ -264,7 +264,7 @@ class UIDesign:
         if prototype:
             from .layout_references import layout_context
 
-            pending = self.store.get(rid, "prototype/pending", {})
+            pending = self.store.get(rid, "prototype/pending", {}) if prototype_pending is None else prototype_pending
             study = pending.get("visual_study")
             expected_study = pending.get("spec", {}).get("contracts", {}).get("visual_study")
             if study or expected_study:

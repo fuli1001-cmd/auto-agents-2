@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from .check_production import validate_review as validate_production_review
 from .context_plan import CONTEXT_VERSION
+from .document_reassessment import operation as review_operation
 from .evidence_admission import admission_context, validate_obligations
 from .faults import StateConflict
 from .models import EvidencePlanReview, parse_plan
@@ -57,7 +58,7 @@ def validate_prepared_reset(store, db, rid, pending, records, recovery_refs, exp
             or run_data.get("replans", 0) != pending["generation"]
             or route.get("candidate_state") != {name: digest(records.get(name)) for name in
                 ("plan", "candidate/plan", "invocation/plan", "provider-result/plan")}
-            or native is not None and (native.get("review_invocation_hash") != digest(records.get("invocation/plan-review"))
+            or native is not None and (native.get("review_invocation_hash") != digest(records.get("invocation/" + native.get("operation", "plan-review")))
                 or native.get("candidate_record_hash") != digest(records.get("workspace-candidate/" + native["candidate"]["id"]))
                 or binding["workspace"] != native["integration"] or source != native["integration_hash"]
                 or git(Path(native["integration"]), "rev-parse", "HEAD") != native["baseline"])
@@ -110,7 +111,8 @@ class PlanReviewRecovery:
         from .candidate_workspace import CandidateRef, WorkspaceAccess
         ref = CandidateRef.model_validate(pending["candidate"])
         data = self.engine.authoring.candidates.record(ref)
-        invocation = self.store.get(rid, "invocation/plan-review", {})
+        operation = review_operation("plan-review", pending)
+        invocation = self.store.get(rid, "invocation/" + operation, {})
         access = WorkspaceAccess(mode="read_only", purpose="plan_review", candidate=ref, input_seal=ref.seal)
         if (Path(ref.source) != work or ref.run != rid or pending.get("metadata") != candidate
                 or data["spec"] != pending["spec"] or data["spec"]["operation"] != "plan"
@@ -124,7 +126,8 @@ class PlanReviewRecovery:
             raise StateConflict("Upstream plan review integration baseline changed")
         return {"candidate": ref.model_dump(), "integration": str(integration),
                 "baseline": pending["base"], "integration_hash": tree_hash(integration),
-                "review_invocation_hash": digest(invocation), "candidate_record_hash": digest(data)}
+                "review_invocation_hash": digest(invocation), "candidate_record_hash": digest(data),
+                **({"operation": operation} if operation != "plan-review" else {})}
 
     def inspect(self, rid, work, raw, candidate):
         owner = self.owner(raw)
@@ -134,11 +137,12 @@ class PlanReviewRecovery:
         basis = proof["basis"]
         source = tree_hash(work)
         identity = self.engine.authority.identity(rid)
+        operation = review_operation("plan-review", self.store.get(rid, "candidate/plan") or {})
         if (self.store.get(rid, "plan") is not None or basis["scope"] != "plan"
-                or proof["operation"] != "plan-review" or proof.get("owned_candidate") != candidate
+                or proof["operation"] != operation or proof.get("owned_candidate") != candidate
                 or basis["candidate_hash"] != digest({"plan": candidate})
                 or basis["source_identity"] != identity or basis["source_hash"] != source
-                or self.store.get(rid, "invocation/plan-review", {}).get("result") != raw):
+                or self.store.get(rid, "invocation/" + operation, {}).get("result") != raw):
             raise StateConflict("Upstream plan review no longer binds the current candidate and source")
         plan = parse_plan(candidate)
         review = EvidencePlanReview.model_validate(raw)
@@ -211,9 +215,10 @@ class PlanReviewRecovery:
             raise StateConflict("Legacy plan re-entry lost its exact archived candidate")
         # The completed re-entry was created after the review. Only its exact
         # original invocation presentation can prove the review's upstream inputs.
-        review_invocation = self.store.get(rid, "invocation/plan-review", {})
+        operation = review_operation("plan-review", archived.get("candidate/plan", {}))
+        review_invocation = self.store.get(rid, "invocation/" + operation, {})
         identity = review_invocation.get("identity")
-        presentation = self.store.get(rid, "presentation/plan-review/" + str(identity), {})
+        presentation = self.store.get(rid, "presentation/" + operation + "/" + str(identity), {})
         if not identity or presentation.get("identity") != identity or not presentation.get("artifact"):
             raise StateConflict("Legacy plan review lost its frozen upstream input presentation")
         frozen = self.engine.artifacts.json(presentation["artifact"])
@@ -254,18 +259,22 @@ class PlanReviewRecovery:
         if updates:
             self.store.checkpoints(rid, updates)
         from .engine import Replan
-        raise Replan(checked["owner"], reason, supersede_keys=["provider/plan"])
+        raise Replan(checked["owner"], reason, supersede_keys=["provider/plan"], repair_review=checked["review_hash"])
 
     def recover(self, rid, work):
         if any(self.store.get(rid, key) is not None for key in
                ("plan", "candidate/plan", "invocation/plan", "provider-result/plan")):
             return
         feedback = self.store.get(rid, "replan_feedback", {})
-        raw = self.store.get(rid, "invocation/plan-review", {}).get("result", {})
-        if feedback.get("stage") != "plan" or self.owner(raw) is None:
+        if feedback.get("stage") != "plan":
             return
         generation = self.store.run(rid)["data"].get("replans", 0)
         history_key = f"recovery/gate-history/{generation - 1}"
+        archived = self.store.get(rid, history_key, {}).get("checkpoints", {})
+        operation = review_operation("plan-review", archived.get("candidate/plan", {}))
+        raw = self.store.get(rid, "invocation/" + operation, {}).get("result", {})
+        if self.owner(raw) is None:
+            return
         candidate = self.prior_reentry(rid, work, history_key)
         self.route(rid, work, candidate, raw, history_key=history_key)
 
@@ -311,6 +320,9 @@ class PlanReviewRecovery:
                     "correction_request": pending["correction_request"],
                     "preserved_specification": self.store.get(rid, "clarify"),
                     "preserved_plan": self.store.get(rid, "plan")}
+        repair = self.store.get(rid, "repair/method/" + pending["permit"])
+        if repair:
+            feedback["repair_assessment"] = repair
         if pending.get("verification_recheck"):
             feedback["verification_recheck"] = pending["verification_recheck"]
         prepared = {"version": 1, "run_id": rid,
@@ -322,7 +334,8 @@ class PlanReviewRecovery:
             "feedback_before": self.store.get(rid, "replan_feedback"), "feedback_after": feedback}
         key = evidence["plan_review_recovery"]["checkpoint"] + "/completion"
         route = evidence["plan_review_recovery"]
-        names = {route["checkpoint"], route["review_key"], "invocation/plan-review", "issues",
+        review_key = "invocation/" + (route.get("native_source") or {}).get("operation", "plan-review")
+        names = {route["checkpoint"], route["review_key"], review_key, "issues",
                  "replanning/pending", "replan_feedback", "recovery/active", pending["permit"],
                  "recovery/cycles/" + permit["cycle_id"]}
         native = route.get("native_source")
@@ -449,6 +462,8 @@ class PlanReviewRecovery:
         return "research-review/plan-gap/" + digest(obligation["routing_key"]) + "/" + str(generation)
 
     def issue_scope(self, rid, operation):
+        if operation.startswith("plan-review/reassess/"):
+            return "plan-review"
         if not operation.startswith("research-review/plan-gap/"):
             from .research_review_operation import scope
             return scope(operation)

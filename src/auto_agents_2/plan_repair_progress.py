@@ -267,7 +267,7 @@ def validate_scope(scope, candidate):
         return
     previous = scope["previous_plan"]
     tasks = set(scope["tasks"])
-    mutable = {"summary", "document_refs", "tasks", "evidence_contract", *scope["global_fields"]}
+    mutable = {"summary", "repair_account", "document_refs", "tasks", "evidence_contract", *scope["global_fields"]}
     if any(candidate.get(key) != value for key, value in previous.items() if key not in mutable):
         raise AA2Error("规划修订修改了范围外的全局条款")
     if [task["id"] for task in candidate["tasks"]] != [task["id"] for task in previous["tasks"]]:

@@ -1495,3 +1495,40 @@ only if that existing chain is complete. This does not amend an already compiled
 dispatched or cached request, prove an old author read the explanation, or authorize
 a replacement call. New input participates in the existing invocation identity;
 deployment must use the normal safe boundary, not restart healthy work to inject it.
+
+### Acceptance scope and repair evidence
+
+At intake, the requirements author splits each acceptance item into observable
+behaviours. Each clause has a stable key within the requirement, an exact source
+quotation, a producer, a due stage and the evidence needed to accept it.
+The controller checks coverage, source quotations and stage order. The independent
+coverage reviewer checks the meaning against the original input and submitted
+answers, including any explicitly required early demonstration.
+
+Authors and reviewers receive the same allocation. For example, a prototype can
+show how a user confirms a proposed duration using representative structured data.
+A separate runtime clause can require interpreting a previously unseen story and
+applying the confirmed limit. A reviewer can return a product for a failed clause
+due at that stage. Incorrect allocation goes back through requirements review.
+Final verification revisits all obligations. Runtime claims require current
+execution evidence. An external result also requires an artifact collected by a
+check mapped to that requirement and an independent assessment of its contents.
+
+An ordinary authorized repair records the failed observation, cause, affected
+scope, change and expected behaviour for the original case, a related case and a
+counterexample. If a completed attempt leaves a related failure, a read-only
+diagnosis compares the observations before another repair is authorized. It
+distinguishes separate causes within a requirement and can report insufficient
+evidence. The existing recovery policy controls actions, budgets and permissions.
+Progress accounting records partial gains and distinguishes missing or changed
+observations from a previously passing criterion that demonstrably failed.
+
+On normal resume, an eligible historical file-based specification can acquire
+its allocation through a read-only proposal and independent review. Each result
+is bound to the original specification, source and answers and can be reused
+after interruption. A completed stage return can reuse a sealed, unapproved
+prototype, research document, architecture or initial plan when the earlier
+review and its inputs still match and there is no successor. Prototype reuse
+also checks the original browser report, actions and screenshots. The new review
+has its own record. Publication still requires the usual independent verdict and
+all applicable user approvals. The original refusal and repair history stay available.

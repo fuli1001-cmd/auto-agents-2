@@ -37,12 +37,12 @@ class PrototypeReentry:
         retained = self.store.get(rid, "candidate/prototype-approval-history/" + expected)
         return retained if retained is not None and digest(retained) == expected else current
 
-    def _transition(self, rid, work, history, generation, feedback):
+    def _transition(self, rid, work, history, generation, feedback, *, allowed_stages=("clarify", "provider_research", "prototype")):
         pending = history.get("pending", {})
         request = feedback.get("correction_request")
         stage = feedback.get("stage")
         if (history.get("version") != 1 or pending.get("generation") != generation
-                or stage not in {"clarify", "provider_research", "prototype"}
+                or stage not in allowed_stages
                 or pending.get("stage") != stage or not pending.get("granted")
                 or pending.get("reason") != feedback.get("reason")
                 or not request or pending.get("correction_request") != request):
@@ -59,7 +59,7 @@ class PrototypeReentry:
                 return self._transition_approval(rid, history)
             return self.store.get(rid, key)
         try:
-            validate_correction_request(request, before, action=stage)
+            validate_correction_request(request, before, action="plan_patch" if stage == "plan" else stage)
         except (StateConflict, KeyError, TypeError, ValueError):
             return False
         permit_key = pending.get("correction_permit") or pending.get("permit")

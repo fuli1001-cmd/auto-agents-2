@@ -297,6 +297,9 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
             if accepted_plan.get(name):
                 criteria.append({"id": "plan:" + name, "kind": "accepted_technical_contract",
                                  "owner": "plan", "source": "accepted_plan", "statement": text(accepted_plan[name])})
+    from .acceptance_clauses import criteria as clause_criteria
+    criteria.extend(clause_criteria({"acceptance_schedule": context.get("controller_acceptance_schedule",
+                                       (specification or {}).get("acceptance_schedule", []))}, kind))
     candidate = candidate_data(kind, context)
     sources["candidate"] = {"kind": "proposal", "owner": owner, "text": text(candidate)}
     if correction and correction.get("owner") == owner:
@@ -341,6 +344,8 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
     progress_facts = [{k: row.get(k) for k in ("command_hash", "input_hash", "environment_hash",
         "exit_code", "process_exit_code", "tests", "failure_reasons")}
         for row in execution if row.get("command_hash") and row.get("input_hash")]
+    from .acceptance_clauses import attach_execution_witnesses
+    attach_execution_witnesses(criteria, context, accepted_plan)
     for value in sources.values():
         value["hash"] = digest(value["text"])
     body = {"version": VERSION, "scope": kind, "authority": "normative_identity_only",
@@ -352,6 +357,11 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
             "capability_hash": (context.get("controller_evidence_capabilities") or {}).get("hash"),
             "correction": correction if correction and correction.get("owner") == owner else None,
             "meaning": "References establish identity, not entailment, successful execution or permission."}
+    if kind == "coverage_review" and context.get("assessment", {}).get("acceptance_schedule") is not None:
+        criteria.append({"id": "stage:acceptance-schedule", "kind": "controller_rule", "owner": "clarify",
+                         "source": "controller", "statement": "Check all acceptance clauses against the full original "
+                         "input, explicit stage timing and required evidence. Reject missing behavior, weakened proof, "
+                         "or a mixed row needing separate observable obligations."})
     if kind == "research":
         from .research_acquisition import extend_basis
         extend_basis(body, context)
@@ -397,6 +407,10 @@ def validate_review(value, basis):
     coverage = {r.criterion_id: r for r in assessment.coverage}
     if len(coverage) != len(assessment.coverage) or set(coverage) != set(criteria):
         fail("incomplete_or_duplicate_coverage")
+    from .acceptance_clauses import check_timing, check_finding
+    check_timing(coverage, criteria, fail)
+    from .acceptance_clauses import validate_witnesses
+    validate_witnesses(coverage, criteria, fail)
     if any(row.status == "later_stage" and (key.startswith("stage:") or basis["scope"] == "verify")
            for key, row in coverage.items()):
         fail("current_gate_cannot_be_deferred")
@@ -421,8 +435,14 @@ def validate_review(value, basis):
         if finding.severity not in {"blocking", "major"}:
             fail("unresolved_finding_must_block")
         if (criterion["kind"] == "controller_rule" and proof.kind != "source_dispute"
-                and basis["scope"] != "doctor"):
+                and criterion["id"] != "stage:acceptance-schedule" and basis["scope"] != "doctor"):
             fail("general_stage_role_cannot_invent_product_obligation")
+        capability_gap = (proof.kind == "evidence_gap" and basis["scope"] in {"plan", "plan_patch"} and any(
+            o.obligation_id in basis["unsupported"] and proof.criterion_id in o.goal_ids and proof.owner == o.owner
+            for o in assessment.obligations))
+        # Coverage and protected-test review both check preservation of original requirements.
+        if proof.kind in {"defect", "evidence_gap"} and basis["scope"] not in {"coverage_review", "test_changes"} and not capability_gap:
+            check_finding(proof.criterion_id, criteria, fail)
         expected = FINDING_COVERAGE[proof.kind]
         if coverage[proof.criterion_id].status != expected:
             fail("finding_coverage_disagreement")

@@ -141,12 +141,16 @@ class PrototypeApprovals:
         self.store.checkpoint(rid, "recovery/prototype-review-history/" + ref["hash"], ref)
         return ref
 
-    def review_inputs(self, rid, work, actions, visuals):
+    def review_inputs(self, rid, work, actions, visuals, *, prototype_pending=None):
         source = source_context(self.store, self.artifacts, rid)["prototype_requirement_source"]
         specification = self.store.get(rid, "clarify", {})
-        visual = UIDesign(self.store, self.artifacts).context(rid, specification, source, prototype=True)
+        visual = UIDesign(self.store, self.artifacts).context(rid, specification, source, prototype=True,
+                                                              prototype_pending=prototype_pending)
+        from .clause_migration import schedule
+        # A historical pending is provided only when validating its original, pre-allocation refusal.
+        allocation = [] if prototype_pending is not None else schedule(self.store, rid, specification, "prototype")
         basis = review_basis(source, specification, prototype_identity(work, actions), visuals, visual.get("ui_design"),
-                             document_reader=self.document_reader)
+                             document_reader=self.document_reader, schedule=allocation)
         return basis, source
 
     def browser_report_current(self, report, binding, actions, browser_version, *, expected_routes):

@@ -10,7 +10,7 @@ from test_workflow import engine as make_engine
 from auto_agents_2.candidate_workspace import CandidateRef
 from auto_agents_2.errors import PolicyViolation
 from auto_agents_2.faults import StateConflict
-from auto_agents_2.models import Command, Coverage, IntakeMetadata, Requirement
+from auto_agents_2.models import Command, Coverage, ScopedIntakeMetadata, Requirement
 from auto_agents_2.sandbox import SandboxRunner
 from auto_agents_2.workspace import git
 
@@ -24,7 +24,7 @@ class Clarifier:
     async def invoke(self, stage, context, schema, work, rid, operation, fresh=False, *, access):
         self.calls.append((stage, access.mode, work))
         if stage == "clarify":
-            assert schema is IntakeMetadata and access.mode == "candidate_write"
+            assert schema is ScopedIntakeMetadata and access.mode == "candidate_write"
             path = work / context["workspace_authoring"]["allowed_paths"][0]
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("# Actual requirement\nKeep the required behavior.\n")
@@ -32,7 +32,10 @@ class Clarifier:
             self.engine.store.checkpoint(rid, "candidate-cleanup/" + writer["attempt"], {
                 "version": 1, "status": "cleaned", "attempt": writer["attempt"],
                 "supervisor": "controlled-intake-fixture", "lease": access.lease})
-            return IntakeMetadata(summary="required behavior",
+            return schema(summary="required behavior", acceptance_schedule=[{
+                    "key": "value", "requirement_id": "R1", "acceptance_index": 0, "behavior": "value is seven",
+                    "source_ref": "specification", "quote": "Keep the required behavior.", "owner": "develop",
+                    "due": "verify", "evidence": "execution"}],
                 requirements=[Requirement(id="R1", description="required behavior", acceptance=["value is seven"])],
                 coverage=[Coverage(requirement_id="R1", status="satisfied" if self.satisfied else "changed",
                     evidence_paths=["app.py"] if self.satisfied else [], rationale="fixture source inspected")],

@@ -99,7 +99,10 @@ class WorkflowAuthority:
 
     def author_scope(self, rid, stage):
         correction = self.store.get(rid, "authority/correction")
+        from .clause_migration import schedule
+        clauses = schedule(self.store, rid, self.store.get(rid, "clarify") or {}, stage)
         return {"version": 1, "owner": stage,
+            **({"acceptance_schedule": clauses} if clauses is not None else {}),
             "meaning": "Produce only this stage's owned proposal. Usage notes, research, suggested methods and review "
                        "instructions are not user statements, mandatory acceptance or permission. Technical selections "
                        "require independent adoption; do not label a chosen method as an explicit input requirement.",
@@ -155,6 +158,11 @@ class WorkflowAuthority:
         revision = make_revision(lambda key: self.store.get(rid, key), owner,
             review_candidate(kind, context), self.store.submitted_answers(rid),
             self.store.get(rid, "authority/correction")) if owner else None
+        from .clause_migration import schedule
+        context = {k: v for k, v in context.items() if k != "controller_acceptance_schedule"}
+        clauses = schedule(self.store, rid, specification, kind)
+        if clauses is not None:
+            context = {**context, "controller_acceptance_schedule": clauses}
         basis = make_basis(kind, context, original=original, specification=specification,
             accepted_design=design if kind != "design" else None,
             accepted_plan=self.store.get(rid, "plan"), design_adoptions=choices,
@@ -344,7 +352,10 @@ class WorkflowAuthority:
             return False
         try:
             validate_review(raw, record["basis"])
-        except InvalidAuthorityReview:
+            if current:
+                from .clause_migration import require_review_schedule
+                require_review_schedule(lambda k: self.store.authority_get(rid, k), record["basis"]["scope"], record["basis"])
+        except (InvalidAuthorityReview, StateConflict):
             return False
         return not current or record["basis"]["source_identity"] == self.identity(rid)
 

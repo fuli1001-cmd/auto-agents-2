@@ -90,7 +90,7 @@ def expected(engine, db, ref):
         'state': reservation['controls']['task_state/' + task.id], 'budget': budget,
         'prior': prior_checkpoint, 'token': token, 'observation': observation,
         'checks': checked, 'review': store.checkpoint_get_db(db, ref.run, key + '/task-review')}
-    measured, decision = Convergence.comparable_state(prior, observation, True, canonical=True)
+    measured, decision = Convergence.comparable_state(prior, observation, True, canonical=True, legacy_missing=True)
     state = {**measured, 'observations': prior.get('observations', 0) + 1, 'last': decision}
     after_budget = {**budget, 'stalled': state.get('stalled', 0)}
     progress = {'token': token, 'valid': True, 'decision': decision, 'state': state,

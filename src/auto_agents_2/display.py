@@ -252,6 +252,10 @@ class ProgressDisplay:
             self.message("架构修订已暂停｜无法确认当前使用的工具和运行设置。")
         elif kind == "plan.patch_activated":
             self.message("任务计划已更新，将重新检查受影响的任务。")
+        elif kind in {"prototype.scope_reassessment", "stage.scope_reassessment"}:
+            self.message("已找到上次的成果和检查记录，正在按本阶段的要求重新审查。")
+        elif kind == "repair.diagnosis":
+            self.message("修订后仍有类似问题，正在核对上次的修法和这次的检查结果。")
         elif kind == "replan.completed":
             stage = STAGE_LABELS.get(data.get("stage"), "前一阶段")
             self.message(f"返回「{stage}」继续修订｜{rollback_reason(data)}")

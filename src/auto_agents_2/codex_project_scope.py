@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .artifacts import ArtifactStore
-from .authoring import AUTHOR_SCHEMAS
+from .authoring import registered_author_schema
 from .candidate_workspace import CandidateWorkspace
 from .codex_local_status import _approved_executable, _leaf_stamp
 from .errors import PolicyViolation
@@ -191,7 +191,7 @@ def bind_action(project,router,stage,context,schema,workspace,run,operation,fres
         if author:
             source_stage=stage
             source_purpose=_WRITERS.get(stage)
-            if source_purpose!=purpose or AUTHOR_SCHEMAS.get((stage,purpose)) is not schema:
+            if source_purpose!=purpose or registered_author_schema(stage,purpose,spec) is not schema:
                 raise PolicyViolation('First isolated Codex writer purpose is not registered for this project')
         else:
             review=_REVIEWERS.get((stage,purpose))

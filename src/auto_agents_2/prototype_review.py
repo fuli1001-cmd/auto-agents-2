@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import Field, ValidationError, model_serializer
 
+from . import acceptance_clauses
 from .errors import InvalidStructuredResponse
 from .models import Finding, Record, ReviewResult
 from .prototype_contract import prototype_contract
@@ -90,7 +91,7 @@ class InvalidPrototypeReview(InvalidStructuredResponse):
         super().__init__("Prototype review authority validation failed: " + code)
 
 
-def review_basis(source, specification, binding, visuals, ui_design=None, *, document_reader=None):
+def review_basis(source, specification, binding, visuals, ui_design=None, *, document_reader=None, schedule=None):
     """Only controller-owned sources can mint criterion IDs; candidates cannot."""
     criteria = [{"id": "stage:prototype", "origin": "controller_stage", "statement": STAGE_CRITERION}]
     if source["status"] == "available":
@@ -110,6 +111,8 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
     for index, requirement in enumerate(specification.get("requirements", [])):
         criteria.append({"id": f"requirement:{index}:{requirement['id']}", "origin": "accepted_requirement",
                          "statement": "\n".join([requirement["description"], *requirement["acceptance"]])})
+    criteria.extend(acceptance_clauses.criteria({**specification, "acceptance_schedule": schedule} if schedule is not None
+                                              else specification, "prototype", prototype=True))
     if specification.get("visual_brief"):
         criteria.append({"id": "specification:visual_brief", "origin": "accepted_specification",
                          "statement": "Keep DESIGN.md and the prototype consistent with the accepted visual brief: "
@@ -149,6 +152,9 @@ def context_basis_current(value, context):
     if not valid_basis(value) or "prototype_requirement_source" not in context:
         return False
     specification = context.get("specification", {})
+    if ("acceptance_schedule" in specification and "controller_acceptance_schedule" in context
+            and specification["acceptance_schedule"] != context["controller_acceptance_schedule"]):
+        return False
     reader = None
     if "output_protocol" in specification:
         refs = specification.get("document_refs", [])
@@ -163,7 +169,7 @@ def context_basis_current(value, context):
             return rows[0]["statement"]
     expected = review_basis(context["prototype_requirement_source"], specification,
                             {"identity": value["candidate_hash"]}, context.get("browser_evidence", []), context.get("ui_design"),
-                            document_reader=reader)
+                            document_reader=reader, schedule=context.get("controller_acceptance_schedule"))
     return value == expected
 
 
@@ -194,7 +200,14 @@ def validate_review(value, basis, source):
         if observation and not set(refs) & {"browser", "candidate"}:
             fail("no_candidate_observation")
 
+    acceptance_clauses.check_timing(coverage, criteria, fail)
     for row in review.coverage:
+        clause = criteria[row.criterion_id].get("clause")
+        if clause and row.status == "satisfied":
+            if clause["evidence"] in {"execution", "external"}:
+                fail("static_observation_cannot_prove_runtime")
+            if clause["evidence"] == "interaction" and "browser" not in row.evidence_refs:
+                fail("interaction_requires_browser_observation")
         references(row.evidence_refs, observation=row.status != "later_stage")
         if row.status == "later_stage":
             if row.criterion_id == "stage:prototype" or "requirements" not in row.evidence_refs:
@@ -217,6 +230,8 @@ def validate_review(value, basis, source):
         if row.status != expected:
             fail("finding_coverage_disagreement")
         blocking.add(finding.criterion_id)
+        if finding.owner == "prototype":
+            acceptance_clauses.check_finding(finding.criterion_id, criteria, fail)
         if finding.kind == "defect":
             if finding.owner != "prototype" or finding.requested_capability != "none":
                 fail("defect_does_not_grant_new_capability")

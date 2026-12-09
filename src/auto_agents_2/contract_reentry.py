@@ -52,6 +52,9 @@ def catalogue(owner, document):
             add("requirement", rid, 0, {"id": rid, "description": req["description"]}, requirements=[rid])
             for index, text in enumerate(req.get("acceptance", [])):
                 add("acceptance", rid, index, text, requirements=[rid])
+        for clause in document.get("acceptance_schedule") or []:
+            add("acceptance_clause", digest([clause["requirement_id"], clause["key"]]), 0, clause,
+                requirements=[clause["requirement_id"]])
         for index, command in enumerate(document.get("verification", [])):
             add("verification", "", index, command)
     else:

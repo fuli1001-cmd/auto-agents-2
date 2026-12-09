@@ -18,10 +18,14 @@ def authority_review(context, review=None, **changes):
         base["findings"] = [{"severity": "major", "location": basis["scope"],
             "description": base["summary"], "evidence": "Deliberate test scenario candidate",
             "resolution": "Correct the scenario's rejected stage contract"}]
-    target = next((row for row in basis["criteria"] if row["kind"] != "controller_rule"), basis["criteria"][0])
+    target = next((row for row in basis["criteria"] if row.get("clause") and not row["later"]), None)
+    if target is None:
+        target = next((row for row in basis["criteria"] if row["kind"] != "controller_rule"), basis["criteria"][0])
     stage = target["id"]
     coverage = [{"criterion_id": row["id"], "status": "violated" if row["id"] == stage and not base["approved"]
-                 else "satisfied", "reason": "Explicit scenario fixture assessment"} for row in basis["criteria"]]
+                 else "later_stage" if row.get("later") else "satisfied",
+                 "reason": ("Explicit scenario fixture assessment" + (
+                     " [observation:" + row["witnesses"][0] + "]" if row.get("witnesses") else ""))} for row in basis["criteria"]]
     findings = [{"finding_index": index, "criterion_id": stage,
                  "kind": "advisory" if base["approved"] and row["severity"] == "minor" else "defect",
                  "owner": KINDS[basis["scope"]][0], "observation_refs": ["candidate"],

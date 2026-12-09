@@ -274,7 +274,10 @@ async def test_answered_clarification_successor_keeps_writer_and_independent_rev
         if operation == "clarify/workspace/1":
             return IntakeMetadata(summary="Needs a storage decision", questions=[question])
         assert prepared["submitted_answers"][0]["raw_answer"] == "1"
-        return IntakeMetadata(summary="Shared reservations", requirements=[{
+        return schema(summary="Shared reservations", acceptance_schedule=[{
+            "key": "shared", "acceptance_index": 0, "requirement_id": "R1", "behavior": "Shared reservation",
+            "source_ref": "specification", "quote": "Meeting room reservations", "owner": "develop",
+            "due": "verify", "evidence": "execution"}], requirements=[{
             "id": "R1", "description": "Share reservations across devices.",
             "acceptance": ["A second device sees the reservation."],
         }], coverage=[{"requirement_id": "R1", "status": "changed", "rationale": "New feature"}])

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from .candidate_workspace import CandidateRef, CandidateWorkspace, SourceSeal
 from .errors import PolicyViolation
 from .faults import StateConflict
-from .models import ImplementationMetadata, ReviewResult, strict_schema
+from .models import ReviewResult, strict_schema
 from .provider_permissions import invocation_role
 from .recovery_identity import binding_matches_failure
 from .review_evidence import consumer_key
@@ -26,7 +26,7 @@ def ordinary_owner(router, stage, context, schema, workspace, run, operation, fr
         return None
     if generator_recheck and role != 'read_only':
         raise PolicyViolation('Generator plan continuation only permits ordinary review')
-    if not fresh or role == 'author' and schema is not ImplementationMetadata:
+    if not fresh:
         raise PolicyViolation('Ordinary native owner requires its exact schema and a fresh session')
     store = router.store
     authority_wire = role == 'read_only' and (schema is not ReviewResult or context.get('controller_review_basis') is not None)
@@ -41,6 +41,10 @@ def ordinary_owner(router, stage, context, schema, workspace, run, operation, fr
     candidates = CandidateWorkspace(store, None)
     data = candidates.record(ref)
     spec = data['spec']
+    if role == 'author':
+        from .authoring import registered_author_schema
+        if schema is not registered_author_schema(stage, purpose, spec):
+            raise PolicyViolation('Ordinary writer schema differs from its candidate reservation')
     if ((spec['stage'], spec['purpose']) != ('implement', purpose)
             or spec['run'] != run or data.get('skill_policy_ref') != policy_ref
             or bool(data.get('parent')) != (task_repair or generator_recheck)

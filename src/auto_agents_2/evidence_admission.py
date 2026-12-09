@@ -47,6 +47,13 @@ def requirement_source(get):
     body = {"version": 1, "capture_hash": capture["artifact"]["hash"],
             "specification_hash": digest(specification),
             "requirement_ids": sorted(r["id"] for r in specification.get("requirements", []))}
+    from .clause_migration import slot
+    rows = specification.get("acceptance_schedule")
+    if rows is None:
+        rows = (get(slot(specification)) or {}).get("clauses")
+    external = {r["requirement_id"] for r in rows or [] if r["evidence"] == "external" and r["due"] in {"develop", "verify"}}
+    if external:
+        body["external_requirements"] = sorted(external)
     return {**body, "hash": digest(body)}
 
 
@@ -54,7 +61,10 @@ def current_requirement_source(value):
     if not isinstance(value, dict):
         return False
     body = {key: item for key, item in value.items() if key != "hash"}
-    return (set(body) == {"version", "capture_hash", "specification_hash", "requirement_ids"}
+    external = body.get("external_requirements", [])
+    if not isinstance(external, list) or not all(isinstance(x, str) and x in body.get("requirement_ids", []) for x in external):
+        return False
+    return (set(body) - {"external_requirements"} == {"version", "capture_hash", "specification_hash", "requirement_ids"}
             and body["version"] == 1 and isinstance(body["requirement_ids"], list)
             and digest(body) == value.get("hash"))
 
@@ -126,6 +136,12 @@ def validate_obligations(plan, context):
                 or row.producer != cap["producer"] or row.production_stage != cap["stage"]
                 or stages[row.required_stage] < stages[row.production_stage]):
             unsupported.append(row.id)
+    required = set(source.get("external_requirements", []))
+    mapped = {req for row in contract.obligations if row.capability == "test_file_attachments"
+              and row.target in {"checks", "final_checks"} for req in row.requirement_ids}
+    if required - mapped:
+        raise AA2Error("External acceptance needs a declared check collecting actual result attachments for "
+                       + ", ".join(sorted(required - mapped)))
     return unsupported
 
 

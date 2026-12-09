@@ -18,9 +18,11 @@ def prototype_verdict(context, *, approved=True, summary="Prototype reviewed", f
             evidence_refs=["candidate"], owner="prototype", requested_capability="none")]
     unresolved = {f.criterion_id: "violated" if f.kind == "defect" else "unverified"
                   for f in findings if f.kind != "advisory"}
-    coverage = [PrototypeCoverage(criterion_id=row["id"], status=unresolved.get(row["id"], "satisfied"),
+    coverage = [PrototypeCoverage(criterion_id=row["id"], status=unresolved.get(row["id"], "later_stage" if row.get("later") else "satisfied"),
         rationale="Fixture independently inspected the current source and browser observations",
-        evidence_refs=["candidate"]) for row in basis["criteria"]]
+        evidence_refs=(["requirements"] if row.get("later") else ["browser"]
+                       if row.get("clause", {}).get("evidence") == "interaction" else ["candidate"]))
+                       for row in basis["criteria"]]
     return PrototypeReview(approved=approved, summary=summary, basis_hash=basis["hash"],
         candidate_hash=basis["candidate_hash"], coverage=coverage, findings=findings,
         visual_assessment=[VisualAssessment(dimension=dimension,

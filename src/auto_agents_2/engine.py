@@ -94,6 +94,7 @@ from .profiles import ProjectProfile
 from .progress import observe_activity, safe_event
 from .proposal_recovery import ProposalRecovery
 from .prototype_contract import design_selection_feedback, prototype_context, prototype_output_contract
+from .acceptance_clauses import VERSION as ACCEPTANCE_VERSION, validate_schedule
 from .prototype_reentry import PrototypeReentry
 from .prototype_review import (
     PrototypeReview,
@@ -165,9 +166,10 @@ _SAME_PROVIDER_DESIGN_RESUME = ContextVar("aa2_same_provider_design_resume", def
 
 
 class Replan(AA2Error):
-    def __init__(self, stage: str, reason: str, *, supersede_keys=(), design_rejection=None, diagnostic=None):
+    def __init__(self, stage: str, reason: str, *, supersede_keys=(), design_rejection=None, diagnostic=None, repair_review=None):
         self.stage, self.reason = stage, reason
         self.diagnostic = diagnostic
+        self.repair_review = repair_review
         self.supersede_keys = list(supersede_keys)
         self.design_rejection = design_rejection
         super().__init__(reason)
@@ -701,7 +703,7 @@ class WorkflowEngine:
             self.store.prepare_replan(rid, exc.stage, exc.reason,
                 owner=lambda db, pending: bind_pending(self, rid, db, pending, exc.design_rejection))
         else:
-            pending = self.store.prepare_replan(rid, exc.stage, exc.reason, diagnostic=exc.diagnostic)
+            pending = self.store.prepare_replan(rid, exc.stage, exc.reason, diagnostic=exc.diagnostic, repair_review=exc.repair_review)
             self.store.checkpoint(rid, "replanning/pending", {**pending, "controller_owned": True,
                 "supersede_keys": exc.supersede_keys})
 
@@ -726,11 +728,14 @@ class WorkflowEngine:
 
     def _replan_checks(self, rid, scope, commands, results, work, environment, *, defer_task_states=False):
         source = tree_hash(work)
+        from .clause_migration import schedule
+        scoped = bool(schedule(self.store, rid, self.store.get(rid, "clarify") or {}))
         updates = IssueLedger(self.store, self.artifacts).check_updates(
             rid, scope.removeprefix("task/"), commands, results, work, environment)
         updates[f"replanning/evidence/{scope}"] = {
-            "criteria": check_criteria(commands, results, source, environment.fingerprint),
-            "progress_criteria": check_criteria(commands, results, source, environment.fingerprint, process_exit=True),
+            "criteria": check_criteria(commands, results, source, environment.fingerprint, distinguish_unobserved=scoped),
+            "progress_criteria": check_criteria(commands, results, source, environment.fingerprint, process_exit=True,
+                                             distinguish_unobserved=scoped),
             "source_hash": source, "environment_hash": environment.fingerprint,
             "comparable": all(row["valid"] for row in updates["recovery/observations/" + scope.removeprefix("task/")])}
         if scope.startswith("task/"):
@@ -1359,14 +1364,19 @@ class WorkflowEngine:
         return context
 
     def _prototype_review_context(self, rid, work, context):
+        context = {k: v for k, v in context.items() if k != "controller_acceptance_schedule"}
         controlled = prototype_context(self, rid)
         spec = self.store.get(rid, "clarify", {})
         actions = context.get("prototype", {}).get("browser_actions", [])
         visual = UIDesign(self.store, self.artifacts).context(rid, spec, controlled["prototype_requirement_source"],
                                                                prototype=True)
+        from .clause_migration import schedule
+        clauses = schedule(self.store, rid, spec, "prototype")
+        if clauses is not None:
+            controlled["controller_acceptance_schedule"] = clauses
         basis = review_basis(controlled["prototype_requirement_source"], spec,
                              prototype_identity(work, actions), context.get("browser_evidence", []), visual.get("ui_design"),
-                             document_reader=self.authority.document_text)
+                             document_reader=self.authority.document_text, schedule=clauses)
         rendered = self._prototype_reentry_context(rid, work, {
             **context, **controlled, **visual, "specification": spec, "prototype_review_basis": basis}, review=True)
         from .prototype_reading import KEY, reading_contract
@@ -1410,10 +1420,14 @@ class WorkflowEngine:
             diagnostic = ("prototype_review_scope" if owner == "clarify" else
                           "prototype_review_defect_and_gap" if {"defect", "evidence_gap"} <= findings else
                           "prototype_review_defect" if "defect" in findings else "prototype_review_gap")
-            raise Replan(owner, reason, diagnostic=diagnostic)
+            raise Replan(owner, reason, diagnostic=diagnostic, repair_review=digest(review.model_dump()))
 
     def _prepare_invocation_context(self, stage, context, schema, workspace, rid, key, workspace_access=None):
         """The same controlled input preparation is used for calls and exact receipt checks."""
+        from .clause_migration import ScheduleProposal, ScheduleAssessment
+        from .repair_history import RepairAssessment
+        if schema in (ScheduleProposal, ScheduleAssessment, RepairAssessment):
+            return context, schema
         if workspace_access and workspace_access.purpose in {"visual_nomination", "visual_compositions", "visual_comparison"}:
             return context, schema
         if stage == "provider_research":
@@ -1469,6 +1483,11 @@ class WorkflowEngine:
                 context = {"controller_evidence_capabilities": catalog, **context}
         if stage in {"clarify", "provider_research", "design", "plan", "implement"}:
             context = {**context, "controller_authority_scope": self.authority.author_scope(rid, stage)}
+        elif stage in {"prototype", "readme"}:
+            from .clause_migration import schedule
+            allocation = schedule(self.store, rid, self.store.get(rid, "clarify") or {}, stage)
+            if allocation is not None:
+                context = {**context, "controller_acceptance_schedule": allocation}
         if stage in {"design", "plan", "implement", "verify", "recovery_diagnosis", "decision", "review"}:
             from .collection import capture_contract
             frozen = (self.store.get(rid, "recovery/invocation-inputs/" + digest([stage, key]))
@@ -1743,6 +1762,8 @@ class WorkflowEngine:
         if writing:
             try:
                 result = schema.model_validate(result.model_dump())
+                from .authoring import require_repair_account
+                require_repair_account(result, context.get("workspace_authoring", {}).get("repair_basis"))
             except ValueError as exc:
                 raise InvalidStructuredResponse("Direct authors must return metadata matching the requested schema") from exc
         result = self._validate_stage_response(result, stage, context, rid)
@@ -2023,7 +2044,7 @@ class WorkflowEngine:
                 "identity": digest([boundary.reason_code, boundary.phase, requirement])}})
             raise boundary
         self.store.checkpoint(rid, "prototype_browser_report", artifact)
-        self._replan_evidence(rid, "prototype-browser", browser_criteria(document.browser_actions, results),
+        self._replan_evidence(rid, "prototype-browser", browser_criteria(document.browser_actions, results, failure_kind=failure_kind),
                               source_hash=fingerprint)
         return report
 
@@ -2574,9 +2595,11 @@ class WorkflowEngine:
                             self.store.checkpoints(rid, {"clarify_context": context},
                                 publication=coverage_rereview.finish(self, rid, pending, review, recovery, "rejected"))
                         raise coverage_rereview.Paused("The coverage re-review findings were recorded for normal clarification recovery.")
-                    self.store.checkpoint(rid, "clarify_context", context)
                     if first_project:
+                        self.store.checkpoint(rid, "clarify_context", context)
                         raise PolicyViolation("Independent coverage rejected the first isolated Codex project")
+                    from .repair_history import intake_feedback
+                    await intake_feedback(self, rid, pending, review.model_dump(), context)
                     continue
                 assessment = result.model_dump()
                 brief_updates = UIDesign(self.store, self.artifacts).brief_updates(
@@ -2670,7 +2693,10 @@ class WorkflowEngine:
                 previous_contract = next((r["id"] for r in self.store.successful()
                     if r["data"].get("verified_source_hash") == source_hash and self.store.get(r["id"], "prototype")
                     and self.store.get(r["id"], "plan", {}).get("preview")), None)
-                if not admission and not rebuilding and not retained_verification and (not result.frontend or previous_contract):
+                from .clause_migration import schedule
+                runtime_clauses = any(c["evidence"] in {"interaction", "execution", "external"}
+                                      for c in schedule(self.store, rid, assessment) or [])
+                if not (admission or rebuilding or retained_verification or runtime_clauses) and (not result.frontend or previous_contract):
                     if stop_after:
                         reason = "prototype_not_applicable" if stop_after == "prototype" else "requested_stage_boundary"
                         self.store.update(rid, status="PAUSED", pause_reason=reason)
@@ -2691,6 +2717,15 @@ class WorkflowEngine:
         context.update(admission_context(lambda key: self.store.get(rid, key),
                                          shared_browsers=self.config.load().shared_cache.enabled))
         for stage in ("provider_research", "prototype", "design", "plan"):
+            from .clause_migration import ensure_at_boundary
+            if not admission and (stage != "prototype" or result.frontend) and await ensure_at_boundary(self, rid, assessment, stage):
+                context.update(admission_context(lambda key: self.store.get(rid, key),
+                    shared_browsers=self.config.load().shared_cache.enabled))
+            if not admission and stage in {"provider_research", "design", "plan"} and not self.store.get(rid, stage):
+                from .clause_migration import slot
+                from .document_reassessment import restore
+                if self.store.get(rid, slot(assessment)):
+                    restore(self, rid, stage, work, context)
             if stage == "prototype" and admission:
                 context[stage] = admission[2]
                 context["prototype_approval"] = await self._ensure_prototype_approval(rid, work, admission[2])
@@ -3799,7 +3834,8 @@ class WorkflowEngine:
                 purpose="clarification_reentry" if operation != "clarify" else "specification",
                 generation=sequence, allowed_paths=[path], generated_paths=[path],
                 sensitive_paths=self.config.load().sensitive_paths,
-                contracts={"authority": digest(self.authority.identity(rid)), "input": digest(context.get("raw_requirements"))})
+                contracts={"authority": digest(self.authority.identity(rid)), "input": digest(context.get("raw_requirements")),
+                           "acceptance_schedule": ACCEPTANCE_VERSION})
             if CONTRACT in spec.contracts:
                 require_fresh_candidate_umask()
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/clarify", "aa2: accepted clarification inputs")
@@ -3810,16 +3846,20 @@ class WorkflowEngine:
             self.store.checkpoints(rid, {key: pending, "author-sequence/clarify": sequence})
         if pending.get("output_protocol") != "workspace-files-v1":
             raise StateConflict("Unknown clarification candidate protocol")
-        if pending["phase"] in {"sealed", "answered", "review_rejected", "accepted"}:
-            ref = CandidateRef.model_validate(pending["candidate"])
-            candidates.verify_seal(ref, ref.seal)
-            return IntakeMetadata.model_validate(pending["metadata"])
-        if not pending.get("metadata"):
+        sealed = pending["phase"] in {"sealed", "answered", "review_rejected", "accepted"}
+        if not sealed and not pending.get("metadata"):
             outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"],
                 pending["request"], parent=CandidateRef.model_validate(pending["parent"]) if pending.get("parent") else None)
             pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=outcome.metadata.model_dump(), phase="authored")
             self.store.checkpoint(rid, key, pending)
         metadata = IntakeMetadata.model_validate(pending["metadata"])
+        if (metadata.acceptance_schedule is not None
+                and pending["spec"]["contracts"].get("acceptance_schedule") != ACCEPTANCE_VERSION):
+            raise StateConflict("This requirements candidate has no reservation for a new acceptance schedule")
+        if sealed:
+            ref = CandidateRef.model_validate(pending["candidate"])
+            candidates.verify_seal(ref, ref.seal)
+            return metadata
         if ProjectProfile.detect(integration, self.config.load().project_profile).has_frontend:
             metadata.frontend = True
         try:
@@ -3839,6 +3879,13 @@ class WorkflowEngine:
             if not entry or entry["kind"] != "file":
                 raise StateConflict("Clarification author did not create its actual requirement document")
             body = self.artifacts.bytes(entry["object"]).decode("utf-8")
+            if pending["spec"]["contracts"].get("acceptance_schedule") == ACCEPTANCE_VERSION:
+                sources = {"input": context.get("raw_requirements", ""), "specification": body,
+                           **{"answer:" + a["id"]: a["answer"] for a in self.store.submitted_answers(rid)}}
+                try:
+                    validate_schedule(metadata.acceptance_schedule or [], [r.model_dump() for r in metadata.requirements], sources)
+                except ValueError as exc:
+                    raise Replan("clarify", str(exc)) from exc
             start, end = "<!-- aa2:acceptance:start -->", "<!-- aa2:acceptance:end -->"
             if start in body or end in body:
                 if body.count(start) != 1 or body.count(end) != 1 or body.index(start) > body.index(end):
@@ -4290,7 +4337,8 @@ class WorkflowEngine:
                 self.store.checkpoint(rid, key, pending)
                 if reentry is not None:
                     return await reentry.review(ref, document, pending)
-                operation = "design/review/" + ref.seal["hash"]
+                from .document_reassessment import operation as review_operation
+                operation = review_operation("design/review/" + ref.seal["hash"], pending)
                 review = await self._independent_design_review(rid, ref, document, pending["request"], operation)
                 pending.update(review=review.model_dump(), review_artifact=self.artifacts.put(review.model_dump(), "review"))
                 if isinstance(self.agent, ProviderRouter):
@@ -4298,7 +4346,7 @@ class WorkflowEngine:
                     child = operation + "/response-retry/1"
                     if invocation.get("recovered_from") == child:
                         pending["review_correction"] = child
-                    elif not review.approved:
+                    elif not review.approved and not pending.get("scope_reassessment"):
                         proof = capture_design_rejection(self, rid, integration, ref, pending)
                         if proof is not None:
                             pending["native_rejection"] = proof
@@ -4312,7 +4360,7 @@ class WorkflowEngine:
                     raise RecoveryPathExhausted({"design": {"evidence": key}},
                                                corrected_rejection_reason(review.model_dump()))
                 raise Replan("design", reason,
-                             design_rejection=pending if "native_rejection" in pending else None)
+                             design_rejection=pending if "native_rejection" in pending else None, repair_review=digest(review.model_dump()))
             data = candidates.record(ref)
             retained_gate = None
             if not data.get("acceptance") and (cached_review or pending.get("review_correction")):
@@ -4473,8 +4521,9 @@ class WorkflowEngine:
                 "budget_counters_unchanged": True, "scope": "Origin registration only; independent plan review remains required"},
                 plan=document.model_dump(), review_kind="plan", evidence_candidate_hash=digest(document.model_dump()),
                 candidate_seal=ref.seal, project=self.contexts.build(work))
+            from .document_reassessment import operation as review_operation
             review = await self._invoke("review", review_context, EvidencePlanReview, work, rid,
-                "plan-review", fresh=True, interactive_retry=False,
+                review_operation("plan-review", pending), fresh=True, interactive_retry=False,
                 workspace_access=WorkspaceAccess(mode="read_only", purpose="plan_review", candidate=ref, input_seal=ref.seal))
             review_context = self.authority.context(rid, review, review_context)
             current_admission = admission_context(lambda name: self.store.get(rid, name),
@@ -4493,7 +4542,7 @@ class WorkflowEngine:
                                   f"\n证据：{finding.evidence}\n修复要求：{finding.resolution}" for finding in review.findings)
                 reason = str(exc) + "\n" + review.summary + details
                 plan_repair_progress.record_admission_rejection(self, rid, review, reason)
-                raise Replan("plan", reason) from exc
+                raise Replan("plan", reason, repair_review=digest(review.model_dump())) from exc
             authority_updates = self.authority.acceptance(rid, "plan", document.model_dump(), review)
             admission = admission_record(document, review, review_context)
             review_ref = self.artifacts.put(review.model_dump(), "review")
@@ -5998,7 +6047,11 @@ class WorkflowEngine:
             history = SourceHistory(self)
             source_history = (history.collect_plan(rid, work, plan) if plan is not None
                               else history.collect_protected(rid, work))
-            review = await self._invoke("verify", {**approval_context, "project": self.contexts.build(work), "specification": self.store.get(rid, "clarify"),
+            from .clause_migration import schedule
+            scoped_observation = {}
+            if schedule(self.store, rid, self.store.get(rid, "clarify") or {}, "verify"):
+                scoped_observation["verification_observation"] = self._verification_observation(checks, evidence, environment)
+            review = await self._invoke("verify", {**scoped_observation, **approval_context, "project": self.contexts.build(work), "specification": self.store.get(rid, "clarify"),
                 "design_review": DesignDocuments(self).context(rid, work),
                 "preview_contracts": PreviewEvidence(self).contracts(rid, plan),
                 "source_history": source_history,
@@ -6290,6 +6343,8 @@ class WorkflowEngine:
         if operation == LEGACY and candidate is not None and not first_codex_project(self.store, rid):
             operation = candidate_operation(lambda key: self.store.get(rid, key), candidate,
                                             self.store.run(rid)["data"].get("replans", 0))
+        from .document_reassessment import operation as review_operation
+        operation = review_operation(operation, self.store.get(rid, "candidate/provider_research") or {})
         return operation, {"review_kind": "research", "research": document, "retrieved_sources": retrieved,
                            **({RESEARCH_ACQUISITION_CONTEXT: acquisition} if acquisition else {})}
 
@@ -6303,7 +6358,7 @@ class WorkflowEngine:
                                        if candidate else {}))
         if not review.approved:
             ResearchAcquisitionRecovery(self).reject_review(rid, document, retrieved, review)
-            raise Replan("provider_research", review.summary)
+            raise Replan("provider_research", review.summary, repair_review=digest(review.model_dump()))
         return review
 
     def _candidate_checks(self, plan, work):

@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from .artifacts import ArtifactStore
 from .errors import CandidatePathScopeViolation, ControllerContractError, PolicyViolation
@@ -189,6 +189,14 @@ class CandidateSpec(Record):
     generated_paths: list[str] = []
     sensitive_paths: list[str] = []
     contracts: dict[str, str] = {}
+    repair_basis: str | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_spec(self, handler):
+        data = handler(self)
+        if self.repair_basis is None:
+            data.pop("repair_basis", None)
+        return data
 
     @model_validator(mode="after")
     def scope_kind(self):
@@ -207,6 +215,10 @@ class CandidateSpec(Record):
     def for_run(cls, store, **values):
         """Bind a new reservation; never rewrite an already persisted spec."""
         contracts = dict(values.get("contracts", {}))
+        from .acceptance_clauses import repair_basis
+        basis = repair_basis(store, values)
+        if basis is not None:
+            values["repair_basis"] = digest(basis)
         policy = store.get(values["run"], "skills/policy")
         if policy is not None:
             from .skill_policy import SkillPolicyService
