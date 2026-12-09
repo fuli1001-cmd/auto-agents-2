@@ -260,6 +260,8 @@ class ProgressDisplay:
             self.message("已找到上次的成果和检查记录，正在按本阶段的要求重新审查。")
         elif kind == "acceptance.response_correction":
             self.message("上次的回复未能通过核对，正在重新获取需求验收范围。")
+        elif kind == "clarify.coverage_rejected":
+            self.message("需求覆盖审查发现还有条目需要补充或核对，正在修订这份需求草稿。")
         elif kind == "repair.diagnosis":
             self.message("修订后仍有类似问题，正在核对上次的修法和这次的检查结果。")
         elif kind == "replan.completed":

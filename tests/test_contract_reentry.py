@@ -904,3 +904,44 @@ def test_sequential_accepted_withdrawals_jointly_retire_mixed_rows(tmp_path, cit
         return
     accept(workflow, rid, "plan", new, context, reviewed)
     assert [t["id"] for t in workflow.store.get(rid, "plan")["tasks"]] == ["T2", "T3", "T4"]
+
+
+def test_multiple_scope_disputes_in_current_draft_stay_with_intake(tmp_path):
+    workflow, rid, _ = fixture(tmp_path)
+    authority, store = workflow.authority, workflow.store
+    current = state(lambda k: store.get(rid, k))["specification"]
+    candidate = deepcopy(current)
+    requirement = candidate["requirements"][0]
+    candidate["acceptance_schedule"] = [
+        {"requirement_id": requirement["id"], "key": key, "acceptance_index": 0, "behavior": key,
+         "source_ref": "specification", "quote": requirement["acceptance"][0],
+         "owner": "develop", "due": "verify", "evidence": "execution"}
+        for key in ("first", "second")]
+    context, review = review_for(workflow, rid, "clarify", candidate)
+    basis = context["controller_review_basis"]
+    sources = [key for key, src in basis["sources"].items()
+               if key.startswith("revision:new:") and isinstance(src.get("value"), dict)
+               and src["value"].get("evidence") == "execution"]
+    assert len(sources) == 2
+    raw = review.model_dump()
+    raw.update(approved=False, summary="Two current draft acceptance rows need corrections", findings=[])
+    for index, key in enumerate(sources):
+        source = basis["sources"][key]
+        raw["findings"].append({"severity": "major", "location": key, "description": "Missing behavior",
+                                "evidence": "Observed in the draft", "resolution": "Correct this row"})
+        raw["authority"]["findings"].append({
+            "finding_index": index, "criterion_id": key, "kind": "source_dispute", "owner": "clarify",
+            "source_quote": source["text"], "method_source": key, "method_quote": source["text"],
+            "observation_refs": ["candidate"], "rationale": "Draft changes still need review"})
+        next(row for row in raw["authority"]["coverage"] if row["criterion_id"] == key)["status"] = "unverified"
+    review = ReviewResult.model_validate(raw)
+    authority.record(rid, review, context, "rebuild-clarify")
+    prior = store.get(rid, "authority/correction")
+    pending = {"phase": "sealed", "candidate": {"id": "fixture"}, "metadata": candidate,
+               "authority_sources": basis["source_identity"]}
+    store.checkpoint(rid, "candidate/clarify", pending)
+    assert authority.route_dispute(rid, review) is None
+    assert store.get(rid, "authority/correction") == prior
+    store.checkpoint(rid, "candidate/clarify", {**pending, "metadata": current})
+    with pytest.raises(StateConflict, match="Mixed source owners"):
+        authority.route_dispute(rid, review)

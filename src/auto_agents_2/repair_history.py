@@ -245,4 +245,4 @@ async def intake_feedback(engine, rid, pending, review, context):
         if any(store.checkpoint_get_db(db, rid, k) != v for k, v in guards.items()):
             raise StateConflict("Requirements repair observation changed before handoff")
         return {}
-    store.checkpoints(rid, {**updates, **attempts}, publication=guard)
+    store.checkpoints(rid, {**updates, **attempts}, publication=guard, event=("clarify.coverage_rejected", {}))

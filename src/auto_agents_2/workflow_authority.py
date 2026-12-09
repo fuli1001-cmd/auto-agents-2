@@ -588,6 +588,29 @@ class WorkflowAuthority:
         if not review.approved:
             raise ApprovalBoundary("Pending delivery requires resolution of its independently grounded review")
 
+    def _disputes_in_current_acceptance_draft(self, rid, proof, findings):
+        """A rejected draft can revise its own proposed allocation in the intake loop."""
+        basis = proof["basis"]
+        revision = basis.get("revision") or {}
+        if basis["scope"] != "coverage_review" or revision.get("owner") != "clarify":
+            return False
+        pending = self.store.get(rid, "candidate/clarify") or {}
+        if (pending.get("phase") not in {"sealed", "review_rejected"}
+                or not pending.get("candidate") or not pending.get("metadata")
+                or pending["metadata"] != proof.get("owned_candidate")
+                or pending.get("authority_sources") != basis["source_identity"]):
+            return False
+        for finding in findings:
+            key = finding["method_source"]
+            source = basis["sources"][key]
+            ident = source.get("revision_item_id")
+            leaf = revision["new"].get(ident, {})
+            if (finding["owner"] != "clarify" or source["kind"] != "proposal"
+                    or key != "revision:new:" + str(ident) or leaf.get("field") != "acceptance_clause"
+                    or leaf.get("value") != source["value"]):
+                return False
+        return True
+
     def source_correction_request(self, rid, raw):
         if raw.get("approved") or not raw.get("authority"):
             return
@@ -605,6 +628,10 @@ class WorkflowAuthority:
                 resume_condition="A single source-bound correction target is independently established."),
                 reason_code="requirement_source_unresolved", phase="review")
         owner = next(iter(owners))
+        if self._disputes_in_current_acceptance_draft(rid, proof, findings):
+            # The existing rejection path retains the verdict and hands all
+            # findings to a successor draft, without replacing accepted sources.
+            return
         method_sources = {proof["basis"]["sources"][f["method_source"]].get("root", f["method_source"])
                           for f in findings}
         if len(method_sources) != 1:
