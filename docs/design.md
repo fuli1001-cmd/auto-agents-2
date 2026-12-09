@@ -1525,6 +1525,9 @@ observations, identifies the authorized target and explains a testable change of
 method. The controller reserves one trial for that issue, action, strategy and
 evidence target in the same transaction as the permit. This can authorize returning
 to the same stage. Rewording a method or restarting a run cannot renew the trial.
+When the source-correction limit is reached after an evidenced return, the
+current rejected review can enter this diagnosis using the completed stage
+permit, including when the preceding return came from an ordinary defect.
 User choices, missing permissions and unknown external submissions require resolution
 through their existing owners. A pause takes effect until explicit resume.
 

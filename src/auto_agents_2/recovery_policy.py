@@ -486,6 +486,19 @@ class RecoveryPolicy:
                        and grant.get(slot, 0) > 0)
         rule = established or correction or not self.store.get(rid, rule_key)
         repeated_reentry = False
+        required_diagnosis = failure.evidence.get("source_correction_diagnosis")
+        if required_diagnosis:
+            correction = failure.evidence.get("authority_correction") or {}
+            key = "authority/correction-diagnosis/" + correction.get("id", "")
+            if (not controller_return or self.store.get(rid, key) != required_diagnosis
+                    or required_diagnosis != self.engine.authority._source_diagnosis_basis(rid, correction)):
+                raise StateConflict("来源争议的诊断请求失去了原审查或修订记录。")
+            guards.update({key: required_diagnosis, "authority/correction": correction})
+            for checkpoint, expected in required_diagnosis["bindings"].items():
+                value = self.store.get(rid, checkpoint)
+                if digest(value) != expected:
+                    raise StateConflict("上一轮修订的证据在授权前发生了变化。")
+                guards[checkpoint] = value
         if controller_return and not force_decision:
             pending = failure.evidence["pending"]
             history_key = f"recovery/gate-history/{pending['generation'] - 1}"
@@ -511,6 +524,9 @@ class RecoveryPolicy:
                     guards[previous_permit] = receipt or None
             guards.update({"replanning/pending": pending, history_key: history})
             rule = not repeated_reentry
+        if required_diagnosis:
+            repeated_reentry = True
+            rule = False
         routing = route_action(failure, suggested.action, enabled=cfg.enabled,
             rule=rule, repeated_reentry=repeated_reentry,
             granted=human_cycle, answered=bool(answered), controller_owned=controller_owned,
@@ -534,6 +550,9 @@ class RecoveryPolicy:
             observed = repair_history.observations(self.engine, rid, failure, suggested)
         history_guards, previous_attempts = repair_history.previous_attempts(self.store, rid, observed, permit_key)
         guards.update(history_guards)
+        if required_diagnosis and (not cfg.enabled or not previous_attempts):
+            raise RecoveryPathExhausted({"review": required_diagnosis["review"]},
+                                        "需要可比较的修订证据和自动诊断，才能确认下一轮修法。")
         if previous_attempts and not cfg.enabled and not answered and not human_cycle:
             raise RecoveryPathExhausted({"repair_observations": list(previous_attempts)},
                                         "上一轮修复后问题仍在，需要诊断新的修法。")
@@ -551,6 +570,8 @@ class RecoveryPolicy:
                         trial_block = "同一问题已按这套办法试过一轮，需要核对原因或提供新的依据。"
                     trial_updates[trial] = permit_key
             if trial_block:
+                if required_diagnosis:
+                    raise RecoveryPathExhausted({"review": required_diagnosis["review"]}, trial_block)
                 if assessment and assessment.action != suggested.action:
                     assessment = None
                 routing = routing.model_copy(update={"route": "human", "reason_code": "repair_method_unconfirmed"})

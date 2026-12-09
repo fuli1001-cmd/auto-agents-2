@@ -117,7 +117,13 @@ class WorkflowAuthority:
         if not record:
             raise StateConflict("Source correction lost its independent review")
         validate_review(record["review"], record["basis"])
-        return {"authority_correction": correction, "review": record["review"]}
+        evidence = {"authority_correction": correction, "review": record["review"]}
+        key = "authority/correction-diagnosis/" + correction["id"]
+        if required := self.store.get(rid, key):
+            if required != self._source_diagnosis_basis(rid, correction):
+                raise StateConflict("上一轮修订记录或来源审查依据已变化。")
+            evidence["source_correction_diagnosis"] = required
+        return evidence
 
     @staticmethod
     def consumes(schema):
@@ -737,19 +743,38 @@ class WorkflowAuthority:
                     or digest({k: v for k, v in receipt.items() if k not in {"id", "lineage", "progress_facts", "reason"}}) != item):
                 raise StateConflict("Source correction has a malformed attempt receipt")
             owner_attempts += receipt["owner"] == owner
+        updates = {"authority/correction": request}
+        diagnosis = None
         if request["id"] not in attempts:
             from .plan_repair_progress import assess, current_review
 
             plan_review = (current_review(self.engine, rid, raw)
                            if owner == "plan" and basis["scope"] == "plan" else None)
-            if (owner_attempts >= 2 and not (plan_review and assess(plan_review))
-                    and not self._can_diagnose_repeated_dispute(rid, previous_request, request)):
-                raise RecoveryPathExhausted({owner: {"evidence": key}},
-                    SOURCE_CORRECTION_EXHAUSTED)
-            self.store.checkpoint(rid, key, [*attempts, request["id"]])
-        updates = {"authority/correction": request}
+            if owner_attempts >= 2 and not (plan_review and assess(plan_review)):
+                diagnosis = self._source_diagnosis_basis(rid, request)
+                if diagnosis is None:
+                    raise RecoveryPathExhausted({owner: {"evidence": key}}, SOURCE_CORRECTION_EXHAUSTED)
+                updates["authority/correction-diagnosis/" + request["id"]] = diagnosis
+            updates[key] = [*attempts, request["id"]]
         if archived is missing:
             updates[receipt_key] = request
+        superseded = self.superseded_capability_waits(rid)
+        if diagnosis and publication is None and not self.store.get(rid, "recovery/active"):
+            # A restart after recording this correction must enter diagnosis with
+            # the sealed review that rejected the draft and its original basis.
+            def publication(db, _):
+                def get(name):
+                    if name == "authority/submitted-answers":
+                        return self.store._submitted_answers(db, rid)
+                    return self.store.checkpoint_get_db(db, rid, name)
+                if (get("authority/correction") != previous_request or (get(key) or []) != attempts
+                        or source_identity(get) != request["source_identity"]
+                        or get("control/cancel") or get("recovery/active") or get("delivery/journal")
+                        or get("replanning/pending") or any(
+                            digest(get(name)) != value for name, value in diagnosis["bindings"].items())):
+                    raise StateConflict("来源争议进入诊断前，已保存的修订记录发生了变化。")
+                pending = self.store._prepare_replan(db, rid, owner, reason, repair_review=digest(raw))
+                return {"replanning/pending": {**pending, "controller_owned": True, "supersede_keys": superseded}}
         self.store.checkpoints(rid, updates,
                                **({"publication": publication} if publication is not None else {}))
         active = self.store.get(rid, "recovery/active")
@@ -758,23 +783,44 @@ class WorkflowAuthority:
             # needs _grant_replan; an old plan-patch permit cannot authorize it.
             self.engine.recovery._finish(rid, active, {}, replan=(owner, reason))
         from .engine import Replan
-        raise Replan(owner, reason, supersede_keys=self.superseded_capability_waits(rid))
+        raise Replan(owner, reason, supersede_keys=superseded)
 
-    def _can_diagnose_repeated_dispute(self, rid, previous, request):
-        """Let only a just-completed evidenced return reach the normal authorization decision."""
+    def _source_diagnosis_basis(self, rid, request):
+        """Use the actual preceding repair, including a return for an ordinary defect."""
+        from .action_authority import STAGE_REENTRY_ACTIONS
+
         generation = self.store.run(rid)["data"].get("replans", 0)
-        history = self.store.get(rid, f"recovery/gate-history/{generation - 1}") or {}
+        history_key = f"recovery/gate-history/{generation - 1}"
+        history = self.store.get(rid, history_key) or {}
         reset = history.get("pending") or {}
         permit_key = reset.get("permit")
-        if (not permit_key or not self.engine.config.load().automation.enabled
+        owner = request["owner"]
+        if (not permit_key or owner not in STAGE_REENTRY_ACTIONS
                 or reset.get("generation") != generation - 1 or not reset.get("granted")
-                or reset.get("stage") != request["owner"] or reset.get("reason") != previous.get("reason")
-                or request["lineage"] != previous.get("lineage")):
-            return False
+                or reset.get("stage") != owner):
+            return None
         permit = self.store.get(rid, permit_key) or {}
-        return (permit.get("phase") == "completed"
-                and permit.get("outcome") == {"status": "gate_reset", "stage": request["owner"]}
-                and bool(self.store.get(rid, "repair/method/" + permit_key)))
+        failed = (permit.get("authority_failure") or {}).get("evidence", {}).get("pending") or {}
+        method_key = "repair/method/" + permit_key
+        method = self.store.get(rid, method_key)
+        outcome = {"status": "gate_reset", "stage": owner}
+        if (permit.get("phase") != "completed" or permit.get("outcome") != outcome
+                or permit.get("outcome_hash") != digest(outcome)
+                or permit.get("action", {}).get("action") != owner or failed.get("granted") is not False
+                or any(failed.get(k) != reset[k] for k in ("stage", "evaluation", "generation", "reason"))
+                or not method):
+            return None
+        if trial := permit.get("method_trial"):
+            if (trial.get("method") != digest(method) or not trial.get("keys")
+                    or any(self.store.get(rid, key) != permit_key for key in trial["keys"])):
+                raise StateConflict("上一轮修法的授权记录已变化。")
+        review_key = request["review_key"]
+        review = self.store.get(rid, review_key) or {}
+        if (not review or review.get("review_hash") != digest(review.get("review"))
+                or review_key != "authority/reviews/" + review["review_hash"]):
+            return None
+        return {"version": 1, "review": review_key, "bindings": {
+            history_key: digest(history), permit_key: digest(permit), method_key: digest(method), review_key: digest(review)}}
 
     def patch_transition(self, rid, active, failure):
         """Only the controller's activated transaction can change a failure's parents."""

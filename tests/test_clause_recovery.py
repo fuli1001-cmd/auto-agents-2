@@ -411,3 +411,95 @@ def test_method_qualification_requires_verifiable_in_scope_difference(invalid):
                                                action="repair", comparisons=[row])
     with pytest.raises(HumanIntervention if prerequisite != "in_scope" else RecoveryPathExhausted):
         repair_history.validate(proposal, context)
+
+
+@pytest.mark.parametrize("case", ["new_method", "no_method", "unbound_prior"])
+async def test_source_dispute_after_ordinary_repair_reaches_bounded_diagnosis(tmp_path, monkeypatch, case):
+    from authority_review_fixtures import authority_review
+
+    from auto_agents_2.engine import Replan
+    from auto_agents_2.models import ReviewResult
+
+    engine, rid, work, _ = await intake(tmp_path, monkeypatch)
+    store = engine.store
+    store.checkpoints(rid, {"plan": None, "recovery/active": None})
+
+    def verdict(number):
+        draft = {"document": f"Proposed source version {number}"}
+        context, _ = engine.authority.prepare(rid, "review", {"review_kind": "research", "research": draft},
+            ReviewResult, work, f"fixture-research/{number}")
+        basis = context["controller_review_basis"]
+        review = authority_review(context, approved=False, summary=f"Rejection {number}")
+        review.authority["findings"][0].update(
+            kind="source_dispute", owner="provider_research", criterion_id="stage:research",
+            method_source="candidate", method_quote=draft["document"])
+        for row in review.authority["coverage"]:
+            cid = row["criterion_id"]
+            criterion = next(c for c in basis["criteria"] if c["id"] == cid)
+            row["status"] = ("unverified" if cid == "stage:research" else
+                             "later_stage" if criterion.get("later") else "satisfied")
+        engine.authority.record(rid, review, context, f"fixture-research/{number}")
+        return review
+
+    for n in (1, 2):
+        with pytest.raises(Replan):
+            engine.authority.route_dispute(rid, verdict(n))
+    existing = store.get(rid, "authority/correction")
+    ledger = "authority/no-progress/" + existing["lineage"]
+    old_attempts = store.get(rid, ledger)
+
+    # The last completed return used the usual failed-review path. Its reason
+    # is not the reason recorded by the historical source-correction ledger.
+    rejected = verdict(3)
+    engine._controller_replan(rid, Replan("provider_research", "Ordinary review rejection",
+                                         repair_review=digest(rejected.model_dump())))
+    await engine._resume_replan(rid)
+    prior = store.get(rid, "recovery/gate-history/0")["pending"]
+    assert prior["reason"] != existing["reason"] and prior["granted"]
+
+    review = verdict(4)
+    if case == "unbound_prior":
+        history = store.get(rid, "recovery/gate-history/0")
+        store.checkpoint(rid, "recovery/gate-history/0",
+                         {**history, "pending": {**prior, "evaluation": prior["evaluation"] + 1}})
+        with pytest.raises(RecoveryPathExhausted):
+            engine.authority.route_dispute(rid, review)
+        assert store.get(rid, "replanning/pending") is None and store.get(rid, ledger) == old_attempts
+        return
+
+    with pytest.raises(Replan):
+        engine.authority.route_dispute(rid, review)
+    # The correction and diagnosis request survive even if interrupted before
+    # the caller can handle Replan.
+    pending = store.get(rid, "replanning/pending")
+    assert pending["repair_review"] == digest(review.model_dump()) and not pending["granted"]
+    assert store.get(rid, ledger)[:-1] == old_attempts
+    calls = []
+
+    async def diagnose(stage, ctx, schema, work, run, operation, fresh=False, *, access):
+        assert stage == "recovery_diagnosis" and access.mode == "read_only"
+        calls.append(operation)
+        topic, history = next(iter(ctx["previous"].items()))
+        current = ctx["current"][topic][0]
+        old = history["observations"][0]
+        target = next(iter(ctx["method_targets"][topic]))
+        return schema(comparison_hash=ctx["comparison_hash"], action="provider_research", prerequisite="in_scope",
+            comparisons=[dict(current_id=current["id"], previous_id=old["id"], relationship="shared_cause",
+                cause="incorrectly scoped source", location=current["location"],
+                previous_method="cite by title", next_method="map the response to the applicable source field",
+                original_case="current reference", sibling_case="neighboring route", counterexample="unsupported route",
+                expected="independent review confirms correct route", current_fact=current["observation"],
+                previous_fact=old["observation"], strategy="change_verification", previous_strategy="repeat_existing",
+                target=target, previous_target=target, change_supported=case == "new_method")])
+
+    monkeypatch.setattr(engine.agent, "invoke", diagnose)
+    if case == "no_method":
+        with pytest.raises(RecoveryPathExhausted, match="无法支持"):
+            await engine._grant_replan(rid, pending)
+        assert not store.get(rid, "replanning/pending")["granted"]
+    else:
+        granted = await engine._grant_replan(rid, pending)
+        permit = store.get(rid, granted["permit"])
+        assert permit["actor"] == "rule" and permit["method_trial"]
+        assert (await engine._grant_replan(rid, granted))["permit"] == granted["permit"]
+    assert len(calls) == 1
