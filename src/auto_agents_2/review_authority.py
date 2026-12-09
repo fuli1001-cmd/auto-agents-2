@@ -414,7 +414,8 @@ def valid_basis(basis):
             and basis.get("hash") == digest({k: v for k, v in basis.items() if k != "hash"}))
 
 
-def validate_review(value, basis):
+def validate_review(value, basis, *, criterion_id=None):
+    """Assess a whole verdict, or one pending criterion against its original catalogue."""
     raw = value.model_dump() if hasattr(value, "model_dump") else value
     if isinstance(raw, dict) and "review" in raw and "approved" not in raw:
         raw = raw["review"]
@@ -424,7 +425,7 @@ def validate_review(value, basis):
 
     if not valid_basis(basis):
         fail("invalid_controller_basis")
-    if basis.get("citation_changed") is False and raw.get("approved"):
+    if criterion_id is None and basis.get("citation_changed") is False and raw.get("approved"):
         fail("unchanged_rejected_citation")
     try:
         review = ReviewResult.model_validate({k: v for k, v in raw.items() if k in {"approved", "summary", "findings", "authority"}})
@@ -434,8 +435,13 @@ def validate_review(value, basis):
     if assessment.basis_hash != basis["hash"] or assessment.candidate_hash != basis["candidate_hash"]:
         fail("stale_review_binding")
     criteria = {c["id"]: c for c in basis["criteria"]}
+    expected_ids = set(criteria)
+    if criterion_id is not None:
+        if criterion_id not in criteria:
+            fail("unknown_normative_criterion")
+        expected_ids = {criterion_id}
     coverage = {r.criterion_id: r for r in assessment.coverage}
-    if len(coverage) != len(assessment.coverage) or set(coverage) != set(criteria):
+    if len(coverage) != len(assessment.coverage) or set(coverage) != expected_ids:
         fail("incomplete_or_duplicate_coverage")
     from .acceptance_clauses import check_timing, check_finding
     check_timing(coverage, criteria, fail)
@@ -453,9 +459,9 @@ def validate_review(value, basis):
     blocking = set()
     for index, finding in enumerate(review.findings):
         proof = findings[index]
-        criterion = criteria.get(proof.criterion_id)
-        if criterion is None:
+        if proof.criterion_id not in expected_ids:
             fail("unknown_normative_criterion")
+        criterion = criteria[proof.criterion_id]
         if not set(proof.observation_refs) <= set(basis["observations"]):
             fail("unknown_observation_reference")
         if proof.kind == "advisory":
@@ -496,6 +502,8 @@ def validate_review(value, basis):
     unresolved = {k for k, row in coverage.items() if row.status in {"violated", "unverified"}}
     if unresolved != blocking or review.approved == bool(blocking):
         fail("verdict_requires_grounded_findings")
+    if criterion_id is not None:
+        return assessment  # Overall adoption, amendments and obligations belong to the joined verdict.
     ids = set()
     goal_ids = {k for k, c in criteria.items() if c["kind"] in GOAL_KINDS}
     for choice in assessment.technical_choices:

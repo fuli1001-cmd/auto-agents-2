@@ -212,7 +212,10 @@ class ProposalRecovery:
                 if authority:
                     state["authority_validation"] = authority
                     state["authority_rejections"] = state.get("authority_rejections", 0) + 1
-                    if (authority["code"] == "incomplete_or_duplicate_coverage"
+                    if (isinstance(exc, InvalidAuthorityReview) and authority["code"] in {
+                            "incomplete_or_duplicate_coverage", "cite_specific_due_acceptance_clause",
+                            "invalid_research_date_citation", "invalid_research_version_impact",
+                            "research_version_dispute_requires_impact"}
                             and coverage.research_review(engine, stage, operation, workspace_access, state)):
                         state["initial_review_response"] = engine.artifacts.put(
                             exc.response, "unaccepted_research_review")

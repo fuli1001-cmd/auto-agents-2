@@ -352,6 +352,13 @@ class PromptCompiler:
                 "listed in research_review_completion. Apply the original review rules to each pending item. "
                 "Use the retained assessments and findings when returning the overall verdict and obligation mappings."
             )
+            if "criterion_corrections" in context["research_review_completion"]:
+                task += (
+                    " Recheck criterion_corrections and keep any findings still supported by the sealed report and official "
+                    "sources. Map product defects to the listed specific due criteria. A broad requirement row records "
+                    "goals and scope. Correcting its mapping must preserve the actual defect on the specific criterion. "
+                    "Use validation_feedback to correct the pending rows or the overall verdict."
+                )
         if context.get("controller_authority_scope"):
             task += ("\nRespect controller_authority_scope: propose only owned artifacts. Suggested review procedures "
                      "or optional methods are not user instructions or controller capabilities. A correction must "

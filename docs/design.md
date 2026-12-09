@@ -1547,6 +1547,11 @@ completed stage permit supplies the previous full report, its findings and the
 matching captured bodies to the next author. The current independent review
 checks preservation and validates the required operations' input, limits,
 rejection and output rules against the authoritative sources.
+Research review completion checks each retained assessment and mapped finding
+against the full original review basis. An invalid mapping reopens the affected
+item and its applicable due clauses while preserving the other verified items.
+The merged review needs the complete authority and citation checks before it
+can be recorded as an independent verdict.
 Progress accounting records partial gains and distinguishes missing or changed
 observations from a previously passing criterion that demonstrably failed.
 

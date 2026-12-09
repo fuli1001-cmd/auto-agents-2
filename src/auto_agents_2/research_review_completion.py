@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from .errors import AA2Error, InvalidStructuredResponse, PolicyViolation
 from .faults import StateConflict
-from .models import Finding, Record, ReviewResult
+from .models import Finding, Record
 from .review_authority import AuthorityAssessment, InvalidAuthorityReview, validate_review
 from .util import digest
 
@@ -27,6 +27,13 @@ class ResearchReviewPart(Record):
 
 _CURRENT = ContextVar("research_review_completion", default=None)
 _NO_PROGRESS = 2
+_STATE_VERSION = 2
+_VERDICT_ERRORS = {
+    "approval_requires_complete_assessment": "通过结论缺少完整的核对依据",
+    "verdict_requires_grounded_findings": "总体结论与逐项核对的结果不一致",
+    "correction_requires_complete_old_new_mapping": "原问题与修订内容未逐项对应",
+    "invalid_amendment_source_or_preservation": "修订依据或保留的要求无法核对",
+}
 
 
 def _policy():
@@ -39,7 +46,23 @@ def _policy():
     )])
 
 
-def _items(result, basis, requested, *, artifacts=None):
+def _validate_item(basis, cid, item, artifacts):
+    # The coverage list is local. Finding authority, including the existence
+    # of more specific clauses, still comes from the entire original basis.
+    raw = {"approved": item["coverage"]["status"] not in {"violated", "unverified"},
+           "summary": "", "findings": item["findings"],
+           "authority": {"basis_hash": basis["hash"], "candidate_hash": basis["candidate_hash"],
+                         "coverage": [item["coverage"]], "findings": item["proofs"], "choices_complete": True,
+                         "requirements_preserved": True, "explanation": "Criterion validation"}}
+    checked = validate_review(raw, basis, criterion_id=cid)
+    if artifacts is not None and basis.get("citation_documents"):
+        from .research_dates import validate_citations
+        def fail(code):
+            raise InvalidAuthorityReview(code, raw)
+        validate_citations(checked, basis, artifacts, fail)
+
+
+def _items(result, basis, requested, *, artifacts=None, errors=None):
     assessment = result.authority
     if (assessment.basis_hash, assessment.candidate_hash) != (basis["hash"], basis["candidate_hash"]):
         return {}
@@ -61,29 +84,48 @@ def _items(result, basis, requested, *, artifacts=None):
             if proof.criterion_id == cid:
                 proofs.append({**proof.model_dump(), "finding_index": len(findings)})
                 findings.append(result.findings[index].model_dump())
-        # Verify the local finding, vocabulary and references with the same
-        # validator. This temporary assessment is never persisted or accepted.
-        local = {**basis, "criteria": [criterion], "correction": None, "unsupported": []}
-        local.pop("hash")
-        local.pop("citation_changed", None)  # This is a whole-report verdict check.
-        local["hash"] = digest(local)
+        item = {"coverage": coverage, "findings": findings, "proofs": proofs}
         try:
-            checked = validate_review({
-                "approved": coverage["status"] not in {"violated", "unverified"},
-                "summary": result.summary, "findings": findings,
-                "authority": {"basis_hash": local["hash"], "candidate_hash": basis["candidate_hash"],
-                              "coverage": [coverage], "findings": proofs, "choices_complete": True,
-                              "requirements_preserved": True, "explanation": assessment.explanation},
-            }, local)
-            if artifacts is not None and local.get("citation_documents"):
-                from .research_dates import validate_citations
-                def fail(code):
-                    raise InvalidAuthorityReview(code, result.model_dump())
-                validate_citations(checked, local, artifacts, fail)
-        except InvalidAuthorityReview:
+            _validate_item(basis, cid, item, artifacts)
+        except InvalidAuthorityReview as exc:
+            if errors is not None:
+                errors[cid] = {"code": exc.details["code"], "findings": findings}
             continue
-        verified[cid] = {"coverage": coverage, "findings": findings, "proofs": proofs}
+        verified[cid] = item
     return verified
+
+
+def _reopen_items(basis, items, errors, corrections):
+    corrections = dict(corrections)
+    for cid, error in errors.items():
+        items.pop(cid, None)
+        if cid in corrections:
+            continue
+        targets = []
+        if error["code"] == "cite_specific_due_acceptance_clause":
+            due_clauses = [row for row in basis["criteria"] if "clause" in row and not row["later"]]
+            if cid.startswith("requirement:"):
+                requirement = cid.removeprefix("requirement:")
+                due_clauses = [row for row in due_clauses if row["clause"]["requirement_id"] == requirement]
+            elif cid.startswith("answer:"):
+                due_clauses = [row for row in due_clauses if row["clause"]["source_ref"] == cid]
+            targets = [row["id"] for row in due_clauses]
+        corrections[cid] = {**error, "specific_criteria": targets}
+        for target in targets:
+            if old := items.pop(target, None):
+                corrections.setdefault(target, {"code": "recheck_mapped_finding", "findings": old["findings"]})
+    return corrections
+
+
+def _upgrade_items(state, basis, artifacts):
+    retained, errors = dict(state["items"]), {}
+    for cid, item in state["items"].items():
+        try:
+            _validate_item(basis, cid, item, artifacts)
+        except InvalidAuthorityReview as exc:
+            errors[cid] = {"code": exc.details["code"], "findings": item["findings"]}
+    corrections = _reopen_items(basis, retained, errors, state.get("criterion_corrections", {}))
+    return {**state, "version": _STATE_VERSION, "items": retained, "criterion_corrections": corrections}
 
 
 def _complete(result, basis, items):
@@ -102,6 +144,7 @@ def _complete(result, basis, items):
 
 
 def _request(source, state, pending):
+    pending_ids = set(pending)
     return {**source.request, "research_review_completion": {
         "pending_criterion_ids": pending,
         "retained_coverage": [item["coverage"] for item in state["items"].values()],
@@ -112,6 +155,9 @@ def _request(source, state, pending):
             "including global obligations or amendments. A retained blocking finding prevents approval. "
             "Use an empty coverage and findings list when only the overall verdict needs correction."
         ),
+        **({"criterion_corrections": {cid: item for cid, item in state.get("criterion_corrections", {}).items()
+                                      if cid in pending_ids or pending_ids.intersection(item.get("specific_criteria", []))},
+            "validation_feedback": state.get("validation_feedback", {})} if state["version"] >= _STATE_VERSION else {}),
     }}
 
 
@@ -170,21 +216,23 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
     policy = _policy()
     state = store.get(run, key)
     if state is None:
-        items = {}
+        items, errors = {}, {}
         if initial := rejection.get("initial_review_response"):
             try:
                 part = ResearchReviewPart.model_validate(engine.artifacts.json(initial))
             except ValidationError:
                 pass
             else:
-                items = _items(part, basis, all_ids, artifacts=engine.artifacts)
-        state = {"version": 1, "basis": basis["hash"], "round": 1, "items": items, "no_progress": 0,
-                 "rejection": digest(rejection)}
+                items = _items(part, basis, all_ids, artifacts=engine.artifacts, errors=errors)
+        corrections = _reopen_items(basis, items, errors, {})
+        state = {"version": _STATE_VERSION, "basis": basis["hash"], "round": 1, "items": items, "no_progress": 0,
+                 "rejection": digest(rejection), "criterion_corrections": corrections}
         store.checkpoint(run, key, state)
         cycle = digest([rejection["active"]["failure"]["origin_id"],
                         rejection["active"]["failure"]["id"], rejection["active"]["attempt"]])
         store.supersede_questions(run, "recovery-cycle/" + digest([cycle, "proposal-response"]))
-    if (state["basis"] != basis["hash"] or state["rejection"] != digest(rejection)
+    if (state.get("version") not in (1, _STATE_VERSION) or state["basis"] != basis["hash"]
+            or state["rejection"] != digest(rejection)
             or set(state["items"]) - set(all_ids)):
         raise ReviewCompletionStopped("研究复审的报告或准则发生变化。进度已保存。")
     while True:
@@ -208,12 +256,18 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
                 raise ReviewCompletionStopped(state["message"])
             state = {**state, "stopped": None, "no_progress": 0}
             store.checkpoint(run, key, state)
-        pending = [cid for cid in all_ids if cid not in state["items"]]
         child = operation + "/coverage-completion/" + str(state["round"])
+        provider = engine.config.load().active_provider
+        existing = store.get(run, "infra/" + child + "/" + provider) or store.get(run, "invocation/" + child)
+        if state["version"] == 1 and not existing:
+            # Leave an already dispatched request in its original format. A
+            # later unused operation can revalidate the remaining old rows.
+            state = _upgrade_items(state, basis, engine.artifacts)
+            store.checkpoint(run, key, state)
+        pending = [cid for cid in all_ids if cid not in state["items"]]
         context = _request(source, state, pending)
         part = None
         try:
-            provider = engine.config.load().active_provider
             if store.get(run, "infra/" + child + "/" + provider) and not store.get(run, "invocation/" + child):
                 _check_rejected_part(source, child, context)
             else:
@@ -225,20 +279,34 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
                     _check_rejected_part(source, child, context)
         except (PolicyViolation, StateConflict) as exc:
             raise ReviewCompletionStopped("研究复审无法核对派发或留存记录。进度已保存，修复后可重跑。") from exc
-        items = {**state["items"], **(_items(part, basis, pending, artifacts=engine.artifacts) if part is not None else {})}
+        errors = {}
+        items = {**state["items"], **(_items(part, basis, pending, artifacts=engine.artifacts,
+                                             errors=errors) if part is not None else {})}
+        previous_corrections = state.get("criterion_corrections", {})
+        corrections = _reopen_items(basis, items, errors, previous_corrections)
+        feedback = {cid: error["code"] for cid, error in errors.items()}
         if part is not None and len(items) == len(all_ids):
             try:
                 complete = _complete(part, basis, items)
-            except InvalidAuthorityReview:
-                pass
+            except InvalidAuthorityReview as exc:
+                feedback["overall_verdict"] = exc.details["code"]
             else:
                 state = {**state, "items": items, "result": engine.artifacts.put(complete, "recovered_proposal")}
                 store.checkpoint(run, key, state)
                 continue
-        no_progress = 0 if len(items) > len(state["items"]) else state["no_progress"] + 1
-        state = {**state, "round": state["round"] + 1, "items": items, "no_progress": no_progress}
-        if no_progress >= _NO_PROGRESS:
-            remaining = [cid for cid in all_ids if cid not in items]
-            detail = f"仍有 {len(remaining)} 项缺少可核验结论" if remaining else "整份结论仍未通过核对"
+        progress = len(items) > len(state["items"]) or corrections != previous_corrections
+        no_progress = 0 if progress else state["no_progress"] + 1
+        state = {**state, "round": state["round"] + 1, "items": items, "no_progress": no_progress,
+                 "criterion_corrections": corrections, "validation_feedback": feedback}
+        if state["version"] == 1:
+            # The legacy child is now settled. The next operation can use
+            # the updated criterion scope and show the validation feedback.
+            state = _upgrade_items(state, basis, engine.artifacts)
+            if state["criterion_corrections"]:
+                state["no_progress"] = 0
+        if state["no_progress"] >= _NO_PROGRESS:
+            remaining = [cid for cid in all_ids if cid not in state["items"]]
+            detail = (f"仍有 {len(remaining)} 项缺少可核验结论" if remaining else
+                      _VERDICT_ERRORS.get(feedback.get("overall_verdict"), "整份结论仍未通过核对"))
             state.update(stopped=policy, message=f"研究复审连续两轮没有进展，{detail}。进度已保存。")
         store.checkpoint(run, key, state)
