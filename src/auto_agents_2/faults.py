@@ -12,6 +12,7 @@ from .errors import (
     DocumentAcquisitionTimeout,
     DocumentAcquisitionUnavailable,
     EnvironmentCommandError,
+    InvalidStructuredResponse,
     PolicyViolation,
     ProviderError,
     ResearchDestinationRejected,
@@ -149,6 +150,13 @@ def known_exception(error, phase):
             resume_condition="已确定并处理实际前提后，按原范围重新核对；不跳过安装、证据或验收。",
             evidence_refs=failure_references(error), evidence=error.evidence),
             reason_code=error.code, phase=phase)
+    if isinstance(error, InvalidStructuredResponse) and error.evidence:
+        from .installation_failure import failure_references
+        return HumanIntervention(HumanRequirement(kind="external_input",
+            reason="模型回复未通过核对，项目进度已保存。",
+            action="检查这次模型回复的失败记录。",
+            resume_condition="核对完成后，从当前阶段继续。",
+            evidence_refs=failure_references(error), evidence=error.evidence), reason_code=error.code, phase=phase)
     if isinstance(error, (ConfigurationError, ProviderError)):
         from .installation_failure import failure_references
         requirement = HumanRequirement(kind="external_input",

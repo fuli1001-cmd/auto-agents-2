@@ -50,6 +50,10 @@ def agent_label(data):
                        ("plan-review", "任务规划审查"), ("test-change-review", "复核项目检查")):
         if key in operation:
             label = value
+    if operation.startswith("acceptance/legacy/"):
+        part = operation.split("/")[3:4]
+        if part:
+            label = {"propose": "整理需求验收范围", "check": "复核需求验收范围"}.get(part[0], label)
     model = data.get("model") or data.get("display_model") or "模型未知"
     effort = data.get("effort") or data.get("display_effort") or "思考深度未知"
     return f"{label}｜{data.get('level') or '档位未知'} | {model} {effort}"
@@ -72,7 +76,7 @@ FAILURE_REASONS = {
     "timeout": "等待时间过长",
     "permission": "缺少完成此操作的权限",
     "missing_file": "找不到需要的文件或程序",
-    "invalid_structured_response": "收到的模型回复无法使用",
+    "invalid_structured_response": "模型回复未通过核对",
     "unavailable": "本次未能从模型服务取得结果",
     "prototype_route": "需要检查的原型页面找不到或无法确定",
     "prototype_ambiguous_action": "一个检查动作同时找到了多个页面元素",
@@ -254,6 +258,8 @@ class ProgressDisplay:
             self.message("任务计划已更新，将重新检查受影响的任务。")
         elif kind in {"prototype.scope_reassessment", "stage.scope_reassessment"}:
             self.message("已找到上次的成果和检查记录，正在按本阶段的要求重新审查。")
+        elif kind == "acceptance.response_correction":
+            self.message("上次的回复未能通过核对，正在重新获取需求验收范围。")
         elif kind == "repair.diagnosis":
             self.message("修订后仍有类似问题，正在核对上次的修法和这次的检查结果。")
         elif kind == "replan.completed":

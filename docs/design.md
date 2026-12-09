@@ -1526,7 +1526,10 @@ observations from a previously passing criterion that demonstrably failed.
 On normal resume, an eligible historical file-based specification can acquire
 its allocation through a read-only proposal and independent review. Each result
 is bound to the original specification, source and answers and can be reused
-after interruption. A completed stage return can reuse a sealed, unapproved
+after interruption. The allocation calls use their own response contracts. A
+rejected response with confirmed cleanup and complete, refusal-free evidence
+may receive one read-only correction under a separate operation. The original
+attempt and failure remain recorded. A completed stage return can reuse a sealed, unapproved
 prototype, research document, architecture or initial plan when the earlier
 review and its inputs still match and there is no successor. Prototype reuse
 also checks the original browser report, actions and screenshots. The new review

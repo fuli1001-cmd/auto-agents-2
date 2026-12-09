@@ -734,7 +734,8 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             _bind_research_recovery(get, rows, None if access.purpose == "protection_review" else context)
         from .ordinary_coverage_recovery import owner as coverage_recovery_owner
         from .clause_migration import ticket as allocation_ticket
-        recovery = allocation_ticket(store, db, get, rows, stage, context, schema, run, operation, access, data)
+        recovery = allocation_ticket(store, db, get, rows, stage, context, schema, run, operation, access, data,
+                                     provider=selected["provider"])
         if recovery is None:
             from .repair_history import ticket as repair_ticket
             recovery = repair_ticket(store, db, get, rows, stage, context, schema, run, operation, access, data)

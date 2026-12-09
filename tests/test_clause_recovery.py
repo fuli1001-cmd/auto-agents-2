@@ -9,6 +9,7 @@ from auto_agents_2.errors import RecoveryPathExhausted
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import IntakeMetadata, ScopedIntakeMetadata
 from auto_agents_2.recovery import FailureRecord, RecoveryDecision
+from auto_agents_2.util import digest
 
 
 async def intake(tmp_path, monkeypatch, *, legacy=False):
@@ -76,6 +77,85 @@ async def test_legacy_schedule_checks_independent_receipts_and_restarts(tmp_path
     engine.store.checkpoint(rid, key, {**accepted, "clauses": []})
     with pytest.raises(StateConflict):
         clause_migration.schedule(engine.store, rid, spec)
+
+
+async def test_managed_allocation_accepts_its_schema_and_recovers_one_clean_rejection(tmp_path, monkeypatch):
+    from auto_agents_2.artifacts import ArtifactStore
+    from auto_agents_2.errors import InvalidStructuredResponse
+    from auto_agents_2.models import ReviewResult
+    from auto_agents_2.providers import ProviderRouter
+
+    engine, rid, _, spec = await intake(tmp_path, monkeypatch, legacy=True)
+    router = ProviderRouter(engine.config, engine.store, engine.sandbox)
+    engine.agent = router
+    store = engine.store
+    slot = clause_migration.slot(spec)
+    provider = engine.config.load().active_provider
+    clause = dict(requirement_id="R1", key="value", acceptance_index=0, behavior="show seven",
+                  source_ref="specification", quote="value is seven", owner="develop", due="verify", evidence="execution")
+    calls = []
+    with pytest.raises(InvalidStructuredResponse):
+        router._validate_ordinary_review(rid, "coverage-review/0", ReviewResult(approved=True, summary="fixture"),
+                                         {}, engine.artifacts)
+
+    async def provider_call(stage, context, schema, workspace, run, operation, *, workspace_access, **kwargs):
+        calls.append(operation)
+        with store.connect() as db:
+            def get(k):
+                return store.checkpoint_get_db(db, run, k)
+            data = get("workspace-candidate/" + workspace_access.candidate.id)
+            assert clause_migration.ticket(store, db, get, {}, stage, context, schema, run, operation, workspace_access,
+                                           data, provider=provider)
+        if operation == slot + "/propose":
+            attempt = "attempt_fixture"
+            owner = store.get(run, slot + "/owner")
+            process = str(store.root / "processes" / "process_fixture.json")
+            facts = dict(version=1, run_id=run, attempt=attempt, stage=stage, operation=operation,
+                provider=provider, input_identity="input", category="controller_rejected",
+                authority="provider_failure_observation", returncode=0, decoder_finished=True,
+                decoder_error_present=False, projection_complete=True, result_seen=True,
+                terminal_failure_count=0, error_count=0, tool_error_count=0,
+                phase="structured_response", error_sources=["controller.structured_response"])
+            ref = engine.artifacts.put(facts, "provider_failure")
+            store.checkpoints(run, {
+                "infra/" + operation + "/" + provider: dict(kind="ordinary_shared_provider", attempt=attempt, pending=True,
+                    run=run, stage=stage, operation=operation, provider=provider, role="read_only", status="reserved",
+                    process_record=process, logical_attempt=digest([operation, owner])),
+                "provider-cleanup/" + attempt: dict(run=run, attempt=attempt, stage=stage, operation=operation,
+                    provider=provider, status="cleaned", outcome="error", supervisor=process, input_identity="input",
+                    process_start="1", command_pid=1, supervisor_pid=2),
+                "provider-failure/" + attempt: ref})
+            store.record_fault(run, dict(route="human", reason_code=InvalidStructuredResponse.code, phase=stage,
+                                         human_requirement={"evidence": {"provider_failures": [ref]}}))
+            def get(key):
+                return store.get(run, key)
+            assert clause_migration.response_failure(store, run, get, operation, provider, owner)
+            for unavailable in ({"tool_error_count": 1}, {"projection_complete": False}, {"returncode": 1}):
+                denied = engine.artifacts.put({**facts, **unavailable, "phase": "response_schema_validation",
+                                              "error_sources": ["controller.response_schema_validation"]}, "provider_failure")
+                store.checkpoint(run, "provider-failure/" + attempt, denied)
+                assert clause_migration.response_failure(store, run, get, operation, provider, owner) is None
+            store.checkpoint(run, "provider-failure/" + attempt, ref)
+            raise InvalidStructuredResponse("fixture prior rejection", evidence={"provider_failures": [ref]})
+        if schema is clause_migration.ScheduleProposal:
+            assert operation.endswith("/correct-response") and context["response_correction"]
+            result = schema(clauses=[clause])
+        else:
+            assert operation == slot + "/check" and context["proposal"] == {"clauses": [clause]}
+            result = schema(proposal_hash=context["proposal_hash"], reviewed_requirements=["R1"],
+                complete=True, explicit_timing_preserved=True, evidence_sufficient=True, reason="evidence checked")
+        router._validate_ordinary_review(run, operation, result, context, engine.artifacts)
+        raw = result.model_dump()
+        store.checkpoint(run, "invocation/" + operation, {"result": raw,
+            "artifact": ArtifactStore.reference(raw, stage), "candidate_seal": workspace_access.candidate.seal})
+        return result
+
+    monkeypatch.setattr(engine, "_invoke", provider_call)
+    await clause_migration.ensure(engine, rid, spec)
+    assert calls == [slot + "/propose", slot + "/propose/correct-response", slot + "/check"]
+    await clause_migration.ensure(engine, rid, spec)
+    assert len(calls) == 3 and clause_migration.schedule(store, rid, spec) == [clause]
+    assert store.get(rid, "invocation/" + slot + "/propose") is None
 
 
 async def test_repeated_nonprototype_failure_runs_readonly_diagnosis_before_new_permit(tmp_path, monkeypatch):

@@ -1129,6 +1129,7 @@ class ProviderRouter:
                     validate(json.loads(response), strict_schema(schema))
                     result = schema.model_validate(remap_references(json.loads(response), prepared.reference_map, materials=prepared.payload))
                 except (ValueError, ValidationError) as exc:
+                    failure_phase = "response_schema_validation"
                     if access:
                         unaccepted = ArtifactStore(self.store.root).put(response, "unaccepted_author_metadata")
                         self.store.checkpoint(run_id, "candidate-invalid-metadata/" + access.lease,
@@ -1158,10 +1159,7 @@ class ProviderRouter:
                         validate_provider_review(result, semantic_context, store=self.store,
                                                  artifacts=artifact_store, run=run_id)
                     elif shared.role == "read_only" and shared.purpose not in {"visual_comparison", "diagnosis"}:
-                        from types import SimpleNamespace
-                        from .workflow_authority import WorkflowAuthority
-                        WorkflowAuthority(SimpleNamespace(store=self.store, config=self.config, artifacts=artifact_store)).validate(
-                            run_id, result, semantic_context)
+                        self._validate_ordinary_review(run_id, operation, result, semantic_context, artifact_store)
                     verify_review_materials()
                     coverage_rereview.verify_prepared(self.store, run_id, operation, aid, workspace, material)
                     research_rereview.verify_materials(self.store, run_id, operation, aid, material)
@@ -1251,7 +1249,8 @@ class ProviderRouter:
                         **({"failure_observation": failure_ref, "failure_observation_status": "saved"}
                            if failure_ref is not None else
                            {"failure_observation_status": "unavailable"} if outcome == "error" else {}),
-                        "diagnostic": (getattr(decoder, "failure_diagnostic", "") or
+                        "diagnostic": ("invalid_structured_response" if isinstance(failure_error, InvalidStructuredResponse)
+                            else getattr(decoder, "failure_diagnostic", "") or
                             diagnostic_summary(decoder.error or getattr(decoder, "stream_error", "") or "".join(errors))) if outcome == "error" else ""}))
                 if outcome == "success" and process is not None and cache_invocation.get("handle"):
                     from .native_cache import seal
@@ -1271,6 +1270,20 @@ class ProviderRouter:
             if resource_id is not None:
                 from .cleanup import finalize_async
                 await finalize_async(lambda: resource_manager.release(resource_id), resource_manager.collect)
+
+    def _validate_ordinary_review(self, run, operation, result, context, artifacts):
+        from types import SimpleNamespace
+
+        from .clause_migration import ScheduleAssessment, ScheduleProposal
+        from .workflow_authority import WorkflowAuthority
+
+        if isinstance(result, (ScheduleProposal, ScheduleAssessment)) and operation.startswith("acceptance/legacy/"):
+            # The read-only ticket binds these allocation requests to the accepted
+            # intake. The allocation consumer checks exact quotes, coverage and
+            # the proposal hash before accepting both receipts together.
+            return
+        WorkflowAuthority(SimpleNamespace(store=self.store, config=self.config, artifacts=artifacts)).validate(
+            run, result, context)
 
     def _prepare_context(self, stage, context, workspace, run_id, operation, identity):
         """Freeze presentation independently of semantic invocation/authorization identity."""

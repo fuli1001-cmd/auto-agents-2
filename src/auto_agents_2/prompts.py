@@ -110,9 +110,18 @@ class PromptCompiler:
 
         if stage == "coverage_review" and context.get("scope_allocation") in {"propose", "check"}:
             from .acceptance_clauses import INSTRUCTIONS
+            correction = ""
+            if context.get("response_correction"):
+                correction = ("\nThe earlier reply was rejected before acceptance. Return only the JSON object "
+                    "defined by the supplied schema, with all fields included. Use exact enum tokens. "
+                    "For proposal rows use a short stable key of at most 80 characters, a zero-based integer "
+                    "acceptance_index, an exact source_ref from sources and a nonempty literal quotation. "
+                    "For the independent assessment copy proposal_hash exactly and use JSON booleans. "
+                    "Do not include Markdown or extra fields.")
             return render(INSTRUCTIONS +
                     "\nAllocate acceptance scope or independently verify the supplied allocation according to the schema. "
-                    "Inspect original sources and every acceptance item. A classification is not evidence of implementation.")
+                    "Inspect original sources and every acceptance item. A classification is not evidence of implementation."
+                    + correction)
         if stage == "recovery_diagnosis" and context.get("comparison_hash") and context.get("previous"):
             from .acceptance_clauses import REPAIR_INSTRUCTIONS
             return render(REPAIR_INSTRUCTIONS +

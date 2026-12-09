@@ -91,6 +91,9 @@ def question_for_display(prompt, interaction):
     if prompt.startswith("当前操作未通过路径、权限或候选完整性核对"):
         return ("AA2 无法确认当前文件和保存的进度一致，已保留进度。\n"
                 "建议先暂停，查明问题后再重新检查。", interaction)
+    if prompt.startswith("模型回复未通过核对，项目进度已保存。"):
+        return ("模型回复未通过核对，项目进度已保存。\n"
+                "可以先暂停，待维护人员核对失败记录后再继续。", interaction)
     if not prompt.startswith("当前故障：\n"):
         if "\n需要处理：" in prompt and "\n继续条件：" in prompt:
             return ("有一项准备工作未能完成，项目进度已保存。\n"
