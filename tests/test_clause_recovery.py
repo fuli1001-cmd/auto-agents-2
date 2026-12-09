@@ -158,12 +158,13 @@ async def test_managed_allocation_accepts_its_schema_and_recovers_one_clean_reje
     assert store.get(rid, "invocation/" + slot + "/propose") is None
 
 
-async def test_repeated_nonprototype_failure_runs_readonly_diagnosis_before_new_permit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interruption", [None, "crash", "race"])
+async def test_repeated_nonprototype_failure_runs_readonly_diagnosis_before_new_permit(tmp_path, monkeypatch, interruption):
     engine, rid, work, spec = await intake(tmp_path, monkeypatch)
     policy = engine.recovery_policy
     calls = []
     async def reviewer(stage, context, schema, workspace, run, op, fresh=False, **kwargs):
-        assert stage == "recovery_diagnosis" and schema is repair_history.RepairAssessment
+        assert stage == "recovery_diagnosis" and schema is repair_history.MethodAssessment
         access = kwargs["access"]
         assert access.mode == "read_only"
         with engine.store.connect() as db:
@@ -173,9 +174,12 @@ async def test_repeated_nonprototype_failure_runs_readonly_diagnosis_before_new_
                                          get("workspace-candidate/" + access.candidate.id))
         calls.append(op)
         topic, old = next(iter(context["previous"].items()))
-        return schema(comparison_hash=context["comparison_hash"], action="plan_patch", comparisons=[{
+        return schema(comparison_hash=context["comparison_hash"], action="plan_patch", prerequisite="in_scope", comparisons=[{
             "current_id": context["current"][topic][0]["id"], "previous_id": old["observations"][0]["id"],
             "relationship": "shared_cause", "cause": "both commands use the same missing producer",
+            "strategy": "change_data_flow", "change_supported": True,
+            "target": "check/build", "previous_strategy": "change_rule", "previous_target": "check/build",
+            "current_fact": "missing output", "previous_fact": "missing output",
             "location": "build input", "previous_method": "rename output", "next_method": "declare producer",
             "original_case": "missing output", "sibling_case": "second target", "counterexample": "existing target",
             "expected": "both consumers see their declared output"}])
@@ -195,11 +199,38 @@ async def test_repeated_nonprototype_failure_runs_readonly_diagnosis_before_new_
     assert not calls
     policy.start(rid, first)
     policy.complete(rid, first, {"status": "fixture_completed"})
+    if interruption:
+        apply = engine.store.apply_decision
+        def interrupt(run, receipt, request, result, actor, guards, updates, *args, **kwargs):
+            trial, = [key for key in updates if key.startswith("repair/trial/")]
+            if interruption == "crash":
+                raise RuntimeError("before authorization")
+            engine.store.checkpoint(run, trial, "another-permit")
+            outcome = apply(run, receipt, request, result, actor, guards, updates, *args, **kwargs)
+            assert not outcome and engine.store.get(run, updates[trial]) is None
+            return outcome
+        with monkeypatch.context() as patch:
+            patch.setattr(engine.store, "apply_decision", interrupt)
+            with pytest.raises(RuntimeError if interruption == "crash" else StateConflict):
+                await attempt(2)
+        assert len(calls) == 1
+        if interruption == "race":
+            return
     _, second = await attempt(2)
     assert second != first and len(calls) == 1
     assert (await attempt(2))[1] == second and len(calls) == 1
     method = engine.store.get(rid, "repair/method/" + second)
     assert method["comparisons"][0]["next_method"] == "declare producer"
+    assert engine.store.get(rid, second)["method_trial"]["method"] == digest(method)
+    policy.start(rid, second)
+    policy.complete(rid, second, {"status": "fixture_completed"})
+    async def pause(question):
+        assert "同一问题已按这套办法试过一轮" in question["prompt"] or "现有检查记录无法支持" in question["prompt"]
+        return "n"
+    engine.question_handler = pause
+    import asyncio
+    with pytest.raises(asyncio.CancelledError):
+        await attempt(3)
 
 
 def test_shared_clause_distinct_causes_and_no_evidence_are_not_automatic_retries():
@@ -347,3 +378,36 @@ async def test_research_reassesses_an_unchanged_report_after_gate_reset(tmp_path
     await engine._candidate_research(rid, work, ctx)
     assert engine.store.get(rid, "provider_research")
     assert seen.count("provider_research/workspace/1") == 1 and len([op for op in seen if "/reassess/" in op]) == 1
+
+
+@pytest.mark.parametrize("invalid", ["quote", "target", "permission", "user_choice", "external_state",
+                                     "same_words", "reworded", "same_strategy", "missing_evidence"])
+def test_method_qualification_requires_verifiable_in_scope_difference(invalid):
+    from auto_agents_2.faults import HumanIntervention
+
+    current = {"id": "c", "subject": "original assertion still fails"}
+    old = {"id": "p", "subject": "original assertion failed", "lineage": "issue"}
+    context = {"current": {"topic": [current]}, "previous": {"topic": {"observations": [old]}},
+               "comparison_hash": "bound", "allowed_actions": ["repair"],
+               "method_targets": {"topic": {"check/1": "original test"}}}
+    row = dict(current_id="c", previous_id="p", relationship="shared_cause", cause="wrong field", location="reader",
+               previous_method="retry read", next_method="correct the field mapping", original_case="empty input",
+               sibling_case="related field", counterexample="valid input", expected="both fields read correctly",
+               target="check/1", current_fact=current["subject"], previous_fact=old["subject"],
+               strategy="change_rule", previous_strategy="repeat_existing", previous_target="check/1", change_supported=True)
+    prerequisite = {"permission": "more_permission", "external_state": "external_state_unknown",
+                    "user_choice": "user_choice", "missing_evidence": "missing_evidence"}.get(invalid, "in_scope")
+    if invalid == "quote":
+        row["previous_fact"] = "not observed"
+    elif invalid == "target":
+        row["target"] = "undeclared command"
+    elif invalid == "same_words":
+        row["next_method"] = row["previous_method"]
+    elif invalid == "reworded":
+        row.update(next_method="try reading again", change_supported=False)
+    elif invalid == "same_strategy":
+        row.update(next_method="describe the same edit differently", previous_strategy="change_rule")
+    proposal = repair_history.MethodAssessment(prerequisite=prerequisite, comparison_hash="bound",
+                                               action="repair", comparisons=[row])
+    with pytest.raises(HumanIntervention if prerequisite != "in_scope" else RecoveryPathExhausted):
+        repair_history.validate(proposal, context)

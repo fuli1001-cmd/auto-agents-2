@@ -490,6 +490,13 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
             or (spec["stage"], spec["purpose"], spec["operation"]) != (source_stage, purpose, source_stage)):
         raise PolicyViolation("Ordinary phase action lost its exact stage owner")
     rows[phase_key] = pending
+    if source_stage == "provider_research" and pending.get("citation_predecessor"):
+        from . import research_dates
+        def prior_citation(key):
+            value = get(key)
+            rows[key] = value
+            return value
+        research_dates.predecessor(prior_citation, pending)
     if author:
         producer = "authoring/" + digest([spec["operation"], spec["generation"]])
         request = get(producer)

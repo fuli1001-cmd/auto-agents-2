@@ -39,7 +39,7 @@ def _policy():
     )])
 
 
-def _items(result, basis, requested):
+def _items(result, basis, requested, *, artifacts=None):
     assessment = result.authority
     if (assessment.basis_hash, assessment.candidate_hash) != (basis["hash"], basis["candidate_hash"]):
         return {}
@@ -65,15 +65,21 @@ def _items(result, basis, requested):
         # validator. This temporary assessment is never persisted or accepted.
         local = {**basis, "criteria": [criterion], "correction": None, "unsupported": []}
         local.pop("hash")
+        local.pop("citation_changed", None)  # This is a whole-report verdict check.
         local["hash"] = digest(local)
         try:
-            validate_review({
+            checked = validate_review({
                 "approved": coverage["status"] not in {"violated", "unverified"},
                 "summary": result.summary, "findings": findings,
                 "authority": {"basis_hash": local["hash"], "candidate_hash": basis["candidate_hash"],
                               "coverage": [coverage], "findings": proofs, "choices_complete": True,
                               "requirements_preserved": True, "explanation": assessment.explanation},
             }, local)
+            if artifacts is not None and local.get("citation_documents"):
+                from .research_dates import validate_citations
+                def fail(code):
+                    raise InvalidAuthorityReview(code, result.model_dump())
+                validate_citations(checked, local, artifacts, fail)
         except InvalidAuthorityReview:
             continue
         verified[cid] = {"coverage": coverage, "findings": findings, "proofs": proofs}
@@ -171,7 +177,7 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
             except ValidationError:
                 pass
             else:
-                items = _items(part, basis, all_ids)
+                items = _items(part, basis, all_ids, artifacts=engine.artifacts)
         state = {"version": 1, "basis": basis["hash"], "round": 1, "items": items, "no_progress": 0,
                  "rejection": digest(rejection)}
         store.checkpoint(run, key, state)
@@ -219,7 +225,7 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
                     _check_rejected_part(source, child, context)
         except (PolicyViolation, StateConflict) as exc:
             raise ReviewCompletionStopped("研究复审无法核对派发或留存记录。进度已保存，修复后可重跑。") from exc
-        items = {**state["items"], **(_items(part, basis, pending) if part is not None else {})}
+        items = {**state["items"], **(_items(part, basis, pending, artifacts=engine.artifacts) if part is not None else {})}
         if part is not None and len(items) == len(all_ids):
             try:
                 complete = _complete(part, basis, items)

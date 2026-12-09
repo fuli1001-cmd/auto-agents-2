@@ -94,6 +94,11 @@ def question_for_display(prompt, interaction):
     if prompt.startswith("模型回复未通过核对，项目进度已保存。"):
         return ("模型回复未通过核对，项目进度已保存。\n"
                 "可以先暂停，待维护人员核对失败记录后再继续。", interaction)
+    from .repair_history import PREREQUISITE_REASONS
+    for reason in PREREQUISITE_REASONS.values():
+        if prompt.startswith(reason + "\n需要处理："):
+            detail = prompt.split("\n需要处理：", 1)[1].split("\n继续条件：", 1)[0]
+            return (reason + "\n" + user_text(detail), interaction)
     if not prompt.startswith("当前故障：\n"):
         if "\n需要处理：" in prompt and "\n继续条件：" in prompt:
             return ("有一项准备工作未能完成，项目进度已保存。\n"
@@ -119,6 +124,12 @@ def question_for_display(prompt, interaction):
     else:
         reason = "上一轮遇到的问题需要处理，完成后会重新检查。"
     repeated = "上一轮返回这个阶段后，同一个问题仍然存在。" in prompt
+    for explanation in ("同一问题已按这套办法试过一轮，需要核对原因或提供新的依据。",
+                        "现有检查记录无法支持另一种可验证的修法。",
+                        "上次修复仍有问题，尚未确认新的修法或可执行的验证步骤。"):
+        if "恢复需要人工决定：" + explanation in prompt:
+            reason = explanation
+            break
     lines = [f"是否继续一轮，{action}？"]
     if repeated:
         lines.append("上一轮处理后，同一个问题仍然存在。")

@@ -225,3 +225,14 @@ async def test_controller_replan_uses_reason_instead_of_stall_count(tmp_path, mo
     assert store.run(rid)["data"]["replans"] == 3
     assert store.get(rid, "rounds/T3") == {"round": 12}
     assert workflow.agent.calls == [("decision", True)]
+
+
+@pytest.mark.parametrize("action", [*sorted(STAGE_REENTRY_ACTIONS), "plan_patch", "repair", "recheck",
+                                    "prototype_recheck", "preview_recheck"])
+def test_grounded_method_routes_one_allowed_action_under_existing_controls(tmp_path, action):
+    _, _, _, _, failure = ready(tmp_path)
+    arguments = dict(enabled=True, rule=False, repeated_reentry=True, verified_method=True)
+    assert route_action(failure, action, **arguments).reason_code == "verified_repair_method"
+    assert route_action(failure, action, **{**arguments, "enabled": False}).route == "human"
+    assert route_action(failure, action, answered=True, **arguments).reason_code == "recorded_answer"
+    assert route_action(failure, action, published=True, **arguments).route == "human"

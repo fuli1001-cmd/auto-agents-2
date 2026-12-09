@@ -4,6 +4,8 @@ from __future__ import annotations
 from contextvars import ContextVar
 from typing import Literal
 
+from pydantic import model_serializer
+
 from .action_authority import STAGE_REENTRY_ACTIONS, reentry_reason, route_action, transition_effects
 from .decisions import DecisionRequest, DecisionResult, decision_request_identity
 from .execution_stages import stage_contract
@@ -67,6 +69,14 @@ class ActionPermit(Record):
     authority_patch: str = ""
     resolution_diagnosis: dict = {}
     recording: dict = {}
+    method_trial: dict | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_trial(self, handler):
+        data = handler(self)
+        if self.method_trial is None:
+            data.pop("method_trial", None)
+        return data
 
 
 class RecoveryCycle(Record):
@@ -381,6 +391,15 @@ class RecoveryPolicy:
         legacy = self.legacy_questions(rid, failure, active) if design_rejection is None else {}
         question_keys = list(dict.fromkeys([*legacy, question_key, *supersede_keys]))
         questions = self.store.decision_questions(rid, question_keys)
+        if (snapshot and bound and not prior and binding_matches_failure(bound, failure.model_dump())
+                and bound.get("source_hash") == source and bound.get("plan_hash") == plan_hash
+                and snapshot["request"]["evidence"].get("repair_observations")):
+            waiting = next((q for q in questions if q["key"] == question_key and q["answer"] is None), None)
+            if waiting:
+                retained = self.store.question(waiting["id"])
+                await self.engine._ask(rid, question_key, retained["prompt"], retained["artifact_hash"],
+                                       retained["interaction"])
+                questions = self.store.decision_questions(rid, question_keys)
         if any(q["key"] in supersede_keys and q["answer"] is not None for q in questions):
             raise StateConflict("Additional user input arrived for a technical recovery; preserve it for reassessment")
         answered = [q for q in questions if q["answer"] is not None]
@@ -504,20 +523,47 @@ class RecoveryPolicy:
         from . import repair_history
         from .clause_migration import schedule
         observed, assessment = {}, None
+        trial_updates = {}
+        trial_block = None
         specification = self.store.get(rid, "clarify") or {}
-        if (schedule(self.store, rid, specification) and suggested.action not in {"diagnose", "blocked"}
-                and design_rejection is None and (snapshot is None or snapshot["request"]["evidence"].get("repair_observations"))):
+        retained_intake = self.store.get(rid, "candidate/clarify") or {}
+        has_repair_source = (schedule(self.store, rid, specification) or
+                             retained_intake.get("integrated") and retained_intake.get("metadata") == specification)
+        if (has_repair_source and suggested.action not in {"diagnose", "blocked"}
+                and (snapshot is None or snapshot["request"]["evidence"].get("repair_observations"))):
             observed = repair_history.observations(self.engine, rid, failure, suggested)
         history_guards, previous_attempts = repair_history.previous_attempts(self.store, rid, observed, permit_key)
         guards.update(history_guards)
         if previous_attempts and not cfg.enabled and not answered and not human_cycle:
             raise RecoveryPathExhausted({"repair_observations": list(previous_attempts)},
                                         "上一轮修复后问题仍在，需要诊断新的修法。")
-        if previous_attempts and cfg.enabled and not answered and not human_cycle:
-            assessment = await repair_history.diagnose(self.engine, rid, failure, observed, previous_attempts,
-                                                       permit_key, choices, history_guards)
+        if previous_attempts and cfg.enabled and not questions and not human_cycle:
+            try:
+                assessment = await repair_history.diagnose(self.engine, rid, failure, observed, previous_attempts,
+                                                           permit_key, choices, history_guards)
+            except RecoveryPathExhausted as exc:
+                trial_block = str(exc)
             guards.update(history_guards)
-            if assessment.action != suggested.action and rule:
+            if assessment:
+                for trial in repair_history.trial_keys(assessment, observed, previous_attempts):
+                    guards[trial] = self.store.get(rid, trial)
+                    if guards[trial] is not None:
+                        trial_block = "同一问题已按这套办法试过一轮，需要核对原因或提供新的依据。"
+                    trial_updates[trial] = permit_key
+            if trial_block:
+                if assessment and assessment.action != suggested.action:
+                    assessment = None
+                routing = routing.model_copy(update={"route": "human", "reason_code": "repair_method_unconfirmed"})
+                rule = False
+                trial_updates.clear()
+            elif (assessment.action == suggested.action and set(previous_attempts) == set(observed)
+                    and not exclusions and design_rejection is None):
+                routing = route_action(failure, suggested.action, enabled=cfg.enabled, rule=rule,
+                    verified_method=True, repeated_reentry=repeated_reentry, force_decision=force_decision,
+                    controller_owned=controller_owned, prerequisite_resolved=prerequisite_resolved,
+                    published=bool((self.store.get(rid, "delivery/journal") or {}).get("publication_started")))
+                rule = routing.route == "rule"
+            elif assessment.action != suggested.action:
                 routing = route_action(failure, assessment.action, enabled=cfg.enabled, rule=False,
                     controller_owned=controller_owned, force_decision=True, published=bool((self.store.get(rid, "delivery/journal") or {}).get("publication_started")),
                     prerequisite_resolved=prerequisite_resolved)
@@ -647,7 +693,7 @@ class RecoveryPolicy:
             if not legacy_answer:
                 requirement = routing.human_requirement or HumanRequirement(
                     kind="authorization" if repeated_reentry or not cfg.enabled else "decision_unavailable",
-                    reason=("上一轮返回这个阶段后，同一个问题仍然存在。" if repeated_reentry else result.reason),
+                    reason=(trial_block or ("上一轮返回这个阶段后，同一个问题仍然存在。" if repeated_reentry else result.reason)),
                     action=f"决定是否执行 {suggested.action}，范围仅限下列已核对的任务与路径。",
                     resume_condition="取得对应范围的明确授权，且源码、计划及检查依据仍与本请求一致。",
                     evidence_refs=failure.evidence_refs)
@@ -709,12 +755,25 @@ class RecoveryPolicy:
         cycle.human_grant = grant
         updates = {permit_key: permit.model_dump(), cycle_key: cycle.model_dump(),
                    rule_key: {"permit": permit_key}, **binding_updates}
+        if trial_updates and assessment and choice.action == assessment.action and not trial_block:
+            updates.update(trial_updates)
+            updates[permit_key]["method_trial"] = {"version": 2, "keys": sorted(trial_updates),
+                                                   "method": digest(assessment.model_dump())}
         if observed and not assessment:
             updates["repair/method/" + permit_key] = {"observations": observed, "instruction": repair_history.REPAIR_INSTRUCTIONS}
+            if actor == "human" and answered and snapshot:
+                frozen = snapshot["request"]["evidence"]
+                method = frozen.get("repair_assessment") or {}
+                if (method.get("action") == choice.action and frozen.get("repair_observations") == observed
+                        and frozen.get("failure") == failure.model_dump()):
+                    updates["repair/method/" + permit_key] = method
         if assessment:
-            if assessment.action != choice.action:
+            if assessment.action != choice.action and actor != "human":
                 raise StateConflict("诊断建议的下一步与本次授权不一致，须重新核对。")
-            updates["repair/method/" + permit_key] = assessment.model_dump()
+            if assessment.action == choice.action:
+                updates["repair/method/" + permit_key] = assessment.model_dump()
+            else:
+                assessment = None
         updates.update(repair_history.record_attempts(observed, previous_attempts, assessment, permit_key,
                                                       choice.action, result.reason))
         if legacy_answer:
@@ -731,7 +790,8 @@ class RecoveryPolicy:
                 **({"publication": publication} if publication is not None else {})):
             raise StateConflict("Recovery authorization changed; preserve the unapplied proposal")
         self.store.event(rid, "recovery.authorized", {"owner": failure.origin_id, "cycle": cid,
-            "action": choice.action, "actor": actor, "reason": result.reason})
+            "action": choice.action, "actor": actor, "reason": result.reason,
+            **({"method": assessment.comparisons[0].strategy} if trial_updates and actor != "human" else {})})
         self.store.record_fault(rid, {"failure": failure.id, "phase": failure.phase,
             "route": "human" if actor == "human" else "decision" if actor == "agent" else "rule",
             "reason_code": failure.reason_code, "permit": permit_key, "authorized": True})
@@ -748,6 +808,11 @@ class RecoveryPolicy:
         permit = get(key)
         if not permit:
             raise StateConflict("Dispatched action lost its authorization receipt")
+        trial = permit.get("method_trial")
+        if trial is not None and (trial.get("version") != 2 or not trial.get("keys") or
+                digest(get("repair/method/" + key)) != trial.get("method") or any(
+                    not name.startswith("repair/trial/") or get(name) != key for name in trial["keys"])):
+            raise StateConflict("本轮修复的方法或授权记录已经变化。")
         from .resolution_diagnosis import validate_permit
         validate_permit(self, rid, permit)
         from .recording_recovery import validate_permit as validate_recording_permit

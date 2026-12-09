@@ -1520,6 +1520,21 @@ counterexample. If a completed attempt leaves a related failure, a read-only
 diagnosis compares the observations before another repair is authorized. It
 distinguishes separate causes within a requirement and can report insufficient
 evidence. The existing recovery policy controls actions, budgets and permissions.
+For a repeated failure the read-only diagnosis cites matching previous and current
+observations, identifies the authorized target and explains a testable change of
+method. The controller reserves one trial for that issue, action, strategy and
+evidence target in the same transaction as the permit. This can authorize returning
+to the same stage. Rewording a method or restarting a run cannot renew the trial.
+User choices, missing permissions and unknown external submissions require resolution
+through their existing owners. A pause takes effect until explicit resume.
+
+New research drafts distinguish the captured article's update date, collection
+date and product version. If an incorrect attribution is the only substantive
+finding and a readable captured body supports the capability, research may
+revise the full report and its source metadata within the stage. The independent
+review checks each original finding and the complete successor before publication.
+An explicitly required revision or a capability that depends on an unverified
+version remains a substantive obligation.
 Progress accounting records partial gains and distinguishes missing or changed
 observations from a previously passing criterion that demonstrably failed.
 

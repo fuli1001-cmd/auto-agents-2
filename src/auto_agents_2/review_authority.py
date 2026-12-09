@@ -365,6 +365,20 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
     if kind == "research":
         from .research_acquisition import extend_basis
         extend_basis(body, context)
+        from . import research_dates
+        if context.get("research_citation_policy") == research_dates.VERSION:
+            body["citation_documents"] = research_dates.document_refs(context["retrieved_sources"])
+            if context.get("previous_citation_findings"):
+                body["citation_changed"] = context["citation_changed"]
+            observations.update({key: digest(doc) for key, doc in body["citation_documents"].items()})
+            observations.update({key.replace("citation-date:", "citation-version:", 1): digest(doc)
+                                 for key, doc in body["citation_documents"].items()})
+            for finding in context.get("previous_citation_findings", []):
+                criteria.append({"id": "stage:citation-correction:" + str(finding["index"]), "kind": "research_evidence",
+                    "owner": "provider_research", "source": "candidate", "statement": finding["attribution"],
+                    "previous_excerpt": finding["excerpt"],
+                    "instruction": "Check this previously rejected attribution in the complete current report and "
+                                   "source rows. Verify against the captured text and preserve supported capabilities."})
     from .contract_reentry import extend_basis
     extend_basis(body, revision)
     body["response_contract"] = response_contract(criteria, sources, observations, body["unsupported"])
@@ -396,6 +410,8 @@ def validate_review(value, basis):
 
     if not valid_basis(basis):
         fail("invalid_controller_basis")
+    if basis.get("citation_changed") is False and raw.get("approved"):
+        fail("unchanged_rejected_citation")
     try:
         review = ReviewResult.model_validate({k: v for k, v in raw.items() if k in {"approved", "summary", "findings", "authority"}})
         assessment = (RevisionAuthorityAssessment if basis.get("revision") else AuthorityAssessment).model_validate(raw.get("authority"))

@@ -2,7 +2,6 @@
 from .candidate_workspace import CandidateRef, WorkspaceAccess
 from .util import digest
 
-
 LEGACY = "research-review"
 SUCCESSOR = LEGACY + "/candidate/"
 PENDING = "candidate/provider_research"
@@ -13,12 +12,17 @@ def scope(operation):
 
 
 def candidate_operation(get, ref, replans):
+    pending = get(PENDING) or {}
+    predecessor = pending.get("citation_predecessor")
+    if predecessor and pending.get("candidate") == ref.model_dump():
+        from . import research_dates
+        research_dates.predecessor(get, pending)
+        return SUCCESSOR + ref.seal["hash"]
     # Keep the original slot for its own candidate, including raw completions
     # and claims awaiting recovery. A request mismatch cannot open a new slot.
     receipt = get("invocation/" + LEGACY) or get("research-review-completed/" + LEGACY)
     if not isinstance(receipt, dict) or receipt.get("candidate_seal") in (None, ref.seal):
         return LEGACY
-    pending = get(PENDING) or {}
     if pending.get("candidate") != ref.model_dump() or pending.get("integrated"):
         return LEGACY
 

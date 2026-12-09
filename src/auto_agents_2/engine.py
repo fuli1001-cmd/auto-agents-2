@@ -1425,8 +1425,8 @@ class WorkflowEngine:
     def _prepare_invocation_context(self, stage, context, schema, workspace, rid, key, workspace_access=None):
         """The same controlled input preparation is used for calls and exact receipt checks."""
         from .clause_migration import ScheduleProposal, ScheduleAssessment
-        from .repair_history import RepairAssessment
-        if schema in (ScheduleProposal, ScheduleAssessment, RepairAssessment):
+        from .repair_history import MethodAssessment, RepairAssessment
+        if schema in (ScheduleProposal, ScheduleAssessment, RepairAssessment, MethodAssessment):
             return context, schema
         if workspace_access and workspace_access.purpose in {"visual_nomination", "visual_compositions", "visual_comparison"}:
             return context, schema
@@ -4067,6 +4067,7 @@ class WorkflowEngine:
                 raise StateConflict("Accepted specification checkout changed; preserve user edits")
 
     async def _candidate_research(self, rid, integration, context):
+        from . import research_dates
         from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
         from .models import DocumentMetadata
         from .research_acquisition import ResearchRecoveryMetadata
@@ -4093,7 +4094,7 @@ class WorkflowEngine:
             spec = CandidateSpec.for_run(self.store, run=rid, operation="provider_research", stage="provider_research",
                 purpose="research_recovery" if recovery.active(rid) else "research", generation=sequence,
                 allowed_paths=["docs/aa2/provider_research.md"], sensitive_paths=self.config.load().sensitive_paths,
-                contracts={"authority": digest(sources)})
+                contracts={"authority": digest(sources), "citation_policy": research_dates.VERSION})
             pending = {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
                 "baseline_hash": tree_hash(integration), "integration": str(integration), "request": context,
                 "authority_sources": sources, "upstream_sources": upstream, "parent": parent, "followup": followup}
@@ -4164,6 +4165,11 @@ class WorkflowEngine:
                 return await self._candidate_research(rid, integration, context)
             recovery.prepare_wait(rid)
             recovery.validate(rid, document)
+            if pending.get("citation_predecessor"):
+                old = research_dates.predecessor(lambda k: self.store.get(rid, k), pending)
+                if sorted(row.url for row in document.sources) != sorted(
+                        row["url"] for row in old["draft"]["document"]["sources"]):
+                    raise Replan("provider_research", "引用修订改变了研究资料范围，需要重新核对完整报告。")
             if getattr(document, "acquisition_resolution", None) and document.acquisition_resolution.status == "blocked":
                 recovery.block(rid, "Research could not find a useful permitted continuation.", document.model_dump())
             if "retrieved" not in pending:
@@ -4195,8 +4201,13 @@ class WorkflowEngine:
             if self.authority.identity(rid) != pending["authority_sources"]:
                 raise StateConflict("Research authority changed during acquisition")
             retrieved = pending["retrieved"]
-            review = await self._review_research(rid, work, document.model_dump(), retrieved, candidate=ref)
-            return self._accept_candidate_research(rid, integration, pending, ref, document.model_dump(), review, sources)
+            try:
+                review = await self._review_research(rid, work, document.model_dump(), retrieved, candidate=ref)
+            except research_dates.CitationCorrection as exc:
+                research_dates.reserve(self, rid, pending, exc.review)
+            else:
+                return self._accept_candidate_research(rid, integration, pending, ref, document.model_dump(), review, sources)
+        return await self._candidate_research(rid, integration, context)
 
     def _accept_candidate_research(self, rid, integration, pending, ref, document, review, sources, *, rereview=None):
         candidates = self.authoring.candidates
@@ -6357,6 +6368,10 @@ class WorkflowEngine:
                                         purpose="research_review", candidate=candidate, input_seal=candidate.seal)}
                                        if candidate else {}))
         if not review.approved:
+            from . import research_dates
+            pending = self.store.get(rid, "candidate/provider_research") or {}
+            if candidate and research_dates.local_only(self.authority.receipt(rid, review.model_dump()), pending):
+                raise research_dates.CitationCorrection(review.model_dump())
             ResearchAcquisitionRecovery(self).reject_review(rid, document, retrieved, review)
             raise Replan("provider_research", review.summary, repair_review=digest(review.model_dump()))
         return review

@@ -13,6 +13,8 @@ from .recovery import check_rows
 from .review_authority import source_identity
 from .util import digest
 
+METHOD_PROTOCOL = "repair-method-v2"
+
 
 class CauseComparison(Record):
     current_id: str
@@ -32,6 +34,54 @@ class RepairAssessment(Record):
     comparison_hash: str
     action: str
     comparisons: list[CauseComparison] = Field(min_length=1)
+
+
+Strategy = Literal["change_source", "correct_interpretation", "change_rule", "change_data_flow",
+                   "repair_environment", "change_verification", "complete_response"]
+
+
+class MethodComparison(CauseComparison):
+    strategy: Strategy
+    previous_strategy: Strategy | Literal["repeat_existing", "use_unverified_claim"]
+    current_fact: str = Field(min_length=1, description="Exact excerpt of the current observation, subject or failure reason.")
+    previous_fact: str = Field(min_length=1, description="Exact excerpt of the previous observation, subject or failure reason.")
+    target: str = Field(min_length=1, description="One exact controller-supplied method_targets key for this topic.")
+    previous_target: str = Field(min_length=1, description="Key identifying the earlier method's input, source or criterion.")
+    change_supported: bool = Field(description="True only for a materially different, verifiable method supported by these facts.")
+
+
+class MethodAssessment(RepairAssessment):
+    prerequisite: Literal["in_scope", "user_choice", "more_permission", "missing_evidence", "external_state_unknown"]
+    user_question: str = Field(default="", max_length=180, description=(
+        "Empty when in scope. Otherwise state the concrete missing fact or decision in one short plain Chinese "
+        "sentence, without raw logs, identifiers or secret values."))
+    comparisons: list[MethodComparison] = Field(min_length=1)
+
+
+PREREQUISITE_REASONS = {
+    "user_choice": "下一步需要你决定产品要求。",
+    "more_permission": "下一步超出了本轮已授权的范围。",
+    "missing_evidence": "现有检查记录无法支持另一种可验证的修法。",
+    "external_state_unknown": "尚未确认上次外部提交的结果，需要先核实实际状态。",
+}
+
+
+def _quotes_fact(quote, observation):
+    if observation.get("check") or "subject" in observation:
+        values = [observation.get("subject"), observation.get("check"), *(observation.get("reasons") or [])]
+    elif observation.get("review"):
+        values = [observation["observation"]]
+    else:
+        values = observation.get("inputs", [])
+    return bool(quote.strip()) and any(isinstance(v, str) and quote in v for v in values)
+
+
+def trial_keys(result, observed, prior):
+    """Stable across changes to review wording, attempt IDs and proposal text."""
+    topics = {fact["id"]: topic for topic in prior for fact in observed[topic]}
+    keys = {"repair/trial/" + digest([METHOD_PROTOCOL, topics[row.current_id], result.action, row.strategy, row.target])
+            for row in result.comparisons}
+    return sorted(keys)
 
 
 def observations(engine, rid, failure, suggested):
@@ -99,6 +149,8 @@ def previous_attempts(store, rid, observed, permit_key):
         if permit.get("phase") == "completed":
             prior[topic] = latest
             guards[latest["permit"]] = permit
+        elif permit.get("method_trial") or latest.get("methods_tried") and not permit:
+            raise StateConflict("上一次修复还在执行或等待验证，已保留原进度。")
     return guards, prior
 
 
@@ -108,13 +160,73 @@ def validate(result, request):
     if (result.comparison_hash != request["comparison_hash"] or result.action not in request["allowed_actions"]
             or len(assessments) != len(result.comparisons) or set(current) != set(assessments)):
         raise StateConflict("重复修复的诊断未覆盖实际问题或超出了允许动作。")
+    if isinstance(result, MethodAssessment) and result.prerequisite != "in_scope":
+        from .faults import HumanIntervention, HumanRequirement
+        reason = PREREQUISITE_REASONS[result.prerequisite]
+        raise HumanIntervention(HumanRequirement(kind="external_input", reason=reason,
+            action=result.user_question.strip() or "处理上述条件后再核对。", resume_condition="所需条件有可核对的依据。",
+            evidence_refs=[result.comparison_hash]), reason_code="repair_prerequisite")
     for identity, topic in current.items():
         row = assessments[identity]
         previous = {obs["id"] for obs in request["previous"][topic]["observations"]}
         if (row.previous_id not in previous or row.relationship == "insufficient_evidence"
                 or row.relationship == "shared_cause" and row.next_method.strip() == row.previous_method.strip()
-                or any(not v.strip() for v in row.model_dump().values())):
+                or any(isinstance(v, str) and not v.strip() for v in row.model_dump().values())):
             raise RecoveryPathExhausted({"comparison": result.comparison_hash}, "上次修复仍有问题，尚未确认新的修法或可执行的验证步骤。")
+        if isinstance(row, MethodComparison):
+            current_fact = next(r for r in request["current"][topic] if r["id"] == identity)
+            previous_fact = next(r for r in request["previous"][topic]["observations"] if r["id"] == row.previous_id)
+            if (row.previous_id == identity or not row.change_supported or not _quotes_fact(row.current_fact, current_fact)
+                    or not _quotes_fact(row.previous_fact, previous_fact)
+                    or row.target not in request["method_targets"][topic]
+                    or row.previous_target not in request["method_targets"][topic] and not any(
+                        item["target"] == row.previous_target for item in request["previous"][topic].get("methods_tried", []))
+                    or (row.previous_strategy, row.previous_target) == (row.strategy, row.target)
+                    or any(attempt["method"].strip().casefold() == row.next_method.strip().casefold()
+                           for attempt in request["previous"][topic].get("methods_tried", []))
+                    or row.previous_method.strip().casefold() == row.next_method.strip().casefold()):
+                raise RecoveryPathExhausted({"comparison": result.comparison_hash},
+                                            "现有检查记录无法支持另一种可验证的修法。")
+
+
+def method_targets(store, rid, observed, prior, failure, guards):
+    targets = {}
+    research = store.get(rid, "candidate/provider_research") or {}
+    for topic in prior:
+        targets[topic] = {}
+        for fact in observed[topic]:
+            if fact.get("check"):
+                targets[topic]["check/" + fact["check"]] = fact.get("subject")
+            if fact.get("review"):
+                targets[topic]["criterion/" + fact["clause"]] = fact["location"]
+                key = "authority/reviews/" + fact["review"]
+                proof = store.get(rid, key)
+                if proof is None:
+                    key = "authority/prototype-reviews/" + fact["review"]
+                    proof = store.get(rid, key)
+                if not proof or digest(proof.get("review")) != fact["review"]:
+                    raise StateConflict("本次诊断依赖的审查记录已变化。")
+                guards[key] = proof
+                basis = proof.get("basis") or {}
+                if (basis.get("scope") == "research" and proof.get("owned_candidate") == research.get("document")
+                        and basis["observations"].get("retrieved_sources") == digest(research.get("retrieved"))):
+                    guards["candidate/provider_research"] = research
+                    from .research_dates import document_refs
+                    for name, doc in document_refs(research["retrieved"]).items():
+                        targets[topic]["source/" + name.split(":", 1)[1]] = doc["url"]
+            if not fact.get("check") and not fact.get("review"):
+                for name in fact.get("inputs", []):
+                    value = store.get(rid, name)
+                    if value is not None:
+                        guards[name] = value
+                        targets[topic]["input/" + name] = failure.step
+                    else:
+                        value = failure.evidence
+                        for field in name.removeprefix("failure.evidence.").split("."):
+                            value = value.get(field) if isinstance(value, dict) else None
+                        if value is not None:
+                            targets[topic]["input/" + name] = failure.step
+    return targets
 
 
 async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, guards):
@@ -130,32 +242,54 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
     ref = CandidateRef.model_validate(intake["candidate"])
     engine.authoring.candidates.verify_seal(ref, ref.seal)
     comparison = {"previous": prior, "current": observed}
-    key = "repair/diagnosis/" + digest([VERSION, permit_key, comparison])
+    key = "repair/diagnosis/" + digest([METHOD_PROTOCOL, permit_key, comparison])
     context = {**comparison, "comparison_hash": digest(comparison), "allowed_actions": sorted(choices),
                "failure": failure.model_dump(), "instruction": REPAIR_INSTRUCTIONS}
-    owner = {"version": VERSION, "candidate": ref.model_dump(), "request": digest(context),
+    old_key = "repair/diagnosis/" + digest([VERSION, permit_key, comparison])
+    old = store.get(rid, old_key)
+    if old:
+        original = store.get(rid, "invocation/" + old_key) or {}
+        if (old.get("candidate") != ref.model_dump() or old.get("request") != digest(context)
+                or old.get("authority_sources") != engine.authority.identity(rid)
+                or old.get("permit") != permit_key or original.get("candidate_seal") != ref.seal
+                or any(digest(store.get(rid, k)) != v for k, v in old.get("guards", {}).items())
+                or not original.get("artifact") or engine.artifacts.json(original["artifact"]) != original.get("result")):
+            raise StateConflict("上次诊断尚未完成或依据已变化，需要核对保存的记录。")
+        retained = RepairAssessment.model_validate(original["result"])
+        validate(retained, context)
+        context["previous_diagnosis"] = retained.model_dump()
+        guards.update({old_key: old, "invocation/" + old_key: original})
+    targets = method_targets(store, rid, observed, prior, failure, guards)
+    context.update(method_protocol=METHOD_PROTOCOL, method_targets=targets)
+    owner = {"version": METHOD_PROTOCOL, "candidate": ref.model_dump(), "request": digest(context),
              "authority_sources": engine.authority.identity(rid), "permit": permit_key, "intake_review": digest(intake["review"]) if reviewing_intake else None,
              "guards": {k: digest(v) for k, v in guards.items()}}
     previous = store.get(rid, key)
     if previous is None:
-        store.checkpoints(rid, {key: owner}, event=("repair.diagnosis", {}))
+        def reserve(db, _):
+            get = store.checkpoint_get_db
+            if (get(db, rid, key) not in (None, owner) or get(db, rid, "control/cancel")
+                    or any(get(db, rid, field) != value for field, value in guards.items())):
+                raise StateConflict("诊断材料在开始前已变化，请重新核对。")
+            return {}
+        store.checkpoints(rid, {key: owner}, publication=reserve, event=("repair.diagnosis", {}))
     elif previous != owner:
         raise StateConflict("重复修复的诊断依据发生变化，请核对原记录。")
     data = engine.authoring.candidates.record(ref)
     access = WorkspaceAccess(mode="read_only", purpose="diagnosis", candidate=ref, input_seal=ref.seal)
     with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
-        result = await engine._invoke("recovery_diagnosis", context, RepairAssessment, Path(ref.source), rid, key,
+        result = await engine._invoke("recovery_diagnosis", context, MethodAssessment, Path(ref.source), rid, key,
                                       fresh=True, interactive_retry=False, workspace_access=access)
     if engine.authority.identity(rid) != owner["authority_sources"] or store.get(rid, key) != owner:
         raise StateConflict("Repair diagnosis sources changed before use")
-    validate(result, context)
     guards[key] = owner
     guards["invocation/" + key] = store.get(rid, "invocation/" + key)
+    validate(result, context)
     return result
 
 
 def ticket(store, db, get, rows, stage, context, schema, run, operation, access, data):
-    if schema is not RepairAssessment:
+    if schema not in (RepairAssessment, MethodAssessment):
         return None
     record = get(operation) or {}
     intake = get("candidate/clarify") or {}
@@ -170,8 +304,9 @@ def ticket(store, db, get, rows, stage, context, schema, run, operation, access,
         rows["authority/reviews/" + rejected] = original
     elif data.get("status") not in {"COMMITTED", "INTEGRATED"} or not intake.get("integrated"):
         raise StateConflict("Repair diagnosis lost its accepted source")
-    if (operation != "repair/diagnosis/" + digest([VERSION, record.get("permit"),
-            {"previous": context.get("previous"), "current": context.get("current")}]) or record.get("version") != VERSION
+    version = METHOD_PROTOCOL if schema is MethodAssessment else VERSION
+    if (operation != "repair/diagnosis/" + digest([version, record.get("permit"),
+            {"previous": context.get("previous"), "current": context.get("current")}]) or record.get("version") != version
             or (stage, access.purpose, access.mode) != ("recovery_diagnosis", "diagnosis", "read_only")
             or record.get("candidate") != access.candidate.model_dump() or record["candidate"] != intake.get("candidate")
             or record.get("authority_sources") != identity or record.get("request") != digest(context)
@@ -203,6 +338,14 @@ def record_attempts(observed, previous_attempts, assessment, permit_key, action,
             lineages[lineage] = row
         updates["repair/attempts/" + topic] = {"permit": permit_key, "action": action,
             "observations": list(lineages.values()), "method": assessment.model_dump() if assessment else reason}
+        history = list(previous_attempts.get(topic, {}).get("methods_tried", []))
+        for fact in facts:
+            row = comparisons.get(fact["id"])
+            if isinstance(row, MethodComparison):
+                history.append({"strategy": row.strategy, "target": row.target, "method": row.next_method,
+                                "expected": row.expected, "permit": permit_key})
+        if history:
+            updates["repair/attempts/" + topic]["methods_tried"] = history
     return updates
 
 
@@ -231,11 +374,25 @@ async def intake_feedback(engine, rid, pending, review, context):
     if previous:
         if not engine.config.load().automation.enabled:
             raise RecoveryPathExhausted({"issues": list(previous)}, "需求修订后仍有同类问题，需要重新诊断。")
-        method = await diagnose(engine, rid, failure, observed, previous, digest(pending["candidate"]),
-                                ["clarify"], guards)
+        try:
+            method = await diagnose(engine, rid, failure, observed, previous, digest(pending["candidate"]),
+                                    ["clarify"], guards)
+            trials = trial_keys(method, observed, previous)
+            for key in trials:
+                guards[key] = store.get(rid, key)
+                if guards[key] not in (None, digest(pending["candidate"])):
+                    raise RecoveryPathExhausted({"trial": key}, "需求修订已经试过这套办法。")
+        except RecoveryPathExhausted as exc:
+            key = "clarify/repair-" + digest([pending["candidate"], review]) + "/0"
+            answer = await engine._ask(rid, key, str(exc) + "\n请补充能核对的依据或明确预期结果。",
+                                       digest([key, observed, previous]))
+            context["additional_evidence"] = answer
+            method = None
     context["repair_assessment"] = method.model_dump() if method else {
         "observations": observed, "instruction": REPAIR_INSTRUCTIONS}
     updates = {"clarify_context": context}
+    if method:
+        updates.update(dict.fromkeys(trials, digest(pending["candidate"])))
     attempts = record_attempts(observed, previous, method, digest(pending["candidate"]), "clarify", suggested.reason)
     for topic in observed:
         row = attempts.pop("repair/attempts/" + topic)
@@ -245,4 +402,5 @@ async def intake_feedback(engine, rid, pending, review, context):
         if any(store.checkpoint_get_db(db, rid, k) != v for k, v in guards.items()):
             raise StateConflict("Requirements repair observation changed before handoff")
         return {}
-    store.checkpoints(rid, {**updates, **attempts}, publication=guard, event=("clarify.coverage_rejected", {}))
+    store.checkpoints(rid, {**updates, **attempts}, publication=guard,
+                      event=("clarify.coverage_rejected", {"new_method": bool(method)}))

@@ -497,3 +497,34 @@ def test_prototype_successor_writer_binds_archived_candidate_and_completed_reset
         assert not ticket.owns_db(store, db)
     with pytest.raises(PolicyViolation, match="authorized rollback and parent"):
         engine.agent.ordinary_ticket(*args)
+
+
+async def test_date_correction_uses_ordinary_owned_writer_and_review(product, monkeypatch):
+    from test_candidate_research import Researcher, citation_responses
+    from test_research_document_ledger import capture
+
+    from auto_agents_2.research import ResearchService
+
+    engine, source, _, _, _ = product
+    rid = source.run
+    work = engine.workspaces.allocate(rid, "integration", source.base)
+    actor = Researcher()
+    actor.engine = engine
+    respond, calls = citation_responses(engine, actor.invoke)
+
+    async def offline(service, url):
+        return capture(service.artifacts, url, "Complete offline primary-source fixture")
+
+    async def verified(stage, ctx, schema, path, run, op, fresh=False, *, access):
+        ticket = engine.agent.ordinary_ticket(stage, ctx, schema, path, run, op, fresh, access)
+        with engine.store.connect() as db:
+            assert ticket.owns_db(engine.store, db)
+        result = await respond(stage, ctx, schema, path, run, op, fresh, access=access)
+        if stage == "review":
+            engine.agent._validate_ordinary_review(run, op, result, ctx, engine.artifacts)
+        return result
+
+    monkeypatch.setattr(ResearchService, "capture", offline)
+    monkeypatch.setattr(engine.agent, "invoke", verified)
+    accepted = await engine._candidate_research(rid, work, {"specification": engine.store.get(rid, "clarify")})
+    assert accepted["sources"][0]["version"] == "API v1" and len(calls) == 4

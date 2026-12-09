@@ -34,7 +34,8 @@ def reentry_reason(reason):
 
 
 def route_action(failure, action, *, enabled, rule, granted=False, answered=False,
-                 controller_owned=False, force_decision=False, published=False, prerequisite_resolved=False, repeated_reentry=False):
+                 controller_owned=False, force_decision=False, published=False, prerequisite_resolved=False,
+                 repeated_reentry=False, verified_method=False):
     facts = route_failure(failure)
     if facts.human_requirement and not prerequisite_resolved:
         return facts
@@ -51,6 +52,8 @@ def route_action(failure, action, *, enabled, rule, granted=False, answered=Fals
         route, reason = "human", "recorded_answer"
     elif granted:
         route, reason = "human", "recorded_authorization"
+    elif verified_method and enabled and not published and not force_decision:
+        route, reason = "rule", "verified_repair_method"
     elif repeated_reentry:
         route, reason = "human", "repeated_stage_reason"
     elif rule and not force_decision and (controller_owned or action not in STAGE_REENTRY_ACTIONS):

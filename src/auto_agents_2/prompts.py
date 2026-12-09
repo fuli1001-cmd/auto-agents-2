@@ -125,11 +125,26 @@ class PromptCompiler:
         if stage == "recovery_diagnosis" and context.get("comparison_hash") and context.get("previous"):
             from .acceptance_clauses import REPAIR_INSTRUCTIONS
             return render(REPAIR_INSTRUCTIONS +
+                    ("\nUse the saved diagnosis if supplied. Cite exact previous_fact/current_fact excerpts from the "
+                     "matched observations (for a controller failure with inputs, cite the exact input reference). "
+                     "Identify the old and new strategies and choose exact method_targets keys. A new strategy "
+                     "on the same target or a new evidenced target must change the expected observed outcome. "
+                     "Compare against all methods_tried in the topic. Classify the actual change in mechanism. Rewording a previous method, "
+                     "repeating it, new filenames and round numbers do not support change_supported. "
+                     "Identify the authorized check or independent review and the expected observable difference."
+                     if context.get("method_protocol") else "") +
                     "\nCompare the completed previous attempt with the current observation. Map each current observation in a repeated topic to its previous observation ID. "
                     "Identify a genuinely different cause or a changed, testable method. Return "
                     "insufficient_evidence when a safe justified correction cannot be identified.")
         task = ROLES[stage] + visual_instructions(purpose)
         workspace_contract = context.get("workspace_authoring") or {}
+        if stage == "provider_research" and isinstance(workspace_contract, dict) and workspace_contract.get(
+                "contracts", {}).get("citation_policy"):
+            from .research_dates import SOURCE_RULE
+            task += "\n" + SOURCE_RULE
+        if stage == "review" and context.get("research_citation_policy"):
+            from .research_dates import REVIEW_RULE
+            task += "\n" + REVIEW_RULE
         scoped_author = isinstance(workspace_contract, dict) and (
             workspace_contract.get("repair_basis") or "acceptance_schedule" in workspace_contract.get("contracts", {}))
         if (scoped_author or "repair_assessment" in context or "controller_acceptance_schedule" in context or any(

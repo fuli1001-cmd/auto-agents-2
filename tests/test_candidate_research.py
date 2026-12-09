@@ -224,3 +224,108 @@ async def test_changed_answers_cannot_publish_research_or_complete_acquisition(t
         await workflow._candidate_research(rid, work, context)
     assert workflow.store.get(rid, "provider_research") is None
     assert not ResearchAcquisitionRecovery(workflow).episode(rid).get("completed")
+
+
+def citation_responses(workflow, invoke, material_gap=False):
+    from auto_agents_2.models import ReviewResult
+
+    calls = []
+    async def respond(stage, ctx, schema, workspace, run, operation, fresh=False, *, access):
+        value = await invoke(stage, ctx, schema, workspace, run, operation, fresh, access=access)
+        calls.append(operation)
+        if stage == "provider_research":
+            report = workspace / "docs/aa2/provider_research.md"
+            if "citation_correction" in ctx:
+                assert "Updated December 8" in ctx["citation_correction"]["previous_report"]
+                report.write_text("Complete report. The article has no verified update date. Fixture claim.")
+                value.sources[0].version = "API v1"
+            else:
+                report.write_text("Complete report. Updated December 8. Fixture claim.")
+                value.sources[0].version = "Updated December 8"
+            return value
+        if operation != "research-review":
+            assert any(c["id"].startswith("stage:citation-correction:") for c in ctx["controller_review_basis"]["criteria"])
+            return value
+        basis = ctx["controller_review_basis"]
+        marker, doc = next(iter(basis["citation_documents"].items()))
+        quote = workflow.artifacts.read(doc["text"]).strip()
+        review = value.model_dump()
+        review.update(approved=False, summary="Only the date attribution is wrong",
+                      findings=[dict(severity="major", description="Misattributed site date",
+                          resolution="Remove the unsupported update date", location="report and version field",
+                          evidence=quote)])
+        row = next(r for r in review["authority"]["coverage"] if r["criterion_id"] == "stage:research")
+        row["status"] = "unverified"
+        review["authority"]["findings"] = [dict(finding_index=0, criterion_id="stage:research",
+            kind="source_dispute", owner="provider_research", source_quote=quote, observation_refs=[marker],
+            method_source="candidate", method_quote="Updated December 8",
+            rationale="The captured text supports Fixture claim without an article date.")]
+        if material_gap:
+            target = next(r for r in basis["criteria"] if r["id"].startswith("requirement:"))
+            coverage = next(r for r in review["authority"]["coverage"] if r["criterion_id"] == target["id"])
+            coverage["status"] = "unverified"
+            review["findings"].append(dict(severity="major", location="capabilities",
+                description="Required feature depends on the newer version", evidence="No corresponding body",
+                resolution="Collect the specified revision or keep this feature unverified"))
+            review["authority"]["findings"].append(dict(finding_index=1, criterion_id=target["id"],
+                kind="evidence_gap", owner="provider_research", source_quote=target["statement"],
+                observation_refs=["retrieved_sources"], rationale="Version changes the supported feature"))
+        return ReviewResult.model_validate(review)
+
+    return respond, calls
+
+
+@pytest.mark.parametrize("material_gap", [False, True])
+async def test_date_only_rejection_revises_report_in_stage_and_rechecks(tmp_path, monkeypatch, material_gap):
+    workflow, rid, work, context, agent, captures = setup(tmp_path, monkeypatch)
+    respond, calls = citation_responses(workflow, agent.invoke, material_gap)
+    monkeypatch.setattr(agent, "invoke", respond)
+    if material_gap:
+        with pytest.raises(Replan) as rejected:
+            await workflow._candidate_research(rid, work, context)
+        assert rejected.value.stage == "provider_research" and len(calls) == 2
+        pending = workflow.store.get(rid, "candidate/provider_research")
+        assert not pending.get("citation_predecessor") and not pending.get("integrated")
+        return
+    accepted = await workflow._candidate_research(rid, work, context)
+    assert accepted["sources"][0]["version"] == "API v1"
+    assert [op for op in calls if op.startswith("provider_research/workspace/")] == [
+        "provider_research/workspace/1", "provider_research/workspace/2"]
+    assert len(calls) == 4 and calls[-1].startswith("research-review/candidate/")
+    assert captures == [URL]
+    assert workflow.store.get(rid, "replanning/pending") is None
+    assert "Updated December 8" not in (work / "docs/aa2/provider_research.md").read_text()
+    assert await workflow._candidate_research(rid, work, context) == accepted
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize("problem", ["wrong_quote", "wrong_document", "explicit_requirement", "mixed_evidence",
+                                      "unclassified_version"])
+def test_incidental_date_requires_scoped_readable_evidence(problem):
+    from types import SimpleNamespace
+    from auto_agents_2.research_dates import validate_citations
+    from auto_agents_2.review_authority import FindingAuthority
+
+    marker = "citation-date:one"
+    doc = {"text": {"hash": "fixture"}, "claimed_versions": ["December 8"]}
+    basis = {"citation_documents": {marker: doc}}
+    f = FindingAuthority(finding_index=0, criterion_id="stage:research", kind="source_dispute",
+        owner="provider_research", source_quote="title updated December 5", observation_refs=[marker],
+        method_source="candidate", method_quote="December 8", rationale="The same snapshot supports the capability.")
+    def fail(code):
+        raise ValueError(code)
+    artifacts = SimpleNamespace(read=lambda ref: "Article title updated December 5. Site index updated December 8.")
+    result = SimpleNamespace(findings=[f])
+    validate_citations(result, basis, artifacts, fail)
+    if problem == "wrong_quote":
+        f.source_quote = "title updated December 8"
+    elif problem == "wrong_document":
+        f.observation_refs = ["citation-date:missing"]
+    elif problem == "explicit_requirement":
+        f.criterion_id = "requirement:required-version"
+    elif problem == "mixed_evidence":
+        f.observation_refs.append("citation-version:one")
+    else:
+        f.observation_refs = ["candidate"]
+    with pytest.raises(ValueError, match="research_"):
+        validate_citations(result, basis, artifacts, fail)

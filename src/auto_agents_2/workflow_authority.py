@@ -163,6 +163,9 @@ class WorkflowAuthority:
         clauses = schedule(self.store, rid, specification, kind)
         if clauses is not None:
             context = {**context, "controller_acceptance_schedule": clauses}
+        if kind == "research":
+            from . import research_dates
+            context = research_dates.review_context(lambda k: self.store.get(rid, k), context)
         basis = make_basis(kind, context, original=original, specification=specification,
             accepted_design=design if kind != "design" else None,
             accepted_plan=self.store.get(rid, "plan"), design_adoptions=choices,
@@ -186,6 +189,11 @@ class WorkflowAuthority:
 
         basis = context.get("controller_review_basis")
         assessment = None if isinstance(result, (PlanReviewPart, ResearchReviewPart)) else validate_review(result, basis)
+        if assessment and "citation_documents" in basis:
+            from .research_dates import validate_citations
+            def fail(code):
+                raise InvalidAuthorityReview(code, result.model_dump())
+            validate_citations(assessment, basis, self.engine.artifacts, fail)
         current_sources = self.identity(rid)
         if basis["source_identity"] != current_sources:
             # A valid response to an old request is not a schema-format failure.
@@ -620,6 +628,10 @@ class WorkflowAuthority:
         findings = [f for f in raw["authority"]["findings"] if f["kind"] == "source_dispute"]
         if not findings:
             return
+        if proof["basis"]["scope"] == "research":
+            from .research_dates import local_only
+            if local_only(proof, self.store.get(rid, "candidate/provider_research")):
+                return
         owners = {f["owner"] for f in findings}
         if len(owners) != 1 or not owners <= CORRECTION_OWNERS:
             raise HumanIntervention(HumanRequirement(kind="external_input",
@@ -730,7 +742,8 @@ class WorkflowAuthority:
 
             plan_review = (current_review(self.engine, rid, raw)
                            if owner == "plan" and basis["scope"] == "plan" else None)
-            if owner_attempts >= 2 and not (plan_review and assess(plan_review)):
+            if (owner_attempts >= 2 and not (plan_review and assess(plan_review))
+                    and not self._can_diagnose_repeated_dispute(rid, previous_request, request)):
                 raise RecoveryPathExhausted({owner: {"evidence": key}},
                     SOURCE_CORRECTION_EXHAUSTED)
             self.store.checkpoint(rid, key, [*attempts, request["id"]])
@@ -746,6 +759,22 @@ class WorkflowAuthority:
             self.engine.recovery._finish(rid, active, {}, replan=(owner, reason))
         from .engine import Replan
         raise Replan(owner, reason, supersede_keys=self.superseded_capability_waits(rid))
+
+    def _can_diagnose_repeated_dispute(self, rid, previous, request):
+        """Let only a just-completed evidenced return reach the normal authorization decision."""
+        generation = self.store.run(rid)["data"].get("replans", 0)
+        history = self.store.get(rid, f"recovery/gate-history/{generation - 1}") or {}
+        reset = history.get("pending") or {}
+        permit_key = reset.get("permit")
+        if (not permit_key or not self.engine.config.load().automation.enabled
+                or reset.get("generation") != generation - 1 or not reset.get("granted")
+                or reset.get("stage") != request["owner"] or reset.get("reason") != previous.get("reason")
+                or request["lineage"] != previous.get("lineage")):
+            return False
+        permit = self.store.get(rid, permit_key) or {}
+        return (permit.get("phase") == "completed"
+                and permit.get("outcome") == {"status": "gate_reset", "stage": request["owner"]}
+                and bool(self.store.get(rid, "repair/method/" + permit_key)))
 
     def patch_transition(self, rid, active, failure):
         """Only the controller's activated transaction can change a failure's parents."""

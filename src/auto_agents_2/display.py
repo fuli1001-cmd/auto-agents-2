@@ -261,9 +261,18 @@ class ProgressDisplay:
         elif kind == "acceptance.response_correction":
             self.message("上次的回复未能通过核对，正在重新获取需求验收范围。")
         elif kind == "clarify.coverage_rejected":
-            self.message("需求覆盖审查发现还有条目需要补充或核对，正在修订这份需求草稿。")
+            self.message("已对照上次的需求修法，正在按新方法修订并复审。"
+                         if data.get("new_method") else "需求覆盖审查发现还有条目需要补充或核对，正在修订这份需求草稿。")
         elif kind == "repair.diagnosis":
             self.message("修订后仍有类似问题，正在核对上次的修法和这次的检查结果。")
+        elif kind == "research.correcting_citation":
+            self.message("已有正文支持报告结论，正在更正引用日期并重新核对报告。")
+        elif kind == "recovery.authorized" and data.get("method"):
+            method = {"change_source": "换用有依据的资料", "correct_interpretation": "修正对要求的理解",
+                      "change_rule": "修正处理规则", "change_data_flow": "修正数据传递方式",
+                      "repair_environment": "修复运行环境", "change_verification": "调整核对步骤",
+                      "complete_response": "补全缺失的回复"}.get(data["method"], "采用新的修法")
+            self.message(f"已核对上次失败的原因，将{method}并验证一轮。")
         elif kind == "replan.completed":
             stage = STAGE_LABELS.get(data.get("stage"), "前一阶段")
             self.message(f"返回「{stage}」继续修订｜{rollback_reason(data)}")
