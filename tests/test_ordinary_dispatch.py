@@ -66,7 +66,56 @@ mixed_history = case == "research-lineage-mixed"
 acquisition_format = case == "research-lineage-format-acquisition"
 revised_method = ("Research now requires a different invented implementation method." if mixed_history
                   else "Any suitable implementation method can satisfy the requirement.")
-if case.startswith("plan-response-"):
+if case == "allocation-completion" and context.get("scope_allocation"):
+    supplement = context.get("allocation_completion")
+    pending = supplement["pending_requirement_ids"] if supplement else ["R1"]
+    cid = pending[0]
+    if context["scope_allocation"] == "propose":
+        result = {"clauses": [dict(key="preserve", requirement_id=cid, acceptance_index=0,
+            behavior="Preserve behavior", source_ref="input", quote=context["sources"]["input"],
+            owner="develop", due="verify", evidence="source")]}
+    else:
+        result = dict(proposal_hash=context["proposal_hash"], reviewed_requirements=[cid], complete=True,
+            explicit_timing_preserved=True, evidence_sufficient=True, reason="Matches the accepted source.")
+elif case.startswith("authority-completion"):
+    body = authority_review(context, approved=not case.endswith("-negative")).model_dump(mode="json")
+    preview = context.get("review_kind") == "preview_contract"
+    if supplement := context.get("authority_completion"):
+        pending = supplement["pending_criterion_ids"]
+        assert not set(pending).intersection(supplement["retained_items"])
+        body["authority"]["coverage"] = [r for r in body["authority"]["coverage"] if r["criterion_id"] in pending][:1]
+        if preview:
+            source_hash, index = supplement["pending_actions"][0]
+            result = {"response": {"review": body, "mappings": [dict(source_preview_hash=source_hash,
+                previous_index=index, current_indexes=[index], reason="Original action and assertion are preserved")]}}
+        else:
+            result = {"response": body}
+            if case.endswith("-negative"):
+                blocker = body["authority"]["findings"][0]["criterion_id"]
+                if not any(r["criterion_id"] == blocker for r in body["authority"]["coverage"]):
+                    body["findings"], body["authority"]["findings"] = [], []
+                if prior := supplement.get("prior_findings"):
+                    result["dispositions"] = [dict(finding_hash=k, criterion_id=blocker, evidence_refs=["candidate"],
+                        reason="The retained candidate still violates this criterion.") for k in prior]
+    elif preview:
+        result = {"review": body, "mappings": []}
+    else:
+        body["authority"]["coverage"] = []
+        result = body
+elif correction_fields := context.get("workspace_metadata_correction"):
+    assert str(workspace) in [argv[i + 2] for i, opt in enumerate(argv[:-2]) if opt == "--ro-bind"]
+    assert str(workspace) not in [argv[i + 2] for i, opt in enumerate(argv[:-2]) if opt == "--bind"]
+    if correction_fields["pending_fields"] == ["repair_account"]:
+        result = {"repair_account": dict(basis_hash=context["workspace_authoring"]["repair_basis"],
+            trigger=bad_method, cause_and_evidence="Earlier report introduced a method without a source.",
+            affected_scope="Research", change=revised_method, original_case=bad_method, related_case="Other methods",
+            counterexample="An unsupported mandatory method", expected_observation=revised_method)}
+    else:
+        assert correction_fields["pending_fields"] == ["acceptance_schedule"]
+        result = {"acceptance_schedule": [dict(key="preserve-readme", requirement_id="R1", acceptance_index=0,
+        behavior="The fixture README remains present", source_ref="input", quote=context["raw_requirements"],
+        owner="develop", due="verify", evidence="source")]}
+elif case.startswith("plan-response-"):
     from evidence_test_fixtures import evidence_review
 
     assert str(workspace) in [argv[i + 2] for i, arg in enumerate(argv[:-2]) if arg == "--ro-bind"]
@@ -329,6 +378,14 @@ elif "workspace_authoring" in context:
                    "rationale":"Fixture coverage classification"}],
         verification=[{"argv":["/bin/true"], "cwd":"."}] if case.endswith("-checks") else [],
         ui_changes=False).model_dump(mode="json")
+    if case == "allocation-completion":
+        for cid in ("R2", "R3"):
+            result["requirements"].append({**result["requirements"][0], "id": cid})
+            result["coverage"].append({**result["coverage"][0], "requirement_id": cid})
+    if not research_lineage and context["workspace_authoring"]["contracts"].get("acceptance_schedule"):
+        result["acceptance_schedule"] = [dict(key="preserve-readme", requirement_id="R1", acceptance_index=0,
+            behavior="The fixture README remains present", source_ref="input", quote=context["raw_requirements"],
+            owner="develop", due="verify", evidence="source")]
 elif "decision_request" in context:
     request = context["decision_request"]
     assert (rereview or case.startswith("coverage-correction")) and request["kind"] == "recovery_action"
@@ -420,7 +477,8 @@ else:
         rows = [row for row in result["coverage"] if row["criterion_id"] in supplemental["pending_criterion_ids"]]
         if case.endswith("-stalled"):
             rows = []
-        result.update(coverage=rows, dispositions=[])
+        visuals = [r for r in result["visual_assessment"] if r["dimension"] in supplemental["pending_dimensions"]]
+        result.update(coverage=rows, dispositions=[], visual_assessment=visuals)
     elif case.startswith("prototype-correction"):
         feedback = (context.get("validation_feedback") or {}).get("prototype_coverage")
         if feedback:
@@ -439,6 +497,9 @@ def call(router, req):
 
 def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     """A synthetic bwrap stand-in consumes the real compiler argv; no native CLI."""
+    if case.startswith(("coverage-rereview-", "coverage-correction", "design-format")):
+        # These scenarios replay the one-shot protocol from before original ticket retention.
+        monkeypatch.setattr("auto_agents_2.authority_completion.supports", lambda *_: False)
     home = engine.project.parent / "synthetic-linux-home"
     home.mkdir()
     app = home / (".codex" if kind == "codex" else ".gemini")
@@ -462,8 +523,8 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setattr(native, "_linux_login", lambda: (os.getuid(), home))
     monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
     substitute = engine.project.parent / "inert-bwrap"
-    workflow = case in {"workflow", "design-replan", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
-        ("coverage-rereview-", "design-format", "plan-response-", "research-lineage", "research-rereview-"))
+    workflow = case in {"allocation-completion", "workflow", "design-replan", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
+        ("coverage-rereview-", "design-format", "plan-response-", "research-lineage", "research-rereview-", "authority-completion"))
     script = (
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"
@@ -1300,6 +1361,190 @@ async def test_resume_frozen_task_protection_diagnosis(product, monkeypatch):
         wire, schema = engine._prepare_invocation_context("review", raw, ReviewResult, work, run, op, access)
         ticket = engine.agent.ordinary_ticket("review", wire, schema, work, run, op, True, access)
         assert (ticket.role, ticket.purpose) == ("read_only", "implementation_review")
+
+
+@pytest.mark.parametrize("approved", [True, False])
+async def test_ordinary_coverage_collects_only_missing_rows_and_replays(product, monkeypatch, approved):
+    from test_candidate_workspace import sealed
+
+    from auto_agents_2.candidate_workspace import WorkspaceAccess, source_identity_scope
+    from auto_agents_2.models import ReviewResult
+    from auto_agents_2.ordinary_provider_ticket import coverage_source
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    candidates, spec = engine.authoring.candidates, make_spec(source)
+    ref = sealed(candidates, candidates.create(spec, source.base), lambda work: None)
+    candidates.precheck(ref)
+    candidates.authorize_execution(ref)
+    metadata = IntakeMetadata(summary="Original review assessment").model_dump()
+    store.checkpoint(run, "candidate/clarify", {"spec": spec.model_dump(), "candidate": ref.model_dump(),
+                                                "metadata": metadata, "phase": "sealed"})
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="authority-completion" if approved else "authority-completion-negative")
+    work, operation = Path(ref.source), "coverage-review/0"
+    access = WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal)
+    data = candidates.record(ref)
+    async def review():
+        return await engine._invoke("coverage_review", {"assessment": metadata, "candidate_seal": ref.seal},
+            ReviewResult, work, run, operation, fresh=True, workspace_access=access)
+    with (launch.controller_lock(store.root), coverage_source(store, ref, operation),
+          source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"])):
+        result = await review()
+        assert result.approved == approved
+        assert bool(result.findings) != approved
+        inv = store.get(run, "invocation/" + operation)
+        state = store.get(run, inv["completion"])
+        assert len(state["items"]) == len(result.authority.coverage) == state["round"] - 1
+        assert store.get(run, "provider-result/" + operation) is None
+        assert (await review()) == result
+        child = next(k for k in state["observations"] if k.startswith("provider-cleanup/"))
+        store.checkpoint(run, child, {})
+        with pytest.raises(StateConflict):
+            await review()
+
+
+async def test_architecture_completion_replays_after_sealed_phase_records_review(product, monkeypatch):
+    from test_candidate_workspace import sealed
+
+    from auto_agents_2.candidate_workspace import CandidateSpec, source_identity_scope
+    from auto_agents_2.models import DocumentMetadata
+    from auto_agents_2.ordinary_coverage_recovery import verify_cached_design
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    spec = CandidateSpec.for_run(store, run=run, generation=1, allowed_paths=["docs/aa2/design.md"],
+                                 stage="design", purpose="architecture", operation="design")
+    candidates = engine.authoring.candidates
+    def write(work):
+        path = work / "docs/aa2/design.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("A fixture architecture")
+    ref = sealed(candidates, candidates.create(spec, source.base), write)
+    candidates.precheck(ref)
+    candidates.authorize_execution(ref)
+    data = candidates.record(ref)
+    document = DocumentMetadata(summary="Fixture architecture")
+    phase = {"spec": spec.model_dump(), "candidate": ref.model_dump(), "phase": "sealed", "request": {},
+             "metadata": document.model_dump()}
+    store.checkpoint(run, "candidate/design", phase)
+    operation = "design/review/" + ref.seal["hash"]
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="authority-completion")
+    with (launch.controller_lock(store.root),
+          source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"])):
+        result = await engine._independent_design_review(run, ref, document, {}, operation)
+        assert result.approved
+        saved = store.get(run, "invocation/" + operation)
+        pending = {**phase, "review": result.model_dump(), "review_artifact": saved["artifact"]}
+        store.checkpoint(run, "candidate/design", pending)
+        assert verify_cached_design(engine, run, ref, document, pending) is None
+        candidates.retain_gate(ref, "design_review", [saved["artifact"]], passed=True)
+        assert verify_cached_design(engine, run, ref, document, pending)
+
+
+async def test_preview_supplements_every_missing_mapping_under_its_existing_permit(product, monkeypatch):
+    from test_candidate_workspace import sealed
+    from test_recovery_contracts import plan
+
+    from auto_agents_2.preview_evidence import PreviewEvidence
+    from auto_agents_2.preview_review_completion import compare
+    from auto_agents_2.recovery import FailureRecord
+    from auto_agents_2.workspace import tree_hash
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    candidates = engine.authoring.candidates
+    spec = make_spec(source, implementation=True)
+    ref = sealed(candidates, candidates.create(spec, source.base), lambda _: None)
+    candidates.precheck(ref)
+    candidates.authorize_execution(ref)
+    work, task_key = Path(ref.source), "develop/task/T1"
+    draft = plan()
+    task = next(row for row in draft.tasks if row.id == "T1")
+    failure = FailureRecord.create(kind="checks", component="preview", origin_id=task.id, task_id=task.id,
+                                  step="preview", obligations=[], evidence_refs=[])
+    actions = [{"action": "click", "selector": "#" + x} for x in ("a", "b", "c")]
+    current = {"preview_hash": digest(actions), "preview": {"actions": actions}}
+    contracts = {"current": current, "chain": [current]}
+    binding = {"contracts_hash": digest(contracts), "approval": {"identity": "fixture"}}
+    permit_key = "recovery/permits/fixture-preview"
+    key = "recovery/preview-rechecks/" + digest(permit_key)
+    store.checkpoints(run, {task_key: {"workspace": str(work), "candidate": ref.model_dump()},
+        "plan": draft.model_dump(), "recovery/active": {"permit": permit_key, "failure": failure.model_dump()},
+        key: {"binding": binding, "phase": "comparing"}, permit_key: {"phase": "started",
+        "action": {"action": "preview_recheck", "task_ids": [task.id], "failure_id": failure.id},
+        "task_scopes": {task.id: task.allowed_paths}, "source_hash": tree_hash(work), "plan_hash": digest(draft.model_dump()),
+        "preview_binding": binding}})
+    service = PreviewEvidence(engine)
+    monkeypatch.setattr(service, "binding", lambda *_: binding)
+    monkeypatch.setattr(service, "contracts", lambda *_: contracts)
+    def authorize(rid, key, *, expected=None, db=None):
+        if key is None:
+            return None
+        assert key == permit_key and expected == {"preview_recheck"}
+        return store.checkpoint_get_db(db, rid, key)
+    monkeypatch.setattr(engine.recovery_policy, "validate_consumption", authorize)
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="authority-completion")
+    request = {"preview_contracts": contracts, "review_kind": "preview_contract", "task": task.model_dump(),
+               "feedback": failure.model_dump(), "project": {}}
+    with launch.controller_lock(store.root):
+        result = await compare(service, run, work, draft, task, failure, permit_key, key, request)
+        assert service.comparison_valid(result, contracts)
+        saved = store.get(run, "invocation/" + key + "/comparison")
+        progress = store.get(run, saved["completion"])
+        assert len(progress["mappings"]) == 3 and progress["round"] == 4
+
+
+async def test_protected_change_completion_records_gate_only_after_join(product, monkeypatch):
+    from test_candidate_workspace import sealed
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    candidates, spec = engine.authoring.candidates, make_spec(source, implementation=True)
+    def change(work):
+        (work / "tests").mkdir(exist_ok=True)
+        (work / "tests/test_change.py").write_text("def test_placeholder():\n    assert True\n")
+    ref = sealed(candidates, candidates.create(spec, source.base), change)
+    precheck = candidates.precheck(ref)
+    assert candidates.artifacts.json(precheck)["protected_paths"]
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="authority-completion")
+    with launch.controller_lock(store.root):
+        await engine.authoring.review_protection(ref, {"project": {}, "purpose": "preserve existing assertions"})
+    saved = store.get(run, "invocation/candidate-protection/" + ref.id + "/" + ref.seal["hash"])
+    assert saved["completion"] and saved["result"]["approved"]
+    assert candidates.record(ref)["status"] == "EXECUTION_AUTHORIZED"
+
+
+async def test_historical_allocation_supplements_proposal_and_independent_assessment(product, monkeypatch):
+    from test_candidate_intake import publish
+    from auto_agents_2 import clause_migration
+    from auto_agents_2.candidate_workspace import CandidateSpec
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="allocation-completion")
+    work = engine.workspaces.allocate(run, "integration", source.base)
+    context = {"raw_requirements": engine.artifacts.read(store.get(run, "capture")["artifact"]),
+               "submitted_answers": [], "project": engine.contexts.build(work)}
+    new_spec = CandidateSpec.for_run
+    def historical_spec(*args, **kwargs):
+        kwargs["contracts"].pop("acceptance_schedule", None)
+        return new_spec(*args, **kwargs)
+    with launch.controller_lock(store.root):
+        with monkeypatch.context() as legacy:
+            legacy.setattr(CandidateSpec, "for_run", historical_spec)
+            metadata = await engine._candidate_intake(run, work, context)
+        review = await engine._candidate_intake_review(run, metadata, context, 0)
+        publish(engine, run, metadata, review)
+        engine._handoff_intake(run, work, metadata)
+        spec = metadata.model_dump()
+        await clause_migration.ensure(engine, run, spec)
+        await clause_migration.ensure(engine, run, spec)
+        assert {r["requirement_id"] for r in clause_migration.schedule(store, run, spec)} == {"R1", "R2", "R3"}
+        for part in ("propose", "check"):
+            original = clause_migration.slot(spec) + "/" + part
+            assert store.get(run, original + "/completion")["round"] == 3
+            assert store.get(run, "invocation/" + original + "/completed-response")
+            assert store.get(run, "provider-result/" + original)["attempt"]
 
 
 @pytest.mark.parametrize("valid_authority", [True, False])

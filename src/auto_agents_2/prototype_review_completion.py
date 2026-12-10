@@ -1,35 +1,22 @@
 """Targeted, read-only completion of an ordinary sealed prototype review."""
 from collections import defaultdict
-from contextvars import ContextVar
 from dataclasses import replace
 
-from pydantic import Field
-
+from . import completion_dispatch
 from . import ordinary_coverage_recovery as ordinary
 from . import review_completion as completion
 from .faults import StateConflict
-from .errors import InvalidStructuredResponse
 from .models import Record
-from .prototype_review import (InvalidPrototypeReview, PrototypeCoverage, PrototypeFinding,
-                               PrototypeReview, VisualAssessment, validate_review)
+from .prototype_review import (DIMENSIONS, InvalidPrototypeReview, PrototypeCoverage, PrototypeFinding,
+                               VisualAssessment, validate_review, validate_visual_row)
 from .util import digest
-
-_CURRENT = ContextVar("prototype_review_completion", default=None)
-
-
-class Disposition(Record):
-    finding_hash: str
-    criterion_id: str
-    reason: str = Field(min_length=1)
-    evidence_refs: list[str] = Field(min_length=1)
-
 
 class PrototypePart(Record):
     basis_hash: str
     candidate_hash: str
     coverage: list[PrototypeCoverage]
     findings: list[PrototypeFinding]
-    dispositions: list[Disposition]
+    dispositions: list[completion.Disposition]
     visual_assessment: list[VisualAssessment]
     approved: bool
     summary: str
@@ -50,7 +37,8 @@ def applies(engine, stage, op, access, state):
 
 
 def original(source, db, get, rows):
-    data = get("workspace-candidate/" + source.access.candidate.id)
+    candidate_key = "workspace-candidate/" + source.access.candidate.id
+    data = rows[candidate_key] = get(candidate_key)
     attempt, authority = ordinary._prototype_parent(source, source.engine.agent, db, get, rows, data)
     count = source.state["authority_rejections"]
     _, work_hash = ordinary._failure(source, get, rejections=count)
@@ -144,41 +132,78 @@ def seed(request, responses):
     return items, issues, disputed
 
 
+def resolve_dispositions(replies, asked, findings, basis):
+    resolved = {}
+    hashes = [d.finding_hash for d in replies]
+    for disposition in replies:
+        key_hash = disposition.finding_hash
+        if key_hash not in asked or hashes.count(key_hash) != 1:
+            continue
+        refs = set(disposition.evidence_refs)
+        old_id = asked[key_hash]["criterion_id"]
+        targets = {old_id}
+        deferred = False
+        if old_id.startswith("requirement:"):
+            requirement = old_id.split(":", 2)[-1]
+            related = [c for c in basis["criteria"] if (c.get("clause") or {}).get("requirement_id") == requirement]
+            targets.update(c["id"] for c in related if not c.get("later"))
+            deferred = bool(related) and all(c.get("later") for c in related)
+        target = disposition.criterion_id
+        if (disposition.reason.strip() and refs <= basis["evidence_refs"].keys()
+                and (refs.intersection({"browser", "candidate"})
+                     or deferred and not disposition.criterion_id and "requirements" in refs)
+                and ("browser" not in refs or basis["browser_available"])
+                and (not target or target in targets and any(
+                    f["criterion_id"] == target and f["kind"] != "advisory" for f in findings))):
+            resolved[key_hash] = disposition.model_dump()
+    return resolved
+
+
+def visual_rows(rows, basis, pending, approved, findings):
+    criteria = {row["id"]: row for row in basis["criteria"]}
+    observed = defaultdict(list)
+    for row in rows:
+        observed[row.dimension].append(row)
+
+    def fail(code):
+        raise InvalidPrototypeReview(code, {})
+
+    verified = {}
+    for dimension in pending:
+        if len(observed[dimension]) != 1:
+            continue
+        row, = observed[dimension]
+        try:
+            validate_visual_row(row, basis, criteria, approved, findings, fail)
+        except InvalidPrototypeReview:
+            continue
+        verified[dimension] = row.model_dump()
+    return verified
+
+
 def _request(source, state):
     basis = source.request["prototype_review_basis"]
-    return {**source.request, "prototype_review_completion": {
-        "pending_criterion_ids": [c["id"] for c in basis["criteria"] if c["id"] not in state["items"]],
-        "retained_items": state["items"], "review_errors": state["errors"],
-        "prior_findings": {k: v for k, v in state["disputed"].items() if k not in state.get("dispositions", {})},
-        "instruction": "Return only pending coverage rows and their findings. Cite actual candidate/browser observations "
-        "for current criteria. Resolve each prior finding by its hash: identify the exact eligible criterion or explain "
-        "its withdrawal/deferral with evidence (empty criterion_id). Preserve later obligations. Return all four visual "
-        "assessments and the overall verdict consistent with retained and new items."}}
-
+    task = {"pending_criterion_ids": [c["id"] for c in basis["criteria"] if c["id"] not in state["items"]],
+            "retained_items": state["items"], "review_errors": state["errors"],
+            "prior_findings": {k: v for k, v in state["disputed"].items() if k not in state.get("dispositions", {})},
+            "instruction": "Return only pending coverage rows and their findings. Cite actual candidate/browser observations "
+            "for current criteria. Resolve each prior finding by its hash: identify the exact eligible criterion or explain "
+            "its withdrawal/deferral with evidence (empty criterion_id). Preserve later obligations. "}
+    if "visuals" in state:
+        task.update(pending_dimensions=[dim for dim in DIMENSIONS if dim not in state["visuals"]],
+                    retained_visuals=state["visuals"])
+        task["instruction"] += ("If every mapped acceptance clause is due later, the requirements reference can "
+                                "support an explicit deferral. Return the pending visual dimensions and the overall "
+                                "verdict consistent with retained and new items.")
+    else:
+        task["instruction"] += "Return all four visual assessments and the overall verdict consistent with retained and new items."
+    return {**source.request, "prototype_review_completion": task}
 
 def _child(key, state):
     return key + "/round/" + str(state["round"])
 
 
-def owner(router, db, get, rows, stage, context, schema, work, run, operation, access, data):
-    registration = _CURRENT.get()
-    if registration is None:
-        return None
-    source, key, state = registration
-    if (source.engine.agent is not router or (stage, work, run, operation, access, schema) !=
-            ("review", source.work, source.run, _child(key, state), source.access, PrototypePart)
-            or get(key) != state or state.get("stopped") or not router.config.load().automation.enabled
-            or context != _request(source, state)
-            or state["selection"] != router.config.resolve_ordinary("review")["fingerprint"]
-            or any(digest(get(k)) != v for k, v in state["observations"].items())):
-        raise StateConflict("Prototype supplement lost its exact read-only inputs")
-    _, authority = original(source, db, get, rows)
-    rows.update({key: state, **{k: get(k) for k in state["observations"]}})
-    return key, digest([operation, access.input_seal]), authority
-
-
 async def resume(engine, rid, operation, request, schema, work, access, rejection_key, rejection):
-    from .workspace import tree_hash
     store = engine.store
     source = ordinary._Source(engine, rid, operation, request, schema, work, access, rejection_key,
                               rejection, "completion", stage="review")
@@ -198,6 +223,7 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
                 raise StateConflict("Prototype review sources changed")
         return validations, {name: digest(value) for name, value in rows.items()}
 
+    authority = engine.authority.identity(rid)
     validations, parent_guards = evidence()
     state = store.get(rid, key)
     if state is None:
@@ -218,9 +244,23 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
                     raise StateConflict("Prototype response no longer reproduces its rejection")
                 responses.append(saved["response"])
         items, errors, disputed = seed(request, responses)
-        state = {**binding, "round": 1, "items": items, "errors": errors, "disputed": disputed,
+        visuals, conflicts = {}, set()
+        findings = [PrototypeFinding.model_validate(f) for item in items.values() for f in item["findings"]]
+        for body in responses:
+            if (body.get("basis_hash"), body.get("candidate_hash")) != (basis["hash"], basis["candidate_hash"]):
+                continue
+            rows = [VisualAssessment.model_validate(r) for r in (body.get("visual_assessment") or [])]
+            for dim, row in visual_rows(rows, basis, DIMENSIONS, body["approved"], findings).items():
+                old = visuals.get(dim)
+                if old and (old["judgment"], old["criterion_ids"]) != (row["judgment"], row["criterion_ids"]):
+                    conflicts.add(dim)
+                else:
+                    visuals.setdefault(dim, row)
+        state = {**binding, "round": 1, "items": items,
+                 "visuals": {dim: row for dim, row in visuals.items() if dim not in conflicts}, "errors": errors, "disputed": disputed,
                  "observations": {}, "no_progress": 0}
-        completion.save(store, rid, key, None, state, stage="prototype", total=len(ids), guards=parent_guards)
+        state["resolved_conflicts"] = sorted(state["visuals"])
+        completion.save(store, rid, key, None, state, stage="prototype", total=len(ids), guards=parent_guards, authority=authority)
 
     def prepare(current):
         engine.authoring.candidates.verify_seal(access.candidate, access.input_seal)
@@ -245,36 +285,10 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
     async def step(current):
         context = _request(source, current)
         child = _child(key, current)
-        claim = "infra/" + child + "/" + engine.config.load().active_provider
-        invocation = "invocation/" + child
-        part = None
-        token = _CURRENT.set((source, key, current))
-        try:
-            if not store.get(rid, claim) or store.get(rid, invocation):
-                try:
-                    part = await engine._invoke_once("review", context, PrototypePart, work, rid, child, True,
-                        workspace_access=access, interactive_retry=False)
-                except InvalidStructuredResponse:
-                    pass
-        finally:
-            _CURRENT.reset(token)
-        observations = dict(current["observations"])
-        if part is None:
-            rows = {}
-            with store.connect() as db:
-                db.execute("BEGIN")
-                ordinary._rejected_transport(replace(source, operation=child, request=context, schema=PrototypePart),
-                    engine.agent, db, lambda k: store.checkpoint_get_db(db, rid, k), rows,
-                    digest([child, access.input_seal]), tree_hash(work))
-            observations.update({k: digest(v) for k, v in rows.items()})
-        else:
-            receipt = store.get(rid, invocation)
-            managed = receipt.get("provider_receipt", {})
-            if (receipt.get("result") != part.model_dump() or managed.get("ordinary_transport", {}).get("logical_attempt")
-                    != digest([child, access.input_seal])):
-                raise StateConflict("Prototype supplement lost its managed completion")
-            for slot in (claim, invocation, "provider-result/" + child, "provider-cleanup/" + managed["attempt"]):
-                observations[slot] = digest(store.get(rid, slot))
+        round_ = completion_dispatch.Round(engine, rid, "review", child, access, context, PrototypePart,
+            key, current, parent_guards, authority, logical_attempt=digest([child, access.input_seal]))
+        part, seen = await completion_dispatch.run_round(round_)
+        observations = {**current["observations"], **seen}
         pending = context["prototype_review_completion"]["pending_criterion_ids"]
         if part and (part.basis_hash != basis["hash"] or part.candidate_hash != basis["candidate_hash"]
                      or any(f.criterion_id not in pending for f in part.findings)
@@ -287,33 +301,27 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
         findings = [f for cid in ids if cid in items for f in items[cid]["findings"]]
         if part:
             asked = context["prototype_review_completion"]["prior_findings"]
-            hashes = [d.finding_hash for d in part.dispositions]
-            for disposition in part.dispositions:
-                key_hash = disposition.finding_hash
-                if key_hash not in asked or hashes.count(key_hash) != 1:
-                    continue
-                refs = set(disposition.evidence_refs)
-                old_id = asked[key_hash]["criterion_id"]
-                targets = {old_id}
-                if old_id.startswith("requirement:"):
-                    requirement = old_id.split(":", 2)[-1]
-                    targets.update(c["id"] for c in basis["criteria"] if not c.get("later")
-                                   and (c.get("clause") or {}).get("requirement_id") == requirement)
-                target = disposition.criterion_id
-                if (disposition.reason.strip() and refs <= basis["evidence_refs"].keys()
-                        and refs.intersection({"browser", "candidate"})
-                        and ("browser" not in refs or basis["browser_available"])
-                        and (not target or target in targets and any(
-                            f["criterion_id"] == target and f["kind"] != "advisory" for f in findings))):
-                    dispositions[key_hash] = disposition.model_dump()
-        progress = completion.advance_progress(current, items, closed=dispositions)
-        updated = {**current, **progress, "round": current["round"] + 1,
-                   "items": items, "observations": observations, "dispositions": dispositions,
-                   "errors": {**current["errors"], **errors}}
+            dispositions.update(resolve_dispositions(part.dispositions, asked, findings, basis))
+        visuals = dict(current.get("visuals", {}))
+        if part:
+            pending_dims = context["prototype_review_completion"].get("pending_dimensions", DIMENSIONS)
+            if all(row.dimension in pending_dims for row in part.visual_assessment):
+                visuals.update(visual_rows(part.visual_assessment, basis, pending_dims, part.approved,
+                    [PrototypeFinding.model_validate(f) for f in findings]))
+            else:
+                part = None
         if part and set(items) == set(ids):
+            visuals = visual_rows([VisualAssessment.model_validate(v) for v in visuals.values()], basis, DIMENSIONS,
+                                  part.approved, [PrototypeFinding.model_validate(f) for f in findings])
+        progress = completion.advance_progress(current, items, closed=set(dispositions) | set(visuals))
+        updated = {**current, **progress, "round": current["round"] + 1,
+                   "items": items, "visuals": visuals, "observations": observations, "dispositions": dispositions,
+                   "errors": {**current["errors"], **errors}}
+        if part and set(items) == set(ids) and set(visuals) == set(DIMENSIONS):
             if dispositions.keys() == current["disputed"].keys():
                 full = {**part.model_dump(exclude={"dispositions"}), "findings": findings,
-                        "coverage": [items[cid]["coverage"] for cid in ids]}
+                        "coverage": [items[cid]["coverage"] for cid in ids],
+                        "visual_assessment": [visuals[dim] for dim in DIMENSIONS]}
                 try:
                     result = validate_review(full, basis, request["prototype_requirement_source"])
                 except InvalidPrototypeReview as exc:
@@ -327,7 +335,7 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
         return updated
 
     def checkpoint(previous, updated):
-        completion.save(store, rid, key, previous, updated, stage="prototype", total=len(ids), guards={**parent_guards, **updated["observations"]})
+        completion.save(store, rid, key, previous, updated, stage="prototype", total=len(ids), guards={**parent_guards, **updated["observations"]}, authority=authority)
 
     return await completion.drive(state, prepare=prepare, step=step, publish=publish, checkpoint=checkpoint,
                                   stopped=lambda s: completion.ReviewCompletionStopped(s["stopped"]))

@@ -121,7 +121,7 @@ async def test_implementation_receives_required_approved_actions(product, monkey
         assert not sentinel.exists()
 
 
-@pytest.mark.parametrize("damage", [None, "missing", "corrupt"])
+@pytest.mark.parametrize("damage", [None, "missing", "corrupt", "completion"])
 async def test_review_receives_required_approved_actions(product, monkeypatch, damage):
     engine, source, alias, kind, _ = product
     store, run = engine.store, source.run
@@ -153,6 +153,13 @@ async def test_review_receives_required_approved_actions(product, monkeypatch, d
              "verification_observation":{"checks_hash":digest(checks),"source_hash":checked}}
         context,schema=engine._prepare_invocation_context("review",raw,ReviewResult,work,run,op,access)
         response=authority_review(context).model_dump_json()
+    if damage == "completion":
+        fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="authority-completion")
+        with launch.controller_lock(store.root), scope():
+            result = await engine._invoke("review", raw, ReviewResult, work, run, op, fresh=True, workspace_access=access)
+            assert result.approved and store.get(run, "invocation/" + op)["completion"]
+            assert candidates.record(ref) == data
+        return
     fixture_runtime(engine,alias,kind,monkeypatch,response=response,case="success")
     _, sentinel = material_reader(engine, receipt)
     async def invoke():

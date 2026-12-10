@@ -211,11 +211,12 @@ class WorkflowAuthority:
         return context, review_schema(schema, revision is not None)
 
     def validate(self, rid, result, context):
+        from .authority_completion import Contribution
         from .plan_review_completion import PlanReviewPart
         from .research_review_completion import ResearchReviewPart
 
         basis = context.get("controller_review_basis")
-        assessment = None if isinstance(result, (PlanReviewPart, ResearchReviewPart)) else validate_review(result, basis)
+        assessment = None if isinstance(result, (PlanReviewPart, ResearchReviewPart, Contribution)) else validate_review(result, basis)
         if assessment and "citation_documents" in basis:
             from .research_dates import validate_citations
             def fail(code):
@@ -239,12 +240,13 @@ class WorkflowAuthority:
         return assessment
 
     def record(self, rid, result, context, operation):
+        from .authority_completion import Contribution
         from .plan_review_completion import PlanReviewPart
         from .research_review_completion import ResearchReviewPart
 
         from .prototype_review_completion import PrototypePart
 
-        if isinstance(result, (PlanReviewPart, ResearchReviewPart, PrototypePart)):
+        if isinstance(result, (PlanReviewPart, ResearchReviewPart, PrototypePart, Contribution)):
             return None
         basis = context.get("controller_review_basis")
         if not basis:

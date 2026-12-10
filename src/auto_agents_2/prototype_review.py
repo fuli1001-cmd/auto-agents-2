@@ -258,24 +258,28 @@ def validate_review(value, basis, source, *, criterion_id=None):
     if assessments is None or len(assessments) != len(DIMENSIONS) or {r.dimension for r in assessments} != set(DIMENSIONS):
         fail("incomplete_visual_assessment")
     for row in assessments:
-        if len(row.image_refs) != len(set(row.image_refs)) or not set(row.image_refs) <= set(basis["visual_evidence"]):
-            fail("unknown_visual_observation")
-        if len(row.criterion_ids) != len(set(row.criterion_ids)) or not set(row.criterion_ids) <= set(criteria):
-            fail("unknown_visual_criterion")
-        if row.judgment == "not_observable":
-            if row.image_refs:
-                fail("unobserved_visual_claim_has_images")
-            if basis["visual_evidence"] and review.approved:
-                fail("available_images_require_visual_assessment")
-        elif not row.image_refs:
-            fail("visual_judgment_requires_images")
-        if row.judgment == "requirement_defect":
-            if not row.criterion_ids or any(criteria[c]["origin"] == "controller_stage" for c in row.criterion_ids):
-                fail("aesthetic_preference_is_not_requirement")
-            defect_ids = {f.criterion_id for f in review.findings if f.kind == "defect"}
-            if not set(row.criterion_ids) <= defect_ids:
-                fail("visual_defect_requires_grounded_finding")
+        validate_visual_row(row, basis, criteria, review.approved, review.findings, fail)
     return review
+
+
+def validate_visual_row(row, basis, criteria, approved, findings, fail):
+    if len(row.image_refs) != len(set(row.image_refs)) or not set(row.image_refs) <= set(basis["visual_evidence"]):
+        fail("unknown_visual_observation")
+    if len(row.criterion_ids) != len(set(row.criterion_ids)) or not set(row.criterion_ids) <= set(criteria):
+        fail("unknown_visual_criterion")
+    if row.judgment == "not_observable":
+        if row.image_refs:
+            fail("unobserved_visual_claim_has_images")
+        if basis["visual_evidence"] and approved:
+            fail("available_images_require_visual_assessment")
+    elif not row.image_refs:
+        fail("visual_judgment_requires_images")
+    if row.judgment == "requirement_defect":
+        if not row.criterion_ids or any(criteria[c]["origin"] == "controller_stage" for c in row.criterion_ids):
+            fail("aesthetic_preference_is_not_requirement")
+        defect_ids = {f.criterion_id for f in findings if f.kind == "defect"}
+        if not set(row.criterion_ids) <= defect_ids:
+            fail("visual_defect_requires_grounded_finding")
 
 
 def validate_provider_review(value, context, *, store, artifacts, run):

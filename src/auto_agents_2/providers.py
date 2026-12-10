@@ -331,6 +331,9 @@ class ProviderRouter:
         if failed_read is not None:
             return await self._invoke_failed_readonly(stage, context, schema, workspace, run_id, operation, access, failed_read)
         if access is not None and access.mode == "read_only" and access.purpose == "metadata_correction":
+            from .completion_dispatch import registered
+            if registered(self, run_id, operation):
+                return await self._invoke_candidates(stage, context, schema, workspace, run_id, operation, fresh)
             return await self._correct_metadata(stage, context, schema, workspace, run_id, operation, access)
         if access is not None and access.mode == "candidate_write":
             token = _workspace_access.set((operation, access))
@@ -1089,6 +1092,12 @@ class ProviderRouter:
                         reader.cancel()
                     await asyncio.gather(*readers, return_exceptions=True)
                 failure_phase = "terminal_validation"
+                if shared.role == "read_only" and any(semantic_context.get(name) for name in (
+                        "authority_completion", "allocation_completion", "workspace_metadata_correction",
+                        "prototype_review_completion", "research_review_completion", "plan_review_completion")):
+                    if (failure_facts.tool_error_count or failure_facts.error_count or not failure_facts.projection_complete
+                            or "result.denied_actions" in failure_facts.sources):
+                        raise ProviderError("补审调用包含工具拒绝或未核实的错误，已保留原操作。")
                 if (access or read_access) and ("result.denied_actions" in failure_facts.sources or not failure_facts.projection_complete):
                     raise ProviderError("Candidate native refusal or incomplete failure observation; preserve the operation")
                 if process.returncode != 0 or decoder.error or not decoder.finished:
@@ -1160,8 +1169,14 @@ class ProviderRouter:
                         if not isinstance(result, PrototypePart):
                             validate_provider_review(result, semantic_context, store=self.store,
                                                      artifacts=artifact_store, run=run_id)
-                    elif shared.role == "read_only" and shared.purpose not in {"visual_comparison", "diagnosis"}:
+                    elif shared.role == "read_only" and shared.purpose not in {"visual_comparison", "diagnosis", "metadata_correction"}:
                         self._validate_ordinary_review(run_id, operation, result, semantic_context, artifact_store)
+                        if shared.purpose == "preview_review":
+                            from .preview_evidence import PreviewComparison, PreviewEvidence
+                            from .review_authority import InvalidAuthorityReview
+                            if (isinstance(result, PreviewComparison) and result.review.approved
+                                    and not PreviewEvidence.comparison_valid(result, semantic_context["preview_contracts"])):
+                                raise InvalidAuthorityReview("incomplete_preview_mapping", result.model_dump())
                     verify_review_materials()
                     coverage_rereview.verify_prepared(self.store, run_id, operation, aid, workspace, material)
                     research_rereview.verify_materials(self.store, run_id, operation, aid, material)
@@ -1213,7 +1228,14 @@ class ProviderRouter:
                         operation=operation, provider=eff["provider"], input_identity=input_identity,
                         process=process, decoder=decoder, phase=failure_phase, error=failure_errno)
                     ref = artifact_store.put(record, "provider_failure")
-                    self.store.checkpoints(run_id, {f"provider-failure/{aid}": ref},
+                    retained = {f"provider-failure/{aid}": ref}
+                    if shared_launch is not None and isinstance(failure_error, InvalidStructuredResponse):
+                        from .authority_completion import supports
+                        if supports(shared, semantic_context):
+                            retained["review-completion/rejections/" + aid] = artifact_store.put({
+                                "ticket": shared.public_record(), "failure": ref,
+                                "response": getattr(failure_error, "response", None)}, "rejected_ordinary_review")
+                    self.store.checkpoints(run_id, retained,
                         event=("agent.failure", {"attempt": aid, "stage": stage,
                                                 "operation": operation, "artifact": ref}))
                     failure_ref = ref

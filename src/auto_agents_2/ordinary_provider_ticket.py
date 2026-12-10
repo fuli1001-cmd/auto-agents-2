@@ -68,6 +68,12 @@ class OrdinaryTicket:
     review_sources: tuple[tuple[str, str], ...]
     issuance: tuple[int, str, str] | None = None
 
+    def public_record(self):
+        value = asdict(self)
+        if self.issuance is None:
+            value.pop("issuance")
+        return {**value, "state": str(self.state), "workspace": str(self.workspace)}
+
     def owns(self, get):
         """Check checkpoint rows inside the caller's transaction, not a cached flag."""
         return all(digest(get(key)) == fingerprint for key, fingerprint in self.guards)
@@ -725,7 +731,8 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
     request_hash = digest([context, wire_schema])
     candidate_key = candidates._key(ref.id)
     rows = {candidate_key: data, "skills/policy": policy_ref}
-    task_action = (stage, access.purpose) in _TASK_ACTIONS
+    from .completion_dispatch import registered as supplement_registered
+    task_action = (stage, access.purpose) in _TASK_ACTIONS and not supplement_registered(router, run, operation)
     task_repair = (data["spec"]["stage"], data["spec"]["purpose"]) == ("implement", "task_repair")
     if task_action:
         owner = ordinary_owner(router, stage, context, schema, workspace, run, operation, fresh, access,
@@ -757,21 +764,22 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             _bind_research_recovery(get, rows, None if access.purpose == "protection_review" else context)
         from .ordinary_coverage_recovery import owner as coverage_recovery_owner
         from .clause_migration import ticket as allocation_ticket
-        recovery = allocation_ticket(store, db, get, rows, stage, context, schema, run, operation, access, data,
-                                     provider=selected["provider"])
+        from .completion_dispatch import owner as contribution_owner
+        recovery = contribution_owner(router, db, get, rows, stage, context, schema, workspace, run, operation, access)
+        if recovery is None:
+            recovery = allocation_ticket(store, db, get, rows, stage, context, schema, run, operation, access, data,
+                                         provider=selected["provider"])
         if recovery is None:
             from .repair_history import ticket as repair_ticket
             recovery = repair_ticket(store, db, get, rows, stage, context, schema, run, operation, access, data)
+        if recovery is None and (stage, access.purpose) == ("review", "preview_review"):
+            from .preview_review_completion import owner as preview_owner
+            recovery = preview_owner(router, db, get, rows, stage, context, schema, workspace, run, operation, access, data)
         scoped_read = recovery is not None
         if recovery is None:
             recovery = coverage_recovery_owner(router, db, get, rows, stage, context, schema, workspace, run,
                                            operation, access, data, _phase_owner)
             scoped_read = recovery is not None and spec["stage"] == "prototype"
-        if recovery is None:
-            from .prototype_review_completion import owner as prototype_completion_owner
-            recovery = prototype_completion_owner(router, db, get, rows, stage, context, schema, workspace, run,
-                                                  operation, access, data)
-            scoped_read = scoped_read or recovery is not None
         if recovery is None:
             from .plan_review_completion import owner as plan_completion_owner
 

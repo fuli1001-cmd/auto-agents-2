@@ -369,6 +369,10 @@ class PromptCompiler:
                 "Use verdict=null if a complete overall assessment is premature. When only the verdict remains, "
                 "return criteria=[]. A retained blocking finding prevents approval."
             )
+        if context.get("authority_completion"):
+            task += (" The response is a contribution to an existing review. Return only pending coverage and "
+                     "mapped findings identified in authority_completion. Include overall obligations, choices, "
+                     "and stage-specific fields for the combined review including the retained rows.")
         if context.get("research_review_completion"):
             task += (
                 "\nFor this research completion request, the coverage and finding rows cover only the pending IDs "

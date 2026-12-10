@@ -196,8 +196,12 @@ class ProgressDisplay:
         if kind == "agent.started":
             self.start(key, agent_label(data), when)
         elif kind == "review.completion":
-            stage = {"prototype": "原型", "research": "研究", "plan": "规划"}.get(data["stage"], "独立审查")
-            self.message(f"{stage}补审核验 {data['verified']}/{data['total']} 项，本轮新增 {data['added']} 项。"
+            stage = {"prototype": "原型", "research": "研究", "plan": "规划", "metadata": "候选元数据",
+                     "coverage_review": "需求覆盖", "allocation": "验收安排", "design": "架构", "test_changes": "受保护修改",
+                     "implementation": "实现", "plan_patch": "计划修订", "verify": "最终审查",
+                     "preview_contract": "预览比较"}.get(data["stage"], "独立审查")
+            action = "沿用" if data["round"] == 0 else "本轮新增"
+            self.message(f"{stage}补审核验 {data['verified']}/{data['total']} 项，{action} {data['added']} 项。"
                          + (data["stopped"] or ""))
         elif kind == "provider.changed":
             self.message(f"当前 provider：{data['to']}")

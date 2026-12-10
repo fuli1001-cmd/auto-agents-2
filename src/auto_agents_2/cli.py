@@ -23,7 +23,7 @@ from .interaction import choice_spec, prompt_answer
 from .models import PreviewSpec, ReviewResult
 from .providers import ProviderRouter
 from .requirements import validate_requirements_text
-from .research_review_completion import ReviewCompletionStopped
+from .review_completion import ReviewCompletionStopped
 from .resources import ResourceManager
 from .sandbox import SandboxRunner
 from .state_connection import check_project_format, migration_gate

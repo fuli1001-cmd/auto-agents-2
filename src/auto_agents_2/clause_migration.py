@@ -30,9 +30,24 @@ def slot(specification):
     return "acceptance/legacy/" + digest([VERSION, specification])
 
 
-def response_operation(get, original):
+def issued_operation(get, original):
     correction = get(original + "/correction") or {}
     return original + "/correct-response" if correction else original
+
+
+def response_operation(get, original):
+    logical = original + "/completed-response"
+    receipt = get("invocation/" + logical)
+    if receipt is None:
+        return issued_operation(get, original)
+    key = original + "/completion"
+    state = get(key) or {}
+    if (not isinstance(receipt, dict) or receipt.get("completion") != key or not state.get("observations")
+            or state.get("result") != receipt.get("artifact")
+            or receipt.get("artifact") != ArtifactStore.reference(receipt.get("result"), "coverage_review")
+            or any(digest(get(name)) != v for name, v in state["observations"].items())):
+        raise StateConflict("历史验收安排补审的回执发生变化。")
+    return logical
 
 
 def response_failure(store, run, get, original, provider, owner, *, legacy_fault=None):
@@ -114,7 +129,7 @@ def require_available_correction(engine, rid, original, owner, request):
     store = engine.store
     def get(k):
         return store.get(rid, k)
-    operation = response_operation(get, original)
+    operation = issued_operation(get, original)
     if operation != original:
         correction = get(original + "/correction")
         if correction["provider"] != engine.config.load().active_provider:
@@ -225,17 +240,41 @@ async def ensure(engine, rid, specification, *, first_stage="prototype"):
             async def invoke(operation):
                 return await engine._invoke("coverage_review", request, schema, Path(ref.source), rid, operation,
                                             fresh=True, interactive_retry=False, workspace_access=access)
-            operation = require_available_correction(engine, rid, original, owner, request)
-            try:
-                result = await invoke(operation)
-            except InvalidStructuredResponse:
-                if operation != original:
-                    raise
-                reserve_response_correction(engine, rid, original, owner)
-                operation = require_available_correction(engine, rid, original, owner, request)
-                if operation == original:
-                    raise
-                result = await invoke(operation)
+            from . import allocation_completion
+            from .providers import ProviderRouter
+
+            def physical():
+                return issued_operation(lambda name: store.get(rid, name), original)
+
+            async def supplement(response=None):
+                corrected = store.get(rid, original + "/correction")
+                if corrected:
+                    request["response_correction"] = corrected["failure"]["hash"]
+                return await allocation_completion.resume(engine, rid, original, physical(), request, schema,
+                                                          ref, access, owner, response)
+
+            if store.get(rid, original + "/completion"):
+                result, operation = await supplement()
+            else:
+                try:
+                    operation = require_available_correction(engine, rid, original, owner, request)
+                    try:
+                        result = await invoke(operation)
+                    except InvalidStructuredResponse:
+                        if operation != original:
+                            raise
+                        reserve_response_correction(engine, rid, original, owner)
+                        operation = require_available_correction(engine, rid, original, owner, request)
+                        if operation == original:
+                            raise
+                        result = await invoke(operation)
+                except InvalidStructuredResponse:
+                    if physical() == original or not isinstance(engine.agent, ProviderRouter):
+                        raise
+                    result, operation = await supplement()
+                else:
+                    if isinstance(engine.agent, ProviderRouter) and allocation_completion.needs(result, request):
+                        result, operation = await supplement(result)
         operations[part] = operation
         if engine.authority.identity(rid) != owner["authority_sources"]:
             raise StateConflict("Requirements changed during independent acceptance allocation")
@@ -281,7 +320,7 @@ def ticket(store, db, get, rows, stage, context, schema, run, operation, access,
     accepted = get("authority/accepted/clarify") or {}
     answers = store._submitted_answers(db, run)
     identity = source_identity(lambda k: answers if k == "authority/submitted-answers" else get(k))
-    if (operation != response_operation(get, original) or (stage, access.purpose, access.mode) != ("coverage_review", "coverage_review", "read_only")
+    if (operation != issued_operation(get, original) or (stage, access.purpose, access.mode) != ("coverage_review", "coverage_review", "read_only")
             or owner.get("version") != VERSION or owner.get("authority_sources") != identity
             or owner.get("specification") != digest(spec) or owner.get("candidate") != access.candidate.model_dump()
             or owner.get("capture") != digest(get("capture")) or owner.get("answers") != digest(answers)

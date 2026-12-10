@@ -298,6 +298,12 @@ class EngineAuthorAgent:
             candidates.verify_seal(ref, ref.seal)
             context, prepared_schema = engine._prepare_invocation_context(
                 "review", request, schema, Path(ref.source), ref.run, operation, access)
+            if saved.get("completion"):
+                from .authority_completion import replay
+                from .delivery_review_correction import state_key
+                key = state_key(engine, ref.run, "review", operation, context, prepared_schema, Path(ref.source), access)
+                replay(engine, ref.run, "review", operation, context, prepared_schema, Path(ref.source), access,
+                       key, engine.store.get(ref.run, key))
             source = tree_hash(Path(ref.source))
             config = engine.config.load()
             execution = None

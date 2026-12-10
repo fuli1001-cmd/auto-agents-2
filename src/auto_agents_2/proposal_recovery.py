@@ -1,7 +1,7 @@
 """Resume schema-invalid proposals through the shared action policy, without recursive decisions."""
 from __future__ import annotations
 
-from .errors import ControllerContractError, InvalidStructuredResponse, RecoveryPathExhausted
+from .errors import InvalidStructuredResponse, RecoveryPathExhausted
 from .faults import StateConflict
 from .recovery import FailureRecord, RecoveryDecision
 from .util import digest
@@ -42,12 +42,16 @@ class ProposalRecovery:
         if state.get("version") != 1 or state["identity"] != identity:
             raise StateConflict("Candidate metadata correction inputs changed; retain the original operation")
         if state["phase"] == "completed":
+            if state.get("completion"):
+                from .metadata_completion import replay
+                return replay(engine, spec, schema, state)
             return schema.model_validate(engine.artifacts.json(state["result"]))
         failure = FailureRecord.model_validate(state["active"]["failure"])
         if state["phase"] == "exhausted":
             raise RecoveryNeeded(failure)
         if isinstance(engine.agent, ProviderRouter):
-            raise ControllerContractError("metadata_correction_registration")
+            from .metadata_completion import resume
+            return await resume(engine, spec, context, schema, ref, invalid, key, state)
         if not state.get("permit"):
             suggested = RecoveryDecision(failure_id=failure.id, action="recheck", budget_owner=owner,
                 evidence_refs=["failure.evidence.response_contract"], reason="Correct metadata once without reopening the author writer")
@@ -87,7 +91,7 @@ class ProposalRecovery:
 
     async def invoke(self, stage, context, schema, work, rid, operation, fresh, *,
                      workspace_access=None, interactive_retry=True):
-        from . import coverage_rereview
+        from . import authority_completion, coverage_rereview
         from . import ordinary_coverage_recovery as coverage
         from . import plan_review_completion, prototype_review_completion
         from .delivery_review_correction import (
@@ -129,6 +133,9 @@ class ProposalRecovery:
             if tree_hash(work) != source:
                 raise StateConflict("Proposal recovery inputs changed; preserve the original request and user edits")
             if state.get("phase") == "completed":
+                if state.get("completion"):
+                    return authority_completion.replay(engine, rid, stage, operation, context, schema, work,
+                                                        workspace_access, key, state)
                 if design_correction:
                     return coverage.replay_design(engine, rid, operation, context, schema, work, workspace_access,
                                                   key, state)
@@ -140,6 +147,10 @@ class ProposalRecovery:
                                                  workspace_access, key, state)
                 return engine._validate_stage_response(schema.model_validate(engine.artifacts.json(state["result"])), stage, context, rid)
             if state.get("phase") == "rejected":
+                supplement = authority_completion.marker(engine, rid, stage, operation, context, workspace_access, state, key)
+                if supplement is not None:
+                    return await authority_completion.resume(engine, rid, stage, operation, context, schema, work,
+                                                             workspace_access, supplement, key, state)
                 if not state.get("permit") and coverage.research_review(engine, stage, operation, workspace_access, state):
                     return await research_review_completion.resume(
                         engine, rid, operation, context, schema, work, workspace_access, key, state)

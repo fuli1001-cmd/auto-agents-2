@@ -3,7 +3,7 @@ import os
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
@@ -111,15 +111,11 @@ class OrdinaryManagedLaunch:
 
     def reservation(self, record):
         ticket = self.ticket
-        value = asdict(ticket)
-        issuance = value.pop("issuance")
-        if issuance is not None:
-            value["issuance"] = issuance
-        value.update(state=str(ticket.state), workspace=str(ticket.workspace))
+        issuance = ticket.issuance
         return {"version": 1, "kind": "ordinary_shared_provider", "status": "reserved", "pending": True,
                  "run": ticket.run, "stage": ticket.stage, "operation": ticket.operation,
                  "provider": ticket.provider, "role": ticket.role, "attempt": self.transport_attempt,
-                 "logical_attempt": ticket.logical_attempt, "owner": digest(value),
+                 "logical_attempt": ticket.logical_attempt, "owner": digest(ticket.public_record()),
                  "process_record": str(record), "command_hash": digest(list(self.command)),
                  "controller": dict(self.controller),
                  **({"issuance": {"revision": issuance[0], "selection": ticket.selection,

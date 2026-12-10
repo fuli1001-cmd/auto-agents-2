@@ -1,7 +1,17 @@
 """Durable scheduling shared by read-only review completion protocols."""
+from pydantic import Field
+
+from .models import Record
 from .errors import AA2Error
 from .faults import StateConflict
 from .util import digest
+
+
+class Disposition(Record):
+    finding_hash: str
+    criterion_id: str
+    reason: str = Field(min_length=1)
+    evidence_refs: list[str] = Field(min_length=1)
 
 
 class ReviewCompletionStopped(AA2Error):
@@ -28,13 +38,26 @@ def stalled(state):
     return state["no_progress"] >= 2
 
 
-def save(store, run, key, previous, state, *, stage, total, guards=None):
-    summary = {"stage": stage, "round": state["round"], "verified": len(state["items"]), "total": total,
+def require_sources(store, db, run, expected):
+    if expected is None:
+        return
+    from .review_authority import source_identity
+    current = source_identity(lambda name: store._submitted_answers(db, run) if name == "authority/submitted-answers"
+                              else store.checkpoint_get_db(db, run, name))
+    if current != expected:
+        raise StateConflict("补审依据或用户回答在保存前发生变化。")
+
+
+def save(store, run, key, previous, state, *, stage, total, guards=None, authority=None):
+    summary = {"stage": stage, "round": previous["round"] if previous else 0, "verified": len(state["items"]), "total": total,
                "added": len(set(state["items"]) - set((previous or {}).get("items", {}))),
                "no_progress": state["no_progress"], "stopped": state.get("message") or state.get("stopped"),
                "complete": bool(state.get("result")), "operation": key}
+    if "disputed" in state:
+        summary["pending_findings"] = len(state["disputed"].keys() - state.get("dispositions", {}).keys())
 
     def guard(db, _):
+        require_sources(store, db, run, authority)
         def get(name):
             return store.checkpoint_get_db(db, run, name)
         if (get(key) != previous or get("control/cancel")
@@ -57,3 +80,37 @@ async def drive(state, *, prepare, step, publish, checkpoint, stopped):
         updated = await step(state)
         checkpoint(state, updated)
         state = updated
+
+
+class Session:
+    """Persist and resume progress against one candidate, authority basis and set of receipts."""
+
+    def __init__(self, engine, run, key, access, binding, guards, authority, stage, total):
+        self.engine, self.store = engine, engine.store
+        self.run, self.key, self.access = run, key, access
+        self.binding, self.guards, self.authority = binding, guards, authority
+        self.stage, self.total = stage, total
+
+    def prepare(self, state):
+        self.engine.authoring.candidates.verify_seal(self.access.candidate, self.access.input_seal)
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            def get(name):
+                return self.store.checkpoint_get_db(db, self.run, name)
+            require_sources(self.store, db, self.run, self.authority)
+            guards = {**self.guards, **state["observations"]}
+            if (get(self.key) != state or get("control/cancel")
+                    or any(state.get(k) != v for k, v in self.binding.items())
+                    or any(digest(get(name)) != v for name, v in guards.items())):
+                raise StateConflict("补审绑定的候选、验收依据或调用记录发生变化。")
+        if not state.get("result") and not self.engine.config.load().automation.enabled:
+            raise ReviewCompletionStopped("进度已保存，当前已关闭自动补审。")
+        return state
+
+    def save(self, previous, updated):
+        save(self.store, self.run, self.key, previous, updated, stage=self.stage, total=self.total,
+             guards={**self.guards, **updated["observations"]}, authority=self.authority)
+
+    async def run_to_completion(self, state, step, publish):
+        return await drive(state, prepare=self.prepare, step=step, checkpoint=self.save, publish=publish,
+                           stopped=lambda current: ReviewCompletionStopped(current["stopped"]))

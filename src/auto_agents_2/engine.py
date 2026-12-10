@@ -72,7 +72,7 @@ from .faults import (
 )
 from .interaction import choice_spec, is_prototype_approval, question_text
 from .issues import IssueLedger
-from .research_review_completion import ReviewCompletionStopped
+from .review_completion import ReviewCompletionStopped
 from .models import (
     CheckResult,
     DocumentResult,
@@ -4423,7 +4423,7 @@ class WorkflowEngine:
                     child = operation + "/response-retry/1"
                     if invocation.get("recovered_from") == child:
                         pending["review_correction"] = child
-                    elif not review.approved and not pending.get("scope_reassessment"):
+                    elif not review.approved and not invocation.get("completion") and not pending.get("scope_reassessment"):
                         proof = capture_design_rejection(self, rid, integration, ref, pending)
                         if proof is not None:
                             pending["native_rejection"] = proof

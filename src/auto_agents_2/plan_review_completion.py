@@ -364,7 +364,7 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
     state = store.get(rid, key)
     def checkpoint(previous, updated):
         completion.save(store, rid, key, previous, updated, stage="plan", total=len(basis["criteria"]),
-                        guards=updated["observations"])
+                        guards=updated["observations"], authority=basis["source_identity"])
 
     if state is None:
         state = {**binding, "round": 1, "items": {}, "observations": {}, "no_progress": 0}

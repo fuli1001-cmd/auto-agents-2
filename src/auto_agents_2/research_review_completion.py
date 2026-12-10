@@ -215,7 +215,8 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
     source = _Source(engine, run, operation, request, schema, work, access, rejection_key,
                      rejection, "retry", stage="review")
     def checkpoint(previous, updated):
-        completion.save(store, run, key, previous, updated, stage="research", total=len(all_ids))
+        completion.save(store, run, key, previous, updated, stage="research", total=len(all_ids),
+                        authority=basis["source_identity"])
 
     state = store.get(run, key)
     if state is None:

@@ -379,3 +379,16 @@ def test_incomplete_rehashed_basis_is_not_registered_as_controller_protocol():
     assert not context_basis_current(body, context)
     catalog = controller_context_catalog(context)
     assert not any(entry.path.startswith("prototype_review_basis") for entry in catalog.entries.values())
+
+
+def test_deferral_without_candidate_evidence_requires_only_later_mapped_clauses():
+    from auto_agents_2.prototype_review_completion import resolve_dispositions
+    from auto_agents_2.review_completion import Disposition
+
+    basis = {"evidence_refs": {"candidate": {}, "browser": {}, "requirements": {}}, "browser_available": True,
+             "criteria": [{"id": "clause:now", "later": False, "clause": {"requirement_id": "FR-01"}},
+                          {"id": "clause:later", "later": True, "clause": {"requirement_id": "FR-03"}}]}
+    earlier = {"first": {"criterion_id": "requirement:0:FR-01"}, "second": {"criterion_id": "requirement:2:FR-03"}}
+    replies = [Disposition(finding_hash=key, criterion_id="", reason="This operation is due at formal verification",
+                           evidence_refs=["requirements"]) for key in earlier]
+    assert resolve_dispositions(replies, earlier, [], basis) == {"second": replies[1].model_dump()}

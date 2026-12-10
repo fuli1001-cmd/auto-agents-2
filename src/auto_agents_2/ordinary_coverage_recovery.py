@@ -523,6 +523,20 @@ def verify_cached_design(engine, run, ref, document, pending, *, corrected_proof
             return store.checkpoint_get_db(connection, run, name)
 
         invocation = get("invocation/" + operation)
+        if invocation and invocation.get("completion"):
+            from .authority_completion import replay
+            key = state_key(engine, run, "review", operation, request, schema, work, access)
+            data = candidates.record(ref)
+            if get("candidate/design") != pending or get(candidates._key(ref.id)) != data:
+                raise StateConflict("Cached architecture review source changed")
+            gate = _retained_design_gate(engine.artifacts, ref, pending["review_artifact"], data)
+            original_data, original_pending = _legacy_cached_owner_rows(pending, data, gate)
+            result = replay(engine, run, "review", operation, request, schema, work, access, key, get(key),
+                            before={candidates._key(ref.id): original_data, "candidate/design": original_pending},
+                            db=connection)
+            if result.model_dump() != pending["review"] or invocation["artifact"] != pending["review_artifact"]:
+                raise StateConflict("Cached architecture verdict differs from its completed review")
+            return gate
         rejected_parent = any(isinstance(claim, dict) and claim.get("kind") == "ordinary_shared_provider"
                               and claim.get("status") == "reserved"
                               for claim in _claims(store, connection, run, operation).values())
@@ -700,6 +714,8 @@ def reconcile_design_rejection(engine, run, phase):
             ReviewResult, work, run, operation, access)
         key = state_key(engine, run, "review", operation, request, schema, work, access)
         state = store.get(run, key) or {}
+        if state.get("completion"):
+            return None  # The joined review has its own typed publication and replay.
         if not negative:
             if state.get("phase") == "completed":
                 verdict = engine.artifacts.json(state["result"]).get("approved")

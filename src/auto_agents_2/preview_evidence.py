@@ -230,7 +230,8 @@ class PreviewEvidence:
             saved = {k: v for k, v in saved.items() if k != "comparison"}
             store.checkpoint(rid, key, saved)
         if "comparison" not in saved:
-            comparison = await engine._invoke("review", {"review_kind": "preview_contract",
+            from .preview_review_completion import compare
+            comparison = await compare(self, rid, work, plan, task, failure, permit_key, key, {"review_kind": "preview_contract",
                 "preview_contracts": contracts, "task": task.model_dump(),
                 "feedback": failure.model_dump(), "project": engine.contexts.build(work),
                 "instruction": "Independently compare every complete historical contract in chain against current. "
@@ -240,8 +241,7 @@ class PreviewEvidence:
                     "single-entry chain), with its source_preview_hash, zero-based previous_index and current_indexes. "
                     "Cover setup, assertions and cleanup; explain changes and preserve obligations across all versions. "
                     "Check commands, routes, viewport coverage and isolation against the task. Approve only "
-                    "when all original obligations are preserved; an execution or delivery is not yet approved."},
-                PreviewComparison, work, rid, key + "/comparison", fresh=True)
+                    "when all original obligations are preserved; an execution or delivery is not yet approved."})
             require_binding()
             saved["comparison"] = comparison.model_dump()
             store.checkpoint(rid, key, saved)
