@@ -1,4 +1,5 @@
 """Reassess the last sealed, rejected prototype at an unused stage-return boundary."""
+import re
 from pathlib import Path
 
 from .acceptance_clauses import VERSION
@@ -83,6 +84,36 @@ def restore(candidate, rid, integration, generation, history, inherited, previou
     store.checkpoints(rid, {marker: receipt, KEY: restored}, publication=guard,
                       event=("prototype.scope_reassessment", {"generation": generation}))
     return restored
+
+
+def archived_author_invocation(store, ref, history_key, pending, invocation_key):
+    """The reset archived the invocation before this exact candidate was restored."""
+    marker = pending["scope_reassessment"]
+    receipt = store.get(ref.run, marker) or {}
+    origin_key = receipt.get("history")
+    pattern = r"recovery/gate-history/(0|[1-9][0-9]*)"
+    origin = re.fullmatch(pattern, origin_key) if isinstance(origin_key, str) else None
+    current = re.fullmatch(pattern, history_key)
+    candidate = ref.model_dump()
+    if (not origin or not current or int(origin[1]) >= int(current[1])
+            or receipt.get("version") != VERSION or receipt.get("candidate") != candidate
+            or marker != "acceptance/reassessment/" + digest([VERSION, ref.run, origin_key, candidate])):
+        raise StateConflict("Retained prototype scope re-review lost its original archive binding")
+
+    history = store.get(ref.run, origin_key) or {}
+    records = history.get("checkpoints", {})
+    old = records.get("prototype/pending", {})
+    reset = history.get("pending", {})
+    if (history.get("version") != 1 or digest(history) != receipt.get("history_hash")
+            or reset.get("generation") != int(origin[1]) or reset.get("stage") != "prototype"
+            or old.get("candidate") != candidate or old.get("scope_reassessment")
+            or not old.get("report") or receipt.get("report") != old["report"]
+            or old.get("review", {}).get("approved") is not False
+            or receipt.get("old_review") != "authority/prototype-reviews/" + digest(old.get("review"))
+            or any(old.get(k) != pending.get(k) for k in (
+                "output_protocol", "spec", "document", "authority_sources", "base", "baseline_hash", "report"))):
+        raise StateConflict("Retained prototype scope re-review lost its original archive binding")
+    return records.get(invocation_key, {})
 
 
 def bind(get, rows, pending, ref, generation):

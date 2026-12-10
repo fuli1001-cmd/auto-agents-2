@@ -223,7 +223,12 @@ class PrototypeReentry:
         ref = CandidateRef.model_validate(pending["candidate"])
         saved = self.store.get(ref.run, "authoring/" + digest([spec["operation"], spec["generation"]]), {})
         operation = spec["operation"] + "/workspace/" + str(spec["generation"])
-        invocation = history["checkpoints"].get("invocation/" + operation, {})
+        invocation_key = "invocation/" + operation
+        records = history["checkpoints"]
+        invocation = records.get(invocation_key, {})
+        if invocation_key not in records and pending.get("scope_reassessment"):
+            from .prototype_scope_reassessment import archived_author_invocation
+            invocation = archived_author_invocation(self.store, ref, key, pending, invocation_key)
         raw = invocation.get("result")
         if (saved.get("status") != "sealed" or saved.get("candidate") != ref.model_dump()
                 or saved.get("metadata") != raw or invocation.get("workspace_access") != digest(saved.get("access"))

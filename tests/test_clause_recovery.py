@@ -250,7 +250,8 @@ def test_shared_clause_distinct_causes_and_no_evidence_are_not_automatic_retries
         repair_history.validate(result, request)
 
 
-async def test_paused_rejected_candidate_review_reuses_report_then_requests_human(tmp_path, monkeypatch):
+@pytest.mark.parametrize("archive_again", [False, True])
+async def test_paused_rejected_candidate_review_reuses_report_then_requests_human(tmp_path, monkeypatch, archive_again):
     from browser_fixtures import prototype_rows
     from prototype_review_fixtures import prototype_verdict
     from test_candidate_prototype import Author
@@ -323,6 +324,32 @@ async def test_paused_rejected_candidate_review_reuses_report_then_requests_huma
     assert len([op for op in seen if "/reassess/" in op]) == 1
     assert engine.store.get(rid, "prototype_approval") is None
     assert engine.store.get(rid, "recovery/gate-history/0") == history
+    if archive_again:
+        engine._controller_replan(rid, Replan("clarify", "Clarify the requirements after prototype re-review"))
+        await engine._resume_replan(rid)
+        second_key = "recovery/gate-history/1"
+        second = engine.store.get(rid, second_key)
+        invocation_key = "invocation/prototype/workspace/1"
+        assert second["checkpoints"]["prototype/pending"]["candidate"] == current["candidate"]
+        assert invocation_key not in second["checkpoints"]
+        assert engine.store.get(rid, invocation_key) is None
+
+        marker = current["scope_reassessment"]
+        receipt = engine.store.get(rid, marker)
+        engine.store.checkpoint(rid, marker, {**receipt, "history_hash": "0" * 64})
+        with pytest.raises(StateConflict, match="lost its original archive binding"):
+            engine._prototype_reentry_context(rid, work, {})
+        engine.store.checkpoint(rid, marker, receipt)
+
+        context = engine._prototype_reentry_context(rid, work, {})["controller_prototype_reentry"]
+        [prior] = context["candidates"]
+        assert prior["checkpoint"] == second_key and prior["candidate"] == current["candidate"]
+        assert prior["invocation"]["proposal"] == history["checkpoints"][invocation_key]["artifact"]
+        assert engine.store.get(rid, "recovery/gate-history/0") == history
+        assert engine.store.get(rid, second_key) == second
+        assert engine.store.get(rid, "prototype_approval") is None
+        return
+
     async def approve(question):
         assert question["key"] == "prototype-approval"
         seen.append("human")
