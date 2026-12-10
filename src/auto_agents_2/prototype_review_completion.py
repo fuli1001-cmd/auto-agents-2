@@ -133,30 +133,47 @@ def seed(request, responses):
     return items, issues, disputed
 
 
-def resolve_dispositions(replies, asked, findings, basis):
+def disposition_scope(finding, basis):
+    old_id = finding["criterion_id"]
+    targets = {old_id}
+    related = []
+    if old_id.startswith("requirement:"):
+        requirement = old_id.split(":", 2)[-1]
+        related = [c for c in basis["criteria"] if (c.get("clause") or {}).get("requirement_id") == requirement]
+        targets.update(c["id"] for c in related if not c.get("later"))
+    return targets, bool(related) and all(c.get("later") for c in related)
+
+
+def resolve_dispositions(replies, asked, findings, basis, *, feedback=None):
     resolved = {}
-    hashes = [d.finding_hash for d in replies]
-    for disposition in replies:
-        key_hash = disposition.finding_hash
-        if key_hash not in asked or hashes.count(key_hash) != 1:
+    by_hash = defaultdict(list)
+    for reply in replies:
+        by_hash[reply.finding_hash].append(reply)
+    blocking = {f["criterion_id"] for f in findings if f["kind"] != "advisory"}
+    for key_hash, finding in asked.items():
+        rows = by_hash[key_hash]
+        if len(rows) != 1:
+            if feedback is not None:
+                feedback[key_hash] = {"code": "duplicate_disposition" if rows else "missing_disposition"}
             continue
+        disposition = rows[0]
         refs = set(disposition.evidence_refs)
-        old_id = asked[key_hash]["criterion_id"]
-        targets = {old_id}
-        deferred = False
-        if old_id.startswith("requirement:"):
-            requirement = old_id.split(":", 2)[-1]
-            related = [c for c in basis["criteria"] if (c.get("clause") or {}).get("requirement_id") == requirement]
-            targets.update(c["id"] for c in related if not c.get("later"))
-            deferred = bool(related) and all(c.get("later") for c in related)
+        targets, deferred = disposition_scope(finding, basis)
         target = disposition.criterion_id
-        if (disposition.reason.strip() and refs <= basis["evidence_refs"].keys()
-                and (refs.intersection({"browser", "candidate"})
-                     or deferred and not disposition.criterion_id and "requirements" in refs)
-                and ("browser" not in refs or basis["browser_available"])
-                and (not target or target in targets and any(
-                    f["criterion_id"] == target and f["kind"] != "advisory" for f in findings))):
+        if target and target not in targets:
+            code = "ineligible_disposition_target"
+        elif target and target not in blocking:
+            code = "disposition_target_missing_blocking_finding"
+        elif not disposition.reason.strip():
+            code = "missing_disposition_reason"
+        elif (not refs <= basis["evidence_refs"].keys() or ("browser" in refs and not basis["browser_available"])
+                or not (refs.intersection({"browser", "candidate"}) or deferred and not target and "requirements" in refs)):
+            code = "invalid_disposition_evidence"
+        else:
             resolved[key_hash] = disposition.model_dump()
+            continue
+        if feedback is not None:
+            feedback[key_hash] = {"code": code, "criterion_id": target}
     return resolved
 
 
@@ -198,6 +215,17 @@ def _request(source, state):
                                 "verdict consistent with retained and new items.")
     else:
         task["instruction"] += "Return all four visual assessments and the overall verdict consistent with retained and new items."
+    if "disposition_feedback" in state and task["prior_findings"]:
+        task["disposition_targets"] = {}
+        for key, finding in task["prior_findings"].items():
+            targets, _ = disposition_scope(finding, basis)
+            task["disposition_targets"][key] = sorted(targets)
+        task["disposition_feedback"] = state["disposition_feedback"]
+        task["instruction"] += (
+            " For each finding_hash, a nonempty criterion_id must be in disposition_targets for that hash and "
+            "have a retained or newly verified blocking finding at that exact criterion. For a supported withdrawal "
+            "of the old attribution, use an empty criterion_id and explain the evidence, including any existing "
+            "blocking finding that still records the observation. Preserve all retained blocking findings.")
     return {**source.request, "prototype_review_completion": task}
 
 def _child(key, state):
@@ -253,10 +281,12 @@ def evaluate(request, current, context, part, seen):
     added, errors = collect(part.model_dump(), request, pending) if part else ({}, {})
     items = {**current["items"], **added}
     dispositions = dict(current.get("dispositions", {}))
+    disposition_feedback = dict(current.get("disposition_feedback", {}))
     findings = [f for cid in ids if cid in items for f in items[cid]["findings"]]
     if part:
         asked = context["prototype_review_completion"]["prior_findings"]
-        dispositions.update(resolve_dispositions(part.dispositions, asked, findings, basis))
+        disposition_feedback = {}
+        dispositions.update(resolve_dispositions(part.dispositions, asked, findings, basis, feedback=disposition_feedback))
     visuals = dict(current.get("visuals", {}))
     if part:
         pending_dims = context["prototype_review_completion"].get("pending_dimensions", DIMENSIONS)
@@ -272,6 +302,8 @@ def evaluate(request, current, context, part, seen):
     updated = {**current, **progress, "round": current["round"] + 1,
                "items": items, "visuals": visuals, "observations": observations, "dispositions": dispositions,
                "errors": {**current["errors"], **errors}}
+    if "disposition_feedback" in current:
+        updated["disposition_feedback"] = disposition_feedback
     if part and set(items) == set(ids) and set(visuals) == set(DIMENSIONS):
         if dispositions.keys() == current["disputed"].keys():
             full = {**part.model_dump(exclude={"dispositions"}), "findings": findings,
@@ -285,8 +317,11 @@ def evaluate(request, current, context, part, seen):
                 updated["result"] = result.model_dump()
         else:
             updated["errors"]["overall"] = "resolve_each_prior_finding_with_evidence"
-    if not updated.get("result") and completion.stalled(updated):
-        updated["stopped"] = "原型补审连续两轮无进展，进度已保存。"
+    if not updated.get("result"):
+        if current.get("disposition_retry_round") == current["round"]:
+            updated["stopped"] = "原型补审未能完成待处置意见的核验，进度已保存。"
+        elif completion.stalled(updated):
+            updated["stopped"] = "原型补审连续两轮无进展，进度已保存。"
     return updated
 
 
@@ -324,6 +359,8 @@ def replay_first_round(source, key, current, binding, validations):
     engine, store, rid = source.engine, source.engine.store, source.run
     request, access = source.request, source.access
     initial = initial_state(engine, request, binding, validations)
+    if "disposition_feedback" in current:
+        initial["disposition_feedback"] = {}
     first, second = _child(key, initial), _child(key, current)
     provider = engine.config.load().active_provider
     source_hash = tree_hash(source.work)
@@ -372,6 +409,65 @@ def replay_first_round(source, key, current, binding, validations):
     return updated
 
 
+def retry_legacy_dispositions(source, key, current, binding, validations):
+    """Reopen a settled legacy stop once, with the exact disposition rejection as feedback."""
+    request = source.request
+    basis = request["prototype_review_basis"]
+    if (not current.get("stopped") or current.get("result") or "disposition_feedback" in current
+            or current["errors"].get("overall") != "resolve_each_prior_finding_with_evidence"
+            or set(current["visuals"]) != set(DIMENSIONS)
+            or set(current["items"]) != {row["id"] for row in basis["criteria"]}):
+        return None
+    engine, store, rid = source.engine, source.engine.store, source.run
+    provider = engine.config.load().active_provider
+    source_hash = tree_hash(source.work)
+    replay = initial_state(engine, request, binding, validations)
+    with store.connect() as db:
+        db.execute("BEGIN")
+
+        def get(name):
+            return store.checkpoint_get_db(db, rid, name)
+
+        while replay["round"] < current["round"] and not replay.get("stopped") and not replay.get("result"):
+            wire = _request(source, replay)
+            child = _child(key, replay)
+            invocation = "invocation/" + child
+            saved = get(invocation)
+            if not saved:
+                return None
+            completed = engine._retained_ordinary_completion(
+                "review", wire, PrototypePart, source.work, rid, child, source.access, source_hash,
+                saved, require_retired_cleanup=True, db=db)
+            receipt = saved.get("provider_receipt") or {}
+            transport = receipt.get("ordinary_transport", {})
+            if (completed is None or completed[4] or transport.get("selection") != current["selection"]
+                    or transport.get("logical_attempt") != digest([child, source.access.input_seal])):
+                raise StateConflict("原型补审失去可核验的历史回执。")
+            seen = {name: digest(get(name)) for name in (
+                invocation, "infra/" + child + "/" + provider, "provider-result/" + child,
+                "provider-cleanup/" + receipt["attempt"])}
+            part = normalize_observations(completed[3], request)
+            replay = evaluate(request, replay, wire, part, seen)
+        if replay != current:
+            return None
+        pending = _request(source, current)["prototype_review_completion"]["prior_findings"]
+        findings = [f for item in current["items"].values() for f in item["findings"]]
+        feedback = {}
+        resolve_dispositions(part.dispositions, pending, findings, basis, feedback=feedback)
+        if not any(row["code"] == "ineligible_disposition_target" for row in feedback.values()):
+            return None
+
+        child = _child(key, current)
+        unused = ["invocation/" + child, "provider-result/" + child]
+        unused.extend("infra/" + child + "/" + name for name in engine.config.load().providers)
+        if any(get(name) is not None for name in unused):
+            raise StateConflict("原型补审后续轮次已有调用记录。")
+
+    updated = {**current, "disposition_feedback": feedback, "disposition_retry_round": current["round"]}
+    del updated["stopped"]
+    return updated, dict.fromkeys(unused, digest(None))
+
+
 async def resume(engine, rid, operation, request, schema, work, access, rejection_key, rejection):
     store = engine.store
     source = ordinary._Source(engine, rid, operation, request, schema, work, access, rejection_key,
@@ -399,6 +495,7 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
         if not engine.config.load().automation.enabled:
             raise completion.ReviewCompletionStopped("原型需补审，当前已关闭自动补审。")
         state = initial_state(engine, request, binding, validations)
+        state["disposition_feedback"] = {}
         completion.save(store, rid, key, None, state, stage="prototype", total=len(ids), guards=parent_guards, authority=authority)
 
     def prepare(current):
@@ -414,6 +511,10 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
             repaired["result"] = engine.artifacts.put(repaired["result"], "completed_prototype_review")
             checkpoint(current, repaired)
             return repaired
+        if retry := retry_legacy_dispositions(source, key, current, binding, validations):
+            updated, guards = retry
+            checkpoint(current, updated, guards)
+            return updated
         return current
 
     def publish(current):
@@ -438,8 +539,9 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
             updated["result"] = engine.artifacts.put(updated["result"], "completed_prototype_review")
         return updated
 
-    def checkpoint(previous, updated):
-        completion.save(store, rid, key, previous, updated, stage="prototype", total=len(ids), guards={**parent_guards, **updated["observations"]}, authority=authority)
+    def checkpoint(previous, updated, guards=None):
+        completion.save(store, rid, key, previous, updated, stage="prototype", total=len(ids),
+                        guards={**parent_guards, **updated["observations"], **(guards or {})}, authority=authority)
 
     return await completion.drive(state, prepare=prepare, step=step, publish=publish, checkpoint=checkpoint,
                                   stopped=lambda s: completion.ReviewCompletionStopped(s["stopped"]))

@@ -58,6 +58,8 @@ def save(store, run, key, previous, state, *, stage, total, guards=None, authori
         summary["round"] = state["replayed_round"]
     if "disputed" in state:
         summary["pending_findings"] = len(state["disputed"].keys() - state.get("dispositions", {}).keys())
+    if previous and previous.get("stopped") and state.get("disposition_retry_round") == state["round"]:
+        summary["resuming_dispositions"] = True
 
     def guard(db, _):
         require_sources(store, db, run, authority)

@@ -486,6 +486,13 @@ else:
     assert context["review_kind"] == "prototype" and "controller_review_basis" not in context
     assert (workspace / "design/prototypes/index.html").read_text() == "<h1>Fixture</h1>"
     result = prototype_verdict(context).model_dump(mode="json")
+    disposition_case = case.startswith("prototype-correction-dispositions")
+    target = "specification:document"
+    prior = "requirement:0:FR-02"
+    if disposition_case:
+        finding, = prototype_verdict(context, approved=False).findings
+        retained = finding.model_copy(update={"criterion_id": target})
+        result = prototype_verdict(context, approved=False, findings=[retained]).model_dump(mode="json")
     if case == "prototype-bad-basis":
         result["basis_hash"] = "0" * 64
     if supplemental := context.get("prototype_review_completion"):
@@ -500,6 +507,22 @@ else:
                 row["evidence_refs"] = ["browser_evidence", "specification"]
         visuals = [r for r in result["visual_assessment"] if r["dimension"] in supplemental["pending_dimensions"]]
         result.update(coverage=rows, dispositions=[], visual_assessment=visuals)
+        if disposition_case:
+            pending, = supplemental["prior_findings"]
+            assert supplemental["prior_findings"][pending]["criterion_id"] == prior
+            chosen = target
+            if scopes := supplemental.get("disposition_targets"):
+                assert scopes == {pending: [prior]}
+                feedback = supplemental["disposition_feedback"]
+                if feedback:
+                    assert not rows and not visuals
+                    assert feedback == {pending: {"code": "ineligible_disposition_target", "criterion_id": target}}
+                    if not case.endswith("-refails"):
+                        chosen = ""
+            result.update(findings=[], dispositions=[{
+                "finding_hash": pending, "criterion_id": chosen, "evidence_refs": ["candidate", "browser"],
+                "reason": "Withdraw the old attribution based on both views and retain the recorded blocker.",
+            }])
     elif case.startswith("prototype-correction"):
         feedback = (context.get("validation_feedback") or {}).get("prototype_coverage")
         if feedback:
@@ -507,6 +530,8 @@ else:
             assert feedback["unknown_criterion_rows"] == [1]
         if not feedback or case != "prototype-correction":
             result["coverage"][0]["criterion_id"] += "-fixture-typo"
+        if disposition_case:
+            result["findings"].append(retained.model_copy(update={"criterion_id": prior}).model_dump(mode="json"))
 sys.argv[2] = json.dumps(result)
 """
 
@@ -2300,3 +2325,81 @@ async def test_managed_prototype_coverage_correction_preserves_the_candidate(pro
     assert len(browser) == (2 if inherited else 1)
     assert store.get(run, "prototype/pending")["report"] == frozen_report
     assert store.get(run, "provider-result/" + operation) is None
+
+
+@pytest.mark.parametrize("mode", ["new", "legacy", "legacy-refails"])
+async def test_prototype_disposition_feedback_and_resume_preserve_rejection(product, monkeypatch, mode):
+    from browser_fixtures import prototype_rows
+
+    from auto_agents_2 import prototype_review_completion
+    from auto_agents_2.candidate_workspace import current_execution
+    from auto_agents_2.engine import Replan
+    from auto_agents_2.models import IntakeResult, Requirement
+    from auto_agents_2.review_completion import ReviewCompletionStopped
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    work = engine.workspaces.allocate(run, "integration", source.base)
+    specification = IntakeResult(summary="UI", document="Keep the fixture control visible.", frontend=True,
+        requirements=[Requirement(id="FR-02", description="Show the control", acceptance=["Demonstrate the control"])])
+    store.checkpoints(run, {"baseline": source.base, "clarify": specification.model_dump()})
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="prototype-correction-dispositions-" + mode)
+    browser = []
+
+    async def inspect_browser(directory, output, actions):
+        browser.append(current_execution().candidate)
+        return prototype_rows(directory, actions, engine.artifacts)
+
+    async def ensure_browser(*_):
+        assert current_execution()
+
+    async def prepare():
+        return await engine._prepare_prototype(run, work, specification, specification.model_dump(), {},
+                                               "Show the fixture.", frozen_design_candidates=[])
+
+    monkeypatch.setattr(engine, "_ensure_browser", ensure_browser)
+    monkeypatch.setattr("auto_agents_2.engine.inspect_prototype", inspect_browser)
+    with launch.controller_lock(store.root):
+        if mode != "new":
+            save = prototype_review_completion.completion.save
+
+            def save_legacy(store, run, key, previous, state, **kwargs):
+                if previous is None:
+                    state.pop("disposition_feedback")
+                return save(store, run, key, previous, state, **kwargs)
+
+            with monkeypatch.context() as legacy:
+                legacy.setattr(prototype_review_completion.completion, "save", save_legacy)
+                legacy.setattr(prototype_review_completion, "retry_legacy_dispositions", lambda *_: None)
+                with pytest.raises(ReviewCompletionStopped, match="连续两轮"):
+                    await prepare()
+            with store.connect() as db:
+                key, = store.checkpoint_keys_db(db, run, prefix="prototype-review-completion/")
+            stopped = store.get(run, key)
+            report = store.get(run, "prototype/pending")["report"]
+            assert stopped["round"] == 4 and stopped["no_progress"] == 2
+            assert len(stopped["disputed"]) == 1 and not stopped["dispositions"]
+            assert len(stopped["items"]) == 4 and len(stopped["visuals"]) == 4
+
+        if mode.endswith("-refails"):
+            for _ in range(2):
+                with pytest.raises(ReviewCompletionStopped):
+                    await prepare()
+            result = store.get(run, key)
+            assert result["stopped"] and "result" not in result
+        else:
+            with pytest.raises(Replan) as rejection:
+                await prepare()
+            assert rejection.value.diagnostic == "prototype_review_defect"
+            review = store.get(run, "prototype/pending")["review"]
+            assert review["approved"] is False
+            assert [f["criterion_id"] for f in review["findings"]] == ["specification:document"]
+            assert len(review["coverage"]) == 4 and len(review["visual_assessment"]) == 4
+            assert store.get(run, "prototype_approval") is None
+        if mode != "new":
+            final = store.get(run, key)
+            assert final["round"] == 5 and final["disposition_retry_round"] == 4
+            assert final["items"] == stopped["items"] and final["visuals"] == stopped["visuals"]
+            assert stopped["observations"].items() <= final["observations"].items()
+            assert store.get(run, "prototype/pending")["report"] == report
+    assert len(browser) == 1

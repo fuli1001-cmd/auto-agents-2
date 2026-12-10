@@ -203,7 +203,11 @@ class ProgressDisplay:
             action = "沿用" if data["round"] == 0 else "本轮新增"
             if data.get("replayed_round"):
                 action = "复核旧回复后新增"
-            self.message(f"{stage}补审核验 {data['verified']}/{data['total']} 项，{action} {data['added']} 项。"
+            progress = f"{action} {data['added']} 项"
+            if data.get("resuming_dispositions"):
+                progress = "恢复待处置意见的核验"
+            pending = f"，待处置旧意见 {data['pending_findings']} 条" if data["stage"] == "prototype" and data.get("pending_findings") else ""
+            self.message(f"{stage}补审核验 {data['verified']}/{data['total']} 项，{progress}{pending}。"
                          + (data["stopped"] or ""))
         elif kind == "provider.changed":
             self.message(f"当前 provider：{data['to']}")
