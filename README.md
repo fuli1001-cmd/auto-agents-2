@@ -234,7 +234,16 @@ pytest 验证保存控制器生成的 JUnit 报告与用例清单；只跳过测
 
 `aa2 doctor --project ...` 和运行/恢复的首次派发检查当前控制器 Python、Git、Conda、provider 启动解释器及实际沙箱权限。缺失工具会给出明确环境前提；不会安装软件、改 PATH/代理/TLS 或调用模型。项目环境准备另核验自己的 Python 前缀和 Node/npm；预检通过不代替依赖安装、测试或审批。
 
-项目 `.aa2/config.json` 顶层的 `download_proxy_url` 默认为空，可设置无凭据的 HTTP(S) 代理地址，例如 `http://proxy.example.test:8080`。三个布尔开关可独立设置，默认均为 `false`。
+新项目的 `.aa2/config.json` 会列出以下配置。启用时将示例地址替换为实际可达的、无凭据的 HTTP(S) 代理地址，并将所需开关改为 `true`。
+
+```json
+{
+  "design_reference_use_proxy": false,
+  "download_proxy_url": "http://proxy.example.test:8080",
+  "conda_download_use_proxy": false,
+  "chromium_download_use_proxy": false
+}
+```
 
 - `conda_download_use_proxy` 为 `true` 且地址非空时，AA2 创建 Conda 环境使用指定代理，其余情况直连。已有显式 `CONDARC` 或受保护的 `#!final` 代理策略无法兼容时，下载前报错。
 - `chromium_download_use_proxy` 为 `false` 时，AA2 管理的 Playwright Chromium 安装继续遵循原有进程环境代理。为 `true` 时，非空地址覆盖安装进程的环境代理与绕过设置，地址为空则强制直连。配置的代理失败时不会自动改为直连。混合安装中的 Firefox 和 WebKit 继续使用原有进程环境代理。

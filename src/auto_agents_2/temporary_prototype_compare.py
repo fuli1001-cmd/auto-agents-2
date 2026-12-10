@@ -378,7 +378,7 @@ def initialize_arm(project, arm, source, cfg):
         _needs_arm_startup(store, run["id"], source, arm)
         return run["id"]
     project.mkdir(parents=True)
-    write_json(ConfigStore(project).path, cfg.model_dump(mode="json"))
+    write_json(ConfigStore(project).path, cfg.project_file())
     (project / "requirements.md").write_text(source["requirements_file"], encoding="utf-8")
     workspaces = WorkspaceManager(project)
     workspaces.initialize()

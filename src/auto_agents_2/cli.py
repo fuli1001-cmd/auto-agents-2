@@ -82,11 +82,12 @@ def init(project: Project = Path("."), from_config: Annotated[Path | None, typer
             try:
                 imported = json.loads(from_config.expanduser().read_text())
                 with file_lock(config.path.with_suffix(".lock")):
-                    selected = config.load() if config.path.exists() else default_config(shared_cache=True)
+                    new_project = not config.path.exists()
+                    selected = default_config(shared_cache=True) if new_project else config.load()
                     selected.require_current_provider_settings()
                     if imported.get("isolated_provider_login") is True:
                         raise AA2Error("The import uses retired isolated_provider_login=true; migrate it explicitly")
-                    body = selected.model_dump(mode="json")
+                    body = selected.project_file(new_project=new_project)
                     fields = {"kind", "binary", "environment", "profile_map", "extra_args"}
                     body["providers"] = {name: {k: v for k, v in value.items() if k in fields}
                                          for name, value in imported["providers"].items()}

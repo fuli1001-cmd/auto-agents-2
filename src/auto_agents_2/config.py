@@ -219,6 +219,15 @@ class Config(Record):
             value.pop("download_proxy_url", None)
         return value
 
+    def project_file(self, *, new_project: bool = False) -> dict:
+        """Expose editable proxy settings on disk while preserving compact runtime records."""
+        body = self.model_dump(mode="json")
+        body.update(design_reference_use_proxy=self.design_reference_use_proxy,
+                    conda_download_use_proxy=self.conda_download_use_proxy,
+                    chromium_download_use_proxy=self.chromium_download_use_proxy,
+                    download_proxy_url=self.download_proxy_url or ("http://proxy.example.test:8080" if new_project else ""))
+        return body
+
     @model_validator(mode="before")
     @classmethod
     def merge_stage_defaults(cls, value):
@@ -274,7 +283,7 @@ class ConfigStore:
     def initialize(self, *, shared_cache: bool = False) -> Config:
         with file_lock(self.path.with_suffix(".lock")):
             if not self.path.exists():
-                write_json(self.path, default_config(shared_cache=shared_cache).model_dump(mode="json"))
+                write_json(self.path, default_config(shared_cache=shared_cache).project_file(new_project=True))
         return self.load()
 
     def load(self) -> Config:
@@ -296,7 +305,7 @@ class ConfigStore:
             with file_lock(self.path.with_suffix(".lock")):
                 cfg = self.load()
                 cfg.require_current_provider_settings()
-                body = cfg.model_dump(mode="json")
+                body = cfg.project_file()
                 body["delivery"]["target_branch"] = branch
                 body["config_revision"] = cfg.config_revision + 1
                 Config.model_validate(body)
@@ -315,7 +324,7 @@ class ConfigStore:
                 if expected_revision is not None and cfg.config_revision != expected_revision:
                     return old, old
                 # Mutate the validated snapshot, avoiding a second unvalidated read.
-                body = cfg.model_dump(mode="json")
+                body = cfg.project_file()
                 body["active_provider"] = provider
                 body["config_revision"] = cfg.config_revision + 1
                 try:
