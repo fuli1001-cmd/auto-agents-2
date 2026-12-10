@@ -82,7 +82,12 @@ if case == "allocation-completion" and context.get("scope_allocation"):
         result = dict(proposal_hash=context["proposal_hash"], reviewed_requirements=[cid], complete=True,
             explicit_timing_preserved=True, evidence_sufficient=True, reason="Matches the accepted source.")
 elif case.startswith("authority-completion"):
-    body = authority_review(context, approved=not case.endswith("-negative")).model_dump(mode="json")
+    body = authority_review(context, approved=not case.endswith("-negative"))
+    if context.get("review_kind") == "plan_patch":
+        from evidence_test_fixtures import evidence_review
+        full_plan = context["plan"]["full_plan"]["artifact"]
+        body = evidence_review({**context, "plan": json.loads(pathlib.Path(full_plan["location"]).read_text())}, body)
+    body = body.model_dump(mode="json")
     preview = context.get("review_kind") == "preview_contract"
     if supplement := context.get("authority_completion"):
         pending = supplement["pending_criterion_ids"]
@@ -109,7 +114,10 @@ elif case.startswith("authority-completion"):
 elif correction_fields := context.get("workspace_metadata_correction"):
     assert str(workspace) in [argv[i + 2] for i, opt in enumerate(argv[:-2]) if opt == "--ro-bind"]
     assert str(workspace) not in [argv[i + 2] for i, opt in enumerate(argv[:-2]) if opt == "--bind"]
-    if correction_fields["pending_fields"] == ["repair_account"]:
+    if case == "metadata-multifield" and "summary" in correction_fields["pending_fields"]:
+        assert set(correction_fields["pending_fields"]) == {"summary", "acceptance_schedule"}
+        result = {"summary": "Metadata retained across both rounds"}
+    elif correction_fields["pending_fields"] == ["repair_account"]:
         result = {"repair_account": dict(basis_hash=context["workspace_authoring"]["repair_basis"],
             trigger=bad_method, cause_and_evidence="Earlier report introduced a method without a source.",
             affected_scope="Research", change=revised_method, original_case=bad_method, related_case="Other methods",
@@ -386,7 +394,10 @@ elif "workspace_authoring" in context:
         for cid in ("R2", "R3"):
             result["requirements"].append({**result["requirements"][0], "id": cid})
             result["coverage"].append({**result["coverage"][0], "requirement_id": cid})
-    if not research_lineage and context["workspace_authoring"]["contracts"].get("acceptance_schedule"):
+    if case == "metadata-multifield":
+        result.pop("summary")
+    if (not research_lineage and case != "metadata-multifield"
+            and context["workspace_authoring"]["contracts"].get("acceptance_schedule")):
         result["acceptance_schedule"] = [dict(key="preserve-readme", requirement_id="R1", acceptance_index=0,
             behavior="The fixture README remains present", source_ref="input", quote=context["raw_requirements"],
             owner="develop", due="verify", evidence="source")]
@@ -533,7 +544,7 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setattr(native, "_linux_login", lambda: (os.getuid(), home))
     monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
     substitute = engine.project.parent / "inert-bwrap"
-    workflow = case in {"allocation-completion", "workflow", "design-replan", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
+    workflow = case in {"metadata-multifield", "allocation-completion", "workflow", "design-replan", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
         ("coverage-rereview-", "design-format", "plan-response-", "research-lineage", "research-rereview-", "authority-completion"))
     script = (
         f"#!{sys.executable}\n"
@@ -1555,6 +1566,49 @@ async def test_historical_allocation_supplements_proposal_and_independent_assess
             assert store.get(run, original + "/completion")["round"] == 3
             assert store.get(run, "invocation/" + original + "/completed-response")
             assert store.get(run, "provider-result/" + original)["attempt"]
+
+
+async def test_author_metadata_resumes_with_two_separately_verified_fields(product, monkeypatch):
+    import asyncio
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="metadata-multifield")
+    work = engine.workspaces.allocate(run, "integration", source.base)
+    context = {"raw_requirements": engine.artifacts.read(store.get(run, "capture")["artifact"]),
+               "submitted_answers": [], "project": engine.contexts.build(work)}
+    save = store.checkpoints
+
+    def interrupt_after_contribution(run_id, updates, **kwargs):
+        save(run_id, updates, **kwargs)
+        if any(k.startswith("metadata-completion/") and v["round"] == 2 for k, v in updates.items()):
+            raise asyncio.CancelledError("fixture pause after the first field was validated")
+
+    with launch.controller_lock(store.root):
+        with monkeypatch.context() as crash:
+            crash.setattr(store, "checkpoints", interrupt_after_contribution)
+            with pytest.raises(asyncio.CancelledError):
+                await engine._candidate_intake(run, work, context)
+        with store.connect() as db:
+            key, = store.checkpoint_keys_db(db, run, prefix="metadata-completion/")
+        progress = store.get(run, key)
+        assert progress["items"]["summary"] == "Metadata retained across both rounds"
+        assert "acceptance_schedule" not in progress["items"]
+        assert store.get(run, "clarify") is None
+        first = store.get(run, "infra/" + key + "/round/1/" + alias)
+        assert first["role"] == "read_only" and first["pending"]
+        assert store.get(run, "provider-result/" + key + "/round/1") is None
+        metadata = await engine._candidate_intake(run, work, context)
+        assert metadata.summary == progress["items"]["summary"] and len(metadata.acceptance_schedule) == 1
+        assert (await engine._candidate_intake(run, work, context)) == metadata
+        complete = store.get(run, key)
+        assert complete["round"] == 3 and complete["result"]
+        assert store.get(run, "infra/" + key + "/round/1/" + alias) == first
+        with store.connect() as db:
+            operations = [row[0] for row in db.execute(
+                "SELECT json_extract(data,'$.operation') FROM events WHERE run_id=? AND kind='agent.started' ORDER BY seq",
+                (run,))]
+        assert operations == ["clarify/workspace/1", key + "/round/1", key + "/round/2"]
 
 
 @pytest.mark.parametrize("valid_authority", [True, False])

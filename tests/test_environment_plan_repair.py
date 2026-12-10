@@ -32,8 +32,9 @@ class GeneratorPlanAgent(CodingAgent):
         return await super()._respond(stage, context, schema, *args, **kwargs)
 
 
-async def test_resume_through_reviewed_input_amendment_without_reauthoring(product, monkeypatch):
-    native_engine, source, _, _, policy = product
+@pytest.mark.parametrize("supplement", [False, True], ids=["original", "supplement"])
+async def test_resume_through_reviewed_input_amendment_without_reauthoring(product, monkeypatch, supplement):
+    native_engine, source, alias, kind, policy = product
     agent = GeneratorPlanAgent()
     workflow = engine(source.project, agent)
     store, candidates = workflow.store, workflow.authoring.candidates
@@ -80,12 +81,43 @@ async def test_resume_through_reviewed_input_amendment_without_reauthoring(produ
         await workflow._candidate_environment(ref, run, plan, request)
     workflow.recovery.submit(run, missing.value.failure)
     monkeypatch.setattr(agent, "invoke", check_ticket)
-    await workflow.recovery.resume(run)
+    from test_ordinary_dispatch import fixture_runtime, launch
+    if supplement:
+        fixture_runtime(native_engine, alias, kind, monkeypatch, response="{}", case="authority-completion")
+        invoke_stage = workflow._invoke
+
+        async def native_amendment_review(stage, context, schema, work, rid, operation, *args, **kwargs):
+            if not operation.startswith("recovery/patch-review/"):
+                return await invoke_stage(stage, context, schema, work, rid, operation, *args, **kwargs)
+            assert store.get(rid, "plan") == plan.model_dump()
+            workflow.agent = native_engine.agent
+            try:
+                result = await invoke_stage(stage, context, schema, work, rid, operation, *args, **kwargs)
+            finally:
+                workflow.agent = agent
+            saved_review = store.get(rid, "invocation/" + operation)
+            progress = store.get(rid, saved_review["completion"])
+            assert result.approved and len(progress["items"]) >= 2 and progress["round"] >= 3
+            assert store.get(rid, "provider-result/" + operation) is None
+            first = store.get(rid, "infra/" + operation + "/" + alias)
+            assert first["pending"] and store.get(rid, "provider-cleanup/" + first["attempt"])["status"] == "cleaned"
+            assert store.get(rid, "plan") == plan.model_dump()
+            return result
+
+        monkeypatch.setattr(workflow, "_invoke", native_amendment_review)
+        with launch.controller_lock(store.root):
+            await workflow.recovery.resume(run)
+    else:
+        await workflow.recovery.resume(run)
     amended = parse_plan(store.get(run, "plan"))
     assert amended.tasks[0].checks[0].inputs == ["package.json", "package-lock.json"]
     assert store.get(run, "plan_revision/current")["revision"] == 2
     assert store.get(run, spec.operation)["phase"] == "reverify"
     assert not store.pending(run)
+    if supplement:
+        # The activation is complete. The task's private Git merge is a separate gate.
+        assert tickets == [("plan_amendment", "author")]
+        return
 
     async def write_lock(argv, cwd, env, writes, reads, environment, *, completion):
         (cwd / "package-lock.json").write_text('{"lockfileVersion":3}')

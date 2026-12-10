@@ -12,7 +12,8 @@ from test_ordinary_approved_actions import assert_material_read, invalid_materia
 
 
 @pytest.mark.parametrize("provider", ["codex", "antigravity"])
-async def test_ordinary_final_review_dispatch_uses_formal_observation(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("supplement", [False, True], ids=["original", "supplement"])
+async def test_ordinary_final_review_dispatch_uses_formal_observation(tmp_path, monkeypatch, provider, supplement):
     original = candidate.CodingAgent.invoke
     observed = []
     engine_factory = candidate.engine
@@ -49,8 +50,28 @@ async def test_ordinary_final_review_dispatch_uses_formal_observation(tmp_path, 
         original_config = engine.config.path.read_bytes()
         try:
             with monkeypatch.context() as patch:
+                case = "authority-completion" if supplement else "success"
                 fixture_runtime(engine, alias, cfg.providers[alias].kind, patch,
-                                response=authority_review(context).model_dump_json(), case="success")
+                                response=authority_review(context).model_dump_json(), case=case)
+                if supplement:
+                    from auto_agents_2.proposal_recovery import ProposalRecovery
+
+                    engine.agent = router
+                    try:
+                        result = await ProposalRecovery(engine).invoke(stage, context, schema, workspace, run_id,
+                            operation, fresh, workspace_access=access, interactive_retry=False)
+                    finally:
+                        engine.agent = agent
+                    saved = engine.store.get(run_id, "invocation/" + operation)
+                    progress = engine.store.get(run_id, saved["completion"])
+                    assert result.approved and len(progress["items"]) >= 2 and progress["round"] >= 3
+                    assert engine.store.get(run_id, "provider-result/" + operation) is None
+                    first = engine.store.get(run_id, "infra/" + operation + "/" + alias)
+                    assert first["pending"] and engine.store.get(
+                        run_id, "provider-cleanup/" + first["attempt"])["status"] == "cleaned"
+                    assert engine.store.get(run_id, "delivery/journal") is None
+                    observed.append((operation, result.approved))
+                    return result
                 with patch.context() as invalid:
                     def no_spawn(*args, **kwargs):
                         pytest.fail("Changed final evidence must not reach a model process")
