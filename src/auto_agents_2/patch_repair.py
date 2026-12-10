@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pydantic import Field
 
+from . import review_completion as completion
 from .errors import (
     PatchRepairBlocked,
     PatchRepairExhausted,
@@ -15,7 +16,15 @@ from .stage_responsibilities import validate_stage_writes
 from .util import digest
 from .workspace import prepare_changes, tree_hash
 
-MAX_PATCH_CORRECTIONS = 2
+def patch_progress(attempts, failure):
+    # prepare_changes validates the entire preceding list before reporting an index.
+    indices = [attempt["failure"]["change_index"] for attempt in attempts] + [failure["change_index"]]
+    best = indices[0]
+    no_progress = 0
+    for index in indices[1:]:
+        no_progress = completion.consecutive_without_progress(no_progress, index > best)
+        best = max(best, index)
+    return {"verified_prefix": best, "no_progress": no_progress}
 
 
 class ReplacementCorrection(Record):
@@ -68,13 +77,15 @@ class PatchRepairService:
                          "original": engine.artifacts.put(original, "patch-repair-original"), "phase": "repairing"}
                 engine.store.checkpoint(rid, key, state)
             if state.get("active") is None:
-                if len(state["attempts"]) >= MAX_PATCH_CORRECTIONS:
+                if any(a.get("error_type") not in (None, "InvalidStructuredResponse") for a in state["attempts"]):
+                    raise PatchRepairBlocked("前次补丁纠错调用未完成，需先核对原调用结果。")
+                state.update(patch_progress(state["attempts"], failure))
+                if completion.stalled(state):
                     state.update(phase="blocked", failure=failure)
                     engine.store.checkpoint(rid, key, state)
                     raise PatchRepairExhausted(
-                        f"补丁自动纠错已达 {MAX_PATCH_CORRECTIONS} 次上限：{failure['path']} "
-                        f"第 {failure['change_index'] + 1} 项替换仍匹配 {failure['matches']} 次。"
-                        "原候选、纠错响应和当前文件均已保留；重复重试不会重置额度。")
+                        f"补丁纠错连续两轮没有进展，{failure['path']} 第 {failure['change_index'] + 1} 项替换"
+                        f"仍匹配 {failure['matches']} 次。原候选和纠错记录已保存。")
                 request = {**context, "project": project, "patch_repair": {
                     "failure": failure, "candidate_changes": [c.model_dump() for c in current],
                     "allowed_paths": scopes,
@@ -104,7 +115,7 @@ class PatchRepairService:
                 attempt["error_type"] = type(exc).__name__
                 state.update(active=None)
                 engine.store.checkpoint(rid, key, state)
-                raise PatchRepairBlocked("补丁纠错调用未完成，已保留候选并计入纠错额度；请检查 provider 状态") from exc
+                raise PatchRepairBlocked("补丁纠错调用未完成，已保留候选和调用记录，请检查 provider 状态") from exc
             except PolicyViolation as exc:
                 raise PatchRepairBlocked(str(exc)) from exc
             if tree_hash(work) != source_hash:

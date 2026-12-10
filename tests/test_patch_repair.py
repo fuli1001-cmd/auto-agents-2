@@ -93,11 +93,11 @@ async def test_budget_survives_restart_and_repeated_retry(tmp_path):
     (tmp_path / "app.txt").write_text("actual")
     workflow, agent, rid = setup(tmp_path, [{"old_text": "wrong again", "content": "new"}] * 2)
     changes = [replacement("app.txt", "wrong", "new")]
-    with pytest.raises(PatchRepairBlocked, match="2 次上限"):
+    with pytest.raises(PatchRepairBlocked, match="连续两轮没有进展"):
         await prepare(workflow, rid, tmp_path, changes)
     assert len(agent.repairs) == 2 and (tmp_path / "app.txt").read_text() == "actual"
     restarted = engine(tmp_path, agent)
-    with pytest.raises(PatchRepairBlocked, match="2 次上限"):
+    with pytest.raises(PatchRepairBlocked, match="连续两轮没有进展"):
         await prepare(restarted, rid, tmp_path, changes)
     assert len(agent.repairs) == 2
     with workflow.store.connect() as db:
@@ -136,17 +136,19 @@ async def test_resume_after_response_saved_does_not_call_model_twice(tmp_path, m
     assert (tmp_path / "app.txt").read_text() == "new"
 
 
-async def test_two_sequential_failures_repair_without_applying_a_prefix(tmp_path):
+async def test_three_sequential_failures_repair_without_applying_a_prefix(tmp_path):
     (tmp_path / "app.txt").write_text("first=old\nsecond=old\n")
     workflow, agent, rid = setup(tmp_path, [{"old_text": "first=old", "content": "first=middle"},
-                                           {"old_text": "first=middle", "content": "first=new"}])
+                                           {"old_text": "first=middle", "content": "first=new"},
+                                           {"old_text": "second=old", "content": "second=new"}])
     changes = [replacement("app.txt", "first = old", "first=middle"),
-               replacement("app.txt", "first = middle", "first=new")]
+               replacement("app.txt", "first = middle", "first=new"),
+               replacement("app.txt", "second = old", "second=new")]
     repaired, patch = await prepare(workflow, rid, tmp_path, changes)
-    assert [row[1]["patch_repair"]["failure"]["change_index"] for row in agent.repairs] == [0, 1]
+    assert [row[1]["patch_repair"]["failure"]["change_index"] for row in agent.repairs] == [0, 1, 2]
     assert (tmp_path / "app.txt").read_text() == "first=old\nsecond=old\n"
     apply_prepared(tmp_path, patch)
-    assert (tmp_path / "app.txt").read_text() == "first=new\nsecond=old\n"
+    assert (tmp_path / "app.txt").read_text() == "first=new\nsecond=new\n"
 
 
 async def test_new_authorized_candidate_round_does_not_reuse_old_source_identity(tmp_path):
@@ -210,7 +212,7 @@ async def test_failed_provider_responses_consume_durable_correction_budget(tmp_p
     for _ in range(2):
         with pytest.raises(PatchRepairBlocked, match="调用未完成"):
             await prepare(workflow, rid, tmp_path, changes)
-    with pytest.raises(PatchRepairBlocked, match="2 次上限"):
+    with pytest.raises(PatchRepairBlocked, match="连续两轮没有进展"):
         await prepare(engine(tmp_path, agent), rid, tmp_path, changes)
     assert len(agent.repairs) == 2
 
