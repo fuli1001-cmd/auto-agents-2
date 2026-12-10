@@ -55,9 +55,9 @@ def defers_design_dispute(engine, run, stage, operation, access, result):
     return alias.get("recovered_from") == operation + "/response-retry/1"
 
 
-def _one_rejection(state):
+def _one_rejection(state, contract="review_authority"):
     return (state.get("authority_rejections") == 1
-            and state.get("authority_validation", {}).get("contract") == "review_authority")
+            and state.get("authority_validation", {}).get("contract") == contract)
 
 
 def research_review(engine, stage, operation, access, state):
@@ -77,10 +77,29 @@ def plan_review(engine, stage, operation, access, state):
             and operation == "plan-review" and _one_rejection(state))
 
 
+def prototype_review(engine, stage, operation, access, state):
+    return (_read_only_review(engine, access) and (stage, access.purpose) == ("review", "prototype_review")
+            and re.fullmatch(r"prototype-review(?:/(?:candidate|reassess)/[0-9a-f]{64})?"
+                             r"|prototype-admission-review/prototype-admission_[0-9a-f]{16}", operation) is not None
+            and _one_rejection(state, "prototype_review_authority"))
+
+
+def response_retry(engine, stage, operation, context, schema, access, state, attempt):
+    request = retry_request(context, schema, state, attempt)
+    if prototype_review(engine, stage, operation, access, state):
+        from .prototype_review import correction_feedback
+
+        feedback = correction_feedback(context, state["authority_validation"], engine.artifacts)
+        if feedback:
+            request["validation_feedback"]["prototype_coverage"] = feedback
+    return request
+
+
 @contextmanager
 def dispatch_scope(engine, run, stage, operation, request, schema, work, access, key, state, route):
     if not (applies(engine, stage, operation, access, state)
             or plan_review(engine, stage, operation, access, state)
+            or prototype_review(engine, stage, operation, access, state)
             or route == "retry" and state.get("attempt") and (
                 design_review(engine, stage, operation, access)
                 or research_review(engine, stage, operation, access, state))):
@@ -95,11 +114,11 @@ def dispatch_scope(engine, run, stage, operation, request, schema, work, access,
 
 
 def _observation(source):
-    # Planning re-entry retains this counter across different sealed candidates.
-    if source.access.purpose == "plan_review":
+    # These gates can retain a counter across different sealed candidates.
+    if source.access.purpose in {"plan_review", "prototype_review"}:
         count = source.state.get("active", {}).get("attempt")
         if type(count) is not int or count < 1:
-            raise StateConflict("Plan review correction lost its failure observation number")
+            raise StateConflict("Review correction lost its failure observation number")
         return count
     return 1
 
@@ -126,15 +145,21 @@ def _failure(source, get, *, observation="active", count=None, validation=None, 
         raise StateConflict("Ordinary review correction lost its exact rejected source request")
     if source.stage == "review":
         obligation = digest(source.schema.model_json_schema())
-        basis = source.request["controller_review_basis"]
+        prototype = source.access.purpose == "prototype_review"
+        basis = source.request["prototype_review_basis" if prototype else "controller_review_basis"]
+        authority = "prototype_review_authority" if prototype else "review_authority"
         validation = state.get("authority_validation") or {}
-        if (state.get("authority_rejections") != rejections or validation.get("contract") != "review_authority"
+        if (state.get("authority_rejections") != rejections or validation.get("contract") != authority
                 or get("proposal-recovery/count/" + owner) != count
                 or failure.get("obligations") != [obligation]
                 or failure.get("id") != digest([owner, "structured_response", [obligation]])
                 or validation.get("version") != basis["version"]
                 or validation.get("basis_hash", basis["hash"]) != basis["hash"]):
             raise StateConflict("Ordinary review correction lost its original validation failure")
+        if prototype:
+            from .prototype_review import correction_feedback
+
+            correction_feedback(source.request, validation, source.engine.artifacts)
     return failure, work_hash
 
 
@@ -173,7 +198,7 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
                 or claim.get("owner") != legacy_design_owner(store, db, get, run, operation, source.request,
                     source.schema, source.work, source.access, selected, cached_owner_rows=cached_owner_rows)):
             raise StateConflict("Ordinary design correction lost its exact pre-issuance review owner")
-    elif source.access.purpose in {"research_review", "plan_review"}:
+    elif source.access.purpose in {"research_review", "plan_review", "prototype_review"}:
         # Bind the retry to the actual selected profile, including on replay.
         selection = router.config.resolve_ordinary(stage, config=cfg)["fingerprint"]
         prefix = "infra/" + operation + "/"
@@ -194,7 +219,7 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
             "transport_identity": identity}:
         raise StateConflict("Ordinary design correction lost its originally issued review")
     rows.update(_managed_rejection(store, source.engine.artifacts, db, get, claim, selection, identity,
-                                  reject_refusal=source.access.purpose in {"research_review", "plan_review"}))
+                                  reject_refusal=source.access.purpose in {"research_review", "plan_review", "prototype_review"}))
     if persisted:
         # Engine normalization links its logical operation to the corrected
         # child, but that alias is never a second physical provider result.
@@ -278,7 +303,7 @@ def _decision(source, get, rows, stage, operation, context, schema, access, fail
     rows.update({key: row, frozen_key: frozen})
 
 
-def _permit(source, db, get, rows, failure, work_hash, *, completed=False, replay=False):
+def _permit(source, db, get, rows, failure, work_hash, *, completed=False, replay=False, prototype_sources=None):
     state = source.state
     permit_key = state.get("permit")
     count = _observation(source)
@@ -309,7 +334,9 @@ def _permit(source, db, get, rows, failure, work_hash, *, completed=False, repla
         applied_key = "decisions/applied/" + digest([permit_key, request])
         applied = get(applied_key) or {}
         actor = permit.get("actor")
-        allowed = {"human", "agent"} if source.access.purpose == "plan_review" else {"human"}
+        allowed = {"human", "agent"} if source.access.purpose in {"plan_review", "prototype_review"} else {"human"}
+        authority_sources = (prototype_sources if source.access.purpose == "prototype_review"
+                             else source.request["controller_review_basis"]["source_identity"])
         if (actor not in allowed or applied.get("actor") != actor
                 or applied.get("applied") is not True or applied.get("request") != request
                 or (applied.get("result") or {}).get("selected_action") != "recheck"
@@ -319,7 +346,8 @@ def _permit(source, db, get, rows, failure, work_hash, *, completed=False, repla
                 or scope.get("tasks") != [] or scope.get("allowed_paths") != []
                 or permit.get("owner") != failure["origin_id"] or permit.get("plan_hash") != digest(None)
                 or permit.get("task_scopes") != {}
-                or permit.get("authority_sources") != source.request["controller_review_basis"]["source_identity"]
+                or source.access.purpose == "prototype_review" and prototype_sources is None
+                or permit.get("authority_sources") != authority_sources
                 or cycle.get("permits") != [permit_key]
                 or cycle.get("phase") != ("completed" if finished else "reserved")
                 or (cycle.get("outcomes"), permit.get("outcome_hash")) != (
@@ -332,12 +360,25 @@ def _permit(source, db, get, rows, failure, work_hash, *, completed=False, repla
             if (decision_key != "decisions/requests/" + digest(request) or not isinstance(decision, dict)
                     or decision.get("request") != request or decision.get("result") != applied["result"]
                     or decision.get("pending") is not True or decision.get("failed")):
-                raise StateConflict("Plan review correction lost its applied decision response")
+                raise StateConflict("Review correction lost its applied decision response")
             rows[decision_key] = decision
         rows.update({snapshot_key: snapshot, applied_key: applied,
                      "proposal-recovery/count/" + failure["origin_id"]: count})
     rows.update({permit_key: permit, cycle_key: cycle})
     return permit
+
+
+def _prototype_parent(source, router, db, get, rows, data):
+    from .candidate_workspace import CandidateWorkspace
+    from .models import strict_schema
+    from .ordinary_provider_ticket import _bind_prototype_reentry_parent, _prototype_review_owner
+
+    producer, attempt = _prototype_review_owner(router, get, rows, source.request, source.schema, source.operation,
+        source.access, data, digest([source.request, strict_schema(source.schema)]))
+    if data.get("parent") and not rows[producer].get("scope_reassessment"):
+        candidates = CandidateWorkspace(router.store, None)
+        _bind_prototype_reentry_parent(db, get, rows, source.access.candidate, data, candidates)
+    return attempt, rows[producer]["authority_sources"]
 
 
 def owner(router, db, get, rows, stage, context, schema, work, run, operation, access, data, verify_parent):
@@ -355,21 +396,28 @@ def owner(router, db, get, rows, stage, context, schema, work, run, operation, a
             or source.access.candidate != access.candidate):
         raise StateConflict("Ordinary review recovery crossed its original candidate")
     failure, work_hash = _failure(source, get)
-    _, logical_attempt = verify_parent(router, get, rows, source.stage, source.request, source.schema,
-                                      work, run, source.operation, source.access, data)
+    prototype_sources = None
+    if source.access.purpose == "prototype_review":
+        logical_attempt, prototype_sources = _prototype_parent(source, router, db, get, rows, data)
+    else:
+        _, logical_attempt = verify_parent(router, get, rows, source.stage, source.request, source.schema,
+                                          work, run, source.operation, source.access, data)
     _rejected_transport(source, router, db, get, rows, logical_attempt, work_hash)
     if source.route == "decision":
         _decision(source, get, rows, stage, operation, context, schema, access, failure, work_hash)
     elif source.route == "retry":
-        _permit(source, db, get, rows, failure, work_hash)
+        _permit(source, db, get, rows, failure, work_hash, prototype_sources=prototype_sources)
         count = _observation(source)
         if ((stage, operation, access, schema) != (source.stage, f"{source.operation}/response-retry/{count}",
-                source.access, source.schema) or context != retry_request(source.request, schema, source.state, count)):
+                source.access, source.schema) or context != response_retry(
+                    source.engine, source.stage, source.operation, source.request, schema, source.access, source.state, count)):
             raise StateConflict("Ordinary review correction changed its exact one-shot review")
     else:
         raise StateConflict("Unknown ordinary review recovery route")
     rows[source.key] = source.state
-    return source.key, digest([operation, access.input_seal, failure["id"]]), source.request["controller_review_basis"]["source_identity"]
+    authority_sources = (prototype_sources if source.access.purpose == "prototype_review"
+                         else source.request["controller_review_basis"]["source_identity"])
+    return source.key, digest([operation, access.input_seal, failure["id"]]), authority_sources
 
 
 async def replay(engine, run, stage, operation, request, schema, work, access, key, state):
@@ -382,11 +430,15 @@ async def replay(engine, run, stage, operation, request, schema, work, access, k
             return engine.store.checkpoint_get_db(db, run, name)
 
         failure, work_hash = _failure(source, get)
-        _rejected_transport(source, engine.agent, db, get, {}, digest([operation, access.input_seal]),
-                            work_hash, persisted=True)
-        permit = _permit(source, db, get, {}, failure, work_hash, completed=True)
+        rows = {}
+        attempt, prototype_sources = digest([operation, access.input_seal]), None
+        if access.purpose == "prototype_review":
+            data = engine.authoring.candidates.record(access.candidate)
+            attempt, prototype_sources = _prototype_parent(source, engine.agent, db, get, rows, data)
+        _rejected_transport(source, engine.agent, db, get, rows, attempt, work_hash, persisted=True)
+        permit = _permit(source, db, get, rows, failure, work_hash, completed=True, prototype_sources=prototype_sources)
     count = _observation(source)
-    result = await engine._invoke_once(stage, retry_request(request, schema, state, count), schema,
+    result = await engine._invoke_once(stage, response_retry(engine, stage, operation, request, schema, access, state, count), schema,
         work, run, f"{operation}/response-retry/{count}", True, logical_operation=operation, logical_context=request,
         workspace_access=access, interactive_retry=False, _persisted_only=True)
     body = result.model_dump()

@@ -383,6 +383,7 @@ sys.argv[2] = json.dumps(result)
 
 _PROTOTYPE_RESPONSE = r"""
 import json, pathlib, sys
+from auto_agents_2.decisions import DecisionResult
 from auto_agents_2.models import BrowserAction, DocumentMetadata
 from prototype_review_fixtures import prototype_verdict
 workspace = pathlib.Path(argv[argv.index("--chdir") + 1])
@@ -390,6 +391,7 @@ prompt = sys.stdin.read()
 if "-C" not in provider:
     prompt = json.loads(prompt)["message"]["content"]
 context = json.loads(prompt.split("<context>\n", 1)[1].split("\n</context>", 1)[0])
+case = sys.argv[4]
 if "workspace_authoring" in context:
     assert context["controller_prototype_output"]["version"] == 3
     for name, text in {"design/prototypes/index.html": "<h1>Fixture</h1>",
@@ -399,12 +401,28 @@ if "workspace_authoring" in context:
         path.write_text(text)
     result = DocumentMetadata(summary="Fixture UI", browser_actions=[BrowserAction(
         route="/index.html", action="expect_text", selector="h1", value="Fixture")]).model_dump(mode="json")
+    if basis := context["workspace_authoring"].get("repair_basis"):
+        result["repair_account"] = dict(basis_hash=basis, trigger="Failed title check", cause_and_evidence="Browser observed another title",
+            affected_scope="Heading", change="Keep the fixture heading", original_case="Title", related_case="Default route",
+            counterexample="Wrong title", expected_observation="Exact text")
+elif "decision_request" in context and case.startswith("prototype-correction"):
+    request = context["decision_request"]
+    assert set(request["scope"]["candidates"]) == {"recheck"}
+    result = DecisionResult(action="approve", selected_action="recheck", reason="The sealed review needs a coverage correction",
+        expected_result="The corrected verdict covers all required criteria", evidence_refs=["failure"]).model_dump()
 else:
     assert context["review_kind"] == "prototype" and "controller_review_basis" not in context
     assert (workspace / "design/prototypes/index.html").read_text() == "<h1>Fixture</h1>"
     result = prototype_verdict(context).model_dump(mode="json")
-    if sys.argv[4] == "prototype-bad-basis":
+    if case == "prototype-bad-basis":
         result["basis_hash"] = "0" * 64
+    if case.startswith("prototype-correction"):
+        feedback = (context.get("validation_feedback") or {}).get("prototype_coverage")
+        if feedback:
+            assert feedback["missing_criterion_ids"] == [result["coverage"][0]["criterion_id"]]
+            assert feedback["unknown_criterion_rows"] == [1]
+        if not feedback or case == "prototype-correction-twice":
+            result["coverage"][0]["criterion_id"] += "-fixture-typo"
 sys.argv[2] = json.dumps(result)
 """
 
@@ -457,7 +475,7 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
              "sys.excepthook = lambda t, v, tb: (pathlib.Path("
              + repr(str(engine.project.parent / "inert-driver-error")) + ").write_text(str(v)), "
              "sys.__excepthook__(t, v, tb))\n" + (_WORKFLOW_RESPONSE if workflow else _PROTOTYPE_RESPONSE))
-           if workflow or case in {"prototype", "prototype-bad-basis"} else "")
+           if workflow or case.startswith("prototype") else "")
         + _INERT_PROCESS
     )
     substitute.write_text(script)
@@ -1825,3 +1843,112 @@ async def test_fresh_prototype_managed_review_needs_exact_browser_basis_and_stil
     else:
         assert not human and "review" not in pending
         assert store.get(run, "prototype") is None and store.get(run, "prototype_approval") is None
+
+
+@pytest.mark.parametrize("case", ["prototype-correction", "prototype-correction-twice"])
+async def test_managed_prototype_coverage_correction_preserves_the_candidate(product, monkeypatch, case):
+    from browser_fixtures import prototype_rows
+
+    from auto_agents_2 import ordinary_coverage_recovery
+    from auto_agents_2.candidate_workspace import current_execution
+    from auto_agents_2.engine import Replan
+    from auto_agents_2.errors import ControllerContractError, PrototypeBrowserError, RecoveryPathExhausted
+    from auto_agents_2.models import IntakeResult
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    work = engine.workspaces.allocate(run, "integration", source.base)
+    specification = IntakeResult(summary="UI", document="Show the fixture.", frontend=True)
+    store.checkpoints(run, {"baseline": source.base, "clarify": specification.model_dump()})
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case=case)
+    browser, human = [], []
+    inherited = case == "prototype-correction"
+
+    async def inspect_browser(directory, output, actions):
+        ref = current_execution().candidate
+        browser.append(ref)
+        rows = prototype_rows(directory, actions, engine.artifacts)
+        if inherited and len(browser) == 1:
+            rows[0].update(errors=["Wrong title"], actions=[], failed_action=actions[0].model_dump())
+            raise PrototypeBrowserError("Wrong title", rows[:1], failure_kind="prototype_text_mismatch")
+        return rows
+
+    async def ensure_browser(*_):
+        assert current_execution()
+
+    async def ask(question):
+        assert question["key"] == "prototype-approval"
+        assert store.get(run, "prototype") is None
+        human.append(question["id"])
+        return "1"
+
+    async def prepare():
+        return await engine._prepare_prototype(run, work, specification, specification.model_dump(), {},
+                                               "Show the fixture.", frozen_design_candidates=[])
+
+    def started():
+        with store.connect() as db:
+            return [row[0] for row in db.execute(
+                "SELECT json_extract(data,'$.operation') FROM events WHERE run_id=? AND kind='agent.started' ORDER BY seq",
+                (run,))]
+
+    monkeypatch.setattr(engine, "_ensure_browser", ensure_browser)
+    monkeypatch.setattr(engine, "question_handler", ask)
+    monkeypatch.setattr("auto_agents_2.engine.inspect_prototype", inspect_browser)
+    with launch.controller_lock(store.root):
+        if inherited:
+            with pytest.raises(Replan) as failure:
+                await prepare()
+            engine._controller_replan(run, failure.value)
+            await engine._resume_replan(run)
+        # Recreate the old stop after the decision request was frozen, before managed launch.
+        with monkeypatch.context() as old:
+            old.setattr(ordinary_coverage_recovery, "prototype_review", lambda *_: False)
+            with pytest.raises(ControllerContractError) as stopped:
+                await prepare()
+        assert stopped.value.reason_code == "decision_registration"
+        before = started()
+        operation = before[-1]
+        assert operation.startswith("prototype-review")
+        pending = store.get(run, "prototype/pending")
+        assert pending["candidate"] == browser[-1].model_dump() and "review" not in pending
+        frozen_report = pending["report"]
+        with store.connect() as db:
+            decision_key, = store.checkpoint_keys_db(db, run, prefix="decisions/requests/")
+            proposal_key, = store.checkpoint_keys_db(db, run, prefix="proposal-recovery/requests/")
+        rejected = store.get(run, proposal_key)
+        assert rejected["phase"] == "rejected" and "permit" not in rejected
+        assert store.get(run, decision_key)["attempts"] == 1
+        assert store.get(run, "infra/" + decision_key + "/1/" + alias) is None
+
+        retry = operation + "/response-retry/1"
+        if inherited:
+            checkpoint = store.checkpoint
+
+            def pause_before_review(run_id, key, value, **kwargs):
+                if key == "prototype/pending" and "review" in value:
+                    raise RuntimeError("pause before consuming corrected review")
+                return checkpoint(run_id, key, value, **kwargs)
+
+            with monkeypatch.context() as paused:
+                paused.setattr(store, "checkpoint", pause_before_review)
+                with pytest.raises(RuntimeError, match="pause before consuming corrected review"):
+                    await prepare()
+            assert store.get(run, proposal_key)["phase"] == "completed"
+            assert not human and "review" not in store.get(run, "prototype/pending")
+            assert store.get(run, "invocation/" + operation)["recovered_from"] == retry
+            assert store.get(run, "prototype/pending")["report"] == frozen_report
+            await prepare()
+            assert human and store.get(run, "prototype/pending")["integrated"]
+        else:
+            for _ in range(2):
+                with pytest.raises(RecoveryPathExhausted, match="after its format correction"):
+                    await prepare()
+            assert not human and store.get(run, "prototype_approval") is None
+            assert store.get(run, proposal_key)["authority_rejections"] == 2
+            assert store.get(run, "invocation/" + operation) is None
+
+    assert started() == [*before, decision_key + "/1", retry]
+    assert len(browser) == (2 if inherited else 1)
+    assert store.get(run, "prototype/pending")["report"] == frozen_report
+    assert store.get(run, "provider-result/" + operation) is None

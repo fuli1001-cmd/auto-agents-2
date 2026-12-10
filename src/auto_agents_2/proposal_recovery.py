@@ -94,7 +94,6 @@ class ProposalRecovery:
             authorization_publication,
             dispatch_scope,
             finish_attempt,
-            retry_request,
             start_publication,
         )
         from .research_review_operation import scope as research_review_scope
@@ -135,7 +134,8 @@ class ProposalRecovery:
                                                   key, state)
                 if (coverage.applies(engine, stage, operation, workspace_access, state)
                         or coverage.plan_review(engine, stage, operation, workspace_access, state)
-                        or coverage.research_review(engine, stage, operation, workspace_access, state)):
+                        or coverage.research_review(engine, stage, operation, workspace_access, state)
+                        or coverage.prototype_review(engine, stage, operation, workspace_access, state)):
                     return await coverage.replay(engine, rid, stage, operation, context, schema, work,
                                                  workspace_access, key, state)
                 return engine._validate_stage_response(schema.model_validate(engine.artifacts.json(state["result"])), stage, context, rid)
@@ -173,7 +173,8 @@ class ProposalRecovery:
                              attempt=state["active"]["attempt"])
                 store.checkpoint(rid, key, state)
             attempt = state.get("attempt", 0)
-            request = context if not attempt else retry_request(context, schema, state, attempt)
+            request = context if not attempt else coverage.response_retry(
+                engine, stage, operation, context, schema, workspace_access, state, attempt)
             call_key = operation if not attempt else f"{operation}/response-retry/{attempt}"
             result = (coverage.replay_design(engine, rid, operation, context, schema, work, workspace_access,
                                              key, state) if design_correction and attempt else None)

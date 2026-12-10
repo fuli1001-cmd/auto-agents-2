@@ -766,6 +766,7 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         if recovery is None:
             recovery = coverage_recovery_owner(router, db, get, rows, stage, context, schema, workspace, run,
                                            operation, access, data, _phase_owner)
+            scoped_read = recovery is not None and spec["stage"] == "prototype"
         if recovery is None:
             from .plan_review_completion import owner as plan_completion_owner
 

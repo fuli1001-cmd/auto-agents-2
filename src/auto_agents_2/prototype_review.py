@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from typing import Literal
 
 from pydantic import Field, ValidationError, model_serializer
@@ -285,6 +286,41 @@ def validate_provider_review(value, context, *, store, artifacts, run):
         exc.details = {**exc.details, "response_ref": ref}
         store.event(run, "prototype.review_invalid", {"code": exc.details["code"], "artifact": ref})
         raise
+
+
+def correction_feedback(context, validation, artifacts):
+    """Report the exact coverage gaps from the original, unaccepted review."""
+    from .faults import StateConflict
+
+    if validation.get("code") != "incomplete_or_duplicate_coverage":
+        return {}
+    basis = context["prototype_review_basis"]
+    try:
+        saved = artifacts.json(validation["response_ref"])
+        response = saved["response"]
+        if saved["basis"] != basis or saved["validation"] != {
+            key: value for key, value in validation.items() if key != "response_ref"
+        }:
+            raise ValueError("Rejected review does not match the correction")
+        try:
+            validate_review(response, basis, context["prototype_requirement_source"])
+        except InvalidPrototypeReview as exc:
+            if exc.details != saved["validation"]:
+                raise ValueError("Review no longer has the published coverage gap") from exc
+        else:
+            raise ValueError("Review no longer has a coverage gap")
+        expected = {row["id"] for row in basis["criteria"]}
+        reported = [row["criterion_id"] for row in response["coverage"]]
+        counts = Counter(reported)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise StateConflict("Prototype correction lost its exact rejected coverage response") from exc
+    return {
+        "missing_criterion_ids": sorted(expected - counts.keys()),
+        "duplicate_criterion_ids": sorted(cid for cid in expected if counts[cid] > 1),
+        "unknown_criterion_rows": [i for i, cid in enumerate(reported, 1) if cid not in expected],
+        "instruction": "Copy exact IDs from prototype_review_basis.criteria. The unknown rows are one-based in the "
+                       "rejected coverage list. Reassess affected rows and return a complete verdict and evidence.",
+    }
 
 
 def review_current(value, basis, source):
