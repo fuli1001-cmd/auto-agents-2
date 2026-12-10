@@ -13,7 +13,7 @@ class ProposalRecovery:
         self.engine = engine
 
     async def correct_candidate(self, spec, context, schema, ref, invalid):
-        """One budget-authorized metadata correction after the writer is sealed."""
+        """Correct metadata against a sealed writer and retain any pre-existing authorization."""
         from pathlib import Path
 
         from .candidate_workspace import WorkspaceAccess
@@ -35,7 +35,9 @@ class ProposalRecovery:
                 evidence_refs=[key], evidence={"response_contract": {"stage": spec.stage, "operation": operation,
                     "schema": schema.__name__, "source_hash": tree_hash(Path(ref.source)), "failed_responses": count,
                     "candidate": ref.model_dump(), "unaccepted_response": invalid,
-                    "action_effect": "Correct metadata once with read-only access to the same sealed candidate; no file writes or checks."}})
+                    "action_effect": ("Complete unresolved metadata fields with read-only access to this sealed candidate."
+                                      if isinstance(engine.agent, ProviderRouter) else
+                                      "Correct metadata once with read-only access to the same sealed candidate; no file writes or checks.")}})
             state = {"version": 1, "identity": identity, "phase": "rejected",
                      "active": {"attempt": count, "failure": failure.model_dump()}}
             store.checkpoints(spec.run, {key: state, counter: count})
