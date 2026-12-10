@@ -174,7 +174,7 @@ def context_basis_current(value, context):
     return value == expected
 
 
-def validate_review(value, basis, source):
+def validate_review(value, basis, source, *, criterion_id=None):
     raw = value.model_dump() if hasattr(value, "model_dump") else value
 
     def fail(code):
@@ -190,7 +190,8 @@ def validate_review(value, basis, source):
         fail("stale_review_binding")
     criteria = {row["id"]: row for row in basis["criteria"]}
     coverage = {row.criterion_id: row for row in review.coverage}
-    if len(coverage) != len(review.coverage) or set(coverage) != set(criteria):
+    expected = set(criteria) if criterion_id is None else {criterion_id}
+    if not expected <= criteria.keys() or len(coverage) != len(review.coverage) or set(coverage) != expected:
         fail("incomplete_or_duplicate_coverage")
 
     def references(refs, *, observation=False):
@@ -218,7 +219,7 @@ def validate_review(value, basis, source):
     blocking = set()
     for finding in review.findings:
         references(finding.evidence_refs, observation=True)
-        if finding.criterion_id not in criteria:
+        if finding.criterion_id not in expected:
             fail("unknown_normative_criterion")
         if finding.kind == "advisory":
             if finding.severity != "minor" or finding.owner != "prototype":
@@ -227,8 +228,8 @@ def validate_review(value, basis, source):
         if finding.severity not in {"blocking", "major"}:
             fail("unresolved_finding_must_block")
         row = coverage[finding.criterion_id]
-        expected = "violated" if finding.kind == "defect" else "unverified"
-        if row.status != expected:
+        expected_status = "violated" if finding.kind == "defect" else "unverified"
+        if row.status != expected_status:
             fail("finding_coverage_disagreement")
         blocking.add(finding.criterion_id)
         if finding.owner == "prototype":
@@ -251,6 +252,8 @@ def validate_review(value, basis, source):
     unresolved = {row.criterion_id for row in review.coverage if row.status in {"violated", "unverified"}}
     if unresolved != blocking or review.approved == bool(blocking):
         fail("verdict_requires_grounded_findings")
+    if criterion_id is not None:
+        return review
     assessments = review.visual_assessment
     if assessments is None or len(assessments) != len(DIMENSIONS) or {r.dimension for r in assessments} != set(DIMENSIONS):
         fail("incomplete_visual_assessment")

@@ -195,6 +195,10 @@ class ProgressDisplay:
         key = data.get("attempt", data.get("activity", "agent"))
         if kind == "agent.started":
             self.start(key, agent_label(data), when)
+        elif kind == "review.completion":
+            stage = {"prototype": "原型", "research": "研究", "plan": "规划"}.get(data["stage"], "独立审查")
+            self.message(f"{stage}补审核验 {data['verified']}/{data['total']} 项，本轮新增 {data['added']} 项。"
+                         + (data["stopped"] or ""))
         elif kind == "provider.changed":
             self.message(f"当前 provider：{data['to']}")
         elif kind == "activity.started":

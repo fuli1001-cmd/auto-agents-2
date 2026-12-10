@@ -1432,6 +1432,9 @@ class WorkflowEngine:
                     self.store.event(rid, "review.authority_invalid", {"code": exc.details["code"], "artifact": ref})
                     raise
             return result
+        from .prototype_review_completion import PrototypePart
+        if isinstance(result, PrototypePart):
+            return result
         return validate_provider_review(result, context, store=self.store, artifacts=self.artifacts, run=rid)
 
     def _prototype_rejection(self, review, *, product_replan=True):

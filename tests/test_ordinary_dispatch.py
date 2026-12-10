@@ -416,12 +416,17 @@ else:
     result = prototype_verdict(context).model_dump(mode="json")
     if case == "prototype-bad-basis":
         result["basis_hash"] = "0" * 64
-    if case.startswith("prototype-correction"):
+    if supplemental := context.get("prototype_review_completion"):
+        rows = [row for row in result["coverage"] if row["criterion_id"] in supplemental["pending_criterion_ids"]]
+        if case.endswith("-stalled"):
+            rows = []
+        result.update(coverage=rows, dispositions=[])
+    elif case.startswith("prototype-correction"):
         feedback = (context.get("validation_feedback") or {}).get("prototype_coverage")
         if feedback:
             assert feedback["missing_criterion_ids"] == [result["coverage"][0]["criterion_id"]]
             assert feedback["unknown_criterion_rows"] == [1]
-        if not feedback or case == "prototype-correction-twice":
+        if not feedback or case != "prototype-correction":
             result["coverage"][0]["criterion_id"] += "-fixture-typo"
 sys.argv[2] = json.dumps(result)
 """
@@ -1845,14 +1850,14 @@ async def test_fresh_prototype_managed_review_needs_exact_browser_basis_and_stil
         assert store.get(run, "prototype") is None and store.get(run, "prototype_approval") is None
 
 
-@pytest.mark.parametrize("case", ["prototype-correction", "prototype-correction-twice"])
+@pytest.mark.parametrize("case", ["prototype-correction", "prototype-correction-twice", "prototype-correction-stalled"])
 async def test_managed_prototype_coverage_correction_preserves_the_candidate(product, monkeypatch, case):
     from browser_fixtures import prototype_rows
 
     from auto_agents_2 import ordinary_coverage_recovery
     from auto_agents_2.candidate_workspace import current_execution
     from auto_agents_2.engine import Replan
-    from auto_agents_2.errors import ControllerContractError, PrototypeBrowserError, RecoveryPathExhausted
+    from auto_agents_2.errors import ControllerContractError, PrototypeBrowserError
     from auto_agents_2.models import IntakeResult
 
     engine, source, alias, kind, _ = product
@@ -1940,15 +1945,24 @@ async def test_managed_prototype_coverage_correction_preserves_the_candidate(pro
             assert store.get(run, "prototype/pending")["report"] == frozen_report
             await prepare()
             assert human and store.get(run, "prototype/pending")["integrated"]
-        else:
+        elif case.endswith("-stalled"):
+            from auto_agents_2.review_completion import ReviewCompletionStopped
             for _ in range(2):
-                with pytest.raises(RecoveryPathExhausted, match="after its format correction"):
+                with pytest.raises(ReviewCompletionStopped, match="连续两轮"):
                     await prepare()
-            assert not human and store.get(run, "prototype_approval") is None
+            assert not human and "review" not in store.get(run, "prototype/pending")
+        else:
+            await prepare()
+            assert human and store.get(run, "prototype/pending")["integrated"]
             assert store.get(run, proposal_key)["authority_rejections"] == 2
             assert store.get(run, "invocation/" + operation) is None
 
-    assert started() == [*before, decision_key + "/1", retry]
+    expected = [*before, decision_key + "/1", retry]
+    if not inherited:
+        expected.append("prototype-review-completion/" + proposal_key.rsplit("/", 1)[-1] + "/round/1")
+        if case.endswith("-stalled"):
+            expected.append(expected[-1].removesuffix("/1") + "/2")
+    assert started() == expected
     assert len(browser) == (2 if inherited else 1)
     assert store.get(run, "prototype/pending")["report"] == frozen_report
     assert store.get(run, "provider-result/" + operation) is None

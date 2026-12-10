@@ -219,6 +219,8 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
             "transport_identity": identity}:
         raise StateConflict("Ordinary design correction lost its originally issued review")
     rows.update(_managed_rejection(store, source.engine.artifacts, db, get, claim, selection, identity,
+                                  phases=(("structured_response", "response_schema_validation")
+                                          if source.route == "completion" else ("structured_response",)),
                                   reject_refusal=source.access.purpose in {"research_review", "plan_review", "prototype_review"}))
     if persisted:
         # Engine normalization links its logical operation to the corrected
@@ -236,7 +238,8 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
     return identity, attempt
 
 
-def _managed_rejection(store, artifacts, db, get, claim, selection, identity, *, reject_refusal):
+def _managed_rejection(store, artifacts, db, get, claim, selection, identity, *, reject_refusal,
+                       phases=("structured_response",)):
     run, attempt, operation, stage, provider = (claim[name] for name in
                                                 ("run", "attempt", "operation", "stage", "provider"))
     cleanup = require_cleanup(store, run, {"attempt": attempt, "operation": operation, "stage": stage,
@@ -253,10 +256,11 @@ def _managed_rejection(store, artifacts, db, get, claim, selection, identity, *,
         raise StateConflict("Ordinary review correction lost its managed failure evidence") from exc
     expected = {"version": 1, "authority": "provider_failure_observation", "run_id": run, "attempt": attempt,
                 "stage": stage, "operation": operation, "provider": provider,
-                "input_identity": identity, "phase": "structured_response", "category": "controller_rejected",
+                "input_identity": identity, "category": "controller_rejected",
                 "returncode": 0, "terminal_count": 1, "terminal_failure_count": 0,
                 "projection_complete": True, "result_seen": True, "decoder_finished": True}
-    if not isinstance(evidence, dict) or any(evidence.get(key) != value for key, value in expected.items()):
+    if (not isinstance(evidence, dict) or evidence.get("phase") not in phases
+            or any(evidence.get(key) != value for key, value in expected.items())):
         raise StateConflict("Ordinary review correction did not follow a completed response rejection")
     if reject_refusal:
         from .clarify_anchor_recovery import _native_refusal

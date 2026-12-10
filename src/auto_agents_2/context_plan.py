@@ -44,7 +44,7 @@ CONTRACTS = {
                   "controller_browser_report", "previous_prototype", "prototype", "design_evidence", "browser_evidence",
                   "controller_prototype_reentry", "controller_prototype_output",
                   "unresolved_issues", "controller_prototype_contract", "prototype_requirement_source", "prototype_review_basis",
-                  "controller_prototype_review_reading"},
+                  "controller_prototype_review_reading", "prototype_review_completion"},
     "design": {"specification", "project", "provider_research", "prototype", "design_answer", "design",
                "design_review_evidence", "design_documents", "research_review_notes"},
     "plan": {"specification", "project", "design", "provider_research", "prototype", "plan",

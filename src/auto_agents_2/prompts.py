@@ -212,7 +212,11 @@ class PromptCompiler:
             from .prototype_review import review_instructions
             task += prototype_instructions(purpose, context)
             if stage == "review":
-                task += review_instructions()
+                if context.get("prototype_review_completion"):
+                    task += (" Apply the prototype review rules to the pending rows only. "
+                             "Follow prototype_review_completion for prior findings and the combined verdict.")
+                else:
+                    task += review_instructions()
         if stage == "decision":
             task += (" When scope.candidates offers prototype_recheck, the controller can recapture and independently "
                      "review the existing approved prototype without regenerating it or reapproving its design. "

@@ -242,7 +242,9 @@ class WorkflowAuthority:
         from .plan_review_completion import PlanReviewPart
         from .research_review_completion import ResearchReviewPart
 
-        if isinstance(result, (PlanReviewPart, ResearchReviewPart)):
+        from .prototype_review_completion import PrototypePart
+
+        if isinstance(result, (PlanReviewPart, ResearchReviewPart, PrototypePart)):
             return None
         basis = context.get("controller_review_basis")
         if not basis:

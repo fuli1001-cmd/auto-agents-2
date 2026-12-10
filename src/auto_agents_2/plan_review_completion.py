@@ -4,6 +4,7 @@ from dataclasses import replace
 
 from pydantic import Field, create_model
 
+from . import review_completion as completion
 from .contract_reentry import RevisionDisposition
 from .errors import InvalidStructuredResponse, RecoveryPathExhausted
 from .faults import StateConflict
@@ -25,7 +26,6 @@ PREFIX = "plan-review-completion/"
 OPERATION = "plan-review"
 INVOCATION = "invocation/" + OPERATION
 _CURRENT = ContextVar(CONTEXT, default=None)
-_NO_PROGRESS = 2
 _RETAINED_DISPATCH = "Plan review still has a retained original dispatch"
 
 FindingEvidence = create_model(
@@ -124,13 +124,11 @@ def _verified_items(part, basis, pending):
         row, = rows
         # Check this criterion with the normal authority validator. Overall
         # obligations, revisions and verdict are checked against the full basis.
-        local = {**basis, "criteria": [criterion], "unsupported": [], "correction": None, "revision": None}
-        local["hash"] = digest({key: value for key, value in local.items() if key != "hash"})
         verdict = {"approved": row["status"] not in {"violated", "unverified"}, "summary": "",
                    "choices_complete": True, "requirements_preserved": True, "obligations": [],
-                   "amendments": [], "explanation": "Criterion validation"}
+                   "amendments": [], "revision_dispositions": [], "explanation": "Criterion validation"}
         try:
-            validate_review(_canonical(verdict, local, [row]), local)
+            validate_review(_canonical(verdict, basis, [row]), basis, criterion_id=cid)
         except InvalidAuthorityReview:
             continue
         verified[cid] = row
@@ -364,21 +362,27 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
     selection = engine.config.resolve_ordinary("review")["fingerprint"]
     binding = {"basis": basis["hash"], "generation": generation, "selection": selection, "legacy": digest(legacy)}
     state = store.get(rid, key)
+    def checkpoint(previous, updated):
+        completion.save(store, rid, key, previous, updated, stage="plan", total=len(basis["criteria"]),
+                        guards=updated["observations"])
+
     if state is None:
         state = {**binding, "round": 1, "items": {}, "observations": {}, "no_progress": 0}
-        store.checkpoint(rid, key, state)
+        checkpoint(None, state)
     engine.authoring.candidates.verify_seal(access.candidate, access.input_seal)
     _retire_handoff_question(source, generation)
-    while True:
+
+    def prepare(state):
         engine.authoring.candidates.verify_seal(access.candidate, access.input_seal)
         if (any(state.get(name) != value for name, value in binding.items())
                 or basis["source_identity"] != engine.authority.identity(rid)
                 or any(digest(store.get(rid, name)) != identity for name, identity in state["observations"].items())):
             raise StateConflict("Plan review completion inputs or retained observations changed")
-        if state.get("result"):
-            return _publish(source, key, state)
-        if state.get("stopped"):
-            raise PlanReviewStopped(key, state["stopped"])
+        if store.get(rid, key) != state or store.get(rid, "control/cancel"):
+            raise StateConflict("Plan review progress is no longer current")
+        return state
+
+    async def step(state):
         if (legacy or state["round"] > 1) and not engine.config.load().automation.enabled:
             raise PlanReviewStopped(key, "规划审查进度已保留，当前配置未启用自动补审。")
         child = _child(key, state)
@@ -413,11 +417,15 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
         items = {**state["items"], **added}
         result = (_complete(part, basis, items, request)
                   if part is not None and len(added) == len(pending) == len(part.criteria) else None)
-        no_progress = 0 if added else state["no_progress"] + 1
-        state = {**state, "items": items, "observations": {**state["observations"], **evidence},
-                 "round": state["round"] + 1, "no_progress": no_progress}
+        progress = completion.advance_progress(state, items)
+        state = {**state, **progress, "items": items, "observations": {**state["observations"], **evidence},
+                 "round": state["round"] + 1}
         if result is not None:
             state["result"] = engine.artifacts.put(result, "completed_plan_review")
-        elif no_progress >= _NO_PROGRESS:
+        elif completion.stalled(state):
             state["stopped"] = "规划审查连续两轮未增加可核验结果，进度已保存。"
-        store.checkpoint(rid, key, state)
+        return state
+
+    return await completion.drive(state, prepare=prepare, step=step, checkpoint=checkpoint,
+                                  publish=lambda current: _publish(source, key, current),
+                                  stopped=lambda current: PlanReviewStopped(key, current["stopped"]))

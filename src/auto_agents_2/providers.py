@@ -1156,8 +1156,10 @@ class ProviderRouter:
                         DecisionService.validate(DecisionRequest.model_validate(semantic_context["decision_request"]), result)
                     elif shared.role == "read_only" and shared.purpose == "prototype_review":
                         from .prototype_review import validate_provider_review
-                        validate_provider_review(result, semantic_context, store=self.store,
-                                                 artifacts=artifact_store, run=run_id)
+                        from .prototype_review_completion import PrototypePart
+                        if not isinstance(result, PrototypePart):
+                            validate_provider_review(result, semantic_context, store=self.store,
+                                                     artifacts=artifact_store, run=run_id)
                     elif shared.role == "read_only" and shared.purpose not in {"visual_comparison", "diagnosis"}:
                         self._validate_ordinary_review(run_id, operation, result, semantic_context, artifact_store)
                     verify_review_materials()

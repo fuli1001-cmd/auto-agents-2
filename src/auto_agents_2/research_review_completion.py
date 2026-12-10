@@ -3,19 +3,18 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
-from pathlib import Path
 
 from pydantic import ValidationError
 
-from .errors import AA2Error, InvalidStructuredResponse, PolicyViolation
+from .errors import InvalidStructuredResponse, PolicyViolation
 from .faults import StateConflict
 from .models import Finding, Record
 from .review_authority import AuthorityAssessment, InvalidAuthorityReview, validate_review
 from .util import digest
 
 
-class ReviewCompletionStopped(AA2Error):
-    code = "REVIEW_COMPLETION_STOPPED"
+from . import review_completion as completion
+from .review_completion import ReviewCompletionStopped
 
 
 class ResearchReviewPart(Record):
@@ -26,7 +25,6 @@ class ResearchReviewPart(Record):
 
 
 _CURRENT = ContextVar("research_review_completion", default=None)
-_NO_PROGRESS = 2
 _STATE_VERSION = 2
 _VERDICT_ERRORS = {
     "approval_requires_complete_assessment": "通过结论缺少完整的核对依据",
@@ -42,16 +40,6 @@ def retains_initial_response(code):
         "incomplete_or_duplicate_coverage", "cite_specific_due_acceptance_clause", "invalid_research_date_citation",
         "invalid_research_version_impact", "research_version_dispute_requires_impact",
     }
-
-
-def _policy():
-    # A corrected implementation may resume the exact saved state. Restarting
-    # the same implementation must not reset a zero-progress stop.
-    return digest([digest(Path(__file__).with_name(name).read_bytes()) for name in (
-        "research_review_completion.py", "review_authority.py", "review_reading.py", "providers.py",
-        "ordinary_provider_ticket.py", "ordinary_coverage_recovery.py", "proposal_recovery.py",
-        "context_plan.py", "prompts.py", "engine.py", "research_gate.py",
-    )])
 
 
 def _validate_item(basis, cid, item, artifacts):
@@ -226,7 +214,9 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
     key = "research-review-completion/" + rejection_key.rsplit("/", 1)[-1]
     source = _Source(engine, run, operation, request, schema, work, access, rejection_key,
                      rejection, "retry", stage="review")
-    policy = _policy()
+    def checkpoint(previous, updated):
+        completion.save(store, run, key, previous, updated, stage="research", total=len(all_ids))
+
     state = store.get(run, key)
     if state is None:
         items, errors = {}, {}
@@ -243,7 +233,7 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
         code = rejection.get("authority_validation", {}).get("code")
         if code in _AMENDMENT_ERRORS and len(items) == len(all_ids):
             state["validation_feedback"] = {"overall_verdict": code}
-        store.checkpoint(run, key, state)
+        checkpoint(None, state)
         cycle = digest([rejection["active"]["failure"]["origin_id"],
                         rejection["active"]["failure"]["id"], rejection["active"]["attempt"]])
         store.supersede_questions(run, "recovery-cycle/" + digest([cycle, "proposal-response"]))
@@ -251,35 +241,45 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
             or state["rejection"] != digest(rejection)
             or set(state["items"]) - set(all_ids)):
         raise ReviewCompletionStopped("研究复审的报告或准则发生变化。进度已保存。")
-    while True:
-        engine.authoring.candidates.verify_seal(access.candidate, access.input_seal)
-        if saved := state.get("result"):
-            from .issues import IssueLedger
-            from .plan_review_recovery import PlanReviewRecovery
+    def publish(state):
+        saved = state["result"]
+        from .issues import IssueLedger
+        from .plan_review_recovery import PlanReviewRecovery
 
-            result = engine._validate_stage_response(schema.model_validate(engine.artifacts.json(saved)),
-                                                     "review", request, run)
-            engine.authority.record(run, result, request, operation)
-            IssueLedger(store, engine.artifacts).record(run, PlanReviewRecovery(engine).issue_scope(run, operation),
-                                                        result, request)
-            store.checkpoint(run, "research-review-completed/" + operation, {
-                "result": result.model_dump(), "candidate_seal": access.input_seal,
-                "workspace_access": digest(access.model_dump()),
-            })
-            return result
-        if stopped := state.get("stopped"):
-            if stopped == policy:
-                raise ReviewCompletionStopped(state["message"])
-            state = {**state, "stopped": None, "no_progress": 0}
-            store.checkpoint(run, key, state)
+        result = engine._validate_stage_response(schema.model_validate(engine.artifacts.json(saved)),
+                                                 "review", request, run)
+        engine.authority.record(run, result, request, operation)
+        IssueLedger(store, engine.artifacts).record(run, PlanReviewRecovery(engine).issue_scope(run, operation),
+                                                    result, request)
+        store.checkpoint(run, "research-review-completed/" + operation, {
+            "result": result.model_dump(), "candidate_seal": access.input_seal,
+            "workspace_access": digest(access.model_dump()),
+        })
+        return result
+
+    def prepare(state):
+        engine.authoring.candidates.verify_seal(access.candidate, access.input_seal)
+        if (store.get(run, key) != state or store.get(run, "control/cancel")
+                or basis["source_identity"] != engine.authority.identity(run)):
+            raise StateConflict("Research review inputs or progress changed")
+        if state.get("result") or state.get("stopped"):
+            return state
+        if not engine.config.load().automation.enabled:
+            raise ReviewCompletionStopped("研究补审已保存，自动补审已关闭。")
         child = operation + "/coverage-completion/" + str(state["round"])
         provider = engine.config.load().active_provider
         existing = store.get(run, "infra/" + child + "/" + provider) or store.get(run, "invocation/" + child)
         if state["version"] == 1 and not existing:
             # Leave an already dispatched request in its original format. A
             # later unused operation can revalidate the remaining old rows.
-            state = _upgrade_items(state, basis, engine.artifacts)
-            store.checkpoint(run, key, state)
+            upgraded = _upgrade_items(state, basis, engine.artifacts)
+            checkpoint(state, upgraded)
+            return upgraded
+        return state
+
+    async def step(state):
+        child = operation + "/coverage-completion/" + str(state["round"])
+        provider = engine.config.load().active_provider
         pending = [cid for cid in all_ids if cid not in state["items"]]
         context = _request(source, state, pending)
         part = None
@@ -307,22 +307,20 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
             except InvalidAuthorityReview as exc:
                 feedback["overall_verdict"] = exc.details["code"]
             else:
-                state = {**state, "items": items, "result": engine.artifacts.put(complete, "recovered_proposal")}
-                store.checkpoint(run, key, state)
-                continue
-        progress = len(items) > len(state["items"]) or corrections != previous_corrections
-        no_progress = 0 if progress else state["no_progress"] + 1
-        state = {**state, "round": state["round"] + 1, "items": items, "no_progress": no_progress,
+                return {**state, "items": items, "result": engine.artifacts.put(complete, "recovered_proposal")}
+        progress = completion.advance_progress(state, items, closed=set(previous_corrections).intersection(items))
+        state = {**state, **progress, "round": state["round"] + 1, "items": items,
                  "criterion_corrections": corrections, "validation_feedback": feedback}
         if state["version"] == 1:
             # The legacy child is now settled. The next operation can use
             # the updated criterion scope and show the validation feedback.
             state = _upgrade_items(state, basis, engine.artifacts)
-            if state["criterion_corrections"]:
-                state["no_progress"] = 0
-        if state["no_progress"] >= _NO_PROGRESS:
+        if completion.stalled(state):
             remaining = [cid for cid in all_ids if cid not in state["items"]]
             detail = (f"仍有 {len(remaining)} 项缺少可核验结论" if remaining else
                       _VERDICT_ERRORS.get(feedback.get("overall_verdict"), "整份结论仍未通过核对"))
-            state.update(stopped=policy, message=f"研究复审连续两轮没有进展，{detail}。进度已保存。")
-        store.checkpoint(run, key, state)
+            state.update(stopped=True, message=f"研究复审连续两轮没有进展，{detail}。进度已保存。")
+        return state
+
+    return await completion.drive(state, prepare=prepare, step=step, publish=publish, checkpoint=checkpoint,
+                                  stopped=lambda current: ReviewCompletionStopped(current["message"]))

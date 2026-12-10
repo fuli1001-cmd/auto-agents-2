@@ -455,7 +455,12 @@ def status(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
         tasks = ((store.get(current["id"], "plan", {}) or {}).get("tasks", []) if current else [])
         delivery = ({name: current["data"][name] for name in ("delivery_phase", "delivery_commit")
                      if name in current["data"]} if current else {})
-        console.print_json(data={"run": current, "questions": store.pending(current["id"]) if current else [],
+        reviews = []
+        if current:
+            with store.connect() as db:
+                reviews = [value for _, value in store.checkpoint_rows_db(
+                    db, current["id"], prefix="review-completion/status/")]
+        console.print_json(data={"review_completion": reviews, "run": current, "questions": store.pending(current["id"]) if current else [],
                                 **prototype,
                                 "automation_policy": {"enabled": cfg.automation.enabled,
                                     "continuation": "rules_then_decision", "count_limits_enforced": False,

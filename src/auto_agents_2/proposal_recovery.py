@@ -89,7 +89,7 @@ class ProposalRecovery:
                      workspace_access=None, interactive_retry=True):
         from . import coverage_rereview
         from . import ordinary_coverage_recovery as coverage
-        from . import plan_review_completion
+        from . import plan_review_completion, prototype_review_completion
         from .delivery_review_correction import (
             authorization_publication,
             dispatch_scope,
@@ -151,6 +151,9 @@ class ProposalRecovery:
                 if plan_review_completion.applies(engine, rid, stage, operation, workspace_access, state, key):
                     return await plan_review_completion.resume(engine, rid, operation, context, schema, work,
                                                                workspace_access, key, state)
+                if prototype_review_completion.applies(engine, stage, operation, workspace_access, state):
+                    return await prototype_review_completion.resume(engine, rid, operation, context, schema, work,
+                                                                    workspace_access, key, state)
                 if state.get("authority_rejections", 0) >= 2:
                     raise RecoveryPathExhausted({owner: {"evidence": key}},
                         "The same frozen review authority request failed after its format correction. "
