@@ -166,10 +166,12 @@ _SAME_PROVIDER_DESIGN_RESUME = ContextVar("aa2_same_provider_design_resume", def
 
 
 class Replan(AA2Error):
-    def __init__(self, stage: str, reason: str, *, supersede_keys=(), design_rejection=None, diagnostic=None, repair_review=None):
+    def __init__(self, stage: str, reason: str, *, supersede_keys=(), design_rejection=None, diagnostic=None,
+                 repair_review=None, prototype_failure=None):
         self.stage, self.reason = stage, reason
         self.diagnostic = diagnostic
         self.repair_review = repair_review
+        self.prototype_failure = prototype_failure
         self.supersede_keys = list(supersede_keys)
         self.design_rejection = design_rejection
         super().__init__(reason)
@@ -702,6 +704,18 @@ class WorkflowEngine:
 
             self.store.prepare_replan(rid, exc.stage, exc.reason,
                 owner=lambda db, pending: bind_pending(self, rid, db, pending, exc.design_rejection))
+        elif exc.prototype_failure is not None:
+            from .prototype_recovery import PENDING
+
+            def bind_prototype_failure(db, pending):
+                phase = self.store.checkpoint_get_db(db, rid, PENDING) or {}
+                if (exc.stage != "prototype" or digest(phase.get("candidate")) != exc.prototype_failure["candidate"]
+                        or digest(phase.get("document")) != exc.prototype_failure["document"]):
+                    raise StateConflict("Prototype changed before journaling its gate failure")
+                return {**pending, "controller_owned": True, "supersede_keys": exc.supersede_keys,
+                        "prototype_failure": exc.prototype_failure}
+
+            self.store.prepare_replan(rid, exc.stage, exc.reason, owner=bind_prototype_failure, diagnostic=exc.diagnostic)
         else:
             pending = self.store.prepare_replan(rid, exc.stage, exc.reason, diagnostic=exc.diagnostic, repair_review=exc.repair_review)
             self.store.checkpoint(rid, "replanning/pending", {**pending, "controller_owned": True,
@@ -794,6 +808,20 @@ class WorkflowEngine:
     async def _grant_replan(self, rid, pending):
         from .design_rejection import CorrectedDesignRejection, DesignRejection
 
+        publication = None
+        if pending.get("prototype_failure"):
+            from .prototype_recovery import PENDING, require_observation
+            phase = self.store.get(rid, PENDING, {})
+            specification = self.store.get(rid, "clarify", {})
+            require_observation(self, rid, pending, phase, specification)
+
+            def publication(db, *_):
+                get = self.store.checkpoint_get_db
+                if get(db, rid, PENDING) != phase or get(db, rid, "clarify") != specification:
+                    raise StateConflict("Prototype recovery inputs changed before authorization")
+                require_observation(self, rid, pending, phase, specification)
+                return {}
+
         corrected = CorrectedDesignRejection.load(self, rid, pending)
         if corrected is not None:
             with self.store.connect() as db:
@@ -860,6 +888,7 @@ class WorkflowEngine:
             candidates={stage: action}, controller_owned=True, supersede_keys=pending.get("supersede_keys", []),
             compare_reentry_reason=bool(pending.get("controller_owned") and not review_evidence
                                         and rejection is None and not plan_repair),
+            **({"publication": publication} if publication is not None else {}),
             **({"design_rejection": rejection} if rejection is not None else {}))
         PlanReviewRecovery(self).evidence(rid, pending, work)
         if rejection is not None:

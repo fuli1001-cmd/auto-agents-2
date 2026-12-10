@@ -131,6 +131,9 @@ def question_for_display(prompt, interaction):
             reason = explanation
             break
     lines = [f"是否继续一轮，{action}？"]
+    scenario = re.search(r"(?m)^原型场景声明：([^\n]+)$", prompt)
+    if scenario:
+        lines.append(user_text(scenario[1]))
     if repeated:
         lines.append("上一轮处理后，同一个问题仍然存在。")
     if reason:

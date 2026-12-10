@@ -1456,9 +1456,11 @@ class Store:
             db.execute("UPDATE runs SET status='RUNNING',stage=?,updated=?,data=? WHERE id=?",
                        (pending["stage"], now(), json.dumps(body), rid))
             delete_query_db(db, "SELECT slot_order FROM checkpoint_records WHERE run_id=? AND key='replanning/pending'", (rid,))
+            prototype_failure = pending.get("prototype_failure", {})
             self._event(db, rid, "replan.completed", {"stage": pending["stage"], "replans": body["replans"],
                 "recovery_refs": recovery_refs, "granted": pending["granted"],
-                **({"diagnostic": pending["display_diagnostic"]} if pending.get("display_diagnostic") else {})})
+                **({"diagnostic": pending["display_diagnostic"]} if pending.get("display_diagnostic") else {}),
+                **({"scenario_declaration": prototype_failure["detail"]} if prototype_failure.get("kind") == "declaration" else {})})
 
     def ensure_contract_reentry(self, rid):
         """Conservative migration of an open pre-protocol rebuild, under one snapshot."""

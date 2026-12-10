@@ -1,0 +1,86 @@
+"""Source-bound observations for corrections to an unaccepted prototype."""
+from pathlib import Path
+
+from .candidate_workspace import CandidateRef
+from .faults import StateConflict
+from .ui_comparison import ScenarioDeclarationError, document_text, scenario_declarations
+from .util import digest, scrub_text
+
+PENDING = "prototype/pending"
+REPORT = "docs/aa2/prototype.md"
+BROWSER_FAILURES = {"prototype_route", "prototype_ambiguous_action", "prototype_text_mismatch", "prototype_page_error"}
+
+
+def declarations(engine, phase, requirements):
+    document = phase["document"]
+    actions = document["browser_actions"]
+    routes = engine.approvals.routes(Path(phase["candidate"]["source"]), actions)
+    return scenario_declarations(document_text(engine, document), actions, requirements, routes=routes)
+
+
+def _observation(phase, kind, code, target, detail):
+    return {"version": 1, "kind": kind, "code": code, "target": target, "detail": detail,
+            "candidate": digest(phase["candidate"]), "document": digest(phase["document"]),
+            "specification": phase["spec"]["contracts"]["specification"]}
+
+
+def declaration_failure(phase, error):
+    return {**_observation(phase, "declaration", error.code, f"{REPORT}/{error.target}", str(error)),
+            "document_only": error.document_only}
+
+
+def browser_failure(phase, report):
+    code = report.get("failure_kind")
+    if code not in BROWSER_FAILURES or not report.get("error"):
+        return None
+    document = phase["document"]
+    binding = phase.get("browser_started") or {}
+    if (not phase.get("report") or binding.get("candidate") != phase["candidate"]
+            or binding.get("seal") != phase["candidate"]["seal"] or report.get("candidate") != phase["candidate"]
+            or report.get("execution_binding") != digest(binding)
+            or report.get("source_hash") != phase.get("fingerprint") or report.get("version") != phase.get("browser_version")
+            or report.get("actions_hash") != digest(document["browser_actions"])):
+        raise StateConflict("Prototype browser failure lost its candidate and execution binding")
+    row = next((row for row in reversed(report["results"]) if row.get("errors")), {})
+    failed = row.get("failed_action") or {}
+    if code != "prototype_route" and not row:
+        return None
+    if code in {"prototype_text_mismatch", "prototype_ambiguous_action"} and not failed:
+        return None
+    if failed:
+        sequence = [action for action in document["browser_actions"] if action["route"] == row.get("route")]
+        completed = row.get("actions", [])
+        if sequence[:len(completed) + 1] != [*completed, failed]:
+            raise StateConflict("Prototype browser failure lost its original action")
+    target = "prototype-browser/" + digest([row.get("route"), failed])
+    detail = code
+    if row:
+        detail += f" at viewport {row['viewport']}: " + scrub_text(row["errors"][0])[:500]
+    return {**_observation(phase, "browser", code, target, detail), "report": phase["report"]}
+
+
+def require_observation(engine, rid, pending, phase, specification):
+    """Reconstruct a journaled observation from its exact sealed input or report."""
+    fact = pending["prototype_failure"]
+    if (pending.get("stage") != "prototype" or phase.get("candidate", {}).get("run") != rid
+            or phase.get("phase") != "sealed" or digest(phase.get("candidate")) != fact.get("candidate")
+            or digest(phase.get("document")) != fact.get("document")
+            or digest(specification) != fact.get("specification")):
+        raise StateConflict("Prototype recovery lost its original candidate and document")
+    ref = CandidateRef.model_validate(phase["candidate"])
+    engine.authoring.candidates.verify_seal(ref, ref.seal)
+    actual = None
+    if fact.get("kind") == "declaration":
+        try:
+            declarations(engine, phase, [row["id"] for row in specification["requirements"]])
+        except ScenarioDeclarationError as error:
+            actual = declaration_failure(phase, error)
+    elif fact.get("kind") == "browser" and phase.get("report") == fact.get("report") and fact.get("report"):
+        try:
+            report = engine.artifacts.json(fact["report"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StateConflict("Prototype recovery lost its original browser report") from exc
+        actual = browser_failure(phase, report)
+    if actual != fact:
+        raise StateConflict("Prototype recovery observation changed after it was recorded")
+    return fact

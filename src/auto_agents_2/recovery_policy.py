@@ -486,6 +486,7 @@ class RecoveryPolicy:
                        and grant.get(slot, 0) > 0)
         rule = established or correction or not self.store.get(rid, rule_key)
         repeated_reentry = False
+        prototype_failure = (failure.evidence.get("pending") or {}).get("prototype_failure")
         required_diagnosis = failure.evidence.get("source_correction_diagnosis")
         if required_diagnosis:
             correction = failure.evidence.get("authority_correction") or {}
@@ -509,6 +510,12 @@ class RecoveryPolicy:
                           and isinstance(previous.get("reason"), str))
             if same_stage:
                 repeated_reentry = reentry_reason(previous["reason"]) == reentry_reason(pending["reason"])
+                earlier = previous.get("prototype_failure")
+                if prototype_failure and earlier:
+                    repeated_reentry = all(prototype_failure[key] == earlier.get(key)
+                                           for key in ("kind", "code", "specification"))
+                elif prototype_failure and prototype_failure["kind"] == "browser":
+                    repeated_reentry |= previous.get("display_diagnostic") == prototype_failure["code"]
                 correction = failure.evidence.get("authority_correction")
                 previous_permit = previous.get("permit")
                 if correction and previous_permit:
@@ -545,7 +552,7 @@ class RecoveryPolicy:
         retained_intake = self.store.get(rid, "candidate/clarify") or {}
         has_repair_source = (schedule(self.store, rid, specification) or
                              retained_intake.get("integrated") and retained_intake.get("metadata") == specification)
-        if (has_repair_source and suggested.action not in {"diagnose", "blocked"}
+        if ((has_repair_source or prototype_failure) and suggested.action not in {"diagnose", "blocked"}
                 and (snapshot is None or snapshot["request"]["evidence"].get("repair_observations"))):
             observed = repair_history.observations(self.engine, rid, failure, suggested)
         history_guards, previous_attempts = repair_history.previous_attempts(self.store, rid, observed, permit_key)
@@ -556,7 +563,11 @@ class RecoveryPolicy:
         if previous_attempts and not cfg.enabled and not answered and not human_cycle:
             raise RecoveryPathExhausted({"repair_observations": list(previous_attempts)},
                                         "上一轮修复后问题仍在，需要诊断新的修法。")
-        if previous_attempts and cfg.enabled and not questions and not human_cycle:
+        if previous_attempts and prototype_failure and not has_repair_source:
+            routing = routing.model_copy(update={"route": "human", "reason_code": "repair_method_unconfirmed"})
+            trial_block = "现有检查记录无法支持另一种可验证的修法。"
+            rule = False
+        elif previous_attempts and cfg.enabled and not questions and not human_cycle:
             try:
                 assessment = await repair_history.diagnose(self.engine, rid, failure, observed, previous_attempts,
                                                            permit_key, choices, history_guards)
@@ -721,10 +732,15 @@ class RecoveryPolicy:
                 self.store.checkpoint(rid, "recovery/human-requirement", requirement.model_dump())
                 self.store.record_fault(rid, {"failure": failure.id, "phase": failure.phase, "route": "human",
                     "reason_code": requirement.kind, "human_requirement": requirement.model_dump()})
-                prompt = ("当前故障：\n" + failure_summary(check_rows(failure.evidence),
+                summary = failure_summary(check_rows(failure.evidence),
                         candidate_error=failure.evidence.get("candidate_error"),
                         validation_error=failure.evidence.get("validation_error"),
                         review=failure.evidence.get("review"), environment_error=failure.evidence.get("environment_error"))
+                if prototype_failure and prototype_failure["kind"] == "declaration":
+                    summary = "原型场景声明：" + prototype_failure["detail"]
+                elif prototype_failure:
+                    summary = "原型浏览器检查未通过。"
+                prompt = ("当前故障：\n" + summary
                     + "\n恢复需要人工决定：" + requirement.prompt()
                     + ("\n原恢复请求：" + suggested.reason if repeated_reentry or result.reason != suggested.reason else "")
                     + "\n允许范围：" + ("; ".join(t.id + ": " + ", ".join(t.allowed_paths) for t in scoped)

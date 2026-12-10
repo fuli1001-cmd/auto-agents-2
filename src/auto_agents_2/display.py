@@ -87,6 +87,7 @@ FAILURE_REASONS = {
 
 REPLAN_REASONS = {
     **FAILURE_REASONS,
+    "prototype_scenario_declaration": "原型说明中的场景声明需要修订",
     "prototype_review_scope": "独立审查发现需要先确认的产品要求",
     "prototype_review_defect": "独立审查发现有页面或交互不符合要求",
     "prototype_review_gap": "独立审查发现有要求缺少实际检查结果",
@@ -109,6 +110,8 @@ REPLAN_STAGE_REASONS = {
 
 def rollback_reason(data):
     stage = data.get("stage")
+    if stage == "prototype" and data.get("scenario_declaration"):
+        return user_text(data["scenario_declaration"])
     return REPLAN_REASONS.get(data.get("diagnostic"),
         REPLAN_STAGE_REASONS.get(stage, "当前结果需要修订后再核对"))
 

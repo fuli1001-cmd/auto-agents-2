@@ -67,7 +67,9 @@ PREREQUISITE_REASONS = {
 
 
 def _quotes_fact(quote, observation):
-    if observation.get("check") or "subject" in observation:
+    if observation.get("prototype_failure"):
+        values = [observation["prototype_failure"]["detail"]]
+    elif observation.get("check") or "subject" in observation:
         values = [observation.get("subject"), observation.get("check"), *(observation.get("reasons") or [])]
     elif observation.get("review"):
         values = [observation["observation"]]
@@ -87,6 +89,11 @@ def trial_keys(result, observed, prior):
 def observations(engine, rid, failure, suggested):
     raw = failure.evidence.get("review") or {}
     pending = failure.evidence.get("pending") or {}
+    prototype = pending.get("prototype_failure")
+    if prototype and pending.get("stage") == suggested.action == "prototype":
+        topic = digest(["prototype", prototype["kind"], prototype["code"], prototype["specification"]])
+        return {topic: [{"id": digest([topic, pending["generation"], prototype]),
+                         "prototype_failure": prototype, "generation": pending["generation"]}]}
     review_id = pending.get("repair_review") or (digest(raw) if isinstance(raw, dict) and raw.get("findings") else None)
     found = {}
     if review_id:
@@ -176,11 +183,14 @@ def validate(result, request):
         if isinstance(row, MethodComparison):
             current_fact = next(r for r in request["current"][topic] if r["id"] == identity)
             previous_fact = next(r for r in request["previous"][topic]["observations"] if r["id"] == row.previous_id)
+            previous_prototype = previous_fact.get("prototype_failure")
+            previous_targets = ({previous_prototype["target"]} if previous_prototype else
+                                set(request["method_targets"][topic]) |
+                                {item["target"] for item in request["previous"][topic].get("methods_tried", [])})
             if (row.previous_id == identity or not row.change_supported or not _quotes_fact(row.current_fact, current_fact)
                     or not _quotes_fact(row.previous_fact, previous_fact)
                     or row.target not in request["method_targets"][topic]
-                    or row.previous_target not in request["method_targets"][topic] and not any(
-                        item["target"] == row.previous_target for item in request["previous"][topic].get("methods_tried", []))
+                    or row.previous_target not in previous_targets
                     or (row.previous_strategy, row.previous_target) == (row.strategy, row.target)
                     or any(attempt["method"].strip().casefold() == row.next_method.strip().casefold()
                            for attempt in request["previous"][topic].get("methods_tried", []))
@@ -189,12 +199,39 @@ def validate(result, request):
                                             "现有检查记录无法支持另一种可验证的修法。")
 
 
-def method_targets(store, rid, observed, prior, failure, guards):
+def _prototype_history(engine, rid, observation, guards):
+    from .prototype_recovery import PENDING, require_observation
+
+    archive_key = f"recovery/gate-history/{observation['generation']}"
+    archive = engine.store.get(rid, archive_key) or {}
+    pending = archive.get("pending", {})
+    checkpoints = archive.get("checkpoints", {})
+    permit_key = pending.get("permit")
+    permit = engine.store.get(rid, permit_key) if permit_key else None
+    if (archive.get("version") != 1 or pending.get("generation") != observation["generation"]
+            or pending.get("prototype_failure") != observation["prototype_failure"] or not permit
+            or permit.get("phase") != "completed" or permit.get("outcome") != {"status": "gate_reset", "stage": "prototype"}
+            or permit.get("authority_failure", {}).get("evidence", {}).get("pending", {}).get("prototype_failure")
+               != observation["prototype_failure"]):
+        raise StateConflict("Previous prototype repair lost its exact archived observation")
+    require_observation(engine, rid, pending, checkpoints.get(PENDING, {}), engine.store.get(rid, "clarify", {}))
+    guards.update({archive_key: archive, permit_key: permit})
+
+
+def method_targets(engine, rid, observed, prior, failure, guards):
+    store = engine.store
     targets = {}
     research = store.get(rid, "candidate/provider_research") or {}
     for topic in prior:
         targets[topic] = {}
+        for fact in prior[topic].get("observations", []):
+            if fact.get("prototype_failure"):
+                _prototype_history(engine, rid, fact, guards)
         for fact in observed[topic]:
+            if fact.get("prototype_failure"):
+                proof = fact["prototype_failure"]
+                targets[topic][proof["target"]] = proof["detail"]
+                continue
             if fact.get("check"):
                 targets[topic]["check/" + fact["check"]] = fact.get("subject")
             if fact.get("review"):
@@ -259,7 +296,7 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
         validate(retained, context)
         context["previous_diagnosis"] = retained.model_dump()
         guards.update({old_key: old, "invocation/" + old_key: original})
-    targets = method_targets(store, rid, observed, prior, failure, guards)
+    targets = method_targets(engine, rid, observed, prior, failure, guards)
     context.update(method_protocol=METHOD_PROTOCOL, method_targets=targets)
     owner = {"version": METHOD_PROTOCOL, "candidate": ref.model_dump(), "request": digest(context),
              "authority_sources": engine.authority.identity(rid), "permit": permit_key, "intake_review": digest(intake["review"]) if reviewing_intake else None,

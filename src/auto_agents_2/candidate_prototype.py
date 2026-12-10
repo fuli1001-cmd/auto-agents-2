@@ -15,15 +15,15 @@ from .errors import AA2Error, PROTOTYPE_BROWSER_INTERRUPTED
 from .faults import StateConflict
 from .models import DocumentMetadata, ReviewResult
 from .prototype_contract import design_selection_feedback
+from .prototype_recovery import PENDING as KEY
+from .prototype_recovery import REPORT, browser_failure, declaration_failure, declarations, require_observation
 from .prototype_review import review_valid
-from .ui_comparison import PROTOTYPE_WIRE, REFERENCE, document_text, enabled, observed_reference
+from .ui_comparison import PROTOTYPE_WIRE, REFERENCE, ScenarioDeclarationError, bind_scenario_views, enabled
 from .util import digest
 from .visual_design import UIDesign
 from .visual_study import prepare_study
 from .workspace import git, tree_hash
 
-KEY = "prototype/pending"
-REPORT = "docs/aa2/prototype.md"
 MISSING_PAGE_SCOPE = (
     "The prototype source has no HTML pages and prototype_paths grants no paths under design/prototypes/. "
     "Amend the specification to include the affected HTML entry points and required local assets, "
@@ -161,7 +161,7 @@ class CandidatePrototype:
                 request["controller_ui_scenarios"] = PROTOTYPE_WIRE
             base = engine.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/prototype",
                                                 "aa2: accepted prototype inputs")
-            parent, parent_sync = None, None
+            parent, parent_sync, scenario_repair = None, None, None
             generation = self.store.run(rid)["data"].get("replans", 0) - 1
             history_key = f"recovery/gate-history/{generation}"
             history = self.store.get(rid, history_key, {})
@@ -180,6 +180,16 @@ class CandidatePrototype:
                                               defer_human=defer_human, frozen_design_candidates=frozen_design_candidates)
                 if candidates.record(previous_ref)["baseline"]["commit"] == base:
                     parent, parent_sync = previous_ref.model_dump(), previous.get("design_application")
+                    returned = history["pending"]
+                    issue = returned.get("prototype_failure", {})
+                    if issue.get("document_only"):
+                        if previous.get("authority_sources") != engine.authority.identity(rid):
+                            raise StateConflict("Prototype scenario repair lost its original authority sources")
+                        require_observation(engine, rid, returned, previous, assessment)
+                        scenario_repair = {key: digest(previous["document"].get(key))
+                                           for key in ("browser_actions", "sources", "design_selection")}
+                        request["controller_feedback"] = (issue["detail"] + " Repair the declaration in " + REPORT
+                            + " only. Preserve the parent pages, styles, assets, source selections and all browser actions.")
                 elif not previous.get("integrated") and not (
                         feedback["stage"] == "clarify" and feedback["reason"] == MISSING_PAGE_SCOPE
                         and missing_page_scope(previous["spec"]["allowed_paths"], Path(previous_ref.source))):
@@ -214,6 +224,8 @@ class CandidatePrototype:
                                and previous["request"].get("design_baseline") == request.get("design_baseline")
                                and previous.get("brief") == digest(self.store.get(rid, "ui_design/brief"))
                                and previous.get("spec", {}).get("contracts", {}).get("specification") == digest(assessment))
+                if scenario_repair and prior_study and not same_inputs:
+                    raise StateConflict("Prototype scenario repair lost its original visual inputs")
                 if prior_study and same_inputs:
                     if previous["spec"]["contracts"].get("visual_study") != prior_study["hash"]:
                         raise StateConflict("Inherited visual direction lost its candidate binding")
@@ -228,6 +240,7 @@ class CandidatePrototype:
             spec = CandidateSpec.for_run(self.store, run=rid, operation="prototype", stage="prototype", purpose="prototype",
                 generation=sequence, allowed_paths=[*paths, REPORT], sensitive_paths=engine.config.load().sensitive_paths,
                 contracts={"specification": digest(assessment), "authority": digest(engine.authority.identity(rid)),
+                           **({"prototype_scenario_repair": digest(scenario_repair)} if scenario_repair else {}),
                            **({"visual_study": study_ref["hash"]} if study_ref else {})})
             pending = {"output_protocol": "workspace-files-v1", "identity": digest([
                 assessment, self.store.get(rid, "baseline"), self.store.get(rid, "replan_feedback")]),
@@ -238,6 +251,7 @@ class CandidatePrototype:
                 **({"visual_study": study_ref} if study_ref else {}),
                 "design_candidates": request.get("design_candidates", []), "followup": 0,
                 "parent": parent, "parent_design_application": parent_sync,
+                **({"scenario_repair": scenario_repair} if scenario_repair is not None else {}),
                 "refreshed_question_hash": self.store.get(rid, "prototype/legacy-successor", {}).get("refresh_hash")}
             self.store.checkpoints(rid, {KEY: pending, "author-sequence/prototype": sequence})
         self.require_inputs(rid, integration, pending)
@@ -283,6 +297,15 @@ class CandidatePrototype:
             self.store.checkpoint(rid, KEY, pending)
         work, data = Path(ref.source), candidates.record(ref)
         with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
+            scenario_repair = pending.get("scenario_repair")
+            repair_contract = data["spec"]["contracts"].get("prototype_scenario_repair")
+            if repair_contract or scenario_repair:
+                seal = candidates.verify_seal(ref, ref.seal)
+                if (not scenario_repair or repair_contract != digest(scenario_repair) or data.get("parent") != pending["parent"]
+                        or any(row["path"] != REPORT for row in seal.author_delta)
+                        or any(digest(pending["document"].get(key)) != expected
+                               for key, expected in scenario_repair.items())):
+                    raise StateConflict("Prototype scenario repair changed files or metadata outside its declaration")
             if data["status"] == "AUTHOR_SEALED":
                 candidates.precheck(ref)
             if candidates.record(ref)["status"] == "PRECHECKED":
@@ -304,7 +327,8 @@ class CandidatePrototype:
                 pending.update(phase="answered", authority_sources=current,
                     followup_context={**pending["request"], "prototype_answer": answers,
                         "previous_prototype": document.model_dump(),
-                        "controller_feedback": "Write the complete prototype files. Only the controller requests human approval."})
+                        "controller_feedback": (pending["request"]["controller_feedback"] if scenario_repair else
+                            "Write the complete prototype files. Only the controller requests human approval.")})
                 self.store.checkpoint(rid, KEY, pending)
                 return await self.prepare(rid, integration, specification, assessment, context, original,
                     defer_human=defer_human, frozen_design_candidates=frozen_design_candidates)
@@ -322,6 +346,9 @@ class CandidatePrototype:
             pending["fingerprint"] = engine._prototype_hash(work)
             self.store.checkpoint(rid, KEY, pending)
             engine._replan_contract(rid, "prototype_scope", True)
+            scenarios = None
+            if "controller_ui_scenarios" in pending["request"] and "report" not in pending and not pending.get("browser_started"):
+                scenarios = self._scenario_declarations(pending, specification)
             if "report" not in pending:
                 report = None
                 if pending.get("browser_started"):
@@ -347,6 +374,9 @@ class CandidatePrototype:
                     visuals=report["results"], browser_version=report["version"])
                 self.store.checkpoint(rid, KEY, pending)
             report = engine.artifacts.json(pending["report"])
+            issue = browser_failure(pending, report)
+            if issue:
+                raise Replan("prototype", report["error"], diagnostic=issue["code"], prototype_failure=issue)
             engine._require_prototype_browser_result(report)
             actions = document.model_dump()["browser_actions"]
             binding = prototype_identity(work, actions)
@@ -355,9 +385,10 @@ class CandidatePrototype:
                 raise StateConflict("Prototype browser evidence is stale or incomplete")
             reference = None
             if "controller_ui_scenarios" in pending["request"]:
+                if scenarios is None:
+                    scenarios = self._scenario_declarations(pending, specification)
                 try:
-                    reference = observed_reference(document_text(engine, document.model_dump()), actions,
-                        pending["visuals"], [r.id for r in specification.requirements], binding["identity"])
+                    reference = bind_scenario_views(scenarios, pending["visuals"], binding["identity"])
                 except StateConflict:
                     raise
                 except AA2Error as error:
@@ -424,3 +455,15 @@ class CandidatePrototype:
                                                pending["authority_sources"], updates)
             context["prototype_approval"] = engine.approvals.context(updates["prototype_approval"], actions=actions)
             return document, pending["retrieved"]
+
+    def _scenario_declarations(self, pending, specification):
+        from .engine import Replan
+
+        try:
+            return declarations(self.engine, pending, [row.id for row in specification.requirements])
+        except ScenarioDeclarationError as error:
+            if "report" not in pending:
+                self.engine._replan_evidence(pending["spec"]["run"], "prototype-browser", {},
+                                             comparable=False, source_hash=pending["fingerprint"])
+            raise Replan("prototype", str(error), diagnostic="prototype_scenario_declaration",
+                         prototype_failure=declaration_failure(pending, error)) from error

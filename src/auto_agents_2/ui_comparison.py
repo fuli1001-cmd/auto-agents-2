@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path, PurePosixPath
+from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, ValidationError
 
@@ -24,6 +25,7 @@ In docs/aa2/prototype.md include one fenced aa2-ui-scenarios block containing a 
 id, route (the exact prototype browser route), requirements (applicable accepted requirement IDs), fixture
 (a short synthetic-data and clock description, or empty for a data-independent view), and fixture_actions
 (zero-based indexes into your complete browser_actions array for expect_text assertions proving that data).
+For a data-independent view, leave fixture_actions empty and keep its ordinary assertions in browser_actions.
 Use a leading slash and a path relative to design/prototypes, e.g. /app/index.html.
 Provide distinct routes including query strings for distinct terminal states. Cover the affected primary,
 narrow-screen, and important error or empty states. Assertions should use reproducible demo data. Existing
@@ -51,6 +53,12 @@ class Scenario(Record):
     requirements: list[str] = Field(min_length=1)
     fixture: str = ""
     fixture_actions: list[int] = []
+
+
+class ScenarioDeclarationError(AA2Error):
+    def __init__(self, code, message, *, target="aa2-ui-scenarios", document_only=False):
+        super().__init__(message)
+        self.code, self.target, self.document_only = code, target, document_only
 
 
 class ScenarioMap(Record):
@@ -103,30 +111,62 @@ def _views(rows, route, sequence):
     return result
 
 
-def observed_reference(text, actions, visuals, requirements, identity):
-    raw = _block(text, "aa2-ui-scenarios")
+def scenario_declarations(text, actions, requirements, *, routes=None):
+    try:
+        raw = _block(text, "aa2-ui-scenarios")
+    except AA2Error as exc:
+        raise ScenarioDeclarationError("scenario_block", str(exc)) from exc
     if not isinstance(raw, list) or not raw:
-        raise AA2Error("Declare at least one affected UI comparison scenario")
+        raise ScenarioDeclarationError("scenario_block", "Declare at least one affected UI comparison scenario")
     try:
         scenarios = [Scenario.model_validate(value) for value in raw]
     except ValidationError:
-        raise AA2Error("Invalid UI scenario fields") from None
+        raise ScenarioDeclarationError("scenario_fields", "Invalid UI scenario fields") from None
     if len({c.id for c in scenarios}) != len(scenarios) or len({c.route for c in scenarios}) != len(scenarios):
-        raise AA2Error("UI comparison scenarios need unique IDs and terminal routes")
+        raise ScenarioDeclarationError("scenario_identity", "UI comparison scenarios need unique IDs and terminal routes")
     result = []
     for case in scenarios:
         indexes = [i for i, action in enumerate(actions) if action["route"] == case.route]
+        try:
+            parts = urlsplit(case.route)
+        except ValueError:
+            raise ScenarioDeclarationError("scenario_route", f"Invalid route in UI scenario {case.id}",
+                                           target=f"{case.id}/route") from None
+        path = unquote(parts.path)
+        if (parts.scheme or parts.netloc or not case.route.startswith("/") or case.route.startswith("//")
+                or not path.startswith("/") or path.startswith("//") or "\\" in path
+                or any(p in {".", ".."} for p in path.split("/"))
+                or routes and case.route not in routes):
+            raise ScenarioDeclarationError("scenario_route", f"Invalid or unobserved route in UI scenario {case.id}",
+                                           target=f"{case.id}/route")
         if not set(case.requirements) <= set(requirements):
-            raise AA2Error(f"Unknown accepted requirement in UI scenario {case.id}")
-        if (bool(case.fixture.strip()) != bool(case.fixture_actions)
-                or len(set(case.fixture_actions)) != len(case.fixture_actions)
-                or any(i not in indexes or actions[i]["action"] != "expect_text" or not actions[i]["value"]
-                       for i in case.fixture_actions)):
-            raise AA2Error(f"UI scenario {case.id} must assert its declared fixture with observed text")
+            raise ScenarioDeclarationError("scenario_requirement", f"Unknown accepted requirement in UI scenario {case.id}",
+                                           target=f"{case.id}/requirements")
+        fixture_actions = case.fixture_actions
+        invalid_indexes = (len(set(fixture_actions)) != len(fixture_actions)
+                           or any(i not in indexes or actions[i]["action"] != "expect_text" or not actions[i]["value"]
+                                  for i in fixture_actions))
+        if bool(case.fixture.strip()) != bool(fixture_actions) or invalid_indexes:
+            fixture = "declared" if case.fixture.strip() else "empty"
+            shown = str(fixture_actions[:12]) + (" (first 12)" if len(fixture_actions) > 12 else "")
+            raise ScenarioDeclarationError("scenario_fixture_actions",
+                f"UI scenario {case.id} must assert its declared fixture with observed text. "
+                f"fixture is {fixture} and fixture_actions is {shown}. Use unique expect_text indexes for this route "
+                "with a fixture description, or leave fixture_actions empty for a data-independent scenario.",
+                target=f"{case.id}/fixture_actions",
+                document_only=bool(fixture_actions) and not case.fixture.strip() and not invalid_indexes)
         sequence = [actions[i] for i in indexes]
-        result.append({**case.model_dump(), "actions": sequence,
-                       "views": _views(visuals, case.route, sequence)})
+        result.append({**case.model_dump(), "actions": sequence})
+    return result
+
+
+def bind_scenario_views(declarations, visuals, identity):
+    result = [{**case, "views": _views(visuals, case["route"], case["actions"])} for case in declarations]
     return {"version": VERSION, "prototype_identity": identity, "scenarios": result}
+
+
+def observed_reference(text, actions, visuals, requirements, identity):
+    return bind_scenario_views(scenario_declarations(text, actions, requirements), visuals, identity)
 
 
 def _action_values(action):
