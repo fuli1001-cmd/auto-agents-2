@@ -30,10 +30,10 @@ DIRECTION = (
     "Use one visual direction across the project. In DESIGN.md when in scope, record the first thing users "
     "should see, layout proportions, type roles, density, spacing, core color values and component states. "
     "Identify concrete inherited values and explain adaptations for brand, language and legibility. "
-    "Use the selected composition and its source as the basis of the complete interface. Render original "
+    "Develop one complete prototype from the chosen direction. Render original "
     "project content. Public reference images and URLs belong in the prototype explanation only. Only "
     "selected pinned catalog documents belong in structured design_selection. External inspiration adds "
-    "no features or acceptance criteria. Compare the final screens with the chosen composition."
+    "no features or acceptance criteria. Explain how the prototype applies the chosen direction."
 )
 
 
@@ -202,12 +202,12 @@ async def _materials(engine, rid, acquisition, nomination, choices, baseline, wo
     return {"source_ids": ids, "sources": sources, "images": images, "gaps": gaps}
 
 
-async def prepare_study(engine, rid, work, base, specification, request, cfg):
+async def prepare_study(engine, rid, work, base, specification, request, cfg, *, compare=False):
     baseline = request.get("design_baseline", "")
     choices = request.get("design_candidates", [])
     authority = engine.authority.identity(rid)
     key = "ui_design/study/" + digest(
-        [1, base, specification, authority, choices, baseline, engine.store.get(rid, "replan_feedback")]
+        [2, base, specification, authority, choices, baseline, request.get("prototype_version"), request.get("feedback"), compare]
     )
     store = engine.store
     saved = store.get(rid, key, {})
@@ -217,7 +217,8 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg):
         "specification": specification,
         "design_baseline": baseline,
         "project": request.get("project", {}),
-        "feedback": store.get(rid, "replan_feedback"),
+        "feedback": request.get("feedback"),
+        **({"prototype_version": request["prototype_version"]} if request.get("prototype_version") else {}),
     }
     if not saved and baseline_required(common):
         result = {
@@ -260,7 +261,9 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg):
                     "instruction": "Inspect project styles/assets, audience, main task, page type and desired density. Nominate "
                     "up to three catalog entries; explain fit, select a representative page. Reuse established "
                     "visual identity for local edits. Explore for new ambiguous style or explicit redesign. "
-                    "Supply public references only for concrete gaps. Return metadata; no file edits needed.",
+                    "Supply public references only for concrete gaps. Return metadata; no file edits needed. " + (
+                        "" if compare else "Choose a direction for one complete prototype. When supplied, use the "
+                        "user direction in prototype_version.feedback. Explain your choice of reference."),
                 },
             )
             nomination_ref = outcome.candidate_ref
@@ -307,12 +310,9 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg):
         "materials": materials,
         "instruction": DIRECTION,
     }
-    if nomination.explore and not baseline_required(common):
-        result.update(
-            await compositions(
-                engine, rid, work, base, key, common, nomination, materials, saved.get("project_assets", {})
-            )
-        )
+    if compare and nomination.explore and not baseline_required(common):
+        result.update(await compositions(engine, rid, work, base, key, common, nomination,
+                                         materials, saved.get("project_assets", {})))
     if engine.authority.identity(rid) != authority:
         raise StateConflict("Visual study authority changed before completion")
     saved["result"] = engine.artifacts.put(result, "design-study")

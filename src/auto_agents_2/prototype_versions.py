@@ -1,0 +1,285 @@
+"""User-visible prototype revisions and their checked, immutable preview inputs."""
+from contextlib import ExitStack
+from threading import Lock
+from html import escape
+from pathlib import Path
+from urllib.parse import quote
+
+from .candidate_workspace import CandidateRef, execution_scope
+from .design import PreviewServer
+from .faults import StateConflict
+from .interaction import choice_spec
+from .prototype_recovery import PENDING
+from .review_authority import source_identity
+from .util import atomic_write, digest
+
+CATALOG = "prototype-versions"
+APPROVAL = "prototype-approval"
+
+
+class VersionChanged(Exception):
+    """Resume preparation outside the previous candidate's execution scope."""
+
+
+def next_version(versions, parent=None):
+    if parent:
+        family = parent.rstrip("0123456789")
+        number = max(int(v[len(family):]) for v in versions if v.rstrip("0123456789") == family)
+        return family + str(number + 1)
+    number = len({v.rstrip("0123456789") for v in versions}) + 1
+    family = ""
+    while number:
+        number, digit = divmod(number - 1, 26)
+        family = chr(65 + digit) + family
+    return family + "1"
+
+
+def current(store, rid):
+    catalog = store.get(rid, CATALOG)
+    if catalog and not catalog.get("selected"):
+        return catalog
+    return {"active": "A1", "versions": {}}
+
+
+def archive(engine, rid, pending, binding):
+    catalog = current(engine.store, rid)
+    label = catalog["active"]
+    snapshot = engine.artifacts.put({
+        "pending": pending, "sources": engine.store.get(rid, "ui_design/sources"),
+        "source_inheritance": engine.store.get(rid, "ui_design/source-inheritance"),
+    }, "prototype-version")
+    row = {"snapshot": snapshot, "identity": binding, "candidate": pending["candidate"]["id"],
+           "parent": (pending.get("variant") or {}).get("parent"),
+           "summary": pending["document"]["summary"]}
+    if pending.get("variant", {}).get("question"):
+        row["requested_by"] = pending["variant"]["question"]
+    if catalog["versions"].get(label) != row:
+        catalog = {**catalog, "versions": {**catalog["versions"], label: row}}
+        engine.store.checkpoint(rid, CATALOG, catalog)
+    return catalog
+
+
+def answered_requirement_change(store, rid, pending):
+    """Recover the exact global feedback saved before the controller returned to clarify."""
+    expected = pending["authority_sources"]["authority/submitted-answers"]
+    answers = store.submitted_answers(rid)
+    if not answers or digest(answers) == expected or not pending.get("review", {}).get("approved"):
+        return None
+    feedback = answers[-1]
+    if digest(answers[:-1]) != expected:
+        return None
+    identity = digest([pending["fingerprint"], digest(pending["document"]["browser_actions"])])
+    if identity != feedback["artifact_hash"]:
+        return None
+    with store.connect() as db:
+        row = db.execute("SELECT * FROM questions WHERE run_id=? AND key=? AND artifact_hash=? "
+                         "AND superseded=0 AND answer IS NOT NULL", (rid, APPROVAL, identity)).fetchone()
+    if row:
+        question = store._question(row)
+        if feedback["key"] not in {"prototype-feedback", "prototype-requirements/" + question["id"]}:
+            return None
+        for option in question["interaction"].get("options", []):
+            if option["key"] == question["answer"] and option["value"] in {"requirements", "reject"}:
+                return ("clarify" if option["value"] == "requirements" else "prototype"), feedback["answer"], digest(answers)
+    return None
+
+
+class PrototypeGallery(ExitStack):
+    """Keep previews usable between decisions. Start each isolated origin on first visit."""
+
+    def __init__(self, engine):
+        super().__init__()
+        self.engine = engine
+        self.root = None
+        self.index = None
+        self.links = {}
+        self.servers = {}
+        self.sections = {}
+        self.lock = Lock()
+        self.closed = False
+
+    def __exit__(self, *exc):
+        with self.lock:
+            self.closed = True
+        return super().__exit__(*exc)
+
+    def open_page(self, link):
+        with self.lock:
+            if self.closed or link not in self.links:
+                return None
+            ref, relative = self.links[link]
+            if ref.id not in self.servers:
+                candidates = self.engine.authoring.candidates
+                with execution_scope(candidates.execution_binding(ref, []), candidates):
+                    server = self.enter_context(PreviewServer(Path(ref.source) / "design/prototypes"))
+                self.servers[ref.id] = server
+            return self.servers[ref.id].url + quote(relative)
+
+    def section(self, name, row):
+        key = row["snapshot"]["hash"]
+        if key in self.sections:
+            return self.sections[key]
+        pending = self.engine.artifacts.json(row["snapshot"])["pending"]
+        ref = CandidateRef.model_validate(pending["candidate"])
+        seal = self.engine.authoring.candidates.verify_seal(ref, ref.seal)
+        links = []
+        for path, entry in sorted(seal.entries.items()):
+            if entry["kind"] != "file" or not path.startswith("design/prototypes/") or not path.endswith(".html"):
+                continue
+            relative = path.removeprefix("design/prototypes/")
+            link = "/open/" + ref.id + "/" + quote(relative)
+            with self.lock:
+                self.links[link] = ref, relative
+            links.append(f'<a href="{link}">{escape(relative)}</a>')
+        pictures = []
+        widths = set()
+        for view in pending["visuals"]:
+            width = view["viewport"]
+            image = view.get("image_artifact")
+            if width in widths or not image:
+                continue
+            widths.add(width)
+            filename = f'{image["hash"]}.png'
+            if not (self.root / filename).exists():
+                atomic_write(self.root / filename, self.engine.artifacts.bytes(image))
+            pictures.append(f'<a href="{filename}"><img width="300" src="{filename}" alt="{width}px 预览"></a>')
+        origin = "基于 " + row["parent"] if row["parent"] else "独立设计"
+        section = (f'<section><h2>{name} · {origin}</h2><p>{escape(row["summary"])}</p>'
+                   + " · ".join(links) + "<p>" + " ".join(pictures) + "</p></section>")
+        self.sections[key] = section
+        return section
+
+    def show(self, catalog):
+        if self.root is None:
+            self.root = self.enter_context(self.engine.resources.temporary("prototype-gallery"))
+            self.index = self.enter_context(PreviewServer(self.root, preview_link=self.open_page))
+        rows = sorted(catalog["versions"].items(), key=lambda pair: pair[0] != catalog["active"])
+        sections = [self.section(name, row) for name, row in rows]
+        atomic_write(self.root / "index.html", '<!doctype html><html lang="zh"><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1"><title>原型版本</title>'
+            '<style>body{font:16px system-ui;max-width:70rem;margin:2rem auto;padding:0 1rem}'
+            'img{max-width:100%;vertical-align:top}section{border-top:1px solid #aaa}</style>'
+            f'<h1>原型版本</h1><p>当前答复目标 {escape(catalog["active"])}</p>' + "".join(sections), 0o600)
+        return self.index.url
+
+
+async def choose(engine, rid, pending, identity, gallery):
+    store = engine.store
+    catalog = archive(engine, rid, pending, identity)
+    label, versions = catalog["active"], catalog["versions"]
+    labels = [f"采用 {label} 并继续开发", f"修改 {label}", "按现有需求重新设计", "按指定方向重新设计"]
+    values = ["approve", "modify", "redesign", "directed"]
+    if len(versions) > 1:
+        labels.append("切换到历史版本")
+        values.append("switch")
+    labels.append("变更所有版本适用的产品需求")
+    values.append("requirements")
+    receipt = {}
+    url = gallery.show(catalog)
+    action = await engine._ask(rid, APPROVAL, f"等待用户审核原型 · 操作目标 {label}\n版本目录与预览 {url}",
+                               identity, {**choice_spec(labels, values), "prototype_version": label,
+                                          "candidate": pending["candidate"]["id"],
+                                          "review_basis": pending["review"]["basis_hash"]}, _receipt_out=receipt)
+    if action == "approve":
+        return
+    question = receipt["question"]
+    key = "prototype-version/" + question["id"]
+    if action in {"requirements", "reject"}:
+        from .engine import Replan
+        feedback_key = ("prototype-requirements/" + question["id"] if action == "requirements"
+                        else "prototype-feedback")
+        note = await engine._ask(rid, feedback_key, "请填写需求或原型修改意见", identity)
+        raise Replan("clarify" if action == "requirements" else "prototype", note,
+                     diagnostic="prototype_user_feedback")
+    note = ""
+    feedback = {}
+    if action in {"modify", "directed"}:
+        prompt = f"请填写对 {label} 的修改意见" if action == "modify" else "请填写新原型的设计方向"
+        note = await engine._ask(rid, key + "/feedback", prompt, identity, _receipt_out=feedback)
+    if action == "switch":
+        choices = [name for name in versions if name != label]
+        target = await engine._ask(rid, key + "/switch", "请选择要操作的版本", identity,
+                                   choice_spec(choices))
+        snapshot = engine.artifacts.json(versions[target]["snapshot"])
+        chosen = snapshot["pending"]
+        # A different Git base or a changed scope needs a newly scoped
+        # revision. Never install an obsolete pending as the active gate.
+        current_scope = (pending["spec"]["allowed_paths"], pending["spec"]["sensitive_paths"])
+        old_scope = (chosen["spec"]["allowed_paths"], chosen["spec"]["sensitive_paths"])
+        revise = chosen["base"] != pending["base"] or old_scope != current_scope
+        if revise:
+            result = await engine._ask(rid, key + "/reconcile",
+                f"{target} 的项目基线或授权范围已变化，是否基于它制作适用于当前需求的修订？", identity,
+                choice_spec(["按当前需求修订", f"返回 {label}"], ["modify", "back"]))
+            if result == "modify":
+                action, parent = "reconcile", target
+                note = "依据当前已接受的产品需求和路径范围修订此历史版本。"
+            else:
+                target = label
+                snapshot = engine.artifacts.json(versions[label]["snapshot"])
+                chosen = snapshot["pending"]
+        elif any(chosen[k] != pending[k] for k in ("authority_sources", "brief", "research")):
+            # The same sealed files can be reviewed against new requirements.
+            # Preserve the old receipt and let the normal reviewer make a new decision.
+            chosen = {**chosen, **{k: pending[k] for k in ("authority_sources", "brief", "research")},
+                      "version_reassessment": digest([versions[target]["snapshot"], pending["authority_sources"],
+                                                     pending["brief"], pending["research"]])}
+            chosen.pop("review", None)
+            chosen.pop("design_application", None)
+        updates = {PENDING: chosen, "ui_design/sources": snapshot["sources"],
+                   "prototype_browser_report": snapshot["pending"]["report"],
+                   "ui_design/source-inheritance": snapshot.get("source_inheritance")}
+        catalog = {**catalog, "active": target}
+        catalog.pop("intent", None)
+    if action != "switch":
+        if action != "reconcile":
+            parent = label if action == "modify" else None
+        target = next_version(versions, parent)
+        intent = {"name": target, "parent": parent, "feedback": note, "question": question["id"],
+                  "replans": store.run(rid)["data"].get("replans", 0)}
+        if feedback:
+            intent["feedback_question"] = feedback["question"]["id"]
+        catalog = {**catalog, "active": target, "intent": intent}
+        updates = {PENDING: {}, "prototype_browser_report": None}
+        parent_snapshot = engine.artifacts.json(versions[parent]["snapshot"]) if parent else {}
+        updates["ui_design/sources"] = parent_snapshot.get("sources")
+        updates["ui_design/source-inheritance"] = parent_snapshot.get("source_inheritance")
+
+    def transition(db, _):
+        def get(key):
+            if key == "authority/submitted-answers":
+                return store._submitted_answers(db, rid)
+            return store.checkpoint_get_db(db, rid, key)
+        if (source_identity(get) != pending["authority_sources"] or digest(get("provider_research")) != pending["research"]
+                or digest(get("ui_design/brief")) != pending["brief"]):
+            raise StateConflict("Prototype inputs changed while waiting for the version choice")
+        original = store.checkpoint_get_db(db, rid, CATALOG)
+        if (not original or original["active"] != label or original["versions"] != versions
+                or store.checkpoint_get_db(db, rid, PENDING) != pending):
+            raise StateConflict("Prototype changed before version choice")
+        changed = db.execute("UPDATE questions SET key=key||'/history/'||id WHERE id=? AND run_id=? "
+                             "AND key=? AND artifact_hash=? AND answer=? AND superseded=0",
+                             (question["id"], rid, APPROVAL, identity, question["answer"]))
+        if changed.rowcount != 1:
+            raise StateConflict("Prototype version choice is stale")
+        return {}
+    store.checkpoints(rid, {**updates, CATALOG: catalog}, publication=transition)
+    raise VersionChanged()
+
+
+def publication(store, rid, pending):
+    """Commit selection and drop preview roots in the same stage publication."""
+    def finish(db, _):
+        catalog = store.checkpoint_get_db(db, rid, CATALOG)
+        if not catalog or catalog.get("selected"):
+            return {}
+        active = catalog["active"]
+        versions = catalog["versions"]
+        if versions[active]["candidate"] != pending["candidate"]["id"]:
+            raise StateConflict("Selected prototype differs from the publication candidate")
+        history = {name: {k: v for k, v in row.items() if k != "snapshot"} for name, row in versions.items()}
+        from .resources import retire_prototype_versions
+        retire_prototype_versions(store, db, rid, history, active)
+        selection = {"active": active, "selected": active, "versions": history}
+        return {CATALOG: selection, CATALOG + "/selection/" + pending["candidate"]["id"]: selection}
+    return finish

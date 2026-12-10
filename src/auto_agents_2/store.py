@@ -2011,6 +2011,16 @@ class Store:
     def request(self, rid, key, prompt, artifact_hash="", interaction=None) -> dict:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if key == "prototype-approval" and (interaction or {}).get("prototype_version"):
+                # A delayed answer must not operate on a different menu. An
+                # answered earlier version can have exactly the same content hash.
+                old = db.execute("SELECT * FROM questions WHERE run_id=? AND key=? AND artifact_hash=?",
+                                 (rid, key, artifact_hash)).fetchone()
+                if old and json.loads(old["interaction"]) != interaction:
+                    from .approvals import PrototypeApprovals
+                    previous_target = json.loads(old["interaction"]).get("candidate")
+                    if old["answer"] is None or previous_target and not PrototypeApprovals._approved(old):
+                        db.execute("UPDATE questions SET key=key||'/history/'||id,superseded=1 WHERE id=?", (old["id"],))
             qid = identifier("question")
             db.execute("INSERT OR IGNORE INTO questions(id,run_id,key,prompt,artifact_hash,answer,created,interaction) VALUES(?,?,?,?,?,NULL,?,?)",
                        (qid, rid, key, prompt, artifact_hash, now(), json.dumps(interaction or {})))
@@ -2050,7 +2060,7 @@ class Store:
                           "AND superseded=0 ORDER BY created,id", (rid,))
         answers = []
         for row in rows:
-            if not re.fullmatch(r"(?:(?:clarify/[^/]+|prototype-clarification|provider_research|design)/[0-9]+|prototype-feedback)", row["key"]):
+            if not re.fullmatch(r"(?:(?:clarify/[^/]+|prototype-clarification|provider_research|design)/[0-9]+|prototype-feedback|prototype-requirements/question_[a-f0-9]+)", row["key"]):
                 continue
             item = {k: row[k] for k in ("id", "key", "prompt", "answer", "artifact_hash")}
             item["raw_answer"] = row["answer"]

@@ -375,7 +375,7 @@ class CandidateGit:
     def run(self, *args, raw=None, env=None, git_dir=None, index=None, return_status=False):
         from contextlib import ExitStack, nullcontext
 
-        from .safe_files import directory_fd
+        from .safe_files import directory_fd, regular_file
         variables = git_environment(env)
         selected_index, selected_git = Path(index or self.index), Path(git_dir or self.git_dir)
         command_offset = 0
@@ -415,7 +415,12 @@ class CandidateGit:
                 # /dev/null is invalid to Git; the namespace-local absent path
                 # cannot address the host's private or shared index.
                 variables['GIT_INDEX_FILE'] = ('/tmp/aa2-absent-index' if validation else os.devnull) if self.readonly else str(private_index / selected_index.name)
-                argv = ["git", "--literal-pathspecs", '--git-dir=' + str(selected_git),
+                # Modern merge-recursive writes the per-worktree AUTO_MERGE
+                # pseudo-ref. Give it namespace-local worktree metadata while
+                # retaining the read-only common refs and quarantined objects.
+                merge_metadata = command == "merge-recursive" and selected_git == self.git_dir
+                command_git_dir = "/tmp/aa2-merge-metadata" if merge_metadata else str(selected_git)
+                argv = ["git", "--literal-pathspecs", '--git-dir=' + command_git_dir,
                     "--work-tree=" + str(self.source), "-c", "core.hooksPath=/dev/null",
                     "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.fsmonitor=false",
                     "-c", "core.untrackedCache=false", *args]
@@ -427,6 +432,12 @@ class CandidateGit:
                         [self.git_dir, selected_git], discover_git=False)
                 descriptors = [git_fd]
                 mounts = ['--ro-bind', f'/proc/self/fd/{git_fd}', str(selected_git)]
+                if merge_metadata:
+                    head = stack.enter_context(regular_file(git_fd, "HEAD"))
+                    descriptors.append(head.fileno())
+                    mounts += ["--dir", command_git_dir, "--ro-bind", f"/proc/self/fd/{head.fileno()}",
+                               command_git_dir + "/HEAD"]
+                    variables["GIT_COMMON_DIR"] = str(selected_git)
                 source_fd = stack.enter_context(directory_fd(self.source))
                 descriptors.append(source_fd)
                 mounts += ['--bind' if self.source.is_relative_to(self.control) and not self.readonly else '--ro-bind',

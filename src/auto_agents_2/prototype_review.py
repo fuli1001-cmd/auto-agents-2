@@ -101,6 +101,10 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
     for answer in source.get("submitted_answers", []):
         criteria.append({"id": "answer:" + answer["id"], "origin": "submitted_answer",
                          "statement": answer["answer"]})
+    variant = (ui_design or {}).get("prototype_version") or {}
+    if variant.get("feedback_question"):
+        criteria.append({"id": "version:" + variant["feedback_question"], "origin": "version_feedback",
+                         "statement": variant["feedback"]})
     # Keep the complete confirmed specification even when old records have no IDs.
     document = specification.get("document", "")
     if "output_protocol" in specification:

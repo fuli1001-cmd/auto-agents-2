@@ -48,6 +48,7 @@ def visual_binding(value):
         return {}
     return {"version": value.get("version"), "brief": (value.get("brief") or {}).get("hash"),
             "sources": (value.get("sources") or {}).get("hash"),
+            **({"prototype_version": digest(value["prototype_version"])} if value.get("prototype_version") else {}),
             **({"visual_study": value["study_hash"]} if "study_hash" in value else {}),
             "methods": (value.get("method") or {}).get("manifest_hash"),
             "adaptation": (value.get("method") or {}).get("adaptation_hash"),
@@ -236,6 +237,9 @@ class UIDesign:
                 if checked != row:
                     raise StateConflict("Retained design source metadata changed")
             return record
+        version = self.store.get(rid, "prototype-versions") or {}
+        if version and (version.get("intent") or version["active"] in version["versions"]):
+            return None
         # Only controller-owned pending/gate archives are migration candidates.
         # A filename, DESIGN prose, model self-report or old URL alone is insufficient.
         pending = self.store.get(rid, "prototype/pending", {})
@@ -265,6 +269,8 @@ class UIDesign:
             from .layout_references import layout_context
 
             pending = self.store.get(rid, "prototype/pending", {}) if prototype_pending is None else prototype_pending
+            if pending.get("variant"):
+                result["ui_design"]["prototype_version"] = pending["variant"]
             study = pending.get("visual_study")
             expected_study = pending.get("spec", {}).get("contracts", {}).get("visual_study")
             if study or expected_study:

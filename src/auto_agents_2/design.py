@@ -134,7 +134,7 @@ class DesignCatalog:
 
 
 class PreviewServer:
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, preview_link=None):
         from .candidate_workspace import require_execution_access
         require_execution_access(directory)
         directory = directory.absolute()
@@ -144,6 +144,16 @@ class PreviewServer:
 
             def send_head(self):
                 try:
+                    if preview_link is not None and self.path.startswith("/open/"):
+                        target = preview_link(self.path)
+                        if not target:
+                            self.send_error(404, "Unknown prototype page")
+                            return None
+                        self.send_response(302)
+                        self.send_header("Location", target)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return None
                     path = Path(self.translate_path(self.path))
                     path.relative_to(directory.absolute())
                     # Every parent and the final component are opened without following links.

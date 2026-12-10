@@ -1,6 +1,7 @@
 """Same-source prototype authoring, observation, consent and stage publication."""
 from pathlib import Path
 
+from . import prototype_versions as versions
 from .approvals import prototype_identity
 from .candidate_workspace import (
     CandidateRef,
@@ -49,6 +50,13 @@ class CandidatePrototype:
                 and report.get("source_hash") == pending["fingerprint"]
                 and report.get("actions_hash") == digest(document.model_dump()["browser_actions"]))
 
+    def reconcile_version(self, ref, base):
+        preserved = self.engine.workspaces.snapshot_candidate(self.candidates, ref)
+        merged = self.engine.workspaces.merge_candidate_trees(self.candidates, ref, preserved, base)
+        if merged.get("conflicts"):
+            raise StateConflict("旧版原型与当前项目基线存在合并冲突，已保留两版")
+        return merged
+
     def accepted_source(self, rid, work, prototype):
         """Resolve original accepted bytes for cached observation and consent."""
         import os
@@ -85,6 +93,17 @@ class CandidatePrototype:
         return ref
 
     def require_inputs(self, rid, integration, pending):
+        variant = pending.get("variant")
+        variant_hash = pending["spec"]["contracts"].get("prototype_version")
+        if variant_hash or variant:
+            if not variant or digest(variant) != variant_hash:
+                raise StateConflict("Prototype version no longer matches its candidate contract")
+            if variant.get("feedback_question"):
+                question = self.store.question(variant["feedback_question"])
+                if (not question or question["run_id"] != rid or question["superseded"]
+                        or question["key"] != f"prototype-version/{variant['question']}/feedback"
+                        or question["answer"] != variant["feedback"]):
+                    raise StateConflict("Prototype version lost the original feedback for this revision")
         expected = pending["authority_sources"]
         if pending.get("phase") == "awaiting_answers":
             previous = {row["id"]: row for row in pending["question_answers_before"]}
@@ -139,6 +158,16 @@ class CandidatePrototype:
 
     async def prepare(self, rid, integration, specification, assessment, context, original, *,
                       defer_human=False, frozen_design_candidates=None):
+        with versions.PrototypeGallery(self.engine) as gallery:
+            while True:
+                try:
+                    return await self._prepare(rid, integration, specification, assessment, context, original,
+                        defer_human=defer_human, frozen_design_candidates=frozen_design_candidates, gallery=gallery)
+                except versions.VersionChanged:
+                    continue
+
+    async def _prepare(self, rid, integration, specification, assessment, context, original, *,
+                       defer_human, frozen_design_candidates, gallery):
         from .engine import Replan, is_prototype_approval
         engine, candidates = self.engine, self.candidates
         pending = self.store.get(rid, KEY, {})
@@ -166,7 +195,40 @@ class CandidatePrototype:
             history_key = f"recovery/gate-history/{generation}"
             history = self.store.get(rid, history_key, {})
             previous = history.get("checkpoints", {}).get(KEY, {})
-            if previous.get("output_protocol") == "workspace-files-v1":
+            catalog = versions.current(self.store, rid)
+            variant = catalog.get("intent")
+            if catalog["active"] in catalog["versions"]:
+                # A formal stage return revises the last displayed version.
+                # Keep that exact reviewed version available in the catalog.
+                ancestor = catalog["active"]
+                name = versions.next_version(catalog["versions"], ancestor)
+                variant = {"name": name, "parent": ancestor, "feedback": "", "replans": generation}
+                catalog = {**catalog, "active": name, "intent": variant}
+            initialization = None
+            starting = variant and variant["replans"] == generation + 1
+            if variant:
+                request["prototype_version"] = variant
+            if starting:
+                for field in ("feedback", "controller_feedback", "controller_prototype_reentry",
+                              "previous_prototype", "controller_browser_report"):
+                    request.pop(field, None)
+                request["controller_feedback"] = (
+                    "Revise the specified parent according to prototype_version.feedback. Preserve unrelated behaviour."
+                    if variant["parent"] else
+                    "Independently design a complete prototype from the accepted requirements and project baseline. "
+                    "Use the requested direction in prototype_version.feedback when supplied. "
+                    "Explain the new layout or workflow and the reason for the chosen design reference in the summary.")
+                previous = {}
+                if variant["parent"]:
+                    snapshot = engine.artifacts.json(catalog["versions"][variant["parent"]]["snapshot"])
+                    previous = snapshot["pending"]
+                    ref = CandidateRef.model_validate(previous["candidate"])
+                    candidates.verify_seal(ref, ref.seal)
+                    if previous["base"] != base:
+                        initialization = self.reconcile_version(ref, base)
+                    parent, parent_sync = previous["candidate"], previous.get("design_application")
+                    request["previous_prototype"] = previous["document"]
+            elif previous.get("output_protocol") == "workspace-files-v1":
                 from .prototype_reentry import PrototypeReentry
                 reentry = PrototypeReentry(engine)
                 feedback = self.store.get(rid, "replan_feedback", {})
@@ -190,17 +252,28 @@ class CandidatePrototype:
                                            for key in ("browser_actions", "sources", "design_selection")}
                         request["controller_feedback"] = (issue["detail"] + " Repair the declaration in " + REPORT
                             + " only. Preserve the parent pages, styles, assets, source selections and all browser actions.")
+                elif (not previous.get("integrated") and feedback["stage"] in {"clarify", "provider_research"}
+                      and any(row["candidate"] == previous_ref.id for row in catalog["versions"].values())):
+                    initialization = self.reconcile_version(previous_ref, base)
+                    parent, parent_sync = previous_ref.model_dump(), previous.get("design_application")
                 elif not previous.get("integrated") and not (
                         feedback["stage"] == "clarify" and feedback["reason"] == MISSING_PAGE_SCOPE
                         and missing_page_scope(previous["spec"]["allowed_paths"], Path(previous_ref.source))):
                     raise StateConflict("Retained prototype needs explicit baseline reconciliation before inheritance")
-            if (self.store.get(rid, "replan_feedback") or {}).get("stage") == "prototype":
+            if not starting and (self.store.get(rid, "replan_feedback") or {}).get("stage") == "prototype":
                 from .clause_migration import ensure_at_boundary
                 await ensure_at_boundary(engine, rid, assessment, "prototype", archive_checked=True)
             if missing_page_scope(paths, Path(parent["source"]) if parent else integration):
                 engine._replan_contract(rid, "prototype_scope", False)
                 raise Replan("clarify", MISSING_PAGE_SCOPE)
-            if (integration / "DESIGN.md").is_file():
+            if (starting and parent and previous["authority_sources"] == engine.authority.identity(rid)
+                    and previous["brief"] == digest(self.store.get(rid, "ui_design/brief"))
+                    and previous["base"] == base):
+                for field in ("design_baseline", "design_candidates"):
+                    if field in previous["request"]:
+                        request[field] = previous["request"][field]
+            elif (integration / "DESIGN.md").is_file() and not (starting and not parent and
+                    specification.visual_brief and specification.visual_brief.design_update == "required"):
                 request["design_baseline"] = (integration / "DESIGN.md").read_text()
             else:
                 if frozen_design_candidates is not None:
@@ -232,7 +305,7 @@ class CandidatePrototype:
                     study_ref = prior_study
                     study = engine.artifacts.json(study_ref)
                 else:
-                    study = await prepare_study(engine, rid, integration, base, assessment, request, cfg)
+                    study = await prepare_study(engine, rid, integration, base, assessment, request, cfg, compare=defer_human)
                     study_ref = engine.artifacts.put(study, "design-study")
                 choices = [row for row in request.get("design_candidates", []) if row["url"] == study["primary"]]
                 request["design_candidates"] = choices
@@ -240,6 +313,7 @@ class CandidatePrototype:
             spec = CandidateSpec.for_run(self.store, run=rid, operation="prototype", stage="prototype", purpose="prototype",
                 generation=sequence, allowed_paths=[*paths, REPORT], sensitive_paths=engine.config.load().sensitive_paths,
                 contracts={"specification": digest(assessment), "authority": digest(engine.authority.identity(rid)),
+                           **({"prototype_version": digest(variant)} if variant else {}),
                            **({"prototype_scenario_repair": digest(scenario_repair)} if scenario_repair else {}),
                            **({"visual_study": study_ref["hash"]} if study_ref else {})})
             pending = {"output_protocol": "workspace-files-v1", "identity": digest([
@@ -251,9 +325,17 @@ class CandidatePrototype:
                 **({"visual_study": study_ref} if study_ref else {}),
                 "design_candidates": request.get("design_candidates", []), "followup": 0,
                 "parent": parent, "parent_design_application": parent_sync,
+                **({"variant": variant} if variant else {}),
+                **({"version_initialization": initialization} if initialization else {}),
                 **({"scenario_repair": scenario_repair} if scenario_repair is not None else {}),
                 "refreshed_question_hash": self.store.get(rid, "prototype/legacy-successor", {}).get("refresh_hash")}
-            self.store.checkpoints(rid, {KEY: pending, "author-sequence/prototype": sequence})
+            self.store.checkpoints(rid, {KEY: pending, "author-sequence/prototype": sequence,
+                                         **({versions.CATALOG: catalog} if variant else {})})
+        if change := versions.answered_requirement_change(self.store, rid, pending):
+            stage, note, answers_hash = change
+            expected = {**pending["authority_sources"], "authority/submitted-answers": answers_hash}
+            self.require_inputs(rid, integration, {**pending, "authority_sources": expected})
+            raise Replan(stage, note, diagnostic="prototype_user_feedback")
         self.require_inputs(rid, integration, pending)
         input_candidate = pending.get("candidate") or pending.get("parent")
         source = Path(input_candidate["source"]) if input_candidate else integration
@@ -272,13 +354,14 @@ class CandidatePrototype:
                 "contracts": {**pending["spec"]["contracts"], "authority": digest(pending["authority_sources"])}},
                 "parent": pending["candidate"], "request": pending["followup_context"],
                 "followup": pending["followup"] + 1, "phase": "prepared"}
-            for name in ("candidate", "document", "followup_context"):
+            for name in ("candidate", "document", "followup_context", "version_initialization"):
                 pending.pop(name, None)
             self.store.checkpoints(rid, {"candidate/prototype-history/" + digest(old): old,
                 KEY: pending, "author-sequence/prototype": sequence})
         if not pending.get("document"):
             outcome = await engine.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"],
-                pending["request"], parent=CandidateRef.model_validate(pending["parent"]) if pending.get("parent") else None)
+                pending["request"], parent=CandidateRef.model_validate(pending["parent"]) if pending.get("parent") else None,
+                initialization=pending.get("version_initialization"))
             ref = outcome.candidate_ref
             seal = candidates.verify_seal(ref, ref.seal)
             document = outcome.metadata.model_copy(update={"output_protocol": "workspace-files-v1",
@@ -346,6 +429,17 @@ class CandidatePrototype:
             pending["fingerprint"] = engine._prototype_hash(work)
             self.store.checkpoint(rid, KEY, pending)
             engine._replan_contract(rid, "prototype_scope", True)
+            if pending.get("report") and pending.get("browser_version") != engine.browser_check_version():
+                old = engine.artifacts.json(pending["report"])
+                if (not self.browser_report_matches(old, pending, ref, document)
+                        or old.get("version") != pending.get("browser_version")):
+                    raise StateConflict("Cannot refresh a browser report belonging to another prototype")
+                pending["version_reassessment"] = digest([pending["report"], engine.browser_check_version()])
+                retained = engine.artifacts.put(pending, "prototype-observation-history")
+                for field in ("browser_started", "report", "visuals", "review", "ui_reference"):
+                    pending.pop(field, None)
+                self.store.checkpoints(rid, {KEY: pending, "prototype_browser_report": None,
+                    "recovery/prototype-observation/" + retained["hash"]: retained})
             scenarios = None
             if "controller_ui_scenarios" in pending["request"] and "report" not in pending and not pending.get("browser_started"):
                 scenarios = self._scenario_declarations(pending, specification)
@@ -374,6 +468,8 @@ class CandidatePrototype:
                     visuals=report["results"], browser_version=report["version"])
                 self.store.checkpoint(rid, KEY, pending)
             report = engine.artifacts.json(pending["report"])
+            if not self.browser_report_matches(report, pending, ref, document):
+                raise StateConflict("Browser observation belongs to a different prototype candidate")
             issue = browser_failure(pending, report)
             if issue:
                 raise Replan("prototype", report["error"], diagnostic=issue["code"], prototype_failure=issue)
@@ -428,13 +524,10 @@ class CandidatePrototype:
             if defer_human:
                 await engine._record_prototype_approval(rid, work, document, pending["review"], pending["visuals"], defer_human=True)
                 return document, pending["retrieved"]
-            human = engine.approvals.human(rid, work, actions)
-            if human is None:
-                with execution_scope(candidates.execution_binding(ref, []), candidates):
-                    feedback = await engine._approve_prototype(rid, work, binding["identity"])
-                if feedback is not None:
-                    raise Replan("prototype", feedback, diagnostic="prototype_user_feedback")
-                human = engine.approvals.human(rid, work, actions)
+            human = engine.approvals.human(rid, work, actions, search_history=False)
+            if human is None or human["run_id"] != rid:
+                await versions.choose(engine, rid, pending, binding["identity"], gallery)
+                human = engine.approvals.human(rid, work, actions, search_history=False)
             self.require_inputs(rid, integration, pending)
             updates = engine.approvals.publication(rid, work, actions, human, pending["review"], pending["visuals"],
                                                   engine.browser_check_version())
@@ -452,7 +545,8 @@ class CandidatePrototype:
             if reference is not None:
                 updates[REFERENCE] = reference
             self.store.publish_candidate_stage(rid, "prototype", pending, candidates.record(ref),
-                                               pending["authority_sources"], updates)
+                                               pending["authority_sources"], updates,
+                                               publication=versions.publication(self.store, rid, pending))
             context["prototype_approval"] = engine.approvals.context(updates["prototype_approval"], actions=actions)
             return document, pending["retrieved"]
 

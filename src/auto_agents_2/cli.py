@@ -451,6 +451,12 @@ def status(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
         prototype = ({"prototype_admission": {"selection": selection,
                      "receipt": store.get(current["id"], admission.RECEIPT),
                      "publication": store.get(current["id"], admission.PUBLICATION)}} if selection else {})
+        catalog = (store.get(current["id"], "prototype-versions") or {}) if current else {}
+        if catalog:
+            prototype["prototype_versions"] = {
+                "active": catalog["active"], "selected": catalog.get("selected"),
+                "versions": [{"name": name, "parent": row["parent"], "summary": row["summary"]}
+                             for name, row in catalog["versions"].items()]}
         counters, history_counts = store.status_recovery_summary(current["id"]) if current else ({}, {})
         tasks = ((store.get(current["id"], "plan", {}) or {}).get("tasks", []) if current else [])
         delivery = ({name: current["data"][name] for name in ("delivery_phase", "delivery_commit")
@@ -544,6 +550,9 @@ def respond(answer: Annotated[str | None, typer.Option("--answer")] = None, proj
             pending = [q for q in pending if q["id"] == request]
         if len(pending) != 1:
             raise AA2Error("需要唯一待处理问题；使用 --request 指定 status 显示的问题")
+        if (not request and pending[0]["key"] == "prototype-approval"
+                and pending[0]["interaction"].get("prototype_version")):
+            raise AA2Error("原型版本操作需要 --request 指定当前问题")
         if pending[0]["key"] == "prototype-approval" and artifact is None:
             raise AA2Error("脚本审批需要 --artifact 指定 status 显示的原型版本")
         store.answer(pending[0]["id"], answer, artifact)

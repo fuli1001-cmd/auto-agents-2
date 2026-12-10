@@ -1378,6 +1378,12 @@ class WorkflowEngine:
         context = {**context}
         pending = self.store.get(rid, "prototype/pending", {})
         transition_work = (Path(pending["integration"]) if pending.get("output_protocol") == "workspace-files-v1" else None)
+        variant = pending.get("variant")
+        if variant:
+            context["prototype_version"] = variant
+            if variant["replans"] == self.store.run(rid)["data"].get("replans", 0):
+                context.pop("controller_prototype_reentry", None)
+                return context
         retained = PrototypeReentry(self).context(rid, work, include_decision=not review, transition_work=transition_work)
         if retained:
             if review:
@@ -2852,7 +2858,9 @@ class WorkflowEngine:
             context["project"] = self.contexts.build(work)
             if stage == "prototype":
                 visual = UIDesign(self.store, self.artifacts)
-                if not visual.sources(rid):
+                catalog = self.store.get(rid, "prototype-versions") or {}
+                selecting_version = bool(catalog and not catalog.get("selected"))
+                if not selecting_version and not visual.sources(rid):
                     for previous in self.store.successful():
                         prior = self.store.get(previous["id"], "prototype")
                         approval = self.store.get(previous["id"], "prototype_approval", {})
@@ -2862,7 +2870,7 @@ class WorkflowEngine:
                                 prototype_context(self, rid)["prototype_requirement_source"])
                             break
                 reused = None
-                if not result.ui_changes:
+                if not result.ui_changes and not selecting_version:
                     for previous in self.store.successful():
                         approval = self.store.get(previous["id"], "prototype_approval", {})
                         prior = self.store.get(previous["id"], "prototype")

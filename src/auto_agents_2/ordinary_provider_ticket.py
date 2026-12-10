@@ -146,9 +146,11 @@ _PROTOTYPE_REVIEW_OPERATION = "prototype-review"
 
 
 def prototype_review_operation(ref, pending):
+    if pending.get("version_reassessment"):
+        return _PROTOTYPE_REVIEW_OPERATION + "/candidate/" + digest([ref.seal, pending["version_reassessment"]])
     if pending.get("scope_reassessment"):
         return _PROTOTYPE_REVIEW_OPERATION + "/reassess/" + digest([ref.seal, pending["scope_reassessment"]])
-    if pending.get("parent"):
+    if pending.get("parent") or pending.get("variant"):
         return _PROTOTYPE_REVIEW_OPERATION + "/candidate/" + ref.seal["hash"]
     return _PROTOTYPE_REVIEW_OPERATION
 _PROTOTYPE_REVIEW_INPUTS = (

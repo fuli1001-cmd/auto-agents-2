@@ -19,6 +19,64 @@ def valid_receipt(receipt):
     return isinstance(receipt, dict) and digest({k: v for k, v in receipt.items() if k != "digest"}) == receipt.get("digest")
 
 
+def retire_prototype_versions(store, db, rid, versions, selected):
+    """Release only closed workspaces. Seals, receipts and shared ancestors remain evidence."""
+    from .prototype_recovery import PENDING
+    retired = {row["candidate"] for name, row in versions.items() if name != selected}
+    if (not retired or store.checkpoint_get_db(db, rid, "recovery/active")
+            or store.checkpoint_get_db(db, rid, "replanning/pending")):
+        return
+    records = {key.rsplit("/", 1)[1]: row for key, row in
+               store.checkpoint_rows_db(db, rid, prefix="workspace-candidate/")}
+    for cid in tuple(retired):
+        row = records.get(cid, {})
+        if (row.get("status") != "EXECUTION_AUTHORIZED" or row.get("spec", {}).get("purpose") != "prototype"
+                or row.get("cleanup", {}).get("status") != "cleaned" or not row.get("writer")
+                or row["cleanup"].get("lease") != row["writer"].get("lease")
+                or row.get("pending_runtime") or row.get("pending_derivation") or row.get("acceptance")):
+            retired.discard(cid)
+    for key in store.checkpoint_keys_db(db, rid, prefix="candidate-recovery-snapshot/"):
+        retired.discard(key.split("/")[1])
+    for _, value in store.checkpoint_rows_db(db, rid, prefix="recovery/gate-history/"):
+        previous = value.get("checkpoints", {}).get(PENDING) or {}
+        retired.discard((previous.get("candidate") or {}).get("id"))
+    protected = list(records.keys() - retired)
+    while protected:
+        parent = (records[protected.pop()].get("parent") or {}).get("id")
+        if parent in retired:
+            retired.remove(parent)
+            protected.append(parent)
+    # Release this owner's holds only. ResourceManager still checks open processes,
+    # other holds, delivery pins, descendants, and current path ownership.
+    for cid in retired:
+        row = records[cid]
+        paths = [store.root / kind / rid / cid for kind in ("candidates", "candidate-control")]
+        if len(row.get("holds", [])) != 2 or len(row.get("resources", [])) != 2:
+            continue
+        for resource, hold, path in zip(row["resources"], row["holds"], paths, strict=True):
+            removed = db.execute("DELETE FROM resource_holds WHERE id=? AND path=? AND run_id=? "
+                                 "AND purpose='candidate lifecycle'", (hold, str(path), rid))
+            if removed.rowcount:
+                db.execute("UPDATE resources SET refs=MAX(0,refs-1),data=? WHERE id=? AND path=? "
+                           "AND run_id=? AND kind IN ('candidate','candidate_control')",
+                           (json.dumps({"retired_prototype": cid, "seal": row["ref"]["seal"]["hash"]}), resource, str(path), rid))
+
+
+def check_retired_prototype(store, resource, ownership):
+    from .candidate_workspace import CandidateRef, CandidateWorkspace
+    from .faults import StateConflict
+    cid = ownership["retired_prototype"]
+    rid = resource["run_id"]
+    record = store.get(rid, "workspace-candidate/" + cid, {})
+    ref = CandidateRef.model_validate(record["ref"])
+    directory = store.root / "candidates" / rid / cid
+    if (ref.run != rid or ref.id != cid or Path(ref.source) != directory / "source"
+            or ref.seal["hash"] != ownership["seal"] or record["status"] != "EXECUTION_AUTHORIZED"):
+        raise StateConflict("Retired prototype workspace ownership changed")
+    if directory.exists():
+        CandidateWorkspace(store, None).verify_seal(ref, ref.seal)
+
+
 class ResourceManager:
     def __init__(self, store: Store, cleanup: Cleanup):
         self.store, self.policy = store, cleanup
@@ -261,9 +319,12 @@ class ResourceManager:
             removed_paths = {}
             for row in sorted(rows, key=lambda r: (-len(Path(r["path"]).parts), r["touched"])):
                 path = Path(row["path"])
+                ownership = json.loads(row["data"])
                 if row["run_id"]:
                     run = self.store.run(row["run_id"])
-                    recoverable = bool(json.loads(row["data"]).get("recovery_ref"))
+                    recoverable = (bool(ownership.get("recovery_ref")) or
+                                   row["kind"] in {"candidate", "candidate_control"}
+                                   and ownership.get("retired_prototype") == path.name)
                     if run["status"] not in {"SUCCEEDED", "CANCELLED"} and row["kind"] not in {"temporary", "build_recovery"} and not recoverable:
                         continue
                 if row["kind"] in {"cache", "environment"}:
@@ -279,6 +340,12 @@ class ResourceManager:
                 if any(path.is_relative_to(p) or p.is_relative_to(path)
                        for p in [*pins, *(Path(r["path"]) for r in retained if r["refs"] > 0)]):
                     continue
+                if row["kind"] in {"candidate", "candidate_control"} and ownership.get("retired_prototype"):
+                    try:
+                        check_retired_prototype(self.store, row, ownership)
+                    except (AA2Error, OSError, ValueError, KeyError) as exc:
+                        result["errors"].append(f"Retaining prototype {path.name}: {type(exc).__name__}")
+                        continue
                 result["candidates"].append(str(path))
                 if dry_run:
                     cache_size -= size if row["kind"] in {"cache", "environment"} else 0
