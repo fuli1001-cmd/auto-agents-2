@@ -53,6 +53,9 @@ def save(store, run, key, previous, state, *, stage, total, guards=None, authori
                "added": len(set(state["items"]) - set((previous or {}).get("items", {}))),
                "no_progress": state["no_progress"], "stopped": state.get("message") or state.get("stopped"),
                "complete": bool(state.get("result")), "operation": key}
+    if "replayed_round" in state:
+        summary["replayed_round"] = state["replayed_round"]
+        summary["round"] = state["replayed_round"]
     if "disputed" in state:
         summary["pending_findings"] = len(state["disputed"].keys() - state.get("dispositions", {}).keys())
 

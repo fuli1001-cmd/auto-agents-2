@@ -10,6 +10,7 @@ from .models import Record
 from .prototype_review import (DIMENSIONS, InvalidPrototypeReview, PrototypeCoverage, PrototypeFinding,
                                VisualAssessment, validate_review, validate_visual_row)
 from .util import digest
+from .workspace import tree_hash
 
 class PrototypePart(Record):
     basis_hash: str
@@ -203,6 +204,174 @@ def _child(key, state):
     return key + "/round/" + str(state["round"])
 
 
+def initial_state(engine, request, binding, validations):
+    basis = request["prototype_review_basis"]
+    responses = []
+    for validation in validations:
+        if ref := validation.get("response_ref"):
+            saved = engine.artifacts.json(ref)
+            if saved["basis"] != basis or saved["validation"] != {k: v for k, v in validation.items() if k != "response_ref"}:
+                raise StateConflict("Prototype completion lost its rejected response")
+            try:
+                validate_review(saved["response"], basis, request["prototype_requirement_source"])
+            except InvalidPrototypeReview as exc:
+                if exc.details != saved["validation"]:
+                    raise StateConflict("Prototype rejection differs from its recorded validation") from exc
+            else:
+                raise StateConflict("Prototype response no longer reproduces its rejection")
+            responses.append(saved["response"])
+    items, errors, disputed = seed(request, responses)
+    visuals, conflicts = {}, set()
+    findings = [PrototypeFinding.model_validate(f) for item in items.values() for f in item["findings"]]
+    for body in responses:
+        if (body.get("basis_hash"), body.get("candidate_hash")) != (basis["hash"], basis["candidate_hash"]):
+            continue
+        rows = [VisualAssessment.model_validate(r) for r in (body.get("visual_assessment") or [])]
+        for dim, row in visual_rows(rows, basis, DIMENSIONS, body["approved"], findings).items():
+            old = visuals.get(dim)
+            if old and (old["judgment"], old["criterion_ids"]) != (row["judgment"], row["criterion_ids"]):
+                conflicts.add(dim)
+            else:
+                visuals.setdefault(dim, row)
+    state = {**binding, "round": 1, "items": items,
+             "visuals": {dim: row for dim, row in visuals.items() if dim not in conflicts}, "errors": errors, "disputed": disputed,
+             "observations": {}, "no_progress": 0}
+    state["resolved_conflicts"] = sorted(state["visuals"])
+    return state
+
+
+def evaluate(request, current, context, part, seen):
+    basis = request["prototype_review_basis"]
+    ids = [row["id"] for row in basis["criteria"]]
+    observations = {**current["observations"], **seen}
+    pending = context["prototype_review_completion"]["pending_criterion_ids"]
+    if part and (part.basis_hash != basis["hash"] or part.candidate_hash != basis["candidate_hash"]
+                 or any(f.criterion_id not in pending for f in part.findings)
+                 or any(c.criterion_id not in pending for c in part.coverage)
+                 or not {f.criterion_id for f in part.findings} <= {c.criterion_id for c in part.coverage}):
+        part = None
+    added, errors = collect(part.model_dump(), request, pending) if part else ({}, {})
+    items = {**current["items"], **added}
+    dispositions = dict(current.get("dispositions", {}))
+    findings = [f for cid in ids if cid in items for f in items[cid]["findings"]]
+    if part:
+        asked = context["prototype_review_completion"]["prior_findings"]
+        dispositions.update(resolve_dispositions(part.dispositions, asked, findings, basis))
+    visuals = dict(current.get("visuals", {}))
+    if part:
+        pending_dims = context["prototype_review_completion"].get("pending_dimensions", DIMENSIONS)
+        if all(row.dimension in pending_dims for row in part.visual_assessment):
+            visuals.update(visual_rows(part.visual_assessment, basis, pending_dims, part.approved,
+                [PrototypeFinding.model_validate(f) for f in findings]))
+        else:
+            part = None
+    if part and set(items) == set(ids):
+        visuals = visual_rows([VisualAssessment.model_validate(v) for v in visuals.values()], basis, DIMENSIONS,
+                              part.approved, [PrototypeFinding.model_validate(f) for f in findings])
+    progress = completion.advance_progress(current, items, closed=set(dispositions) | set(visuals))
+    updated = {**current, **progress, "round": current["round"] + 1,
+               "items": items, "visuals": visuals, "observations": observations, "dispositions": dispositions,
+               "errors": {**current["errors"], **errors}}
+    if part and set(items) == set(ids) and set(visuals) == set(DIMENSIONS):
+        if dispositions.keys() == current["disputed"].keys():
+            full = {**part.model_dump(exclude={"dispositions"}), "findings": findings,
+                    "coverage": [items[cid]["coverage"] for cid in ids],
+                    "visual_assessment": [visuals[dim] for dim in DIMENSIONS]}
+            try:
+                result = validate_review(full, basis, request["prototype_requirement_source"])
+            except InvalidPrototypeReview as exc:
+                updated["errors"]["overall"] = exc.details["code"]
+            else:
+                updated["result"] = result.model_dump()
+        else:
+            updated["errors"]["overall"] = "resolve_each_prior_finding_with_evidence"
+    if not updated.get("result") and completion.stalled(updated):
+        updated["stopped"] = "原型补审连续两轮无进展，进度已保存。"
+    return updated
+
+
+def normalize_observations(part, request):
+    """Translate controller field names to the exact evidence classes they denote."""
+    basis = request["prototype_review_basis"]
+    aliases = {"specification": "requirements"}
+    if request.get("controller_acceptance_schedule") is not None:
+        aliases["controller_acceptance_schedule"] = "requirements"
+    if "raw_requirements" in request["prototype_requirement_source"]:
+        aliases["prototype_requirement_source.raw_requirements"] = "requirements"
+    if basis["browser_available"]:
+        aliases["browser_evidence"] = "browser"
+
+    def normalize(row):
+        refs = row.evidence_refs
+        if len(refs) != len(set(refs)):
+            return row
+        canonical = [aliases.get(ref, ref) for ref in refs]
+        # Image IDs name details in the supplied browser report. They cannot
+        # by themselves attest that a browser interaction was observed.
+        if "browser" in canonical:
+            canonical = [ref for ref in canonical if ref not in basis["visual_evidence"]]
+        return row.model_copy(update={"evidence_refs": list(dict.fromkeys(canonical))})
+
+    return part.model_copy(update={
+        name: [normalize(row) for row in getattr(part, name)] for name in ("coverage", "findings", "dispositions")
+    })
+
+
+def replay_first_round(source, key, current, binding, validations):
+    """Revalidate the first receipt when its legacy evidence labels stalled the next call."""
+    if current["round"] != 2 or current["no_progress"] != 1 or current.get("result"):
+        return None
+    engine, store, rid = source.engine, source.engine.store, source.run
+    request, access = source.request, source.access
+    initial = initial_state(engine, request, binding, validations)
+    first, second = _child(key, initial), _child(key, current)
+    provider = engine.config.load().active_provider
+    source_hash = tree_hash(source.work)
+    wire = _request(source, initial)
+    invocation = "invocation/" + first
+    with store.connect() as db:
+        db.execute("BEGIN")
+        def get(name):
+            return store.checkpoint_get_db(db, rid, name)
+        saved = get(invocation) or {}
+        if not saved or get("invocation/" + second):
+            return None
+        completed = engine._retained_ordinary_completion("review", wire, PrototypePart, source.work, rid, first,
+            access, source_hash, saved, require_retired_cleanup=True, db=db)
+        receipt = saved.get("provider_receipt") or {}
+        if (completed is None or completed[4] or receipt.get("ordinary_transport", {}).get("logical_attempt")
+                != digest([first, access.input_seal])):
+            raise StateConflict("原型补审失去首轮回执。")
+        seen = {name: digest(get(name)) for name in
+                (invocation, "infra/" + first + "/" + provider, "provider-result/" + first,
+                 "provider-cleanup/" + receipt["attempt"])}
+        part = completed[3]
+        if evaluate(request, initial, wire, part, seen) != current:
+            return None
+        corrected = normalize_observations(part, request)
+        if corrected == part:
+            return None
+        updated = evaluate(request, initial, wire, corrected, seen)
+        if not updated.get("result"):
+            return None
+        if get("infra/" + second + "/" + provider):
+            # The failed successor is preserved. Prove it is no longer
+            # running and has no committed result or native refusal.
+            failed = {}
+            ordinary._rejected_transport(
+                replace(source, operation=second, request=_request(source, current), schema=PrototypePart),
+                engine.agent, db, get, failed, digest([second, access.input_seal]), source_hash,
+                rejection_phases=("terminal_validation",))
+            updated["observations"].update({name: digest(value) for name, value in failed.items()})
+        else:
+            for name in ("infra/" + second + "/" + provider, "invocation/" + second, "provider-result/" + second):
+                if get(name) is not None:
+                    raise StateConflict("待派发的原型补审回执发生变化。")
+                updated["observations"][name] = digest(None)
+    updated["replayed_round"] = 1
+    return updated
+
+
 async def resume(engine, rid, operation, request, schema, work, access, rejection_key, rejection):
     store = engine.store
     source = ordinary._Source(engine, rid, operation, request, schema, work, access, rejection_key,
@@ -229,37 +398,7 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
     if state is None:
         if not engine.config.load().automation.enabled:
             raise completion.ReviewCompletionStopped("原型需补审，当前已关闭自动补审。")
-        responses = []
-        for validation in validations:
-            if ref := validation.get("response_ref"):
-                saved = engine.artifacts.json(ref)
-                if saved["basis"] != basis or saved["validation"] != {k: v for k, v in validation.items() if k != "response_ref"}:
-                    raise StateConflict("Prototype completion lost its rejected response")
-                try:
-                    validate_review(saved["response"], basis, request["prototype_requirement_source"])
-                except InvalidPrototypeReview as exc:
-                    if exc.details != saved["validation"]:
-                        raise StateConflict("Prototype rejection differs from its recorded validation") from exc
-                else:
-                    raise StateConflict("Prototype response no longer reproduces its rejection")
-                responses.append(saved["response"])
-        items, errors, disputed = seed(request, responses)
-        visuals, conflicts = {}, set()
-        findings = [PrototypeFinding.model_validate(f) for item in items.values() for f in item["findings"]]
-        for body in responses:
-            if (body.get("basis_hash"), body.get("candidate_hash")) != (basis["hash"], basis["candidate_hash"]):
-                continue
-            rows = [VisualAssessment.model_validate(r) for r in (body.get("visual_assessment") or [])]
-            for dim, row in visual_rows(rows, basis, DIMENSIONS, body["approved"], findings).items():
-                old = visuals.get(dim)
-                if old and (old["judgment"], old["criterion_ids"]) != (row["judgment"], row["criterion_ids"]):
-                    conflicts.add(dim)
-                else:
-                    visuals.setdefault(dim, row)
-        state = {**binding, "round": 1, "items": items,
-                 "visuals": {dim: row for dim, row in visuals.items() if dim not in conflicts}, "errors": errors, "disputed": disputed,
-                 "observations": {}, "no_progress": 0}
-        state["resolved_conflicts"] = sorted(state["visuals"])
+        state = initial_state(engine, request, binding, validations)
         completion.save(store, rid, key, None, state, stage="prototype", total=len(ids), guards=parent_guards, authority=authority)
 
     def prepare(current):
@@ -271,6 +410,10 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
             raise StateConflict("Prototype completion lost its frozen evidence or automation setting")
         if not current.get("result") and not engine.config.load().automation.enabled:
             raise completion.ReviewCompletionStopped("原型补审进度已保存，当前已关闭自动补审。")
+        if repaired := replay_first_round(source, key, current, binding, validations):
+            repaired["result"] = engine.artifacts.put(repaired["result"], "completed_prototype_review")
+            checkpoint(current, repaired)
+            return repaired
         return current
 
     def publish(current):
@@ -288,50 +431,11 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
         round_ = completion_dispatch.Round(engine, rid, "review", child, access, context, PrototypePart,
             key, current, parent_guards, authority, logical_attempt=digest([child, access.input_seal]))
         part, seen = await completion_dispatch.run_round(round_)
-        observations = {**current["observations"], **seen}
-        pending = context["prototype_review_completion"]["pending_criterion_ids"]
-        if part and (part.basis_hash != basis["hash"] or part.candidate_hash != basis["candidate_hash"]
-                     or any(f.criterion_id not in pending for f in part.findings)
-                     or any(c.criterion_id not in pending for c in part.coverage)
-                     or not {f.criterion_id for f in part.findings} <= {c.criterion_id for c in part.coverage}):
-            part = None
-        added, errors = collect(part.model_dump(), request, pending) if part else ({}, {})
-        items = {**current["items"], **added}
-        dispositions = dict(current.get("dispositions", {}))
-        findings = [f for cid in ids if cid in items for f in items[cid]["findings"]]
-        if part:
-            asked = context["prototype_review_completion"]["prior_findings"]
-            dispositions.update(resolve_dispositions(part.dispositions, asked, findings, basis))
-        visuals = dict(current.get("visuals", {}))
-        if part:
-            pending_dims = context["prototype_review_completion"].get("pending_dimensions", DIMENSIONS)
-            if all(row.dimension in pending_dims for row in part.visual_assessment):
-                visuals.update(visual_rows(part.visual_assessment, basis, pending_dims, part.approved,
-                    [PrototypeFinding.model_validate(f) for f in findings]))
-            else:
-                part = None
-        if part and set(items) == set(ids):
-            visuals = visual_rows([VisualAssessment.model_validate(v) for v in visuals.values()], basis, DIMENSIONS,
-                                  part.approved, [PrototypeFinding.model_validate(f) for f in findings])
-        progress = completion.advance_progress(current, items, closed=set(dispositions) | set(visuals))
-        updated = {**current, **progress, "round": current["round"] + 1,
-                   "items": items, "visuals": visuals, "observations": observations, "dispositions": dispositions,
-                   "errors": {**current["errors"], **errors}}
-        if part and set(items) == set(ids) and set(visuals) == set(DIMENSIONS):
-            if dispositions.keys() == current["disputed"].keys():
-                full = {**part.model_dump(exclude={"dispositions"}), "findings": findings,
-                        "coverage": [items[cid]["coverage"] for cid in ids],
-                        "visual_assessment": [visuals[dim] for dim in DIMENSIONS]}
-                try:
-                    result = validate_review(full, basis, request["prototype_requirement_source"])
-                except InvalidPrototypeReview as exc:
-                    updated["errors"]["overall"] = exc.details["code"]
-                else:
-                    updated["result"] = engine.artifacts.put(result.model_dump(), "completed_prototype_review")
-            else:
-                updated["errors"]["overall"] = "resolve_each_prior_finding_with_evidence"
-        if not updated.get("result") and completion.stalled(updated):
-            updated["stopped"] = "原型补审连续两轮无进展，进度已保存。"
+        if part is not None:
+            part = normalize_observations(part, request)
+        updated = evaluate(request, current, context, part, seen)
+        if updated.get("result"):
+            updated["result"] = engine.artifacts.put(updated["result"], "completed_prototype_review")
         return updated
 
     def checkpoint(previous, updated):

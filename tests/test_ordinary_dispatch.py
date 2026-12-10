@@ -29,6 +29,10 @@ result = json.loads(response)
 sys.stdin.buffer.read()
 if kind == "codex":
     pathlib.Path(output).write_text(response if case != "bad-native" else '{"summary":"different response"}')
+    if case == "fixture-reconnect":
+        print(json.dumps({"type":"error","message":"Retrying model service after reconnect"}))
+    elif case == "fixture-refusal":
+        print(json.dumps({"type":"error","error":{"code":"PERMISSION_DENIED","message":"fixture permission denial"}}))
     for frame in ({"type":"thread.started","thread_id":session}, {"type":"turn.started"},
                   {"type":"item.completed","item":{"type":"agent_message","text":response}},
                   {"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}):
@@ -477,6 +481,12 @@ else:
         rows = [row for row in result["coverage"] if row["criterion_id"] in supplemental["pending_criterion_ids"]]
         if case.endswith("-stalled"):
             rows = []
+        if case in {"prototype-correction-reconnect", "prototype-correction-refusal"}:
+            assert "candidate, browser and requirements" in prompt
+            if supplemental["review_errors"].get(rows[0]["criterion_id"]) == "unknown_observation_reference":
+                sys.argv[4] = "fixture-refusal" if case.endswith("refusal") else "fixture-reconnect"
+            for row in rows:
+                row["evidence_refs"] = ["browser_evidence", "specification"]
         visuals = [r for r in result["visual_assessment"] if r["dimension"] in supplemental["pending_dimensions"]]
         result.update(coverage=rows, dispositions=[], visual_assessment=visuals)
     elif case.startswith("prototype-correction"):
@@ -2095,14 +2105,15 @@ async def test_fresh_prototype_managed_review_needs_exact_browser_basis_and_stil
         assert store.get(run, "prototype") is None and store.get(run, "prototype_approval") is None
 
 
-@pytest.mark.parametrize("case", ["prototype-correction", "prototype-correction-twice", "prototype-correction-stalled"])
+@pytest.mark.parametrize("case", ["prototype-correction", "prototype-correction-twice", "prototype-correction-stalled",
+                                  "prototype-correction-reconnect", "prototype-correction-refusal"])
 async def test_managed_prototype_coverage_correction_preserves_the_candidate(product, monkeypatch, case):
     from browser_fixtures import prototype_rows
 
-    from auto_agents_2 import ordinary_coverage_recovery
+    from auto_agents_2 import ordinary_coverage_recovery, prototype_review_completion
     from auto_agents_2.candidate_workspace import current_execution
     from auto_agents_2.engine import Replan
-    from auto_agents_2.errors import ControllerContractError, PrototypeBrowserError
+    from auto_agents_2.errors import ControllerContractError, PrototypeBrowserError, ProviderError
     from auto_agents_2.models import IntakeResult
 
     engine, source, alias, kind, _ = product
@@ -2113,6 +2124,9 @@ async def test_managed_prototype_coverage_correction_preserves_the_candidate(pro
     fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case=case)
     browser, human = [], []
     inherited = case == "prototype-correction"
+    legacy_error = case.endswith(("reconnect", "refusal"))
+    if legacy_error and kind != "codex":
+        pytest.skip("The saved failing native event uses the Codex protocol")
 
     async def inspect_browser(directory, output, actions):
         ref = current_execution().candidate
@@ -2190,6 +2204,27 @@ async def test_managed_prototype_coverage_correction_preserves_the_candidate(pro
             assert store.get(run, "prototype/pending")["report"] == frozen_report
             await prepare()
             assert human and store.get(run, "prototype/pending")["integrated"]
+        elif legacy_error:
+            with monkeypatch.context() as old:
+                old.setattr(prototype_review_completion, "normalize_observations", lambda reply, _: reply)
+                with pytest.raises(ProviderError, match="未核实的错误"):
+                    await prepare()
+            key = "prototype-review-completion/" + proposal_key.rsplit("/", 1)[-1]
+            first = store.get(run, "invocation/" + key + "/round/1")
+            failed_key = "infra/" + key + "/round/2/" + alias
+            failed = store.get(run, failed_key)
+            assert failed["pending"] and store.get(run, "provider-cleanup/" + failed["attempt"])["status"] == "cleaned"
+            assert store.get(run, key)["no_progress"] == 1
+            if case.endswith("-refusal"):
+                with pytest.raises(StateConflict, match="refused or uncertain"):
+                    await prepare()
+                assert not human and "review" not in store.get(run, "prototype/pending")
+            else:
+                await prepare()
+                assert human and store.get(run, "prototype/pending")["integrated"]
+                assert store.get(run, key)["replayed_round"] == 1
+            assert store.get(run, failed_key) == failed
+            assert store.get(run, "invocation/" + key + "/round/1") == first
         elif case.endswith("-stalled"):
             from auto_agents_2.review_completion import ReviewCompletionStopped
             for _ in range(2):
@@ -2205,7 +2240,7 @@ async def test_managed_prototype_coverage_correction_preserves_the_candidate(pro
     expected = [*before, decision_key + "/1", retry]
     if not inherited:
         expected.append("prototype-review-completion/" + proposal_key.rsplit("/", 1)[-1] + "/round/1")
-        if case.endswith("-stalled"):
+        if case.endswith("-stalled") or legacy_error:
             expected.append(expected[-1].removesuffix("/1") + "/2")
     assert started() == expected
     assert len(browser) == (2 if inherited else 1)

@@ -214,7 +214,10 @@ class PromptCompiler:
             if stage == "review":
                 if context.get("prototype_review_completion"):
                     task += (" Apply the prototype review rules to the pending rows only. "
-                             "Follow prototype_review_completion for prior findings and the combined verdict.")
+                             "Follow prototype_review_completion for prior findings and the combined verdict. "
+                             "In coverage, findings and dispositions, use only the exact evidence_refs identifiers "
+                             "candidate, browser and requirements. Use browser for observed interaction. "
+                             "Use image IDs only in visual_assessment.image_refs.")
                 else:
                     task += review_instructions()
         if stage == "decision":

@@ -201,6 +201,8 @@ class ProgressDisplay:
                      "implementation": "实现", "plan_patch": "计划修订", "verify": "最终审查",
                      "preview_contract": "预览比较"}.get(data["stage"], "独立审查")
             action = "沿用" if data["round"] == 0 else "本轮新增"
+            if data.get("replayed_round"):
+                action = "复核旧回复后新增"
             self.message(f"{stage}补审核验 {data['verified']}/{data['total']} 项，{action} {data['added']} 项。"
                          + (data["stopped"] or ""))
         elif kind == "provider.changed":

@@ -164,7 +164,8 @@ def _failure(source, get, *, observation="active", count=None, validation=None, 
 
 
 def _rejected_transport(source, router, db, get, rows, logical_attempt, work_hash, *, persisted=False,
-                        selection=None, allow_alias=False, alias_config=None, cached_owner_rows=None):
+                        selection=None, allow_alias=False, alias_config=None, cached_owner_rows=None,
+                        rejection_phases=None):
     from .providers import ORDINARY_EXECUTION_PROTOCOL
 
     store, run, stage, operation = router.store, source.run, source.stage, source.operation
@@ -219,7 +220,7 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
             "transport_identity": identity}:
         raise StateConflict("Ordinary design correction lost its originally issued review")
     rows.update(_managed_rejection(store, source.engine.artifacts, db, get, claim, selection, identity,
-                                  phases=(("structured_response", "response_schema_validation")
+                                  phases=rejection_phases or (("structured_response", "response_schema_validation")
                                           if source.route == "completion" else ("structured_response",)),
                                   reject_refusal=source.access.purpose in {"research_review", "plan_review", "prototype_review"}))
     if persisted:
