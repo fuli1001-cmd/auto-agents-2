@@ -556,6 +556,15 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
                 else operation != expected_operation or context.get("review_kind") != review_kind)):
         raise PolicyViolation("Ordinary phase review lost its current candidate and independent review inputs")
     _review_basis(router, stage, run, operation, workspace, context, schema, wire, review_kind)
+    if source_stage == "provider_research":
+        from . import research_gate
+
+        if context["controller_review_basis"].get(research_gate.KEY):
+            key = research_gate.review_key(operation)
+            marker = get(key)
+            if marker is None:
+                raise StateConflict("研究审查失去了已登记的验收范围。")
+            rows[key] = marker
     return phase_key, digest([operation, ref.seal])
 
 

@@ -2726,6 +2726,11 @@ class WorkflowEngine:
                 from .document_reassessment import restore
                 if self.store.get(rid, slot(assessment)):
                     restore(self, rid, stage, work, context)
+            if stage in {"design", "plan"}:
+                from . import research_gate
+                notes = research_gate.notes(self, rid, context.get("provider_research"))
+                if notes:
+                    context[research_gate.NOTES] = notes
             if stage == "prototype" and admission:
                 context[stage] = admission[2]
                 context["prototype_approval"] = await self._ensure_prototype_approval(rid, work, admission[2])
@@ -4067,7 +4072,7 @@ class WorkflowEngine:
                 raise StateConflict("Accepted specification checkout changed; preserve user edits")
 
     async def _candidate_research(self, rid, integration, context):
-        from . import research_dates, research_operations, research_report
+        from . import research_dates, research_gate, research_operations, research_report
         from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
         from .clause_migration import schedule
         from .models import DocumentMetadata
@@ -4105,6 +4110,7 @@ class WorkflowEngine:
                 if scope:
                     context[research_operations.SCOPE] = scope
                     contracts[research_operations.SCOPE] = digest(scope)
+                    contracts[research_gate.KEY] = research_gate.VERSION
             spec = CandidateSpec.for_run(self.store, run=rid, operation="provider_research", stage="provider_research",
                 purpose="research" if ordinary else "research_recovery", generation=sequence,
                 allowed_paths=[research_report.PATH], generated_paths=[research_report.PATH] if ordinary else [],
@@ -6388,9 +6394,11 @@ class WorkflowEngine:
                            **({RESEARCH_ACQUISITION_CONTEXT: acquisition} if acquisition else {})}
 
     async def _review_research(self, rid, work, document, retrieved, *, candidate=None):
+        from . import research_gate
         from .candidate_workspace import WorkspaceAccess
 
         operation, request = self._research_review_request(rid, document, retrieved, candidate)
+        research_gate.reserve(self.store, rid, operation, candidate, document, retrieved)
         review = await self._invoke("review", request, ReviewResult, work, rid, operation, fresh=True,
                                     **({"interactive_retry": False, "workspace_access": WorkspaceAccess(mode="read_only",
                                         purpose="research_review", candidate=candidate, input_seal=candidate.seal)}

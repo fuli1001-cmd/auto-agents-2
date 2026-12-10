@@ -363,9 +363,11 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
                          "input, explicit stage timing and required evidence. Reject missing behavior, weakened proof, "
                          "or a mixed row needing separate observable obligations."})
     if kind == "research":
-        from . import research_operations
+        from . import research_gate, research_operations
         from .research_acquisition import extend_basis
         extend_basis(body, context)
+        if decision_policy := context.get(research_gate.KEY):
+            body[research_gate.KEY] = decision_policy
         checklist = context.get(research_operations.REVIEW)
         if context.get("controller_research_report") and (checklist or context.get("retrieved_sources")):
             if checklist:
@@ -462,6 +464,7 @@ def validate_review(value, basis, *, criterion_id=None):
     if len(findings) != len(assessment.findings) or set(findings) != set(range(len(review.findings))):
         fail("unmapped_review_findings")
     blocking = set()
+    decision_policy = basis.get("research_decisions")
     for index, finding in enumerate(review.findings):
         proof = findings[index]
         if proof.criterion_id not in expected_ids:
@@ -475,6 +478,9 @@ def validate_review(value, basis, *, criterion_id=None):
             continue
         if finding.severity not in {"blocking", "major"}:
             fail("unresolved_finding_must_block")
+        if (decision_policy and proof.kind in {"defect", "evidence_gap"}
+                and (proof.criterion_id not in decision_policy["blocking_clauses"] or proof.owner != "provider_research")):
+            fail("cite_specific_due_acceptance_clause")
         if (criterion["kind"] == "controller_rule" and proof.kind != "source_dispute"
                 and criterion["id"] != "stage:acceptance-schedule" and basis["scope"] != "doctor"):
             fail("general_stage_role_cannot_invent_product_obligation")

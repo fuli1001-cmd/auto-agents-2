@@ -162,9 +162,18 @@ class PromptCompiler:
         if stage == "provider_research" and context.get("research_operation_scope"):
             from .research_operations import AUTHOR_RULE
             task += "\n" + AUTHOR_RULE
+            if contracts.get("research_decisions"):
+                from .research_gate import AUTHOR_RULE as RESEARCH_DECISION_AUTHOR_RULE
+                task += "\n" + RESEARCH_DECISION_AUTHOR_RULE
         if stage == "review" and context.get("controller_research_operations"):
             from .research_operations import REVIEW_RULE as OPERATION_REVIEW_RULE
             task += "\n" + OPERATION_REVIEW_RULE
+        if stage == "review" and context.get("controller_review_basis", {}).get("research_decisions"):
+            from .research_gate import REVIEW_RULE as RESEARCH_DECISION_REVIEW_RULE
+            task += "\n" + RESEARCH_DECISION_REVIEW_RULE
+        if stage in {"design", "plan"} and context.get("research_review_notes"):
+            from .research_gate import HANDOFF_RULE
+            task += "\n" + HANDOFF_RULE
         scoped_author = isinstance(workspace_contract, dict) and (
             workspace_contract.get("repair_basis") or "acceptance_schedule" in workspace_contract.get("contracts", {}))
         if (scoped_author or "repair_assessment" in context or "controller_acceptance_schedule" in context or any(
@@ -363,12 +372,17 @@ class PromptCompiler:
                 "Use the retained assessments and findings when returning the overall verdict and obligation mappings."
             )
             if "criterion_corrections" in context["research_review_completion"]:
-                task += (
-                    " Recheck criterion_corrections and keep any findings still supported by the sealed report and official "
-                    "sources. Map product defects to the listed specific due criteria. A broad requirement row records "
-                    "goals and scope. Correcting its mapping must preserve the actual defect on the specific criterion. "
-                    "Use validation_feedback to correct the pending rows or the overall verdict."
-                )
+                if context.get("controller_review_basis", {}).get("research_decisions"):
+                    task += (" Recheck criterion_corrections. Map defects that still block a research decision to its "
+                             "listed due clause. Preserve relevant downstream observations as minor advisory notes. "
+                             "Use validation_feedback to correct the pending rows or the overall verdict.")
+                else:
+                    task += (
+                        " Recheck criterion_corrections and keep any findings still supported by the sealed report and official "
+                        "sources. Map product defects to the listed specific due criteria. A broad requirement row records "
+                        "goals and scope. Correcting its mapping must preserve the actual defect on the specific criterion. "
+                        "Use validation_feedback to correct the pending rows or the overall verdict."
+                    )
         if context.get("controller_authority_scope"):
             task += ("\nRespect controller_authority_scope: propose only owned artifacts. Suggested review procedures "
                      "or optional methods are not user instructions or controller capabilities. A correction must "

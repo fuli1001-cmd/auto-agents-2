@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from html import escape
 from urllib.parse import urldefrag, urlsplit
 
-from . import research_operations
+from . import research_gate, research_operations
 from .faults import StateConflict
 from .util import digest
 
@@ -182,9 +182,10 @@ def revision_inputs(get, generation, upstream, *, guard=None):
         problems = research_operations.preflight(prior)
         if raw or not problems or failure["pending"].get("display_diagnostic") != research_operations.DIAGNOSTIC:
             raise StateConflict("研究返修缺少与上一稿相符的提交前核对结果。")
-        return prior, [{"severity": "major", "location": "research_operations", "description": problem,
+        feedback = [{"severity": "major", "location": "research_operations", "description": problem,
                         "evidence": "Controller preflight of the saved checklist",
                         "resolution": "Correct the checklist and the affected report entries."} for problem in problems]
+        return prior, feedback, []
     review_key = "authority/reviews/" + digest(raw)
     proof = get(review_key) or {}
     basis = proof.get("basis") or {}
@@ -194,16 +195,20 @@ def revision_inputs(get, generation, upstream, *, guard=None):
         raise StateConflict("研究返修缺少相符的上一稿、审查结论或已采集资料。")
     if guard is not None:
         guard[review_key] = proof
-    return prior, raw["findings"]
+    if basis.get(research_gate.KEY):
+        blocking = [raw["findings"][p["finding_index"]] for p in raw["authority"]["findings"] if p["kind"] != "advisory"]
+        return prior, blocking, research_gate.review_notes(raw)
+    return prior, raw["findings"], []
 
 
 def context_for_repair(get, generation, upstream, *, guard=None):
     binding = revision_inputs(get, generation, upstream, guard=guard)
     if binding is None:
         return {}
-    previous, feedback = binding
+    previous, feedback, notes = binding
     ref, = previous["document"]["document_refs"]
     operations = previous["document"].get("research_operations")
     return {"research_revision": {"report": ref, "feedback": feedback, "instruction": REVISION,
+                                  **({"notes": notes} if notes else {}),
                                   **({"checklist": operations} if operations is not None else {})},
             "retrieved_sources": previous["retrieved"]}

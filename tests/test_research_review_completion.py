@@ -11,8 +11,10 @@ from auto_agents_2.research_review_completion import (
     _reopen_items,
     _request,
     _upgrade_items,
+    retains_initial_response,
 )
 from auto_agents_2.review_authority import InvalidAuthorityReview, make_basis
+from auto_agents_2.util import digest
 
 BROAD = "requirement:R1"
 
@@ -115,3 +117,30 @@ def test_revalidating_saved_items_reopens_only_the_bad_mapping_and_its_due_claus
     result = _complete(corrected, basis, {**migrated["items"], **retaken})
     assert len(result["authority"]["coverage"]) == len(coverage)
     assert result["findings"] == raw["findings"] and result["approved"] is False
+
+
+def test_missing_research_amendment_keeps_verified_rows_until_overall_correction(scenario):
+    basis, raw, due = scenario
+    old_date = "An incorrect old date"
+    basis["correction"] = {"clauses": [old_date], "preserve_ids": [due]}
+    basis["sources"]["previous_contract"] = {"kind": "proposal", "owner": "provider_research",
+                                              "text": old_date, "hash": digest(old_date)}
+    basis["hash"] = digest({key: value for key, value in basis.items() if key != "hash"})
+    raw.update(approved=True, findings=[])
+    assessment = raw["authority"]
+    assessment.update(basis_hash=basis["hash"], findings=[])
+    for entry in assessment["coverage"]:
+        if entry["status"] == "violated":
+            entry["status"] = "satisfied"
+    coverage = {row["id"] for row in basis["criteria"]}
+    part = ResearchReviewPart.model_validate(raw)
+    items = _items(part, basis, coverage)
+    assert set(items) == coverage
+    with pytest.raises(InvalidAuthorityReview, match="correction_requires_complete_old_new_mapping") as exc:
+        _complete(part, basis, items)
+    assert retains_initial_response(exc.value.details["code"])
+
+    assessment.update(coverage=[], amendments=[dict(source="previous_contract", old_quote=old_date,
+        new_quote="Describe media options", preserve_ids=[due], reason="Exact supported wording")])
+    corrected = _complete(ResearchReviewPart.model_validate(raw), basis, items)
+    assert corrected["approved"] and len(corrected["authority"]["coverage"]) == len(coverage)

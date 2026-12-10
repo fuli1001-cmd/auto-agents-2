@@ -170,11 +170,12 @@ class WorkflowAuthority:
         if clauses is not None:
             context = {**context, "controller_acceptance_schedule": clauses}
         if kind == "research":
-            from . import research_dates, research_operations, research_report
+            from . import research_dates, research_gate, research_operations, research_report
             context = research_dates.review_context(lambda k: self.store.get(rid, k), context)
             context.pop("controller_research_report", None)
             context.pop("research_revision", None)
             context.pop(research_operations.REVIEW, None)
+            context.pop(research_gate.KEY, None)
             pending = self.store.get(rid, "candidate/provider_research") or {}
             if (research_report.active(pending) and pending.get("document") == context["research"]
                     and pending.get("retrieved") == context.get("retrieved_sources")):
@@ -188,6 +189,8 @@ class WorkflowAuthority:
                         raise StateConflict("接口核对清单还未与当前研究要求及报告对应。")
                     context[research_operations.REVIEW] = {
                         "scope": operation_scope, **pending["document"]["research_operations"]}
+                    if policy := research_gate.policy(self.store, rid, operation, pending, operation_scope):
+                        context[research_gate.KEY] = policy
                 if revision_context := pending["request"].get("research_revision"):
                     context["research_revision"] = revision_context
         basis = make_basis(kind, context, original=original, specification=specification,

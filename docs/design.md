@@ -1558,6 +1558,20 @@ gaps. The reviewer checks scope and applicability against the accepted clauses,
 reviews each operation against the complete report and primary evidence, and
 checks preservation of previously supported rules on revisions.
 
+An ordinary scoped research review freezes the accepted clauses due in research
+before its first dispatch. An operation, a related implementation detail or a
+later check can supply evidence about those clauses. A defect or evidence gap
+that blocks research must name its due clause and explain the required delivery
+or material decision it prevents. These decisions include route feasibility,
+required protocol capabilities, safe failure handling and cost feasibility.
+The controller rejects blockers assigned only to a checklist or later-stage
+criterion. Relevant follow-ups go in the accepted independent review as
+advisories and accompany the report into design and planning. A rejected
+review's earlier advisories remain available as handoff notes during repair,
+while the repair feedback identifies the blocking problems. The original
+acceptance schedule and the full independent research gate continue to apply.
+Existing started reviews retain their original request and decisions.
+
 New source appendices also record an article update date when the retained page
 has clear article-level metadata. Uncertain dates remain unknown. Explicitly
 required versions and version-dependent capabilities still require evidence.

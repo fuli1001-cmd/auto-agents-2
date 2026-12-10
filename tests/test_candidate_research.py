@@ -417,7 +417,9 @@ async def test_research_repair_uses_archived_report_sources_and_checks_preservat
 @pytest.mark.parametrize("problem", ["missing_scope", "missing_source"])
 async def test_operation_checklist_is_checked_before_review_and_reused_on_repair(tmp_path, monkeypatch, problem):
     from auto_agents_2.context_plan import ContextPlanner
+    from auto_agents_2.research_gate import KEY, notes
     from auto_agents_2.research_operations import DIAGNOSTIC, DIMENSIONS, REVIEW, SCOPE, ResearchOperationsMetadata
+    from auto_agents_2.review_authority import InvalidAuthorityReview, validate_review
 
     workflow, rid, work, context, agent, captures = setup(tmp_path, monkeypatch)
     spec = context["specification"]
@@ -460,7 +462,29 @@ async def test_operation_checklist_is_checked_before_review_and_reused_on_repair
         assert basis["observations"][REVIEW] == digest(ctx[REVIEW])
         assert {c["id"] for c in basis["criteria"] if c["id"].startswith("stage:research-operation")} == {
             "stage:research-operations-scope", "stage:research-operation-media-upload"}
-        return await invoke(stage, ctx, schema, workspace, run, op, fresh, access=access)
+        assert basis[KEY]["blocking_clauses"] == row["clause_ids"]
+        await invoke(stage, ctx, schema, workspace, run, op, fresh, access=access)
+
+        required = authority_review(ctx, approved=False, summary="The required upload route has no supporting evidence")
+        assert validate_review(required, basis)
+        wrong_scope = required.model_dump()
+        operation = "stage:research-operation-media-upload"
+        statement = next(c["statement"] for c in basis["criteria"] if c["id"] == operation)
+        wrong_scope["authority"]["findings"][0].update(criterion_id=operation, source_quote=statement)
+        for value in wrong_scope["authority"]["coverage"]:
+            if value["criterion_id"] == operation:
+                value["status"] = "violated"
+            elif value["criterion_id"] in row["clause_ids"]:
+                value["status"] = "satisfied"
+        with pytest.raises(InvalidAuthorityReview, match="cite_specific_due_acceptance_clause"):
+            validate_review(wrong_scope, basis)
+
+        advisory = {"severity": "minor", "location": "Upload reference", "description": "Optional response label",
+                    "evidence": "The usable route has documented output with an optional label.",
+                    "resolution": "Consider displaying the optional label during design."}
+        approved = authority_review(ctx, findings=[advisory])
+        approved.authority["findings"][0].update(criterion_id=operation, owner="design", source_quote=statement)
+        return approved
 
     monkeypatch.setattr(agent, "invoke", respond)
     with pytest.raises(Replan) as failed:
@@ -474,3 +498,5 @@ async def test_operation_checklist_is_checked_before_review_and_reused_on_repair
     assert captures == [URL]
     assert research["research_operations"]["operations"][0]["id"] == "media-upload"
     assert "未见明确日期" in (work / "docs/aa2/provider_research.md").read_text()
+    followup, = notes(workflow, rid, research)
+    assert followup["owner"] == "design" and followup["description"] == "Optional response label"

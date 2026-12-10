@@ -34,6 +34,14 @@ _VERDICT_ERRORS = {
     "correction_requires_complete_old_new_mapping": "原问题与修订内容未逐项对应",
     "invalid_amendment_source_or_preservation": "修订依据或保留的要求无法核对",
 }
+_AMENDMENT_ERRORS = {"correction_requires_complete_old_new_mapping", "invalid_amendment_source_or_preservation"}
+
+
+def retains_initial_response(code):
+    return code in _AMENDMENT_ERRORS or code in {
+        "incomplete_or_duplicate_coverage", "cite_specific_due_acceptance_clause", "invalid_research_date_citation",
+        "invalid_research_version_impact", "research_version_dispute_requires_impact",
+    }
 
 
 def _policy():
@@ -42,7 +50,7 @@ def _policy():
     return digest([digest(Path(__file__).with_name(name).read_bytes()) for name in (
         "research_review_completion.py", "review_authority.py", "review_reading.py", "providers.py",
         "ordinary_provider_ticket.py", "ordinary_coverage_recovery.py", "proposal_recovery.py",
-        "context_plan.py", "prompts.py", "engine.py",
+        "context_plan.py", "prompts.py", "engine.py", "research_gate.py",
     )])
 
 
@@ -104,7 +112,12 @@ def _reopen_items(basis, items, errors, corrections):
         targets = []
         if error["code"] == "cite_specific_due_acceptance_clause":
             due_clauses = [row for row in basis["criteria"] if "clause" in row and not row["later"]]
-            if cid.startswith("requirement:"):
+            if policy := basis.get("research_decisions"):
+                original = next(row for row in basis["criteria"] if row["id"] == cid)
+                related = original.get("clause_ids", policy["blocking_clauses"])
+                due_clauses = [row for row in due_clauses if row["id"] in related
+                               and row["id"] in policy["blocking_clauses"]]
+            elif cid.startswith("requirement:"):
                 requirement = cid.removeprefix("requirement:")
                 due_clauses = [row for row in due_clauses if row["clause"]["requirement_id"] == requirement]
             elif cid.startswith("answer:"):
@@ -227,6 +240,9 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
         corrections = _reopen_items(basis, items, errors, {})
         state = {"version": _STATE_VERSION, "basis": basis["hash"], "round": 1, "items": items, "no_progress": 0,
                  "rejection": digest(rejection), "criterion_corrections": corrections}
+        code = rejection.get("authority_validation", {}).get("code")
+        if code in _AMENDMENT_ERRORS and len(items) == len(all_ids):
+            state["validation_feedback"] = {"overall_verdict": code}
         store.checkpoint(run, key, state)
         cycle = digest([rejection["active"]["failure"]["origin_id"],
                         rejection["active"]["failure"]["id"], rejection["active"]["attempt"]])
