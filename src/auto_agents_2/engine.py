@@ -4067,8 +4067,9 @@ class WorkflowEngine:
                 raise StateConflict("Accepted specification checkout changed; preserve user edits")
 
     async def _candidate_research(self, rid, integration, context):
-        from . import research_dates, research_report
+        from . import research_dates, research_operations, research_report
         from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
+        from .clause_migration import schedule
         from .models import DocumentMetadata
         from .research_acquisition import ResearchRecoveryMetadata
         candidates, key = self.authoring.candidates, "candidate/provider_research"
@@ -4092,16 +4093,23 @@ class WorkflowEngine:
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/research", "aa2: accepted research inputs")
             sequence = self.store.get(rid, "author-sequence/provider_research", 0) + 1
             ordinary = not recovery.active(rid)
+            contracts = {"authority": digest(sources), "citation_policy": research_dates.VERSION}
             if ordinary:
                 generation = self.store.run(rid)["data"].get("replans", 0)
                 context = {**context, **research_report.context_for_repair(
                     lambda name: self.store.get(rid, name), generation, upstream)}
+                contracts["research_report"] = research_report.VERSION
+                specification = self.store.get(rid, "clarify") or {}
+                scope = research_operations.research_scope(
+                    specification, schedule(self.store, rid, specification, "research"))
+                if scope:
+                    context[research_operations.SCOPE] = scope
+                    contracts[research_operations.SCOPE] = digest(scope)
             spec = CandidateSpec.for_run(self.store, run=rid, operation="provider_research", stage="provider_research",
                 purpose="research" if ordinary else "research_recovery", generation=sequence,
                 allowed_paths=[research_report.PATH], generated_paths=[research_report.PATH] if ordinary else [],
                 sensitive_paths=self.config.load().sensitive_paths,
-                contracts={"authority": digest(sources), "citation_policy": research_dates.VERSION,
-                           **({"research_report": research_report.VERSION} if ordinary else {})})
+                contracts=contracts)
             pending = {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
                 "baseline_hash": tree_hash(integration), "integration": str(integration), "request": context,
                 "authority_sources": sources, "upstream_sources": upstream, "parent": parent, "followup": followup}
@@ -4109,7 +4117,11 @@ class WorkflowEngine:
         if (pending.get("output_protocol") != "workspace-files-v1" or pending.get("upstream_sources") != upstream
                 or not pending.get("integrated") and pending.get("authority_sources") != sources):
             raise StateConflict("Research authority, specification or submitted answers changed; preserve its report")
-        schema = ResearchRecoveryMetadata if pending["spec"]["purpose"] == "research_recovery" else DocumentMetadata
+        schema = DocumentMetadata
+        if pending["spec"]["purpose"] == "research_recovery":
+            schema = ResearchRecoveryMetadata
+        elif research_operations.checked_scope(pending):
+            schema = research_operations.ResearchOperationsMetadata
         if not pending.get("document"):
             outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"], pending["request"],
                 parent=CandidateRef.model_validate(pending["parent"]) if pending.get("parent") else None)
@@ -4123,6 +4135,9 @@ class WorkflowEngine:
             pending.update(candidate=ref.model_dump(), document=document.model_dump(), phase="sealed")
             self.store.checkpoint(rid, key, pending)
         if research_report.needs_appendix(pending) and not pending.get("integrated"):
+            if research_operations.preflight(pending):
+                raise Replan("provider_research", "有些接口的规则清单还没填全或缺少来源。",
+                             diagnostic=research_operations.DIAGNOSTIC)
             pending = research_report.seal(self, rid, pending)
         if pending.get("capture_appendix"):
             research_report.collection_document(self.artifacts, pending)

@@ -3,11 +3,13 @@ from datetime import datetime, timezone
 from html import escape
 from urllib.parse import urldefrag, urlsplit
 
+from . import research_operations
 from .faults import StateConflict
 from .util import digest
 
 PATH = "docs/aa2/provider_research.md"
-VERSION = "research-report-v1"
+LEGACY = "research-report-v1"
+VERSION = "research-report-v2"
 START = "<!-- aa2:research-captures:start -->"
 END = "<!-- aa2:research-captures:end -->"
 SCOPE = (
@@ -33,8 +35,12 @@ OPERATION_CHECKS = {
 }
 
 
+def version(pending):
+    return pending.get("spec", {}).get("contracts", {}).get("research_report")
+
+
 def active(pending):
-    return pending.get("spec", {}).get("contracts", {}).get("research_report") == VERSION
+    return version(pending) in {LEGACY, VERSION}
 
 
 def needs_appendix(pending):
@@ -50,7 +56,8 @@ def _body_without_appendix(text):
     return before.rstrip()
 
 
-def render(engine, rid, document, retrieved):
+def render(engine, rid, document, retrieved, *, article_dates=False):
+    from .research_article_dates import article_date
     from .research_documents import validate_capture
 
     sources = document["sources"]
@@ -60,11 +67,15 @@ def render(engine, rid, document, retrieved):
     if not sources and START not in original and END not in original:
         return original
     body = _body_without_appendix(original)
-    lines = [START, "## 官方资料采集记录", "",
-             "以下时间由 AA2 从原始采集记录写入，统一使用 UTC。", "",
-             "| 来源序号 | 官方资料 | 采集时间（UTC） | 正文 SHA-256 |",
-             "| --- | --- | --- | --- |"]
-    checked = set()
+    lines = [START, "## 官方资料采集记录", ""]
+    if article_dates:
+        lines += ["文章更新时间取自网页标注。采集时间取自 AA2 的原始采集记录，统一使用 UTC。", "",
+                  "| 来源序号 | 官方资料 | 文章更新时间 | 采集时间（UTC） | 正文 SHA-256 |",
+                  "| --- | --- | --- | --- | --- |"]
+    else:
+        lines += ["以下时间由 AA2 从原始采集记录写入，统一使用 UTC。", "",
+                  "| 来源序号 | 官方资料 | 采集时间（UTC） | 正文 SHA-256 |", "| --- | --- | --- | --- |"]
+    checked = {}
     for index, (source, row) in enumerate(zip(sources, retrieved), start=1):
         capture = row.get("retrieval") or {}
         requested_url = urldefrag(source["url"])[0]
@@ -75,12 +86,15 @@ def render(engine, rid, document, retrieved):
         if stamp not in checked:
             validate_capture(engine.store, rid, requested_url,
                              {k: v for k, v in capture.items() if k != "acquisition_receipt"})
-            checked.add(stamp)
+            checked[stamp] = article_date(engine.artifacts, capture) if article_dates else None
         url = urlsplit(source["url"])
         # Keep query parameters and fragments out of the report's generated ledger.
         label = escape((url.hostname or "") + url.path).replace("|", "&#124;").replace("`", "&#96;")
         time = datetime.fromtimestamp(capture["captured_at"], timezone.utc).isoformat(timespec="seconds")
-        lines.append(f"| {index} | {label} | {time} | `{capture['artifact']['hash']}` |")
+        fields = [str(index), label]
+        if article_dates:
+            fields.append(checked[stamp] or "未见明确日期")
+        lines.append("| " + " | ".join([*fields, time, f"`{capture['artifact']['hash']}`"]) + " |")
     if sources:
         body = body + "\n\n" + "\n".join([*lines, "", END])
     return body + "\n"
@@ -92,15 +106,16 @@ def seal(engine, rid, pending):
     key = "candidate/provider_research"
     ref = CandidateRef.model_validate(pending["candidate"])
     document = pending["document"]
-    text = render(engine, rid, document, pending["retrieved"])
+    report_version = version(pending)
+    text = render(engine, rid, document, pending["retrieved"], article_dates=report_version == VERSION)
     candidates = engine.authoring.candidates
     receipt = None
     if text != engine.authority.document_text(document["document_refs"][0]):
         ref, receipt = candidates.derive_text(ref, generator="research-source-capture-appendix",
-                                              version=VERSION, path=PATH, text=text)
+                                              version=report_version, path=PATH, text=text)
     updated = {**pending, "candidate": ref.model_dump(), "document": {
         **document, "document_refs": [candidates.document(ref, PATH).model_dump()]},
-        "capture_appendix": {"version": VERSION, "retrieved": digest(pending["retrieved"]), "receipt": receipt,
+        "capture_appendix": {"version": report_version, "retrieved": digest(pending["retrieved"]), "receipt": receipt,
                              "input_document": document}}
 
     def guard(db, _):
@@ -120,14 +135,15 @@ def collection_document(artifacts, pending):
     if appendix is None:
         return document
     original = appendix.get("input_document") or {}
-    if (not active(pending) or appendix.get("version") != VERSION
+    report_version = version(pending)
+    if (not active(pending) or appendix.get("version") != report_version
             or appendix.get("retrieved") != digest(pending["retrieved"])
             or {k: v for k, v in original.items() if k != "document_refs"} !=
                {k: v for k, v in document.items() if k != "document_refs"}):
         raise StateConflict("研究报告的采集记录与原始请求不一致。")
     if original != document:
         receipt = artifacts.json(appendix["receipt"]) if appendix.get("receipt") else {}
-        if (receipt.get("generator") != "research-source-capture-appendix" or receipt.get("generator_version") != VERSION
+        if (receipt.get("generator") != "research-source-capture-appendix" or receipt.get("generator_version") != report_version
                 or receipt.get("candidate") != pending["candidate"]["id"] or receipt.get("outputs") != [PATH]
                 or receipt.get("input_seal") != original["document_refs"][0]["seal"]
                 or receipt.get("output_seal") != pending["candidate"]["seal"]):
@@ -148,33 +164,46 @@ def revision_inputs(get, generation, upstream, *, guard=None):
         return None
     permit = get(permit_key) or {}
     failure = (permit.get("authority_failure") or {}).get("evidence", {})
+    preflight = reset.get("display_diagnostic") == research_operations.DIAGNOSTIC
     raw = failure.get("review")
     if raw is None and reset.get("repair_review"):
         raw = (get("authority/reviews/" + reset["repair_review"]) or {}).get("review")
-    if not raw:
+    if not raw and not preflight:
         return None
-    review_key = "authority/reviews/" + digest(raw)
-    proof = get(review_key) or {}
-    basis = proof.get("basis") or {}
     outcome = {"status": "gate_reset", "stage": "provider_research"}
     if (permit.get("phase") != "completed" or permit.get("outcome") != outcome
             or permit.get("outcome_hash") != digest(outcome)
             or permit.get("action", {}).get("action") != "provider_research"
-            or failure.get("pending", {}).get("reason") != reset.get("reason")
-            or raw.get("approved") is not False or proof.get("review") != raw or basis.get("scope") != "research"
+            or failure.get("pending", {}).get("reason") != reset.get("reason")):
+        raise StateConflict("研究返修缺少与上一稿相符的修订许可。")
+    if guard is not None:
+        guard.update({history_key: history, permit_key: permit})
+    if preflight:
+        problems = research_operations.preflight(prior)
+        if raw or not problems or failure["pending"].get("display_diagnostic") != research_operations.DIAGNOSTIC:
+            raise StateConflict("研究返修缺少与上一稿相符的提交前核对结果。")
+        return prior, [{"severity": "major", "location": "research_operations", "description": problem,
+                        "evidence": "Controller preflight of the saved checklist",
+                        "resolution": "Correct the checklist and the affected report entries."} for problem in problems]
+    review_key = "authority/reviews/" + digest(raw)
+    proof = get(review_key) or {}
+    basis = proof.get("basis") or {}
+    if (raw.get("approved") is not False or proof.get("review") != raw or basis.get("scope") != "research"
             or proof.get("owned_candidate") != prior["document"]
             or basis.get("observations", {}).get("retrieved_sources") != digest(prior["retrieved"])):
         raise StateConflict("研究返修缺少相符的上一稿、审查结论或已采集资料。")
     if guard is not None:
-        guard.update({history_key: history, permit_key: permit, review_key: proof})
-    return prior, raw
+        guard[review_key] = proof
+    return prior, raw["findings"]
 
 
 def context_for_repair(get, generation, upstream, *, guard=None):
     binding = revision_inputs(get, generation, upstream, guard=guard)
     if binding is None:
         return {}
-    previous, review = binding
+    previous, feedback = binding
     ref, = previous["document"]["document_refs"]
-    return {"research_revision": {"report": ref, "feedback": review["findings"], "instruction": REVISION},
+    operations = previous["document"].get("research_operations")
+    return {"research_revision": {"report": ref, "feedback": feedback, "instruction": REVISION,
+                                  **({"checklist": operations} if operations is not None else {})},
             "retrieved_sources": previous["retrieved"]}

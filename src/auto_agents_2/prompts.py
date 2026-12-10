@@ -138,23 +138,33 @@ class PromptCompiler:
                     "insufficient_evidence when a safe justified correction cannot be identified.")
         task = ROLES[stage] + visual_instructions(purpose)
         workspace_contract = context.get("workspace_authoring") or {}
-        if stage == "provider_research" and isinstance(workspace_contract, dict) and workspace_contract.get(
-                "contracts", {}).get("citation_policy"):
+        contracts = workspace_contract.get("contracts", {}) if isinstance(workspace_contract, dict) else {}
+        if stage == "provider_research" and contracts.get("citation_policy"):
             from .research_dates import SOURCE_RULE
             task += "\n" + SOURCE_RULE
-        if ((stage == "provider_research" and isinstance(workspace_contract, dict)
-             and workspace_contract.get("contracts", {}).get("research_report"))
-                or context.get("controller_research_report")):
-            from .research_report import SCOPE
+        report = contracts.get("research_report") if stage == "provider_research" else context.get("controller_research_report")
+        if report:
+            from .research_report import SCOPE, VERSION
             task += "\n" + SCOPE
+            if report == VERSION and stage == "provider_research":
+                task += ("\nThe controller also fills article update dates in the source appendix. Let the appendix "
+                         "record those dates. Use sources[].version for the applicable API/model version or a "
+                         "documented revision required by the project. Conserve every version claim the project relies on.")
             if context.get("research_revision"):
                 task += ("\nRead research_revision.report in full. Earlier pass or fail observations are evidence "
                          "for comparison. Check the current contents against the actual independent sources.")
             if stage == "provider_research" and context.get("citation_correction"):
                 task += "\nUse citation_correction.previous_report as the most recent draft for this edit."
         if stage == "review" and context.get("research_citation_policy"):
-            from .research_dates import REVIEW_RULE
-            task += "\n" + REVIEW_RULE
+            from .research_dates import APPENDIX_REVIEW_RULE, REVIEW_RULE
+            from .research_report import VERSION
+            task += "\n" + (APPENDIX_REVIEW_RULE if report == VERSION else REVIEW_RULE)
+        if stage == "provider_research" and context.get("research_operation_scope"):
+            from .research_operations import AUTHOR_RULE
+            task += "\n" + AUTHOR_RULE
+        if stage == "review" and context.get("controller_research_operations"):
+            from .research_operations import REVIEW_RULE as OPERATION_REVIEW_RULE
+            task += "\n" + OPERATION_REVIEW_RULE
         scoped_author = isinstance(workspace_contract, dict) and (
             workspace_contract.get("repair_basis") or "acceptance_schedule" in workspace_contract.get("contracts", {}))
         if (scoped_author or "repair_assessment" in context or "controller_acceptance_schedule" in context or any(

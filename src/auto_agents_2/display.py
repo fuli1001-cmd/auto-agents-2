@@ -93,6 +93,7 @@ REPLAN_REASONS = {
     "prototype_review_defect_and_gap": "独立审查发现有页面或交互不符合要求，部分要求还缺少检查结果",
     "prototype_user_feedback": "用户提出了原型修改意见",
     "research_source": "部分资料无法核实，需要更换或补充来源",
+    "research_operation_checklist": "有些接口的规则清单还没填全或缺少来源",
 }
 
 REPLAN_STAGE_REASONS = {

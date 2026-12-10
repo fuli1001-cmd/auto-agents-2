@@ -1547,6 +1547,22 @@ completed stage permit supplies the previous full report, its findings and the
 matching captured bodies to the next author. The current independent review
 checks preservation and validates the required operations' input, limits,
 rejection and output rules against the authoritative sources.
+
+For new ordinary reports with accepted research clauses, the author uses a
+structured checklist mapped to those clauses. Each operation records inputs,
+limits, rejection behavior and results with cited source sections, or explains
+unknown and inapplicable dimensions. The controller checks coverage and source
+references before independent review. A failed submission check returns through
+the existing research repair path with the saved draft, sources and specific
+gaps. The reviewer checks scope and applicability against the accepted clauses,
+reviews each operation against the complete report and primary evidence, and
+checks preservation of previously supported rules on revisions.
+
+New source appendices also record an article update date when the retained page
+has clear article-level metadata. Uncertain dates remain unknown. Explicitly
+required versions and version-dependent capabilities still require evidence.
+Reports already sealed under the original contract keep that contract on resume.
+
 Research review completion checks each retained assessment and mapped finding
 against the full original review basis. An invalid mapping reopens the affected
 item and its applicable due clauses while preserving the other verified items.

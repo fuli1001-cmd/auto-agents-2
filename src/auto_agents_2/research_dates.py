@@ -23,6 +23,15 @@ REVIEW_RULE = SOURCE_RULE + (
     "revision remains binding even when an older document appears similar. Preserve all accompanying substantive findings."
 )
 
+APPENDIX_REVIEW_RULE = (
+    "The controller records article update dates from archived page metadata in the source appendix. An absent "
+    "or incidental update date is a citation note. The provider API/model version, an explicitly required dated "
+    "revision, missing primary text and version-dependent capability claims still require independent evidence. "
+    "For a substantive gap cite the affected criterion and the relevant citation-version observation, or "
+    "retrieved_sources if the corresponding snapshot is missing. Use an advisory finding for any date attribution "
+    "that leaves the applicable version and capabilities supported."
+)
+
 
 def document_refs(retrieved):
     refs = {}

@@ -41,11 +41,14 @@ AUTHOR_SCHEMAS = {
 def registered_author_schema(stage, purpose, spec):
     from .acceptance_clauses import VERSION
     from .models import ScopedIntakeMetadata, repair_metadata
+    from .research_operations import SCOPE, ResearchOperationsMetadata
     if hasattr(spec, "model_dump"):
         spec = spec.model_dump()
     schema = AUTHOR_SCHEMAS.get((stage, purpose))
     if schema is IntakeMetadata and spec["contracts"].get("acceptance_schedule") == VERSION:
         schema = ScopedIntakeMetadata
+    if (stage, purpose) == ("provider_research", "research") and spec["contracts"].get(SCOPE):
+        schema = ResearchOperationsMetadata
     return repair_metadata(schema) if schema is not None and spec.get("repair_basis") else schema
 
 

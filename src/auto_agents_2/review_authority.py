@@ -363,15 +363,20 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
                          "input, explicit stage timing and required evidence. Reject missing behavior, weakened proof, "
                          "or a mixed row needing separate observable obligations."})
     if kind == "research":
+        from . import research_operations
         from .research_acquisition import extend_basis
         extend_basis(body, context)
-        if context.get("controller_research_report") and context.get("retrieved_sources"):
-            from .research_report import OPERATION_CHECKS
-            criteria.extend({"id": "stage:research-operation-" + key, "kind": "research_evidence",
-                "owner": "provider_research", "source": "candidate", "statement": statement,
-                "instruction": "Use exact official evidence for applicable rules. Distinguish an unsupported "
-                               "claim or missing evidence from dimensions that the project does not use."}
-                for key, statement in OPERATION_CHECKS.items())
+        checklist = context.get(research_operations.REVIEW)
+        if context.get("controller_research_report") and (checklist or context.get("retrieved_sources")):
+            if checklist:
+                research_operations.add_criteria(body, checklist)
+            else:
+                from .research_report import OPERATION_CHECKS
+                criteria.extend({"id": "stage:research-operation-" + key, "kind": "research_evidence",
+                    "owner": "provider_research", "source": "candidate", "statement": statement,
+                    "instruction": "Use exact official evidence for applicable rules. Distinguish an unsupported "
+                                    "claim or missing evidence from dimensions that the project does not use."}
+                    for key, statement in OPERATION_CHECKS.items())
             if comparison := context.get("research_revision"):
                 observations["research_revision"] = digest(comparison)
                 criteria.append({"id": "stage:research-revision-retention", "kind": "research_evidence",

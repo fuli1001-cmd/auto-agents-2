@@ -412,3 +412,65 @@ async def test_research_repair_uses_archived_report_sources_and_checks_preservat
     assert accepted["verified_sources"]
     assert "Added upload format limit" in (work / "docs/aa2/provider_research.md").read_text()
     assert len(calls) == 4 and len(captures) == 1
+
+
+@pytest.mark.parametrize("problem", ["missing_scope", "missing_source"])
+async def test_operation_checklist_is_checked_before_review_and_reused_on_repair(tmp_path, monkeypatch, problem):
+    from auto_agents_2.context_plan import ContextPlanner
+    from auto_agents_2.research_operations import DIAGNOSTIC, DIMENSIONS, REVIEW, SCOPE, ResearchOperationsMetadata
+
+    workflow, rid, work, context, agent, captures = setup(tmp_path, monkeypatch)
+    spec = context["specification"]
+    requirement = spec["requirements"][0]
+    spec["acceptance_schedule"] = [dict(requirement_id=requirement["id"], acceptance_index=0,
+        key="media-upload", behavior="Document what the upload accepts and returns", source_ref="input",
+        quote=requirement["acceptance"][0], owner="provider_research", due="provider_research", evidence="document")]
+    workflow.store.checkpoint(rid, "clarify", spec)
+    invoke = agent.invoke
+
+    async def respond(stage, ctx, schema, workspace, run, op, fresh=False, *, access):
+        if stage == "provider_research":
+            assert issubclass(schema, ResearchOperationsMetadata)
+            original = await invoke(stage, ctx, DocumentMetadata, workspace, run, op, fresh, access=access)
+            clause, = ctx[SCOPE]
+            row = {"id": "media-upload", "name": "Media upload", "clause_ids": [clause],
+                   **{key: {"status": "documented", "detail": f"Documented upload {key}",
+                            "citations": [{"source": 1, "section": "Upload reference"}]} for key in DIMENSIONS}}
+            if op.endswith("/1"):
+                row["input"]["citations"][0]["source"] = 2
+                return schema(**original.model_dump(), research_operations={
+                    "operations": [] if problem == "missing_scope" else [row], "non_operation_clauses": []})
+            repair = ctx["research_revision"]
+            reason = "without checklist coverage" if problem == "missing_scope" else "unknown source"
+            assert reason in repair["feedback"][0]["description"]
+            assert bool(repair["checklist"]["operations"]) == (problem == "missing_source")
+            assert len(ctx["retrieved_sources"]) == 1
+            account = dict(basis_hash=ctx["workspace_authoring"]["repair_basis"], trigger="Missing checklist coverage",
+                cause_and_evidence="The original checklist did not include upload", affected_scope="Media upload",
+                change="Added all four dimensions", original_case="Send media bytes", related_case="Supply a media URL",
+                counterexample="Unsupported file size", expected_observation="Cited upload rules cover each case")
+            return schema(**original.model_dump(), repair_account=account,
+                          research_operations={"operations": [row], "non_operation_clauses": []})
+        rendered = ContextPlanner(workflow.artifacts).prepare(stage, ctx, workspace, op, run_id=rid).payload
+        checklist = rendered[REVIEW]
+        row, = checklist["operations"]
+        assert row["id"] == "media-upload" and set(DIMENSIONS) <= set(row)
+        assert set(row["clause_ids"]) == set(checklist["scope"])
+        basis = ctx["controller_review_basis"]
+        assert basis["observations"][REVIEW] == digest(ctx[REVIEW])
+        assert {c["id"] for c in basis["criteria"] if c["id"].startswith("stage:research-operation")} == {
+            "stage:research-operations-scope", "stage:research-operation-media-upload"}
+        return await invoke(stage, ctx, schema, workspace, run, op, fresh, access=access)
+
+    monkeypatch.setattr(agent, "invoke", respond)
+    with pytest.raises(Replan) as failed:
+        await workflow._candidate_research(rid, work, context)
+    assert failed.value.diagnostic == DIAGNOSTIC
+    assert [stage for stage, *_ in agent.calls] == ["provider_research"]
+    workflow._controller_replan(rid, failed.value)
+    await workflow._resume_replan(rid)
+    research = await workflow._candidate_research(rid, work, context)
+    assert [stage for stage, *_ in agent.calls] == ["provider_research", "provider_research", "review"]
+    assert captures == [URL]
+    assert research["research_operations"]["operations"][0]["id"] == "media-upload"
+    assert "未见明确日期" in (work / "docs/aa2/provider_research.md").read_text()
