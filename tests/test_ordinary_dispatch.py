@@ -532,6 +532,41 @@ else:
             result["coverage"][0]["criterion_id"] += "-fixture-typo"
         if disposition_case:
             result["findings"].append(retained.model_copy(update={"criterion_id": prior}).model_dump(mode="json"))
+    if positions := context.get("prototype_review_slots"):
+        schema = json.loads(pathlib.Path(provider[provider.index(schema_arg) + 1]).read_text())
+        assert schema["properties"]["answers"]["required"] == positions["answers"]
+        assert "basis_hash" not in schema["properties"] and "criterion_id" not in schema["$defs"]["PrototypeCoverage"]["properties"]
+        inverse = {cid: pos for pos, cid in positions["criteria"].items()}
+        rows = {row["criterion_id"]: row for row in result["coverage"]}
+        answers = {}
+        for position in positions["answers"]:
+            cid = positions["criteria"][position]
+            row = rows.get(cid)
+            if row:
+                answers[position] = {**{k: v for k, v in row.items() if k != "criterion_id"}, "findings": [
+                    {k: v for k, v in f.items() if k != "criterion_id"}
+                    for f in result["findings"] if f["criterion_id"] == cid]}
+        if case == "prototype-slots-missing":
+            if supplemental:
+                assert len(answers) == 1 and positions["deferred"] == {}
+            else:
+                assert len(positions["deferred"]) == 1
+                answers.pop(positions["answers"][0])
+        wire = {key: result[key] for key in ("approved", "summary")}
+        wire["answers"] = answers
+        wire["visual_assessment"] = [
+            {**{k: v for k, v in row.items() if k != "criterion_ids"},
+             "criterion_slots": [inverse[cid] for cid in row["criterion_ids"]]}
+            for row in result["visual_assessment"]
+        ]
+        if "dispositions" in result:
+            find = {identity: pos for pos, identity in positions["prior_findings"].items()}
+            wire["dispositions"] = {find[row["finding_hash"]]: {
+                **{k: v for k, v in row.items() if k not in {"finding_hash", "criterion_id"}},
+                "criterion_slot": inverse[row["criterion_id"]] if row["criterion_id"] else ""}
+                for row in result["dispositions"]
+            }
+        result = wire
 sys.argv[2] = json.dumps(result)
 """
 
@@ -546,6 +581,10 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     if case.startswith(("coverage-rereview-", "coverage-correction", "design-format")):
         # These scenarios replay the one-shot protocol from before original ticket retention.
         monkeypatch.setattr("auto_agents_2.authority_completion.supports", lambda *_: False)
+    if (case.startswith("prototype-correction") and case != "prototype-correction-dispositions-new"
+            or case == "prototype-bad-basis"):
+        # These cases reproduce legacy requests and their exact rejected receipts.
+        monkeypatch.setattr("auto_agents_2.prototype_review_slots.present", lambda *_: None)
     home = engine.project.parent / "synthetic-linux-home"
     home.mkdir()
     app = home / (".codex" if kind == "codex" else ".gemini")
@@ -2403,3 +2442,50 @@ async def test_prototype_disposition_feedback_and_resume_preserve_rejection(prod
             assert stopped["observations"].items() <= final["observations"].items()
             assert store.get(run, "prototype/pending")["report"] == report
     assert len(browser) == 1
+
+
+async def test_prototype_answer_positions_fill_later_clauses_and_supplement_only_the_missing_answer(product, monkeypatch):
+    from browser_fixtures import prototype_rows
+
+    from auto_agents_2.acceptance_clauses import AcceptanceClause, criteria
+    from auto_agents_2.models import IntakeResult, Requirement
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    work = engine.workspaces.allocate(run, "integration", source.base)
+    specification = IntakeResult(summary="UI", document="Show the fixture.", frontend=True,
+        requirements=[Requirement(id="FR-17", description="Verify the outbound request", acceptance=["Check actual request"])])
+    accepted = {**specification.model_dump(), "acceptance_schedule": [AcceptanceClause(
+        key="request", requirement_id="FR-17", acceptance_index=0, behavior="Check actual request",
+        source_ref="specification", quote="Check actual request", owner="verify", due="verify", evidence="execution").model_dump()]}
+    deferred, = criteria(accepted, "prototype", prototype=True)
+    store.checkpoints(run, {"baseline": source.base, "clarify": accepted})
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="prototype-slots-missing")
+    browser_calls, approvals = [], []
+
+    async def inspect_browser(directory, output, actions):
+        browser_calls.append(directory)
+        return prototype_rows(directory, actions, engine.artifacts)
+
+    async def approve(question):
+        approvals.append(question["key"])
+        return "1"
+
+    async def ensure_browser(*_):
+        pass
+
+    monkeypatch.setattr(engine, "_ensure_browser", ensure_browser)
+    monkeypatch.setattr("auto_agents_2.engine.inspect_prototype", inspect_browser)
+    monkeypatch.setattr(engine, "question_handler", approve)
+    with launch.controller_lock(store.root):
+        await engine._prepare_prototype(run, work, specification, accepted, {}, "Show the fixture.",
+                                        frozen_design_candidates=[])
+    with store.connect() as db:
+        key, = store.checkpoint_keys_db(db, run, prefix="prototype-review-completion/")
+    state = store.get(run, key)
+    review = engine.artifacts.json(state["result"])
+    coverage = {row["criterion_id"]: row for row in review["coverage"]}
+    assert review["approved"] and state["round"] == 2
+    assert coverage[deferred["id"]]["status"] == "later_stage"
+    assert coverage[deferred["id"]]["evidence_refs"] == ["requirements"]
+    assert len(browser_calls) == 1 and approvals == ["prototype-approval"]

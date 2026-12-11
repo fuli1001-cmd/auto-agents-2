@@ -40,6 +40,7 @@ from .prompt_rules import is_review
 from .provider_admission import SharedProviderUnqualified, require_supported_ordinary_selection, select_provider
 from .ordinary_provider_ticket import OrdinaryTicket
 from .prompts import PROMPT_VERSION, PromptCompiler
+from . import prototype_review_slots
 from .provider_failure import (
     COMMAND_DENIAL_DIAGNOSTIC,
     NativeProtocolIncompatible,
@@ -757,7 +758,6 @@ class ProviderRouter:
             out.mkdir(parents=True)
             resource_id = resource_manager.register(root, "temporary", run_id)
             schema_file = root / "schema.json"
-            write_json(schema_file, strict_schema(schema))
             original_workspace = workspace
             # Progress describes controller facts; the model view may replace them with references.
             feedback = context.get("feedback") or {}
@@ -770,6 +770,16 @@ class ProviderRouter:
                 prepared = self._prepare_context(stage, context, workspace, run_id, operation, input_identity)
             research_rereview.verify_presentation(self.store, run_id, operation, prepared)
             context = prepared.payload
+            wire_schema = strict_schema(schema)
+            slots = None
+            if shared.purpose == "prototype_review" and prototype_review_slots.KEY in context:
+                slots = prototype_review_slots.contract(semantic_context)
+                if context[prototype_review_slots.KEY] != prototype_review_slots.request_view(
+                        slots, semantic_context.get("prototype_review_completion")):
+                    raise StateConflict("Frozen prototype answer positions changed")
+                wire_schema = prototype_review_slots.provider_schema(wire_schema, slots)
+            write_json(schema_file, wire_schema)
+            load_json = prototype_review_slots.load_json if slots is not None else json.loads
             role = _workspace_access.get()
             metadata_correction = bool(role and role[0] == operation and role[1].purpose == "metadata_correction")
             public_git_materials = None
@@ -862,7 +872,7 @@ class ProviderRouter:
                 else:
                     await self._ensure_material_read(eff, workspace, run_id, image_read)
                 read_status = "observed_read"
-            material = bundle(prompt, strict_schema(schema), context_files, assets,
+            material = bundle(prompt, wire_schema, context_files, assets,
                               {"provider": eff["kind"], "profile": eff["fingerprint"], "view": VIEW_VERSION,
                                "binary": file_digest(Path(eff["binary"])), "native_read_test": read_status},
                               delivery=delivery)
@@ -954,7 +964,7 @@ class ProviderRouter:
             def decode(line):
                 nonlocal session
                 try:
-                    event = json.loads(line)
+                    event = load_json(line)
                     if not isinstance(event, dict):
                         raise ValueError("Expected object")
                     try:
@@ -1117,7 +1127,7 @@ class ProviderRouter:
                 if shared_launch is not None:
                     await self.sandbox.stop(process)
                     response = json.dumps(ordinary_dispatch.native_result(
-                        eff["kind"], decoder, failure_facts, process, out / "result.json"))
+                        eff["kind"], decoder, failure_facts, process, out / "result.json", load_json=load_json))
                 else:
                     from .safe_files import read_regular
                     try:
@@ -1135,8 +1145,14 @@ class ProviderRouter:
                                          {"attempt": aid, "operation": operation, "artifact": unaccepted})
                         raise  # Invalid JSON must not turn damaged inputs into a format retry.
                 try:
-                    validate(json.loads(response), strict_schema(schema))
-                    result = schema.model_validate(remap_references(json.loads(response), prepared.reference_map, materials=prepared.payload))
+                    value = load_json(response)
+                    if slots is not None:
+                        value = prototype_review_slots.complete_missing(value, slots)
+                    validate(value, wire_schema)
+                    if slots is not None:
+                        value = prototype_review_slots.canonical_response(
+                            value, slots, semantic_context["prototype_review_basis"])
+                    result = schema.model_validate(remap_references(value, prepared.reference_map, materials=prepared.payload))
                 except (ValueError, ValidationError) as exc:
                     failure_phase = "response_schema_validation"
                     if access:
@@ -1337,6 +1353,8 @@ class ProviderRouter:
 
     def _freeze_context(self, artifacts, key, stage, context, workspace, run_id, operation, identity):
         prepared = ContextPlanner(artifacts, self.config.load().sensitive_paths).prepare(stage, context, workspace, operation, run_id=run_id)
+        if stage == "review" and context.get("review_kind") == "prototype" and context.get("prototype_review_basis"):
+            prototype_review_slots.present(context, prepared.payload)
         ref = artifacts.put(prepared.record(), "prepared_context")
         self.store.checkpoint(run_id, key, {"identity": identity, "artifact": ref})
         # First dispatch and resumed dispatch use the same serialized key order.

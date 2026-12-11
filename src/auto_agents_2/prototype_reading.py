@@ -8,6 +8,7 @@ from .prototype_review import valid_basis
 KEY = "controller_prototype_review_reading"
 VERSION = 1
 INLINE = 64000
+RESPONSE_IDENTITY = "copy these exact identities into the response, never recompute them from the presentation. "
 
 
 def reading_contract(context):
@@ -21,7 +22,7 @@ def reading_contract(context):
         "instruction": (
             "This prototype-review-only view preserves the complete frozen controller inputs. "
             "The visible basis hash and candidate_hash identify the ORIGINAL basis, not this reading view; "
-            "copy these exact identities into the response, never recompute them from the presentation. "
+            + RESPONSE_IDENTITY +
             "Read every criterion and every required_read material, including their nested required sources "
             "and historical proposals/reviews, before deciding. Equal browser report results are supplied "
             "once with an exact source pointer; inspect the complete executed actions and observations. "

@@ -359,16 +359,23 @@ def rejection(review):
     return owner, reason
 
 
-def review_instructions():
-    return (
+def review_instructions(*, slots=False):
+    introduction = (
+        "\nPrototypeReview authority contract: follow prototype_review_slots for answer positions and the controller's "
+        "fixed deferrals. Assess every requested position and retain the supplied results. " if slots else
         "\nPrototypeReview authority contract: use prototype_review_basis criteria IDs and exact basis_hash/candidate_hash. "
-        "Assess EVERY listed criterion once. evidence_refs are only candidate, browser, requirements as defined in the basis; "
+        "Assess EVERY listed criterion once. "
+    )
+    finding_binding = ("Nest findings with the answer for their criterion. " if slots else
+                       "Findings separate criterion_id, observation, evidence_refs and resolution (advice only). ")
+    return introduction + (
+        "evidence_refs are only candidate, browser, requirements as defined in the basis; "
         "location/observation must identify the actual file, control, action or image. Candidate prose, EVIDENCE.md, helper "
         "scripts and prior findings are evidence/claims to assess, NEVER normative criteria. Author-proposed browser actions "
         "are test suggestions, not exhaustive acceptance. Review user goals and explicit timing against actual source/images. "
         "A later_stage assessment requires a requirements citation and a rationale preserving the complete later obligation; "
-        "never defer an explicitly current user requirement or the fixed stage criterion. Findings separate criterion_id, "
-        "observation, evidence_refs and resolution (advice only). Defects are major/blocking with violated coverage, "
+        "never defer an explicitly current user requirement or the fixed stage criterion. " + finding_binding +
+        "Defects are major/blocking with violated coverage, "
         "owner=prototype and requested_capability=none. Every violated or unverified coverage criterion needs a "
         "non-advisory finding for that exact ID, and every non-advisory finding needs matching coverage; these ID sets "
         "must be equal. Correcting/removing a finding must not leave an orphaned coverage row or falsely mark it satisfied. "

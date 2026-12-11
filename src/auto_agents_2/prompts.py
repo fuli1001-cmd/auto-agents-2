@@ -212,7 +212,13 @@ class PromptCompiler:
             from .prototype_review import review_instructions
             task += prototype_instructions(purpose, context)
             if stage == "review":
-                if context.get("prototype_review_completion"):
+                from .prototype_review_slots import KEY
+                if KEY in context:
+                    task += review_instructions(slots=True)
+                    if context.get("prototype_review_completion"):
+                        task += (" Use prototype_review_completion for the retained results, pending visual dimensions "
+                                 "and earlier feedback. Use the answer and disposition positions from prototype_review_slots.")
+                elif context.get("prototype_review_completion"):
                     task += (" Apply the prototype review rules to the pending rows only. "
                              "Follow prototype_review_completion for prior findings and the combined verdict. "
                              "In coverage, findings and dispositions, use only the exact evidence_refs identifiers "

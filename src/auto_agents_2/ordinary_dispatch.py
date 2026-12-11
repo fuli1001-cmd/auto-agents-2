@@ -73,7 +73,7 @@ async def spawn(launch):
                                _ordinary_launch=launch, pinned_fds=tuple(row[0] for row in launch.pins))
 
 
-def native_result(kind, decoder, facts, process, output):
+def native_result(kind, decoder, facts, process, output, *, load_json=json.loads):
     if type(process) is not ManagedProcess or not process.cleanup_confirmed:
         raise PolicyViolation("Ordinary provider result requires confirmed managed cleanup")
     if kind == "antigravity":
@@ -82,9 +82,9 @@ def native_result(kind, decoder, facts, process, output):
     facts.require_compatible_protocol(decoder, returncode=process.returncode,
                                      expected_session=decoder.session or None)
     try:
-        parsed = json.loads(read_regular(output, 32 * 1024 * 1024))
+        parsed = load_json(read_regular(output, 32 * 1024 * 1024))
         if (str(UUID(decoder.session)) != decoder.session or len(decoder.messages) != 1
-                or json.loads(decoder.messages[0]) != parsed):
+                or load_json(decoder.messages[0]) != parsed):
             raise ValueError
     except (OSError, TypeError, ValueError):
         raise NativeProtocolIncompatible("Native Codex result file and same-session terminal output must agree") from None

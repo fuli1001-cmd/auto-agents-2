@@ -392,3 +392,10 @@ def test_deferral_without_candidate_evidence_requires_only_later_mapped_clauses(
     replies = [Disposition(finding_hash=key, criterion_id="", reason="This operation is due at formal verification",
                            evidence_refs=["requirements"]) for key in earlier]
     assert resolve_dispositions(replies, earlier, [], basis) == {"second": replies[1].model_dump()}
+
+
+def test_duplicate_prototype_answer_position_cannot_overwrite_a_finding():
+    from auto_agents_2.prototype_review_slots import load_json
+
+    with pytest.raises(ValueError, match="Duplicate key"):
+        load_json('{"answers":{"c1":{"findings":[{"kind":"defect"}]},"c1":null}}')
