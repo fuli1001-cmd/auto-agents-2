@@ -92,6 +92,77 @@ def trial_keys(result, observed, prior):
     return sorted(keys)
 
 
+def _intake_review_rows(engine, rid, pending, guards):
+    review = pending.get("review")
+    if not review or review["approved"] or not review.get("authority"):
+        return {}
+    proof = engine.authority.receipt(rid, review)
+    draft = proof["owned_candidate"]
+    seal = pending["candidate"].get("seal")
+    if (proof["basis"]["scope"] != "coverage_review" or draft != pending["metadata"]
+            or not seal or not any(ref["seal"] == seal for ref in draft.get("document_refs", []))):
+        raise StateConflict("Clarification repair lost its reviewed schedule")
+    guards["authority/reviews/" + proof["review_hash"]] = proof
+    schedule = draft.get("acceptance_schedule") or []
+    result = {}
+    for finding in review["authority"]["findings"]:
+        index = finding["finding_index"]
+        detail = review["findings"][index]
+        keys = _cited_schedule_keys(engine.authority, draft, seal, detail["location"], detail["evidence"])
+        rows = [(row["requirement_id"], row["key"]) for row in schedule if row["key"] in keys]
+        topic = _review_topic("clarify", finding, proof["basis"])
+        result[digest([proof["review_hash"], index])] = (topic, rows[0] if len(rows) == 1 else None)
+    return result
+
+
+def intake_trial_updates(engine, rid, pending, result, observed, prior, guards):
+    """Check each verified schedule row, retaining the coarse guard for unbound findings."""
+    store = engine.store
+    permit = digest(pending["candidate"])
+    current = {fact["id"]: (topic, fact.get("clause")) for topic in prior for fact in observed[topic]}
+    reviewed = _intake_review_rows(engine, rid, pending, guards)
+    archived = {}
+    updates = {}
+    for comparison in result.comparisons:
+        topic, clause = current[comparison.current_id]
+        row = None
+        if clause and comparison.target == "criterion/" + clause:
+            reviewed_topic, reviewed_row = reviewed.get(comparison.current_id, (None, None))
+            if reviewed_topic == topic:
+                row = reviewed_row
+        coarse = "repair/trial/" + digest([METHOD_PROTOCOL, topic, result.action,
+                                          comparison.strategy, comparison.target])
+        owner = guards[coarse] = store.get(rid, coarse)
+        if row:
+            key = "repair/trial/" + digest([METHOD_PROTOCOL, "acceptance_schedule", result.action,
+                                           comparison.strategy, row])
+            guards[key] = store.get(rid, key)
+            if guards[key] not in (None, permit):
+                raise RecoveryPathExhausted({"trial": key}, "需求修订已经试过这套办法。")
+            updates[key] = permit
+        if owner in (None, permit):
+            updates[coarse] = permit
+            continue
+        if row:
+            if owner not in archived:
+                with store.connect() as db:
+                    candidates = store.checkpoint_rows_db(db, rid, prefix="candidate/clarify-history/")
+                    archived[owner] = {}
+                    for key, draft in candidates:
+                        if digest(draft.get("candidate")) == owner and key.endswith("/" + digest(draft)):
+                            guards[key] = draft
+                            archived[owner].update(_intake_review_rows(engine, rid, draft, guards))
+            old_rows = {item for old_topic, item in archived[owner].values() if old_topic == topic}
+            if old_rows and None not in old_rows and row not in old_rows:
+                continue
+        raise RecoveryPathExhausted({"trial": coarse}, "需求修订已经试过这套办法。")
+    return updates
+
+
+def _review_topic(origin, finding, basis):
+    return digest([origin, finding.get("owner"), basis.get("scope", "prototype"), finding["criterion_id"]])
+
+
 def observations(engine, rid, failure, suggested):
     raw = failure.evidence.get("review") or {}
     pending = failure.evidence.get("pending") or {}
@@ -124,7 +195,7 @@ def observations(engine, rid, failure, suggested):
                 clause = p.get("criterion_id")
                 if not clause or p.get("kind") == "advisory":
                     continue
-                topic = digest([failure.origin_id, p.get("owner"), basis.get("scope", "prototype"), clause])
+                topic = _review_topic(failure.origin_id, p, basis)
                 found.setdefault(topic, []).append({"id": digest([review_id, i]), "review": review_id, "clause": clause,
                     "location": f["location"], "observation": f.get("observation") or f["evidence"],
                     "proposed_method": f["resolution"], "candidate": basis.get("candidate_hash"),
@@ -558,11 +629,7 @@ async def intake_feedback(engine, rid, pending, review, context, *, questions=()
         try:
             method = await diagnose(engine, rid, failure, observed, previous, digest(pending["candidate"]),
                                     ["clarify"], guards)
-            trials = trial_keys(method, observed, previous)
-            for key in trials:
-                guards[key] = store.get(rid, key)
-                if guards[key] not in (None, digest(pending["candidate"])):
-                    raise RecoveryPathExhausted({"trial": key}, "需求修订已经试过这套办法。")
+            trials = intake_trial_updates(engine, rid, pending, method, observed, previous, guards)
         except RecoveryPathExhausted as exc:
             answer = await engine._ask(rid, question_key, str(exc) + "\n请补充能核对的依据或明确预期结果。",
                                        binding)
@@ -572,7 +639,7 @@ async def intake_feedback(engine, rid, pending, review, context, *, questions=()
         "observations": observed, "instruction": REPAIR_INSTRUCTIONS}
     updates = {"clarify_context": context}
     if method:
-        updates.update(dict.fromkeys(trials, digest(pending["candidate"])))
+        updates.update(trials)
     attempts = record_attempts(observed, previous, method, digest(pending["candidate"]), "clarify", suggested.reason)
     for topic in observed:
         row = attempts.pop("repair/attempts/" + topic)

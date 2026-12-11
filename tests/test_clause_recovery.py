@@ -625,3 +625,62 @@ async def test_resume_rejected_intake_uses_exact_repair_question(tmp_path, monke
     else:
         assert store.question(question["id"])["superseded"]
     assert store.get(rid, "repair/intake/topic")["candidate"] == pending["candidate"]
+
+
+def test_intake_trials_distinguish_schedule_rows_under_one_criterion(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    engine, rid, _, _, _ = setup(tmp_path)
+    store = engine.store
+    criterion = "stage:acceptance-schedule"
+    finding = {"finding_index": 0, "criterion_id": criterion, "owner": "clarify", "kind": "source_dispute"}
+    basis = {"scope": "coverage_review"}
+    topic = repair_history._review_topic("clarify", finding, basis)
+    receipts = {}
+
+    def draft(number, key, *, bound=True):
+        seal = {"hash": str(number)}
+        metadata = {"document_refs": [{"seal": seal}],
+                    "acceptance_schedule": [{"requirement_id": "R1", "key": key}]}
+        location = "assessment.acceptance_schedule." + key if bound else "Unspecified row"
+        review = {"approved": False, "summary": str(number), "authority": {"findings": [finding]},
+                  "findings": [{"location": location, "evidence": key}]}
+        review_hash = digest(review)
+        receipts[review_hash] = {"basis": basis, "owned_candidate": metadata, "review_hash": review_hash}
+        return {"candidate": {"id": str(number), "seal": seal}, "metadata": metadata, "review": review}
+
+    monkeypatch.setattr(engine.authority, "receipt", lambda rid, raw: receipts[digest(raw)])
+
+    def trial(draft):
+        obs = {"clause": criterion, "id": digest([digest(draft["review"]), 0])}
+        observed = {topic: [obs]}
+        result = SimpleNamespace(action="clarify", comparisons=[SimpleNamespace(current_id=obs["id"],
+            target="criterion/" + criterion, strategy="change_verification")])
+        return result, observed
+
+    previous = draft(1, "remaining-budget")
+    result, observed = trial(previous)
+    coarse, = repair_history.trial_keys(result, observed, {topic: {}})
+    history = "candidate/clarify-history/" + digest(previous)
+    owner = digest(previous["candidate"])
+    store.checkpoints(rid, {history: previous, coarse: owner})
+    for current in [draft(2, "remaining-budget"), draft(3, "new-row", bound=False)]:
+        result, observed = trial(current)
+        with pytest.raises(RecoveryPathExhausted):
+            repair_history.intake_trial_updates(engine, rid, current, result, observed, {topic: {}}, {})
+
+    current = draft(4, "cost-ledger")
+    result, observed = trial(current)
+    guards = {}
+    updates = repair_history.intake_trial_updates(engine, rid, current, result, observed, {topic: {}}, guards)
+    scoped, = updates
+    assert scoped != coarse and guards[coarse] == owner and guards[history] == previous
+    store.checkpoints(rid, updates)
+    for later in [draft(5, "cost-ledger"), draft(6, "remaining-budget")]:
+        result, observed = trial(later)
+        with pytest.raises(RecoveryPathExhausted):
+            repair_history.intake_trial_updates(engine, rid, later, result, observed, {topic: {}}, {})
+    result, observed = trial(draft(7, "prototype-controls"))
+    updates = repair_history.intake_trial_updates(engine, rid, draft(7, "prototype-controls"),
+                                                  result, observed, {topic: {}}, {})
+    assert len(updates) == 1 and coarse not in updates and scoped not in updates
