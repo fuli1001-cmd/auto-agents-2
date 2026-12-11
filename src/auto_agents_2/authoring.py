@@ -647,7 +647,7 @@ def protection_context(ref, context, seal, precheck, *, recording_binding=None):
 def author_instructions(stage, purpose=None, *, controlled_fields=False):
     roles = {
         "clarify": "Write the complete requirement document at the exact controller path. Preserve stable requirement IDs, "
-                   "acceptance criteria and submitted answers; report coverage and genuine product questions in metadata.",
+                   "unaffected acceptance criteria and submitted answers; report coverage and genuine product questions in metadata.",
         "provider_research": "Write the complete research report, with attributable primary sources, versions, claims "
                              "and limits. Return the full sources metadata; retrieval does not establish claim correctness. "
                              + RESEARCH_SOURCE_RULE,

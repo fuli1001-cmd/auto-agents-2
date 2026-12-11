@@ -12,6 +12,18 @@ def compiled_context(prompt):
     return json.loads(encoded)
 
 
+def test_submitted_change_guides_workspace_writer_and_independent_coverage_review():
+    from auto_agents_2.authoring import author_instructions
+    from auto_agents_2.prompts import REQUIREMENT_REVISION_RULE
+
+    context = {"submitted_answers": [{"answer": "Show the measured duration inline."}]}
+    writer = author_instructions("clarify", "clarification_reentry", controlled_fields=True)
+    reviewer, _ = PromptCompiler().compile("coverage_review", context, "gpt-fixture")
+    assert "Infer replacements and retirements" in REQUIREMENT_REVISION_RULE
+    assert REQUIREMENT_REVISION_RULE in writer
+    assert REQUIREMENT_REVISION_RULE in reviewer
+
+
 @pytest.mark.parametrize(("model", "family"), [
     ("gpt-fixture", "openai"),
     ("gemini-fixture", "gemini"),
