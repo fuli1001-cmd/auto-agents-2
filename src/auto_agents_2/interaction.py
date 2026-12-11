@@ -94,6 +94,9 @@ def question_for_display(prompt, interaction):
     if prompt.startswith("模型回复未通过核对，项目进度已保存。"):
         return ("模型回复未通过核对，项目进度已保存。\n"
                 "可以先暂停，待维护人员核对失败记录后再继续。", interaction)
+    from .completion_dispatch import UNRESOLVED_STDERR
+    if prompt.startswith(UNRESOLVED_STDERR + "\n"):
+        return (UNRESOLVED_STDERR + "\n请先暂停，核对该次调用的诊断记录后再重新检查。", interaction)
     from .repair_history import PREREQUISITE_REASONS
     for reason in PREREQUISITE_REASONS.values():
         if prompt.startswith(reason + "\n需要处理："):

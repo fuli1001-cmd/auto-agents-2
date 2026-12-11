@@ -214,4 +214,53 @@ def test_frozen_format_selects_the_original_schema_and_rejects_unknown_versions(
     assert delivered_schema(model, ctx, {}) == strict_schema(model)
     assert delivered_schema(model, ctx, {"response_fields_version": 1}) == ResponseFields(model, ctx).schema
     with pytest.raises(StateConflict):
-        delivered_schema(model, ctx, {"response_fields_version": 2})
+        delivered_schema(model, ctx, {"response_fields_version": 3})
+
+
+def test_coverage_quote_selection_is_bound_to_its_frozen_criterion():
+    from auto_agents_2.response_fields import frozen_fields
+    ctx = {"assessment": {"document": "Candidate text"}}
+    basis = make_basis("coverage_review", ctx, original="First line\nKeep this line.\nThird line", specification={})
+    ctx["controller_review_basis"] = basis
+    model = review_schema(ReviewResult)
+    raw = authority_review(ctx, approved=False).model_dump()
+    old = frozen_fields(model, ctx, 1)
+    assert decode(old, native_answers(raw, old.guide, old.schema))["authority"]["findings"][0]["source_quote"] == basis["criteria"][1]["statement"]
+    new = frozen_fields(model, ctx, 2)
+    answer = native_answers(raw, new.guide, new.schema, criteria=basis["criteria"])
+    slot = next(s for s,c in new.guide["criteria"].items() if c == "input:goals")
+    proof = answer["authority"]["coverage"][slot]["findings"][0]["proof"]
+    assert "source_quote" not in proof
+    proof["source_lines"] = {"first": 2, "last": 2}
+    decoded = decode(new, answer)
+    validate_review(decoded, basis)
+    assert decoded["authority"]["findings"][0]["source_quote"] == "Keep this line."
+    proof["source_lines"] = None
+    with pytest.raises(InvalidAuthorityReview, match="missing_exact_normative_source"):
+        validate_review(decode(new, answer), basis)
+    proof["source_lines"] = {"first": 4, "last": 4}
+    with pytest.raises(ValueError, match="outside"):
+        decode(new, answer)
+
+
+def test_disputed_method_selection_uses_its_own_source_and_character_range():
+    from auto_agents_2.response_fields import InvalidSourceSelection
+    ctx = {"assessment": {"document": "Candidate advises using an invented method here."}}
+    basis = make_basis("coverage_review", ctx, original="Preserve the output.", specification={})
+    ctx["controller_review_basis"] = basis
+    raw = authority_review(ctx, approved=False).model_dump()
+    proof = raw["authority"]["findings"][0]
+    proof.update(kind="source_dispute", method_source="candidate", method_quote="an invented method")
+    next(r for r in raw["authority"]["coverage"] if r["criterion_id"] == proof["criterion_id"])["status"] = "unverified"
+    fields = ResponseFields(review_schema(ReviewResult), ctx)
+    answer = native_answers(raw, fields.guide, fields.schema, criteria=basis["criteria"], sources=basis["sources"])
+    canonical = decode(fields, answer)
+    assert canonical["authority"]["findings"][0]["method_quote"] == "an invented method"
+    validate_review(canonical, basis)
+    slot = next(k for k,v in fields.guide["criteria"].items() if v == proof["criterion_id"])
+    entry = answer["authority"]["coverage"][slot]["findings"][0]["proof"]
+    entry["method_lines"]["last_column"] = 2000
+    with pytest.raises(InvalidSourceSelection) as exc:
+        decode(fields, answer)
+    assert exc.value.selections[proof["criterion_id"]][0]["source"] == "candidate"
+    assert exc.value.response["findings"] == canonical["findings"]

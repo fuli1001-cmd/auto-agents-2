@@ -551,3 +551,51 @@ async def test_native_markers_cannot_erase_terminal_failure_or_grant_a_retry(tmp
     assert store.get(rid, "provider-result/review") is None
     assert len([row for row in store.events(rid) if row["kind"] == "agent.started"]) == 1
     assert "EXAMPLE_" not in json.dumps(facts)
+
+
+@pytest.mark.parametrize("kind,extra,allowed", [
+    ("codex", b"", True), ("codex", b"EXAMPLE_DIAGNOSTIC PERMISSION_DENIED\n", False),
+    ("antigravity", b"", False),
+])
+def test_completion_stderr_requires_an_exact_known_stream(tmp_path, monkeypatch, kind, extra, allowed):
+    import sqlite3
+    from contextlib import closing
+    from auto_agents_2 import completion_dispatch
+    from auto_agents_2.faults import StateConflict
+    from auto_agents_2.interaction import choice_spec, question_for_display
+
+    observed = ProviderFailureFacts(kind)
+    observed.stream("stderr", b"Reading pro")
+    observed.stream("stderr", b"mpt from stdin...\n" + extra)
+    fact = observed.record(run_id="r", attempt="a", stage="coverage_review", operation="op", provider="alias",
+        input_identity="bound", process=SimpleNamespace(returncode=0),
+        decoder=SimpleNamespace(finished=True, error=None), phase="structured_response", error=None)
+    fact["last_terminal"] = {"event": "turn.completed"}
+    assert "EXAMPLE_DIAGNOSTIC" not in json.dumps(fact)
+    if extra:
+        assert "PERMISSION_DENIED" in fact["stderr_signals"]["public_codes"]
+    claim = dict(version=1, kind="ordinary_shared_provider", status="reserved", pending=True, run="r",
+                 stage="coverage_review", operation="op", role="read_only", provider="alias",
+                 logical_attempt="logical", attempt="a")
+    stored = {"infra/op/alias": claim}
+    monkeypatch.setattr(completion_dispatch, "_managed_rejection", lambda *a, **kw: {"provider-failure/a": {}})
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE events (run_id, kind, data)")
+        def check():
+            return completion_dispatch.rejected(None, SimpleNamespace(json=lambda ref: fact), db, stored.get,
+                run="r", stage="coverage_review", operation="op", provider="alias", selection="profile",
+                attempt="logical", identity="bound", role="read_only")
+        if allowed:
+            assert check()["infra/op/alias"] == claim
+            fact.pop("stderr_classification")  # An old receipt can prove the same exact byte stream.
+            assert check()["infra/op/alias"] == claim
+            fact["error_count"] = 1
+            with pytest.raises(StateConflict):
+                check()
+        else:
+            fact["stderr_classification"] = "codex_stdin_notice"  # A label alone is insufficient.
+            with pytest.raises(StateConflict, match=completion_dispatch.UNRESOLVED_STDERR) as exc:
+                check()
+            message, _ = question_for_display(exc.value.requirement.prompt(),
+                choice_spec(["recheck", "pause"], yes_no=True))
+            assert completion_dispatch.UNRESOLVED_STDERR in message

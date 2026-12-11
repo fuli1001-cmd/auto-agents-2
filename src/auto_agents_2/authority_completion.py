@@ -8,7 +8,7 @@ from .evidence import invocation_identity
 from .faults import StateConflict
 from .models import Record, ReviewResult, strict_schema
 from .research_review_completion import _items, _reopen_items
-from .review_authority import InvalidAuthorityReview
+from .review_authority import InvalidAuthorityReview, review_schema
 from .util import digest
 from .workspace import tree_hash
 
@@ -113,7 +113,7 @@ def original(engine, rid, operation, request, schema, work, access, slot, reject
                 raise StateConflict("原始审查依据已经变化。")
             rows[name] = value
         rows.update({slot: ref, rejection_key: rejection})
-    return evidence["response"], {name: digest(value) for name, value in rows.items()}
+    return evidence, {name: digest(value) for name, value in rows.items()}
 
 
 async def resume(engine, rid, stage, operation, request, schema, work, access, slot, rejection_key, rejection):
@@ -126,7 +126,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
     ids = [row["id"] for row in basis["criteria"]]
     selection = engine.config.resolve_ordinary(stage)["fingerprint"]
     body_schema = schema.model_fields["review"].annotation if "review" in schema.model_fields else schema
-    raw, guards = original(engine, rid, operation, request, schema, work, access, slot, rejection_key, rejection)
+    evidence, guards = original(engine, rid, operation, request, schema, work, access, slot, rejection_key, rejection)
+    raw = evidence["response"]
     binding = {"basis": basis["hash"], "parent": digest(guards), "selection": selection}
 
     session = review_completion.Session(engine, rid, key, access, binding, guards, basis["source_identity"],
@@ -142,13 +143,28 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
             comparison = schema.model_validate(raw)
             contracts = request["preview_contracts"]
             mapping_items = mappings(comparison.mappings, contracts, {digest(pair) for pair in actions(contracts)})
+        revision_feedback = None
         if isinstance(raw, dict):
+            initial_body = raw.get("review", raw)
+            initial_schema = body_schema
+            authority = initial_body.get("authority") if isinstance(initial_body, dict) else None
+            if basis.get("revision") and isinstance(authority, dict):
+                if "revision_dispositions" in authority:
+                    revision_feedback = {"previous_dispositions": authority["revision_dispositions"]}
+                elif basis["scope"] == "coverage_review":
+                    initial_schema = review_schema(ReviewResult)
+                    revision_feedback = {"missing_field": "authority.revision_dispositions"}
             try:
-                initial = body_schema.model_validate(raw.get("review", raw))
+                initial = initial_schema.model_validate(initial_body)
             except ValidationError:
                 pass
             else:
                 items = _items(initial, basis, ids, errors=errors)
+                for cid, invalid in evidence.get("invalid_selections", {}).items():
+                    items.pop(cid, None)
+                    criterion = next(c for c in basis["criteria"] if c["id"] == cid)
+                    errors[cid] = {**errors.get(cid, {}), "code": "invalid_source_selection",
+                                   "invalid_selections": invalid, "criterion_statement": criterion["statement"]}
                 if (initial.authority.basis_hash, initial.authority.candidate_hash) == (basis["hash"], basis["candidate_hash"]):
                     for index, finding in enumerate(initial.findings):
                         proofs = [p for p in initial.authority.findings if p.finding_index == index]
@@ -160,6 +176,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
         state = {**binding, "guards": guards, "source": slot, "round": 1, "items": items, "no_progress": 0, "corrections": corrections,
                  "observations": {}, "disputed": disputed, "dispositions": {}, "mappings": mapping_items, "resolved_conflicts": sorted(mapping_items),
                  "feedback": rejection.get("authority_validation", {}).get("code")}
+        if revision_feedback is not None:
+            state["revision_feedback"] = revision_feedback
         session.save(None, state)
 
     async def step(state):
@@ -169,6 +187,10 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                    "instruction": "Return response with coverage and findings only for pending IDs. The verdict, "
                    "adopted choices, preservation obligations and all stage-specific fields apply to the entire "
                    "review. Keep retained blockers. Identify every evidence gap against its actual criterion."}}
+        if "revision_feedback" in state:
+            context["authority_completion"]["revision_feedback"] = {
+                **state["revision_feedback"], "instruction": "Supply revision_dispositions for the entire revision. "
+                "Review previous mappings against the frozen basis before retaining or correcting them."}
         outstanding = {k: v for k, v in state.get("disputed", {}).items() if k not in state.get("dispositions", {})}
         if outstanding:
             context["authority_completion"].update(prior_findings=outstanding, disposition_instruction=
@@ -228,6 +250,9 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
         progress = review_completion.advance_progress(state, items, closed=set(state["corrections"]).intersection(items) | set(mapping_items) | set(resolved))
         updated = {**state, **progress, "round": state["round"] + 1, "items": items, "feedback": feedback,
                    "corrections": corrections, "dispositions": resolved, "mappings": mapping_items, "observations": {**state["observations"], **observations}}
+        if part and "revision_feedback" in state:
+            updated["revision_feedback"] = {"previous_dispositions": [
+                mapping.model_dump() for mapping in _body(part.response).authority.revision_dispositions]}
         if result is not None:
             updated["result"] = engine.artifacts.put(result.model_dump(), stage)
         elif review_completion.stalled(updated):

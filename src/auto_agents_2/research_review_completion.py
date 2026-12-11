@@ -86,6 +86,10 @@ def _items(result, basis, requested, *, artifacts=None, errors=None):
         except InvalidAuthorityReview as exc:
             if errors is not None:
                 errors[cid] = {"code": exc.details["code"], "findings": findings}
+                if exc.details["code"] == "missing_exact_normative_source":
+                    errors[cid]["criterion_statement"] = criterion["statement"]
+                    errors[cid]["unmatched_quotes"] = [proof["source_quote"] for proof in proofs
+                        if not proof["source_quote"].strip() or proof["source_quote"] not in criterion["statement"]]
             continue
         verified[cid] = item
     return verified

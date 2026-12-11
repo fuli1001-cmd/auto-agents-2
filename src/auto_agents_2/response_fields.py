@@ -7,13 +7,13 @@ from .faults import StateConflict
 from .models import strict_schema
 from .util import digest
 
-VERSION = 1
+VERSION = 2
 
 
 def frozen_fields(schema, context, version):
-    if type(version) is not int or version not in (0, 1):
+    if type(version) is not int or version not in (0, 1, VERSION):
         raise StateConflict("Unsupported frozen response presentation")
-    return ResponseFields(schema, context) if version else None
+    return ResponseFields(schema, context, version=version) if version else None
 
 
 def delivered_schema(schema, context, presentation):
@@ -37,10 +37,38 @@ def object_schema(properties):
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
 
+class InvalidSourceSelection(ValueError):
+    def __init__(self, response, selections):
+        super().__init__("Citation outside the selected source")
+        self.response = response
+        self.selections = selections
+
+
+def selected_text(text, span):
+    """Read a 1-based inclusive selection from the bound source."""
+    if span is None:
+        return ""
+    lines = text.split("\n")
+    first, last = span["first"], span["last"]
+    if not 1 <= first <= last <= len(lines):
+        return None
+    selected = lines[first - 1:last]
+    if "first_column" in span:
+        start, end = span["first_column"], span["last_column"]
+        if (not 1 <= start <= len(selected[0]) or not 1 <= end <= len(selected[-1])
+                or first == last and start > end):
+            return None
+        selected[-1] = selected[-1][:end]
+        selected[0] = selected[0][start - 1:]
+    return "\n".join(selected)
+
+
 class ResponseFields:
     """A decoder paired with the exact schema and named positions sent to the provider."""
 
-    def __init__(self, schema, context):
+    def __init__(self, schema, context, *, version=VERSION):
+        self.version = version
+        self.invalid_selections = {}
         self.schema = strict_schema(schema)
         self.context = context
         self.transforms = {}
@@ -130,6 +158,32 @@ class ResponseFields:
         if not plan:
             proof = deepcopy(self.defs["FindingAuthority"])
             remove(proof, "finding_index", "criterion_id")
+            select_lines = self.version >= 2 and basis["scope"] == "coverage_review"
+            if select_lines:
+                feedback = supplement.get("revision_feedback") or {}
+                if "previous_dispositions" in feedback and "revision_dispositions" in owner["properties"]:
+                    original = owner["properties"]["revision_dispositions"]
+                    put(owner, "revision_dispositions", {"anyOf": [
+                        original, {"type": "string", "enum": ["retain_previous_dispositions"]}],
+                        "description": "Supply updated mappings, or explicitly select the original mappings "
+                                       "from revision_feedback after checking them against this full revision."})
+                    def restore_dispositions(row):
+                        if row["revision_dispositions"] == "retain_previous_dispositions":
+                            row["revision_dispositions"] = deepcopy(feedback["previous_dispositions"])
+                        return row
+                    self.then(owner, restore_dispositions)
+                number = {"type": "integer", "minimum": 1}
+                lines = {"first": number, "last": number}
+                span_types = [{"type": "null"}, object_schema(lines),
+                              object_schema({**lines, "first_column": number, "last_column": number})]
+                for quote_type, owner_text in (("source", "this criterion's statement"),
+                                              ("method", "the selected method_source text")):
+                    remove(proof, quote_type + "_quote")
+                    put(proof, quote_type + "_lines", {"anyOf": span_types,
+                        "description": f"Select inclusive 1-based lines of {owner_text}, split on newline. "
+                                       "For a partial line select inclusive Unicode character columns. "
+                                       "Use null when no quotation applies."})
+                statements = {r["id"]: r["statement"] for r in current}
             finding = deepcopy(self.defs["Finding"])
             put(finding, "proof", proof)
             put(item, "findings", {"type": "array", "items": finding})
@@ -181,6 +235,18 @@ class ResponseFields:
             for criterion in criteria:
                 for entry in criterion.pop("findings"):
                     proof = entry.pop("proof")
+                    if select_lines:
+                        cid = criterion["criterion_id"]
+                        method = basis["sources"].get(proof["method_source"], {})
+                        for quote_type, text in (("source", statements[cid]), ("method", method.get("text", ""))):
+                            selection = proof.pop(quote_type + "_lines")
+                            quote = selected_text(text, selection)
+                            if quote is None or selection is not None and not quote.strip():
+                                self.invalid_selections.setdefault(cid, []).append({
+                                    "field": quote_type, "source": cid if quote_type == "source" else proof["method_source"],
+                                    "line_count": len(text.split("\n")) if text else 0,
+                                    "selection": selection})
+                            proof[quote_type + "_quote"] = quote or ""
                     proofs.append({**proof, "criterion_id": criterion["criterion_id"], "finding_index": len(findings)})
                     findings.append(entry)
             return {**row, "findings": proofs, "_finding_bodies": findings}
@@ -415,7 +481,11 @@ class ResponseFields:
 
     def restore(self, value):
         try:
-            return self._walk(value, self.schema, restore=True)
+            self.invalid_selections = {}
+            result = self._walk(value, self.schema, restore=True)
+            if self.invalid_selections:
+                raise InvalidSourceSelection(result, self.invalid_selections)
+            return result
         except (IndexError, KeyError, TypeError) as exc:
             raise ValueError("Response selected a value outside the frozen request") from exc
 

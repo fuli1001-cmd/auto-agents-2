@@ -770,7 +770,7 @@ class ProviderRouter:
                 prepared = self._prepare_context(stage, context, workspace, run_id, operation, input_identity)
             research_rereview.verify_presentation(self.store, run_id, operation, prepared)
             context = prepared.payload
-            from .response_fields import frozen_fields
+            from .response_fields import InvalidSourceSelection, frozen_fields
             fields = frozen_fields(schema, semantic_context, prepared.response_fields_version)
             wire_schema = fields.schema if fields is not None else strict_schema(schema)
             if fields is not None and not fields.active:
@@ -1166,17 +1166,40 @@ class ProviderRouter:
                                 and isinstance(value.get("visual_assessment"), dict)):
                             value["visual_assessment"] = (dict.fromkeys(prototype_review_slots.visual_dimensions(semantic_context))
                                                           | value["visual_assessment"])
-                    if fields is not None:
-                        value = fields.complete_missing(value)
-                    validate(value, wire_schema)
-                    if fields is not None:
-                        value = fields.restore(value)
+                    decode_fields, decode_schema, decode_model = fields, wire_schema, schema
+                    missing_revision = (shared is not None and shared.role == "read_only" and shared.purpose == "coverage_review"
+                        and semantic_context.get("controller_review_basis", {}).get("revision")
+                        and "authority" in schema.model_fields and isinstance(value, dict)
+                        and isinstance(value.get("authority"), dict)
+                        and "revision_dispositions" not in value["authority"])
+                    if missing_revision:
+                        # Only retain independently parsable fields as rejected evidence for a supplement.
+                        from .models import ReviewResult
+                        from .review_authority import review_schema
+                        decode_model = review_schema(ReviewResult)
+                        decode_fields = frozen_fields(decode_model, semantic_context, prepared.response_fields_version)
+                        decode_schema = decode_fields.schema if decode_fields else strict_schema(decode_model)
+                    if decode_fields is not None:
+                        value = decode_fields.complete_missing(value)
+                    validate(value, decode_schema)
+                    invalid_selections = {}
+                    if decode_fields is not None:
+                        try:
+                            value = decode_fields.restore(value)
+                        except InvalidSourceSelection as exc:
+                            value, invalid_selections = exc.response, exc.selections
                     if slots is not None:
                         if prepared.response_fields_version:
                             value = prototype_review_slots.verdict(value, semantic_context)
                         value = prototype_review_slots.canonical_response(
                             value, slots, semantic_context["prototype_review_basis"])
-                    result = schema.model_validate(remap_references(value, prepared.reference_map, materials=prepared.payload))
+                    result = decode_model.model_validate(remap_references(value, prepared.reference_map, materials=prepared.payload))
+                    if missing_revision or invalid_selections:
+                        from .review_authority import InvalidAuthorityReview
+                        code = "missing_revision_dispositions" if missing_revision else "invalid_source_selection"
+                        rejection = InvalidAuthorityReview(code, result.model_dump(mode="json"))
+                        rejection.invalid_selections = invalid_selections
+                        raise rejection
                 except (ValueError, ValidationError) as exc:
                     failure_phase = "response_schema_validation"
                     if access:
@@ -1274,6 +1297,8 @@ class ProviderRouter:
                         if supports(shared, semantic_context):
                             retained["review-completion/rejections/" + aid] = artifact_store.put({
                                 "ticket": shared.public_record(), "failure": ref,
+                                **({"invalid_selections": failure_error.invalid_selections}
+                                   if getattr(failure_error, "invalid_selections", None) else {}),
                                 "response": getattr(failure_error, "response", None)}, "rejected_ordinary_review")
                     self.store.checkpoints(run_id, retained,
                         event=("agent.failure", {"attempt": aid, "stage": stage,
@@ -1388,7 +1413,8 @@ class ProviderRouter:
                                      "controller_evidence_capabilities", "controller_research_acquisition",
                                      "delivery_design_input", "delivery_design_transition", "comparison_hash",
                                      "recording_review_binding"} or (context.get("workspace_authoring") or {}).get("repair_basis"))):
-            prepared.response_fields_version = VERSION
+            coverage = (context.get("controller_review_basis") or {}).get("scope") == "coverage_review"
+            prepared.response_fields_version = VERSION if coverage else min(VERSION, 1)
         if stage == "review" and context.get("review_kind") == "prototype" and context.get("prototype_review_basis"):
             prototype_review_slots.present(context, prepared.payload)
         ref = artifacts.put(prepared.record(), "prepared_context")

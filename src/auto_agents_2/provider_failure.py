@@ -67,6 +67,22 @@ RETRY_MARKER = re.compile(
     + r")\"|(?P<bare>" + RETRY_VALUE + r"))(?!\s*,\s*\d)(?=[ \t]*(?:$|[\r\n,;}\])]))", re.I)
 
 
+# Only complete, byte-identical native status messages qualify. Combined or unrecognised
+# output stays unresolved, including a warning followed by an error in a later chunk.
+_CODEX_STDIN_NOTICES = {
+    (len(line), hashlib.sha256(line).hexdigest())
+    for message in (b"Reading prompt from stdin...", b"Reading additional input from stdin...")
+    for line in (message + b"\n", message + b"\r\n")
+}
+
+
+def stderr_classification(kind, stream):
+    if (kind == "codex" and isinstance(stream, dict) and type(stream.get("bytes")) is int
+            and isinstance(stream.get("sha256"), str) and (stream["bytes"], stream["sha256"]) in _CODEX_STDIN_NOTICES):
+        return "codex_stdin_notice"
+    return "unclassified"
+
+
 def opaque(value):
     encoded = json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
     return {"type": type(value).__name__, "bytes": len(encoded), "sha256": digest(encoded)}
@@ -200,9 +216,12 @@ class ProviderFailureFacts:
         self.tool_error_count = 0
         self.sources = set()
         self.streams = {}
+        self._stderr_prefix = bytearray()
 
     def stream(self, source, chunk):
         state = self.streams.setdefault(source, {"bytes": 0, "chunks": 0, "digest": hashlib.sha256()})
+        if source == "stderr" and len(self._stderr_prefix) < 4096:
+            self._stderr_prefix.extend(chunk[:4096 - len(self._stderr_prefix)])
         state["bytes"] += len(chunk)
         state["chunks"] += 1
         state["digest"].update(chunk)
@@ -319,7 +338,15 @@ class ProviderFailureFacts:
                     "terminal_failure" if self.failure_count else
                     "nonzero_exit" if process.returncode not in {None, 0} else
                     "incomplete_result" if not decoder.finished else "controller_rejected")
+        streams = {source: {"bytes": state["bytes"], "chunks": state["chunks"], "sha256": state["digest"].hexdigest()}
+                   for source, state in self.streams.items()}
+        diagnostic = {}
+        if "stderr" in streams:
+            diagnostic["stderr_classification"] = stderr_classification(self.kind, streams["stderr"])
+            diagnostic["stderr_signals"] = native_signals(self._stderr_prefix.decode(errors="replace"))
+            diagnostic["stderr_sample_truncated"] = streams["stderr"]["bytes"] > len(self._stderr_prefix)
         return {
+            **diagnostic,
             "version": 1, "authority": "provider_failure_observation",
             "run_id": run_id, "attempt": attempt, "stage": stage, "operation": operation,
             "provider": provider, "kind": self.kind, "input_identity": input_identity,
@@ -336,9 +363,7 @@ class ProviderFailureFacts:
             "tool_error_count": self.tool_error_count, "tool_errors": self.tool_errors,
             "tool_errors_truncated": self.tool_error_count > len(self.tool_errors),
             "error_sources": sorted(self.sources | {"controller." + phase}),
-            "streams": {source: {"bytes": state["bytes"], "chunks": state["chunks"],
-                                 "sha256": state["digest"].hexdigest()}
-                        for source, state in self.streams.items()},
+            "streams": streams,
             "os_errno": error.errno if isinstance(error, OSError) else None,
         }
 

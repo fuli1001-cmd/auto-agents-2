@@ -9,11 +9,15 @@ from .evidence import invocation_identity
 from .faults import StateConflict
 from .models import strict_schema
 from .ordinary_coverage_recovery import _managed_rejection
+from .provider_failure import stderr_classification
 from .util import digest
 from .workspace import tree_hash
 
 _CURRENT = ContextVar("ordinary_completion_dispatch", default=None)
 _PHASES = ("structured_response", "response_schema_validation")
+
+
+UNRESOLVED_STDERR = "原审查的标准错误输出未能核实，自动补审已暂停。"
 
 
 def rejected(store, artifacts, db, get, *, run, stage, operation, provider, selection, attempt, identity, role):
@@ -32,8 +36,18 @@ def rejected(store, artifacts, db, get, *, run, stage, operation, provider, sele
     invalid_materials = db.execute(
         "SELECT 1 FROM events WHERE run_id=? AND kind='review.materials_invalid' "
         "AND json_extract(data,'$.attempt')=? LIMIT 1", (run, claim["attempt"])).fetchone()
-    if (invalid_materials is not None or fact.get("error_count") != 0 or fact.get("decoder_error_present") is not False
-            or fact.get("error_sources") != ["controller." + fact["phase"]]):
+    if invalid_materials is not None or fact.get("error_count") != 0 or fact.get("decoder_error_present") is not False:
+        raise StateConflict("原调用含有未解决的错误，无法自动补审。")
+    expected = ["controller." + fact["phase"]]
+    streams = fact.get("streams", {})
+    if ("stderr" in streams or "stderr" in (fact.get("error_sources") or ())
+            or "stderr_classification" in fact):
+        classification = stderr_classification(fact.get("kind"), streams.get("stderr"))
+        if (classification == "unclassified" or fact.get("stderr_classification", classification) != classification
+                or set(streams) != {"stderr"} or fact.get("last_terminal") != {"event": "turn.completed"}):
+            raise StateConflict(UNRESOLVED_STDERR, evidence_refs=["provider-failure/" + claim["attempt"]])
+        expected.append("stderr")
+    if fact.get("error_sources") != expected:
         raise StateConflict("原调用含有未解决的错误，无法自动补审。")
     return {**rows, claim_key: claim, invocation: None, result: None}
 
@@ -112,6 +126,8 @@ def receipt_boundary(store, run, operation, provider):
                 if (fact["run_id"], fact["operation"], fact["attempt"]) == (run, operation, attempt):
                     if _native_refusal(fact):
                         reason = "本轮记录了尚未解决的原生拒绝。"
+                    elif isinstance(exc, StateConflict) and exc.requirement.reason == UNRESOLVED_STDERR:
+                        reason = UNRESOLVED_STDERR
                     elif fact["phase"] == "terminal_validation":
                         reason = "本轮在最终响应校验时被拒收，缺少可接纳的补审结果。"
             except (OSError, ValueError, KeyError, TypeError, AttributeError):

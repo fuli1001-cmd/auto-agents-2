@@ -966,3 +966,58 @@ def test_multiple_scope_disputes_in_current_draft_stay_with_intake(tmp_path, sou
     store.checkpoint(rid, "candidate/clarify", {**pending, "metadata": current})
     with pytest.raises(StateConflict, match="Mixed source owners"):
         authority.route_dispute(rid, review)
+
+
+def test_partial_revision_items_keep_quote_errors_local_and_mappings_global(tmp_path):
+    from auto_agents_2.authority_completion import _items
+    from auto_agents_2.review_authority import review_schema
+    workflow, rid, _ = fixture(tmp_path)
+    candidate = deepcopy(state(lambda k: workflow.store.get(rid, k))["specification"])
+    candidate["requirements"][0]["acceptance"].append("Verify the revised output")
+    context, review = review_for(workflow, rid, "clarify", candidate)
+    basis = context["controller_review_basis"]
+    raw = authority_review(context, approved=False).model_dump()
+    raw["authority"]["revision_dispositions"] = []
+    finding = raw["authority"]["findings"][0]
+    finding["source_quote"] = "Unrelated quotation"
+    target = finding["criterion_id"]
+    model = review_schema(ReviewResult, revision=True)
+    errors = {}
+    ids = {c["id"] for c in basis["criteria"]}
+    assert set(_items(model.model_validate(raw), basis, ids, errors=errors)) == ids - {target}
+    assert errors[target]["unmatched_quotes"] == ["Unrelated quotation"]
+    assert errors[target]["criterion_statement"] == next(c["statement"] for c in basis["criteria"] if c["id"] == target)
+    full = review.model_dump()
+    full["authority"].pop("revision_dispositions")
+    with pytest.raises(InvalidAuthorityReview, match="required_authority_fields"):
+        validate_review(full, basis)
+
+
+def test_explicit_reuse_of_whole_revision_mappings_survives_join(tmp_path):
+    from auto_agents_2.authority_completion import _items, _joined
+    from auto_agents_2.response_fields import frozen_fields
+    from response_fields_fixtures import native_answers
+    from test_response_fields import decode
+    workflow, rid, _ = fixture(tmp_path)
+    candidate = deepcopy(state(lambda k: workflow.store.get(rid, k))["specification"])
+    candidate["requirements"][0]["acceptance"][0] += " in the delivered build"
+    context, review = review_for(workflow, rid, "clarify", candidate)
+    mapping = replacement(context, field="acceptance")
+    review.authority["revision_dispositions"] = [mapping]
+    basis = context["controller_review_basis"]
+    model = review_schema(ReviewResult, revision=True)
+    response = model.model_validate(review.model_dump())
+    validate_review(response, basis)
+    items = _items(response, basis, [row["id"] for row in basis["criteria"]])
+    context["authority_completion"] = {"pending_criterion_ids": [], "retained_items": items,
+        "revision_feedback": {"previous_dispositions": [mapping]}}
+    fields = frozen_fields(model, context, 2)
+    answer = native_answers(response.model_dump(), fields.guide, fields.schema)
+    answer["authority"]["revision_dispositions"] = "retain_previous_dispositions"
+    partial = model.model_validate(decode(fields, answer))
+    joined = _joined(partial, basis, items)
+    assert joined["authority"]["revision_dispositions"] == [mapping]
+    validate_review(joined, basis)
+    joined["authority"]["revision_dispositions"] = []
+    with pytest.raises(InvalidAuthorityReview, match="complete_dispositions"):
+        validate_review(joined, basis)

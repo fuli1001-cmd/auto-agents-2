@@ -36,7 +36,12 @@ if "context" not in globals() and kind != "codex" and payload:
 if "controller_answer_positions" in globals().get("context", {}):
     from response_fields_fixtures import native_answers
     schema = json.loads(pathlib.Path(provider[provider.index(schema_arg)+1]).read_text())
-    result = native_answers(result, context["controller_answer_positions"], schema)
+    result = native_answers(result, context["controller_answer_positions"], schema,
+        criteria=context.get("controller_review_basis", {}).get("criteria", []),
+        sources=context.get("controller_review_basis", {}).get("sources", {}))
+    if case == "authority-completion-lines-negative" and not context.get("authority_completion"):
+        findings = [f for row in result["authority"]["coverage"].values() if row for f in row["findings"]]
+        findings[0]["proof"]["source_lines"] = {"first": 999999, "last": 999999}
     response = json.dumps(result)
 if kind == "codex":
     pathlib.Path(output).write_text(response if case != "bad-native" else '{"summary":"different response"}')
@@ -102,6 +107,10 @@ elif case.startswith("authority-completion"):
     preview = context.get("review_kind") == "preview_contract"
     if supplement := context.get("authority_completion"):
         pending = supplement["pending_criterion_ids"]
+        if case == "authority-completion-lines-negative":
+            assert len(pending) == 1 and supplement["corrections"][pending[0]]["invalid_selections"]
+        if case == "authority-completion-revision":
+            assert pending == [] and supplement["revision_feedback"]["missing_field"] == "authority.revision_dispositions"
         assert not set(pending).intersection(supplement["retained_items"])
         body["authority"]["coverage"] = [r for r in body["authority"]["coverage"] if r["criterion_id"] in pending][:1]
         if preview:
@@ -117,6 +126,13 @@ elif case.startswith("authority-completion"):
                 if prior := supplement.get("prior_findings"):
                     result["dispositions"] = [dict(finding_hash=k, criterion_id=blocker, evidence_refs=["candidate"],
                         reason="The retained candidate still violates this criterion.") for k in prior]
+    elif case == "authority-completion-lines-negative":
+        result = body
+    elif case == "authority-completion-revision":
+        if "-C" in provider:
+            print("Reading prompt from stdin...", file=sys.stderr)
+        body["authority"].pop("revision_dispositions")
+        result = body
     elif preview:
         result = {"review": body, "mappings": []}
     else:
@@ -1482,8 +1498,9 @@ async def test_resume_frozen_task_protection_diagnosis(product, monkeypatch):
         assert (ticket.role, ticket.purpose) == ("read_only", "implementation_review")
 
 
-@pytest.mark.parametrize("approved", [True, False])
-async def test_ordinary_coverage_collects_only_missing_rows_and_replays(product, monkeypatch, approved):
+@pytest.mark.parametrize("case", ["authority-completion", "authority-completion-negative",
+                                  "authority-completion-revision", "authority-completion-lines-negative"])
+async def test_ordinary_coverage_collects_only_missing_rows_and_replays(product, monkeypatch, case):
     from test_candidate_workspace import sealed
 
     from auto_agents_2.candidate_workspace import WorkspaceAccess, source_identity_scope
@@ -1492,14 +1509,19 @@ async def test_ordinary_coverage_collects_only_missing_rows_and_replays(product,
 
     engine, source, alias, kind, _ = product
     store, run = engine.store, source.run
+    metadata = IntakeMetadata(summary="Original review assessment").model_dump()
+    if case == "authority-completion-revision":
+        from test_contract_reentry import rollback
+        store.checkpoint(run, "clarify", metadata)
+        rollback(engine, run, "clarify")
     candidates, spec = engine.authoring.candidates, make_spec(source)
     ref = sealed(candidates, candidates.create(spec, source.base), lambda work: None)
     candidates.precheck(ref)
     candidates.authorize_execution(ref)
-    metadata = IntakeMetadata(summary="Original review assessment").model_dump()
     store.checkpoint(run, "candidate/clarify", {"spec": spec.model_dump(), "candidate": ref.model_dump(),
                                                 "metadata": metadata, "phase": "sealed"})
-    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="authority-completion" if approved else "authority-completion-negative")
+    approved = not case.endswith("-negative")
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case=case)
     work, operation = Path(ref.source), "coverage-review/0"
     access = WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal)
     data = candidates.record(ref)
@@ -1513,7 +1535,14 @@ async def test_ordinary_coverage_collects_only_missing_rows_and_replays(product,
         assert bool(result.findings) != approved
         inv = store.get(run, "invocation/" + operation)
         state = store.get(run, inv["completion"])
-        assert len(state["items"]) == len(result.authority.coverage) == state["round"] - 1
+        assert len(state["items"]) == len(result.authority.coverage)
+        if case == "authority-completion-revision":
+            assert state["round"] == 2 and result.authority.revision_dispositions == []
+            assert state["revision_feedback"] == {"previous_dispositions": []}
+        elif case == "authority-completion-lines-negative":
+            assert state["round"] == 2 and len(state["dispositions"]) == 1
+        else:
+            assert len(state["items"]) == state["round"] - 1
         assert store.get(run, "provider-result/" + operation) is None
         assert (await review()) == result
         child = next(k for k in state["observations"] if k.startswith("provider-cleanup/"))

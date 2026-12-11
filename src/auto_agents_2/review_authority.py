@@ -436,7 +436,13 @@ def validate_review(value, basis, *, criterion_id=None):
         fail("unchanged_rejected_citation")
     try:
         review = ReviewResult.model_validate({k: v for k, v in raw.items() if k in {"approved", "summary", "findings", "authority"}})
-        assessment = (RevisionAuthorityAssessment if basis.get("revision") else AuthorityAssessment).model_validate(raw.get("authority"))
+        authority = raw.get("authority")
+        if criterion_id is not None and basis.get("revision") and isinstance(authority, dict):
+            # Dispositions describe the whole revision. The final joined review validates them.
+            assessment = AuthorityAssessment.model_validate({k: v for k, v in authority.items()
+                                                            if k != "revision_dispositions"})
+        else:
+            assessment = (RevisionAuthorityAssessment if basis.get("revision") else AuthorityAssessment).model_validate(authority)
     except (ValidationError, TypeError, AttributeError):
         fail("required_authority_fields")
     if assessment.basis_hash != basis["hash"] or assessment.candidate_hash != basis["candidate_hash"]:
