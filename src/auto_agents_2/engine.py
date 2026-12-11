@@ -2583,6 +2583,9 @@ class WorkflowEngine:
             retained = reentry.context(rid, work)
             if retained.get("status") == "verified_reentry":
                 context["controller_reentry"] = retained
+            from .repair_history import resume_intake_feedback
+            context["submitted_answers"] = self.store.submitted_answers(rid)
+            await resume_intake_feedback(self, rid, context)
             for turn in range(20):
                 # Replans may originate after prototype/design answers, outside this
                 # loop. Reload bound external answers rather than trusting summaries

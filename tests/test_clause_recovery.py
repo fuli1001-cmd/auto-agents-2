@@ -408,7 +408,8 @@ async def test_research_reassesses_an_unchanged_report_after_gate_reset(tmp_path
 
 
 @pytest.mark.parametrize("invalid", ["quote", "target", "permission", "user_choice", "external_state",
-                                     "same_words", "reworded", "same_strategy", "missing_evidence"])
+                                     "same_words", "reworded", "same_strategy", "missing_evidence",
+                                     "same_archived_target", "wrong_observation"])
 def test_method_qualification_requires_verifiable_in_scope_difference(invalid):
     from auto_agents_2.faults import HumanIntervention
 
@@ -424,6 +425,12 @@ def test_method_qualification_requires_verifiable_in_scope_difference(invalid):
                strategy="change_rule", previous_strategy="repeat_existing", previous_target="check/1", change_supported=True)
     prerequisite = {"permission": "more_permission", "external_state": "external_state_unknown",
                     "user_choice": "user_choice", "missing_evidence": "missing_evidence"}.get(invalid, "in_scope")
+    if invalid in {"same_archived_target", "wrong_observation"}:
+        current.update(clause="runtime", location="requirements.md:12，playback")
+        context["method_targets"]["topic"] = {"criterion/runtime": "runtime check"}
+        scope = "p" if invalid == "same_archived_target" else "different-finding"
+        context["previous_method_targets"] = {scope: {"playback": "R1"}}
+        row.update(target="criterion/runtime", previous_target="playback", previous_strategy="change_rule")
     if invalid == "quote":
         row["previous_fact"] = "not observed"
     elif invalid == "target":
@@ -530,3 +537,70 @@ async def test_source_dispute_after_ordinary_repair_reaches_bounded_diagnosis(tm
         assert permit["actor"] == "rule" and permit["method_trial"]
         assert (await engine._grant_replan(rid, granted))["permit"] == granted["permit"]
     assert len(calls) == 1
+
+
+def test_previous_intake_targets_bind_each_finding_to_its_parent_schedule():
+    from types import SimpleNamespace
+
+    parent = {"seal": {"hash": "parent"}}
+    schedule = [{"key": key, "requirement_id": "R1"} for key in ("card", "card-controls", "inline-estimate")]
+    draft = {"document_refs": [{"seal": parent["seal"]}], "acceptance_schedule": schedule}
+    findings = [{"location": "requirements.md:15，card-controls"}, {"location": "requirements.md:24，inline-estimate"}]
+    review = {"approved": False, "findings": findings}
+    key = digest(review)
+    proof = {"basis": {"scope": "coverage_review"}, "review": review, "review_hash": key, "owned_candidate": draft}
+    engine = SimpleNamespace(store=SimpleNamespace(get=lambda rid, name: proof),
+                             authority=SimpleNamespace(receipt=lambda rid, raw: proof))
+    observations = [{"id": digest([key, i]), "review": key, "location": finding["location"],
+                     "candidate": digest({"assessment": draft})} for i, finding in enumerate(findings)]
+    history = {"topic": {"candidate": parent, "observations": observations}}
+    guards = {}
+    assert repair_history.previous_intake_targets(engine, "run", {"parent": parent}, history, guards) == {
+        observations[0]["id"]: {"card-controls": "R1"}, observations[1]["id"]: {"inline-estimate": "R1"}}
+    assert guards == {"authority/reviews/" + key: proof}
+    assert not repair_history.previous_intake_targets(engine, "run", {"parent": {"seal": "other"}}, history, {})
+    observations[0]["location"] = "requirements.md:24，inline-estimate"
+    with pytest.raises(StateConflict, match="location changed"):
+        repair_history.previous_intake_targets(engine, "run", {"parent": parent}, history, {})
+
+
+@pytest.mark.parametrize("submitted", [True, False])
+async def test_resume_rejected_intake_uses_exact_repair_question(tmp_path, monkeypatch, submitted):
+    engine, rid, _, _, _ = setup(tmp_path)
+    store = engine.store
+    review = {"approved": False, "summary": "Check the controls"}
+    parent = {"id": "prior"}
+    pending = {"phase": "review_rejected", "metadata": {"requirements": [{"id": "R"}]},
+               "candidate": {"id": "draft"}, "parent": parent, "review": review,
+               "spec": {"contracts": {"acceptance_schedule": repair_history.VERSION}}}
+    observed = {"topic": [{"id": "current", "subject": "missing assertion"}]}
+    history = {"topic": {"candidate": parent, "observations": [
+        {"id": "prior", "subject": "old assertion", "lineage": "initial"}]}}
+    store.checkpoints(rid, {"candidate/clarify": pending, "repair/intake/topic": history["topic"]})
+    monkeypatch.setattr(repair_history, "observations", lambda *args: observed)
+    key = repair_history.intake_question_key(pending, review)
+    binding = digest([key, observed, history])
+    question = store.request(rid, key, "Supply evidence", binding)
+    if submitted:
+        store.answer(question["id"], "The measured duration is used for delivery", binding)
+    async def diagnosis(*args):
+        assert not submitted
+        return repair_history.MethodAssessment(comparison_hash="bound", action="clarify",
+            prerequisite="in_scope", comparisons=[repair_history.MethodComparison(
+                current_id="current", previous_id="prior", relationship="shared_cause", cause="shared omission",
+                location="requirement", previous_method="verify the draft", next_method="verify the running UI",
+                original_case="first view", sibling_case="second view", counterexample="hidden control",
+                expected="visible button", strategy="change_verification", previous_strategy="change_verification",
+                target="criterion/current", previous_target="old-row", current_fact="missing assertion",
+                previous_fact="old assertion", change_supported=True)])
+    monkeypatch.setattr(repair_history, "diagnose", diagnosis)
+    context = {}
+    await repair_history.resume_intake_feedback(engine, rid, context)
+    assert context["review_feedback"] == review
+    assert store.get(rid, "clarify_context") == context
+    assert not store.pending(rid)
+    if submitted:
+        assert store.submitted_answers(rid)[-1]["answer"] == context["additional_evidence"]
+    else:
+        assert store.question(question["id"])["superseded"]
+    assert store.get(rid, "repair/intake/topic")["candidate"] == pending["candidate"]

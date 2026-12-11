@@ -106,6 +106,13 @@ class PromptCompiler:
             }}
         data = json.dumps(documents, ensure_ascii=False, indent=2)
         def render(task):
+            if stage in {"clarify", "coverage_review"} and context.get("submitted_answers"):
+                task += (" Interpret later submitted requirements against the accepted specification. Infer replacements "
+                         "and retirements from the requested behaviour, including dependent acceptance criteria, "
+                         "verification and UI. Do not require the user to name old clauses or say 'revoke'. "
+                         "Check even unchanged rows for obligations made obsolete by the change. For a mixed row, "
+                         "preserve its independent obligations. Cite the submitted change for each disposition and "
+                         "independently review its scope. Ask only when materially different outcomes remain plausible.")
             rules = instructions(stage, context, purpose)
             return f'{rules}\n{style}\n<context>\n{data}\n</context>\n<task stage="{stage}">\n{task}\n</task>', family
 
@@ -126,6 +133,8 @@ class PromptCompiler:
                     + correction)
         if stage == "recovery_diagnosis" and context.get("comparison_hash") and context.get("previous"):
             from .acceptance_clauses import REPAIR_INSTRUCTIONS, REPAIR_SEMANTICS
+            history_rule = (" For previous_target you may also select an exact previous_method_targets key "
+                            "from the matched previous_id." if context.get("previous_method_targets") else "")
             return render((REPAIR_SEMANTICS if controlled else REPAIR_INSTRUCTIONS) +
                     ("\nUse the saved diagnosis if supplied. Cite exact previous_fact/current_fact excerpts from the "
                      "matched observations (for a controller failure with inputs, cite the exact input reference). "
@@ -135,7 +144,7 @@ class PromptCompiler:
                      "repeating it, new filenames and round numbers do not support change_supported. "
                      "Identify the authorized check or independent review and the expected observable difference."
                      if context.get("method_protocol") else "") +
-                    "\nCompare the completed previous attempt with the current observation. Map each current observation in a repeated topic to its previous observation ID. "
+                    history_rule + "\nCompare the completed previous attempt with the current observation. Map each current observation in a repeated topic to its previous observation ID. "
                     "Identify a genuinely different cause or a changed, testable method. Return "
                     "insufficient_evidence when a safe justified correction cannot be identified.")
         task = ROLES[stage] + visual_instructions(purpose)

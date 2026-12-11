@@ -401,7 +401,11 @@ def test_rebuild_preserves_real_prior_check_production_without_execution_approva
         validate_admission_review(type(plan()).model_validate(old), review, context)
 
 
-def test_same_requirement_can_legitimately_withdraw_one_acceptance_leaf(tmp_path):
+@pytest.mark.parametrize("change", [
+    "Withdraw only Optional obsolete output; keep Required retained output.",
+    "Deliver only the required output when it meets the quality criteria.",
+])
+def test_same_requirement_can_legitimately_withdraw_one_acceptance_leaf(tmp_path, change):
     workflow, rid = setup(tmp_path)
     spec = workflow.store.get(rid, "clarify")
     spec["requirements"][0]["acceptance"] = ["Optional obsolete output", "Required retained output"]
@@ -413,7 +417,7 @@ def test_same_requirement_can_legitimately_withdraw_one_acceptance_leaf(tmp_path
     seed_check_production(workflow, rid, old)
     rollback(workflow, rid, "clarify")
     q = workflow.store.request(rid, "clarify/0/0", "Which output changes?", "scope-version")
-    workflow.store.answer(q["id"], "Withdraw only Optional obsolete output; keep Required retained output.")
+    workflow.store.answer(q["id"], change)
     new_spec = deepcopy(spec)
     new_spec["requirements"][0]["acceptance"] = ["Required retained output"]
     context, review = review_for(workflow, rid, "clarify", new_spec)
@@ -425,7 +429,7 @@ def test_same_requirement_can_legitimately_withdraw_one_acceptance_leaf(tmp_path
     cite = {"source": answer, "quote": rev["sources"][answer]["text"]}
     review.authority["revision_dispositions"] = [
         {"operation": "retire", "old_ids": [retired], "new_ids": [], "authority": [cite],
-         "reason": "Only the optional output was explicitly withdrawn."},
+         "reason": "The requested delivery supersedes the optional output."},
         {"operation": "replace", "old_ids": [moved], "new_ids": [new_id],
          "authority": [{"source": "owner_reentry", "quote": rev["sources"]["owner_reentry"]["text"]}],
          "reason": "Unchanged retained assertion moves index."}]
