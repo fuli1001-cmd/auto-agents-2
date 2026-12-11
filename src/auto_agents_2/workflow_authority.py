@@ -627,8 +627,8 @@ class WorkflowAuthority:
         if not review.approved:
             raise ApprovalBoundary("Pending delivery requires resolution of its independently grounded review")
 
-    def _disputes_in_current_acceptance_draft(self, rid, proof, findings):
-        """A rejected draft can revise its own proposed allocation in the intake loop."""
+    def _disputes_in_current_clarification_draft(self, rid, proof, findings):
+        """Keep disputes about the same rejected draft in the clarification loop."""
         basis = proof["basis"]
         revision = basis.get("revision") or {}
         if basis["scope"] != "coverage_review" or revision.get("owner") != "clarify":
@@ -642,11 +642,13 @@ class WorkflowAuthority:
         for finding in findings:
             key = finding["method_source"]
             source = basis["sources"][key]
+            if finding["owner"] != "clarify" or source["kind"] != "proposal":
+                return False
+            if key == "candidate":
+                continue
             ident = source.get("revision_item_id")
-            leaf = revision["new"].get(ident, {})
-            if (finding["owner"] != "clarify" or source["kind"] != "proposal"
-                    or key != "revision:new:" + str(ident) or leaf.get("field") != "acceptance_clause"
-                    or leaf.get("value") != source["value"]):
+            leaf = revision["new"].get(ident)
+            if key != f"revision:new:{ident}" or leaf is None or leaf["value"] != source["value"]:
                 return False
         return True
 
@@ -671,7 +673,7 @@ class WorkflowAuthority:
                 resume_condition="A single source-bound correction target is independently established."),
                 reason_code="requirement_source_unresolved", phase="review")
         owner = next(iter(owners))
-        if self._disputes_in_current_acceptance_draft(rid, proof, findings):
+        if self._disputes_in_current_clarification_draft(rid, proof, findings):
             # The existing rejection path retains the verdict and hands all
             # findings to a successor draft, without replacing accepted sources.
             return

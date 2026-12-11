@@ -906,12 +906,15 @@ def test_sequential_accepted_withdrawals_jointly_retire_mixed_rows(tmp_path, cit
     assert [t["id"] for t in workflow.store.get(rid, "plan")["tasks"]] == ["T2", "T3", "T4"]
 
 
-def test_multiple_scope_disputes_in_current_draft_stay_with_intake(tmp_path):
+@pytest.mark.parametrize("sources_kind", ["allocation", "mixed_proposal", "mixed_with_history"])
+def test_multiple_scope_disputes_in_current_draft_stay_with_intake(tmp_path, sources_kind):
     workflow, rid, _ = fixture(tmp_path)
     authority, store = workflow.authority, workflow.store
     current = state(lambda k: store.get(rid, k))["specification"]
     candidate = deepcopy(current)
     requirement = candidate["requirements"][0]
+    candidate["document"] = "Verify the visual brief against the current design"
+    requirement["acceptance"].append("Check the appearance of affected controls")
     candidate["acceptance_schedule"] = [
         {"requirement_id": requirement["id"], "key": key, "acceptance_index": 0, "behavior": key,
          "source_ref": "specification", "quote": requirement["acceptance"][0],
@@ -919,29 +922,43 @@ def test_multiple_scope_disputes_in_current_draft_stay_with_intake(tmp_path):
         for key in ("first", "second")]
     context, review = review_for(workflow, rid, "clarify", candidate)
     basis = context["controller_review_basis"]
-    sources = [key for key, src in basis["sources"].items()
-               if key.startswith("revision:new:") and isinstance(src.get("value"), dict)
-               and src["value"].get("evidence") == "execution"]
-    assert len(sources) == 2
+    revision = basis["revision"]
+    allocations = [f"revision:new:{ident}" for ident, item in revision["new"].items()
+                   if item["field"] == "acceptance_clause"]
+    sources = [(key, key, basis["sources"][key]["text"]) for key in allocations]
+    if sources_kind != "allocation":
+        sources.append(("stage:coverage_review", "candidate", candidate["document"]))
+        side, value = ("old", requirement["acceptance"][0]) if sources_kind == "mixed_with_history" else (
+            "new", requirement["acceptance"][1])
+        ident = next(ident for ident, item in revision[side].items()
+                     if item["field"] == "acceptance" and item["value"] == value)
+        key = f"revision:{side}:{ident}"
+        sources.append((key, key, value))
     raw = review.model_dump()
-    raw.update(approved=False, summary="Two current draft acceptance rows need corrections", findings=[])
-    for index, key in enumerate(sources):
-        source = basis["sources"][key]
+    raw.update(approved=False, summary="The draft needs corrections", findings=[])
+    for index, (criterion, key, quote) in enumerate(sources):
         raw["findings"].append({"severity": "major", "location": key, "description": "Missing behavior",
                                 "evidence": "Observed in the draft", "resolution": "Correct this row"})
         raw["authority"]["findings"].append({
-            "finding_index": index, "criterion_id": key, "kind": "source_dispute", "owner": "clarify",
-            "source_quote": source["text"], "method_source": key, "method_quote": source["text"],
+            "finding_index": index, "criterion_id": criterion, "kind": "source_dispute", "owner": "clarify",
+            "source_quote": quote, "method_source": key, "method_quote": quote,
             "observation_refs": ["candidate"], "rationale": "Draft changes still need review"})
-        next(row for row in raw["authority"]["coverage"] if row["criterion_id"] == key)["status"] = "unverified"
+        next(row for row in raw["authority"]["coverage"] if row["criterion_id"] == criterion)["status"] = "unverified"
     review = ReviewResult.model_validate(raw)
     authority.record(rid, review, context, "rebuild-clarify")
     prior = store.get(rid, "authority/correction")
     pending = {"phase": "sealed", "candidate": {"id": "fixture"}, "metadata": candidate,
                "authority_sources": basis["source_identity"]}
     store.checkpoint(rid, "candidate/clarify", pending)
+    if sources_kind == "mixed_with_history":
+        with pytest.raises(StateConflict, match="Mixed source owners"):
+            authority.route_dispute(rid, review)
+        assert store.get(rid, "authority/correction") == prior
+        return
     assert authority.route_dispute(rid, review) is None
     assert store.get(rid, "authority/correction") == prior
+    assert store.get(rid, "authority/accepted/clarify") is None
+    assert authority.receipt(rid, raw)["review"] == raw
     store.checkpoint(rid, "candidate/clarify", {**pending, "metadata": current})
     with pytest.raises(StateConflict, match="Mixed source owners"):
         authority.route_dispute(rid, review)
