@@ -545,7 +545,7 @@ def test_previous_intake_targets_bind_each_finding_to_its_parent_schedule():
     parent = {"seal": {"hash": "parent"}}
     schedule = [{"key": key, "requirement_id": "R1"} for key in ("card", "card-controls", "inline-estimate")]
     draft = {"document_refs": [{"seal": parent["seal"]}], "acceptance_schedule": schedule}
-    findings = [{"location": "requirements.md:15，card-controls"}, {"location": "requirements.md:24，inline-estimate"}]
+    findings = [{"location": "requirements.md:15，card-controls"}, {"location": "assessment.acceptance_schedule.inline-estimate；requirements.md:24"}]
     review = {"approved": False, "findings": findings}
     key = digest(review)
     proof = {"basis": {"scope": "coverage_review"}, "review": review, "review_hash": key, "owned_candidate": draft}
@@ -562,6 +562,27 @@ def test_previous_intake_targets_bind_each_finding_to_its_parent_schedule():
     observations[0]["location"] = "requirements.md:24，inline-estimate"
     with pytest.raises(StateConflict, match="location changed"):
         repair_history.previous_intake_targets(engine, "run", {"parent": parent}, history, {})
+
+
+@pytest.mark.parametrize(("location", "quote", "expected"), [
+    ("requirements.md:2", "Inspect export-duration and retry-budget", "export-duration"),
+    ("requirements.md:3", "Inspect export-duration", None),
+    ("requirements.md:2", "Inspect export-duration-legacy", None),
+    ("other.md:2", "Inspect export-duration", None),
+    ("requirements.md:4", "Inspect export-duration", None),
+])
+def test_bare_line_binds_only_the_cited_sealed_schedule_row(location, quote, expected):
+    from types import SimpleNamespace
+
+    ref = {"path": "requirements.md", "seal": "sealed-parent"}
+    draft = {"document_refs": [ref]}
+    def document_text(document):
+        assert document == ref
+        return "Heading\n| `export-duration` | Title |\n| `retry-budget` | Title |"
+    authority = SimpleNamespace(document_text=document_text)
+    keys = repair_history._cited_schedule_keys
+    assert keys(authority, draft, ref["seal"], location, quote) == ({expected} if expected else set())
+    assert not keys(authority, draft, "other-seal", location, quote)
 
 
 @pytest.mark.parametrize("submitted", [True, False])

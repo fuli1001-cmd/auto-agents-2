@@ -197,7 +197,8 @@ def validate(result, request):
             previous_targets.update(archived_targets)
             same_target = row.previous_target == row.target or (
                 row.previous_target in archived_targets and row.target == "criterion/" + current_fact.get("clause", "")
-                and row.previous_target in _location_words(current_fact.get("location", "")))
+                and (row.previous_target in _location_words(current_fact.get("location", ""))
+                     or row.previous_target in request.get("current_schedule_keys", {}).get(identity, ())))
             if (row.previous_id == identity or not row.change_supported or not _quotes_fact(row.current_fact, current_fact)
                     or not _quotes_fact(row.previous_fact, previous_fact)
                     or row.target not in request["method_targets"][topic]
@@ -285,7 +286,29 @@ def _location_words(location):
     return set(re.findall(r"[A-Za-z0-9_-]+", label))
 
 
-def previous_intake_targets(engine, rid, intake, prior, guards):
+def _cited_schedule_keys(authority, draft, seal, location, evidence):
+    """Resolve structured locations and corroborated rows in the reviewed document."""
+    explicit = re.findall(r"(?<![A-Za-z0-9_.-])assessment\.acceptance_schedule\.([A-Za-z0-9_-]+)", location)
+    if explicit:
+        return set(explicit)
+    match = re.fullmatch(r"([^\n]+\.md):([1-9][0-9]{0,8})", location)
+    if not match:
+        return set()
+    refs = [ref for ref in draft.get("document_refs", [])
+            if ref["seal"] == seal and ref.get("path") == match[1]]
+    if len(refs) != 1:
+        return set()
+    lines = authority.document_text(refs[0]).splitlines()
+    index = int(match[2]) - 1
+    if index >= len(lines):
+        return set()
+    cell = re.match(r"^\s*\|\s*`([A-Za-z0-9_-]+)`\s*\|", lines[index])
+    if cell and cell[1] in re.findall(r"[A-Za-z0-9_-]+", evidence):
+        return {cell[1]}
+    return set()
+
+
+def previous_intake_targets(engine, rid, intake, prior, guards, *, resolve_citations=True):
     """Bind acceptance keys cited by each previous finding to the reviewed parent draft."""
     parent = intake.get("parent") or {}
     result = {}
@@ -313,6 +336,9 @@ def previous_intake_targets(engine, rid, intake, prior, guards):
                 if location != fact["location"]:
                     raise StateConflict("Prior clarification finding location changed")
                 words = _location_words(location)
+                if resolve_citations:
+                    words.update(_cited_schedule_keys(engine.authority, draft, parent["seal"], location,
+                                                      finding.get("evidence", "")))
                 rows = [row for row in draft.get("acceptance_schedule") or [] if row["key"] in words]
                 targets = {row["key"]: row["requirement_id"] for row in rows}
                 if targets and len(targets) == len(rows):
@@ -356,23 +382,39 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
     history_guards = {}
     historical = previous_intake_targets(engine, rid, intake, prior, history_guards) if reviewing_intake else {}
     enriched = {**context, "previous_method_targets": historical}
+    intake_key = "repair/diagnosis/" + digest([INTAKE_METHOD_PROTOCOL, permit_key, comparison])
+    retained_intake = store.get(rid, intake_key) if historical else None
+    validation_guards = history_guards
+    current_keys = {}
+    if historical:
+        for topic in prior:
+            for fact in observed[topic]:
+                current_keys[fact["id"]] = _cited_schedule_keys(engine.authority, intake["metadata"], ref.seal,
+                                                                fact["location"], fact["observation"])
+    validation = {**enriched, "current_schedule_keys": current_keys}
+    if retained_intake and retained_intake["request"] != digest(enriched):
+        # Reconstruct the original prompt and guards when resuming an older reservation.
+        history_guards = {}
+        named = previous_intake_targets(engine, rid, intake, prior, history_guards, resolve_citations=False)
+        enriched = {**context, "previous_method_targets": named}
     if not historical or store.get(rid, key) is not None:
         result = await _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_key,
                                          key, METHOD_PROTOCOL, context, guards)
         guards.update(history_guards)
         try:
-            validate(result, enriched)
+            validate(result, validation)
         except UnboundPreviousTarget:
             if not historical:
                 raise
         else:
-            return result
+            if not retained_intake:
+                return result
     # A new input catalogue gets its own frozen operation. Trial budgets keep their original identities.
     guards.update(history_guards)
-    key = "repair/diagnosis/" + digest([INTAKE_METHOD_PROTOCOL, permit_key, comparison])
     result = await _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_key,
-                                     key, INTAKE_METHOD_PROTOCOL, enriched, guards)
-    validate(result, enriched)
+                                     intake_key, INTAKE_METHOD_PROTOCOL, enriched, guards)
+    validate(result, validation)
+    guards.update(validation_guards)
     return result
 
 
