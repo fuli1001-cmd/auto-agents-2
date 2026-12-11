@@ -58,6 +58,8 @@ def save(store, run, key, previous, state, *, stage, total, guards=None, authori
         summary["round"] = state["replayed_round"]
     if "disputed" in state:
         summary["pending_findings"] = len(state["disputed"].keys() - state.get("dispositions", {}).keys())
+    if state.get("scheduled_deferrals"):
+        summary["scheduled_deferrals"] = len(state["scheduled_deferrals"])
     if previous and previous.get("stopped") and state.get("disposition_retry_round") == state["round"]:
         summary["resuming_dispositions"] = True
 

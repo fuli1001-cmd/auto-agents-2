@@ -5,12 +5,22 @@ from dataclasses import replace
 from . import completion_dispatch
 from . import ordinary_coverage_recovery as ordinary
 from . import review_completion as completion
+from .evidence import invocation_identity
 from .faults import StateConflict
 from .models import Record
-from .prototype_review import (DIMENSIONS, InvalidPrototypeReview, PrototypeCoverage, PrototypeFinding,
-                               VisualAssessment, validate_review, validate_visual_row)
+from .prototype_review import (
+    DIMENSIONS,
+    InvalidPrototypeReview,
+    PrototypeCoverage,
+    PrototypeFinding,
+    VisualAssessment,
+    validate_review,
+    validate_visual_row,
+)
+from .prototype_review_slots import deferred_coverage, scheduled_deferrals
 from .util import digest
 from .workspace import tree_hash
+
 
 class PrototypePart(Record):
     basis_hash: str
@@ -232,7 +242,7 @@ def _child(key, state):
     return key + "/round/" + str(state["round"])
 
 
-def initial_state(engine, request, binding, validations):
+def rejected_responses(engine, request, validations):
     basis = request["prototype_review_basis"]
     responses = []
     for validation in validations:
@@ -248,6 +258,15 @@ def initial_state(engine, request, binding, validations):
             else:
                 raise StateConflict("Prototype response no longer reproduces its rejection")
             responses.append(saved["response"])
+    return responses
+
+
+def initial_state(engine, request, binding, validations):
+    return _initial_state(request, binding, rejected_responses(engine, request, validations))
+
+
+def _initial_state(request, binding, responses):
+    basis = request["prototype_review_basis"]
     items, errors, disputed = seed(request, responses)
     visuals, conflicts = {}, set()
     findings = [PrototypeFinding.model_validate(f) for item in items.values() for f in item["findings"]]
@@ -410,6 +429,27 @@ def replay_first_round(source, key, current, binding, validations):
     return updated
 
 
+def _retained_round(source, child, wire, selection, source_hash, db, get):
+    engine, access = source.engine, source.access
+    invocation = "invocation/" + child
+    saved = get(invocation)
+    if not saved:
+        return None
+    completed = engine._retained_ordinary_completion(
+        "review", wire, PrototypePart, source.work, source.run, child, access, source_hash,
+        saved, require_retired_cleanup=True, db=db)
+    receipt = saved.get("provider_receipt") or {}
+    transport = receipt.get("ordinary_transport", {})
+    if (completed is None or completed[4] or transport.get("selection") != selection
+            or transport.get("logical_attempt") != digest([child, access.input_seal])):
+        raise StateConflict("原型补审失去可核验的历史回执。")
+    provider = engine.config.load().active_provider
+    seen = {name: digest(get(name)) for name in (
+        invocation, "infra/" + child + "/" + provider, "provider-result/" + child,
+        "provider-cleanup/" + receipt["attempt"])}
+    return normalize_observations(completed[3], source.request), seen
+
+
 def retry_legacy_dispositions(source, key, current, binding, validations):
     """Reopen a settled legacy stop once, with the exact disposition rejection as feedback."""
     request = source.request
@@ -420,7 +460,6 @@ def retry_legacy_dispositions(source, key, current, binding, validations):
             or set(current["items"]) != {row["id"] for row in basis["criteria"]}):
         return None
     engine, store, rid = source.engine, source.engine.store, source.run
-    provider = engine.config.load().active_provider
     source_hash = tree_hash(source.work)
     replay = initial_state(engine, request, binding, validations)
     with store.connect() as db:
@@ -431,23 +470,10 @@ def retry_legacy_dispositions(source, key, current, binding, validations):
 
         while replay["round"] < current["round"] and not replay.get("stopped") and not replay.get("result"):
             wire = _request(source, replay)
-            child = _child(key, replay)
-            invocation = "invocation/" + child
-            saved = get(invocation)
-            if not saved:
+            retained = _retained_round(source, _child(key, replay), wire, current["selection"], source_hash, db, get)
+            if retained is None:
                 return None
-            completed = engine._retained_ordinary_completion(
-                "review", wire, PrototypePart, source.work, rid, child, source.access, source_hash,
-                saved, require_retired_cleanup=True, db=db)
-            receipt = saved.get("provider_receipt") or {}
-            transport = receipt.get("ordinary_transport", {})
-            if (completed is None or completed[4] or transport.get("selection") != current["selection"]
-                    or transport.get("logical_attempt") != digest([child, source.access.input_seal])):
-                raise StateConflict("原型补审失去可核验的历史回执。")
-            seen = {name: digest(get(name)) for name in (
-                invocation, "infra/" + child + "/" + provider, "provider-result/" + child,
-                "provider-cleanup/" + receipt["attempt"])}
-            part = normalize_observations(completed[3], request)
+            part, seen = retained
             replay = evaluate(request, replay, wire, part, seen)
         if replay != current:
             return None
@@ -467,6 +493,159 @@ def retry_legacy_dispositions(source, key, current, binding, validations):
     updated = {**current, "disposition_feedback": feedback, "disposition_retry_round": current["round"]}
     del updated["stopped"]
     return updated, dict.fromkeys(unused, digest(None))
+
+
+def _scheduled_review(request, current, bodies, missing):
+    """Fill only scheduled rows. Preserve the independent judgments and their verdict."""
+    basis = request["prototype_review_basis"]
+    ids = [row["id"] for row in basis["criteria"]]
+    deferred = scheduled_deferrals(basis)
+    items = dict(current["items"])
+    findings = [f for cid in ids if cid in items for f in items[cid]["findings"]]
+    accounted = {digest(f) for f in findings} | current.get("dispositions", {}).keys()
+    if not bodies:
+        return None
+    last = bodies[-1]
+    for body in bodies:
+        if (body["basis_hash"], body["candidate_hash"]) != (basis["hash"], basis["candidate_hash"]):
+            return None
+        reported = [r["criterion_id"] for r in body["coverage"]]
+        unknown = set(reported) - set(ids)
+        if len(reported) != len(set(reported)) or len(unknown) > len(deferred.keys() - set(reported)):
+            return None
+        blockers = {f["criterion_id"] for f in body["findings"] if f["kind"] != "advisory"}
+        if last["approved"] and not body["approved"]:
+            # A later approval must account for every prior rejection with a verified disposition.
+            if not blockers or any(digest(f) not in current.get("dispositions", {}) for f in body["findings"]
+                                   if f["kind"] != "advisory"):
+                return None
+        for r in body["coverage"]:
+            if r["status"] in {"unverified", "violated"} and r["criterion_id"] not in blockers:
+                return None
+            if r["criterion_id"] in unknown | missing and (
+                    r["status"] != "later_stage" or r["evidence_refs"] != ["requirements"]):
+                return None
+        if any(f["criterion_id"] not in ids or digest(f) not in accounted for f in body["findings"]):
+            return None
+        for row in body.get("visual_assessment") or []:
+            if not set(row["criterion_ids"]) <= set(ids):
+                return None
+            if row["judgment"] in {"requirement_defect", "not_observable"}:
+                kept = current["visuals"][row["dimension"]]
+                if (kept["judgment"], kept["criterion_ids"]) != (row["judgment"], row["criterion_ids"]):
+                    return None
+    for cid in missing:
+        items[cid] = {"coverage": deferred_coverage(cid, deferred[cid]), "findings": []}
+    full = {"basis_hash": basis["hash"], "candidate_hash": basis["candidate_hash"],
+            "approved": last["approved"], "summary": last["summary"], "findings": findings,
+            "coverage": [items[cid]["coverage"] for cid in ids],
+            "visual_assessment": [current["visuals"][dim] for dim in DIMENSIONS]}
+    try:
+        review = validate_review(full, basis, request["prototype_requirement_source"])
+    except InvalidPrototypeReview:
+        return None
+    return items, review
+
+
+def _scheduled_receipts(source, key, current, provider, work_hash, db, get, parent_guards):
+    engine, rid = source.engine, source.run
+    child = _child(key, current)
+    guards = {"invocation/" + child: get("invocation/" + child),
+              "provider-result/" + child: get("provider-result/" + child)}
+    if any(v is not None for v in guards.values()):
+        return None  # The normal intake must consume an already committed contribution.
+    prefix = "infra/" + child + "/"
+    registered = set(engine.store.checkpoint_keys_db(db, rid, prefix=prefix))
+    if registered - {prefix + provider}:
+        raise StateConflict("原型补审存在其他调用记录。")
+    for name in engine.config.load().providers:
+        claim_key = "infra/" + child + "/" + name
+        guards[claim_key] = get(claim_key)
+    if not registered and db.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND kind='agent.started' AND json_extract(data,'$.operation')=? LIMIT 1",
+            (rid, child)).fetchone():
+        raise StateConflict("原型补审派发记录缺失。")
+    if guards["infra/" + child + "/" + provider] is not None:
+        # Account for the settled attempt without consuming its rejected output or retrying it.
+        with completion_dispatch.receipt_boundary(engine.store, rid, child, provider):
+            _, attempt = ordinary._rejected_transport(
+                replace(source, operation=child, request=_request(source, current), schema=PrototypePart),
+                engine.agent, db, get, guards, digest([child, source.access.input_seal]), work_hash,
+                rejection_phases=("terminal_validation", "structured_response", "response_schema_validation"))
+            fact = engine.artifacts.json(guards["provider-failure/" + attempt])
+            if fact.get("decoder_error_present") is not False or fact.get("tool_errors_truncated"):
+                raise StateConflict("原型补审失败记录不完整。")
+    observations = {**current["observations"], **{name: digest(v) for name, v in guards.items()}}
+    attempts = {name.split("/", 1)[1] for name in parent_guards.keys() | observations.keys()
+                if name.startswith(("provider-cleanup/", "provider-failure/"))}
+    for attempt in attempts:
+        if db.execute(
+                "SELECT 1 FROM events WHERE run_id=? AND kind='review.materials_invalid' "
+                "AND json_extract(data,'$.attempt')=? LIMIT 1", (rid, attempt)).fetchone():
+            raise StateConflict("原型审查材料的完整性校验未通过。")
+
+    return observations
+
+
+def complete_scheduled(source, key, current, binding, validations, parent_guards):
+    request = source.request
+    basis = request["prototype_review_basis"]
+    missing = {r["id"] for r in basis["criteria"]} - current["items"].keys()
+    if (current.get("result") or not missing or not missing <= scheduled_deferrals(basis).keys()
+            or missing.intersection(current["errors"]) or set(current.get("visuals", {})) != set(DIMENSIONS)
+            or current["disputed"].keys() != current.get("dispositions", {}).keys()):
+        return None
+    engine, rid = source.engine, source.run
+    bodies = rejected_responses(engine, request, validations)
+    if not bodies or len(bodies) != len(validations):
+        return None
+    replay = _initial_state(request, binding, bodies)
+    if "disposition_feedback" in current:
+        replay["disposition_feedback"] = {}
+    provider = engine.config.load().active_provider
+    work_hash = tree_hash(source.work)
+    with engine.store.connect() as db:
+        db.execute("BEGIN")
+
+        def get(name):
+            return engine.store.checkpoint_get_db(db, rid, name)
+
+        while replay["round"] < current["round"] and not replay.get("result") and not replay.get("stopped"):
+            child = _child(key, replay)
+            wire = _request(source, replay)
+            retained = _retained_round(source, child, wire, binding["selection"], work_hash, db, get)
+            if retained is None:
+                # Only already consumed, verified schema failures can occur within the history.
+                seen = completion_dispatch.rejected(engine.store, engine.artifacts, db, get, run=rid,
+                    stage="review", operation=child, provider=provider, selection=binding["selection"],
+                    attempt=digest([child, source.access.input_seal]), identity=invocation_identity(
+                        "review", wire, PrototypePart, source.work, engine.config.load(), work_hash,
+                        digest(["ordinary-shared-transport-v1", provider, binding["selection"]])), role="read_only")
+                part = None
+                seen = {name: digest(v) for name, v in seen.items()}
+            else:
+                part, seen = retained
+                pending = wire["prototype_review_completion"]
+                if (any(r.criterion_id not in pending["pending_criterion_ids"] for r in [*part.coverage, *part.findings])
+                        or not {f.criterion_id for f in part.findings} <= {r.criterion_id for r in part.coverage}
+                        or any(r.dimension not in pending.get("pending_dimensions", DIMENSIONS) for r in part.visual_assessment)):
+                    return None
+                bodies.append(part.model_dump())
+            replay = evaluate(request, replay, wire, part, seen)
+        if replay != current:
+            return None
+        candidate = _scheduled_review(request, current, bodies, missing)
+        if candidate is None:
+            return None
+
+        observations = _scheduled_receipts(source, key, current, provider, work_hash, db, get, parent_guards)
+        if observations is None:
+            return None
+
+    items, review = candidate
+    progress = completion.advance_progress(current, items)
+    return {**current, **progress, "items": items, "observations": observations, "stopped": None,
+            "scheduled_deferrals": sorted(missing), "result": review.model_dump()}
 
 
 async def resume(engine, rid, operation, request, schema, work, access, rejection_key, rejection):
@@ -508,6 +687,10 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
             raise StateConflict("Prototype completion lost its frozen evidence or automation setting")
         if not current.get("result") and not engine.config.load().automation.enabled:
             raise completion.ReviewCompletionStopped("原型补审进度已保存，当前已关闭自动补审。")
+        if completed := complete_scheduled(source, key, current, binding, validations, parent_guards):
+            completed["result"] = engine.artifacts.put(completed["result"], "completed_prototype_review")
+            checkpoint(current, completed)
+            return completed
         if repaired := replay_first_round(source, key, current, binding, validations):
             repaired["result"] = engine.artifacts.put(repaired["result"], "completed_prototype_review")
             checkpoint(current, repaired)

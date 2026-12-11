@@ -508,8 +508,18 @@ else:
         result = prototype_verdict(context, approved=False, findings=[retained]).model_dump(mode="json")
     if case == "prototype-bad-basis":
         result["basis_hash"] = "0" * 64
+    if case.startswith("prototype-scheduled") and not context.get("prototype_review_completion"):
+        for row in result["coverage"]:
+            if row["status"] == "later_stage":
+                row["criterion_id"] += "-typo"
+        if case.endswith("-partial"):
+            result["coverage"].pop(0)
     if supplemental := context.get("prototype_review_completion"):
+        if case.startswith("prototype-scheduled") and not case.endswith("-partial"):
+            sys.argv[4] = "fixture-refusal" if case.endswith("-refusal") else "fixture-reconnect"
         rows = [row for row in result["coverage"] if row["criterion_id"] in supplemental["pending_criterion_ids"]]
+        if case == "prototype-scheduled-partial":
+            rows = [row for row in rows if row["status"] != "later_stage"]
         if case.endswith("-stalled"):
             rows = []
         if case in {"prototype-correction-reconnect", "prototype-correction-refusal"}:
@@ -2471,13 +2481,22 @@ async def test_prototype_disposition_feedback_and_resume_preserve_rejection(prod
     assert len(browser) == 1
 
 
-async def test_prototype_answer_positions_fill_later_clauses_and_supplement_only_the_missing_answer(product, monkeypatch):
+@pytest.mark.parametrize("case", ["prototype-slots-missing", "prototype-scheduled", "prototype-scheduled-resume",
+                                  "prototype-scheduled-refusal", "prototype-scheduled-partial"])
+async def test_prototype_answer_positions_fill_later_clauses_and_supplement_only_the_missing_answer(product, monkeypatch, case):
     from browser_fixtures import prototype_rows
 
     from auto_agents_2.acceptance_clauses import AcceptanceClause, criteria
     from auto_agents_2.models import IntakeResult, Requirement
+    from auto_agents_2 import prototype_review_completion
+    from auto_agents_2.review_completion import ReviewCompletionStopped
 
     engine, source, alias, kind, _ = product
+    failed_child = case.endswith(("-refusal", "-resume"))
+    if failed_child and kind != "codex":
+        pytest.skip("The failed native event fixture uses the Codex protocol")
+    if case.startswith("prototype-scheduled"):
+        monkeypatch.setattr("auto_agents_2.prototype_review_slots.present", lambda *_: None)
     store, run = engine.store, source.run
     work = engine.workspaces.allocate(run, "integration", source.base)
     specification = IntakeResult(summary="UI", document="Show the fixture.", frontend=True,
@@ -2487,7 +2506,7 @@ async def test_prototype_answer_positions_fill_later_clauses_and_supplement_only
         source_ref="specification", quote="Check actual request", owner="verify", due="verify", evidence="execution").model_dump()]}
     deferred, = criteria(accepted, "prototype", prototype=True)
     store.checkpoints(run, {"baseline": source.base, "clarify": accepted})
-    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="prototype-slots-missing")
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case=case)
     browser_calls, approvals = [], []
 
     async def inspect_browser(directory, output, actions):
@@ -2504,15 +2523,70 @@ async def test_prototype_answer_positions_fill_later_clauses_and_supplement_only
     monkeypatch.setattr(engine, "_ensure_browser", ensure_browser)
     monkeypatch.setattr("auto_agents_2.engine.inspect_prototype", inspect_browser)
     monkeypatch.setattr(engine, "question_handler", approve)
-    with launch.controller_lock(store.root):
+    async def prepare():
         await engine._prepare_prototype(run, work, specification, accepted, {}, "Show the fixture.",
                                         frozen_design_candidates=[])
+    with launch.controller_lock(store.root):
+        if failed_child:
+            with monkeypatch.context() as old:
+                old.setattr(prototype_review_completion, "complete_scheduled", lambda *_: None)
+                with pytest.raises(ReviewCompletionStopped):
+                    await prepare()
+            with store.connect() as db:
+                key, = store.checkpoint_keys_db(db, run, prefix="prototype-review-completion/")
+            before = store.get(run, key)
+            child = key + "/round/1"
+            claim_key = "infra/" + child + "/" + alias
+            claim = store.get(run, claim_key)
+            assert claim["pending"] and before["round"] == 1 and not approvals
+            if case.endswith("-refusal"):
+                with pytest.raises(ReviewCompletionStopped, match="拒绝"):
+                    await prepare()
+                assert store.get(run, key) == before and store.get(run, claim_key) == claim
+                assert len(browser_calls) == 1 and not approvals
+                return
+            cleanup_key = "provider-cleanup/" + claim["attempt"]
+            cleanup = store.get(run, cleanup_key)
+            store.checkpoint(run, cleanup_key, {**cleanup, "input_identity": "different-input"})
+            with pytest.raises(ReviewCompletionStopped):
+                await prepare()
+            assert store.get(run, key) == before and not approvals
+            store.checkpoint(run, cleanup_key, cleanup)
+
+            import asyncio
+            save = store.checkpoints
+
+            def interrupt_after_completion(rid, updates, **kwargs):
+                saved = save(rid, updates, **kwargs)
+                if updates.get(key, {}).get("result"):
+                    raise asyncio.CancelledError("local completion persisted")
+                return saved
+
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(store, "checkpoints", interrupt_after_completion)
+                with pytest.raises(asyncio.CancelledError, match="local completion persisted"):
+                    await prepare()
+            assert not approvals and store.get(run, key)["result"]
+        await prepare()
     with store.connect() as db:
         key, = store.checkpoint_keys_db(db, run, prefix="prototype-review-completion/")
     state = store.get(run, key)
     review = engine.artifacts.json(state["result"])
     coverage = {row["criterion_id"]: row for row in review["coverage"]}
-    assert review["approved"] and state["round"] == 2
+    assert review["approved"]
+    if case == "prototype-slots-missing":
+        assert state["round"] == 2
+    else:
+        assert state["scheduled_deferrals"] == [deferred["id"]]
+        assert state["round"] == (2 if case.endswith("-partial") else 1)
+        assert store.get(run, "provider-result/" + key + "/round/" + str(state["round"])) is None
+        if failed_child:
+            assert store.get(run, claim_key) == claim
+            assert "provider-failure/" + claim["attempt"] in state["observations"]
+        elif case.endswith("-partial"):
+            assert store.get(run, "provider-result/" + key + "/round/1")
+        else:
+            assert store.get(run, "infra/" + key + "/round/1/" + alias) is None
     assert coverage[deferred["id"]]["status"] == "later_stage"
     assert coverage[deferred["id"]]["evidence_refs"] == ["requirements"]
     assert len(browser_calls) == 1 and approvals == ["prototype-approval"]

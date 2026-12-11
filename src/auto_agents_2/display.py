@@ -204,6 +204,8 @@ class ProgressDisplay:
             if data.get("replayed_round"):
                 action = "复核旧回复后新增"
             progress = f"{action} {data['added']} 项"
+            if data.get("scheduled_deferrals"):
+                progress = f"按验收计划补齐 {data['scheduled_deferrals']} 项后续核验记录"
             if data.get("resuming_dispositions"):
                 progress = "恢复待处置意见的核验"
             pending = f"，待处置旧意见 {data['pending_findings']} 条" if data["stage"] == "prototype" and data.get("pending_findings") else ""

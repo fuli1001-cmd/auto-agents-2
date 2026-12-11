@@ -14,15 +14,21 @@ def present(context, payload):
             RESPONSE_IDENTITY, "the controller binds them to the completed response. ")
 
 
+def scheduled_deferrals(basis):
+    return {row["id"]: row["clause"]["due"] for row in basis["criteria"] if row.get("later") and row.get("clause")}
+
+
+def deferred_coverage(cid, due):
+    return {"criterion_id": cid, "status": "later_stage", "evidence_refs": ["requirements"],
+            "rationale": f"The accepted schedule assigns this entire clause to {due}."}
+
+
 def contract(context):
     """Derive slots from the full, controller-owned basis, before any projection."""
     basis = context["prototype_review_basis"]
     supplement = context.get("prototype_review_completion")
     pending = set(supplement["pending_criterion_ids"]) if supplement is not None else None
-    clauses = {
-        row["id"]: row["clause"]["due"]
-        for row in basis["criteria"] if row.get("later") and row.get("clause")
-    }
+    clauses = scheduled_deferrals(basis)
     criteria = {
         f"c{index}": row["id"] for index, row in enumerate(basis["criteria"], 1)
         if row["id"] not in clauses
@@ -127,11 +133,7 @@ def complete_missing(value, slots):
 def canonical_response(value, slots, basis):
     """Convert validated answers back into the existing coverage and finding records."""
     criteria = slots["criteria"]
-    coverage = [
-        {"criterion_id": cid, "status": "later_stage", "evidence_refs": ["requirements"],
-         "rationale": f"The accepted schedule assigns this entire clause to {due}."}
-        for cid, due in slots["deferred"].items()
-    ]
+    coverage = [deferred_coverage(cid, due) for cid, due in slots["deferred"].items()]
     findings = []
     for slot in slots["answers"]:
         if (answer := value["answers"][slot]) is None:
