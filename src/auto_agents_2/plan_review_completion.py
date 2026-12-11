@@ -383,6 +383,11 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
         return state
 
     async def step(state):
+        from .completion_dispatch import receipt_boundary
+        with receipt_boundary(store, rid, _child(key, state), engine.config.load().active_provider):
+            return await review_round(state)
+
+    async def review_round(state):
         if (legacy or state["round"] > 1) and not engine.config.load().automation.enabled:
             raise PlanReviewStopped(key, "规划审查进度已保留，当前配置未启用自动补审。")
         child = _child(key, state)

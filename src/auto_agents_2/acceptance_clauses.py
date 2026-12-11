@@ -40,8 +40,7 @@ INSTRUCTIONS = (
     "external result came from a real call. No suitable witness means unverified. Check source timing independently. A later obligation remains mandatory at its owner and final verification."
 )
 
-REPAIR_INSTRUCTIONS = (
-    "When repair_account is required copy workspace_authoring.repair_basis to basis_hash. "
+REPAIR_SEMANTICS = (
     "For a correction, use the failed observation and prior attempts to locate the shared cause. Identify the "
     "trigger, implicated rule/component, affected and unaffected paths and the smallest warranted change. "
     "Include the original case, a representative sibling and a confusable counterexample where applicable. "
@@ -50,6 +49,15 @@ REPAIR_INSTRUCTIONS = (
     "its actual observation and cite it. Record missing evidence and partial repairs explicitly. "
     "If the same mechanism survives a completed repair, reassess timing, evidence or method before retrying."
 )
+REPAIR_INSTRUCTIONS = "When repair_account is required copy workspace_authoring.repair_basis to basis_hash. " + REPAIR_SEMANTICS
+
+
+def timing_instructions(controlled):
+    if not controlled:
+        return INSTRUCTIONS
+    return INSTRUCTIONS.replace(
+        "On satisfaction cite one applicable supplied [observation:<witness>] in reason when witnesses are listed.",
+        "Select the short witness key for the actual result supporting satisfaction when witnesses are listed.")
 
 def validate_schedule(rows, requirements, sources):
     expected = {(r["id"], i) for r in requirements for i in range(len(r["acceptance"]))}

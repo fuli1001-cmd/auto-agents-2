@@ -89,6 +89,7 @@ class PromptCompiler:
             "generic": "Use clear, direct decisions backed by the provided evidence.",
         }.get(family, "Follow the task contract precisely.")
         documents = request_documents(context)
+        controlled = "controller_answer_positions" in context
         joined_plan = bool(context.get("plan_review_completion"))
         if joined_plan:
             basis = documents["controller_review_basis"]
@@ -109,22 +110,23 @@ class PromptCompiler:
             return f'{rules}\n{style}\n<context>\n{data}\n</context>\n<task stage="{stage}">\n{task}\n</task>', family
 
         if stage == "coverage_review" and context.get("scope_allocation") in {"propose", "check"}:
-            from .acceptance_clauses import INSTRUCTIONS
+            from .acceptance_clauses import timing_instructions
             correction = ""
             if context.get("response_correction"):
                 correction = ("\nThe earlier reply was rejected before acceptance. Return only the JSON object "
                     "defined by the supplied schema, with all fields included. Use exact enum tokens. "
                     "For proposal rows use a short stable key of at most 80 characters, a zero-based integer "
                     "acceptance_index, an exact source_ref from sources and a nonempty literal quotation. "
-                    "For the independent assessment copy proposal_hash exactly and use JSON booleans. "
+                    + ("For the independent assessment mark the reviewed requirement positions. " if controlled else
+                       "For the independent assessment copy proposal_hash exactly and use JSON booleans. ") +
                     "Do not include Markdown or extra fields.")
-            return render(INSTRUCTIONS +
+            return render(timing_instructions(controlled) +
                     "\nAllocate acceptance scope or independently verify the supplied allocation according to the schema. "
                     "Inspect original sources and every acceptance item. A classification is not evidence of implementation."
                     + correction)
         if stage == "recovery_diagnosis" and context.get("comparison_hash") and context.get("previous"):
-            from .acceptance_clauses import REPAIR_INSTRUCTIONS
-            return render(REPAIR_INSTRUCTIONS +
+            from .acceptance_clauses import REPAIR_INSTRUCTIONS, REPAIR_SEMANTICS
+            return render((REPAIR_SEMANTICS if controlled else REPAIR_INSTRUCTIONS) +
                     ("\nUse the saved diagnosis if supplied. Cite exact previous_fact/current_fact excerpts from the "
                      "matched observations (for a controller failure with inputs, cite the exact input reference). "
                      "Identify the old and new strategies and choose exact method_targets keys. A new strategy "
@@ -179,8 +181,8 @@ class PromptCompiler:
         if (scoped_author or "repair_assessment" in context or "controller_acceptance_schedule" in context or any(
                 isinstance(value, dict) and "acceptance_schedule" in value for value in
                 (context.get("controller_authority_scope"), context.get("specification"), context.get("assessment")))):
-            from .acceptance_clauses import INSTRUCTIONS, REPAIR_INSTRUCTIONS
-            task += "\n" + INSTRUCTIONS + "\n" + REPAIR_INSTRUCTIONS
+            from .acceptance_clauses import REPAIR_INSTRUCTIONS, REPAIR_SEMANTICS, timing_instructions
+            task += "\n" + timing_instructions(controlled) + "\n" + (REPAIR_SEMANTICS if controlled else REPAIR_INSTRUCTIONS)
         if stage == "material_probe" and not context.get("screenshot"):
             task = ('Read only the complete text files explicitly listed in context_files through your native tools. '
                     'Return the exact text token as text_token. No screenshot is supplied; '
@@ -369,7 +371,7 @@ class PromptCompiler:
             task += REVIEW_RESPONSIBILITY
         if context.get("controller_review_basis"):
             from .review_authority import instructions as authority_instructions
-            task += authority_instructions(joined_plan=joined_plan)
+            task += authority_instructions(joined_plan=joined_plan, controlled_fields=controlled)
         if joined_plan:
             task += (
                 "\nUse plan_review_completion.pending_criterion_ids to choose which criteria to return. "

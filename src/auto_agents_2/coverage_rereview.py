@@ -179,12 +179,14 @@ def _history(review, db, get, selection, *, replay):
     parent_logical = digest([operation, review.access.input_seal])
     retry_logical = digest([retry, review.access.input_seal, first["id"]])
     attempts, identities, presentations, materials = [], [], [], []
-    wire = strict_schema(review.schema)
-    schema_file_hash = digest(json.dumps(wire, ensure_ascii=True, indent=2) + "\n")
     for current, logical in ((source, parent_logical), (corrected, retry_logical)):
         identity, attempt = ordinary._rejected_transport(current, engine, db, get, rows, logical, work_hash,
                             selection=selection["fingerprint"], allow_alias=replay and current is source)
         presentation, frozen = _presentation(review, get, current.operation, identity)
+        from .response_fields import delivered_schema
+        view = engine.artifacts.json(frozen["artifact"])
+        wire = delivered_schema(review.schema, current.request, view)
+        schema_file_hash = digest(json.dumps(wire, ensure_ascii=True, indent=2) + "\n")
         rows[presentation] = frozen
         material_key = "materials/" + current.operation
         material = rows[material_key] = get(material_key)

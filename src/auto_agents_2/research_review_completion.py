@@ -279,7 +279,12 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
         return state
 
     async def step(state):
+        from .completion_dispatch import receipt_boundary
         child = operation + "/coverage-completion/" + str(state["round"])
+        with receipt_boundary(store, run, child, engine.config.load().active_provider):
+            return await review_round(state, child)
+
+    async def review_round(state, child):
         provider = engine.config.load().active_provider
         pending = [cid for cid in all_ids if cid not in state["items"]]
         context = _request(source, state, pending)

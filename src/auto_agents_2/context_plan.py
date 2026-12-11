@@ -98,10 +98,12 @@ class PreparedContext:
     selections: list[dict] = field(default_factory=list)
     reference_map: dict[str, str] = field(default_factory=dict)
     version: str = CONTEXT_VERSION
+    response_fields_version: int = 0
 
     def record(self):
         return {"version": self.version, "purpose": self.purpose, "payload": self.payload,
-                "selections": self.selections, "reference_map": self.reference_map}
+                "selections": self.selections, "reference_map": self.reference_map,
+                **({"response_fields_version": self.response_fields_version} if self.response_fields_version else {})}
 
 
 class ContextPlanner:

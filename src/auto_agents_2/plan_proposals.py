@@ -407,11 +407,14 @@ def instructions(context):
     schema = context[PROTOCOL_KEY]["author_schema"] if metadata else "EvidencePlanPatch"
     document = ("Edit the full resulting plan at docs/aa2/plan.md in the supplied candidate; return no file body."
                 if metadata else "Keep all other normal PlanPatch fields, including complete changed TaskSpecs and the full resulting document.")
-    return ("\nSource-bound plan evidence proposal: return " + schema + " with proposal_version=1, "
-        "base_plan_hash=plan_proposal_base.plan_hash and evidence_update.base_contract_hash="
-        "plan_proposal_base.evidence_hash. Choose mode=preserve when no evidence obligation changes: "
+    base_rule = (" with the controller binding its frozen base. " if "controller_answer_positions" in context else
+                 " with proposal_version=1, base_plan_hash=plan_proposal_base.plan_hash and evidence_update.base_contract_hash="
+                 "plan_proposal_base.evidence_hash. ")
+    preimage = ("select the supplied obligation to replace or remove. " if "controller_answer_positions" in context else
+                "use the supplied row hashes for exact preimages. ")
+    return ("\nSource-bound plan evidence proposal: return " + schema + base_rule + "Choose mode=preserve when no evidence obligation changes: "
         "do not repeat any old obligations and do not emit evidence_contract. Choose mode=amend "
-        "only for explicit add/replace/remove operations; use the supplied row hashes for exact preimages. "
+        "only for explicit add/replace/remove operations; " + preimage +
         "New/changed rows still require complete declarations and existing formal correction rules. "
         "The controller materializes the complete patch for independent review; preserve is not approval. "
         + document + "\n")

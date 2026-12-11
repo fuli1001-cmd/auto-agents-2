@@ -22,9 +22,14 @@ def projection(schema, names):
                         **{name: (schema.model_fields[name].annotation, schema.model_fields[name]) for name in names})
 
 
-def verified_fields(raw, wire, names, presentation):
+def verified_fields(raw, wire, names, presentation, *, schema=None, context=None):
     if not isinstance(raw, dict):
         return {}
+    if schema is not None:
+        from .response_fields import frozen_fields
+        fields = frozen_fields(schema, context, presentation.get("response_fields_version", 0))
+        if fields is not None and fields.active:
+            raw = fields.metadata_fields(raw)
     verified = {}
     for name in names:
         validator = Draft202012Validator({"$defs": wire.get("$defs", {}), **wire["properties"][name]})
@@ -140,7 +145,7 @@ async def resume(engine, spec, context, schema, ref, invalid, rejection_key, rej
     state = store.get(rid, key)
     if state is None:
         raw = engine.artifacts.json(invalid["response"])
-        items = verified_fields(raw, wire, names, view) if view else {}
+        items = verified_fields(raw, wire, names, view, schema=schema, context=prepared) if view else {}
         if len(items) == len(names):
             # A cross-field validator may require a coordinated correction.
             items = {}
@@ -166,7 +171,8 @@ async def resume(engine, spec, context, schema, ref, invalid, rejection_key, rej
             cleanup = store.get(rid, "provider-cleanup/" + claim["attempt"])
             child_view, observed = presentation(engine, rid, child, cleanup["input_identity"])
             observations.update(observed)
-            new = verified_fields(engine.artifacts.json(rejected["response"]), wire, pending, child_view) if child_view else {}
+            new = verified_fields(engine.artifacts.json(rejected["response"]), wire, pending, child_view,
+                                  schema=projection(schema, pending), context=request) if child_view else {}
         else:
             new = part.model_dump()
         items = {**state["items"], **new}

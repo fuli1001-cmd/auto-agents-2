@@ -14,6 +14,11 @@ verification, environment management and resource collection separate.
 - Models and reasoning settings belong to user profiles. Never select newer models
   automatically or silently weaken execution permissions.
 - A provider response is a proposal. Only verified evidence may advance a gate.
+- The controller owns facts and decisions uniquely determined by verified input
+  and an established rule. Bind identities, versions, scheduled stages, command
+  bodies and aggregate status to the frozen request. Ask models for judgments,
+  evidence selections and reasons. Preserve missing answers, explicit concerns
+  and unknown outcomes through validation, retries and recovery.
 - Preserve unfinished iterations, user changes, protected tests and recovery artifacts.
 - Do not include credentials or native provider configuration contents in logs.
 - Store real secrets only in designated secret files (such as `.env` or configured

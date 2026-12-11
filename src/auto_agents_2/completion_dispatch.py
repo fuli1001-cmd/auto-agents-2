@@ -1,9 +1,10 @@
 """A read-only child of one proven, cleanly rejected ordinary provider request."""
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import InvalidStructuredResponse
+from .errors import InvalidStructuredResponse, ProviderError
 from .evidence import invocation_identity
 from .faults import StateConflict
 from .models import strict_schema
@@ -85,7 +86,46 @@ def owner(router, db, get, rows, stage, context, schema, work, run, operation, a
     return current.key, current.attempt, current.authority
 
 
+def reserved_without_result(store, run, operation, provider):
+    return store.get(run, "infra/" + operation + "/" + provider) is not None and not store.get(run, "invocation/" + operation)
+
+
+@contextmanager
+def receipt_boundary(store, run, operation, provider):
+    from .review_completion import ReviewCompletionStopped
+    try:
+        yield
+    except InvalidStructuredResponse:
+        raise
+    except (ProviderError, StateConflict) as exc:
+        if not reserved_without_result(store, run, operation, provider):
+            raise
+        from .artifacts import ArtifactStore
+        from .clarify_anchor_recovery import _native_refusal
+        claim = store.get(run, "infra/" + operation + "/" + provider)
+        attempt = claim.get("attempt") if isinstance(claim, dict) else None
+        pointer = store.get(run, "provider-failure/" + attempt) if isinstance(attempt, str) else None
+        reason = "尚未核实本轮调用的终态和清理回执。"
+        if isinstance(pointer, dict) and pointer.get("kind") == "provider_failure":
+            try:
+                fact = ArtifactStore(store.root, store=store).json(pointer)
+                if (fact["run_id"], fact["operation"], fact["attempt"]) == (run, operation, attempt):
+                    if _native_refusal(fact):
+                        reason = "本轮记录了尚未解决的原生拒绝。"
+                    elif fact["phase"] == "terminal_validation":
+                        reason = "本轮在最终响应校验时被拒收，缺少可接纳的补审结果。"
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass  # An unavailable diagnostic cannot authorize another dispatch.
+        raise ReviewCompletionStopped(
+            reason + "进度已保存。请核对该轮的故障和清理记录，当前回执无法授权重新派发。") from exc
+
+
 async def run_round(current):
+    with receipt_boundary(current.engine.store, current.run, current.operation, current.engine.config.load().active_provider):
+        return await _run_round(current)
+
+
+async def _run_round(current):
     engine, run, stage, child = current.engine, current.run, current.stage, current.operation
     store, access = engine.store, current.access
     provider = engine.config.load().active_provider
@@ -94,7 +134,7 @@ async def run_round(current):
     result = None
     token = _CURRENT.set(current)
     try:
-        if not store.get(run, claim_key) or store.get(run, invocation):
+        if not reserved_without_result(store, run, child, provider):
             try:
                 result = await engine._invoke_once(stage, current.context, current.schema, current.work, run, child,
                                                   fresh=True, workspace_access=access, interactive_retry=False)

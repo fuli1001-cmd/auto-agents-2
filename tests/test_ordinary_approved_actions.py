@@ -28,7 +28,7 @@ def material_reader(engine, receipt):
     sentinel = engine.project.parent / "read-proof"
     verification = """
 import hashlib, json
-wire = sys.stdin.read()
+wire = payload
 if kind != 'codex':
     wire = json.loads(wire)['message']['content']
 approval = json.loads(wire.split('<context>\\n', 1)[1].split('\\n</context>', 1)[0])['prototype_approval']
@@ -51,8 +51,9 @@ pathlib.Path(SENTINEL).write_text(logical)
 """.replace("EXACT", repr(receipt["browser_actions"]["artifact"]["hash"])).replace(
         "LOGICAL", repr(receipt["actions_hash"])).replace("SENTINEL", repr(str(sentinel)))
     script = stub.read_text()
-    assert script.count("sys.stdin.buffer.read()") == 1
-    stub.write_text(script.replace("sys.stdin.buffer.read()", verification))
+    read = "payload = sys.stdin.buffer.read().decode()"
+    assert script.count(read) == 1
+    stub.write_text(script.replace(read, read + "\n" + verification))
     return stub, sentinel
 
 

@@ -395,10 +395,11 @@ def replay_first_round(source, key, current, binding, validations):
             # The failed successor is preserved. Prove it is no longer
             # running and has no committed result or native refusal.
             failed = {}
-            ordinary._rejected_transport(
-                replace(source, operation=second, request=_request(source, current), schema=PrototypePart),
-                engine.agent, db, get, failed, digest([second, access.input_seal]), source_hash,
-                rejection_phases=("terminal_validation",))
+            with completion_dispatch.receipt_boundary(store, rid, second, provider):
+                ordinary._rejected_transport(
+                    replace(source, operation=second, request=_request(source, current), schema=PrototypePart),
+                    engine.agent, db, get, failed, digest([second, access.input_seal]), source_hash,
+                    rejection_phases=("terminal_validation",))
             updated["observations"].update({name: digest(value) for name, value in failed.items()})
         else:
             for name in ("infra/" + second + "/" + provider, "invocation/" + second, "provider-result/" + second):

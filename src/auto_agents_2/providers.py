@@ -770,7 +770,11 @@ class ProviderRouter:
                 prepared = self._prepare_context(stage, context, workspace, run_id, operation, input_identity)
             research_rereview.verify_presentation(self.store, run_id, operation, prepared)
             context = prepared.payload
-            wire_schema = strict_schema(schema)
+            from .response_fields import frozen_fields
+            fields = frozen_fields(schema, semantic_context, prepared.response_fields_version)
+            wire_schema = fields.schema if fields is not None else strict_schema(schema)
+            if fields is not None and not fields.active:
+                fields = None
             slots = None
             if shared.purpose == "prototype_review" and prototype_review_slots.KEY in context:
                 slots = prototype_review_slots.contract(semantic_context)
@@ -778,8 +782,10 @@ class ProviderRouter:
                         slots, semantic_context.get("prototype_review_completion")):
                     raise StateConflict("Frozen prototype answer positions changed")
                 wire_schema = prototype_review_slots.provider_schema(wire_schema, slots)
+                if prepared.response_fields_version:
+                    prototype_review_slots.verdict_schema(wire_schema, semantic_context)
             write_json(schema_file, wire_schema)
-            load_json = prototype_review_slots.load_json if slots is not None else json.loads
+            load_json = prototype_review_slots.load_json if slots is not None or fields is not None else json.loads
             role = _workspace_access.get()
             metadata_correction = bool(role and role[0] == operation and role[1].purpose == "metadata_correction")
             public_git_materials = None
@@ -811,6 +817,8 @@ class ProviderRouter:
             artifact_store = ArtifactStore(self.store.root)
             context, prompt_context = render_attachments(
                 context, artifact_store, raw_responses, original_workspace, workspace)
+            if fields is not None:
+                prompt_context = {**prompt_context, "controller_answer_positions": fields.guide}
             if metadata_correction:
                 prompt = ("Correct only the metadata for this frozen author request and existing sealed files. "
                     "Return ONLY the supplied metadata schema, never file bodies. Do not edit files, run project commands, "
@@ -826,10 +834,16 @@ class ProviderRouter:
                 family = "visual-comparison-v1"
             elif access:
                 from .authoring import author_instructions
-                prompt = author_instructions(stage, access.purpose) + "\n<context>\n" + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>"
+                prompt = author_instructions(stage, access.purpose, controlled_fields=fields is not None) + "\n<context>\n" + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>"
                 family = "workspace-files-v1"
             else:
                 prompt, family = self.compiler.compile(stage, prompt_context, eff["model"], eff["prompt_profile"])
+            if fields is not None or slots is not None and prepared.response_fields_version:
+                prompt += ("\nUse the supplied response schema for this request. The controller fills omitted identity "
+                           "and schedule fields. Answer named positions using controller_answer_positions or "
+                           "prototype_review_slots. Use null for an unanswered position. Select witnesses by short key. "
+                           "Place each finding and its proof inside its answer. In open_concern describe any unresolved "
+                           "overall objection, otherwise return an empty string. All semantic review rules still apply.")
             if scope is not None and scope.role == "correction":
                 prompt += "\n\n" + CORRECTION
             prompt_file = root / "prompt.txt"
@@ -1148,8 +1162,18 @@ class ProviderRouter:
                     value = load_json(response)
                     if slots is not None:
                         value = prototype_review_slots.complete_missing(value, slots)
+                        if (prepared.response_fields_version and isinstance(value, dict)
+                                and isinstance(value.get("visual_assessment"), dict)):
+                            value["visual_assessment"] = (dict.fromkeys(prototype_review_slots.visual_dimensions(semantic_context))
+                                                          | value["visual_assessment"])
+                    if fields is not None:
+                        value = fields.complete_missing(value)
                     validate(value, wire_schema)
+                    if fields is not None:
+                        value = fields.restore(value)
                     if slots is not None:
+                        if prepared.response_fields_version:
+                            value = prototype_review_slots.verdict(value, semantic_context)
                         value = prototype_review_slots.canonical_response(
                             value, slots, semantic_context["prototype_review_basis"])
                     result = schema.model_validate(remap_references(value, prepared.reference_map, materials=prepared.payload))
@@ -1341,18 +1365,30 @@ class ProviderRouter:
                 # A pending call can use the new view of its frozen controller
                 # input. Keep the old presentation, completed results, permits
                 # and counters; rendering is not a new logical invocation.
+                response_version = record.get("response_fields_version", 0)
                 key += "/" + version
                 saved = self.store.get(run_id, key)
                 record = artifacts.json(saved["artifact"]) if saved else None
             if record is None:
-                return self._freeze_context(artifacts, key, stage, context, workspace, run_id, operation, identity)
+                return self._freeze_context(artifacts, key, stage, context, workspace, run_id, operation, identity,
+                                            response_version=response_version)
             if record.get("version") != version:
                 raise ProviderError("Unsupported frozen input presentation; preserve the pending request")
             return PreparedContext(**record)
         return self._freeze_context(artifacts, key, stage, context, workspace, run_id, operation, identity)
 
-    def _freeze_context(self, artifacts, key, stage, context, workspace, run_id, operation, identity):
+    def _freeze_context(self, artifacts, key, stage, context, workspace, run_id, operation, identity, *, response_version=None):
         prepared = ContextPlanner(artifacts, self.config.load().sensitive_paths).prepare(stage, context, workspace, operation, run_id=run_id)
+        from .research_rereview import pinned_presentation
+        from .response_fields import VERSION
+        if response_version is not None:
+            prepared.response_fields_version = response_version
+        elif (not pinned_presentation(self.store, run_id, operation)
+              and (context.keys() & {"controller_review_basis", "prototype_review_basis", "scope_allocation",
+                                     "controller_evidence_capabilities", "controller_research_acquisition",
+                                     "delivery_design_input", "delivery_design_transition", "comparison_hash",
+                                     "recording_review_binding"} or (context.get("workspace_authoring") or {}).get("repair_basis"))):
+            prepared.response_fields_version = VERSION
         if stage == "review" and context.get("review_kind") == "prototype" and context.get("prototype_review_basis"):
             prototype_review_slots.present(context, prepared.payload)
         ref = artifacts.put(prepared.record(), "prepared_context")

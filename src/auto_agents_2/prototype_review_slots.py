@@ -157,3 +157,37 @@ def canonical_response(value, slots, basis):
             if (row := value["dispositions"][slot]) is not None
         ]
     return result
+
+
+def visual_dimensions(context):
+    from .visual_design import DIMENSIONS
+    return context.get("prototype_review_completion", {}).get("pending_dimensions", DIMENSIONS)
+
+
+def verdict_schema(schema, context):
+    del schema["properties"]["approved"]
+    schema["required"].remove("approved")
+    schema["properties"]["open_concern"] = {"type": "string"}
+    schema["required"].append("open_concern")
+    visual = schema["$defs"]["VisualAssessment"]
+    del visual["properties"]["dimension"]
+    visual["required"].remove("dimension")
+    dims = list(visual_dimensions(context))
+    schema["properties"]["visual_assessment"] = {
+        "type": "object", "additionalProperties": False, "required": dims,
+        "properties": {d: {"anyOf": [{"$ref": "#/$defs/VisualAssessment"}, {"type": "null"}]} for d in dims},
+    }
+
+
+def verdict(value, context):
+    supplement = context.get("prototype_review_completion", {})
+    retained = [item["coverage"] for item in supplement.get("retained_items", {}).values()]
+    answers = list(value["answers"].values())
+    concern = value["open_concern"].strip()
+    blockers = any(f["kind"] != "advisory" or f["severity"] in {"major", "blocking"}
+                   for row in answers if row is not None for f in row["findings"])
+    approved = not concern and not blockers and all(row is not None and row["status"] in {"satisfied", "later_stage"}
+                                                    for row in [*retained, *answers])
+    visuals = [{"dimension": dim, **row} for dim, row in value["visual_assessment"].items() if row is not None]
+    return {**value, "approved": approved, "visual_assessment": visuals,
+            "summary": value["summary"] + ("\n" + concern if concern else "")}

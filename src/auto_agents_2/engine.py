@@ -475,7 +475,8 @@ class WorkflowEngine:
                     exc = self._internal_error(rid, exc)
                 try:
                     self.store.update(rid, status="PAUSED", last_error=str(exc)[:2000] if isinstance(exc, InternalWorkflowError)
-                                      else type(exc).__name__)
+                                      else type(exc).__name__,
+                                      **({"pause_reason": str(exc)} if isinstance(exc, ReviewCompletionStopped) else {}))
                 except Exception:
                     pass  # Preserve the original failure when the state store is unavailable.
                 raise exc from None

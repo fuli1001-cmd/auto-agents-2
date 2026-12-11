@@ -26,7 +26,18 @@ _INERT_PROCESS = r"""
 import json, pathlib, sys
 kind, response, output, case, session = sys.argv[1:]
 result = json.loads(response)
-sys.stdin.buffer.read()
+payload = sys.stdin.buffer.read().decode()
+if "context" not in globals() and "<context>\n" in payload:
+    context = json.loads(payload.split("<context>\n", 1)[1].split("\n</context>", 1)[0])
+if "context" not in globals() and kind != "codex" and payload:
+    prompt = json.loads(payload)["message"]["content"]
+    if "<context>\n" in prompt:
+        context = json.loads(prompt.split("<context>\n", 1)[1].split("\n</context>", 1)[0])
+if "controller_answer_positions" in globals().get("context", {}):
+    from response_fields_fixtures import native_answers
+    schema = json.loads(pathlib.Path(provider[provider.index(schema_arg)+1]).read_text())
+    result = native_answers(result, context["controller_answer_positions"], schema)
+    response = json.dumps(result)
 if kind == "codex":
     pathlib.Path(output).write_text(response if case != "bad-native" else '{"summary":"different response"}')
     if case == "fixture-reconnect":
@@ -368,7 +379,9 @@ elif research_lineage and context.get("review_kind") == "research":
                 result["authority"]["coverage"] = [] if case.endswith("-stalled") else selected[:1]
             else:
                 assert len(coverage) > 2
-                del coverage[-2:]
+                current_ids = set(context.get("controller_answer_positions", {}).get("criteria", {}).values())
+                unanswered = [r["criterion_id"] for r in coverage if not current_ids or r["criterion_id"] in current_ids][-2:]
+                result["authority"]["coverage"] = [r for r in coverage if r["criterion_id"] not in unanswered]
     else:
         method = revised_method if correction else bad_method
         assert method in basis["sources"]["candidate"]["text"]
@@ -553,6 +566,9 @@ else:
                 assert len(positions["deferred"]) == 1
                 answers.pop(positions["answers"][0])
         wire = {key: result[key] for key in ("approved", "summary")}
+        if "open_concern" in schema["properties"]:
+            del wire["approved"]
+            wire["open_concern"] = ""
         wire["answers"] = answers
         wire["visual_assessment"] = [
             {**{k: v for k, v in row.items() if k != "criterion_ids"},
@@ -566,6 +582,9 @@ else:
                 "criterion_slot": inverse[row["criterion_id"]] if row["criterion_id"] else ""}
                 for row in result["dispositions"]
             }
+        if "open_concern" in schema["properties"]:
+            wire["visual_assessment"] = {row["dimension"]: {k: v for k, v in row.items() if k != "dimension"}
+                                         for row in wire["visual_assessment"]}
         result = wire
 sys.argv[2] = json.dumps(result)
 """
@@ -585,6 +604,10 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
             or case == "prototype-bad-basis"):
         # These cases reproduce legacy requests and their exact rejected receipts.
         monkeypatch.setattr("auto_agents_2.prototype_review_slots.present", lambda *_: None)
+    if (case.startswith(("coverage-correction", "coverage-rereview-", "research-rereview-", "design-format"))
+            or case == "legacy-stale-binding"):
+        # These scenarios inject errors into the historical format, including wrong echoed hashes.
+        monkeypatch.setattr("auto_agents_2.response_fields.VERSION", 0)
     home = engine.project.parent / "synthetic-linux-home"
     home.mkdir()
     app = home / (".codex" if kind == "codex" else ".gemini")
@@ -613,6 +636,7 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     script = (
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
         f"RESEARCH_RESPONSE = {_RESEARCH_RESPONSE!r}\n"
         f"rereview = {rereview!r}\n"
         "argv = sys.argv[1:]\n"
@@ -1705,7 +1729,8 @@ async def test_readonly_branch_requires_original_review_authority(product, monke
         if not valid_authority:
             response["authority"]["basis_hash"] = "0" * 64
 
-        fixture_runtime(engine, alias, kind, monkeypatch, response=json.dumps(response), case="success")
+        fixture_runtime(engine, alias, kind, monkeypatch, response=json.dumps(response),
+                        case="success" if valid_authority else "legacy-stale-binding")
         built_in = dispatch._verified_adapter
 
         def checked_adapter(ticket, eff, policy, argv):
@@ -1919,7 +1944,8 @@ async def test_plan_review_only_rechecks_unverified_criteria(product, monkeypatc
         saved = store.get(run, key)
         operations = [event["data"]["operation"] for event in store.events(run) if event["kind"] == "agent.started"]
         assert all(operation.startswith("plan-review/completion/") for operation in operations)
-        assert len(operations) == (3 if case.endswith("-stalled") else len(saved["items"]) + 1)
+        # A retained blocker determines the aggregate; no extra verdict-only round.
+        assert len(operations) == (3 if case.endswith("-stalled") else len(saved["items"]))
         assert engine.authoring.candidates.record(ref) == candidate_state and store.get(run, "plan") is None
 
 
@@ -2325,7 +2351,8 @@ async def test_managed_prototype_coverage_correction_preserves_the_candidate(pro
         elif legacy_error:
             with monkeypatch.context() as old:
                 old.setattr(prototype_review_completion, "normalize_observations", lambda reply, _: reply)
-                with pytest.raises(ProviderError, match="未核实的错误"):
+                from auto_agents_2.review_completion import ReviewCompletionStopped
+                with pytest.raises(ReviewCompletionStopped, match="回执"):
                     await prepare()
             key = "prototype-review-completion/" + proposal_key.rsplit("/", 1)[-1]
             first = store.get(run, "invocation/" + key + "/round/1")
@@ -2334,7 +2361,7 @@ async def test_managed_prototype_coverage_correction_preserves_the_candidate(pro
             assert failed["pending"] and store.get(run, "provider-cleanup/" + failed["attempt"])["status"] == "cleaned"
             assert store.get(run, key)["no_progress"] == 1
             if case.endswith("-refusal"):
-                with pytest.raises(StateConflict, match="refused or uncertain"):
+                with pytest.raises(ReviewCompletionStopped, match="原生拒绝"):
                     await prepare()
                 assert not human and "review" not in store.get(run, "prototype/pending")
             else:

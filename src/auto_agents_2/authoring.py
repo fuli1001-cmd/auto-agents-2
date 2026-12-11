@@ -644,7 +644,7 @@ def protection_context(ref, context, seal, precheck, *, recording_binding=None):
     return request
 
 
-def author_instructions(stage, purpose=None):
+def author_instructions(stage, purpose=None, *, controlled_fields=False):
     roles = {
         "clarify": "Write the complete requirement document at the exact controller path. Preserve stable requirement IDs, "
                    "acceptance criteria and submitted answers; report coverage and genuine product questions in metadata.",
@@ -670,10 +670,10 @@ def author_instructions(stage, purpose=None):
         roles["prototype"] = "Follow the scoped visual study instruction and return the supplied metadata schema."
     if stage not in roles:
         raise StateConflict("Unknown direct author stage")
-    from .acceptance_clauses import INSTRUCTIONS, REPAIR_INSTRUCTIONS
-    roles[stage] += "\n" + REPAIR_INSTRUCTIONS
+    from .acceptance_clauses import REPAIR_INSTRUCTIONS, REPAIR_SEMANTICS, timing_instructions
+    roles[stage] += "\n" + (REPAIR_SEMANTICS if controlled_fields else REPAIR_INSTRUCTIONS)
     if stage == "clarify":
-        roles[stage] += "\n" + INSTRUCTIONS
+        roles[stage] += "\n" + timing_instructions(controlled_fields)
         from .prompts import ROLES
         from .visual_design import visual_instructions
 

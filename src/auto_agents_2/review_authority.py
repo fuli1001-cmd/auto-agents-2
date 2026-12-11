@@ -653,7 +653,7 @@ def validate_journal_authority(journal, get):
     return assessment
 
 
-def instructions(*, joined_plan=False):
+def instructions(*, joined_plan=False, controlled_fields=False):
     text = """
 Shared review authority: controller_review_basis contains source identities, limited standards and observations.
 Its response_contract describes the exact authority output namespace and field relationships. Follow it for
@@ -698,6 +698,12 @@ When correction is supplied, review the previous contract and proposed replaceme
 old/new clause mappings for every disputed method and preservation of every retained goal; preserve undisputed
 obligations too. A new wording, matching count, or author claim is not proof. An unresolved dispute must still reject.
 """
+    if controlled_fields:
+        return text.replace(
+            "Return authority bound to the exact basis/candidate hashes. Assess every criterion once. Map every finding\n"
+            "by index to a standard, exact source quote, actual observation references, kind and owner.",
+            "Assess the named answer positions in controller_answer_positions. Place findings and their proofs inside "
+            "the corresponding answer. Select the observed evidence and give its source quote, kind and owner.")
     if joined_plan:
         return text.replace(
             "Return authority bound to the exact basis/candidate hashes. Assess every criterion once. Map every finding\n"

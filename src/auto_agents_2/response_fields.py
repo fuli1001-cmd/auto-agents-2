@@ -1,0 +1,445 @@
+"""Project controller-owned response fields from frozen inputs at the provider boundary."""
+from copy import deepcopy
+
+from jsonschema import Draft202012Validator
+
+from .faults import StateConflict
+from .models import strict_schema
+from .util import digest
+
+VERSION = 1
+
+
+def frozen_fields(schema, context, version):
+    if type(version) is not int or version not in (0, 1):
+        raise StateConflict("Unsupported frozen response presentation")
+    return ResponseFields(schema, context) if version else None
+
+
+def delivered_schema(schema, context, presentation):
+    fields = frozen_fields(schema, context, presentation.get("response_fields_version", 0))
+    return fields.schema if fields is not None else strict_schema(schema)
+
+
+def remove(node, *fields):
+    for field in fields:
+        del node["properties"][field]
+        node["required"].remove(field)
+
+
+def put(node, field, schema):
+    node["properties"][field] = schema
+    if field not in node["required"]:
+        node["required"].append(field)
+
+
+def object_schema(properties):
+    return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+
+
+class ResponseFields:
+    """A decoder paired with the exact schema and named positions sent to the provider."""
+
+    def __init__(self, schema, context):
+        self.schema = strict_schema(schema)
+        self.context = context
+        self.transforms = {}
+        self.tables = set()
+        self.guide = {}
+        self.defs = self.schema.get("$defs", {})
+        self._review()
+        self._plan()
+        self._recovery()
+        self._transition()
+        self.active = bool(self.transforms)
+        if self.active and self.defs:
+            needed = set()
+            def visit(item):
+                if isinstance(item, list):
+                    for child in item:
+                        visit(child)
+                elif isinstance(item, dict):
+                    if "$ref" in item:
+                        name = item["$ref"].split("/")[-1]
+                        if name not in needed:
+                            needed.add(name)
+                            visit(self.defs[name])
+                    else:
+                        for child in item.values():
+                            visit(child)
+            visit(self.schema["properties"])
+            for name in self.defs.keys() - needed:
+                del self.defs[name]
+
+    def then(self, node, transform):
+        self.transforms.setdefault(id(node), []).append(transform)
+
+    def fixed(self, node, **values):
+        values = {k: v for k, v in values.items() if k in node.get("properties", {}) and v is not None}
+        if values:
+            remove(node, *values)
+            self.then(node, lambda row: {**row, **values})
+
+    def selections(self, node, field, choices, *, multiple=False):
+        if not choices or field not in node.get("properties", {}):
+            return
+        options = {"type": "string", "enum": list(choices)}
+        original = node["properties"][field]
+        put(node, field, {**original, "items": options} if multiple else {**original, **options})
+        def resolve(row):
+            selected = row[field]
+            row[field] = [choices[k] for k in selected] if multiple else choices[selected]
+            return row
+        self.then(node, resolve)
+
+    def positions(self, parent, field, item, entries, *, prefix, name, identity):
+        # Attach the identity after validating each answer against its wire schema.
+        slots = {f"{prefix}{i}": entry for i, entry in enumerate(entries, 1)}
+        self.guide[name] = slots
+        definition = "Answer_" + name
+        self.schema.setdefault("$defs", self.defs)
+        self.defs[definition] = item
+        nullable = {"anyOf": [{"$ref": "#/$defs/" + definition}, {"type": "null"}]}
+        table = object_schema({slot: nullable for slot in slots})
+        put(parent, field, table)
+        self.tables.add(id(table))
+        self.then(table, lambda rows: [identity(entry, rows[key]) for key, entry in slots.items() if rows[key] is not None])
+
+    def _review(self):
+        ctx = self.context
+        basis = ctx.get("controller_review_basis")
+        if not basis:
+            return
+        nodes = [self.schema, *self.defs.values()]
+        authority = next((n for n in nodes if {"basis_hash", "candidate_hash", "coverage", "choices_complete"}
+                          <= n.get("properties", {}).keys()), None)
+        plan = self.schema.get("title") == "PlanReviewPart"
+        if not authority and not plan:
+            return
+        owner = self.schema if plan else authority
+        supplement = (ctx.get("authority_completion") or ctx.get("research_review_completion")
+                      or ctx.get("plan_review_completion") or {})
+        pending = set(supplement.get("pending_criterion_ids", [r["id"] for r in basis["criteria"]]))
+        rows = [r for r in basis["criteria"] if r["id"] in pending]
+        deferred = [r for r in rows if r.get("clause") and r.get("later")]
+        current = [r for r in rows if not (r.get("clause") and r.get("later"))]
+        self.fixed(owner, basis_hash=basis["hash"], candidate_hash=basis["candidate_hash"])
+        field = "criteria" if plan else "coverage"
+        item = deepcopy(self.defs["PlanCriterion" if plan else "CriterionAssessment"])
+        remove(item, "criterion_id")
+        if not plan:
+            proof = deepcopy(self.defs["FindingAuthority"])
+            remove(proof, "finding_index", "criterion_id")
+            finding = deepcopy(self.defs["Finding"])
+            put(finding, "proof", proof)
+            put(item, "findings", {"type": "array", "items": finding})
+            remove(authority, "findings")
+        witnesses = {f"w{i}": ref for i, ref in enumerate(sorted({
+            w for r in current for w in r.get("witnesses", [])}), 1)}
+        self.guide["execution_witnesses"] = witnesses
+
+        def bind(cid, row):
+            row = dict(row)
+            refs = row.pop("witnesses", [])
+            if any(f"[observation:{ref}]" in row["reason"] and key not in refs for key, ref in witnesses.items()):
+                raise ValueError("An observation marker requires its selected witness")
+            if refs:
+                row["reason"] += " " + " ".join(f"[observation:{witnesses[w]}]" for w in refs)
+            return {**row, "criterion_id": cid}
+
+        self.positions(owner, field, item, [r["id"] for r in current], prefix="c", name="criteria", identity=bind)
+        available = {ref: key for key, ref in witnesses.items()}
+        variants = {}
+        for slot, criterion in zip(self.guide["criteria"], current, strict=True):
+            options = tuple(available[ref] for ref in criterion.get("witnesses", []))
+            if options:
+                if options not in variants:
+                    name = variants[options] = "WitnessAnswer" + str(len(variants) + 1)
+                    variant = {**item, "properties": dict(item["properties"]), "required": list(item["required"])}
+                    put(variant, "witnesses", {"type": "array", "items": {"type": "string", "enum": list(options)}})
+                    self.defs[name] = variant
+                owner["properties"][field]["properties"][slot] = {
+                    "anyOf": [{"$ref": "#/$defs/" + variants[options]}, {"type": "null"}]}
+        observations = {f"e{i}": key for i, key in enumerate(sorted(basis["observations"]), 1)}
+        goals = {f"g{i}": c["id"] for i, c in enumerate(basis["criteria"], 1)}
+        self.guide.update(observations=observations, criterion_references=goals)
+        proof_node = self.defs["PlanFindingEvidence"] if plan else proof
+        self.selections(proof_node, "observation_refs", observations, multiple=True)
+        for name in ("TechnicalChoice", "ObligationSource", "AmendmentAssessment"):
+            if name in self.defs:
+                for reference in ("goal_ids", "preserve_ids"):
+                    self.selections(self.defs[name], reference, goals, multiple=True)
+        def join(row):
+            criteria = row[field]
+            criteria.extend({"criterion_id": r["id"], "status": "later_stage", "reason":
+                             "Deferred by the accepted schedule or task scope.", "findings": []} for r in deferred)
+            order = {r["id"]: i for i, r in enumerate(rows)}
+            criteria.sort(key=lambda r: order[r["criterion_id"]])
+            if plan:
+                return row
+            findings, proofs = [], []
+            for criterion in criteria:
+                for entry in criterion.pop("findings"):
+                    proof = entry.pop("proof")
+                    proofs.append({**proof, "criterion_id": criterion["criterion_id"], "finding_index": len(findings)})
+                    findings.append(entry)
+            return {**row, "findings": proofs, "_finding_bodies": findings}
+
+        self.then(owner, join)
+        retained = [x["coverage"] for x in supplement.get("retained_items", {}).values()]
+        retained += supplement.get("retained_coverage", []) + supplement.get("retained_criteria", [])
+        def verdict(row, criteria, assessment, findings):
+            concern = row.pop("open_concern")
+            row["approved"] = (len(criteria) == len(rows) and not concern.strip()
+                               and assessment["choices_complete"] and assessment["requirements_preserved"]
+                               and not any(f["severity"] in {"major", "blocking"} for f in findings)
+                               and all(c["status"] in {"satisfied", "later_stage"} for c in [*criteria, *retained]))
+            if concern.strip():
+                row["summary"] += "\n" + concern
+        if plan:
+            node = self.defs["PlanVerdict"]
+            remove(node, "approved")
+            put(node, "open_concern", {"type": "string"})
+            def finish_plan(row):
+                if row["verdict"] is not None:
+                    verdict(row["verdict"], row[field], row["verdict"], [f for c in row[field] for f in c["findings"]])
+                return row
+            self.then(owner, finish_plan)
+        else:
+            for node in nodes:
+                if {"approved", "findings", "authority"} <= node.get("properties", {}).keys():
+                    remove(node, "findings", "approved")
+                    put(node, "open_concern", {"type": "string"})
+                    def finish(row):
+                        a = row["authority"]
+                        row["findings"] = a.pop("_finding_bodies")
+                        verdict(row, a["coverage"], a, row["findings"])
+                        return row
+                    self.then(node, finish)
+
+        if "Disposition" in self.defs and "dispositions" in self.schema["properties"]:
+            earlier = supplement.get("prior_findings", {})
+            item = deepcopy(self.defs["Disposition"])
+            remove(item, "finding_hash")
+            self.selections(item, "criterion_id", {"": "", **goals})
+            self.positions(self.schema, "dispositions", item, sorted(earlier), prefix="f", name="prior_findings",
+                           identity=lambda key, row: {**row, "finding_hash": key})
+        contracts = ctx.get("preview_contracts")
+        if contracts and "ActionMapping" in self.defs:
+            from .preview_review_completion import actions
+            pairs = supplement.get("pending_actions", sorted(actions(contracts)))
+            for node in nodes:
+                if "mappings" in node.get("properties", {}):
+                    item = deepcopy(self.defs["ActionMapping"])
+                    remove(item, "previous_index", "source_preview_hash")
+                    self.positions(node, "mappings", item, pairs, prefix="a", name="preview_actions",
+                                   identity=lambda pair, row: {**row, "source_preview_hash": pair[0], "previous_index": pair[1]})
+
+    def _plan(self):
+        ctx = self.context
+        catalog = ctx.get("controller_evidence_capabilities") or {}
+        source = ctx.get("evidence_requirement_source") or {}
+        plan = ctx.get("plan") or {}
+        base = ctx.get("plan_proposal_base") or {}
+        for node in [self.schema, *self.defs.values()]:
+            props = node.get("properties", {})
+            if {"catalog_hash", "source_binding"} <= props.keys():
+                self.fixed(node, catalog_hash=catalog.get("hash"), source_binding=source.get("hash"),
+                           candidate_hash=ctx.get("evidence_candidate_hash") or (digest(plan) if plan else None))
+            self.fixed(node, base_revision=ctx.get("base_revision"), base_plan_hash=base.get("plan_hash"),
+                       base_contract_hash=base.get("evidence_hash"))
+            if "previous_hash" in props and "obligation_id" in props and base:
+                hashes = {r["id"]: digest(r) for r in (plan.get("evidence_contract") or {}).get("obligations", [])}
+                remove(node, "previous_hash")
+                self.then(node, lambda row: {**row, "previous_hash": hashes[row["obligation_id"]]})
+        if "CheckProductionAssessment" in self.defs and plan:
+            from .check_production import _targets
+            from .models import parse_plan
+            expected = _targets(parse_plan(plan))
+            commands = {t["id"]: t.get("checks", []) for t in plan["tasks"]}
+            item = deepcopy(self.defs["CheckProductionBinding"])
+            remove(item, "target", "task_id", "index", "value")
+            put(item, "producers", {"type": "array", "items": {"type": "integer", "minimum": 0},
+                "description": "Choose task check indexes for a task acceptance. For final_checks return an empty list; the controller binds its own command."})
+            def bind(entry, row):
+                target, task, index = entry
+                checks = commands[task] if task else plan["final_checks"]
+                indexes = row["producers"] if task else [index]
+                return {**row, "target": target, "task_id": task, "index": index, "value": expected[tuple(entry)],
+                        "producers": [{"index": i, "command": checks[i]} for i in indexes]}
+            self.positions(self.defs["CheckProductionAssessment"], "bindings", item, [list(key) for key in expected], prefix="b",
+                           name="check_bindings", identity=bind)
+            final_item = deepcopy(item)
+            remove(final_item, "producers")
+            self.defs["FinalCheckAnswer"] = final_item
+            properties = self.defs["CheckProductionAssessment"]["properties"]["bindings"]["properties"]
+            for slot, target in self.guide["check_bindings"].items():
+                if target[0] == "final_checks":
+                    properties[slot] = {"anyOf": [{"$ref": "#/$defs/FinalCheckAnswer"}, {"type": "null"}]}
+        obligation = self.defs.get("EvidenceObligation")
+        root_fields = self.schema.get("properties", {})
+        retained = (ctx.get("workspace_metadata_correction") or {}).get("retained_fields", {})
+        if obligation and catalog and ("evidence_contract" in root_fields or "evidence_update" in root_fields):
+            remove(obligation, "value")
+            capability_fields = ("capability_version", "producer", "production_stage")
+            proposed = object_schema({k: obligation["properties"][k] for k in capability_fields})
+            remove(obligation, *capability_fields)
+            put(obligation, "unregistered_capability", {"anyOf": [proposed, {"type": "null"}],
+                "description": "Null for any capability in the supplied catalog. Describe requested unregistered capabilities explicitly."})
+            capabilities = {r["id"]: r for r in catalog["capabilities"]}
+            def bind_capability(row):
+                declaration = row.pop("unregistered_capability")
+                cap = capabilities.get(row["capability"])
+                if cap is None and declaration is not None:
+                    return {**row, **declaration}
+                if cap is None or declaration is not None:
+                    raise ValueError("Capability declaration differs from its frozen catalog")
+                return {**row, "capability_version": cap["version"], "producer": cap["producer"], "production_stage": cap["stage"]}
+            self.then(obligation, bind_capability)
+            def bind_values(row):
+                proposal = {**retained, **row}
+                original = plan if ctx.get("plan_patch") else {}
+                tasks = {t["id"]: t for t in proposal.get("tasks", original.get("tasks", []))}
+                for task in proposal.get("upsert_tasks", []):
+                    tasks[task["id"]] = task
+                for name in proposal.get("remove_tasks", []):
+                    tasks.pop(name, None)
+                obligations = list((row.get("evidence_contract") or {}).get("obligations", []))
+                for change in (row.get("evidence_update") or {}).get("changes", []):
+                    if change["operation"] in {"add", "replace"}:
+                        obligations.append(change.get("obligation") or change["replacement"])
+                for ob in obligations:
+                    owner = (tasks[ob["task_id"]] if ob["target"] in {"checks", "acceptance"} else
+                             proposal if proposal.get(ob["target"]) is not None else original)
+                    ob["value"] = owner[ob["target"]][ob["index"]]
+                return row
+            self.then(self.schema, bind_values)
+
+    def _recovery(self):
+        ctx = self.context
+        repair = (ctx.get("workspace_authoring") or {}).get("repair_basis")
+        research = ctx.get("controller_research_acquisition") or {}
+        for node in [self.schema, *self.defs.values()]:
+            props = node.get("properties", {})
+            if "trigger" in props and "basis_hash" in props:
+                self.fixed(node, basis_hash=repair)
+            if "comparisons" in props:
+                self.fixed(node, comparison_hash=ctx.get("comparison_hash"))
+            if "clauses" in props and ctx.get("scope_allocation") == "propose" and "AcceptanceClause" in self.defs:
+                ids = (ctx.get("allocation_completion") or {}).get("pending_requirement_ids", [r["id"] for r in ctx["requirements"]])
+                item = deepcopy(self.defs["AcceptanceClause"])
+                remove(item, "requirement_id")
+                self.positions(node, "clauses", {"type": "array", "items": item}, ids, prefix="r",
+                               name="requirements", identity=lambda cid, rows: [{**r, "requirement_id": cid} for r in rows])
+                self.then(node, lambda row: {**row, "clauses": [r for group in row["clauses"] for r in group]})
+            if "reviewed_requirements" in props and ctx.get("scope_allocation") == "check":
+                self.fixed(node, proposal_hash=ctx["proposal_hash"])
+                ids = (ctx.get("allocation_completion") or {}).get("pending_requirement_ids", [r["id"] for r in ctx["requirements"]])
+                self.positions(node, "reviewed_requirements", {"type": "boolean"}, ids, prefix="r", name="requirements",
+                               identity=lambda cid, checked: cid if checked else None)
+                self.then(node, lambda row: {**row, "reviewed_requirements": [i for i in row["reviewed_requirements"] if i is not None]})
+            if "episode_id" in props and "claims" in props and research:
+                self.fixed(node, episode_id=research["episode_id"])
+                item = deepcopy(self.defs["ClaimDisposition"])
+                remove(item, "claim_id")
+                self.positions(node, "claims", item, [r["id"] for r in research["claims"]], prefix="q", name="claims",
+                               identity=lambda cid, row: {**row, "claim_id": cid})
+                remove(node, "status")
+                self.then(node, lambda row: {**row, "status": "blocked" if row["missing_information"]
+                    or len(row["claims"]) != len(research["claims"])
+                    or any(r["disposition"] == "blocked" for r in row["claims"]) else "ready"})
+            if "comparisons" in props and ctx.get("comparison_hash"):
+                identifiers = [r["id"] for topic in sorted(ctx["previous"]) for r in ctx["current"][topic]]
+                ref = props["comparisons"]["items"]["$ref"].split("/")[-1]
+                item = deepcopy(self.defs[ref])
+                remove(item, "current_id")
+                previous = {f"p{i}": identity for i, identity in enumerate(sorted({
+                    r["id"] for topic in ctx["previous"].values() for r in topic["observations"]}), 1)}
+                self.guide["previous_observations"] = previous
+                self.selections(item, "previous_id", previous)
+                self.positions(node, "comparisons", item, identifiers, prefix="o", name="current_observations",
+                               identity=lambda cid, row: {**row, "current_id": cid})
+
+    def _transition(self):
+        ctx = self.context
+        transition = ctx.get("delivery_design_transition") or {}
+        for node in [self.schema, *self.defs.values()]:
+            props = node.get("properties", {})
+            if "binding_hash" in props and node.get("title") == "RecordingAssessment":
+                self.fixed(node, binding_hash=ctx.get("recording_review_binding"))
+            if node.get("title") == "DesignSubmission":
+                self.fixed(node, input_hash=ctx.get("input_hash"))
+            if node.get("title") == "DesignTransitionAssessment" and transition:
+                self.fixed(node, input_hash=transition["input_hash"])
+                previous = (transition.get("previous_review") or {}).get("review", {}).get("authority", {}) or {}
+                for name, rows, field in (("changes", transition["changes"], "change_id"),
+                                          ("previous_choices", previous.get("technical_choices", []), "choice_id")):
+                    item = deepcopy(self.defs[props[name]["items"]["$ref"].split("/")[-1]])
+                    remove(item, field)
+                    self.positions(node, name, item, [r["id"] for r in rows], prefix="d", name=name,
+                                   identity=lambda cid, row, f=field: {**row, f: cid})
+            if node.get("title") == "DesignPlanImpact" and transition.get("binding"):
+                self.fixed(node, input_hash=transition["binding"])
+                for name in ("tasks", "globals"):
+                    item = deepcopy(self.defs["DesignImpactRow"])
+                    remove(item, "before_hash", "id")
+                    self.positions(node, name, item, transition[name], prefix="d", name="impact_" + name,
+                                   identity=lambda old, row: {**row, "id": old["id"], "before_hash": old["before_hash"]})
+            if "proposed_impact_hash" in props and ctx.get("plan_patch_proposal", {}).get("design_impact"):
+                self.fixed(node, proposed_impact_hash=digest(ctx["plan_patch_proposal"]["design_impact"]))
+
+    def _walk(self, value, node, *, restore):
+        if "$ref" in node:
+            return self._walk(value, self.defs[node["$ref"].split("/")[-1]], restore=restore)
+        if "anyOf" in node and value is not None:
+            choices = [s for s in node["anyOf"] if s.get("type") != "null"]
+            if len(choices) == 1:
+                return self._walk(value, choices[0], restore=restore)
+            for branch in choices:
+                if Draft202012Validator({**branch, "$defs": self.defs}).is_valid(value):
+                    return self._walk(value, branch, restore=restore)
+        if isinstance(value, list) and "items" in node:
+            return [self._walk(row, node["items"], restore=restore) for row in value]
+        if isinstance(value, dict) and "properties" in node:
+            props = node["properties"]
+            if id(node) in self.tables and not restore:
+                value = dict.fromkeys(props) | value
+            value = {k: self._walk(v, props[k], restore=restore) if k in props else v for k, v in value.items()}
+            if restore:
+                for transform in self.transforms.get(id(node), ()):
+                    value = transform(value)
+        return value
+
+    def complete_missing(self, value):
+        return self._walk(value, self.schema, restore=False)
+
+    def restore(self, value):
+        try:
+            return self._walk(value, self.schema, restore=True)
+        except (IndexError, KeyError, TypeError) as exc:
+            raise ValueError("Response selected a value outside the frozen request") from exc
+
+    def metadata_fields(self, value):
+        """Recover valid independent author fields from an incomplete native answer."""
+        from jsonschema.exceptions import ValidationError
+        if not isinstance(value, dict):
+            return {}
+        partial = {}
+        for key, field in self.schema["properties"].items():
+            if key not in value:
+                continue
+            answer = self._walk(value[key], field, restore=False)
+            if not Draft202012Validator({**field, "$defs": self.defs}).is_valid(answer):
+                continue
+            try:
+                partial[key] = self._walk(answer, field, restore=True)
+            except (ValueError, KeyError, IndexError, TypeError, ValidationError):
+                continue
+        for transform in self.transforms.get(id(self.schema), ()):
+            try:
+                partial = transform(deepcopy(partial))
+            except (KeyError, ValueError, IndexError, TypeError):
+                # An evidence value may depend on an unanswered task or command.
+                partial.pop("evidence_contract", None)
+                partial.pop("evidence_update", None)
+        return partial

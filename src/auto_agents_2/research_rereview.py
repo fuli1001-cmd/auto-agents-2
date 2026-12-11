@@ -491,7 +491,9 @@ def _quote(engine, db, run, reason, *, required_raw_sha256=(), prior=None, spent
     material_key = "materials/" + operation
     material = get(material_key)
     wire = strict_schema(schema)
-    _check_materials(store, run, receipt["attempt"], work, material, old_projection, CONTEXT_VERSION, wire, provider["fingerprint"])
+    from .response_fields import delivered_schema
+    _check_materials(store, run, receipt["attempt"], work, material, old_projection, CONTEXT_VERSION,
+                     delivered_schema(schema, request, old), provider["fingerprint"])
     _require(material["review_inputs"]["hash"] == receipt["review_inputs_hash"],
              "Original review lost its delivered material receipt")
     roles = [{"source_ref": f"retrieved_sources[{index}].retrieval.raw", "artifact": row["retrieval"]["raw"]}
@@ -634,6 +636,10 @@ def _scoped(store, run, operation):
     review = _SCOPE.get()
     if review is not None and (store.root, run, operation) == (review.engine.store.root, review.run, review.plan["child"]):
         return review
+
+
+def pinned_presentation(store, run, operation):
+    return _scoped(store, run, operation) is not None
 
 
 def verify_presentation(store, run, operation, prepared):
