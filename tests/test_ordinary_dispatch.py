@@ -39,7 +39,16 @@ if "controller_answer_positions" in globals().get("context", {}):
     result = native_answers(result, context["controller_answer_positions"], schema,
         criteria=context.get("controller_review_basis", {}).get("criteria", []),
         sources=context.get("controller_review_basis", {}).get("sources", {}))
-    if case in {"authority-completion-lines-negative", "authority-completion-legacy-negative"} and not context.get("authority_completion"):
+    if case == "authority-completion-slots-negative" and context.get("authority_completion"):
+        refs = schema["$defs"]["Answer_prior_findings"]["properties"]["evidence_refs"]
+        if "enum" not in refs["items"]:
+            result["dispositions"]["f1"]["evidence_refs"] = ["e1", "e2"]
+        else:
+            task = context["authority_completion"]
+            assert task["pending_criterion_ids"] == []
+            assert list(task["disposition_feedback"].values()) == ["invalid_disposition_evidence"]
+    if case in {"authority-completion-lines-negative", "authority-completion-legacy-negative",
+                "authority-completion-slots-negative"} and not context.get("authority_completion"):
         findings = [f for row in result["authority"]["coverage"].values() if row for f in row["findings"]]
         findings[0]["proof"]["source_lines"] = {"first": 999999, "last": 999999}
     response = json.dumps(result)
@@ -128,7 +137,7 @@ elif case.startswith("authority-completion"):
                 if prior := supplement.get("prior_findings"):
                     result["dispositions"] = [dict(finding_hash=k, criterion_id=blocker, evidence_refs=["candidate"],
                         reason="The retained candidate still violates this criterion.") for k in prior]
-    elif case in {"authority-completion-lines-negative", "authority-completion-legacy-negative",
+    elif case in {"authority-completion-lines-negative", "authority-completion-legacy-negative", "authority-completion-slots-negative",
                   "authority-completion-reuse", "authority-completion-reuse-negative"}:
         if case == "authority-completion-legacy-negative":
             print("Example diagnostic", file=sys.stderr, flush=True)
@@ -1504,6 +1513,7 @@ async def test_resume_frozen_task_protection_diagnosis(product, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["authority-completion", "authority-completion-negative",
+                                  "authority-completion-slots-negative",
                                   "authority-completion-revision", "authority-completion-lines-negative",
                                   "authority-completion-reuse", "authority-completion-reuse-negative",
                                   "authority-completion-empty", "authority-completion-legacy-negative"])
@@ -1550,6 +1560,29 @@ async def test_ordinary_coverage_collects_only_missing_rows_and_replays(product,
             ReviewResult, work, run, operation, fresh=True, workspace_access=access)
     with (launch.controller_lock(store.root), coverage_source(store, ref, operation),
           source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"])):
+        if case == "authority-completion-slots-negative":
+            from auto_agents_2.review_completion import ReviewCompletionStopped, Session
+            save = Session.save
+            def legacy_save(self, previous, updated):
+                updated.pop("disposition_feedback", None)
+                save(self, previous, updated)
+            with monkeypatch.context() as patch:
+                patch.setattr("auto_agents_2.response_fields.VERSION", 2)
+                patch.setattr(Session, "save", legacy_save)
+                with pytest.raises(ReviewCompletionStopped, match="连续两轮"):
+                    await review()
+            with store.connect() as db:
+                key, = store.checkpoint_keys_db(db, run, prefix="authority-review-completion/")
+            stopped = store.get(run, key)
+            assert stopped["no_progress"] == 2 and stopped["round"] == 4
+            assert not stopped["dispositions"] and len(stopped["disputed"]) == 1
+            assert len(stopped["items"]) == len(stopped["credited"])
+            occupied = "infra/" + key + "/round/4/" + alias
+            store.checkpoint(run, occupied, {"pending": True})
+            with pytest.raises(StateConflict):
+                await review()
+            assert store.get(run, key) == stopped
+            store.checkpoint(run, occupied, None)
         if case == "authority-completion-empty":
             from auto_agents_2.review_completion import ReviewCompletionStopped
             for _ in range(2):
@@ -1567,7 +1600,13 @@ async def test_ordinary_coverage_collects_only_missing_rows_and_replays(product,
         inv = store.get(run, "invocation/" + operation)
         state = store.get(run, inv["completion"])
         assert len(state["items"]) == len(result.authority.coverage)
-        if case == "authority-completion-revision":
+        if case == "authority-completion-slots-negative":
+            assert state["round"] == 5 and state["disposition_retry_round"] == 4
+            assert state["items"] == stopped["items"]
+            assert stopped["observations"].items() <= state["observations"].items()
+            assert next(iter(state["dispositions"].values()))["evidence_refs"] == ["candidate"]
+            assert not result.approved
+        elif case == "authority-completion-revision":
             assert state["round"] == 2 and result.authority.revision_dispositions == []
             assert state["revision_feedback"] == {"previous_dispositions": []}
         elif case.startswith("authority-completion-reuse"):

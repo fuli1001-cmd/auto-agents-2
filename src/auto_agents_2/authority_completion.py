@@ -84,6 +84,55 @@ def _joined(response, basis, items):
     return {**response.model_dump(), "review": review} if hasattr(response, "review") else review
 
 
+def _dispositions(outstanding, replies, items, basis):
+    blocked = {cid for cid, item in items.items()
+               if any(f["severity"] in {"major", "blocking"} for f in item["findings"])}
+    resolved, errors = {}, {}
+    for key in outstanding:
+        matches = [d for d in replies if d.finding_hash == key]
+        if len(matches) != 1:
+            errors[key] = "missing_or_duplicate_disposition"
+            continue
+        reply = matches[0]
+        if not reply.reason.strip():
+            errors[key] = "missing_disposition_reason"
+        elif reply.criterion_id and reply.criterion_id not in blocked:
+            errors[key] = "not_a_blocking_criterion"
+        elif not set(reply.evidence_refs) <= set(basis["observations"]):
+            errors[key] = "invalid_disposition_evidence"
+        else:
+            resolved[key] = reply.model_dump()
+    return resolved, errors
+
+
+def _revision_feedback(assessment, basis):
+    """Identify bad rows even when unresolved objections still prevent a joint verdict."""
+    from .contract_reentry import validate_revision
+
+    def fail(code):
+        raise InvalidAuthorityReview(code, {})
+
+    rows = assessment.revision_dispositions
+    feedback = {"previous_dispositions": [row.model_dump() for row in rows]}
+    errors = []
+    for index, row in enumerate(rows):
+        try:
+            # Only check individual mappings here. The final validator also enforces
+            # uniqueness across rows and completeness on approval.
+            single = assessment.model_copy(update={"revision_dispositions": [row]})
+            validate_revision(single, basis, False, fail)
+        except InvalidAuthorityReview as exc:
+            errors.append({"index": index, "code": exc.details["code"]})
+    if errors:
+        feedback["invalid_mappings"] = errors
+        feedback["correction"] = (
+            "Replace the invalid mappings at the indicated zero-based indexes. For replace/split/merge, "
+            "each old field needs a successor of its own kind. The acceptance and acceptance_clause "
+            "fields are distinct. Cite exact text only from revision.sources. "
+            "On rejection leave unsupported mappings unresolved. Never discard a blocker to obtain approval.")
+    return feedback
+
+
 def _revalidate_original(engine, rid, request, schema, evidence):
     """Revalidate a complete, previously rejected proposal before scheduling any child."""
     raw = evidence["response"]
@@ -242,6 +291,71 @@ def original(engine, rid, operation, request, schema, work, access, slot, reject
     return {**evidence, **diagnostic}, {name: digest(value) for name, value in rows.items()}
 
 
+def _retry_dispositions(session, state, stage, request, schema, work):
+    """Allow one new answer for a frozen pre-v3 disposition with unexpanded observation keys."""
+    from .response_fields import observation_slots
+
+    basis = request["controller_review_basis"]
+    pending = {k: v for k, v in state.get("disputed", {}).items() if k not in state.get("dispositions", {})}
+    if (not pending or not review_completion.stalled(state) or state.get("result")
+            or "disposition_retry_round" in state or "disposition_feedback" in state
+            or set(state["items"]) != {c["id"] for c in basis["criteria"]}):
+        return state
+    session.prepare(state)
+    engine, store, rid, key = session.engine, session.store, session.run, session.key
+    child = key + "/round/" + str(state["round"] - 1)
+    invocation = "invocation/" + child
+    if invocation not in state["observations"]:
+        return state
+    saved = store.get(rid, invocation) or {}
+    receipt = saved.get("provider_receipt") or {}
+    if not receipt.get("identity") or not receipt.get("ordinary_transport"):
+        return state
+    presentation = "presentation/" + child + "/" + receipt["identity"]
+    ref = store.get(rid, presentation)
+    if not ref or ref.get("identity") != receipt["identity"]:
+        return state
+    view = engine.artifacts.json(ref["artifact"])
+    if view.get("response_fields_version") not in (1, 2):
+        return state
+    task = view["payload"].get("authority_completion", {})
+    if "artifact" in task:
+        task = engine.artifacts.json(task["artifact"])
+    if (task.get("pending_criterion_ids") != [] or task.get("prior_findings") != pending
+            or task.get("retained_items") != state["items"]):
+        return state
+    context = {**request, "authority_completion": task}
+    transport = receipt["ordinary_transport"]
+    retained = engine._retained_ordinary_completion(
+        stage, context, part_schema(schema, True), work, rid, child, session.access, tree_hash(work),
+        saved, require_retired_cleanup=True)
+    if (not retained or retained[4] or transport["selection"] != state["selection"]
+            or transport["logical_attempt"] != digest([child, session.access.input_seal, key])):
+        raise StateConflict("旧意见补审缺少对应的受管回执。")
+    part = retained[3]
+    body = _body(part.response)
+    if (body.authority.coverage or body.findings or body.authority.findings
+            or body.authority.basis_hash != basis["hash"] or body.authority.candidate_hash != basis["candidate_hash"]):
+        return state
+    _, errors = _dispositions(pending, part.dispositions, state["items"], basis)
+    # These were free strings. Use them to diagnose the stop, never as verified evidence.
+    slots = observation_slots(basis).keys()
+    if not any(errors.get(d.finding_hash) == "invalid_disposition_evidence" and set(d.evidence_refs) <= slots
+               for d in part.dispositions):
+        return state
+    updated = {**state, "disposition_retry_round": state["round"], "disposition_feedback": errors}
+    del updated["stopped"]
+    if "revision_feedback" in state:
+        updated["revision_feedback"] = _revision_feedback(body.authority, basis)
+    next_child = key + "/round/" + str(state["round"])
+    unused = ["invocation/" + next_child, "provider-result/" + next_child]
+    unused.extend("infra/" + next_child + "/" + name for name in engine.config.load().providers)
+    review_completion.save(store, rid, key, state, updated, stage=session.stage, total=session.total,
+        authority=session.authority, guards={**session.guards, **state["observations"],
+            presentation: digest(ref), **dict.fromkeys(unused, digest(None))})
+    return updated
+
+
 async def resume(engine, rid, stage, operation, request, schema, work, access, slot, rejection_key, rejection):
     from .issues import IssueLedger
     from .plan_review_recovery import PlanReviewRecovery
@@ -287,6 +401,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
             except ValidationError:
                 pass
             else:
+                if revision_feedback is not None and "previous_dispositions" in revision_feedback:
+                    revision_feedback = _revision_feedback(initial.authority, basis)
                 items = _items(initial, basis, ids, errors=errors)
                 for cid, invalid in evidence.get("invalid_selections", {}).items():
                     items.pop(cid, None)
@@ -344,6 +460,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                                                         "to": selection, "provider": selected["provider"]}))
         state = updated
     binding["selection"] = selection
+    if state.get("stopped"):
+        state = _retry_dispositions(session, state, stage, request, schema, work)
 
     async def step(state):
         pending = [cid for cid in ids if cid not in state["items"]]
@@ -365,6 +483,10 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
             context["authority_completion"].update(prior_findings=outstanding, disposition_instruction=
                 "Account for each prior blocking finding by hash. Cite observed evidence and explain its disposition. "
                 "Use the exact criterion of its blocking finding, or an empty criterion_id for justified withdrawal.")
+            if state.get("disposition_feedback"):
+                context["authority_completion"].update(disposition_feedback=state["disposition_feedback"],
+                    evidence_instruction="Select evidence_refs from controller_answer_positions.observations "
+                                         "using the short keys in the response schema.")
         needed_actions = {}
         if basis["scope"] == "preview_contract":
             from .preview_review_completion import actions, mappings
@@ -394,14 +516,9 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
             mapping_items.update(mappings(part.response.mappings, contracts, needed_actions))
         corrections = _reopen_items(basis, items, errors, state["corrections"])
         resolved = dict(state.get("dispositions", {}))
-        if part and outstanding:
-            replies = part.dispositions
-            blocked = {cid for cid, item in items.items() if any(f["severity"] in {"major", "blocking"} for f in item["findings"])}
-            for d in replies:
-                if (d.finding_hash in outstanding and sum(r.finding_hash == d.finding_hash for r in replies) == 1
-                        and d.reason.strip() and set(d.evidence_refs) <= set(basis["observations"])
-                        and (not d.criterion_id or d.criterion_id in blocked)):
-                    resolved[d.finding_hash] = d.model_dump()
+        if outstanding:
+            accepted, disposition_errors = _dispositions(outstanding, part.dispositions if part else [], items, basis)
+            resolved.update(accepted)
         result = None
         if part and set(items) == set(ids) and resolved.keys() == state.get("disputed", {}).keys():
             try:
@@ -421,9 +538,10 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                    "corrections": corrections, "dispositions": resolved, "mappings": mapping_items, "observations": {**state["observations"], **observations}}
         updated["round_selections"] = {**state.get("round_selections", {}), round_.operation: {
             "provider": selected["provider"], "selection": selection}}
+        if outstanding:
+            updated["disposition_feedback"] = disposition_errors
         if part and "revision_feedback" in state:
-            updated["revision_feedback"] = {"previous_dispositions": [
-                mapping.model_dump() for mapping in _body(part.response).authority.revision_dispositions]}
+            updated["revision_feedback"] = _revision_feedback(_body(part.response).authority, basis)
         if result is not None:
             updated["result"] = engine.artifacts.put(result.model_dump(), stage)
         elif state.get("full_review") and not items and not mapping_items:

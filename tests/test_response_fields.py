@@ -214,7 +214,51 @@ def test_frozen_format_selects_the_original_schema_and_rejects_unknown_versions(
     assert delivered_schema(model, ctx, {}) == strict_schema(model)
     assert delivered_schema(model, ctx, {"response_fields_version": 1}) == ResponseFields(model, ctx).schema
     with pytest.raises(StateConflict):
-        delivered_schema(model, ctx, {"response_fields_version": 3})
+        delivered_schema(model, ctx, {"response_fields_version": 4})
+
+
+@pytest.mark.parametrize("scope", ["design", "coverage_review"])
+def test_prior_finding_evidence_uses_frozen_observation_slots(scope):
+    from auto_agents_2.authority_completion import part_schema
+    from auto_agents_2.response_fields import frozen_fields
+
+    ctx = design()
+    if scope == "coverage_review":
+        ctx = {"assessment": {"document": "Candidate"}}
+        ctx["controller_review_basis"] = make_basis(scope, ctx, original="Persist data", specification={})
+    response = authority_review(ctx).model_dump()
+    ctx["authority_completion"] = {"prior_findings": {"original": {}}}
+    schema = part_schema(review_schema(ReviewResult), True)
+    fields = frozen_fields(schema, ctx, 3)
+    refs = list(fields.guide["observations"].values())
+    result = {"response": response, "dispositions": [
+        {"finding_hash": "original", "criterion_id": "", "reason": "Withdraw with evidence", "evidence_refs": refs}]}
+    answer = native_answers(result, fields.guide, fields.schema)
+    reply = answer["dispositions"]["f1"]
+    assert reply["evidence_refs"] == list(fields.guide["observations"])
+    assert decode(fields, answer)["dispositions"] == result["dispositions"]
+    for version in (1, 2):
+        old = frozen_fields(schema, ctx, version)
+        wire = native_answers(result, old.guide, old.schema)
+        wire["dispositions"]["f1"]["evidence_refs"] = ["e1"]
+        assert decode(old, wire)["dispositions"][0]["evidence_refs"] == ["e1"]
+    for invalid in ([], ["e999"], ["candidate"]):
+        reply["evidence_refs"] = invalid
+        with pytest.raises(ValidationError):
+            decode(fields, answer)
+    answer["dispositions"]["f1"] = None
+    assert decode(fields, answer)["dispositions"] == []
+
+
+def test_pending_disposition_count_visible_with_full_coverage():
+    from auto_agents_2.display import ProgressDisplay
+    display = ProgressDisplay(None, False)
+    lines = []
+    display.message = lines.append
+    display.event({"kind": "review.completion", "time": 0, "data": {
+        "stage": "coverage_review", "round": 2, "verified": 315, "total": 315, "added": 0,
+        "pending_findings": 2, "stopped": None}})
+    assert "315/315" in lines[0] and "待处置旧意见 2 条" in lines[0]
 
 
 def test_coverage_quote_selection_is_bound_to_its_frozen_criterion():

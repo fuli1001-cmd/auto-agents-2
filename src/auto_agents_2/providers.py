@@ -1416,7 +1416,8 @@ class ProviderRouter:
                                      "delivery_design_input", "delivery_design_transition", "comparison_hash",
                                      "recording_review_binding"} or (context.get("workspace_authoring") or {}).get("repair_basis"))):
             coverage = (context.get("controller_review_basis") or {}).get("scope") == "coverage_review"
-            prepared.response_fields_version = VERSION if coverage else min(VERSION, 1)
+            dispositions = (context.get("authority_completion") or {}).get("prior_findings")
+            prepared.response_fields_version = VERSION if dispositions else min(VERSION, 2 if coverage else 1)
         if stage == "review" and context.get("review_kind") == "prototype" and context.get("prototype_review_basis"):
             prototype_review_slots.present(context, prepared.payload)
         ref = artifacts.put(prepared.record(), "prepared_context")

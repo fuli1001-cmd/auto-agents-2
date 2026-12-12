@@ -993,6 +993,33 @@ def test_partial_revision_items_keep_quote_errors_local_and_mappings_global(tmp_
         validate_review(full, basis)
 
 
+def test_supplement_reports_each_invalid_mapping_before_dispositions_close(tmp_path):
+    from auto_agents_2.authority_completion import _revision_feedback
+
+    workflow, rid, _ = fixture(tmp_path)
+    candidate = deepcopy(state(lambda k: workflow.store.get(rid, k))["specification"])
+    candidate["requirements"][0]["acceptance"][0] += " in the delivered build"
+    candidate["requirements"][0]["description"] += " in the delivered build"
+    candidate["acceptance_schedule"] = [dict(key="verify", requirement_id=candidate["requirements"][0]["id"],
+        acceptance_index=0, behavior="Run the delivered build", source_ref="input", quote="business assertions",
+        owner="checks", due="verify", evidence="execution")]
+    context, review = review_for(workflow, rid, "clarify", candidate)
+    basis = context["controller_review_basis"]
+    acceptance = replacement(context, field="acceptance")
+    acceptance["new_ids"] = replacement(context, field="acceptance_clause")["new_ids"]
+    requirement = replacement(context, field="requirement")
+    requirement["authority"][0]["source"] = "revision:old:ineligible"
+    review.authority["revision_dispositions"] = [acceptance, requirement]
+    model = review_schema(ReviewResult, revision=True).model_validate(review.model_dump())
+    feedback = _revision_feedback(model.authority, basis)
+    assert feedback["invalid_mappings"] == [
+        {"index": 0, "code": "revision_successor_has_wrong_kind"},
+        {"index": 1, "code": "revision_has_no_exact_authority"}]
+    assert feedback["previous_dispositions"] == [acceptance, requirement]
+    with pytest.raises(InvalidAuthorityReview, match="revision_successor_has_wrong_kind"):
+        validate_review(model, basis)
+
+
 def test_explicit_reuse_of_whole_revision_mappings_survives_join(tmp_path):
     from auto_agents_2.authority_completion import _items, _joined
     from auto_agents_2.response_fields import frozen_fields

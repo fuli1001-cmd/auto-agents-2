@@ -7,11 +7,11 @@ from .faults import StateConflict
 from .models import strict_schema
 from .util import digest
 
-VERSION = 2
+VERSION = 3
 
 
 def frozen_fields(schema, context, version):
-    if type(version) is not int or version not in (0, 1, VERSION):
+    if type(version) is not int or version not in (0, 1, 2, VERSION):
         raise StateConflict("Unsupported frozen response presentation")
     return ResponseFields(schema, context, version=version) if version else None
 
@@ -35,6 +35,10 @@ def put(node, field, schema):
 
 def object_schema(properties):
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+
+
+def observation_slots(basis):
+    return {f"e{i}": key for i, key in enumerate(sorted(basis["observations"]), 1)}
 
 
 class InvalidSourceSelection(ValueError):
@@ -214,7 +218,7 @@ class ResponseFields:
                     self.defs[name] = variant
                 owner["properties"][field]["properties"][slot] = {
                     "anyOf": [{"$ref": "#/$defs/" + variants[options]}, {"type": "null"}]}
-        observations = {f"e{i}": key for i, key in enumerate(sorted(basis["observations"]), 1)}
+        observations = observation_slots(basis)
         goals = {f"g{i}": c["id"] for i, c in enumerate(basis["criteria"], 1)}
         self.guide.update(observations=observations, criterion_references=goals)
         proof_node = self.defs["PlanFindingEvidence"] if plan else proof
@@ -288,6 +292,8 @@ class ResponseFields:
             item = deepcopy(self.defs["Disposition"])
             remove(item, "finding_hash")
             self.selections(item, "criterion_id", {"": "", **goals})
+            if self.version >= 3:
+                self.selections(item, "evidence_refs", observations, multiple=True)
             self.positions(self.schema, "dispositions", item, sorted(earlier), prefix="f", name="prior_findings",
                            identity=lambda key, row: {**row, "finding_hash": key})
         contracts = ctx.get("preview_contracts")

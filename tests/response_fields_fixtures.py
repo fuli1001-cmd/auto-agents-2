@@ -76,7 +76,8 @@ def native_answers(response, guide, schema, *, criteria=(), sources=None):
                 value["reason"] = value["reason"].replace("[observation:" + guide["execution_witnesses"][w] + "]", "")
         if "unregistered_capability" in props:
             value["unregistered_capability"] = None
-        for field, group in (("observation_refs", "observations"), ("goal_ids", "criterion_references"),
+        for field, group in (("observation_refs", "observations"), ("evidence_refs", "observations"),
+                             ("goal_ids", "criterion_references"),
                              ("preserve_ids", "criterion_references"), ("criterion_id", "criterion_references"),
                              ("previous_id", "previous_observations")):
             if field not in props or field not in value or group not in guide:
