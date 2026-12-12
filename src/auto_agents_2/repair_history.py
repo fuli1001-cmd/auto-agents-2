@@ -1,7 +1,7 @@
 """Compare evidenced failures across completed attempts before repeating a repair."""
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from pydantic import Field
 
@@ -119,16 +119,104 @@ def _intake_review_rows(engine, rid, pending, guards):
     return result
 
 
-def intake_trial_updates(engine, rid, pending, result, observed, prior, guards):
+class _ObligationChange(NamedTuple):
+    row: tuple[str, str]
+    previous: str
+    current: str
+
+
+def _schedule_obligations(engine, rid, draft, guards):
+    """Pair a verified input citation with the dispute about that exact scheduled behavior."""
+    reviewed = _intake_review_rows(engine, rid, draft, guards)
+    if not reviewed:
+        return {}
+    review = draft["review"]
+    review_id = digest(review)
+    basis = guards["authority/reviews/" + review_id]["basis"]
+    source = basis.get("sources", {}).get("input", {})
+    if source.get("kind") != "submitted_input":
+        return {}
+    text = source["text"]
+    units = {unit.strip() for unit in re.split(r"[。；;|\n]", text)}
+    units = {unit for unit in units if unit and not re.fullmatch(r"(?:AC|FR)-[0-9]+", unit)}
+    schedule = {(r["requirement_id"], r["key"]): r for r in draft["metadata"].get("acceptance_schedule") or []}
+    citations, disputes = {}, {}
+    for proof in review["authority"]["findings"]:
+        index = proof["finding_index"]
+        identity = digest([review_id, index])
+        _, rows = reviewed[identity]
+        if proof["owner"] != "clarify" or proof["kind"] == "advisory":
+            continue
+        if proof["criterion_id"] == "input:goals":
+            # Count only complete source clauses quoted in the finding. Neither the
+            # broad table row nor a reviewer paraphrase identifies a new obligation.
+            quote = proof["source_quote"]
+            evidence = review["findings"][index]["evidence"]
+            clauses = {unit for unit in units if unit in quote and unit in evidence}
+            for row in rows:
+                citations.setdefault(row, []).append((identity, clauses))
+        elif proof["criterion_id"] == "stage:acceptance-schedule" and proof["kind"] == "source_dispute":
+            for row in rows:
+                if proof["method_quote"] == schedule[row]["behavior"]:
+                    disputes.setdefault(row, []).append(identity)
+    result = {}
+    for row in citations.keys() & disputes.keys():
+        if (len(citations[row]) != 1 or len(disputes[row]) != 1 or schedule[row]["source_ref"] != "input"
+                or not schedule[row]["quote"].strip() or schedule[row]["quote"] not in text):
+            continue
+        goal, clauses = citations[row][0]
+        if len(clauses) != 1:
+            continue
+        clause, = clauses
+        if text.count(clause) == 1:
+            result[row] = (goal, disputes[row][0], digest(text), clause, schedule[row])
+    return result
+
+
+def _changed_obligations(engine, rid, pending, guards):
+    """Derive local validation facts without changing the frozen provider request."""
+    current = _schedule_obligations(engine, rid, pending, guards)
+    if not current or not pending.get("parent"):
+        return {}
+    with engine.store.connect() as db:
+        parents = [(key, draft) for key, draft in engine.store.checkpoint_rows_db(
+            db, rid, prefix="candidate/clarify-history/") if draft.get("candidate") == pending["parent"]
+            and key.endswith("/" + digest(draft))]
+    if len(parents) != 1:
+        return {}
+    key, parent = parents[0]
+    guards[key] = parent
+    previous = _schedule_obligations(engine, rid, parent, guards)
+    changed = {}
+    for row in current.keys() & previous.keys():
+        goal, dispute, source, clause, after = current[row]
+        old_goal, old_dispute, old_source, old_clause, before = previous[row]
+        if (source != old_source or clause == old_clause or before["behavior"] == after["behavior"]
+                or old_clause in before["quote"] or old_clause not in after["quote"]):
+            continue
+        for new, old in ((goal, old_goal), (dispute, old_dispute)):
+            changed[new, old, row[1]] = _ObligationChange(row, digest([source, old_clause]), digest([source, clause]))
+    return changed
+
+
+def _obligation_change(comparison, changed):
+    if changed and comparison.strategy == comparison.previous_strategy == "change_verification":
+        return changed.get((comparison.current_id, comparison.previous_id, comparison.previous_target))
+
+
+def intake_trial_updates(engine, rid, pending, result, observed, prior, guards, changed=None):
     """Check each verified schedule row, retaining the coarse guard for unbound findings."""
     store = engine.store
     permit = digest(pending["candidate"])
+    parent = digest(pending.get("parent"))
     current = {fact["id"]: (topic, fact.get("clause")) for topic in prior for fact in observed[topic]}
     reviewed = _intake_review_rows(engine, rid, pending, guards)
     archived = {}
     updates = {}
     for comparison in result.comparisons:
         topic, clause = current[comparison.current_id]
+        distinct = _obligation_change(comparison, changed)
+        overlap = set()
         rows = ()
         if clause and comparison.target == "criterion/" + clause:
             reviewed_topic, reviewed_rows = reviewed.get(comparison.current_id, (None, ()))
@@ -142,7 +230,21 @@ def intake_trial_updates(engine, rid, pending, result, observed, prior, guards):
                                            comparison.strategy, row])
             guards[key] = store.get(rid, key)
             if guards[key] not in (None, permit):
-                raise RecoveryPathExhausted({"trial": key}, "需求修订已经试过这套办法。")
+                if not distinct or distinct.row != row:
+                    raise RecoveryPathExhausted({"trial": key}, "需求修订已经试过这套办法。")
+                # Preserve the original owner. Each later step needs the previous
+                # clause's trial and cannot reuse any clause already attempted.
+                prior_key = "repair/trial/" + digest([key, distinct.previous])
+                prior_owner = guards[prior_key] = store.get(rid, prior_key)
+                if prior_owner != parent and not (prior_owner is None and guards[key] == parent):
+                    raise RecoveryPathExhausted({"trial": prior_key}, "需求修订已经试过这套办法。")
+                updates[prior_key] = parent
+                if owner in (parent, guards[key]):
+                    overlap.add(row)
+                key = "repair/trial/" + digest([key, distinct.current])
+                guards[key] = store.get(rid, key)
+                if guards[key] not in (None, permit):
+                    raise RecoveryPathExhausted({"trial": key}, "需求修订已经试过这套办法。")
             updates[key] = permit
         if owner in (None, permit):
             updates[coarse] = permit
@@ -157,7 +259,7 @@ def intake_trial_updates(engine, rid, pending, result, observed, prior, guards):
                             guards[key] = draft
                             archived[owner].update(_intake_review_rows(engine, rid, draft, guards))
             previous = [items for old_topic, items in archived[owner].values() if old_topic == topic]
-            if previous and all(items and items.isdisjoint(rows) for items in previous):
+            if previous and all(items and items.intersection(rows) <= overlap for items in previous):
                 continue
         raise RecoveryPathExhausted({"trial": coarse}, "需求修订已经试过这套办法。")
     return updates
@@ -242,7 +344,7 @@ def previous_attempts(store, rid, observed, permit_key):
     return guards, prior
 
 
-def validate(result, request):
+def validate(result, request, changed=None):
     current = {obs["id"]: topic for topic in request["previous"] for obs in request["current"][topic]}
     assessments = {r.current_id: r for r in result.comparisons}
     if (result.comparison_hash != request["comparison_hash"] or result.action not in request["allowed_actions"]
@@ -277,7 +379,7 @@ def validate(result, request):
             if (row.previous_id == identity or not row.change_supported or not _quotes_fact(row.current_fact, current_fact)
                     or not _quotes_fact(row.previous_fact, previous_fact)
                     or row.target not in request["method_targets"][topic]
-                    or row.previous_strategy == row.strategy and same_target
+                    or row.previous_strategy == row.strategy and same_target and not _obligation_change(row, changed)
                     or any(attempt["method"].strip().casefold() == row.next_method.strip().casefold()
                            for attempt in request["previous"][topic].get("methods_tried", []))
                     or row.previous_method.strip().casefold() == row.next_method.strip().casefold()):
@@ -367,7 +469,9 @@ def _cited_schedule_keys(authority, draft, seal, location, evidence):
                           r"(?![A-Za-z0-9_.-])", location)
     # Bare names are whole location labels, never words from prose, paths or evidence.
     labels = (part.strip().strip("`") for part in re.split(r"[,，、;；]", location))
-    named = {label for label in labels if re.fullmatch(r"[A-Za-z0-9_-]+", label)}
+    schedule = {row["key"] for row in draft.get("acceptance_schedule") or []}
+    named = {label for label in labels if re.fullmatch(r"[A-Za-z0-9_-]+", label)
+             and (label in schedule or not re.fullmatch(r"(?:AC|FR)-[0-9]+", label))}
     if explicit or named:
         return set(explicit) | named
     match = re.fullmatch(r"([^\n]+\.md):([1-9][0-9]{0,8})", location)
@@ -426,7 +530,7 @@ def previous_intake_targets(engine, rid, intake, prior, guards, *, resolve_citat
     return result
 
 
-async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, guards):
+async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, guards, changed=None):
     store = engine.store
     intake = store.get(rid, "candidate/clarify") or {}
     spec = store.get(rid, "clarify") or {}
@@ -481,7 +585,7 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
                                          key, METHOD_PROTOCOL, context, guards)
         guards.update(history_guards)
         try:
-            validate(result, validation)
+            validate(result, validation, changed)
         except UnboundPreviousTarget:
             if not historical:
                 raise
@@ -492,7 +596,7 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
     guards.update(history_guards)
     result = await _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_key,
                                      intake_key, INTAKE_METHOD_PROTOCOL, enriched, guards)
-    validate(result, validation)
+    validate(result, validation, changed)
     guards.update(validation_guards)
     return result
 
@@ -635,9 +739,12 @@ async def intake_feedback(engine, rid, pending, review, context, *, questions=()
         if not engine.config.load().automation.enabled:
             raise RecoveryPathExhausted({"issues": list(previous)}, "需求修订后仍有同类问题，需要重新诊断。")
         try:
+            citation_guards = {}
+            changed = _changed_obligations(engine, rid, pending, citation_guards)
             method = await diagnose(engine, rid, failure, observed, previous, digest(pending["candidate"]),
-                                    ["clarify"], guards)
-            trials = intake_trial_updates(engine, rid, pending, method, observed, previous, guards)
+                                    ["clarify"], guards, changed)
+            guards.update(citation_guards)
+            trials = intake_trial_updates(engine, rid, pending, method, observed, previous, guards, changed)
         except RecoveryPathExhausted as exc:
             answer = await engine._ask(rid, question_key, str(exc) + "\n请补充能核对的依据或明确预期结果。",
                                        binding)

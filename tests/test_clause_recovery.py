@@ -723,7 +723,8 @@ def test_intake_trials_compare_every_named_row_and_keep_the_historical_owner(int
     ]:
         with pytest.raises(RecoveryPathExhausted):
             updates(later)
-    for location in ("restart", "acceptance_schedule.restart；规格第 325 行", "requirements.md:325，restart"):
+    for location in ("restart", "acceptance_schedule.restart；规格第 325 行", "requirements.md:325，restart",
+                     "FR-01[2]、AC-02、restart", "FR-01、AC-02、restart"):
         assert len(updates(draft(8, "restart", location=location))) == 1
 
 
@@ -732,6 +733,7 @@ def test_intake_trials_compare_every_named_row_and_keep_the_historical_owner(int
     ("ambiguous、new", [("R2", "ambiguous"), ("R1", "new")]),
     ("unknown、ambiguous", []),
     ("acceptance_schedule.unknown、ambiguous", []),
+    ("acceptance_schedule.AC-02、ambiguous", []),
     ("ambiguous-extra", []),
     ("other.acceptance_schedule.ambiguous", []),
     ("docs/ambiguous.md:34", []),
@@ -745,3 +747,100 @@ def test_ambiguous_or_unverified_location_keeps_coarse_guard(intake_trials, loca
     current = draft(2, "ambiguous", location=location, extra=extra)
     with pytest.raises(RecoveryPathExhausted):
         repair_history.intake_trial_updates(engine, rid, current, *trial(current), {topic: {}}, {})
+
+
+def test_schedule_can_own_an_acceptance_number():
+    draft = {"acceptance_schedule": [{"key": "AC-02"}, {"key": "estimate"}]}
+    assert repair_history._cited_schedule_keys(None, draft, None, "FR-01、AC-02、estimate", "") == {
+        "AC-02", "estimate"}
+
+
+def test_same_schedule_row_requires_distinct_frozen_obligations(tmp_path, monkeypatch):
+    engine, rid, _, _, _ = setup(tmp_path)
+    store = engine.store
+    receipts = {}
+    monkeypatch.setattr(engine.authority, "receipt", lambda rid, raw: receipts[digest(raw)])
+    first, second, third = "卡片无独立详情键", "横竖图等比留白", "详情展示故事"
+    text = f"| AC-03 | {first}；{second}。{third}。 |"
+    criteria = ["input:goals", "stage:acceptance-schedule"]
+
+    def draft(number, missing, quoted, parent=None, *, source=text, behavior=None, dispute=None):
+        seal = {"hash": str(number)}
+        behavior = behavior or f"Check {quoted}"
+        schedule = [dict(key="layout", requirement_id="FR-02", source_ref="input", quote=quoted, behavior=behavior)]
+        metadata = {"document_refs": [{"seal": seal}], "acceptance_schedule": schedule}
+        basis = {"scope": "coverage_review", "sources": {"input": {"kind": "submitted_input", "text": source}}}
+        proofs = [dict(finding_index=0, criterion_id=criteria[0], owner="clarify", kind="defect", source_quote=text),
+                  dict(finding_index=1, criterion_id=criteria[1], owner="clarify", kind="source_dispute",
+                       method_quote=dispute or behavior)]
+        review = {"approved": False, "summary": str(number), "authority": {
+                  "basis_hash": digest(basis), "candidate_hash": digest(metadata), "findings": proofs},
+                  "findings": [{"location": "FR-02[0]、AC-03、layout", "evidence": f"缺少「{missing}」"},
+                               {"location": "layout", "evidence": f"缺少执行断言 {number}"}]}
+        identity = digest(review)
+        receipts[identity] = {"basis": basis, "owned_candidate": metadata, "review_hash": identity}
+        return {"candidate": {"id": str(number), "seal": seal}, "metadata": metadata, "review": review,
+                "parent": parent and parent["candidate"]}
+
+    def compare(old, new):
+        def facts(draft, index):
+            review = draft["review"]
+            proof = review["authority"]["findings"][index]
+            topic = repair_history._review_topic("clarify", proof, {"scope": "coverage_review"})
+            finding = review["findings"][index]
+            return topic, dict(id=digest([digest(review), index]), review=digest(review), clause=criteria[index],
+                               location=finding["location"], observation=finding["evidence"])
+
+        current, previous, targets, archived, comparisons = {}, {}, {}, {}, []
+        for i in range(2):
+            topic, now = facts(new, i)
+            _, before = facts(old, i)
+            current[topic] = [now]
+            previous[topic] = {"observations": [before]}
+            target = "criterion/" + criteria[i]
+            targets[topic] = {target: now["location"]}
+            archived[before["id"]] = {"layout": "FR-02"}
+            comparisons.append(repair_history.MethodComparison(
+                current_id=now["id"], previous_id=before["id"], relationship="shared_cause",
+                cause="Incomplete checks", location="layout", previous_method="old test", next_method="new test",
+                original_case="card", sibling_case="detail", counterexample="stretch", expected="complete",
+                strategy="change_verification", previous_strategy="change_verification", target=target,
+                previous_target="layout", current_fact=now["observation"], previous_fact=before["observation"],
+                change_supported=True))
+        proposal = repair_history.MethodAssessment(prerequisite="in_scope", comparison_hash="bound",
+                                                    action="clarify", comparisons=comparisons)
+        request = dict(current=current, previous=previous, comparison_hash="bound", allowed_actions=["clarify"],
+                       method_targets=targets, previous_method_targets=archived)
+        guards = {}
+        changed = repair_history._changed_obligations(engine, rid, new, guards)
+        repair_history.validate(proposal, request, changed)
+        return repair_history.intake_trial_updates(engine, rid, new, proposal, current, previous, guards, changed)
+
+    a = draft(1, first, second)
+    row_key = "repair/trial/" + digest([repair_history.METHOD_PROTOCOL, "acceptance_schedule", "clarify",
+                                        "change_verification", ("FR-02", "layout")])
+    owner = digest(a["candidate"])
+    store.checkpoints(rid, {row_key: owner, "candidate/clarify-history/" + digest(a): a})
+    for bad in [
+        draft(2, first, first, a),  # same underlying issue, changed behavior and finding wording
+        draft(2, "比例不对", first, a),  # paraphrase without a source citation
+        draft(2, second + "、" + first, first, a),  # mixed old and new
+        draft(2, second, first, a, source=text + " changed"),
+        draft(2, second, third, a),  # missing evidence for the earlier correction
+        draft(2, second, first + " unverified suffix", a),
+        draft(2, second, first, a, behavior=a["metadata"]["acceptance_schedule"][0]["behavior"]),
+        draft(2, second, first, a, dispute="another row"),
+        draft(2, second, first),  # unbound parent
+    ]:
+        with pytest.raises(RecoveryPathExhausted):
+            compare(a, bad)
+    b = draft(2, second, first, a)
+    updates = compare(a, b)
+    store.checkpoints(rid, {**updates, "candidate/clarify-history/" + digest(b): b})
+    assert compare(a, b) == updates
+    c = draft(3, third, second, b)
+    store.checkpoints(rid, {**compare(b, c), "candidate/clarify-history/" + digest(c): c})
+    for repeated in (first, second):
+        with pytest.raises(RecoveryPathExhausted):
+            compare(c, draft(4, repeated, third, c))
+    assert store.get(rid, row_key) == owner
