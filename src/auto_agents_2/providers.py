@@ -1293,10 +1293,12 @@ class ProviderRouter:
                     ref = artifact_store.put(record, "provider_failure")
                     retained = {f"provider-failure/{aid}": ref}
                     if shared_launch is not None and isinstance(failure_error, InvalidStructuredResponse):
-                        from .authority_completion import supports
+                        from .authority_completion import review_scope, supports
                         if supports(shared, semantic_context):
                             retained["review-completion/rejections/" + aid] = artifact_store.put({
                                 "ticket": shared.public_record(), "failure": ref,
+                                "review_scope": review_scope(invocation_config, stage, eff, input_identity,
+                                                             semantic_context["controller_review_basis"]["source_hash"]),
                                 **({"invalid_selections": failure_error.invalid_selections}
                                    if getattr(failure_error, "invalid_selections", None) else {}),
                                 "response": getattr(failure_error, "response", None)}, "rejected_ordinary_review")

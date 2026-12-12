@@ -2655,3 +2655,116 @@ async def test_prototype_answer_positions_fill_later_clauses_and_supplement_only
     assert coverage[deferred["id"]]["status"] == "later_stage"
     assert coverage[deferred["id"]]["evidence_refs"] == ["requirements"]
     assert len(browser_calls) == 1 and approvals == ["prototype-approval"]
+
+
+@pytest.mark.parametrize("change", ["model", "provider", "legacy", "legacy_provider", "between_rounds",
+                                     "occupied", "scope", "other_option", "profile"])
+async def test_coverage_supplement_honors_user_selection(product, monkeypatch, change):
+    from test_candidate_workspace import sealed
+
+    from auto_agents_2 import authority_completion, completion_dispatch
+    from auto_agents_2.candidate_workspace import WorkspaceAccess, source_identity_scope
+    from auto_agents_2.models import ReviewResult
+    from auto_agents_2.ordinary_provider_ticket import coverage_source
+
+    engine, source, alias, kind, _ = product
+    store, run = engine.store, source.run
+    candidates, spec = engine.authoring.candidates, make_spec(source)
+    ref = sealed(candidates, candidates.create(spec, source.base), lambda work: None)
+    candidates.precheck(ref)
+    candidates.authorize_execution(ref)
+    metadata = IntakeMetadata(summary="Review fixture").model_dump()
+    store.checkpoint(run, "candidate/clarify", {"spec": spec.model_dump(), "candidate": ref.model_dump(),
+                                                "metadata": metadata, "phase": "sealed"})
+    case = "authority-completion" if change in {"between_rounds", "occupied"} else "authority-completion-lines-negative"
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case=case)
+    config = engine.config.load().model_dump(mode="json")
+    other = "antigravity" if kind == "codex" else "codex"
+    config["providers"][other]["binary"] = config["providers"][alias]["binary"]
+    config["providers"][other]["extra_args"] = ["--model", "second-fixture-model"]
+    if change in {"legacy", "legacy_provider"}:
+        config["providers"][alias]["extra_args"] = []
+    write_json(engine.config.path, config)
+    original = engine.config.resolve_ordinary("coverage_review")["fingerprint"]
+    operation = "coverage-review/0"
+    access = WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal)
+    data = candidates.record(ref)
+
+    async def review():
+        return await engine._invoke("coverage_review", {"assessment": metadata, "candidate_seal": ref.seal},
+            ReviewResult, Path(ref.source), run, operation, fresh=True, workspace_access=access)
+
+    class Pause(Exception):
+        pass
+
+    normal_round = completion_dispatch.run_round
+    async def pause(current):
+        if current.state["round"] == 1:
+            return await normal_round(current)
+        raise Pause
+
+    def pause_before_marker(*args):
+        raise Pause
+
+    with (launch.controller_lock(store.root), coverage_source(store, ref, operation),
+          source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"])):
+        with monkeypatch.context() as patch:
+            if change in {"between_rounds", "occupied"}:
+                patch.setattr(completion_dispatch, "run_round", pause)
+            else:
+                patch.setattr(authority_completion, "marker", pause_before_marker)
+            with pytest.raises(Pause):
+                await review()
+        claim = store.get(run, "infra/" + operation + "/" + alias)
+        slot = "review-completion/rejections/" + claim["attempt"]
+        if change in {"legacy", "legacy_provider"}:
+            evidence = engine.artifacts.json(store.get(run, slot))
+            evidence.pop("review_scope")
+            store.checkpoint(run, slot, engine.artifacts.put(evidence, "rejected_ordinary_review"))
+        saved = store.get(run, slot)
+        if change in {"provider", "legacy_provider", "between_rounds", "occupied"}:
+            home = engine.project.parent / "synthetic-linux-home"
+            (home / (".codex" if other == "codex" else ".gemini")).mkdir(mode=0o700)
+            program = Path(engine.sandbox.binary)
+            program.write_text(program.read_text().replace(f"sys.argv[0], {kind!r}", f"sys.argv[0], {other!r}"))
+            if change == "occupied":
+                with store.connect() as db:
+                    key, = store.checkpoint_keys_db(db, run, prefix="authority-review-completion/")
+                child = key + "/round/2"
+                store.checkpoint(run, "infra/" + child + "/" + alias,
+                                 {"operation": child, "pending": True, "status": "reserved"})
+            old, new = engine.config.activate(other)
+            store.event(None, "provider.changed", {"from": old, "to": new, "reason": "explicit"})
+        else:
+            config["providers"][alias]["extra_args"] = ["--model", "updated-fixture-model", "--effort", "high"]
+            if change == "profile":
+                config["efforts"]["coverage_review"] = "deep"
+                config["providers"][alias]["extra_args"] = []
+                config["providers"][alias]["profile_map"]["deep"].update(model="profile-model", effort="high")
+            if change == "other_option":
+                config["providers"][alias]["extra_args"].extend(["--print-timeout", "10"])
+            if change == "scope":
+                config["sensitive_paths"].append("private-input")
+            write_json(engine.config.path, config)
+        selected = engine.config.resolve_ordinary("coverage_review")
+        assert selected["fingerprint"] != original
+        if change in {"other_option", "scope", "occupied"}:
+            with pytest.raises(StateConflict):
+                await review()
+            assert len([e for e in store.events(run) if e["kind"] == "agent.started"]) == (2 if change == "occupied" else 1)
+            return
+        result = await review()
+        assert result.approved == (change == "between_rounds")
+        assert store.get(run, slot) == saved
+        assert store.get(run, "infra/" + operation + "/" + alias) == claim
+        assert store.get(run, "provider-cleanup/" + claim["attempt"])["config_hash"] == original
+        logical = store.get(run, "invocation/" + operation)
+        state = store.get(run, logical["completion"])
+        assert state["original_selection"] == {"provider": alias, "selection": original}
+        child = logical["completion"] + "/round/" + str(state["round"] - 1)
+        assert state["round_selections"][child] == {"provider": selected["provider"],
+                                                  "selection": selected["fingerprint"]}
+        if change == "between_rounds":
+            assert state["round_selections"][logical["completion"] + "/round/1"]["selection"] == original
+        assert (await review()) == result
+        assert len([e for e in store.events(run) if e["kind"] == "agent.started"]) == state["round"]
