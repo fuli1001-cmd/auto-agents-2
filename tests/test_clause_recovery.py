@@ -755,13 +755,18 @@ def test_schedule_can_own_an_acceptance_number():
         "AC-02", "estimate"}
 
 
-def test_same_schedule_row_requires_distinct_frozen_obligations(tmp_path, monkeypatch):
+@pytest.mark.parametrize("quoted_tail", [False, True])
+def test_same_schedule_row_requires_distinct_frozen_obligations(tmp_path, monkeypatch, quoted_tail):
     engine, rid, _, _, _ = setup(tmp_path)
     store = engine.store
     receipts = {}
     monkeypatch.setattr(engine.authority, "receipt", lambda rid, raw: receipts[digest(raw)])
     first, second, third = "卡片无独立详情键", "横竖图等比留白", "详情展示故事"
-    text = f"| AC-03 | {first}；{second}。{third}。 |"
+    row = f"| AC-03 | {first}；{second}。{third}。 |"
+    if quoted_tail:
+        # A separate table header is also a substring of the first obligation.
+        row = f"| AC-03 | {first}；保持原始比例，{second}。{third}。 |"
+    text = f"| 卡片 | 类型 |\n{row}" if quoted_tail else row
     criteria = ["input:goals", "stage:acceptance-schedule"]
 
     def draft(number, missing, quoted, parent=None, *, source=text, behavior=None, dispute=None):
@@ -770,7 +775,7 @@ def test_same_schedule_row_requires_distinct_frozen_obligations(tmp_path, monkey
         schedule = [dict(key="layout", requirement_id="FR-02", source_ref="input", quote=quoted, behavior=behavior)]
         metadata = {"document_refs": [{"seal": seal}], "acceptance_schedule": schedule}
         basis = {"scope": "coverage_review", "sources": {"input": {"kind": "submitted_input", "text": source}}}
-        proofs = [dict(finding_index=0, criterion_id=criteria[0], owner="clarify", kind="defect", source_quote=text),
+        proofs = [dict(finding_index=0, criterion_id=criteria[0], owner="clarify", kind="defect", source_quote=row),
                   dict(finding_index=1, criterion_id=criteria[1], owner="clarify", kind="source_dispute",
                        method_quote=dispute or behavior)]
         review = {"approved": False, "summary": str(number), "authority": {
@@ -821,10 +826,14 @@ def test_same_schedule_row_requires_distinct_frozen_obligations(tmp_path, monkey
                                         "change_verification", ("FR-02", "layout")])
     owner = digest(a["candidate"])
     store.checkpoints(rid, {row_key: owner, "candidate/clarify-history/" + digest(a): a})
+    ambiguous = draft(2, second, first, a, source=text + f"\n{second}。")
+    assert not repair_history._schedule_obligations(engine, rid, ambiguous, {})
     for bad in [
         draft(2, first, first, a),  # same underlying issue, changed behavior and finding wording
         draft(2, "比例不对", first, a),  # paraphrase without a source citation
         draft(2, second + "、" + first, first, a),  # mixed old and new
+        draft(2, second[1:], first, a),  # partial quote
+        draft(2, f"{second}」和「{third}", first, a),  # two distinct citations
         draft(2, second, first, a, source=text + " changed"),
         draft(2, second, third, a),  # missing evidence for the earlier correction
         draft(2, second, first + " unverified suffix", a),
@@ -843,4 +852,7 @@ def test_same_schedule_row_requires_distinct_frozen_obligations(tmp_path, monkey
     for repeated in (first, second):
         with pytest.raises(RecoveryPathExhausted):
             compare(c, draft(4, repeated, third, c))
+    if quoted_tail:
+        with pytest.raises(RecoveryPathExhausted):
+            compare(c, draft(4, f"保持原始比例，{second}", third, c))
     assert store.get(rid, row_key) == owner

@@ -125,6 +125,29 @@ class _ObligationChange(NamedTuple):
     current: str
 
 
+_INPUT_BOUNDARIES = re.compile(r"[。；;|\n]")
+
+
+def _cited_input_clauses(units, quote, evidence):
+    # Match whole units within the review's source span. A table header elsewhere
+    # in the input may also occur as a word inside the quoted requirement.
+    clauses = set()
+    for part in _INPUT_BOUNDARIES.split(quote):
+        unit = part.strip()
+        if unit not in units:
+            continue
+        if unit in evidence:
+            clauses.add((unit, unit))
+            continue
+        # A verbatim, delimited final clause can identify the obligation. Keep
+        # the full unit as its trial identity so expanding the quote cannot retry it.
+        _, comma, tail = unit.rpartition("，")
+        tail = tail.strip()
+        if comma and tail and f"「{tail}」" in evidence:
+            clauses.add((unit, tail))
+    return clauses
+
+
 def _schedule_obligations(engine, rid, draft, guards):
     """Pair a verified input citation with the dispute about that exact scheduled behavior."""
     reviewed = _intake_review_rows(engine, rid, draft, guards)
@@ -137,7 +160,7 @@ def _schedule_obligations(engine, rid, draft, guards):
     if source.get("kind") != "submitted_input":
         return {}
     text = source["text"]
-    units = {unit.strip() for unit in re.split(r"[。；;|\n]", text)}
+    units = {unit.strip() for unit in _INPUT_BOUNDARIES.split(text)}
     units = {unit for unit in units if unit and not re.fullmatch(r"(?:AC|FR)-[0-9]+", unit)}
     schedule = {(r["requirement_id"], r["key"]): r for r in draft["metadata"].get("acceptance_schedule") or []}
     citations, disputes = {}, {}
@@ -152,7 +175,7 @@ def _schedule_obligations(engine, rid, draft, guards):
             # broad table row nor a reviewer paraphrase identifies a new obligation.
             quote = proof["source_quote"]
             evidence = review["findings"][index]["evidence"]
-            clauses = {unit for unit in units if unit in quote and unit in evidence}
+            clauses = _cited_input_clauses(units, quote, evidence)
             for row in rows:
                 citations.setdefault(row, []).append((identity, clauses))
         elif proof["criterion_id"] == "stage:acceptance-schedule" and proof["kind"] == "source_dispute":
@@ -167,9 +190,9 @@ def _schedule_obligations(engine, rid, draft, guards):
         goal, clauses = citations[row][0]
         if len(clauses) != 1:
             continue
-        clause, = clauses
+        (unit, clause), = clauses
         if text.count(clause) == 1:
-            result[row] = (goal, disputes[row][0], digest(text), clause, schedule[row])
+            result[row] = (goal, disputes[row][0], digest(text), unit, clause, schedule[row])
     return result
 
 
@@ -189,13 +212,13 @@ def _changed_obligations(engine, rid, pending, guards):
     previous = _schedule_obligations(engine, rid, parent, guards)
     changed = {}
     for row in current.keys() & previous.keys():
-        goal, dispute, source, clause, after = current[row]
-        old_goal, old_dispute, old_source, old_clause, before = previous[row]
-        if (source != old_source or clause == old_clause or before["behavior"] == after["behavior"]
+        goal, dispute, source, unit, _, after = current[row]
+        old_goal, old_dispute, old_source, old_unit, old_clause, before = previous[row]
+        if (source != old_source or unit == old_unit or before["behavior"] == after["behavior"]
                 or old_clause in before["quote"] or old_clause not in after["quote"]):
             continue
         for new, old in ((goal, old_goal), (dispute, old_dispute)):
-            changed[new, old, row[1]] = _ObligationChange(row, digest([source, old_clause]), digest([source, clause]))
+            changed[new, old, row[1]] = _ObligationChange(row, digest([source, old_unit]), digest([source, unit]))
     return changed
 
 
