@@ -514,14 +514,18 @@ def _antigravity_billing_settings(pairs):
     return dict(pairs)
 
 
-def validate_extra_args(args: list[str], *, kind: str = "") -> None:
+def validate_extra_args(args: list[str], *, kind: str = "", model_selection_only: bool = False) -> None:
     settings_seen = False
-    permitted_values = {"--model", "-m", "--effort", "--print-timeout"}
+    permitted_values = {"--model", "-m", "--effort"}
+    permitted_settings = {"model", "model_reasoning_effort"}
+    if not model_selection_only:
+        permitted_values.add("--print-timeout")
+        permitted_settings.update({"model_provider", "service_tier"})
     i = 0
     while i < len(args):
         arg = args[i]
         key = arg.split("=", 1)[0]
-        if key == "--settings" and kind == "antigravity" and not settings_seen:
+        if key == "--settings" and kind == "antigravity" and not settings_seen and not model_selection_only:
             value = arg.partition("=")[2] if "=" in arg else args[i + 1] if i + 1 < len(args) else ""
             try:
                 settings = json.loads(value, object_pairs_hook=_antigravity_billing_settings)
@@ -544,7 +548,7 @@ def validate_extra_args(args: list[str], *, kind: str = "") -> None:
             setting, separator, value = args[i + 1].partition("=")
             if not separator or not value.strip().strip("\"'"):
                 raise ConfigurationError("Unsupported provider argument or setting (value omitted)")
-            if setting not in {"model", "model_provider", "model_reasoning_effort", "service_tier"}:
+            if setting not in permitted_settings:
                 raise ConfigurationError("Unsupported provider argument or setting (value omitted)")
             i += 2
             continue

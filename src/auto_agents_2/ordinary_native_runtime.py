@@ -17,11 +17,11 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import PolicyViolation, ToolchainUnavailable
+from .config import validate_extra_args
+from .errors import ConfigurationError, PolicyViolation, ToolchainUnavailable
 from .native_executable import ExecutableObservation
 from .provider_permissions import ProviderMount, canonical_path, invocation_environment
 from .safe_files import directory_fd
-
 
 _BASE_ENV = frozenset({
     "HOME", "PATH", "TMPDIR", "LANG", "LC_ALL",
@@ -130,7 +130,6 @@ def _system_rows():
 def _codex_review_mode_is_compatible(workspace, app, profile):
     if os.path.lexists(workspace / ".codex" / "config.toml"):
         return False
-    from .errors import ConfigurationError
     from .transports import native_input_bytes
 
     try:
@@ -150,8 +149,13 @@ def _codex_review_mode_is_compatible(workspace, app, profile):
 
 def _codex_review_argv(ticket, effective, app, argv):
     """Narrow a legacy writable default while preserving the selected model profile."""
-    if ((ticket.kind, ticket.role) != ("codex", "read_only") or effective["args"]
-            or not _codex_review_mode_is_compatible(ticket.workspace, app, effective["native_profile"])):
+    if (ticket.kind, ticket.role) != ("codex", "read_only"):
+        return argv
+    try:
+        validate_extra_args(effective["args"], kind="codex", model_selection_only=True)
+    except ConfigurationError:
+        return argv
+    if not _codex_review_mode_is_compatible(ticket.workspace, app, effective["native_profile"]):
         return argv
     return (*argv[:2], "-s", "read-only", *argv[2:])
 
