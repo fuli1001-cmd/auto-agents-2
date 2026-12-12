@@ -39,7 +39,7 @@ if "controller_answer_positions" in globals().get("context", {}):
     result = native_answers(result, context["controller_answer_positions"], schema,
         criteria=context.get("controller_review_basis", {}).get("criteria", []),
         sources=context.get("controller_review_basis", {}).get("sources", {}))
-    if case == "authority-completion-lines-negative" and not context.get("authority_completion"):
+    if case in {"authority-completion-lines-negative", "authority-completion-legacy-negative"} and not context.get("authority_completion"):
         findings = [f for row in result["authority"]["coverage"].values() if row for f in row["findings"]]
         findings[0]["proof"]["source_lines"] = {"first": 999999, "last": 999999}
     response = json.dumps(result)
@@ -107,12 +107,14 @@ elif case.startswith("authority-completion"):
     preview = context.get("review_kind") == "preview_contract"
     if supplement := context.get("authority_completion"):
         pending = supplement["pending_criterion_ids"]
-        if case == "authority-completion-lines-negative":
+        if case in {"authority-completion-lines-negative", "authority-completion-legacy-negative"}:
             assert len(pending) == 1 and supplement["corrections"][pending[0]]["invalid_selections"]
         if case == "authority-completion-revision":
             assert pending == [] and supplement["revision_feedback"]["missing_field"] == "authority.revision_dispositions"
         assert not set(pending).intersection(supplement["retained_items"])
         body["authority"]["coverage"] = [r for r in body["authority"]["coverage"] if r["criterion_id"] in pending][:1]
+        if case == "authority-completion-empty":
+            body["authority"]["coverage"] = []
         if preview:
             source_hash, index = supplement["pending_actions"][0]
             result = {"response": {"review": body, "mappings": [dict(source_preview_hash=source_hash,
@@ -126,7 +128,10 @@ elif case.startswith("authority-completion"):
                 if prior := supplement.get("prior_findings"):
                     result["dispositions"] = [dict(finding_hash=k, criterion_id=blocker, evidence_refs=["candidate"],
                         reason="The retained candidate still violates this criterion.") for k in prior]
-    elif case == "authority-completion-lines-negative":
+    elif case in {"authority-completion-lines-negative", "authority-completion-legacy-negative",
+                  "authority-completion-reuse", "authority-completion-reuse-negative"}:
+        if case == "authority-completion-legacy-negative":
+            print("Example diagnostic", file=sys.stderr, flush=True)
         result = body
     elif case == "authority-completion-revision":
         if "-C" in provider:
@@ -1499,7 +1504,9 @@ async def test_resume_frozen_task_protection_diagnosis(product, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["authority-completion", "authority-completion-negative",
-                                  "authority-completion-revision", "authority-completion-lines-negative"])
+                                  "authority-completion-revision", "authority-completion-lines-negative",
+                                  "authority-completion-reuse", "authority-completion-reuse-negative",
+                                  "authority-completion-empty", "authority-completion-legacy-negative"])
 async def test_ordinary_coverage_collects_only_missing_rows_and_replays(product, monkeypatch, case):
     from test_candidate_workspace import sealed
 
@@ -1525,11 +1532,35 @@ async def test_ordinary_coverage_collects_only_missing_rows_and_replays(product,
     work, operation = Path(ref.source), "coverage-review/0"
     access = WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal)
     data = candidates.record(ref)
+    if case.startswith("authority-completion-reuse"):
+        from auto_agents_2.review_authority import InvalidAuthorityReview
+        def reject_old_response(rid, op, result, context, artifacts):
+            assert op == operation
+            raise InvalidAuthorityReview("previous_validator", result.model_dump())
+        monkeypatch.setattr(engine.agent, "_validate_ordinary_review", reject_old_response)
+    if case == "authority-completion-legacy-negative":
+        from auto_agents_2.provider_failure import ProviderFailureFacts
+        record = ProviderFailureFacts.record
+        def legacy(self, **params):
+            fact = record(self, **params)
+            return {k: v for k, v in fact.items() if not k.startswith("stderr_")}
+        monkeypatch.setattr(ProviderFailureFacts, "record", legacy)
     async def review():
         return await engine._invoke("coverage_review", {"assessment": metadata, "candidate_seal": ref.seal},
             ReviewResult, work, run, operation, fresh=True, workspace_access=access)
     with (launch.controller_lock(store.root), coverage_source(store, ref, operation),
           source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"])):
+        if case == "authority-completion-empty":
+            from auto_agents_2.review_completion import ReviewCompletionStopped
+            for _ in range(2):
+                with pytest.raises(ReviewCompletionStopped, match="完整重审"):
+                    await review()
+            assert len([event for event in store.events(run) if event["kind"] == "agent.started"]) == 2
+            return
+        if case == "authority-completion-legacy-negative" and kind != "codex":
+            with pytest.raises(StateConflict, match="标准错误"):
+                await review()
+            return
         result = await review()
         assert result.approved == approved
         assert bool(result.findings) != approved
@@ -1539,13 +1570,18 @@ async def test_ordinary_coverage_collects_only_missing_rows_and_replays(product,
         if case == "authority-completion-revision":
             assert state["round"] == 2 and result.authority.revision_dispositions == []
             assert state["revision_feedback"] == {"previous_dispositions": []}
-        elif case == "authority-completion-lines-negative":
+        elif case.startswith("authority-completion-reuse"):
+            assert state["reused_original"] and state["round"] == 1
+            assert len([event for event in store.events(run) if event["kind"] == "agent.started"]) == 1
+        elif case in {"authority-completion-lines-negative", "authority-completion-legacy-negative"}:
             assert state["round"] == 2 and len(state["dispositions"]) == 1
+            assert bool(state.get("legacy_stderr")) == (case == "authority-completion-legacy-negative")
         else:
+            assert state["full_review"]
             assert len(state["items"]) == state["round"] - 1
         assert store.get(run, "provider-result/" + operation) is None
         assert (await review()) == result
-        child = next(k for k in state["observations"] if k.startswith("provider-cleanup/"))
+        child = next(k for k in state["observations"] if k.startswith("provider-cleanup/") or k == state["source"])
         store.checkpoint(run, child, {})
         with pytest.raises(StateConflict):
             await review()

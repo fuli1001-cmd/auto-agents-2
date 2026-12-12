@@ -20,7 +20,34 @@ _PHASES = ("structured_response", "response_schema_validation")
 UNRESOLVED_STDERR = "原审查的标准错误输出未能核实，自动补审已暂停。"
 
 
-def rejected(store, artifacts, db, get, *, run, stage, operation, provider, selection, attempt, identity, role):
+def _legacy_review_diagnostic(db, fact, failure):
+    """Require a complete legacy stderr observation with no reported native failure."""
+    stream = fact.get("streams", {}).get("stderr")
+    if (fact.get("kind") != "codex" or fact.get("phase") != "structured_response"
+            or any(k.startswith("stderr_") for k in fact)
+            or fact.get("errors") != [] or fact.get("terminal_failures") != []
+            or fact.get("tool_errors") != [] or fact.get("tool_errors_truncated") is not False
+            or fact.get("os_errno") is not None or not isinstance(stream, dict)
+            or type(stream.get("chunks")) is not int or stream["chunks"] < 1
+            or type(stream.get("bytes")) is not int or stream["bytes"] < 1
+            or not isinstance(stream.get("sha256"), str) or len(stream["sha256"]) != 64):
+        return False
+    # Progress events are sampled. Missing events cannot account for unobserved chunks.
+    finished = db.execute(
+        "SELECT json_extract(data,'$.diagnostic'), json_extract(data,'$.complete'), "
+        "json_extract(data,'$.failure_observation.hash') FROM events WHERE run_id=? AND kind='agent.finished' "
+        "AND json_extract(data,'$.attempt')=?", (fact["run_id"], fact["attempt"])).fetchall()
+    if len(finished) != 1 or tuple(finished[0]) != ("invalid_structured_response", 1, failure["hash"]):
+        return False
+    events = db.execute(
+        "SELECT json_extract(data,'$.detail') FROM events WHERE run_id=? AND kind='agent.output' "
+        "AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.stream')='stderr'",
+        (fact["run_id"], fact["attempt"])).fetchall()
+    return len(events) == stream["chunks"] and all(row[0] == "provider 诊断输出" for row in events)
+
+
+def rejected(store, artifacts, db, get, *, run, stage, operation, provider, selection, attempt, identity, role,
+             review_evidence=None):
     claim_key = "infra/" + operation + "/" + provider
     claim = get(claim_key) or {}
     invocation, result = "invocation/" + operation, "provider-result/" + operation
@@ -43,9 +70,14 @@ def rejected(store, artifacts, db, get, *, run, stage, operation, provider, sele
     if ("stderr" in streams or "stderr" in (fact.get("error_sources") or ())
             or "stderr_classification" in fact):
         classification = stderr_classification(fact.get("kind"), streams.get("stderr"))
-        if (classification == "unclassified" or fact.get("stderr_classification", classification) != classification
+        if (fact.get("stderr_classification", classification) != classification
                 or set(streams) != {"stderr"} or fact.get("last_terminal") != {"event": "turn.completed"}):
             raise StateConflict(UNRESOLVED_STDERR, evidence_refs=["provider-failure/" + claim["attempt"]])
+        if classification == "unclassified":
+            failure = rows["provider-failure/" + claim["attempt"]]
+            if role != "read_only" or review_evidence is None or not _legacy_review_diagnostic(db, fact, failure):
+                raise StateConflict(UNRESOLVED_STDERR, evidence_refs=["provider-failure/" + claim["attempt"]])
+            review_evidence["legacy_stderr"] = failure
         expected.append("stderr")
     if fact.get("error_sources") != expected:
         raise StateConflict("原调用含有未解决的错误，无法自动补审。")

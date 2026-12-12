@@ -74,6 +74,25 @@ def _joined(response, basis, items):
     return {**response.model_dump(), "review": review} if hasattr(response, "review") else review
 
 
+def _revalidate_original(engine, rid, request, schema, evidence):
+    """Revalidate a complete, previously rejected proposal before scheduling any child."""
+    raw = evidence["response"]
+    if not isinstance(raw, dict) or evidence.get("invalid_selections"):
+        return None
+    try:
+        result = schema.model_validate(raw)
+        if result.model_dump(mode="json") != raw:
+            return None
+        engine.authority.validate(rid, result, request)
+        if request["controller_review_basis"]["scope"] == "preview_contract" and result.review.approved:
+            from .preview_evidence import PreviewEvidence
+            if not PreviewEvidence.comparison_valid(result, request["preview_contracts"]):
+                return None
+    except (InvalidAuthorityReview, ValidationError):
+        return None
+    return result
+
+
 def original(engine, rid, operation, request, schema, work, access, slot, rejection_key, rejection):
     store, basis = engine.store, request["controller_review_basis"]
     cfg = engine.config.load()
@@ -98,9 +117,10 @@ def original(engine, rid, operation, request, schema, work, access, slot, reject
             raise StateConflict("补审所引用的完整审查与原始派发不符。")
         identity = invocation_identity(stage, request, schema, work, cfg, tree_hash(work),
                                       digest(["ordinary-shared-transport-v1", cfg.active_provider, ticket["selection"]]))
+        diagnostic = {}
         rows = completion_dispatch.rejected(store, engine.artifacts, db, get, run=rid, stage=stage, operation=operation,
             provider=cfg.active_provider, selection=ticket["selection"], attempt=ticket["logical_attempt"],
-            identity=identity, role="read_only")
+            identity=identity, role="read_only", review_evidence=diagnostic)
         claim_key = "infra/" + operation + "/" + cfg.active_provider
         claim = rows[claim_key]
         if digest(ticket) != claim["owner"] or rows["provider-failure/" + claim["attempt"]] != evidence["failure"]:
@@ -113,7 +133,7 @@ def original(engine, rid, operation, request, schema, work, access, slot, reject
                 raise StateConflict("原始审查依据已经变化。")
             rows[name] = value
         rows.update({slot: ref, rejection_key: rejection})
-    return evidence, {name: digest(value) for name, value in rows.items()}
+    return {**evidence, **diagnostic}, {name: digest(value) for name, value in rows.items()}
 
 
 async def resume(engine, rid, stage, operation, request, schema, work, access, slot, rejection_key, rejection):
@@ -135,6 +155,7 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
 
     state = store.get(rid, key)
     if state is None:
+        recovered = _revalidate_original(engine, rid, request, schema, evidence)
         items, errors = {}, {}
         disputed = {}
         mapping_items = {}
@@ -178,7 +199,21 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                  "feedback": rejection.get("authority_validation", {}).get("code")}
         if revision_feedback is not None:
             state["revision_feedback"] = revision_feedback
+        if evidence.get("legacy_stderr"):
+            # A legacy stream is still unclassified. Only a complete local revalidation or a
+            # targeted supplement of correctly bound items can use this historical response.
+            if recovered is None and (not items or not corrections or len(items) + len(corrections) != len(ids)):
+                raise StateConflict(completion_dispatch.UNRESOLVED_STDERR)
+            state["legacy_stderr"] = evidence["legacy_stderr"]
+        if recovered is not None:
+            state["result"] = engine.artifacts.put(recovered.model_dump(), stage)
+            state["reused_original"] = True
+            state["observations"] = {slot: guards[slot]}
+        elif not items and not mapping_items:
+            state["full_review"] = True
         session.save(None, state)
+    elif evidence.get("legacy_stderr") != state.get("legacy_stderr"):
+        raise StateConflict("原始审查的诊断记录与已保存的恢复依据不符。")
 
     async def step(state):
         pending = [cid for cid in ids if cid not in state["items"]]
@@ -187,6 +222,10 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                    "instruction": "Return response with coverage and findings only for pending IDs. The verdict, "
                    "adopted choices, preservation obligations and all stage-specific fields apply to the entire "
                    "review. Keep retained blockers. Identify every evidence gap against its actual criterion."}}
+        if state.get("full_review") and state["round"] == 1:
+            context["authority_completion"]["instruction"] = (
+                "Review the complete frozen candidate and all supplied criteria independently. "
+                "Account for any prior objections. Include the overall verdict and all required mappings.")
         if "revision_feedback" in state:
             context["authority_completion"]["revision_feedback"] = {
                 **state["revision_feedback"], "instruction": "Supply revision_dispositions for the entire revision. "
@@ -255,12 +294,16 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                 mapping.model_dump() for mapping in _body(part.response).authority.revision_dispositions]}
         if result is not None:
             updated["result"] = engine.artifacts.put(result.model_dump(), stage)
+        elif state.get("full_review") and not items and not mapping_items:
+            updated["stopped"] = "完整重审未取得可核验的条目，已保留原审查及本轮记录。"
         elif review_completion.stalled(updated):
             updated["stopped"] = "独立补审连续两轮没有进展，已保留逐项结果。"
         return updated
 
     def publish(state):
         result = schema.model_validate(engine.artifacts.json(state["result"]))
+        if state.get("reused_original") and result != _revalidate_original(engine, rid, request, schema, evidence):
+            raise StateConflict("复用的审查答复与原始记录不符。")
         engine.authority.validate(rid, result, request)
         engine.authority.record(rid, result, request, operation)
         result_key = "invocation/" + operation
@@ -319,6 +362,11 @@ def replay(engine, rid, stage, operation, request, schema, work, access, rejecti
         expected = invocation_identity(stage, request, schema, work, engine.config.load(), tree_hash(work),
                                       digest([ORDINARY_EXECUTION_PROTOCOL, stage, selection]))
         result = schema.model_validate(engine.artifacts.json(state["result"]))
+        if state.get("reused_original"):
+            slot = state["source"]
+            if (state["observations"] != {slot: guards[slot]} or state["round"] != 1
+                    or result != _revalidate_original(engine, rid, request, schema, engine.artifacts.json(get(slot)))):
+                raise StateConflict("复用的审查答复缺少原始凭据。")
         if logical != {"identity": expected, "workspace_access": digest(access.model_dump()), "candidate_seal": access.input_seal,
                        "completion": key, "result": result.model_dump(), "artifact": state["result"],
                        "execution_provider": engine.config.load().active_provider, "execution_protocol": ORDINARY_EXECUTION_PROTOCOL}:

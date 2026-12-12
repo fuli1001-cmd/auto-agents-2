@@ -599,3 +599,31 @@ def test_completion_stderr_requires_an_exact_known_stream(tmp_path, monkeypatch,
             message, _ = question_for_display(exc.value.requirement.prompt(),
                 choice_spec(["recheck", "pause"], yes_no=True))
             assert completion_dispatch.UNRESOLVED_STDERR in message
+
+
+def test_legacy_stderr_is_limited_to_matching_review_events():
+    import sqlite3
+    from contextlib import closing
+    from auto_agents_2.completion_dispatch import _legacy_review_diagnostic
+
+    observed = ProviderFailureFacts("codex")
+    observed.stream("stderr", b"fixture diagnostic")
+    fact = observed.record(run_id="r", attempt="a", stage="coverage_review", operation="op", provider="codex",
+        input_identity="bound", process=SimpleNamespace(returncode=0),
+        decoder=SimpleNamespace(finished=True, error=None), phase="structured_response", error=None)
+    legacy = {k: v for k, v in fact.items() if not k.startswith("stderr_")}
+    pointer = {"hash": digest(legacy)}
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE events (run_id, kind, data)")
+        def event(kind, **data):
+            db.execute("INSERT INTO events VALUES ('r', ?, ?)", (kind, json.dumps({"attempt": "a", **data})))
+        event("agent.finished", diagnostic="invalid_structured_response", complete=True, failure_observation=pointer)
+        assert not _legacy_review_diagnostic(db, legacy, pointer)
+        event("agent.output", stream="stderr", detail="provider 诊断输出")
+        assert _legacy_review_diagnostic(db, legacy, pointer)
+        assert not _legacy_review_diagnostic(db, legacy, {"hash": "changed"})
+        assert not _legacy_review_diagnostic(db, fact, pointer)
+        assert not _legacy_review_diagnostic(db, {**legacy, "tool_errors": [{"error": "denied"}]}, pointer)
+        db.execute("DELETE FROM events WHERE kind='agent.output'")
+        event("agent.output", stream="stderr", detail="provider 认证或权限异常")
+        assert not _legacy_review_diagnostic(db, legacy, pointer)
