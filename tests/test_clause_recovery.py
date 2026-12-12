@@ -627,22 +627,24 @@ async def test_resume_rejected_intake_uses_exact_repair_question(tmp_path, monke
     assert store.get(rid, "repair/intake/topic")["candidate"] == pending["candidate"]
 
 
-def test_intake_trials_distinguish_schedule_rows_under_one_criterion(tmp_path, monkeypatch):
+@pytest.fixture
+def intake_trials(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     engine, rid, _, _, _ = setup(tmp_path)
-    store = engine.store
     criterion = "stage:acceptance-schedule"
     finding = {"finding_index": 0, "criterion_id": criterion, "owner": "clarify", "kind": "source_dispute"}
     basis = {"scope": "coverage_review"}
     topic = repair_history._review_topic("clarify", finding, basis)
     receipts = {}
 
-    def draft(number, key, *, bound=True):
+    def draft(number, key, *, bound=True, location=None, extra=()):
         seal = {"hash": str(number)}
         metadata = {"document_refs": [{"seal": seal}],
-                    "acceptance_schedule": [{"requirement_id": "R1", "key": key}]}
-        location = "assessment.acceptance_schedule." + key if bound else "Unspecified row"
+                    "acceptance_schedule": [{"requirement_id": "R1", "key": key},
+                                            *({"requirement_id": rid, "key": name} for rid, name in extra)]}
+        if location is None:
+            location = "assessment.acceptance_schedule." + key if bound else "Unspecified row"
         review = {"approved": False, "summary": str(number), "authority": {"findings": [finding]},
                   "findings": [{"location": location, "evidence": key}]}
         review_hash = digest(review)
@@ -658,6 +660,12 @@ def test_intake_trials_distinguish_schedule_rows_under_one_criterion(tmp_path, m
             target="criterion/" + criterion, strategy="change_verification")])
         return result, observed
 
+    return engine, rid, topic, draft, trial
+
+
+def test_intake_trials_distinguish_schedule_rows_under_one_criterion(intake_trials):
+    engine, rid, topic, draft, trial = intake_trials
+    store = engine.store
     previous = draft(1, "remaining-budget")
     result, observed = trial(previous)
     coarse, = repair_history.trial_keys(result, observed, {topic: {}})
@@ -684,3 +692,56 @@ def test_intake_trials_distinguish_schedule_rows_under_one_criterion(tmp_path, m
     updates = repair_history.intake_trial_updates(engine, rid, draft(7, "prototype-controls"),
                                                   result, observed, {topic: {}}, {})
     assert len(updates) == 1 and coarse not in updates and scoped not in updates
+
+
+def test_intake_trials_compare_every_named_row_and_keep_the_historical_owner(intake_trials):
+    engine, rid, topic, draft, trial = intake_trials
+    store = engine.store
+    old = draft(1, "pagination", extra=[("R2", "cost-copy")],
+                location="assessment.acceptance_schedule.pagination；acceptance_schedule.cost-copy")
+    coarse, = repair_history.trial_keys(*trial(old), {topic: {}})
+    history = "candidate/clarify-history/" + digest(old)
+    owner = digest(old["candidate"])
+    store.checkpoints(rid, {history: old, coarse: owner})
+
+    def updates(candidate):
+        return repair_history.intake_trial_updates(engine, rid, candidate, *trial(candidate), {topic: {}}, {})
+
+    current = draft(2, "prototype-controls", extra=[("R1", "runtime-layout")],
+                    location="FR-02[0]、prototype-controls、runtime-layout")
+    scoped = updates(current)
+    assert len(scoped) == 2 and coarse not in scoped
+    store.checkpoints(rid, scoped)
+    assert updates(current) == scoped
+    assert store.get(rid, coarse) == owner
+    for later in [
+        draft(3, "prototype-controls", location="prototype-controls"),
+        draft(4, "runtime-layout", location="acceptance_schedule.runtime-layout；规格第 325 行"),
+        draft(5, "new", extra=[("R1", "runtime-layout")], location="runtime-layout、new"),
+        draft(6, "new", extra=[("R2", "cost-copy")], location="new、cost-copy"),
+        draft(7, "pagination", location="pagination"),
+    ]:
+        with pytest.raises(RecoveryPathExhausted):
+            updates(later)
+    for location in ("restart", "acceptance_schedule.restart；规格第 325 行", "requirements.md:325，restart"):
+        assert len(updates(draft(8, "restart", location=location))) == 1
+
+
+@pytest.mark.parametrize("location,extra", [
+    ("ambiguous", [("R2", "ambiguous")]),
+    ("ambiguous、new", [("R2", "ambiguous"), ("R1", "new")]),
+    ("unknown、ambiguous", []),
+    ("acceptance_schedule.unknown、ambiguous", []),
+    ("ambiguous-extra", []),
+    ("other.acceptance_schedule.ambiguous", []),
+    ("docs/ambiguous.md:34", []),
+    ("Check ambiguous separately", []),
+])
+def test_ambiguous_or_unverified_location_keeps_coarse_guard(intake_trials, location, extra):
+    engine, rid, topic, draft, trial = intake_trials
+    old = draft(1, "other")
+    coarse, = repair_history.trial_keys(*trial(old), {topic: {}})
+    engine.store.checkpoints(rid, {"candidate/clarify-history/" + digest(old): old, coarse: digest(old["candidate"])})
+    current = draft(2, "ambiguous", location=location, extra=extra)
+    with pytest.raises(RecoveryPathExhausted):
+        repair_history.intake_trial_updates(engine, rid, current, *trial(current), {topic: {}}, {})

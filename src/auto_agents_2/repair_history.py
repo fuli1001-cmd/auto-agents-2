@@ -110,8 +110,12 @@ def _intake_review_rows(engine, rid, pending, guards):
         detail = review["findings"][index]
         keys = _cited_schedule_keys(engine.authority, draft, seal, detail["location"], detail["evidence"])
         rows = [(row["requirement_id"], row["key"]) for row in schedule if row["key"] in keys]
+        # A key is unique only within a requirement. Never infer one owner or
+        # discard an unresolved citation from a multi-row finding.
+        if len(rows) != len(keys) or {key for _, key in rows} != keys:
+            rows = []
         topic = _review_topic("clarify", finding, proof["basis"])
-        result[digest([proof["review_hash"], index])] = (topic, rows[0] if len(rows) == 1 else None)
+        result[digest([proof["review_hash"], index])] = (topic, frozenset(rows))
     return result
 
 
@@ -125,15 +129,15 @@ def intake_trial_updates(engine, rid, pending, result, observed, prior, guards):
     updates = {}
     for comparison in result.comparisons:
         topic, clause = current[comparison.current_id]
-        row = None
+        rows = ()
         if clause and comparison.target == "criterion/" + clause:
-            reviewed_topic, reviewed_row = reviewed.get(comparison.current_id, (None, None))
+            reviewed_topic, reviewed_rows = reviewed.get(comparison.current_id, (None, ()))
             if reviewed_topic == topic:
-                row = reviewed_row
+                rows = reviewed_rows
         coarse = "repair/trial/" + digest([METHOD_PROTOCOL, topic, result.action,
                                           comparison.strategy, comparison.target])
         owner = guards[coarse] = store.get(rid, coarse)
-        if row:
+        for row in sorted(rows):
             key = "repair/trial/" + digest([METHOD_PROTOCOL, "acceptance_schedule", result.action,
                                            comparison.strategy, row])
             guards[key] = store.get(rid, key)
@@ -143,7 +147,7 @@ def intake_trial_updates(engine, rid, pending, result, observed, prior, guards):
         if owner in (None, permit):
             updates[coarse] = permit
             continue
-        if row:
+        if rows:
             if owner not in archived:
                 with store.connect() as db:
                     candidates = store.checkpoint_rows_db(db, rid, prefix="candidate/clarify-history/")
@@ -152,8 +156,8 @@ def intake_trial_updates(engine, rid, pending, result, observed, prior, guards):
                         if digest(draft.get("candidate")) == owner and key.endswith("/" + digest(draft)):
                             guards[key] = draft
                             archived[owner].update(_intake_review_rows(engine, rid, draft, guards))
-            old_rows = {item for old_topic, item in archived[owner].values() if old_topic == topic}
-            if old_rows and None not in old_rows and row not in old_rows:
+            previous = [items for old_topic, items in archived[owner].values() if old_topic == topic]
+            if previous and all(items and items.isdisjoint(rows) for items in previous):
                 continue
         raise RecoveryPathExhausted({"trial": coarse}, "需求修订已经试过这套办法。")
     return updates
@@ -358,10 +362,14 @@ def _location_words(location):
 
 
 def _cited_schedule_keys(authority, draft, seal, location, evidence):
-    """Resolve structured locations and corroborated rows in the reviewed document."""
-    explicit = re.findall(r"(?<![A-Za-z0-9_.-])assessment\.acceptance_schedule\.([A-Za-z0-9_-]+)", location)
-    if explicit:
-        return set(explicit)
+    """Resolve named rows in a finding location or a corroborated sealed document line."""
+    explicit = re.findall(r"(?<![A-Za-z0-9_.-])(?:assessment\.)?acceptance_schedule\.([A-Za-z0-9_-]+)"
+                          r"(?![A-Za-z0-9_.-])", location)
+    # Bare names are whole location labels, never words from prose, paths or evidence.
+    labels = (part.strip().strip("`") for part in re.split(r"[,，、;；]", location))
+    named = {label for label in labels if re.fullmatch(r"[A-Za-z0-9_-]+", label)}
+    if explicit or named:
+        return set(explicit) | named
     match = re.fullmatch(r"([^\n]+\.md):([1-9][0-9]{0,8})", location)
     if not match:
         return set()
