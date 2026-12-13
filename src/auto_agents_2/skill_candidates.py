@@ -161,6 +161,9 @@ def prepare_anchors(candidates, spec, source, cid, policy_ref, *, directories=()
 
 def verify_anchors(candidates, ref, data):
     result = {}
+    # Every inherited anchor must name this candidate's single recorded parent.
+    # Check its complete seal once per traversal, but verify each anchor independently.
+    previous = None
     for receipt in data.get("mount_anchors", []):
         row = candidates.artifacts.json(receipt)
         path = Path(ref.source) / canonical(row["path"])
@@ -173,8 +176,9 @@ def verify_anchors(candidates, ref, data):
             parent = CandidateRef.model_validate(row["inherited"]["candidate"])
             if data.get("parent") != parent.model_dump() or parent.id == ref.id:
                 raise StateConflict("skill_anchor_inheritance_changed")
-            previous = candidates.record(parent)
-            candidates.verify_seal(parent, parent.seal)
+            if previous is None:
+                previous = candidates.record(parent)
+                candidates.verify_seal(parent, parent.seal)
             ancestor = candidates.artifacts.json(row["inherited"]["anchor"])
             if (previous.get("skill_policy_ref") != data.get("skill_policy_ref")
                     or row["inherited"]["anchor"] not in previous.get("mount_anchors", [])

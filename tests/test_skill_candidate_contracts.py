@@ -93,6 +93,54 @@ def test_empty_anchor_handoff_preserves_source_and_rejects_third_postimage(sourc
     assert (target / ".agents").is_dir()
 
 
+def test_seal_checks_each_generation_once_and_rechecks_after_drift(source, monkeypatch):
+    from pathlib import Path
+
+    from test_candidate_workspace import sealed
+
+    service, spec, _ = candidate(source)
+    chain = []
+    for generation in range(1, 6):
+        ref = service.create(spec.model_copy(update={"generation": generation}), source.base,
+                             parent=chain[-1] if chain else None)
+        chain.append(sealed(service, ref, lambda work: None))
+
+    seen = []
+    verify = service.verify_seal
+
+    def counted(ref, seal):
+        seen.append(ref.id)
+        return verify(ref, seal)
+
+    monkeypatch.setattr(service, "verify_seal", counted)
+    tip = chain[-1]
+    service.verify_seal(tip, tip.seal)
+    assert seen == [ref.id for ref in reversed(chain)]
+
+    (Path(chain[0].source) / "README.md").write_text("changed after verification")
+    with pytest.raises(AA2Error, match="drifted"):
+        service.verify_seal(tip, tip.seal)
+
+
+def test_second_inherited_anchor_still_requires_its_own_parent_receipt(source):
+    from test_candidate_workspace import sealed
+
+    from auto_agents_2.skill_candidates import verify_anchors
+
+    service, spec, _ = candidate(source)
+    parent = sealed(service, service.create(spec, source.base), lambda work: None)
+    child = service.create(spec.model_copy(update={"generation": 2}), source.base, parent=parent)
+    data = service.record(child)
+    first, second = map(service.artifacts.json, data["mount_anchors"])
+    second["inherited"]["anchor"] = first["inherited"]["anchor"]
+    receipt = service.artifacts.put(second, "skill_mount_anchor")
+    data["mount_anchors"][1] = receipt
+    key = "skills/anchor/" + child.id + "/" + digest(second["path"])
+    source.store.checkpoint(source.run, key, {**source.store.get(source.run, key), "receipt": receipt})
+    with pytest.raises(AA2Error, match="skill_anchor_inheritance_unowned"):
+        verify_anchors(service, child, data)
+
+
 @pytest.mark.parametrize("drift", ["mode", "identity"])
 def test_inherited_anchor_cannot_outlive_its_exact_parent_source(source, drift):
     from pathlib import Path
