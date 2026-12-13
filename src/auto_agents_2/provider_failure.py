@@ -238,6 +238,68 @@ def native_error(value):
     return result
 
 
+_ROUTING = {
+    index: native_error(f"Reconnecting... {index}/5 (workspace routing discovery failed)")
+    for index in range(1, 6)
+}
+
+
+def routing_retry(row):
+    """Recognize both historical fingerprints and newly labelled observations."""
+    for index, expected in _ROUTING.items():
+        original = {"source": "error", **expected}
+        if row == original or row == {**original, "workspace_routing_retry": index}:
+            return index
+    return None
+
+
+def verified_routing_errors(fact):
+    errors = fact.get("errors")
+    return (fact.get("kind") == "codex" and fact.get("last_terminal") == {"event": "turn.completed"}
+            and type(fact.get("error_count")) is int and isinstance(errors, list)
+            and 0 < len(errors) == fact["error_count"] <= LIMIT and fact.get("errors_truncated") is False
+            and all(routing_retry(row) for row in errors))
+
+
+def _diagnostic_lines(kind, prefix, truncated):
+    """Frame complete lines independently of pipe reads. Never hash a partial line as complete."""
+    lines = prefix.split(b"\n")
+    tail = lines.pop()
+    framed = [line + b"\n" for line in lines[:LIMIT]]
+    if tail and not truncated and len(framed) < LIMIT:
+        framed.append(tail)
+    records = []
+    for line in framed:
+        stream = {"bytes": len(line), "sha256": digest(line)}
+        stamp = line[:_STAMP_LENGTH].decode("ascii", errors="replace")
+        label = stderr_classification(kind, stream, timestamp=stamp)
+        entry = {**stream, "classification": label, "signals": native_signals(line.decode(errors="replace"))}
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z", stamp):
+            entry["timestamp"] = stamp
+        records.append(entry)
+    return {"stderr_lines": records, "stderr_lines_truncated": truncated or sum(map(len, framed)) != len(prefix)}
+
+
+def verified_refresh_lines(fact):
+    """Rebuild the entire stream. Individual labels cannot excuse another byte."""
+    lines = fact.get("stderr_lines")
+    if (fact.get("kind") != "codex" or not isinstance(lines, list) or not 2 <= len(lines) <= LIMIT
+            or fact.get("stderr_lines_truncated") is not False or fact.get("stderr_sample_truncated") is not False
+            or fact.get("stderr_classification") != "unclassified"):
+        return False
+    payload = bytearray()
+    for row in lines:
+        stamp = row.get("timestamp") if isinstance(row, dict) else None
+        if (not isinstance(stamp, str) or not stamp.isascii()
+                or stderr_classification("codex", row, timestamp=stamp) != CODEX_MODEL_REFRESH_TIMEOUT):
+            return False
+        payload.extend(stamp.encode("ascii") + _REFRESH_SUFFIX)
+    stream = fact["streams"]["stderr"]
+    return (len(payload) == stream.get("bytes") and digest(bytes(payload)) == stream.get("sha256")
+            and _diagnostic_lines("codex", bytes(payload), False)["stderr_lines"] == lines
+            and native_signals(payload.decode("ascii")) == fact.get("stderr_signals"))
+
+
 class NativeProtocolIncompatible(ProviderError):
     """An observed capability refusal, never transport retry or failover authority."""
 
@@ -273,11 +335,18 @@ class ProviderFailureFacts:
         state["digest"].update(chunk)
         self.sources.add(source)
 
-    def _error(self, source, value):
+    def _error(self, source, value, *, exact_envelope=True):
         self.sources.add(source)
         self.error_count += 1
         if len(self.errors) < LIMIT:
-            self.errors.append({"source": source, **native_error(value)})
+            row = {"source": source, **native_error(value)}
+            if self.kind == "codex" and (index := routing_retry(row)):
+                if exact_envelope:
+                    row["workspace_routing_retry"] = index
+                else:
+                    # A familiar message does not classify other fields on the event.
+                    row["unclassified_envelope"] = True
+            self.errors.append(row)
 
     def event(self, event):
         session = (event.get("thread_id") if self.kind == "codex" and event.get("type") == "thread.started"
@@ -338,7 +407,8 @@ class ProviderFailureFacts:
                     terminal["error"] = native_error(event.get("error"))
                 self._terminal(terminal, typ == "turn.failed")
             elif typ == "error":
-                self._error("error", event.get("error", event.get("message")))
+                self._error("error", event.get("error", event.get("message")),
+                            exact_envelope=set(event) == {"type", "message"})
 
     def _observe_protocol_session(self, session):
         if type(session) is not str:
@@ -396,6 +466,9 @@ class ProviderFailureFacts:
                 diagnostic["stderr_timestamp"] = stamp
             diagnostic["stderr_signals"] = native_signals(sample)
             diagnostic["stderr_sample_truncated"] = streams["stderr"]["bytes"] > len(self._stderr_prefix)
+            if self.kind == "codex":
+                diagnostic.update(_diagnostic_lines(self.kind, bytes(self._stderr_prefix),
+                                                    diagnostic["stderr_sample_truncated"]))
         return {
             **diagnostic,
             "version": 1, "authority": "provider_failure_observation",

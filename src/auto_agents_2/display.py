@@ -204,7 +204,9 @@ class ProgressDisplay:
             if data.get("replayed_round"):
                 action = "复核旧回复后新增"
             progress = f"{action} {data['added']} 项"
-            if data.get("reused_original"):
+            if data.get("linked_findings"):
+                progress = f"已从封存记录补齐 {data['linked_findings']} 条意见的验收依据，保留原退回结论"
+            elif data.get("reused_original"):
                 progress = "原答复已通过完整校验，沿用原审查结论"
             elif data.get("full_review"):
                 progress = "没有可沿用的核验结果，开始一次完整重审"

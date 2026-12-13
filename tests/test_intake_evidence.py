@@ -388,3 +388,195 @@ async def test_managed_supplement_resumes_without_new_calls(product, monkeypatch
     with pytest.raises(StateConflict):
         await intake_repair._complete(engine, run, pending, basis, {"f3": gaps["f2"]},
                                       {"candidate/clarify": pending}, {})
+
+
+def relink_fixture():
+    """A new counterexample for the same submitted obligation and scheduled row."""
+    from copy import deepcopy
+
+    basis = fixture_basis(revision=True)
+    draft = {"requirements": [dict(id="R", description="Form", acceptance=["Version binding"])],
+             "acceptance_schedule": [{k: v for k, v in basis["intake_evidence"]["targets"]["r1"].items()
+                                      if k not in {"criterion", "state", "previous_reason"}}]}
+    schema = review_schema(ReviewResult, revision=True, intake=True)
+    prior = authority_review({"controller_review_basis": basis}, approved=False).model_dump()
+    first = prior["authority"]["findings"][0]
+    first.update(criterion_id="answer:form", source_quote="Edits invalidate confirmation", obligations=[
+        dict(target="r1", trigger="u3", expected="u3", gap="Grant validity", counterexample="Edited form",
+             verification="Verify grant is invalidated")])
+    for row in prior["authority"]["coverage"]:
+        row["status"] = "violated" if row["criterion_id"] == "answer:form" else "satisfied"
+    validate_review(prior, basis)
+    previous = {"basis": basis, "review_hash": digest(prior), "review": prior, "owned_candidate": draft}
+    current = evidence.extend_basis(basis, draft, previous)
+    original = deepcopy(prior)
+    original["authority"]["basis_hash"] = current["hash"]
+    original["authority"]["findings"][0]["obligations"] = []
+    original["findings"][0].update(evidence="Edits invalidate confirmation", resolution="Check late submission")
+    recheck = current["criteria"][-1]["id"]
+    original["authority"]["coverage"].append({"criterion_id": recheck, "status": "unverified", "reason": "Gap"})
+    original["findings"].append(dict(severity="blocking", location="form", description="Unchecked edit",
+        evidence="Dispatch only", resolution="Try old grant after changing form"))
+    original["authority"]["findings"].append(dict(finding_index=1, criterion_id=recheck, kind="source_dispute",
+        method_source=current["intake_evidence"]["targets"]["r1"]["criterion"], method_quote="Check submission",
+        owner="clarify", source_quote="", observation_refs=["candidate"], rationale="Old grant works",
+        obligations=[]))
+    return schema, current, {"response": schema.model_validate(original).model_dump()}, previous
+
+
+def test_local_relink_preserves_every_finding_and_only_fills_omissions():
+    from auto_agents_2.intake_relink import recover
+    schema, basis, retained, previous = relink_fixture()
+    original = digest(retained)
+    with pytest.raises(InvalidAuthorityReview) as exc:
+        validate_review(retained["response"], basis)
+    assert exc.value.details["code"] == "missing_intake_obligations"
+    result = recover(schema, basis, retained, previous)
+    assert not result.approved and result == recover(schema, basis, retained, previous)
+    validate_review(result, basis)
+    restored = result.model_dump()
+    for proof in restored["authority"]["findings"]:
+        link, = proof["obligations"]
+        assert (link["target"], link["trigger"], link["expected"]) == ("r1", "u3", "u3")
+        assert link["verification"] == restored["findings"][proof["finding_index"]]["resolution"]
+        assert link["counterexample"] == proof["rationale"]
+        proof["obligations"] = []
+    assert restored == retained["response"] and digest(retained) == original
+
+
+@pytest.mark.parametrize("damage", ["disjoint_quote", "missing_recheck", "approval", "duplicate_row",
+                                     "invalid_method", "partial_coverage", "parent", "invalid_selection",
+                                     "changed_unit", "extra_link", "mixed_source"])
+def test_local_relink_refuses_ambiguous_or_changed_evidence(damage):
+    from auto_agents_2.intake_relink import recover
+    schema, basis, retained, previous = relink_fixture()
+    raw = retained["response"]
+    policy = basis["intake_evidence"]
+    proofs = raw["authority"]["findings"]
+    if damage == "disjoint_quote":
+        raw["findings"][0]["evidence"] = "Something unrelated"
+    elif damage == "missing_recheck":
+        proofs[1]["criterion_id"] = "stage:coverage_review"
+    elif damage == "approval":
+        raw["approved"] = True
+    elif damage == "duplicate_row":
+        policy["targets"]["r2"] = policy["targets"]["r1"]
+    elif damage == "invalid_method":
+        proofs[1]["method_quote"] = "different method"
+    elif damage == "partial_coverage":
+        raw["authority"]["coverage"].pop()
+    elif damage == "parent":
+        previous["review"]["summary"] = "changed parent"
+    elif damage == "invalid_selection":
+        retained["invalid_selections"] = {"answer:form": ["bad source"]}
+    elif damage == "changed_unit":
+        policy["units"]["u3"]["text"] = "different clause"
+    elif damage == "extra_link":
+        proofs[1]["obligations"] = previous["review"]["authority"]["findings"][0]["obligations"]
+    elif damage == "mixed_source":
+        proofs[0]["source_quote"] = raw["findings"][0]["evidence"] = (
+            "Valid confirmation starts work。Edits invalidate confirmation")
+    raw["authority"]["basis_hash"] = basis["hash"] = digest({k: v for k, v in basis.items() if k != "hash"})
+    assert recover(schema, basis, retained, previous) is None
+
+
+@pytest.mark.parametrize("product", ["codex"], indirect=True)
+async def test_relink_managed_review_recovers_without_child_and_replays(product, monkeypatch):  # noqa: F811
+    from pathlib import Path
+
+    from auto_agents_2.display import ProgressDisplay
+    from auto_agents_2.proposal_recovery import ProposalRecovery
+    from auto_agents_2.provider_failure import ProviderFailureFacts
+
+    engine, fixture, alias, kind, _ = product
+    store, run = engine.store, fixture.run
+    candidates = engine.authoring.candidates
+    spec = make_spec(fixture)
+    spec.contracts.update(intake_evidence=evidence.VERSION, acceptance_schedule=repair_history.VERSION)
+    ref = sealed(candidates, candidates.create(spec, fixture.base), lambda work: None)
+    candidates.precheck(ref)
+    candidates.authorize_execution(ref)
+    metadata = dict(requirements=[dict(id="R", description="README", acceptance=["Review actual behavior"])],
+                    acceptance_schedule=[dict(key="runtime", requirement_id="R", acceptance_index=0,
+                        behavior="Check runtime behavior", source_ref="input", quote="Fixture input",
+                        due="verify", evidence="execution", owner="checks")])
+    pending = dict(spec=spec.model_dump(), candidate=ref.model_dump(), metadata=metadata, phase="sealed",
+                   authority_sources=engine.authority.identity(run))
+    store.checkpoint(run, "candidate/clarify", pending)
+    raw = {"assessment": metadata, "candidate_seal": ref.seal}
+    operation = "coverage-review/0"
+    access = WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal)
+    data = candidates.record(ref)
+    work = Path(ref.source)
+    with (ordinary_managed_launch.controller_lock(store.root), coverage_source(store, ref, operation),
+          source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"])):
+        def prepare():
+            return engine._prepare_invocation_context("coverage_review", raw, ReviewResult, work, run, operation, access)
+
+        context, schema = prepare()
+        review = authority_review(context, approved=False).model_dump()
+        review["authority"]["findings"][0]["obligations"] = [dict(target="r1", trigger="u1", expected="u1",
+            gap="Only example", counterexample="Returns constant", verification="Compare inputs")]
+        prior = schema.model_validate(review)
+        engine.authority.record(run, prior, context, "prior-review")
+        previous = engine.authority.receipt(run, prior.model_dump())
+        monkeypatch.setattr(evidence, "previous_receipt", lambda *_: previous)
+        context, schema = prepare()
+        basis = context["controller_review_basis"]
+        review = authority_review(context, approved=False).model_dump()
+        review["findings"][0]["evidence"] = basis["intake_evidence"]["units"]["u1"]["text"]
+        review["findings"].append(dict(severity="blocking", location="runtime", description="Missing comparison",
+            evidence="Only one run", resolution="Check a second input"))
+        recheck, = [c["id"] for c in basis["criteria"] if "previous_finding" in c]
+        next(c for c in review["authority"]["coverage"] if c["criterion_id"] == recheck)["status"] = "unverified"
+        review["authority"]["findings"].append(dict(finding_index=1, criterion_id=recheck, kind="source_dispute",
+            method_source="candidate", method_quote="Check runtime behavior", owner="clarify", source_quote="",
+            observation_refs=["candidate"], rationale="Constant response passes"))
+        record = ProviderFailureFacts.record
+
+        def diagnostic(self, **kwargs):
+            for n in (2, 3, 4, 5, 1):
+                self.event({"type": "error", "message": f"Reconnecting... {n}/5 (workspace routing discovery failed)"})
+            for _ in range(6):
+                self.stream("stderr", b"ERROR EXAMPLE timed out\n")
+            fact = record(self, **kwargs)
+            for err in fact["errors"]:
+                del err["workspace_routing_retry"]
+            return {k: v for k, v in fact.items() if not k.startswith("stderr_lines")}
+
+        monkeypatch.setattr(ProviderFailureFacts, "record", diagnostic)
+        fixture_runtime(engine, alias, kind, monkeypatch, response=json.dumps(review), case="binding")
+
+        async def invoke():
+            return await ProposalRecovery(engine).invoke("coverage_review", context, schema, work, run,
+                                                         operation, fresh=True, workspace_access=access)
+
+        save = review_completion.Session.save
+
+        def interrupted(session, before, after):
+            save(session, before, after)
+            assert after["local_relink"] and after["unresolved_diagnostic"]
+            raise InterruptedError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(review_completion.Session, "save", interrupted)
+            with pytest.raises(InterruptedError):
+                await invoke()
+        result = await invoke()
+        assert result == await invoke() and not result.approved
+        assert [f.model_dump() for f in result.findings] == review["findings"]
+        assert all(len(p.obligations) == 1 for p in result.authority.findings)
+        event, = [e for e in store.events(run) if e["kind"] == "review.completion"]
+        assert event["data"]["linked_findings"] == 2
+        display = ProgressDisplay(None, False)
+        messages = []
+        display.message = messages.append
+        display.event(event)
+        assert "补齐 2 条" in messages[0] and "保留原退回结论" in messages[0]
+        correction, _ = engine.authority.source_correction_request(run, result.model_dump())
+        assert correction["owner"] == "clarify"
+        assert sum(e["kind"] == "agent.started" for e in store.events(run)) == 1
+        assert store.get(run, "provider-result/" + operation) is None
+        store.checkpoint(run, "authority/reviews/" + previous["review_hash"], {})
+        with pytest.raises(StateConflict):
+            await invoke()

@@ -9,7 +9,12 @@ from .evidence import invocation_identity
 from .faults import StateConflict
 from .models import strict_schema
 from .ordinary_coverage_recovery import _managed_rejection
-from .provider_failure import stderr_classification, verified_refresh_timeout
+from .provider_failure import (
+    stderr_classification,
+    verified_refresh_lines,
+    verified_refresh_timeout,
+    verified_routing_errors,
+)
 from .util import digest
 from .workspace import tree_hash
 
@@ -26,8 +31,11 @@ class UnverifiedDiagnostics(StateConflict):
 
 def _model_refresh_diagnostic(db, fact):
     if (fact.get("kind") != "codex" or fact.get("os_errno") is not None or fact.get("tool_errors_truncated") is not False
-            or fact.get("errors") != [] or fact.get("tool_errors") != [] or fact.get("terminal_failures") != []):
+            or (fact.get("errors") != [] and not verified_routing_errors(fact))
+            or fact.get("tool_errors") != [] or fact.get("terminal_failures") != []):
         return False
+    if verified_refresh_lines(fact):
+        return True
     if "stderr_timestamp" in fact:
         return verified_refresh_timeout(fact)
     if fact.get("stderr_classification") != "unclassified":
@@ -65,8 +73,8 @@ def _legacy_review_diagnostic(db, fact, failure):
     return len(events) == stream["chunks"] and all(row[0] == "provider 诊断输出" for row in events)
 
 
-def rejected(store, artifacts, db, get, *, run, stage, operation, provider, selection, attempt, identity, role,
-             review_evidence=None):
+def rejected_parent(store, artifacts, db, get, *, run, stage, operation, provider, selection, attempt, identity, role):
+    """Verify ownership and completion only. This receipt cannot authorize a child call."""
     claim_key = "infra/" + operation + "/" + provider
     claim = get(claim_key) or {}
     invocation, result = "invocation/" + operation, "provider-result/" + operation
@@ -84,26 +92,39 @@ def rejected(store, artifacts, db, get, *, run, stage, operation, provider, sele
         "AND json_extract(data,'$.attempt')=? LIMIT 1", (run, claim["attempt"])).fetchone()
     if invalid_materials is not None or fact.get("decoder_error_present") is not False:
         raise StateConflict("原调用含有未解决的错误，无法自动补审。")
-    if fact.get("error_count") != 0:
-        raise UnverifiedDiagnostics("原调用含有未解决的错误，无法自动补审。",
-                                    evidence_refs=["provider-failure/" + claim["attempt"]])
+    return {**rows, claim_key: claim, invocation: None, result: None}, fact
+
+
+def rejected(store, artifacts, db, get, *, review_evidence=None, **kwargs):
+    rows, fact = rejected_parent(store, artifacts, db, get, **kwargs)
+    require_dispatch(db, fact, rows, kwargs["role"], review_evidence)
+    return rows
+
+
+def require_dispatch(db, fact, rows, role, review_evidence):
+    key = "provider-failure/" + fact["attempt"]
     expected = ["controller." + fact["phase"]]
+    if (role == "read_only" and review_evidence is not None and fact.get("stage") == "coverage_review"
+            and verified_routing_errors(fact)):
+        expected.append("error")
+    elif fact.get("error_count") != 0 or fact.get("errors"):
+        raise UnverifiedDiagnostics("原调用含有未解决的错误，无法自动补审。",
+                                    evidence_refs=[key])
     streams = fact.get("streams", {})
     if ("stderr" in streams or "stderr" in (fact.get("error_sources") or ())
             or "stderr_classification" in fact):
         if set(streams) != {"stderr"} or fact.get("last_terminal") != {"event": "turn.completed"}:
-            raise UnverifiedDiagnostics(UNRESOLVED_STDERR, evidence_refs=["provider-failure/" + claim["attempt"]])
+            raise UnverifiedDiagnostics(UNRESOLVED_STDERR, evidence_refs=[key])
         classification = stderr_classification(fact.get("kind"), streams["stderr"])
         stdin_notice = fact.get("stderr_classification", classification) == classification == "codex_stdin_notice"
         if not stdin_notice and not (role == "read_only" and _model_refresh_diagnostic(db, fact)):
-            failure = rows["provider-failure/" + claim["attempt"]]
+            failure = rows[key]
             if role != "read_only" or review_evidence is None or not _legacy_review_diagnostic(db, fact, failure):
-                raise UnverifiedDiagnostics(UNRESOLVED_STDERR, evidence_refs=["provider-failure/" + claim["attempt"]])
+                raise UnverifiedDiagnostics(UNRESOLVED_STDERR, evidence_refs=[key])
             review_evidence["legacy_stderr"] = failure
         expected.append("stderr")
     if fact.get("error_sources") != expected:
         raise StateConflict("原调用含有未解决的错误，无法自动补审。")
-    return {**rows, claim_key: claim, invocation: None, result: None}
 
 
 @dataclass(frozen=True)

@@ -1,9 +1,9 @@
 """Durable scheduling shared by read-only review completion protocols."""
 from pydantic import Field
 
-from .models import Record
 from .errors import AA2Error
 from .faults import StateConflict
+from .models import Record
 from .util import digest
 
 
@@ -60,6 +60,9 @@ def save(store, run, key, previous, state, *, stage, total, guards=None, authori
         summary["pending_findings"] = len(state["disputed"].keys() - state.get("dispositions", {}).keys())
     if not previous and state.get("reused_original"):
         summary["reused_original"] = True
+    if not previous and state.get("local_relink"):
+        summary["linked_findings"] = sum(1 for item in state["items"].values()
+                                         for proof in item["proofs"] if proof["kind"] != "advisory")
     if not previous and state.get("full_review"):
         summary["full_review"] = True
     if state.get("scheduled_deferrals"):

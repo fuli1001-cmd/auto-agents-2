@@ -4,12 +4,13 @@ from pathlib import Path
 
 from pydantic import ValidationError, create_model
 
-from . import completion_dispatch, review_completion
+from . import completion_dispatch, intake_relink, review_completion
 from .config import Profile, validate_extra_args
 from .errors import ConfigurationError
 from .evidence import invocation_identity
 from .faults import StateConflict
 from .models import Record, ReviewResult, strict_schema
+from .provider_failure import verified_routing_errors
 from .research_review_completion import _items, _reopen_items
 from .review_authority import InvalidAuthorityReview, review_schema
 from .util import digest
@@ -279,21 +280,36 @@ def original(engine, rid, operation, request, schema, work, access, slot, reject
                 or not isinstance(claim.get("attempt"), str)
                 or get("provider-failure/" + claim["attempt"]) != evidence["failure"]):
             raise StateConflict("原始审查缺少精确的权属或拒绝回执。")
+        rows, failure = completion_dispatch.rejected_parent(store, engine.artifacts, db, get, run=rid, stage=stage,
+            operation=operation, provider=ticket["provider"], selection=ticket["selection"],
+            attempt=ticket["logical_attempt"], identity=identity, role="read_only")
+        missing = rejection.get("authority_validation", {}).get("code") == "missing_intake_obligations"
+        parent = basis.get("intake_evidence", {}).get("parent_review")
+        if missing and parent and stage == "coverage_review":
+            parent_key = "authority/reviews/" + parent
+            saved = get("authority-review-completion/" + rejection_key.rsplit("/", 1)[-1])
+            if saved is None or saved.get("local_relink"):
+                previous = get(parent_key)
+                linked = intake_relink.recover(schema, basis, evidence, previous)
+                if linked is not None:
+                    rows[parent_key] = previous
+                    diagnostic["local_relink"] = linked
         try:
-            rows = completion_dispatch.rejected(store, engine.artifacts, db, get, run=rid, stage=stage,
-                operation=operation, provider=ticket["provider"], selection=ticket["selection"],
-                attempt=ticket["logical_attempt"], identity=identity, role="read_only", review_evidence=diagnostic)
+            completion_dispatch.require_dispatch(db, failure, rows, "read_only", diagnostic)
         except completion_dispatch.UnverifiedDiagnostics as exc:
             if "intake_evidence" not in basis:
                 raise
-            failure = engine.artifacts.json(evidence["failure"])
-            count = failure.get("error_count")
-            reason = (f"原调用有 {count} 条未核实的错误事件。" if type(count) is int and count > 0
-                      else "原调用的标准错误输出未能核实。")
-            if rejection.get("authority_validation", {}).get("code") == "missing_intake_obligations":
-                reason = "阻断意见缺少验收条目关联。" + reason
-            raise review_completion.ReviewCompletionStopped(
-                "需求覆盖审查已暂停。" + reason + "已保留原答复和候选，无法自动补审。") from exc
+            if diagnostic.get("local_relink") and intake_relink.local_diagnostic(failure):
+                diagnostic["unresolved_diagnostic"] = evidence["failure"]
+            else:
+                count = failure.get("error_count")
+                reason = (f"原调用有 {count} 条未核实的错误事件。" if type(count) is int and count > 0
+                          and not verified_routing_errors(failure)
+                          else "原调用的标准错误输出未能核实。")
+                if missing:
+                    reason = "阻断意见缺少验收条目关联，未能安全补齐。" + reason
+                raise review_completion.ReviewCompletionStopped(
+                    "需求覆盖审查已暂停。" + reason + "已保留原答复和候选，无法自动补审。") from exc
         for name, expected in ticket["guards"]:
             if name == claim_key:
                 continue
@@ -385,11 +401,31 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
     raw = evidence["response"]
     binding = {"basis": basis["hash"], "parent": digest(guards)}
 
+    linked = evidence.get("local_relink")
+    if linked is not None:
+        engine.authority.validate(rid, linked, request)
+        binding.update(local_relink=True, unresolved_diagnostic=evidence.get("unresolved_diagnostic"))
     session = review_completion.Session(engine, rid, key, access, binding, guards, basis["source_identity"],
                                         basis["scope"], len(ids))
-
     state = store.get(rid, key)
-    if state is None:
+    if linked is not None:
+        if state is None:
+            items = _items(linked, basis, ids)
+            if set(items) != set(ids):
+                raise StateConflict("本地补全未能逐项验证原审查。")
+            state = {**binding, "selection": selection, "guards": guards, "source": slot, "round": 1,
+                     "original_selection": {k: evidence["ticket"][k] for k in ("provider", "selection")},
+                     "items": items, "no_progress": 0, "observations": {slot: guards[slot]},
+                     "result": engine.artifacts.put(linked.model_dump(), stage)}
+            session.save(None, state)
+        if (not state.get("result") or state.get("selection") != selection or state.get("round") != 1
+                or state.get("source") != slot or state.get("guards") != guards or state.get("stopped")
+                or state.get("observations") != {slot: guards[slot]}
+                or engine.artifacts.json(state["result"]) != linked.model_dump()):
+            raise StateConflict("本地补全记录与封存审查不符。")
+    elif state and state.get("local_relink"):
+        raise StateConflict("本地补全依据已变化。")
+    elif state is None:
         recovered = _revalidate_original(engine, rid, request, schema, evidence)
         items, errors = {}, {}
         disputed = {}
@@ -478,6 +514,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
         state = _retry_dispositions(session, state, stage, request, schema, work)
 
     async def step(state):
+        if linked is not None or state.get("local_relink"):
+            raise StateConflict("本地补全不能派发模型审查。")
         pending = [cid for cid in ids if cid not in state["items"]]
         context = {**request, "authority_completion": {"pending_criterion_ids": pending,
                    "retained_items": state["items"], "corrections": state["corrections"], "feedback": state["feedback"],
@@ -569,6 +607,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
         if engine.config.resolve_ordinary(stage, config=config)["fingerprint"] != selection:
             raise StateConflict("补审执行期间服务或模型已变更，请核对已保存的回执。")
         result = schema.model_validate(engine.artifacts.json(state["result"]))
+        if linked is not None and result != linked:
+            raise StateConflict("本地补全结论已变化。")
         if state.get("reused_original") and result != _revalidate_original(engine, rid, request, schema, evidence):
             raise StateConflict("复用的审查答复与原始记录不符。")
         engine.authority.validate(rid, result, request)
@@ -603,6 +643,7 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
 def replay(engine, rid, stage, operation, request, schema, work, access, rejection_key, completed, *, before=None, db=None):
     """Bind the logical result to the same rejected parent and every completed physical round."""
     from contextlib import nullcontext
+
     from .providers import ORDINARY_EXECUTION_PROTOCOL
 
     key = "authority-review-completion/" + rejection_key.rsplit("/", 1)[-1]
@@ -629,6 +670,14 @@ def replay(engine, rid, stage, operation, request, schema, work, access, rejecti
         expected = invocation_identity(stage, request, schema, work, engine.config.load(), tree_hash(work),
                                       digest([ORDINARY_EXECUTION_PROTOCOL, stage, selection]))
         result = schema.model_validate(engine.artifacts.json(state["result"]))
+        if state.get("local_relink"):
+            slot = state["source"]
+            original = engine.artifacts.json(get(slot))
+            parent_key = "authority/reviews/" + basis["intake_evidence"]["parent_review"]
+            if (state["observations"] != {slot: guards[slot]} or state["round"] != 1 or parent_key not in guards
+                    or state.get("unresolved_diagnostic") not in (None, original["failure"])
+                    or result != intake_relink.recover(schema, basis, original, get(parent_key))):
+                raise StateConflict("本地补全缺少可核验的原始依据。")
         if state.get("reused_original"):
             slot = state["source"]
             if (state["observations"] != {slot: guards[slot]} or state["round"] != 1

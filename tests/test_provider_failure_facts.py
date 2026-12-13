@@ -560,6 +560,7 @@ async def test_native_markers_cannot_erase_terminal_failure_or_grant_a_retry(tmp
 def test_completion_stderr_requires_an_exact_known_stream(tmp_path, monkeypatch, kind, extra, allowed):
     import sqlite3
     from contextlib import closing
+
     from auto_agents_2 import completion_dispatch
     from auto_agents_2.faults import StateConflict
     from auto_agents_2.interaction import choice_spec, question_for_display
@@ -682,6 +683,7 @@ def test_read_only_completion_verifies_entire_catalog_timeout(monkeypatch, case)
 def test_legacy_stderr_is_limited_to_matching_review_events():
     import sqlite3
     from contextlib import closing
+
     from auto_agents_2.completion_dispatch import _legacy_review_diagnostic
 
     observed = ProviderFailureFacts("codex")
@@ -705,3 +707,71 @@ def test_legacy_stderr_is_limited_to_matching_review_events():
         db.execute("DELETE FROM events WHERE kind='agent.output'")
         event("agent.output", stream="stderr", detail="provider 认证或权限异常")
         assert not _legacy_review_diagnostic(db, legacy, pointer)
+
+
+def _review_diagnostic(chunks, messages=()):
+    facts = ProviderFailureFacts("codex")
+    for chunk in chunks:
+        facts.stream("stderr", chunk)
+    for message in messages:
+        facts.event({"type": "error", "message": message})
+    facts.event({"type": "turn.completed"})
+    return facts.record(run_id="r", attempt="a", stage="coverage_review", operation="op", provider="codex",
+        input_identity="bound", process=SimpleNamespace(returncode=0),
+        decoder=SimpleNamespace(finished=True, error=None), phase="structured_response", error=None)
+
+
+def test_routing_retries_require_every_complete_fingerprint_and_never_clear_unknown_stderr():
+    import sqlite3
+    from contextlib import closing
+
+    from auto_agents_2 import completion_dispatch, intake_relink
+    from auto_agents_2.provider_failure import verified_routing_errors
+
+    sequence = [2, 3, 4, 5, 1]
+    messages = [f"Reconnecting... {i}/5 (workspace routing discovery failed)" for i in sequence]
+    fact = _review_diagnostic([b"ERROR example timed out\n", b"EXAMPLE_OPAQUE\n"], messages)
+    assert verified_routing_errors(fact)
+    extended = ProviderFailureFacts("codex")
+    extended.event({"type": "error", "message": messages[0], "code": "PERMISSION_DENIED"})
+    assert not verified_routing_errors({**fact, "errors": extended.errors, "error_count": 1})
+    assert [row.pop("workspace_routing_retry") for row in fact["errors"]] == sequence
+    assert verified_routing_errors(fact) and intake_relink.local_diagnostic(fact)
+    assert "EXAMPLE_" not in json.dumps(fact) and "Reconnecting" not in json.dumps(fact)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE events (run_id, kind, data)")
+        with pytest.raises(completion_dispatch.UnverifiedDiagnostics, match="标准错误"):
+            completion_dispatch.require_dispatch(db, fact, {"provider-failure/a": {}}, "read_only", {})
+        clean = _review_diagnostic([], messages)
+        completion_dispatch.require_dispatch(db, clean, {}, "read_only", {})
+        with pytest.raises(completion_dispatch.UnverifiedDiagnostics):
+            completion_dispatch.require_dispatch(db, clean, {}, "author", {})
+    for key, value in [("errors_truncated", True), ("error_count", 4), ("last_terminal", {}),
+                       ("kind", "antigravity"), ("errors", fact["errors"][:-1])]:
+        assert not verified_routing_errors({**fact, key: value})
+    fact["errors"][0]["fingerprint"]["sha256"] = "0" * 64
+    assert not verified_routing_errors(fact)
+    for extra in (b"PERMISSION_DENIED", b"HTTP 403", b"access denied", b"EXAMPLE_" * 1024):
+        assert not intake_relink.local_diagnostic(_review_diagnostic([extra], messages))
+    for extra in ("EXAMPLE_UNKNOWN", "POLICY_DENIED", messages[0] + " "):
+        assert not intake_relink.local_diagnostic(_review_diagnostic([b"ERROR"], messages + [extra]))
+
+
+def test_diagnostic_lines_bind_bytes_not_reads_and_never_accept_partial_or_extra_lines():
+    from auto_agents_2.provider_failure import verified_refresh_lines
+
+    line = (b"2026-01-02T03:04:05.999800Z ERROR codex_models_manager::manager: "
+            b"failed to refresh available models: request timed out\n")
+    other = line.replace(b"999800", b"999900")
+    fact = _review_diagnostic([line[:7], line[7:] + other])
+    assert verified_refresh_lines(fact)
+    assert fact["stderr_lines"] == _review_diagnostic([line + other])["stderr_lines"]
+    assert [r["sha256"] for r in fact["stderr_lines"]] == [digest(line), digest(other)]
+    assert not fact["stderr_lines_truncated"]
+    fact["stderr_lines"].reverse()
+    assert not verified_refresh_lines(fact)
+    for extra in (b"EXAMPLE_TEXT", b"\n", b"EXAMPLE_TEXT\n", b"EXAMPLE_TEXT" * 4096, line * LIMIT):
+        mixed = _review_diagnostic([line + other, extra])
+        assert not verified_refresh_lines(mixed)
+        assert mixed["stderr_lines_truncated"] == (len(extra) >= LIMIT * len(line))
+        assert len(mixed["stderr_lines"]) <= LIMIT and "EXAMPLE_TEXT" not in json.dumps(mixed)
