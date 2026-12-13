@@ -11,7 +11,7 @@ from .errors import RecoveryPathExhausted
 from .faults import StateConflict
 from .models import Record
 from .recovery import check_rows
-from .review_authority import source_identity
+from .review_authority import source_identity, source_text
 from .util import digest
 
 METHOD_PROTOCOL = "repair-method-v2"
@@ -92,6 +92,102 @@ def trial_keys(result, observed, prior):
     return sorted(keys)
 
 
+def _revision_schedule_rows(basis, schedule, findings):
+    """Resolve proposal citations against the controller's catalogue of this draft."""
+    from .contract_reentry import catalogue
+
+    revision = basis.get("revision") or {}
+    if revision.get("owner") != "clarify":
+        return {}
+    entries = catalogue("clarify", {"acceptance_schedule": schedule})
+    result = {}
+    for finding in findings:
+        name = finding.get("method_source", "")
+        if (finding["kind"] != "source_dispute" or finding["owner"] != "clarify"
+                or not name.startswith("revision:new:")):
+            continue
+        ident = name.removeprefix("revision:new:")
+        entry = entries.get(ident)
+        if not entry:
+            if (finding["criterion_id"] == "stage:acceptance-schedule"
+                    or revision.get("new", {}).get(ident, {}).get("field") == "acceptance_clause"):
+                result[finding["finding_index"]] = None
+            continue
+        source = basis["sources"].get(name, {})
+        value = entry["value"]
+        index = finding["finding_index"]
+        if (revision.get("new", {}).get(ident) != entry or source.get("revision_item_id") != ident
+                or source.get("kind") != "proposal" or source.get("owner") != "clarify"
+                or source.get("value") != value or source.get("text") != source_text(value)
+                or not finding["method_quote"] or finding["method_quote"] not in source["text"]):
+            result[index] = None
+        else:
+            result[index] = (value["requirement_id"], value["key"])
+    return result
+
+
+def _document_schedule_rows(authority, draft, seal, detail, verified):
+    """Corroborate an input finding's line references with independently disputed rows."""
+    citations = re.findall(r"候选(?:文档|规格)第([0-9、，,–— \t-]+)行", detail["evidence"])
+    refs = [ref for ref in draft.get("document_refs", []) if ref["seal"] == seal]
+    if len(citations) != 1 or len(refs) != 1:
+        return set()
+    lines = authority.document_text(refs[0]).splitlines()
+    slots = {part.strip() for part in re.split(r"[,，、;；]", detail["location"])}
+    table = {}
+    for clause in draft["acceptance_schedule"]:
+        row = (clause["requirement_id"], clause["key"])
+        slot = f"{row[0]}[{clause['acceptance_index']}]"
+        if row in verified and slot in slots:
+            table[f"`{row[1]}`", slot] = (row, clause["behavior"])
+    rows = set()
+    for part in re.split(r"[,，、]", citations[0]):
+        span = re.fullmatch(r"([1-9][0-9]{0,8})(?:\s*[-–—]\s*([1-9][0-9]{0,8}))?", part.strip())
+        if not span:
+            return set()
+        start, end = int(span[1]), int(span[2] or span[1])
+        if not 1 <= start <= end <= len(lines):
+            return set()
+        for line in lines[start - 1:end]:
+            if not line.lstrip().startswith("|") and start == end:
+                continue  # A separate prose citation carries no schedule identity.
+            cells = [cell.strip() for cell in line.strip().split("|")]
+            match = table.get(tuple(cells[1:3]))
+            if not line.lstrip().startswith("|") or not match or match[1] not in cells[3:]:
+                return set()
+            rows.add(match[0])
+    return rows
+
+
+def _review_schedule_rows(authority, draft, seal, review, basis):
+    schedule = draft.get("acceptance_schedule") or []
+    findings = review["authority"]["findings"]
+    structured = _revision_schedule_rows(basis, schedule, findings)
+    verified = set(structured.values()) - {None}
+    result = {}
+    for finding in findings:
+        index = finding["finding_index"]
+        detail = review["findings"][index]
+        keys = _cited_schedule_keys(authority, draft, seal, detail["location"], detail["evidence"])
+        rows = [(row["requirement_id"], row["key"]) for row in schedule if row["key"] in keys]
+        if index in structured:
+            bound = structured[index]
+            if not bound or keys and bound[1] not in keys:
+                result[index] = frozenset()
+                continue
+            rows = [row for row in rows if row[1] != bound[1]] + [bound]
+            keys.add(bound[1])
+        elif not keys and verified and finding["criterion_id"] == "input:goals":
+            result[index] = frozenset(_document_schedule_rows(authority, draft, seal, detail, verified))
+            continue
+        # A key is unique only within a requirement. Never infer one owner or
+        # discard an unresolved citation from a multi-row finding.
+        if len(rows) != len(keys) or {key for _, key in rows} != keys:
+            rows = []
+        result[index] = frozenset(rows)
+    return result
+
+
 def _intake_review_rows(engine, rid, pending, guards):
     review = pending.get("review")
     if not review or review["approved"] or not review.get("authority"):
@@ -103,19 +199,12 @@ def _intake_review_rows(engine, rid, pending, guards):
             or not seal or not any(ref["seal"] == seal for ref in draft.get("document_refs", []))):
         raise StateConflict("Clarification repair lost its reviewed schedule")
     guards["authority/reviews/" + proof["review_hash"]] = proof
-    schedule = draft.get("acceptance_schedule") or []
+    reviewed = _review_schedule_rows(engine.authority, draft, seal, review, proof["basis"])
     result = {}
     for finding in review["authority"]["findings"]:
         index = finding["finding_index"]
-        detail = review["findings"][index]
-        keys = _cited_schedule_keys(engine.authority, draft, seal, detail["location"], detail["evidence"])
-        rows = [(row["requirement_id"], row["key"]) for row in schedule if row["key"] in keys]
-        # A key is unique only within a requirement. Never infer one owner or
-        # discard an unresolved citation from a multi-row finding.
-        if len(rows) != len(keys) or {key for _, key in rows} != keys:
-            rows = []
         topic = _review_topic("clarify", finding, proof["basis"])
-        result[digest([proof["review_hash"], index])] = (topic, frozenset(rows))
+        result[digest([proof["review_hash"], index])] = (topic, reviewed[index])
     return result
 
 
@@ -180,7 +269,7 @@ def _schedule_obligations(engine, rid, draft, guards):
                 citations.setdefault(row, []).append((identity, clauses))
         elif proof["criterion_id"] == "stage:acceptance-schedule" and proof["kind"] == "source_dispute":
             for row in rows:
-                if proof["method_quote"] == schedule[row]["behavior"]:
+                if proof["method_quote"] in (schedule[row]["behavior"], source_text(schedule[row])):
                     disputes.setdefault(row, []).append(identity)
     result = {}
     for row in citations.keys() & disputes.keys():
@@ -223,7 +312,9 @@ def _changed_obligations(engine, rid, pending, guards):
 
 
 def _obligation_change(comparison, changed):
-    if changed and comparison.strategy == comparison.previous_strategy == "change_verification":
+    if (changed and comparison.strategy == comparison.previous_strategy
+            and (comparison.strategy == "change_verification"
+                 or comparison.strategy == "correct_interpretation" and comparison.target == "criterion/input:goals")):
         return changed.get((comparison.current_id, comparison.previous_id, comparison.previous_target))
 
 
@@ -272,18 +363,22 @@ def intake_trial_updates(engine, rid, pending, result, observed, prior, guards, 
         if owner in (None, permit):
             updates[coarse] = permit
             continue
-        if rows:
-            if owner not in archived:
-                with store.connect() as db:
-                    candidates = store.checkpoint_rows_db(db, rid, prefix="candidate/clarify-history/")
-                    archived[owner] = {}
-                    for key, draft in candidates:
-                        if digest(draft.get("candidate")) == owner and key.endswith("/" + digest(draft)):
-                            guards[key] = draft
-                            archived[owner].update(_intake_review_rows(engine, rid, draft, guards))
-            previous = [items for old_topic, items in archived[owner].values() if old_topic == topic]
-            if previous and all(items and items.intersection(rows) <= overlap for items in previous):
-                continue
+        if not rows:
+            raise RecoveryPathExhausted({"trial": coarse},
+                                        "无法把本轮审查意见对应到具体的验收排期。请指出涉及的需求、验收条目及预期行为。")
+        if owner not in archived:
+            with store.connect() as db:
+                candidates = store.checkpoint_rows_db(db, rid, prefix="candidate/clarify-history/")
+                archived[owner] = {}
+                for key, draft in candidates:
+                    if digest(draft.get("candidate")) == owner and key.endswith("/" + digest(draft)):
+                        guards[key] = draft
+                        archived[owner].update(_intake_review_rows(engine, rid, draft, guards))
+        previous = [items for old_topic, items in archived[owner].values() if old_topic == topic]
+        if not previous or not all(previous):
+            raise RecoveryPathExhausted({"trial": coarse}, "无法从上次封存的审查意见中核实曾经修订的验收条目。")
+        if all(items.intersection(rows) <= overlap for items in previous):
+            continue
         raise RecoveryPathExhausted({"trial": coarse}, "需求修订已经试过这套办法。")
     return updates
 
@@ -399,18 +494,25 @@ def validate(result, request, changed=None):
                 row.previous_target in archived_targets and row.target == "criterion/" + current_fact.get("clause", "")
                 and (row.previous_target in _location_words(current_fact.get("location", ""))
                      or row.previous_target in request.get("current_schedule_keys", {}).get(identity, ())))
-            if (row.previous_id == identity or not row.change_supported or not _quotes_fact(row.current_fact, current_fact)
-                    or not _quotes_fact(row.previous_fact, previous_fact)
+            quotes_match = _quotes_fact(row.current_fact, current_fact) and _quotes_fact(row.previous_fact, previous_fact)
+            repeated = row.previous_strategy == row.strategy and same_target and not _obligation_change(row, changed)
+            if (row.previous_id == identity or not row.change_supported or not quotes_match or repeated
                     or row.target not in request["method_targets"][topic]
-                    or row.previous_strategy == row.strategy and same_target and not _obligation_change(row, changed)
                     or any(attempt["method"].strip().casefold() == row.next_method.strip().casefold()
                            for attempt in request["previous"][topic].get("methods_tried", []))
                     or row.previous_method.strip().casefold() == row.next_method.strip().casefold()):
-                raise RecoveryPathExhausted({"comparison": result.comparison_hash},
-                                            "现有检查记录无法支持另一种可验证的修法。")
+                reason = "现有检查记录无法支持另一种可验证的修法。"
+                if result.action == "clarify" and not quotes_match:
+                    reason = "诊断引用与本轮或上一轮检查记录不符，缺少可逐字核对的前后依据。"
+                elif repeated and archived_targets and current_fact.get("clause") in {
+                        "input:goals", "stage:acceptance-schedule"}:
+                    reason = ("两轮修订针对同一验收条目，尚未核实本轮新增的验收要求。"
+                              "需要能对应到该条目的需求原文，以及上一轮已补齐的检查和本轮仍缺的检查。")
+                raise RecoveryPathExhausted({"comparison": result.comparison_hash}, reason)
             if row.previous_target not in previous_targets:
-                raise UnboundPreviousTarget({"comparison": result.comparison_hash},
-                                            "现有检查记录无法支持另一种可验证的修法。")
+                reason = ("上一轮检查记录无法核实诊断引用的修订目标，请明确先前改过的条目。"
+                          if result.action == "clarify" else "现有检查记录无法支持另一种可验证的修法。")
+                raise UnboundPreviousTarget({"comparison": result.comparison_hash}, reason)
 
 
 def _prototype_history(engine, rid, observation, guards):
@@ -514,10 +616,11 @@ def _cited_schedule_keys(authority, draft, seal, location, evidence):
     return set()
 
 
-def previous_intake_targets(engine, rid, intake, prior, guards, *, resolve_citations=True):
+def previous_intake_targets(engine, rid, intake, prior, guards, *, resolve_citations=True, structured=True):
     """Bind acceptance keys cited by each previous finding to the reviewed parent draft."""
     parent = intake.get("parent") or {}
     result = {}
+    resolved = {}
     for attempt in prior.values():
         if not parent.get("seal") or attempt.get("candidate") != parent:
             continue
@@ -541,6 +644,19 @@ def previous_intake_targets(engine, rid, intake, prior, guards, *, resolve_citat
                 location = finding["location"]
                 if location != fact["location"]:
                     raise StateConflict("Prior clarification finding location changed")
+                if structured and review.get("authority"):
+                    if key not in resolved:
+                        resolved[key] = _review_schedule_rows(engine.authority, draft, parent["seal"],
+                                                              review, proof["basis"])
+                    bound = resolved[key].get(index, ())
+                    if bound:
+                        result[fact["id"]] = {name: owner for owner, name in bound}
+                        guards[key] = proof
+                        continue
+                    # A conflicting structured citation must not fall back to words in its location.
+                    if any(item["finding_index"] == index and item.get("method_source", "").startswith("revision:new:")
+                           for item in review["authority"]["findings"]):
+                        continue
                 words = _location_words(location)
                 if resolve_citations:
                     words.update(_cited_schedule_keys(engine.authority, draft, parent["seal"], location,
@@ -589,20 +705,28 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
     historical = previous_intake_targets(engine, rid, intake, prior, history_guards) if reviewing_intake else {}
     enriched = {**context, "previous_method_targets": historical}
     intake_key = "repair/diagnosis/" + digest([INTAKE_METHOD_PROTOCOL, permit_key, comparison])
-    retained_intake = store.get(rid, intake_key) if historical else None
+    retained_intake = store.get(rid, intake_key) if reviewing_intake else None
+    if retained_intake and not historical:
+        raise RecoveryPathExhausted({"comparison": context["comparison_hash"]},
+                                    "已保存的诊断引用了上一版验收条目，当前审查记录无法核实这些条目的归属。")
     validation_guards = history_guards
     current_keys = {}
     if historical:
+        reviewed = _intake_review_rows(engine, rid, intake, validation_guards)
         for topic in prior:
             for fact in observed[topic]:
-                current_keys[fact["id"]] = _cited_schedule_keys(engine.authority, intake["metadata"], ref.seal,
-                                                                fact["location"], fact["observation"])
+                _, rows = reviewed.get(fact["id"], (None, ()))
+                current_keys[fact["id"]] = {name for _, name in rows}
     validation = {**enriched, "current_schedule_keys": current_keys}
     if retained_intake and retained_intake["request"] != digest(enriched):
         # Reconstruct the original prompt and guards when resuming an older reservation.
-        history_guards = {}
-        named = previous_intake_targets(engine, rid, intake, prior, history_guards, resolve_citations=False)
-        enriched = {**context, "previous_method_targets": named}
+        for resolve_citations in (True, False):
+            history_guards = {}
+            named = previous_intake_targets(engine, rid, intake, prior, history_guards,
+                                            resolve_citations=resolve_citations, structured=False)
+            enriched = {**context, "previous_method_targets": named}
+            if digest(enriched) == retained_intake["request"]:
+                break
     if not historical or store.get(rid, key) is not None:
         result = await _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_key,
                                          key, METHOD_PROTOCOL, context, guards)

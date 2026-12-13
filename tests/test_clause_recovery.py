@@ -745,7 +745,7 @@ def test_ambiguous_or_unverified_location_keeps_coarse_guard(intake_trials, loca
     coarse, = repair_history.trial_keys(*trial(old), {topic: {}})
     engine.store.checkpoints(rid, {"candidate/clarify-history/" + digest(old): old, coarse: digest(old["candidate"])})
     current = draft(2, "ambiguous", location=location, extra=extra)
-    with pytest.raises(RecoveryPathExhausted):
+    with pytest.raises(RecoveryPathExhausted, match="无法把本轮审查意见对应到具体的验收排期"):
         repair_history.intake_trial_updates(engine, rid, current, *trial(current), {topic: {}}, {})
 
 
@@ -856,3 +856,111 @@ def test_same_schedule_row_requires_distinct_frozen_obligations(tmp_path, monkey
         with pytest.raises(RecoveryPathExhausted):
             compare(c, draft(4, f"保持原始比例，{second}", third, c))
     assert store.get(rid, row_key) == owner
+
+
+def test_revision_sources_bind_repairs_to_sealed_schedule_rows(tmp_path, monkeypatch):
+    from auto_agents_2.contract_reentry import catalogue, extend_basis
+    from auto_agents_2.review_authority import source_text
+
+    engine, rid, _, _, _ = setup(tmp_path)
+    receipts = {}
+    monkeypatch.setattr(engine.authority, "receipt", lambda rid, raw: receipts[digest(raw)])
+    criteria = ["input:goals", "stage:acceptance-schedule"]
+    text = "检查幅面。检查颜色。检查方向。"
+
+    def draft(number, missing, fixed, parent=None, *, damage=None):
+        seal = {"hash": str(number)}
+        rows = [dict(key=key, requirement_id="FR-01", acceptance_index=2, source_ref="input",
+                     quote=fixed, behavior=f"{key} 核对{fixed}") for key in ("output", "screen")]
+        metadata = {"document_refs": [{"seal": seal, "path": "spec.md"}], "acceptance_schedule": rows}
+        basis = {"scope": "coverage_review", "criteria": [],
+                 "sources": {"input": {"kind": "submitted_input", "text": text}}}
+        entries = catalogue("clarify", metadata)
+        extend_basis(basis, dict(owner="clarify", previous={}, binding="binding", old={}, new=entries))
+        findings = [dict(location="FR-01[2]、两条排期", evidence=f"缺少「{missing}」。候选文档第 1、2–3 行")]
+        proofs = [dict(finding_index=0, criterion_id=criteria[0], owner="clarify", kind="defect",
+                       source_quote=text)]
+        for i, (ident, entry) in enumerate(entries.items(), 1):
+            name = "revision:new:" + ident
+            proofs.append(dict(finding_index=i, criterion_id=criteria[1] if i == 1 else name,
+                               owner="clarify", kind="source_dispute", method_source=name,
+                               method_quote=source_text(entry["value"])))
+            findings.append(dict(location="输出检查", evidence="缺少执行断言"))
+        if damage == "wrong_source":
+            basis["sources"][proofs[1]["method_source"]]["value"] = rows[1]
+        if damage == "partial":
+            proofs[1]["method_quote"] = "核对"
+        if damage == "conflict":
+            findings[1]["location"] = "screen"
+        if damage == "out_of_bounds":
+            findings[0]["evidence"] = f"缺少「{missing}」。候选文档第 2–4 行"
+        if damage == "wrong_slot":
+            findings[0]["location"] = "FR-01[3]"
+        review = dict(approved=False, summary=str(number), findings=findings,
+                      authority={"findings": proofs, "basis_hash": digest(basis)})
+        identity = digest(review)
+        receipts[identity] = dict(review_hash=identity, basis=basis, review=review, owned_candidate=metadata)
+        return dict(candidate={"id": str(number), "seal": seal}, metadata=metadata, review=review,
+                    parent=parent and parent["candidate"])
+
+    def sealed_text(ref):
+        fixed = "检查方向" if ref["seal"]["hash"] == "1" else "检查幅面"
+        return f"正文\n| `output` | FR-01[2] | output 核对{fixed} |\n| `screen` | FR-01[2] | screen 核对{fixed} |"
+
+    monkeypatch.setattr(engine.authority, "document_text", sealed_text)
+    previous = draft(1, "检查幅面", "检查方向")
+    current = draft(2, "检查颜色", "检查幅面", previous)
+    owner = digest(previous["candidate"])
+    previous_hash = digest(previous["review"])
+    engine.store.checkpoint(rid, "authority/reviews/" + previous_hash, receipts[previous_hash])
+    engine.store.checkpoint(rid, "candidate/clarify-history/" + digest(previous), previous)
+    guards = {}
+    changed = repair_history._changed_obligations(engine, rid, current, guards)
+    assert len(changed) == 2
+    def fact(draft, index):
+        item = draft["review"]["findings"][index]
+        review_id = digest(draft["review"])
+        return dict(id=digest([review_id, index]), review=review_id,
+                    location=item["location"], observation=item["evidence"], clause=criteria[index],
+                    candidate=digest({"assessment": draft["metadata"]}))
+
+    observed, prior, targets, comparisons = {}, {}, {}, []
+    for i, strategy in enumerate(("correct_interpretation", "change_verification")):
+        old, new = fact(previous, i), fact(current, i)
+        topic = repair_history._review_topic("clarify", current["review"]["authority"]["findings"][i],
+                                             {"scope": "coverage_review"})
+        observed[topic] = [new]
+        prior[topic] = dict(observations=[old], candidate=previous["candidate"])
+        target = "criterion/" + criteria[i]
+        targets[topic] = {target: new["location"]}
+        comparisons.append(repair_history.MethodComparison(
+            current_id=new["id"], previous_id=old["id"], relationship="shared_cause",
+            cause="gap", location="output", previous_method="check size", next_method="check color",
+            original_case="size", sibling_case="color", counterexample="rotation", expected="both",
+            strategy=strategy, previous_strategy=strategy, target=target, previous_target="output",
+            current_fact=new["observation"], previous_fact=old["observation"], change_supported=True))
+        trial = "repair/trial/" + digest([repair_history.METHOD_PROTOCOL, "acceptance_schedule",
+                                          "clarify", strategy, ("FR-01", "output")])
+        engine.store.checkpoint(rid, trial, owner)
+    proposal = repair_history.MethodAssessment(prerequisite="in_scope", comparison_hash="bound",
+                                               action="clarify", comparisons=comparisons)
+    historical = repair_history.previous_intake_targets(engine, rid, current, prior, guards)
+    assert historical[comparisons[0].previous_id] == {"output": "FR-01", "screen": "FR-01"}
+    assert historical[comparisons[1].previous_id] == {"output": "FR-01"}
+    request = dict(current=observed, previous=prior, comparison_hash="bound", allowed_actions=["clarify"],
+                   method_targets=targets, previous_method_targets=historical,
+                   current_schedule_keys={c.current_id: {"output"} for c in comparisons})
+    with pytest.raises(RecoveryPathExhausted, match="尚未核实本轮新增的验收要求"):
+        repair_history.validate(proposal, request, {})
+    repair_history.validate(proposal, request, changed)
+    updates = repair_history.intake_trial_updates(engine, rid, current, proposal, observed, prior, guards, changed)
+    assert sum(value == owner for value in updates.values()) == 2
+    sibling = "repair/trial/" + digest([repair_history.METHOD_PROTOCOL, "acceptance_schedule",
+                                         "clarify", "correct_interpretation", ("FR-01", "screen")])
+    assert updates[sibling] == digest(current["candidate"])
+    engine.store.checkpoint(rid, sibling, owner)
+    with pytest.raises(RecoveryPathExhausted, match="已经试过"):
+        repair_history.intake_trial_updates(engine, rid, current, proposal, observed, prior, {}, changed)
+    for damage in ("wrong_source", "partial", "conflict", "out_of_bounds", "wrong_slot"):
+        invalid = draft(2, "检查颜色", "检查幅面", previous, damage=damage)
+        assert not repair_history._changed_obligations(engine, rid, invalid, {})
