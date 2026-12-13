@@ -12,6 +12,7 @@ from pydantic import Field, ValidationError, create_model
 
 from .contract_reentry import RevisionDisposition
 from .errors import AA2Error, InvalidStructuredResponse
+from .intake_evidence import Obligation, check_links
 from .models import Record, ReviewResult
 from .research_contract import RESEARCH_PUBLICATION_RULE, research_publication_rule
 from .util import digest
@@ -129,12 +130,30 @@ class RevisionAuthorityAssessment(AuthorityAssessment):
         "Use exact old/new item IDs and exact eligible authority quotations. Unchanged items require no copying.")
 
 
+class IntakeFindingAuthority(FindingAuthority):
+    obligations: list[Obligation] = []
+
+
+class IntakeAssessment(AuthorityAssessment):
+    findings: list[IntakeFindingAuthority] = []
+
+
+class IntakeRevisionAssessment(RevisionAuthorityAssessment):
+    findings: list[IntakeFindingAuthority] = []
+
+
+def _assessment_type(revision, intake):
+    if intake:
+        return IntakeRevisionAssessment if revision else IntakeAssessment
+    return RevisionAuthorityAssessment if revision else AuthorityAssessment
+
+
 @lru_cache(maxsize=32)
-def review_schema(schema, revision=False):
+def review_schema(schema, revision=False, *, intake=False):
     """New invocations require the record; old persisted models remain readable."""
     if issubclass(schema, ReviewResult):
         return create_model("Authority" + schema.__name__, __base__=schema,
-                            authority=(RevisionAuthorityAssessment if revision else AuthorityAssessment, ...))
+                            authority=(_assessment_type(revision, intake), ...))
     if ("review" in schema.model_fields and isinstance(schema.model_fields["review"].annotation, type)
             and issubclass(schema.model_fields["review"].annotation, ReviewResult)):
         return create_model("Authority" + schema.__name__, __base__=schema,
@@ -437,12 +456,13 @@ def validate_review(value, basis, *, criterion_id=None):
     try:
         review = ReviewResult.model_validate({k: v for k, v in raw.items() if k in {"approved", "summary", "findings", "authority"}})
         authority = raw.get("authority")
+        intake = "intake_evidence" in basis
         if criterion_id is not None and basis.get("revision") and isinstance(authority, dict):
             # Dispositions describe the whole revision. The final joined review validates them.
-            assessment = AuthorityAssessment.model_validate({k: v for k, v in authority.items()
-                                                            if k != "revision_dispositions"})
+            assessment = _assessment_type(False, intake).model_validate(
+                {k: v for k, v in authority.items() if k != "revision_dispositions"})
         else:
-            assessment = (RevisionAuthorityAssessment if basis.get("revision") else AuthorityAssessment).model_validate(authority)
+            assessment = _assessment_type(bool(basis.get("revision")), intake).model_validate(authority)
     except (ValidationError, TypeError, AttributeError):
         fail("required_authority_fields")
     if assessment.basis_hash != basis["hash"] or assessment.candidate_hash != basis["candidate_hash"]:
@@ -484,6 +504,8 @@ def validate_review(value, basis, *, criterion_id=None):
             continue
         if finding.severity not in {"blocking", "major"}:
             fail("unresolved_finding_must_block")
+        if intake:
+            check_links(basis, proof, fail)
         if (decision_policy and proof.kind in {"defect", "evidence_gap"}
                 and (proof.criterion_id not in decision_policy["blocking_clauses"] or proof.owner != "provider_research")):
             fail("cite_specific_due_acceptance_clause")

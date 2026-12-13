@@ -473,6 +473,9 @@ class _Selection:
                 elif self.purpose == "prototype":
                     scopes = (context.get("specification") or {}).get("prototype_paths", []) or ["design/prototypes", "DESIGN.md", "frontend/src"]
                 self.result.payload[key] = self.sources.select(self.workspace, scopes=scopes, paths=paths, purpose=self.purpose)
+            elif (key == "intake_evidence" and context.get("intake_supplement")
+                  and len(json.dumps(value, ensure_ascii=False)) > TEXT_INLINE):
+                self.result.payload[key] = self.reference(value, key, "Complete frozen obligation choices", required=True)
             elif key == "ui_design":
                 out = copy.deepcopy(value)
                 retained = out.get("sources")
@@ -656,7 +659,7 @@ class _Selection:
         # contract; bodies remain available for grounding, never as new authority.
         view["sources"] = material(basis["sources"], "controller_review_basis.sources",
             "Complete exact source lookup catalogue; read relevant full entries for quotations and preservation")
-        for key in ("criteria", "correction", "revision"):
+        for key in ("criteria", "correction", "revision", "intake_evidence"):
             if len(json.dumps(basis.get(key), ensure_ascii=False)) > TEXT_INLINE:
                 view[key] = material(basis[key], "controller_review_basis." + key,
                     "Complete review obligations; read all entries before deciding", required=True)

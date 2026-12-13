@@ -126,9 +126,12 @@ def _revision_schedule_rows(basis, schedule, findings):
     return result
 
 
+_DOCUMENT_LINES = re.compile(r"候选(?:文档|规格)第([0-9、，,–— \t-]+)行")
+
+
 def _document_schedule_rows(authority, draft, seal, detail, verified):
     """Corroborate an input finding's line references with independently disputed rows."""
-    citations = re.findall(r"候选(?:文档|规格)第([0-9、，,–— \t-]+)行", detail["evidence"])
+    citations = _DOCUMENT_LINES.findall(detail["evidence"])
     refs = [ref for ref in draft.get("document_refs", []) if ref["seal"] == seal]
     if len(citations) != 1 or len(refs) != 1:
         return set()
@@ -159,6 +162,20 @@ def _document_schedule_rows(authority, draft, seal, detail, verified):
     return rows
 
 
+def _corroborated_goal_rows(basis, review, finding, structured):
+    """Older reviews can independently cite the same unique input clause on a revision row."""
+    text = basis["sources"].get("input", {}).get("text", "")
+    units = {value.strip() for value in _INPUT_BOUNDARIES.split(text) if value.strip()}
+    detail = review["findings"][finding["finding_index"]]
+    clauses = _cited_input_clauses(units, finding["source_quote"], detail["evidence"])
+    if len(clauses) != 1:
+        return set()
+    (_, clause), = clauses
+    if text.count(clause) != 1:
+        return set()
+    return {row for index, row in structured.items() if row and clause in review["findings"][index]["evidence"]}
+
+
 def _review_schedule_rows(authority, draft, seal, review, basis):
     schedule = draft.get("acceptance_schedule") or []
     findings = review["authority"]["findings"]
@@ -178,7 +195,10 @@ def _review_schedule_rows(authority, draft, seal, review, basis):
             rows = [row for row in rows if row[1] != bound[1]] + [bound]
             keys.add(bound[1])
         elif not keys and verified and finding["criterion_id"] == "input:goals":
-            result[index] = frozenset(_document_schedule_rows(authority, draft, seal, detail, verified))
+            linked = _document_schedule_rows(authority, draft, seal, detail, verified)
+            if not linked and "source_quote" in finding and not _DOCUMENT_LINES.search(detail["evidence"]):
+                linked = _corroborated_goal_rows(basis, review, finding, structured)
+            result[index] = frozenset(linked)
             continue
         # A key is unique only within a requirement. Never infer one owner or
         # discard an unresolved citation from a multi-row finding.
@@ -212,6 +232,44 @@ class _ObligationChange(NamedTuple):
     row: tuple[str, str]
     previous: str
     current: str
+
+
+def _answer_obligations(engine, rid, draft, guards):
+    """Only complete, distinct submitted answer lines corroborated by their own schedule."""
+    reviewed = _intake_review_rows(engine, rid, draft, guards)
+    if not reviewed:
+        return {}
+    review = draft["review"]
+    review_id = digest(review)
+    basis = guards["authority/reviews/" + review_id]["basis"]
+    schedule = {(r["requirement_id"], r["key"]): r for r in draft["metadata"]["acceptance_schedule"]}
+    satisfied = {r["criterion_id"] for r in review["authority"].get("coverage", []) if r["status"] == "satisfied"}
+    sources = basis.get("sources", {})
+    accepted = [s["value"] for name, s in sources.items()
+                if name in satisfied and name.startswith("revision:new:") and isinstance(s.get("value"), dict)
+                and s["value"].get("key")]
+    result = {}
+    for proof in review["authority"]["findings"]:
+        name = proof["criterion_id"]
+        if not name.startswith("answer:") or proof["kind"] == "advisory":
+            continue
+        source = sources.get(name, {})
+        text, quote = source.get("text", ""), proof["source_quote"]
+        identity = digest([review_id, proof["finding_index"]])
+        _, rows = reviewed[identity]
+        if source.get("kind") != "submitted_answer" or quote not in text.splitlines() or text.count(quote) != 1:
+            continue
+        slots = {(c["requirement_id"], c["acceptance_index"]) for c in schedule.values()
+                 if c["source_ref"] == name and c["quote"].strip() and c["quote"] in quote}
+        for row in rows:
+            if (row[0], schedule[row]["acceptance_index"]) not in slots:
+                continue
+            key = (name, row)
+            if key in result:
+                result[key] = None
+            else:
+                result[key] = (identity, digest(source), quote, schedule[row], schedule[row] in accepted)
+    return {key: value for key, value in result.items() if value}
 
 
 _INPUT_BOUNDARIES = re.compile(r"[。；;|\n]")
@@ -288,7 +346,8 @@ def _schedule_obligations(engine, rid, draft, guards):
 def _changed_obligations(engine, rid, pending, guards):
     """Derive local validation facts without changing the frozen provider request."""
     current = _schedule_obligations(engine, rid, pending, guards)
-    if not current or not pending.get("parent"):
+    answers = _answer_obligations(engine, rid, pending, guards)
+    if not (current or answers) or not pending.get("parent"):
         return {}
     with engine.store.connect() as db:
         parents = [(key, draft) for key, draft in engine.store.checkpoint_rows_db(
@@ -300,6 +359,14 @@ def _changed_obligations(engine, rid, pending, guards):
     guards[key] = parent
     previous = _schedule_obligations(engine, rid, parent, guards)
     changed = {}
+    if answers:
+        earlier = _answer_obligations(engine, rid, parent, guards)
+        for key in answers.keys() & earlier.keys():
+            _, row = key
+            new, source, quote, after, checked = answers[key]
+            old, old_source, old_quote, before, _ = earlier[key]
+            if checked and source == old_source and quote != old_quote and before["behavior"] != after["behavior"]:
+                changed[new, old, row[1]] = _ObligationChange(row, digest([source, old_quote]), digest([source, quote]))
     for row in current.keys() & previous.keys():
         goal, dispute, source, unit, _, after = current[row]
         old_goal, old_dispute, old_source, old_unit, old_clause, before = previous[row]
@@ -470,6 +537,8 @@ def validate(result, request, changed=None):
         raise StateConflict("重复修复的诊断未覆盖实际问题或超出了允许动作。")
     if isinstance(result, MethodAssessment) and result.prerequisite != "in_scope":
         from .faults import HumanIntervention, HumanRequirement
+        if result.action == "clarify" and result.prerequisite == "missing_evidence" and "current_schedule_keys" in request:
+            raise RecoveryPathExhausted({"comparison": result.comparison_hash}, "诊断缺少可核验的需求依据。")
         reason = PREREQUISITE_REASONS[result.prerequisite]
         raise HumanIntervention(HumanRequirement(kind="external_input", reason=reason,
             action=result.user_question.strip() or "处理上述条件后再核对。", resume_condition="所需条件有可核对的依据。",
@@ -593,7 +662,7 @@ def _cited_schedule_keys(authority, draft, seal, location, evidence):
     explicit = re.findall(r"(?<![A-Za-z0-9_.-])(?:assessment\.)?acceptance_schedule\.([A-Za-z0-9_-]+)"
                           r"(?![A-Za-z0-9_.-])", location)
     # Bare names are whole location labels, never words from prose, paths or evidence.
-    labels = (part.strip().strip("`") for part in re.split(r"[,，、;；]", location))
+    labels = (part.strip().strip("`") for part in re.split(r"[,，、;；]", _DOCUMENT_LINES.sub("", location)))
     schedule = {row["key"] for row in draft.get("acceptance_schedule") or []}
     named = {label for label in labels if re.fullmatch(r"[A-Za-z0-9_-]+", label)
              and (label in schedule or not re.fullmatch(r"(?:AC|FR)-[0-9]+", label))}
@@ -844,18 +913,22 @@ def intake_question_key(pending, review):
 
 
 async def resume_intake_feedback(engine, rid, context):
+    from . import intake_evidence, intake_repair
+
     pending = engine.store.get(rid, "candidate/clarify") or {}
     review = pending.get("review")
     if pending.get("phase") != "review_rejected" or not review or review == context.get("review_feedback"):
         return
     questions = engine.store.decision_questions(rid, [intake_question_key(pending, review)])
-    if questions:
+    if (questions or pending.get("spec", {}).get("contracts", {}).get("intake_evidence") == intake_evidence.VERSION
+            or engine.store.get(rid, intake_repair.state_key(pending))):
         context["review_feedback"] = review
         await intake_feedback(engine, rid, pending, review, context, questions=questions)
 
 
 async def intake_feedback(engine, rid, pending, review, context, *, questions=()):
     """The pre-acceptance clarification loop has an author parent instead of a stage permit."""
+    from . import intake_evidence, intake_repair
     from .recovery import FailureRecord, RecoveryDecision
 
     store = engine.store
@@ -880,8 +953,12 @@ async def intake_feedback(engine, rid, pending, review, context, *, questions=()
     if questions and (len(questions) != 1 or questions[0]["artifact_hash"] != binding):
         raise StateConflict("Requirements repair question lost its original observations")
     method = None
+    assessment = None
+    trials = {}
     if questions and questions[0]["answer"] is not None:
         context["additional_evidence"] = questions[0]["answer"]
+    elif pending["spec"]["contracts"].get("intake_evidence") == intake_evidence.VERSION:
+        assessment, trials = await intake_repair.prepare(engine, rid, pending, guards)
     elif previous:
         if not engine.config.load().automation.enabled:
             raise RecoveryPathExhausted({"issues": list(previous)}, "需求修订后仍有同类问题，需要重新诊断。")
@@ -893,35 +970,35 @@ async def intake_feedback(engine, rid, pending, review, context, *, questions=()
             guards.update(citation_guards)
             trials = intake_trial_updates(engine, rid, pending, method, observed, previous, guards, changed)
         except RecoveryPathExhausted as exc:
-            answer = await engine._ask(rid, question_key, str(exc) + "\n请补充能核对的依据或明确预期结果。",
-                                       binding)
-            context["additional_evidence"] = answer
+            guards.update(citation_guards)
+            assessment, trials = await intake_repair.complete_legacy(
+                engine, rid, pending, failure, observed, previous, guards, changed, exc)
             method = None
-    context["repair_assessment"] = method.model_dump() if method else {
-        "observations": observed, "instruction": REPAIR_INSTRUCTIONS}
-    updates = {"clarify_context": context}
-    if method:
-        updates.update(trials)
+    context["repair_assessment"] = assessment or (method.model_dump() if method else {
+        "observations": observed, "instruction": REPAIR_INSTRUCTIONS})
+    updates = {"clarify_context": context, **trials}
     attempts = record_attempts(observed, previous, method, digest(pending["candidate"]), "clarify", suggested.reason)
     for topic in observed:
         row = attempts.pop("repair/attempts/" + topic)
         updates["repair/intake/" + topic] = {**row, "candidate": pending["candidate"]}
 
     def guard(db, values):
+        if assessment:
+            from .review_completion import require_sources
+            require_sources(store, db, rid, pending["authority_sources"])
         if any(store.checkpoint_get_db(db, rid, k) != v for k, v in guards.items()):
             raise StateConflict("Requirements repair observation changed before handoff")
         if questions and questions[0]["answer"] is not None:
             if store._decision_questions(db, rid, [question_key]) != questions:
                 raise StateConflict("Requirements repair answer changed before handoff")
-        if method:
+        if method or assessment:
             # Retire only this recovered, unanswered pause in the same transaction as its handoff.
             current = store._decision_questions(db, rid, [question_key])
-            if current and (len(current) != 1 or current[0]["artifact_hash"] != binding
-                            or current[0]["answer"] is not None):
+            if current != list(questions):
                 raise StateConflict("Requirements repair question changed before handoff")
             db.execute("UPDATE questions SET superseded=1 WHERE run_id=? AND key=? AND artifact_hash=? "
                        "AND superseded=0 AND answer IS NULL",
                        (rid, question_key, binding))
         return {}
     store.checkpoints(rid, {**updates, **attempts}, publication=guard,
-                      event=("clarify.coverage_rejected", {"new_method": bool(method)}))
+                      event=("clarify.coverage_rejected", {"new_method": bool(method or assessment)}))

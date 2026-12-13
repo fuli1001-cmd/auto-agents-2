@@ -83,10 +83,12 @@ def _active(store, db, run):
         return authorization
 
 
-def _material_identity(row, store, run, attempt, workspace):
+def _material_identity(row, store, run, attempt, workspace, candidate):
     """Compare retained inputs by file role; attempt scratch has already been released."""
+    from .review_materials import ReviewMaterials
+
     manifest = row["review_inputs"]
-    _require(manifest["version"] == 1 and manifest["workspace"] == str(workspace)
+    _require(manifest["version"] == candidate.version and manifest["workspace"] == str(workspace)
              and manifest["hash"] == digest({k: v for k, v in manifest.items() if k != "hash"}),
              "Coverage review material manifest changed")
     attempt_root = store.root / "attempts" / run / attempt
@@ -97,17 +99,24 @@ def _material_identity(row, store, run, attempt, workspace):
     _require(prompt["sha256"] == row["prompt_hash"] and prompt["mode"] == schema["mode"] == 0o600,
              "Coverage prompt or schema material changed")
     projection = {}
+    modes = {}
     for name, entry in files.items():
         path = Path(name)
         relative = path.relative_to(artifacts)
         _require(len(relative.parts) == 2 and re.fullmatch("[0-9a-f]{64}", path.name)
                  and relative.parts[0] == path.name[:2] and entry["sha256"] == path.name
-                 and _file(path) == entry, "Admitted coverage attachment changed")
+                 and _file(path, candidate.version, store.root, archive=True) == entry,
+                 "Admitted coverage attachment changed")
         projection[relative.as_posix()] = entry
+        if candidate.version == 2:
+            # v2 normalizes public Git modes. Operator approval still binds exact attachment access.
+            modes[relative.as_posix()] = path.lstat().st_mode
     _require(manifest["projections"] == ({str(attempt_root / "artifact-view"): projection} if files else {})
-             and _tree(workspace) == manifest["snapshot"],
+             and ReviewMaterials.for_candidate(store, candidate, workspace).snapshot == manifest["snapshot"],
              "Coverage artifact projection or source snapshot changed")
     bundle = {k: v for k, v in row.items() if k not in {"review_inputs", "input", "materials"}}
+    if modes:
+        bundle["artifact_modes"] = modes
     bundle["input"] = dict(row["input"])
     if row["presentation"] == "referenced_full_prompt":
         # The reference contains the new attempt's prompt path. The full prompt
@@ -195,7 +204,7 @@ def _history(review, db, get, selection, *, replay):
                  and material["review_inputs"]["files"][schema_file]["sha256"] == schema_file_hash
                  and material["capability"]["profile"] == selection["fingerprint"],
                  "Historical coverage material lost its exact schema or provider")
-        materials.append(_material_identity(material, engine.store, run, attempt, review.work))
+        materials.append(_material_identity(material, engine.store, run, attempt, review.work, review.access.candidate))
         attempts.append(attempt)
         identities.append(identity)
         presentations.append(presentation)
@@ -733,7 +742,7 @@ def _reconcile_accepted(engine, run, auth):
                 request.pop("controller_review_reading", None)
                 if reading := reading_contract(basis):
                     request["controller_review_reading"] = reading
-                schema = review_schema(ReviewResult, revision=True)
+                schema = review_schema(ReviewResult, revision=True, intake="intake_evidence" in basis)
                 wire = strict_schema(schema)
                 review = Review(engine, run, plan["operation"], request, schema, work, access)
                 _require(review.child == plan["child"] and plan["request"] == digest([request, wire])
@@ -813,7 +822,7 @@ def verify_prepared(store, run, operation, attempt, workspace, material):
     if scoped:
         review, auth, _, _ = scoped
         if (store.root, run, operation) == (review.engine.store.root, review.run, review.child):
-            _require(_material_identity(material, store, run, attempt, workspace)
+            _require(_material_identity(material, store, run, attempt, workspace, review.access.candidate)
                      == auth["plan"]["materials"]
                      and digest(_tree(workspace.parent / "public-git")) == auth["plan"]["public_git"],
                      "Prepared coverage re-review does not match the quoted delivery")
@@ -842,7 +851,7 @@ def _child(review, auth, get):
              "Coverage re-review lacks the physical result of the spent authorization")
     material_key = "materials/" + review.child
     material = get(material_key)
-    _require(_material_identity(material, review.engine.store, review.run, attempt, review.work)
+    _require(_material_identity(material, review.engine.store, review.run, attempt, review.work, review.access.candidate)
              == plan["materials"], "Published coverage re-review lost its exact delivered materials")
     _require(receipt.get("review_inputs_hash") == material["review_inputs"]["hash"],
              "Coverage result lost its attempt material receipt")

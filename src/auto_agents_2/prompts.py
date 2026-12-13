@@ -135,6 +135,11 @@ class PromptCompiler:
                     "\nAllocate acceptance scope or independently verify the supplied allocation according to the schema. "
                     "Inspect original sources and every acceptance item. A classification is not evidence of implementation."
                     + correction)
+        if stage == "recovery_diagnosis" and context.get("intake_supplement"):
+            return render("Read-only clarification diagnosis. Compare each pending issue to its actual prior "
+                          "attempts. Use the frozen intake_evidence targets and units. Supply a concrete different "
+                          "test, counterexample and observed difference for every affected obligation. Never "
+                          "propose a relabelled retry. Ask only for a genuinely missing external decision.")
         if stage == "recovery_diagnosis" and context.get("comparison_hash") and context.get("previous"):
             from .acceptance_clauses import REPAIR_INSTRUCTIONS, REPAIR_SEMANTICS
             history_rule = (" For previous_target you may also select an exact previous_method_targets key "

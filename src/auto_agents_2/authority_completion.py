@@ -394,7 +394,7 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                 if "revision_dispositions" in authority:
                     revision_feedback = {"previous_dispositions": authority["revision_dispositions"]}
                 elif basis["scope"] == "coverage_review":
-                    initial_schema = review_schema(ReviewResult)
+                    initial_schema = review_schema(ReviewResult, intake="intake_evidence" in basis)
                     revision_feedback = {"missing_field": "authority.revision_dispositions"}
             try:
                 initial = initial_schema.model_validate(initial_body)

@@ -200,6 +200,16 @@ class WorkflowAuthority:
             submitted_answers=self.store.submitted_answers(rid),
             correction=self.store.get(rid, "authority/correction"), revision=revision,
             document_reader=self.document_text)
+        if kind == "coverage_review":
+            from . import intake_evidence
+            pending = self.store.get(rid, "candidate/clarify") or {}
+            version = pending.get("spec", {}).get("contracts", {}).get("intake_evidence")
+            if version and context.get("candidate_seal"):
+                if (version != intake_evidence.VERSION or pending["metadata"] != context["assessment"]
+                        or pending["candidate"]["seal"] != context["candidate_seal"]):
+                    raise StateConflict("需求复审与本轮候选或证据协议不符。")
+                previous = intake_evidence.previous_receipt(self, rid, pending, {})
+                basis = intake_evidence.extend_basis(basis, context["assessment"], previous)
         from .review_reading import reading_contract
         context = {**context, "controller_review_basis": basis}
         # A new disclosed reading contract changes only this review request. Old
@@ -208,6 +218,8 @@ class WorkflowAuthority:
         reading = reading_contract(basis)
         if reading:
             context["controller_review_reading"] = reading
+        if "intake_evidence" in basis:
+            return context, review_schema(schema, revision is not None, intake=True)
         return context, review_schema(schema, revision is not None)
 
     def validate(self, rid, result, context):

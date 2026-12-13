@@ -11,7 +11,9 @@ VERSION = 3
 
 
 def frozen_fields(schema, context, version):
-    if type(version) is not int or version not in (0, 1, 2, VERSION):
+    if type(version) is not int or (version not in (0, 1, 2, VERSION) and not (
+            version == 4 and ("intake_evidence" in context.get("controller_review_basis", {})
+                              or context.get("intake_supplement")))):
         raise StateConflict("Unsupported frozen response presentation")
     return ResponseFields(schema, context, version=version) if version else None
 
@@ -77,6 +79,7 @@ class ResponseFields:
         self.context = context
         self.transforms = {}
         self.tables = set()
+        self.intake_proof = None
         self.guide = {}
         self.defs = self.schema.get("$defs", {})
         self._review()
@@ -160,7 +163,9 @@ class ResponseFields:
         item = deepcopy(self.defs["PlanCriterion" if plan else "CriterionAssessment"])
         remove(item, "criterion_id")
         if not plan:
-            proof = deepcopy(self.defs["FindingAuthority"])
+            proof = deepcopy(self.defs["IntakeFindingAuthority" if "intake_evidence" in basis else "FindingAuthority"])
+            if "intake_evidence" in basis:
+                self.intake_proof = proof
             remove(proof, "finding_index", "criterion_id")
             select_lines = self.version >= 2 and basis["scope"] == "coverage_review"
             if select_lines:
@@ -389,6 +394,11 @@ class ResponseFields:
 
     def _recovery(self):
         ctx = self.context
+        if self.version == 4 and ctx.get("intake_supplement") and "Correction" in self.defs:
+            item = deepcopy(self.defs["Correction"])
+            remove(item, "slot")
+            self.positions(self.schema, "corrections", item, sorted(ctx["pending"]), prefix="d",
+                           name="unresolved_findings", identity=lambda slot, row: {**row, "slot": slot})
         repair = (ctx.get("workspace_authoring") or {}).get("repair_basis")
         research = ctx.get("controller_research_acquisition") or {}
         for node in [self.schema, *self.defs.values()]:
@@ -474,6 +484,9 @@ class ResponseFields:
             return [self._walk(row, node["items"], restore=restore) for row in value]
         if isinstance(value, dict) and "properties" in node:
             props = node["properties"]
+            if node is self.intake_proof and not restore:
+                # Preserve the objection for targeted correction when its links are missing.
+                value = {"obligations": [], **value}
             if id(node) in self.tables and not restore:
                 value = dict.fromkeys(props) | value
             value = {k: self._walk(v, props[k], restore=restore) if k in props else v for k, v in value.items()}

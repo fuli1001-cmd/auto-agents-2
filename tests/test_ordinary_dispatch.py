@@ -477,6 +477,10 @@ else:
         assert method["owner"] == "clarify" and quote in method["text"]
         finding, = result["authority"]["findings"]
         finding.update(kind="source_dispute", owner="clarify", method_source="candidate", method_quote=quote)
+        if "intake_evidence" in basis:
+            finding["obligations"] = [dict(target="r1", trigger="u1", expected="u1",
+                gap="Unsupported method", counterexample="Unrelated mandatory method",
+                verification="Check the original request against the revised specification")]
         for row in result["authority"]["coverage"]:
             if row["criterion_id"] == finding["criterion_id"]:
                 row["status"] = "unverified"
@@ -648,6 +652,15 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
             or case == "legacy-stale-binding"):
         # These scenarios inject errors into the historical format, including wrong echoed hashes.
         monkeypatch.setattr("auto_agents_2.response_fields.VERSION", 0)
+        from auto_agents_2.candidate_workspace import CandidateSpec
+
+        reserve = CandidateSpec.for_run
+
+        def legacy_spec(*args, **kwargs):
+            kwargs.get("contracts", {}).pop("intake_evidence", None)
+            return reserve(*args, **kwargs)
+
+        monkeypatch.setattr(CandidateSpec, "for_run", legacy_spec)
     home = engine.project.parent / "synthetic-linux-home"
     home.mkdir()
     app = home / (".codex" if kind == "codex" else ".gemini")
@@ -661,10 +674,16 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     symlink.symlink_to(selected)
     settings = engine.config.load().model_dump(mode="json")
     settings["providers"][alias]["binary"] = str(symlink)
+    if kind == "codex" and (case in {"workflow", "coverage-replan"} or case.startswith("coverage-correction")):
+        # This offline workflow forbids loading profiles from the developer's native home.
+        settings["providers"][alias]["profile_map"] = {
+            level: {"effort": effort} for level, effort in (("balanced", "medium"), ("deep", "high"), ("max", "max"))
+        }
     rereview = case.startswith("coverage-rereview-") or case == "design-format-reentry-coverage-approved"
     if rereview and kind == "codex":
         (app / "config.toml").write_text('sandbox_mode = "workspace-write"\n')
-        settings["providers"][alias]["profile_map"]["balanced"]["model"] = "synthetic-selected-model"
+        settings["providers"][alias]["profile_map"]["balanced"] = {"model": "synthetic-selected-model",
+                                                                    "effort": "medium"}
     else:
         settings["providers"][alias]["extra_args"] = ["--model", "synthetic-selected-model"]
     write_json(engine.config.path, settings)

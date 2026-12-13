@@ -128,7 +128,7 @@ def _system_rows():
 
 
 def _codex_review_mode_is_compatible(workspace, app, profile):
-    if os.path.lexists(workspace / ".codex" / "config.toml"):
+    if os.path.lexists(workspace / ".codex" / "config.toml") or not os.path.lexists(app / "config.toml"):
         return False
     from .transports import native_input_bytes
 

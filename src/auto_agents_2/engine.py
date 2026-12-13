@@ -3848,6 +3848,7 @@ class WorkflowEngine:
         return await self._candidate_task(rid, task, base, plan, context)
 
     async def _candidate_intake(self, rid, integration, context, *, operation="clarify"):
+        from . import intake_evidence
         from .candidate_workspace import CandidateRef, CandidateSpec
         from .models import IntakeMetadata
         from .skill_candidates import CONTRACT, require_fresh_candidate_umask
@@ -3884,7 +3885,7 @@ class WorkflowEngine:
                 generation=sequence, allowed_paths=[path], generated_paths=[path],
                 sensitive_paths=self.config.load().sensitive_paths,
                 contracts={"authority": digest(self.authority.identity(rid)), "input": digest(context.get("raw_requirements")),
-                           "acceptance_schedule": ACCEPTANCE_VERSION})
+                           "acceptance_schedule": ACCEPTANCE_VERSION, "intake_evidence": intake_evidence.VERSION})
             if CONTRACT in spec.contracts:
                 require_fresh_candidate_umask()
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/clarify", "aa2: accepted clarification inputs")

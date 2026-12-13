@@ -44,7 +44,7 @@ def _read_only_review(engine, access):
 
 
 def design_review(engine, stage, operation, access):
-    return (_read_only_review(engine, access) and (stage, access.purpose) == ("review", "design_review")
+    return (stage == "review" and _read_only_review(engine, access) and access.purpose == "design_review"
             and access.input_seal is not None and operation == "design/review/" + access.input_seal["hash"])
 
 
