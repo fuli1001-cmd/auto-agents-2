@@ -440,6 +440,21 @@ def valid_basis(basis):
             and basis.get("hash") == digest({k: v for k, v in basis.items() if k != "hash"}))
 
 
+def _has_criterion_quote(proof, criterion, basis):
+    text = criterion["statement"]
+    if proof.source_quote:
+        return bool(proof.source_quote.strip()) and proof.source_quote in text
+    # One selection can serve both roles only on the exact same proposal row.
+    # Keep the original response intact and still validate the method independently.
+    if (basis["scope"] != "coverage_review" or criterion["kind"] != "proposal"
+            or proof.kind != "source_dispute" or not proof.method_quote.strip()
+            or proof.method_source != criterion["source"] or proof.method_source != criterion["id"]):
+        return False
+    method = basis["sources"].get(proof.method_source, {})
+    return (method.get("kind") == "proposal" and method.get("text") == text
+            and 0 <= text.find(proof.method_quote) == text.rfind(proof.method_quote))
+
+
 def validate_review(value, basis, *, criterion_id=None):
     """Assess a whole verdict, or one pending criterion against its original catalogue."""
     raw = value.model_dump() if hasattr(value, "model_dump") else value
@@ -522,8 +537,7 @@ def validate_review(value, basis, *, criterion_id=None):
         if coverage[proof.criterion_id].status != expected:
             fail("finding_coverage_disagreement")
         blocking.add(proof.criterion_id)
-        if criterion["kind"] != "controller_rule" and (
-                not proof.source_quote.strip() or proof.source_quote not in criterion["statement"]):
+        if criterion["kind"] != "controller_rule" and not _has_criterion_quote(proof, criterion, basis):
             fail("missing_exact_normative_source")
         if proof.kind == "source_dispute":
             method = basis["sources"].get(proof.method_source)

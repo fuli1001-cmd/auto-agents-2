@@ -601,6 +601,84 @@ def test_completion_stderr_requires_an_exact_known_stream(tmp_path, monkeypatch,
             assert completion_dispatch.UNRESOLVED_STDERR in message
 
 
+@pytest.mark.parametrize("case", [
+    "current", "retained", "tampered_stamp", "bad_date", "changed_bytes", "combined", "other_kind",
+    "wrong_attempt", "truncated", "other_error", "unknown_terminal", "missing_time",
+    "duplicate_read", "outside_window", "author", "tool_error", "missing_hash",
+])
+def test_read_only_completion_verifies_entire_catalog_timeout(monkeypatch, case):
+    import sqlite3
+    from contextlib import closing
+    from datetime import datetime
+
+    from auto_agents_2 import completion_dispatch
+    from auto_agents_2.faults import StateConflict
+
+    timestamp = "2026-01-02T03:04:05.999800Z"
+    message = (timestamp + " ERROR codex_models_manager::manager: "
+               "failed to refresh available models: request timed out\n").encode()
+    if case == "bad_date":
+        message = message.replace(b"01-02", b"02-31")
+    if case == "changed_bytes":
+        message = message.replace(b"request", b"unknown")
+    if case == "combined":
+        message += b"PERMISSION_DENIED EXAMPLE_PRIVATE_DETAIL\n"
+    observed = ProviderFailureFacts("antigravity" if case == "other_kind" else "codex")
+    if case == "current":
+        observed.stream("stderr", message[:30])
+        message = message[30:]
+    observed.stream("stderr", message)
+    observed.event({"type": "turn.completed"})
+    fact = observed.record(run_id="r", attempt="a", stage="coverage_review", operation="op", provider="alias",
+        input_identity="bound", process=SimpleNamespace(returncode=0),
+        decoder=SimpleNamespace(finished=True, error=None), phase="structured_response", error=None)
+    assert "EXAMPLE_PRIVATE_DETAIL" not in json.dumps(fact) and "failed to refresh" not in json.dumps(fact)
+    if case in ("retained", "wrong_attempt", "missing_time", "changed_bytes", "duplicate_read", "outside_window"):
+        fact.pop("stderr_timestamp", None)
+        fact["stderr_classification"] = "unclassified"
+    elif case == "tampered_stamp":
+        fact["stderr_timestamp"] = timestamp.replace("999800", "999801")
+    elif case == "truncated":
+        fact["stderr_sample_truncated"] = True
+    elif case == "other_error":
+        fact["error_count"] = 1
+    elif case == "unknown_terminal":
+        fact["last_terminal"] = {}
+    elif case == "tool_error":
+        fact["tool_errors"] = [{"error": "denied"}]
+    elif case == "missing_hash":
+        del fact["streams"]["stderr"]["sha256"]
+    role = "author" if case == "author" else "read_only"
+    claim = dict(version=1, kind="ordinary_shared_provider", status="reserved", pending=True, run="r",
+                 stage="coverage_review", operation="op", role=role, provider="alias",
+                 logical_attempt="logical", attempt="a")
+    pointer = {"hash": digest(fact)}
+    monkeypatch.setattr(completion_dispatch, "_managed_rejection",
+                        lambda *a, **kw: {"provider-failure/a": pointer})
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE events (run_id, kind, data)")
+        if case != "current":
+            received = datetime.fromisoformat(timestamp).timestamp() + (1 if case == "outside_window" else 0.001)
+            db.execute("INSERT INTO events VALUES ('r', 'agent.output', ?)", (json.dumps({
+                "attempt": "other" if case == "wrong_attempt" else "a", "stream": "stderr",
+                "last_output": None if case == "missing_time" else received, "detail": "provider 诊断输出"}),))
+            if case == "duplicate_read":
+                db.execute("INSERT INTO events SELECT * FROM events")
+
+        def check():
+            return completion_dispatch.rejected(None, SimpleNamespace(json=lambda ref: fact), db,
+                {"infra/op/alias": claim}.get, run="r", stage="coverage_review", operation="op",
+                provider="alias", selection="profile", attempt="logical", identity="bound",
+                role=role, review_evidence={})
+
+        if case in ("current", "retained"):
+            assert check()["infra/op/alias"] == claim
+            assert digest(fact) == pointer["hash"]
+        else:
+            with pytest.raises(StateConflict):
+                check()
+
+
 def test_legacy_stderr_is_limited_to_matching_review_events():
     import sqlite3
     from contextlib import closing

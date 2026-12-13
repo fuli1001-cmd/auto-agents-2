@@ -19,16 +19,20 @@ from auto_agents_2.review_authority import InvalidAuthorityReview, make_basis, r
 from auto_agents_2.util import digest
 
 
-def fixture_basis():
+def fixture_basis(*, revision=False):
     clause = dict(key="confirm", requirement_id="R", acceptance_index=0, behavior="Check submission",
                   source_ref="answer:form", quote="Valid confirmation starts work", due="verify",
                   evidence="execution", owner="checks")
     draft = dict(requirements=[dict(id="R", description="Form", acceptance=["Version binding"])],
                  acceptance_schedule=[clause])
+    entries = catalogue("clarify", draft)
+    changes = (dict(owner="clarify", binding="bound", previous={}, old={}, new=entries, changed=[],
+                    added=list(entries)) if revision else None)
+    answers = [dict(id="form", prompt="Form?", artifact_hash="a",
+                    answer="Valid confirmation starts work。Edits invalidate confirmation。")]
     basis = make_basis("coverage_review", {"assessment": draft}, original="No duration questions.",
-                       specification={}, submitted_answers=[dict(id="form", prompt="Form?", artifact_hash="a",
-                       answer="Valid confirmation starts work。Edits invalidate confirmation。")])
-    cid = next(key for key, entry in catalogue("clarify", draft).items() if entry["field"] == "acceptance_clause")
+                       specification={}, revision=changes, submitted_answers=answers)
+    cid = next(key for key, entry in entries.items() if entry["field"] == "acceptance_clause")
     previous = {"basis": basis, "owned_candidate": draft, "review_hash": "parent",
                 "review": {"authority": {"coverage": [{"criterion_id": "revision:new:" + cid,
                                                          "status": "satisfied", "reason": "Checks dispatch"}]}}}
@@ -60,6 +64,42 @@ def test_unchanged_coverage_reversal_requires_bound_counterexample():
         with pytest.raises(InvalidAuthorityReview):
             validate_review(raw, basis)
     assert "obligations" not in review_schema(ReviewResult).model_json_schema()["$defs"]["FindingAuthority"]["properties"]
+
+
+@pytest.mark.parametrize("case", ["same", "different_source", "explicit_mismatch", "missing", "ambiguous", "owner"])
+def test_revision_dispute_can_cite_one_exact_shared_source(case):
+    from auto_agents_2.authority_completion import _items
+
+    basis = fixture_basis(revision=True)
+    cid = basis["intake_evidence"]["targets"]["r1"]["criterion"]
+    raw = authority_review({"controller_review_basis": basis}, approved=False).model_dump()
+    proof, = raw["authority"]["findings"]
+    proof.update(criterion_id=cid, kind="source_dispute", method_source=cid, source_quote="",
+                 method_quote="Check submission", obligations=[dict(target="r1", trigger="u3", expected="u3",
+                     gap="Dispatch only", counterexample="Stale grant", verification="Count grants")])
+    for row in raw["authority"]["coverage"]:
+        row["status"] = "unverified" if row["criterion_id"] == cid else "satisfied"
+    if case == "different_source":
+        proof["method_source"] = "candidate"
+    elif case == "explicit_mismatch":
+        proof["source_quote"] = "Unknown requirement"
+    elif case == "missing":
+        proof["method_quote"] = ""
+    elif case == "ambiguous":
+        proof["method_quote"] = "on"
+    elif case == "owner":
+        proof["owner"] = "design"
+    original = digest(raw)
+    model = review_schema(ReviewResult, revision=True, intake=True)
+    items = _items(model.model_validate(raw), basis, basis["response_contract"]["criterion_ids"])
+    if case == "same":
+        assert cid in items
+        assert validate_review(raw, basis).findings[0].method_quote == "Check submission"
+        assert not raw["approved"] and digest(raw) == original
+    else:
+        assert cid not in items
+        with pytest.raises(InvalidAuthorityReview):
+            validate_review(raw, basis)
 
 
 def test_trial_identity_ignores_renames_rewording_and_order():

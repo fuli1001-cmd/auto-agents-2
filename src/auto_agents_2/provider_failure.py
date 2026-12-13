@@ -74,13 +74,59 @@ _CODEX_STDIN_NOTICES = {
     for message in (b"Reading prompt from stdin...", b"Reading additional input from stdin...")
     for line in (message + b"\n", message + b"\r\n")
 }
+CODEX_MODEL_REFRESH_TIMEOUT = "codex_model_refresh_timeout"
+_REFRESH_SUFFIX = b" ERROR codex_models_manager::manager: failed to refresh available models: request timed out\n"
+_STAMP_LENGTH = len("2000-01-01T00:00:00.000000Z")
+_REFRESH_LENGTH = _STAMP_LENGTH + len(_REFRESH_SUFFIX)
+_MAX_RECEIVE_TIME = datetime.max.replace(tzinfo=timezone.utc).timestamp()
 
 
-def stderr_classification(kind, stream):
-    if (kind == "codex" and isinstance(stream, dict) and type(stream.get("bytes")) is int
-            and isinstance(stream.get("sha256"), str) and (stream["bytes"], stream["sha256"]) in _CODEX_STDIN_NOTICES):
+def stderr_classification(kind, stream, *, timestamp=None):
+    if (kind != "codex" or not isinstance(stream, dict) or type(stream.get("bytes")) is not int
+            or not isinstance(stream.get("sha256"), str)):
+        return "unclassified"
+    if (stream["bytes"], stream["sha256"]) in _CODEX_STDIN_NOTICES:
         return "codex_stdin_notice"
+    if stream["bytes"] == _REFRESH_LENGTH and isinstance(timestamp, str) and len(timestamp) == _STAMP_LENGTH:
+        try:
+            stamp = datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%S.%fZ")
+        except ValueError:
+            return "unclassified"
+        if (stamp.isoformat(timespec="microseconds") + "Z" == timestamp
+                and digest(timestamp.encode("ascii") + _REFRESH_SUFFIX) == stream["sha256"]):
+            return CODEX_MODEL_REFRESH_TIMEOUT
     return "unclassified"
+
+
+def verified_refresh_timeout(fact, *, received=None):
+    """Verify one exact diagnostic, including receipts predating timestamp capture."""
+    stream = fact.get("streams", {}).get("stderr")
+    if (fact.get("kind") != "codex" or not isinstance(stream, dict)
+            or type(stream.get("bytes")) is not int or stream["bytes"] != _REFRESH_LENGTH
+            or type(stream.get("chunks")) is not int or stream["chunks"] < 1
+            or not isinstance(stream.get("sha256"), str) or len(stream["sha256"]) != 64
+            or fact.get("stderr_sample_truncated") is not False
+            or fact.get("stderr_signals") != native_signals(_REFRESH_SUFFIX.decode("ascii"))):
+        return False
+    if "stderr_timestamp" in fact:
+        label = stderr_classification("codex", stream, timestamp=fact["stderr_timestamp"])
+        return fact.get("stderr_classification") == label == CODEX_MODEL_REFRESH_TIMEOUT
+    if (fact.get("stderr_classification") != "unclassified" or stream["chunks"] != 1
+            or type(received) not in (float, int) or not 0 < received < _MAX_RECEIVE_TIME):
+        return False
+    # Older records have no timestamp. Bound candidate instants to the 100 ms before
+    # the single read. Only an exact match of the complete stream can qualify.
+    end = round(received * 1_000_000)
+    last_second = None
+    for moment in range(end, end - 100_000, -1):
+        seconds, micros = divmod(moment, 1_000_000)
+        if seconds != last_second:
+            prefix = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.")
+            last_second = seconds
+        message = f"{prefix}{micros:06d}Z".encode("ascii") + _REFRESH_SUFFIX
+        if digest(message) == stream["sha256"]:
+            return True
+    return False
 
 
 def opaque(value):
@@ -342,8 +388,13 @@ class ProviderFailureFacts:
                    for source, state in self.streams.items()}
         diagnostic = {}
         if "stderr" in streams:
-            diagnostic["stderr_classification"] = stderr_classification(self.kind, streams["stderr"])
-            diagnostic["stderr_signals"] = native_signals(self._stderr_prefix.decode(errors="replace"))
+            sample = self._stderr_prefix.decode(errors="replace")
+            stamp = sample[:_STAMP_LENGTH]
+            classification = stderr_classification(self.kind, streams["stderr"], timestamp=stamp)
+            diagnostic["stderr_classification"] = classification
+            if classification == CODEX_MODEL_REFRESH_TIMEOUT:
+                diagnostic["stderr_timestamp"] = stamp
+            diagnostic["stderr_signals"] = native_signals(sample)
             diagnostic["stderr_sample_truncated"] = streams["stderr"]["bytes"] > len(self._stderr_prefix)
         return {
             **diagnostic,

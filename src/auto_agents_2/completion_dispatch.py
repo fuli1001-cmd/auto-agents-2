@@ -9,7 +9,7 @@ from .evidence import invocation_identity
 from .faults import StateConflict
 from .models import strict_schema
 from .ordinary_coverage_recovery import _managed_rejection
-from .provider_failure import stderr_classification
+from .provider_failure import stderr_classification, verified_refresh_timeout
 from .util import digest
 from .workspace import tree_hash
 
@@ -18,6 +18,21 @@ _PHASES = ("structured_response", "response_schema_validation")
 
 
 UNRESOLVED_STDERR = "原审查的标准错误输出未能核实，自动补审已暂停。"
+
+
+def _model_refresh_diagnostic(db, fact):
+    if (fact.get("kind") != "codex" or fact.get("os_errno") is not None or fact.get("tool_errors_truncated") is not False
+            or fact.get("errors") != [] or fact.get("tool_errors") != [] or fact.get("terminal_failures") != []):
+        return False
+    if "stderr_timestamp" in fact:
+        return verified_refresh_timeout(fact)
+    if fact.get("stderr_classification") != "unclassified":
+        return False
+    reads = db.execute(
+        "SELECT json_extract(data,'$.last_output') FROM events WHERE run_id=? AND kind='agent.output' "
+        "AND json_extract(data,'$.attempt')=? AND json_extract(data,'$.stream')='stderr'",
+        (fact["run_id"], fact["attempt"])).fetchall()
+    return len(reads) == 1 and verified_refresh_timeout(fact, received=reads[0][0])
 
 
 def _legacy_review_diagnostic(db, fact, failure):
@@ -69,11 +84,11 @@ def rejected(store, artifacts, db, get, *, run, stage, operation, provider, sele
     streams = fact.get("streams", {})
     if ("stderr" in streams or "stderr" in (fact.get("error_sources") or ())
             or "stderr_classification" in fact):
-        classification = stderr_classification(fact.get("kind"), streams.get("stderr"))
-        if (fact.get("stderr_classification", classification) != classification
-                or set(streams) != {"stderr"} or fact.get("last_terminal") != {"event": "turn.completed"}):
+        if set(streams) != {"stderr"} or fact.get("last_terminal") != {"event": "turn.completed"}:
             raise StateConflict(UNRESOLVED_STDERR, evidence_refs=["provider-failure/" + claim["attempt"]])
-        if classification == "unclassified":
+        classification = stderr_classification(fact.get("kind"), streams["stderr"])
+        stdin_notice = fact.get("stderr_classification", classification) == classification == "codex_stdin_notice"
+        if not stdin_notice and not (role == "read_only" and _model_refresh_diagnostic(db, fact)):
             failure = rows["provider-failure/" + claim["attempt"]]
             if role != "read_only" or review_evidence is None or not _legacy_review_diagnostic(db, fact, failure):
                 raise StateConflict(UNRESOLVED_STDERR, evidence_refs=["provider-failure/" + claim["attempt"]])
