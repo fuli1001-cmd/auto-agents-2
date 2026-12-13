@@ -8,12 +8,17 @@ from .models import strict_schema
 from .util import digest
 
 VERSION = 3
+INTAKE_REVIEW_VERSION = 5
 
 
 def frozen_fields(schema, context, version):
-    if type(version) is not int or (version not in (0, 1, 2, VERSION) and not (
-            version == 4 and ("intake_evidence" in context.get("controller_review_basis", {})
-                              or context.get("intake_supplement")))):
+    basis = context.get("controller_review_basis") or {}
+    allowed = {0, 1, 2, VERSION}
+    if context.get("intake_supplement"):
+        allowed.add(4)
+    if basis.get("scope") == "coverage_review" and "intake_evidence" in basis:
+        allowed.update((4, INTAKE_REVIEW_VERSION))
+    if type(version) is not int or version not in allowed:
         raise StateConflict("Unsupported frozen response presentation")
     return ResponseFields(schema, context, version=version) if version else None
 
@@ -166,6 +171,17 @@ class ResponseFields:
             proof = deepcopy(self.defs["IntakeFindingAuthority" if "intake_evidence" in basis else "FindingAuthority"])
             if "intake_evidence" in basis:
                 self.intake_proof = proof
+                if self.version == INTAKE_REVIEW_VERSION:
+                    links = proof["properties"]["obligations"]
+                    remove(proof, "obligations")
+                    self.guide["intake_link_contract"] = (
+                        "Every major or blocking finding needs nonempty proof.acceptance_links. Read "
+                        "controller_review_basis.intake_evidence and select the affected targets and submitted "
+                        "trigger/expected units. The empty unsupported list applies only to authority.obligations. "
+                        "Use null for advisory or missing links. Missing evidence stays unresolved.")
+                    put(proof, "acceptance_links", {
+                        "anyOf": [{"type": "array", "items": links["items"], "minItems": 1}, {"type": "null"}],
+                        "description": self.guide["intake_link_contract"]})
             remove(proof, "finding_index", "criterion_id")
             select_lines = self.version >= 2 and basis["scope"] == "coverage_review"
             if select_lines:
@@ -244,6 +260,8 @@ class ResponseFields:
             for criterion in criteria:
                 for entry in criterion.pop("findings"):
                     proof = entry.pop("proof")
+                    if self.version == INTAKE_REVIEW_VERSION:
+                        proof["obligations"] = proof.pop("acceptance_links") or []
                     if select_lines:
                         cid = criterion["criterion_id"]
                         method = basis["sources"].get(proof["method_source"], {})
@@ -486,7 +504,11 @@ class ResponseFields:
             props = node["properties"]
             if node is self.intake_proof and not restore:
                 # Preserve the objection for targeted correction when its links are missing.
-                value = {"obligations": [], **value}
+                if self.version == INTAKE_REVIEW_VERSION:
+                    if value.get("acceptance_links") in (None, []):
+                        value = {**value, "acceptance_links": None}
+                else:
+                    value = {"obligations": [], **value}
             if id(node) in self.tables and not restore:
                 value = dict.fromkeys(props) | value
             value = {k: self._walk(v, props[k], restore=restore) if k in props else v for k, v in value.items()}

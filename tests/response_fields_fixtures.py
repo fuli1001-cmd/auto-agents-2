@@ -24,6 +24,8 @@ def native_answers(response, guide, schema, *, criteria=(), sources=None):
         if not isinstance(value, dict) or "properties" not in node:
             return value
         props = node["properties"]
+        if "acceptance_links" in props and "obligations" in value:
+            value["acceptance_links"] = value.pop("obligations") or None
         if "open_concern" in props:
             value["open_concern"] = ""
         if "authority" in value and "coverage" in value["authority"] and "open_concern" in props:

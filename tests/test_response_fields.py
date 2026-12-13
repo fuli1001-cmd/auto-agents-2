@@ -308,3 +308,44 @@ def test_disputed_method_selection_uses_its_own_source_and_character_range():
         decode(fields, answer)
     assert exc.value.selections[proof["criterion_id"]][0]["source"] == "candidate"
     assert exc.value.response["findings"] == canonical["findings"]
+
+
+@pytest.mark.parametrize("version", [4, 5])
+def test_intake_links_are_distinct_from_global_obligations_and_preserve_missing_answers(version):
+    from test_intake_evidence import fixture_basis
+
+    from auto_agents_2.authority_completion import _items
+    from auto_agents_2.response_fields import frozen_fields
+
+    basis = fixture_basis()
+    ctx = {"controller_review_basis": basis}
+    schema = review_schema(ReviewResult, intake=True)
+    fields = frozen_fields(schema, ctx, version)
+    raw = authority_review(ctx, approved=False).model_dump()
+    link = dict(target="r1", trigger="u1", expected="u1", gap="No interaction",
+                counterexample="Unnecessary duration prompt", verification="Check no prompt appears")
+    raw["authority"]["findings"][0]["obligations"] = [link]
+    answer = native_answers(raw, fields.guide, fields.schema, criteria=basis["criteria"], sources=basis["sources"])
+    slot = next(k for k, v in fields.guide["criteria"].items() if v == "input:goals")
+    proof = answer["authority"]["coverage"][slot]["findings"][0]["proof"]
+    name = "acceptance_links" if version == 5 else "obligations"
+    assert proof[name] == [link] and answer["authority"]["obligations"] == []
+    if version == 5:
+        assert "obligations" not in proof
+        assert "acceptance_links" in fields.guide["intake_link_contract"]
+    restored = decode(fields, answer)
+    assert restored["authority"]["findings"][0]["obligations"] == [link]
+    validate_review(restored, basis)
+    for missing in ([], None):
+        incomplete = deepcopy(answer)
+        row = incomplete["authority"]["coverage"][slot]["findings"][0]["proof"]
+        if missing is None:
+            row.pop(name)
+        else:
+            row[name] = missing
+        result = schema.model_validate(decode(fields, incomplete))
+        errors = {}
+        ids = basis["response_contract"]["criterion_ids"]
+        assert set(_items(result, basis, ids, errors=errors)) == set(ids) - {"input:goals"}
+        assert errors["input:goals"]["code"] == "missing_intake_obligations"
+        assert not result.approved and result.findings

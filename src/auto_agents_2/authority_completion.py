@@ -274,12 +274,26 @@ def original(engine, rid, operation, request, schema, work, access, slot, reject
             raise StateConflict("原审查的调用归属发生变化。")
         identity = _original_identity(engine, db, cfg, evidence, request, schema, work)
         diagnostic = {}
-        rows = completion_dispatch.rejected(store, engine.artifacts, db, get, run=rid, stage=stage, operation=operation,
-            provider=ticket["provider"], selection=ticket["selection"], attempt=ticket["logical_attempt"],
-            identity=identity, role="read_only", review_evidence=diagnostic)
-        claim = rows[claim_key]
-        if digest(ticket) != claim["owner"] or rows["provider-failure/" + claim["attempt"]] != evidence["failure"]:
+        claim = get(claim_key)
+        if (not isinstance(claim, dict) or digest(ticket) != claim.get("owner")
+                or not isinstance(claim.get("attempt"), str)
+                or get("provider-failure/" + claim["attempt"]) != evidence["failure"]):
             raise StateConflict("原始审查缺少精确的权属或拒绝回执。")
+        try:
+            rows = completion_dispatch.rejected(store, engine.artifacts, db, get, run=rid, stage=stage,
+                operation=operation, provider=ticket["provider"], selection=ticket["selection"],
+                attempt=ticket["logical_attempt"], identity=identity, role="read_only", review_evidence=diagnostic)
+        except completion_dispatch.UnverifiedDiagnostics as exc:
+            if "intake_evidence" not in basis:
+                raise
+            failure = engine.artifacts.json(evidence["failure"])
+            count = failure.get("error_count")
+            reason = (f"原调用有 {count} 条未核实的错误事件。" if type(count) is int and count > 0
+                      else "原调用的标准错误输出未能核实。")
+            if rejection.get("authority_validation", {}).get("code") == "missing_intake_obligations":
+                reason = "阻断意见缺少验收条目关联。" + reason
+            raise review_completion.ReviewCompletionStopped(
+                "需求覆盖审查已暂停。" + reason + "已保留原答复和候选，无法自动补审。") from exc
         for name, expected in ticket["guards"]:
             if name == claim_key:
                 continue

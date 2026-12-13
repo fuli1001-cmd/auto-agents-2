@@ -20,6 +20,10 @@ _PHASES = ("structured_response", "response_schema_validation")
 UNRESOLVED_STDERR = "原审查的标准错误输出未能核实，自动补审已暂停。"
 
 
+class UnverifiedDiagnostics(StateConflict):
+    """A completed provider response still has unresolved native diagnostics."""
+
+
 def _model_refresh_diagnostic(db, fact):
     if (fact.get("kind") != "codex" or fact.get("os_errno") is not None or fact.get("tool_errors_truncated") is not False
             or fact.get("errors") != [] or fact.get("tool_errors") != [] or fact.get("terminal_failures") != []):
@@ -78,20 +82,23 @@ def rejected(store, artifacts, db, get, *, run, stage, operation, provider, sele
     invalid_materials = db.execute(
         "SELECT 1 FROM events WHERE run_id=? AND kind='review.materials_invalid' "
         "AND json_extract(data,'$.attempt')=? LIMIT 1", (run, claim["attempt"])).fetchone()
-    if invalid_materials is not None or fact.get("error_count") != 0 or fact.get("decoder_error_present") is not False:
+    if invalid_materials is not None or fact.get("decoder_error_present") is not False:
         raise StateConflict("原调用含有未解决的错误，无法自动补审。")
+    if fact.get("error_count") != 0:
+        raise UnverifiedDiagnostics("原调用含有未解决的错误，无法自动补审。",
+                                    evidence_refs=["provider-failure/" + claim["attempt"]])
     expected = ["controller." + fact["phase"]]
     streams = fact.get("streams", {})
     if ("stderr" in streams or "stderr" in (fact.get("error_sources") or ())
             or "stderr_classification" in fact):
         if set(streams) != {"stderr"} or fact.get("last_terminal") != {"event": "turn.completed"}:
-            raise StateConflict(UNRESOLVED_STDERR, evidence_refs=["provider-failure/" + claim["attempt"]])
+            raise UnverifiedDiagnostics(UNRESOLVED_STDERR, evidence_refs=["provider-failure/" + claim["attempt"]])
         classification = stderr_classification(fact.get("kind"), streams["stderr"])
         stdin_notice = fact.get("stderr_classification", classification) == classification == "codex_stdin_notice"
         if not stdin_notice and not (role == "read_only" and _model_refresh_diagnostic(db, fact)):
             failure = rows["provider-failure/" + claim["attempt"]]
             if role != "read_only" or review_evidence is None or not _legacy_review_diagnostic(db, fact, failure):
-                raise StateConflict(UNRESOLVED_STDERR, evidence_refs=["provider-failure/" + claim["attempt"]])
+                raise UnverifiedDiagnostics(UNRESOLVED_STDERR, evidence_refs=["provider-failure/" + claim["attempt"]])
             review_evidence["legacy_stderr"] = failure
         expected.append("stderr")
     if fact.get("error_sources") != expected:

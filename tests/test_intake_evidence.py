@@ -280,7 +280,8 @@ async def test_legacy_completion_requests_only_unresolved_and_honors_racing_answ
     assert store.get(run, "invocation/" + operation) == receipt
 
 
-async def test_real_review_slots_bind_handoff_and_protect_replay(product, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("unresolved", [False, True])
+async def test_real_review_slots_bind_handoff_and_protect_replay(product, monkeypatch, unresolved):  # noqa: F811
     from pathlib import Path
 
     engine, fixture, alias, kind, _ = product
@@ -311,6 +312,30 @@ async def test_real_review_slots_bind_handoff_and_protect_replay(product, monkey
         review["authority"]["findings"][0]["obligations"] = [
             dict(target="r1", trigger="u1", expected="u1", gap="Missing control",
                  counterexample="Return constant", verification="Compare two inputs")]
+        if unresolved:
+            from auto_agents_2.provider_failure import ProviderFailureFacts
+
+            record = ProviderFailureFacts.record
+
+            def uncertain(self, **kwargs):
+                for i in range(5):
+                    self.event({"type": "error", "message": f"EXAMPLE_UNVERIFIED_ERROR_{i}"})
+                self.stream("stderr", b"EXAMPLE_UNVERIFIED_DIAGNOSTIC\n")
+                return record(self, **kwargs)
+
+            monkeypatch.setattr(ProviderFailureFacts, "record", uncertain)
+            review["authority"]["findings"][0]["obligations"] = []
+            fixture_runtime(engine, alias, kind, monkeypatch, response=json.dumps(review), case="binding")
+            for _ in range(2):
+                reason = "验收.*5.*错误" if kind == "codex" else "验收.*标准错误"
+                with pytest.raises(review_completion.ReviewCompletionStopped, match=reason) as stopped:
+                    await engine._invoke("coverage_review", raw, ReviewResult, work, run, operation, fresh=True,
+                                         workspace_access=access)
+                assert "EXAMPLE_" not in str(stopped.value)
+            assert not store.pending(run) and not store.get(run, "invocation/" + operation)
+            assert store.get(run, "candidate/clarify") == pending
+            assert sum(e["kind"] == "agent.started" for e in store.events(run)) == 1
+            return
         fixture_runtime(engine, alias, kind, monkeypatch, response=json.dumps(review), case="binding")
         result = await engine._invoke("coverage_review", raw, ReviewResult, work, run, operation, fresh=True,
                                       interactive_retry=False, workspace_access=access)
