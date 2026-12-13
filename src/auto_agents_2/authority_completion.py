@@ -12,7 +12,7 @@ from .faults import StateConflict
 from .models import Record, ReviewResult, strict_schema
 from .provider_failure import verified_routing_errors
 from .research_review_completion import _items, _reopen_items
-from .review_authority import InvalidAuthorityReview, review_schema
+from .review_authority import InvalidAuthorityReview, coverage_schema
 from .util import digest
 from .workspace import tree_hash
 
@@ -444,7 +444,7 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                 if "revision_dispositions" in authority:
                     revision_feedback = {"previous_dispositions": authority["revision_dispositions"]}
                 elif basis["scope"] == "coverage_review":
-                    initial_schema = review_schema(ReviewResult, intake="intake_evidence" in basis)
+                    initial_schema = coverage_schema(ReviewResult, basis, revision=False)
                     revision_feedback = {"missing_field": "authority.revision_dispositions"}
             try:
                 initial = initial_schema.model_validate(initial_body)

@@ -9,6 +9,7 @@ from .models import Record
 from .util import digest
 
 VERSION = "clarification-method-v4"
+CROSSCHECK = "acceptance-crosscheck-v1"
 
 
 class Obligation(Record):
@@ -20,8 +21,49 @@ class Obligation(Record):
     verification: str = Field(description="Observable assertion that distinguishes the counterexample.")
 
 
+def reset_history(store, run, pending):
+    """Pin the immediately preceding rejected generation, never its workspace as a writer parent."""
+    if pending.get("parent") or not pending["request"].get("review_feedback"):
+        return None
+    generation = store.run(run)["data"].get("replans", 0) - 1
+    if generation < 0:
+        return None
+    key = f"recovery/gate-history/{generation}"
+    history = store.get(run, key)
+    if not history or not _same_reset(history, pending, generation):
+        return None
+    return {"generation": generation, "hash": digest(history)}
+
+
+def _same_reset(history, pending, generation):
+    old = history.get("checkpoints", {}).get("candidate/clarify") or {}
+    reset = history.get("pending", {})
+    spec = old.get("spec", {})
+    return (history.get("version") == 1 and reset.get("stage") == "clarify" and reset.get("granted") is True
+            and reset.get("generation") == generation and old.get("phase") == "authored"
+            and spec.get("generation") == pending["spec"]["generation"] - 1
+            and all(spec.get(k) == pending["spec"][k] for k in ("run", "operation"))
+            and all(old.get(k) == pending[k] for k in ("base", "baseline_hash"))
+            and all(old.get("request", {}).get(k) == pending["request"].get(k)
+                    for k in ("raw_requirements", "submitted_answers", "review_feedback")))
+
+
+def _review_parent(store, run, pending, guards):
+    cursor = pending
+    while cursor.get("review_reset"):
+        link = cursor["review_reset"]
+        generation = link["generation"]
+        key = f"recovery/gate-history/{generation}"
+        history = guards[key] = store.get(run, key)
+        if (cursor.get("parent") or not history or digest(history) != link["hash"]
+                or not _same_reset(history, cursor, generation)):
+            raise StateConflict("重新生成的需求失去了原审查历史。")
+        cursor = history["checkpoints"]["candidate/clarify"]
+    return cursor.get("parent")
+
+
 def parent_record(store, run, pending, guards):
-    parent = pending.get("parent")
+    parent = _review_parent(store, run, pending, guards)
     if not parent:
         return None
     with store.connect() as db:
@@ -30,6 +72,9 @@ def parent_record(store, run, pending, guards):
     if len(matches) != 1 or not matches[0][0].endswith("/" + digest(matches[0][1])):
         raise StateConflict("无法核对上版需求候选的唯一封存记录。")
     key, draft = matches[0]
+    if pending.get("review_reset") and (draft.get("phase") != "review_rejected"
+            or draft.get("review") != pending["request"]["review_feedback"]):
+        raise StateConflict("重新生成前的审查结论与修订依据不符。")
     guards[key] = draft
     return draft
 
@@ -40,7 +85,7 @@ def previous_receipt(authority, run, pending, guards):
         return None
     proof = authority.receipt(run, previous["review"])
     if (proof["basis"]["scope"] != "coverage_review" or proof["owned_candidate"] != previous["metadata"]
-            or not any(doc["seal"] == pending["parent"]["seal"] for doc in previous["metadata"]["document_refs"])):
+            or not any(doc["seal"] == previous["candidate"]["seal"] for doc in previous["metadata"]["document_refs"])):
         raise StateConflict("上版审查与封存需求不符。")
     guards["authority/reviews/" + proof["review_hash"]] = proof
     return proof
@@ -51,7 +96,56 @@ def _sources(basis):
             if source["kind"] in {"submitted_input", "submitted_answer"}}
 
 
-def extend_basis(basis, draft, previous):
+def related_rows(targets, target, units):
+    """Candidates for comparison only. A shared source does not establish a defect."""
+    for slot, row in targets.items():
+        if row.get("missing"):
+            continue
+        if ((row["requirement_id"], row["acceptance_index"]) == (target["requirement_id"], target["acceptance_index"])
+                or any(unit["source"] == row["source_ref"] and unit["text"] in row["quote"] for unit in units)):
+            yield slot
+
+
+def _crosschecks(targets, previous):
+    """Compare every allocation for an acceptance item, including other producers and gates."""
+    groups = {}
+    for slot, row in targets.items():
+        key = (row["requirement_id"], row["acceptance_index"])
+        group = groups.setdefault(key, {"rows": [], "prior_cases": []})
+        if row.get("missing"):
+            group["acceptance"] = slot
+        else:
+            group["rows"].append(slot)
+    if previous:
+        past = previous["basis"].get("intake_evidence", {})
+        for proof in previous["review"]["authority"]["findings"]:
+            if proof["kind"] == "advisory":
+                continue
+            for link in proof.get("obligations", []):
+                old = past["targets"][link["target"]]
+                trigger, expected = (past["units"][link[k]] for k in ("trigger", "expected"))
+                affected = set(related_rows(targets, old, (trigger, expected)))
+                for group in groups.values():
+                    if not affected.intersection(group["rows"]):
+                        continue
+                    group["prior_cases"].append({"finding_index": proof["finding_index"],
+                        "trigger": trigger, "expected": expected,
+                        "counterexample": link["counterexample"]})
+    for key, group in groups.items():
+        if not group["rows"] or "acceptance" not in group:
+            raise StateConflict("需求验收项与完整排期无法一一核对。")
+        yield {"id": "stage:intake-crosscheck:" + digest(key), "kind": "controller_rule",
+               "source": "controller", "owner": "clarify", "crosscheck": group,
+               "statement": "Compare the submitted acceptance item against ALL its scheduled rows together. "
+               "Try a concrete counterexample per row, including applicable zero, boundary, negative, recovery, "
+               "alternate state and device cases. Test each prior or newly found failure against its siblings. "
+               "Separate prototype observations from runtime evidence. Identify omitted behaviors too. "
+               "Give the distinguishing observation or explain the gap, even on unchanged rows. "
+               "When overturning a satisfied row, use its previous_reason to explain exactly what it missed. "
+               "If any gap remains, report unverified with a source dispute and affected acceptance links."}
+
+
+def extend_basis(basis, draft, previous, *, crosscheck=False):
     """Freeze only controller-derived choices. Slots are presentation, never trial keys."""
     sources = _sources(basis)
     units = {}
@@ -63,7 +157,8 @@ def extend_basis(basis, draft, previous):
                     units[f"u{len(units)+1}"] = {"source": name, "line": line, "text": part}
     prior, old = {}, {}
     outstanding = []
-    if previous and _sources(previous["basis"]) == sources:
+    comparable = previous and _sources(previous["basis"]) == sources
+    if comparable:
         old = catalogue("clarify", previous["owned_candidate"])
         prior = {c["criterion_id"]: c for c in previous["review"]["authority"]["coverage"]}
         for index, detail in enumerate(previous["review"].get("findings", [])):
@@ -107,6 +202,9 @@ def extend_basis(basis, draft, previous):
               "Revisit unresolved findings and related positive, invalid, boundary and recovery cases together. "
               "For a previously satisfied row explain the previous blind spot, a counterexample and new check. "
               "Earlier assessments do not approve this candidate."}
+    if crosscheck:
+        policy["crosscheck"] = CROSSCHECK
+        outstanding.extend(_crosschecks(targets, previous if comparable else None))
     body = {k: v for k, v in basis.items() if k != "hash"}
     if outstanding:
         body["criteria"] = [*basis["criteria"], *outstanding]
@@ -145,3 +243,9 @@ def check_links(basis, proof, fail):
             fail("missing_reversal_evidence" if target.get("state") == "satisfied" else "missing_intake_evidence")
     if required:
         fail("wrong_intake_obligation_target")
+    if policy.get("crosscheck"):
+        criterion = next(c for c in basis["criteria"] if c["id"] == proof.criterion_id)
+        group = criterion.get("crosscheck")
+        if group and not any(link.target in group["rows"] or link.target == group["acceptance"]
+                             for link in proof.obligations):
+            fail("unrelated_intake_crosscheck")

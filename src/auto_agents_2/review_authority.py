@@ -8,11 +8,11 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, ValidationError, create_model
+from pydantic import Field, ValidationError, create_model, model_serializer
 
 from .contract_reentry import RevisionDisposition
 from .errors import AA2Error, InvalidStructuredResponse
-from .intake_evidence import Obligation, check_links
+from .intake_evidence import CROSSCHECK, Obligation, check_links
 from .models import Record, ReviewResult
 from .research_contract import RESEARCH_PUBLICATION_RULE, research_publication_rule
 from .util import digest
@@ -142,23 +142,55 @@ class IntakeRevisionAssessment(RevisionAuthorityAssessment):
     findings: list[IntakeFindingAuthority] = []
 
 
-def _assessment_type(revision, intake):
+class AcceptanceProbe(Record):
+    target: str
+    counterexample: str = Field(description="Concrete incorrect behavior for this row and its due stage.")
+    observation: str = Field(description="How the scheduled check catches it or what the check misses.")
+
+
+class CheckedCriterion(CriterionAssessment):
+    probes: list[AcceptanceProbe] = []
+
+    @model_serializer(mode="wrap")
+    def retain_row_shape(self, handler):
+        row = handler(self)
+        if not self.probes:
+            row.pop("probes", None)
+        return row
+
+
+class CheckedIntake(IntakeAssessment):
+    coverage: list[CheckedCriterion]
+
+
+class CheckedIntakeRevision(IntakeRevisionAssessment):
+    coverage: list[CheckedCriterion]
+
+
+def _assessment_type(revision, intake, crosscheck=False):
+    if crosscheck:
+        return CheckedIntakeRevision if revision else CheckedIntake
     if intake:
         return IntakeRevisionAssessment if revision else IntakeAssessment
     return RevisionAuthorityAssessment if revision else AuthorityAssessment
 
 
 @lru_cache(maxsize=32)
-def review_schema(schema, revision=False, *, intake=False):
+def review_schema(schema, revision=False, *, intake=False, crosscheck=False):
     """New invocations require the record; old persisted models remain readable."""
     if issubclass(schema, ReviewResult):
         return create_model("Authority" + schema.__name__, __base__=schema,
-                            authority=(_assessment_type(revision, intake), ...))
+                            authority=(_assessment_type(revision, intake, crosscheck), ...))
     if ("review" in schema.model_fields and isinstance(schema.model_fields["review"].annotation, type)
             and issubclass(schema.model_fields["review"].annotation, ReviewResult)):
         return create_model("Authority" + schema.__name__, __base__=schema,
                             review=(review_schema(schema.model_fields["review"].annotation, revision), ...))
     return schema
+
+
+def coverage_schema(schema, basis, *, revision):
+    return review_schema(schema, revision, intake="intake_evidence" in basis,
+                         crosscheck=basis.get("intake_evidence", {}).get("crosscheck") == CROSSCHECK)
 
 
 def candidate_data(kind, context):
@@ -472,12 +504,13 @@ def validate_review(value, basis, *, criterion_id=None):
         review = ReviewResult.model_validate({k: v for k, v in raw.items() if k in {"approved", "summary", "findings", "authority"}})
         authority = raw.get("authority")
         intake = "intake_evidence" in basis
+        crosscheck = basis.get("intake_evidence", {}).get("crosscheck") == CROSSCHECK
         if criterion_id is not None and basis.get("revision") and isinstance(authority, dict):
             # Dispositions describe the whole revision. The final joined review validates them.
-            assessment = _assessment_type(False, intake).model_validate(
+            assessment = _assessment_type(False, intake, crosscheck).model_validate(
                 {k: v for k, v in authority.items() if k != "revision_dispositions"})
         else:
-            assessment = _assessment_type(bool(basis.get("revision")), intake).model_validate(authority)
+            assessment = _assessment_type(bool(basis.get("revision")), intake, crosscheck).model_validate(authority)
     except (ValidationError, TypeError, AttributeError):
         fail("required_authority_fields")
     if assessment.basis_hash != basis["hash"] or assessment.candidate_hash != basis["candidate_hash"]:
@@ -491,6 +524,14 @@ def validate_review(value, basis, *, criterion_id=None):
     coverage = {r.criterion_id: r for r in assessment.coverage}
     if len(coverage) != len(assessment.coverage) or set(coverage) != expected_ids:
         fail("incomplete_or_duplicate_coverage")
+    if crosscheck:
+        for cid, row in coverage.items():
+            expected = criteria[cid].get("crosscheck", {}).get("rows", [])
+            if sorted(p.target for p in row.probes) != sorted(expected):
+                fail("incomplete_intake_crosscheck")
+            if any(not p.counterexample.strip() or not p.observation.strip()
+                   or p.counterexample.strip() == p.observation.strip() for p in row.probes):
+                fail("missing_intake_counterexample")
     from .acceptance_clauses import check_timing, check_finding
     check_timing(coverage, criteria, fail)
     from .acceptance_clauses import validate_witnesses

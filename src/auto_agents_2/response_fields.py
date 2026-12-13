@@ -84,6 +84,8 @@ class ResponseFields:
         self.context = context
         self.transforms = {}
         self.tables = set()
+        self.crosschecks = set()
+        self.probe = None
         self.intake_proof = None
         self.guide = {}
         self.defs = self.schema.get("$defs", {})
@@ -165,8 +167,22 @@ class ResponseFields:
         current = [r for r in rows if not (r.get("clause") and r.get("later"))]
         self.fixed(owner, basis_hash=basis["hash"], candidate_hash=basis["candidate_hash"])
         field = "criteria" if plan else "coverage"
-        item = deepcopy(self.defs["PlanCriterion" if plan else "CriterionAssessment"])
+        item_name = "PlanCriterion" if plan else "CriterionAssessment"
+        if not plan and "CheckedCriterion" in self.defs:
+            item_name = "CheckedCriterion"
+        item = deepcopy(self.defs[item_name])
         remove(item, "criterion_id")
+        if "probes" in item["properties"]:
+            remove(item, "probes")
+            probe = deepcopy(self.defs["AcceptanceProbe"])
+            remove(probe, "target")
+            self.probe = self.defs["ScheduledProbe"] = probe
+            self.guide["crosscheck_instruction"] = (
+                "For each crosscheck compare all rows of that acceptance item and all prior counterexamples "
+                "against the submitted sources. Probe the same failure in each applicable prototype and runtime "
+                "path, including boundary values and alternate triggers. Report every remaining gap as a finding. "
+                "Give a specific incorrect behavior and distinguishing observation at each rN. "
+                "Use null for a missing answer, never infer approval from another row.")
         if not plan:
             proof = deepcopy(self.defs["IntakeFindingAuthority" if "intake_evidence" in basis else "FindingAuthority"])
             if "intake_evidence" in basis:
@@ -211,6 +227,10 @@ class ResponseFields:
                 statements = {r["id"]: r["statement"] for r in current}
             finding = deepcopy(self.defs["Finding"])
             put(finding, "proof", proof)
+            if item_name == "CheckedCriterion":
+                # Do not inline the full finding schema once per acceptance group.
+                self.defs["CheckedFinding"] = finding
+                finding = {"$ref": "#/$defs/CheckedFinding"}
             put(item, "findings", {"type": "array", "items": finding})
             remove(authority, "findings")
         witnesses = {f"w{i}": ref for i, ref in enumerate(sorted({
@@ -230,6 +250,18 @@ class ResponseFields:
         available = {ref: key for key, ref in witnesses.items()}
         variants = {}
         for slot, criterion in zip(self.guide["criteria"], current, strict=True):
+            if group := criterion.get("crosscheck"):
+                # Each position belongs to an exact row in this group, including on partial replay.
+                variant = {**item, "properties": dict(item["properties"]), "required": list(item["required"])}
+                probes = object_schema({key: {"anyOf": [{"$ref": "#/$defs/ScheduledProbe"}, {"type": "null"}]}
+                                        for key in group["rows"]})
+                self.tables.add(id(probes))
+                self.crosschecks.add(id(variant))
+                self.then(probes, lambda values: [{"target": key, **entry} for key, entry in values.items()
+                                                 if entry is not None])
+                put(variant, "probes", probes)
+                owner["properties"][field]["properties"][slot] = {"anyOf": [variant, {"type": "null"}]}
+                continue
             options = tuple(available[ref] for ref in criterion.get("witnesses", []))
             if options:
                 if options not in variants:
@@ -281,10 +313,15 @@ class ResponseFields:
         self.then(owner, join)
         retained = [x["coverage"] for x in supplement.get("retained_items", {}).values()]
         retained += supplement.get("retained_coverage", []) + supplement.get("retained_criteria", [])
+        probe_counts = {r["id"]: len(r["crosscheck"]["rows"]) for r in rows if r.get("crosscheck")}
         def verdict(row, criteria, assessment, findings):
             concern = row.pop("open_concern")
             row["approved"] = (len(criteria) == len(rows) and not concern.strip()
                                and assessment["choices_complete"] and assessment["requirements_preserved"]
+                               and (not probe_counts or all(
+                                   len(c.get("probes", [])) == probe_counts.get(c["criterion_id"], 0)
+                                   and all(p["counterexample"].strip() and p["observation"].strip()
+                                           for p in c.get("probes", [])) for c in criteria))
                                and not any(f["severity"] in {"major", "blocking"} for f in findings)
                                and all(c["status"] in {"satisfied", "later_stage"} for c in [*criteria, *retained]))
             if concern.strip():
@@ -502,6 +539,11 @@ class ResponseFields:
             return [self._walk(row, node["items"], restore=restore) for row in value]
         if isinstance(value, dict) and "properties" in node:
             props = node["properties"]
+            if id(node) in self.crosschecks and not restore and value.get("probes") is None:
+                value = {**value, "probes": {}}
+            if node is self.probe and not restore:
+                # Retain incomplete probes and any associated concerns for the group supplement.
+                value = {**dict.fromkeys(props, ""), **value}
             if node is self.intake_proof and not restore:
                 # Preserve the objection for targeted correction when its links are missing.
                 if self.version == INTAKE_REVIEW_VERSION:

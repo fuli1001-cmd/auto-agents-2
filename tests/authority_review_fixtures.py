@@ -36,6 +36,11 @@ def authority_review(context, review=None, **changes):
         "coverage": coverage, "findings": findings, "choices_complete": True,
         "requirements_preserved": True, "explanation": "Explicit fixture response, not an inferred production approval"}
     base["authority"] = AuthorityAssessment.model_validate(base["authority"]).model_dump()
+    for criterion, row in zip(basis["criteria"], base["authority"]["coverage"], strict=True):
+        if group := criterion.get("crosscheck"):
+            row["probes"] = [dict(target=slot, counterexample="Return a constant despite a changed input",
+                                  observation="Compare the fixture result before and after changing its input")
+                             for slot in group["rows"]]
     if basis.get("revision") and not basis["revision"]["changed"]:
         base["authority"]["revision_dispositions"] = []
     return ReviewResult(**base)

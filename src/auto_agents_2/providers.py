@@ -1175,8 +1175,9 @@ class ProviderRouter:
                     if missing_revision:
                         # Only retain independently parsable fields as rejected evidence for a supplement.
                         from .models import ReviewResult
-                        from .review_authority import review_schema
-                        decode_model = review_schema(ReviewResult, intake="intake_evidence" in semantic_context["controller_review_basis"])
+                        from .review_authority import coverage_schema
+                        decode_model = coverage_schema(ReviewResult, semantic_context["controller_review_basis"],
+                                                       revision=False)
                         decode_fields = frozen_fields(decode_model, semantic_context, prepared.response_fields_version)
                         decode_schema = decode_fields.schema if decode_fields else strict_schema(decode_model)
                     if decode_fields is not None:

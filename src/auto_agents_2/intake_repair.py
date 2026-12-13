@@ -6,7 +6,15 @@ from . import completion_dispatch, review_completion
 from .candidate_workspace import CandidateRef, WorkspaceAccess, source_identity_scope
 from .errors import RecoveryPathExhausted
 from .faults import HumanIntervention, HumanRequirement, StateConflict
-from .intake_evidence import VERSION, Obligation, check_links, extend_basis, previous_receipt
+from .intake_evidence import (
+    CROSSCHECK,
+    VERSION,
+    Obligation,
+    check_links,
+    extend_basis,
+    previous_receipt,
+    related_rows,
+)
 from .models import Record
 from .review_completion import ReviewCompletionStopped
 from .util import digest
@@ -50,6 +58,39 @@ def _method(text):
     return " ".join(text.split()).casefold()
 
 
+def _same_gate(policy, old, trial):
+    # Preserve the original ledger key and all reservations. A prototype check and
+    # a runtime check can share both submitted units without testing the same gate.
+    a, b = old.get("target", {}), trial["target"]
+    if not a.get("due") or not b.get("due") or a["due"] == b["due"] or a.get("key") == b.get("key"):
+        return True
+    # Moving or renaming one row must never renew its budget. Only separate
+    # gates which still coexist can have independent checks for the same input.
+    return not any(all(row.get(k) == a.get(k) for k in ("requirement_id", "acceptance_index", "key", "due"))
+                   for row in policy["targets"].values())
+
+
+def _legacy_repeat(old, correction, link, fixed):
+    if old.get("slot", link.target) != link.target:
+        return False
+    method = _method(old["method"])
+    if method == _method(correction.next_method):
+        return True
+    if (old["strategy"], old["path"]) != (correction.strategy, correction.verification_path):
+        return False
+    # A legacy path is just the row's evidence type. It never recorded which
+    # trigger/outcome failed. Require a bound counterexample and a real comparison
+    # before using a different method in that same evidence category.
+    source = next((row for row in fixed if (row["target"], row["trigger"], row["expected"])
+                   == (link.target, link.trigger, link.expected)), None)
+    if not source or not method:
+        return True
+    contrast = _method(correction.difference)
+    return (not _method(source["counterexample"]) or not _method(source["verification"])
+            or contrast in {method, _method(correction.next_method), _method(correction.cause)}
+            or _method(link.verification) == _method(old.get("expected", "")))
+
+
 def _trial(policy, link, strategy, path, method):
     target = policy["targets"][link.target]
     identity = _identity(policy, link)
@@ -85,11 +126,10 @@ def _check_correction(correction, issue, basis, history):
         return "补证遗漏了已核实的验收目标"
     trials = [_trial(policy, link, correction.strategy, correction.verification_path, correction.next_method)
               for link in correction.obligations]
-    for trial in trials:
-        previous = history.get(trial["obligation"], [])
+    for trial, link in zip(trials, correction.obligations, strict=True):
+        previous = [old for old in history.get(trial["obligation"], []) if _same_gate(policy, old, trial)]
         for old in issue.get("legacy", []):
-            if (_method(old["method"]) == _method(correction.next_method)
-                    or old["strategy"] == correction.strategy and old["path"] == correction.verification_path):
+            if _legacy_repeat(old, correction, link, issue["fixed"]):
                 return "旧版已尝试该修法，缺少可区分的新方法"
         if any(old["trial"] == trial["trial"] or _method(old["method"]) == _method(trial["method"])
                for old in previous):
@@ -118,13 +158,18 @@ def _legacy_trials(store, rid, policy, guards):
                 continue
             owner = guards[key] = store.get(rid, key)
             if owner:
-                methods = {entry["method"] for name, record in guards.items()
+                methods = {(entry["method"], entry.get("expected", "")) for name, record in guards.items()
                            if name.startswith("repair/intake/") and record
                            for entry in record.get("methods_tried", [])
                            if entry["permit"] == owner and entry["strategy"] == strategy}
-                for method in sorted(methods or {""}):
-                    result.setdefault(slot, []).append({"strategy": strategy, "path": target["evidence"],
-                                                         "method": method})
+                if policy.get("crosscheck") == CROSSCHECK:
+                    entries = [dict(strategy=strategy, path=target["evidence"], method=method, expected=expected,
+                                    slot=slot) for method, expected in sorted(methods or {("", "")})]
+                else:
+                    # Keep the input identity of already scheduled v4 supplements.
+                    entries = [dict(strategy=strategy, path=target["evidence"], method=method)
+                               for method in sorted({m for m, _ in methods} or {""})]
+                result.setdefault(slot, []).extend(entries)
     return result
 
 
@@ -284,7 +329,8 @@ async def prepare(engine, rid, pending, guards, *, unresolved=None):
             strategy = "correct_interpretation" if target.get("missing") else "change_verification"
             path = target.get("evidence", "source_comparison")
             trial = _trial(policy, link, strategy, path, detail["resolution"])
-            attempts = history.get(trial["obligation"], [])
+            attempts = [old for old in history.get(trial["obligation"], [])
+                        if not policy.get("crosscheck") or _same_gate(policy, old, trial)]
             if attempts or link.target in legacy:
                 fixed.append(raw)
                 previous.extend(attempts)
@@ -316,6 +362,17 @@ async def prepare(engine, rid, pending, guards, *, unresolved=None):
         for trial in item["trials"]:
             identity = trial["obligation"]
             prior = updated.get(identity, [])
-            if not any(old["trial"] == trial["trial"] for old in prior):
+            if not any(old["trial"] == trial["trial"] and _same_gate(policy, old, trial) for old in prior):
                 updated[identity] = [*prior, {**trial, "review": proof["review_hash"]}]
-    return {"version": VERSION, "action": "clarify", "items": items}, {LEDGER: updated}
+    # Give the author the exact companion rows now, before the next independent
+    # review. Keep this reading aid out of trial identity and attempt counts.
+    related = {}
+    for slot, item in items.items():
+        for trial in item["trials"]:
+            for name in related_rows(policy["targets"], trial["target"], (trial["trigger"], trial["expected"])):
+                row = policy["targets"][name]
+                entry = related.setdefault(name, {"findings": [], "row": {
+                    k: row[k] for k in ("requirement_id", "acceptance_index", "key", "owner", "due", "behavior")}})
+                if slot not in entry["findings"]:
+                    entry["findings"].append(slot)
+    return {"version": VERSION, "action": "clarify", "items": items, "related_schedule": related}, {LEDGER: updated}

@@ -66,6 +66,15 @@ def require_repair_account(metadata, basis_hash):
 
 def author_context(spec, context):
     """Exact controller workspace contract supplied with a writer request."""
+    from .intake_evidence import CROSSCHECK
+    if spec.stage == "clarify" and spec.contracts.get("intake_crosscheck") == CROSSCHECK:
+        context = {**context, "schedule_instructions": (
+            "For a complete proposal return the ENTIRE acceptance_schedule in metadata, including unchanged "
+            "rows. The controller never fills omitted rows from the document or merges a patch. "
+            "Check each requirement and zero-based acceptance index against the written schedule. "
+            "For each reported gap test the same counterexample across all applicable rows, owners, gates, "
+            "device and state variants. Include meaningful boundary cases and missing triggers. "
+            "Keep prototype simulations separate from runtime evidence. Preserve unrelated checks.")}
     return {**context, "workspace_authoring": {"protocol": spec.protocol, "stage": spec.stage,
         "purpose": spec.purpose, "allowed_paths": spec.allowed_paths, "generated_paths": spec.generated_paths,
         "contracts": spec.contracts, **({"repair_basis": spec.repair_basis} if getattr(spec, "repair_basis", None) else {})}}

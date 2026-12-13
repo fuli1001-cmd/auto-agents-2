@@ -656,7 +656,7 @@ def _accepted_candidate(engine, run, pending, ref, data):
 def _reconcile_accepted(engine, run, auth):
     """Recover the finish receipt from the exact terminal rebuild postimage."""
     from . import contract_reentry
-    from .review_authority import review_schema, source_identity, validate_review
+    from .review_authority import coverage_schema, source_identity, validate_review
     from .review_reading import reading_contract
     from .workspace import tree_hash
 
@@ -742,7 +742,7 @@ def _reconcile_accepted(engine, run, auth):
                 request.pop("controller_review_reading", None)
                 if reading := reading_contract(basis):
                     request["controller_review_reading"] = reading
-                schema = review_schema(ReviewResult, revision=True, intake="intake_evidence" in basis)
+                schema = coverage_schema(ReviewResult, basis, revision=True)
                 wire = strict_schema(schema)
                 review = Review(engine, run, plan["operation"], request, schema, work, access)
                 _require(review.child == plan["child"] and plan["request"] == digest([request, wire])

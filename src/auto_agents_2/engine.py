@@ -3885,7 +3885,8 @@ class WorkflowEngine:
                 generation=sequence, allowed_paths=[path], generated_paths=[path],
                 sensitive_paths=self.config.load().sensitive_paths,
                 contracts={"authority": digest(self.authority.identity(rid)), "input": digest(context.get("raw_requirements")),
-                           "acceptance_schedule": ACCEPTANCE_VERSION, "intake_evidence": intake_evidence.VERSION})
+                           "acceptance_schedule": ACCEPTANCE_VERSION, "intake_evidence": intake_evidence.VERSION,
+                           "intake_crosscheck": intake_evidence.CROSSCHECK})
             if CONTRACT in spec.contracts:
                 require_fresh_candidate_umask()
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/clarify", "aa2: accepted clarification inputs")
@@ -3893,6 +3894,8 @@ class WorkflowEngine:
                 "spec": spec.model_dump(), "base": base, "baseline_hash": tree_hash(integration),
                 "integration": str(integration), "authority_sources": self.authority.identity(rid),
                 "parent": parent, "phase": "authoring"}
+            if reset := intake_evidence.reset_history(self.store, rid, pending):
+                pending["review_reset"] = reset
             self.store.checkpoints(rid, {key: pending, "author-sequence/clarify": sequence})
         if pending.get("output_protocol") != "workspace-files-v1":
             raise StateConflict("Unknown clarification candidate protocol")

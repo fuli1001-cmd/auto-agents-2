@@ -75,7 +75,10 @@ def validate_schedule(rows, requirements, sources):
         keys.add(key)
         covered.add(slot)
     if covered != expected:
-        raise ValueError("Acceptance schedule must cover every acceptance item")
+        missing = sorted(expected - covered)
+        slots = ", ".join(f"{rid}[{index}]" for rid, index in missing[:12])
+        raise ValueError(f"Acceptance schedule must cover every acceptance item. Missing {len(missing)} "
+                         f"of {len(expected)} in metadata ({slots}). Return the full schedule including unchanged rows.")
 
 
 def criteria(specification, stage, *, prototype=False):

@@ -9,6 +9,7 @@ from .models import ReviewResult, parse_plan
 from .review_authority import (
     KINDS,
     InvalidAuthorityReview,
+    coverage_schema,
     dispute_targets,
     make_basis,
     review_schema,
@@ -209,7 +210,11 @@ class WorkflowAuthority:
                         or pending["candidate"]["seal"] != context["candidate_seal"]):
                     raise StateConflict("需求复审与本轮候选或证据协议不符。")
                 previous = intake_evidence.previous_receipt(self, rid, pending, {})
-                basis = intake_evidence.extend_basis(basis, context["assessment"], previous)
+                checks = pending["spec"]["contracts"].get("intake_crosscheck")
+                if checks not in (None, intake_evidence.CROSSCHECK):
+                    raise StateConflict("未知的需求交叉核对协议。")
+                basis = intake_evidence.extend_basis(basis, context["assessment"], previous,
+                                                     crosscheck=checks is not None)
         from .review_reading import reading_contract
         context = {**context, "controller_review_basis": basis}
         # A new disclosed reading contract changes only this review request. Old
@@ -219,7 +224,7 @@ class WorkflowAuthority:
         if reading:
             context["controller_review_reading"] = reading
         if "intake_evidence" in basis:
-            return context, review_schema(schema, revision is not None, intake=True)
+            return context, coverage_schema(schema, basis, revision=revision is not None)
         return context, review_schema(schema, revision is not None)
 
     def validate(self, rid, result, context):
