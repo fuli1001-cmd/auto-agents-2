@@ -9,6 +9,7 @@ from functools import lru_cache
 from typing import Literal
 
 from pydantic import Field, ValidationError, create_model, model_serializer
+from pydantic.json_schema import SkipJsonSchema
 
 from .contract_reentry import RevisionDisposition
 from .errors import AA2Error, InvalidStructuredResponse
@@ -172,6 +173,16 @@ class BehaviorCheck(Record):
     kind: Literal["required", "context", "superseded"]
     targets: list[str] = Field(description="All applicable rN schedule rows. Use aN only to report a gap.")
     expectation: str = Field(description="Trigger and observable outcome, or the reason this is context or superseded.")
+    # The versioned answer projection adds this selection. Keep the logical
+    # schema and the hash of already issued coverage requests unchanged.
+    superseded_by: SkipJsonSchema[list[str] | None] = None
+
+    @model_serializer(mode="wrap")
+    def preserve_original(self, handler):
+        row = handler(self)
+        if self.superseded_by is None:
+            row.pop("superseded_by", None)
+        return row
 
 
 class IndexedCriterion(CheckedCriterion):
@@ -546,9 +557,10 @@ def validate_review(value, basis, *, criterion_id=None):
     coverage = {r.criterion_id: r for r in assessment.coverage}
     if len(coverage) != len(assessment.coverage) or set(coverage) != expected_ids:
         fail("incomplete_or_duplicate_coverage")
+    replacements = {}
     if indexed:
         from .intake_plan import validate_inventory
-        validate_inventory(basis, criteria, coverage, fail)
+        replacements = validate_inventory(basis, criteria, coverage, fail)
     if crosscheck:
         for cid, row in coverage.items():
             expected = criteria[cid].get("crosscheck", {}).get("rows", [])
@@ -586,7 +598,7 @@ def validate_review(value, basis, *, criterion_id=None):
         if finding.severity not in {"blocking", "major"}:
             fail("unresolved_finding_must_block")
         if intake:
-            check_links(basis, proof, fail)
+            check_links(basis, proof, fail, replacements=replacements.get(proof.criterion_id, ()))
         if (decision_policy and proof.kind in {"defect", "evidence_gap"}
                 and (proof.criterion_id not in decision_policy["blocking_clauses"] or proof.owner != "provider_research")):
             fail("cite_specific_due_acceptance_clause")

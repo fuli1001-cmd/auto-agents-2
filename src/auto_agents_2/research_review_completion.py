@@ -72,7 +72,14 @@ def _items(result, basis, requested, *, artifacts=None, errors=None):
     for criterion in basis["criteria"]:
         cid = criterion["id"]
         rows = by_id.get(cid, [])
-        if cid not in requested or len(rows) != 1:
+        if cid not in requested:
+            continue
+        if len(rows) != 1:
+            if errors is not None and criterion.get("source_line"):
+                from .intake_plan import source_feedback
+                code = "incomplete_source_inventory"
+                errors[cid] = {"code": code, "findings": [],
+                               **source_feedback(basis, criterion["source_line"], {}, code)}
             continue
         coverage = rows[0].model_dump()
         findings, proofs = [], []
@@ -86,6 +93,9 @@ def _items(result, basis, requested, *, artifacts=None, errors=None):
         except InvalidAuthorityReview as exc:
             if errors is not None:
                 errors[cid] = {"code": exc.details["code"], "findings": findings}
+                if criterion.get("source_line"):
+                    from .intake_plan import source_feedback
+                    errors[cid].update(source_feedback(basis, criterion["source_line"], item, exc.details["code"]))
                 if exc.details["code"] == "missing_exact_normative_source":
                     errors[cid]["criterion_statement"] = criterion["statement"]
                     errors[cid]["unmatched_quotes"] = [proof["source_quote"] for proof in proofs
@@ -99,8 +109,6 @@ def _reopen_items(basis, items, errors, corrections):
     corrections = dict(corrections)
     for cid, error in errors.items():
         items.pop(cid, None)
-        if cid in corrections:
-            continue
         targets = []
         if error["code"] == "cite_specific_due_acceptance_clause":
             due_clauses = [row for row in basis["criteria"] if "clause" in row and not row["later"]]
@@ -115,8 +123,25 @@ def _reopen_items(basis, items, errors, corrections):
             elif cid.startswith("answer:"):
                 due_clauses = [row for row in due_clauses if row["clause"]["source_ref"] == cid]
             targets = [row["id"] for row in due_clauses]
-        corrections[cid] = {**error, "specific_criteria": targets}
+        latest = {**error, "specific_criteria": targets}
+        if prior := corrections.get(cid):
+            # The previous failed comparison is evidence, not the instructions
+            # for the next response. Keep the history flat and avoid duplicates.
+            old = {k: v for k, v in prior.items() if k != "history"}
+            history = list(prior.get("history", []))
+            if old != latest and old not in history:
+                history.append(old)
+            if history:
+                latest["history"] = history
+        corrections[cid] = latest
+        # Only a newly identified dependency can reopen a different row. Updating
+        # the error on this row must not erase a subsequently verified answer.
+        reopened = {target for entry in latest.get("history", []) for target in entry.get("specific_criteria", [])}
+        if prior:
+            reopened.update(prior.get("specific_criteria", []))
         for target in targets:
+            if target in reopened:
+                continue
             if old := items.pop(target, None):
                 corrections.setdefault(target, {"code": "recheck_mapped_finding", "findings": old["findings"]})
     return corrections

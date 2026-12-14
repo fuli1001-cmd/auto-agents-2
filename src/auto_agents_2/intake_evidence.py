@@ -214,7 +214,43 @@ def extend_basis(basis, draft, previous, *, crosscheck=False):
     return {**body, "hash": digest(body)}
 
 
-def check_links(basis, proof, fail):
+def answer_order(basis):
+    # make_basis appends answers in submission order. The unit catalogue is
+    # ordered by source key, which has no chronological meaning.
+    return [c["id"] for c in basis["criteria"] if c["id"].startswith("answer:")
+            and basis["sources"].get(c["id"], {}).get("kind") == "submitted_answer"]
+
+
+def later_answers(basis, line):
+    order = ["input", *answer_order(basis)]
+    if line["source"] not in order:
+        return set()
+    return set(order[order.index(line["source"]) + 1:])
+
+
+def replacement_units(basis, line, checks, fail, *, legacy):
+    """Bind each selection to a later submitted answer. Its meaning still needs independent review."""
+    later = later_answers(basis, line)
+    replacements = set()
+    for check in checks:
+        chosen = check.superseded_by
+        if check.kind != "superseded":
+            if chosen is not None:
+                fail("unexpected_replacement_units")
+            continue
+        if chosen is None and legacy:
+            continue  # Previously accepted explanations grant no extra citation scope.
+        if not chosen or len(chosen) != len(set(chosen)):
+            fail("missing_or_duplicate_replacement_units")
+        for name in chosen:
+            unit = basis["intake_evidence"]["units"].get(name)
+            if not unit or unit["source"] not in later:
+                fail("invalid_replacement_source")
+            replacements.add(name)
+    return replacements
+
+
+def check_links(basis, proof, fail, *, replacements=()):
     policy = basis["intake_evidence"]
     if policy.get("version") != VERSION or basis.get("scope") != "coverage_review":
         fail("invalid_intake_evidence_contract")
@@ -247,7 +283,9 @@ def check_links(basis, proof, fail):
         criterion = next(c for c in basis["criteria"] if c["id"] == proof.criterion_id)
         if line := criterion.get("source_line"):
             units = {case["unit"] for case in line["cases"].values()}
-            if not any(link.trigger in units or link.expected in units for link in proof.obligations):
+            direct = any(link.trigger in units or link.expected in units for link in proof.obligations)
+            if not direct and not all(link.trigger in replacements or link.expected in replacements
+                                      for link in proof.obligations):
                 fail("unrelated_intake_source")
         group = criterion.get("crosscheck")
         if group and not any(link.target in group["rows"] or link.target == group["acceptance"]

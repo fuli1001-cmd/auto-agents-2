@@ -6,7 +6,9 @@ from collections import defaultdict
 from .faults import StateConflict
 from .util import digest
 
-PROTOCOL = "intake-sections-v1"
+LEGACY_PROTOCOL = "intake-sections-v1"
+PROTOCOL = "intake-sections-v2"
+SUPPORTED = {LEGACY_PROTOCOL, PROTOCOL}
 # Bound both the number of judgments and the nested answers on the wire.
 MAX_ROWS = 72
 MAX_ANSWERS = 180
@@ -29,7 +31,8 @@ def source_rows(policy):
                 slots[f"{unit}_{n}"] = {
                     "unit": unit,
                     "focus": focus,
-                    "id": digest([PROTOCOL, source, line, position, text, n, focus]),
+                    # A new answer format does not change the identity of the submitted behavior.
+                    "id": digest([LEGACY_PROTOCOL, source, line, position, text, n, focus]),
                 }
         keys = list(slots)
         for offset in range(0, len(keys), MAX_ANSWERS):
@@ -53,6 +56,7 @@ def _identity(target):
 
 
 def extend(basis, draft, previous, pending):
+    version = pending.get("spec", {}).get("contracts", {}).get("intake_plan", PROTOCOL)
     policy = basis["intake_evidence"]
     criteria = [*basis["criteria"], *source_rows(policy)]
     progress = (pending["request"].get("repair_assessment") or {}).get("progress", {})
@@ -62,7 +66,7 @@ def extend(basis, draft, previous, pending):
     # integration tree, accepted revision, exact submitted sources and non-row facts.
     inputs = digest(
         [
-            PROTOCOL,
+            LEGACY_PROTOCOL,
             pending["baseline_hash"],
             pending["base"],
             {k: v for k, v in basis["source_identity"].items() if k != "clarify_context"},
@@ -86,7 +90,7 @@ def extend(basis, draft, previous, pending):
         ]
     )
     plan = {
-        "version": PROTOCOL,
+        "version": version,
         "inputs": inputs,
         "requirements": dependency_scope(draft),
         "sweep": sweep,
@@ -210,7 +214,7 @@ def reusable(basis, previous):
     old = previous["basis"]
     before = old.get("intake_plan") or {}
     if (
-        before.get("version") != PROTOCOL
+        before.get("version") not in SUPPORTED
         or plan["inputs"] != before.get("inputs")
         or previous["review_hash"] != basis["intake_evidence"]["parent_review"]
     ):
@@ -252,6 +256,10 @@ def reusable(basis, previous):
         elif "crosscheck" in c:
             deps.add(targets[c["crosscheck"]["acceptance"]]["requirement_id"])
         elif "source_line" in c:
+            if plan["version"] == PROTOCOL and any(
+                check["kind"] == "superseded" and not check.get("superseded_by") for check in item["checks"]
+            ):
+                continue
             for check in item["checks"]:
                 deps.update(old_targets[k]["requirement_id"] for k in check["targets"])
         else:
@@ -322,10 +330,49 @@ def verify_sections(plan, key, state, retained=None):
         raise StateConflict("需求分批审查未核实所有条目或异议。")
 
 
+def source_feedback(basis, line, item, code):
+    """Tell the reviewer exactly which source comparison failed, without choosing its answer."""
+    from .intake_evidence import later_answers
+
+    hints = {
+        "unbound_behavior_classification": "Omit targets for context and superseded. For superseded, "
+        "select superseded_by from the later answer's uN units instead.",
+        "unrelated_intake_source": "Each objection must cite this line's trigger or outcome, or a uN "
+        "explicitly selected as a replacement here. Keep other objections for their own lines or "
+        "joint review. Do not invent an association.",
+        "invalid_replacement_source": "Only uN from a later submitted answer may replace this focus.",
+        "missing_or_duplicate_replacement_units": "Select distinct later answer uN units for each superseded focus.",
+        "unallocated_required_behavior": "Allocate actual rN targets for every satisfied requirement or block the line.",
+        "incomplete_source_inventory": "Answer every listed focus once. Leave unresolved evidence explicit.",
+    }
+    checks = {c["case_id"]: c for c in item.get("coverage", {}).get("checks", [])}
+    links = [p.get("obligations", []) for p in item.get("proofs", [])]
+    local = {case["unit"] for case in line["cases"].values()}
+    cited = {link[k] for group in links for link in group for k in ("trigger", "expected")}
+    later = later_answers(basis, line)
+    units = basis["intake_evidence"]["units"]
+    candidates = {u for u in cited if units.get(u, {}).get("source") in later}
+    return {
+        "source": line["source"],
+        "line": line["line"],
+        "focuses": {name: case["unit"] for name, case in line["cases"].items()},
+        "previous_checks": {
+            name: checks[case["id"]] for name, case in line["cases"].items() if case["id"] in checks
+        },
+        "previous_links": links,
+        "later_answer_units_to_check": sorted(candidates),
+        "cannot_anchor_this_line": sorted(cited - local - candidates),
+        "instruction": hints.get(
+            code, "Correct this validation error against the exact source and retain objections."
+        ),
+    }
+
+
 def validate_inventory(basis, criteria, coverage, fail):
-    if basis["scope"] != "coverage_review" or basis["intake_plan"].get("version") != PROTOCOL:
+    if basis["scope"] != "coverage_review" or basis["intake_plan"].get("version") not in SUPPORTED:
         fail("invalid_intake_plan")
     targets = basis["intake_evidence"]["targets"]
+    replacements = {}
     for cid, row in coverage.items():
         cases = criteria[cid].get("source_line", {}).get("cases", {})
         if sorted(c.case_id for c in row.checks) != sorted(c["id"] for c in cases.values()):
@@ -345,6 +392,17 @@ def validate_inventory(basis, criteria, coverage, fail):
                 fail("unallocated_required_behavior")
             if check.kind != "required" and check.targets:
                 fail("unbound_behavior_classification")
+        if cases:
+            from .intake_evidence import replacement_units
+
+            replacements[cid] = replacement_units(
+                basis,
+                criteria[cid]["source_line"],
+                row.checks,
+                fail,
+                legacy=basis["intake_plan"]["version"] == LEGACY_PROTOCOL,
+            )
+    return replacements
 
 
 def prepare(engine, rid, stage, operation, request, schema, work, access, rejection_key):
@@ -361,7 +419,7 @@ def prepare(engine, rid, stage, operation, request, schema, work, access, reject
         or ticket.role != "read_only"
         or ticket.purpose != "coverage_review"
         or stage != "coverage_review"
-        or plan["version"] != PROTOCOL
+        or plan["version"] not in SUPPORTED
         or dict(ticket.review_sources) != basis["source_identity"]
     ):
         raise StateConflict("需求分批审查缺少对应的封存候选或原始请求。")
@@ -382,6 +440,33 @@ def prepare(engine, rid, stage, operation, request, schema, work, access, reject
 def scope_request(context, section, state, plan):
     task = context["authority_completion"]
     task["section"] = {"scope": section["scope"], "topics": section["topics"], "sweep": plan["sweep"]}
+    if plan["version"] == PROTOCOL or state.get("source_retry_round"):
+        task["corrections"] = {
+            cid: info for cid, info in task.get("corrections", {}).items() if cid in section["ids"]
+        }
+        if section["scope"] == "source":
+            # An objection filed on the wrong line must still reach the reviewer
+            # of its cited inputs. Only the joint review may dispose of it.
+            pending = set(section["ids"])
+            units = {
+                case["unit"]
+                for c in context["controller_review_basis"]["criteria"]
+                if c["id"] in pending
+                for case in c["source_line"]["cases"].values()
+            }
+            related = {
+                k: issue
+                for k, issue in state.get("disputed", {}).items()
+                if k not in state.get("dispositions", {})
+                and any(
+                    link["trigger"] in units or link["expected"] in units
+                    for proof in issue.get("proofs", [])
+                    if proof["criterion_id"] not in pending
+                    for link in proof.get("obligations", [])
+                )
+            }
+            if related:
+                task["related_objections"] = related
     if section["scope"] == "integration":
         task["instruction"] = (
             "Independently check the complete original sources, candidate document, revision dispositions, "
@@ -415,6 +500,11 @@ def scope_request(context, section, state, plan):
             " Repeated late discoveries triggered a comprehensive sweep. Check all sibling conditions, "
             "negative and boundary cases, prior omissions and their consequences across stages together."
         )
+    if task.get("related_objections"):
+        task["instruction"] += (
+            " Independently verify related_objections against the cited submitted inputs. "
+            "They are unresolved observations, not new requirements or prior approvals."
+        )
 
 
 def joint_reading(basis, task, material):
@@ -430,7 +520,11 @@ def joint_reading(basis, task, material):
         for name, case in c.get("source_line", {}).get("cases", {}).items()
     }
     inventory = {
-        positions[check["case_id"]]: [check["kind"], check["targets"], check["expectation"]]
+        positions[check["case_id"]]: [
+            check["kind"],
+            check.get("superseded_by", check["targets"]),
+            check["expectation"],
+        ]
         for item in retained.values()
         for check in item["coverage"].get("checks", [])
     }
@@ -440,7 +534,9 @@ def joint_reading(basis, task, material):
             k: v for k, v in retained.items() if v["findings"] or v["coverage"]["status"] != "satisfied"
         },
         "behavior_index": inventory,
-        "index_key": "uN_position in submission order maps to [classification, targets, expectation or reason].",
+        "index_key": "uN_position maps to [classification, schedule targets or superseding answer units, "
+        "expectation or reason]. Independently check each claimed replacement against the original "
+        "behavior and the cited later answer. Earlier assessments without links require inspection.",
         "all_assessments": material(
             retained,
             "authority_completion.retained_items",

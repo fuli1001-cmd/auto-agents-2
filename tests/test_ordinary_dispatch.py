@@ -130,6 +130,18 @@ elif case.startswith("authority-completion"):
                 previous_index=index, current_indexes=[index], reason="Original action and assertion are preserved")]}}
         else:
             result = {"response": body}
+            if case == "authority-completion-source-retry":
+                if supplement["section"]["scope"] == "source":
+                    if "submitted_source_order" not in context["controller_answer_positions"]:
+                        # Version 5 let a background-only answer name an acceptance row.
+                        body["authority"]["coverage"][0]["checks"][0]["kind"] = "context"
+                        body["authority"]["requirements_preserved"] = False
+                    else:
+                        assert list(supplement["corrections"]) == pending
+                        assert supplement["corrections"][pending[0]]["code"] == "unbound_behavior_classification"
+                if prior := supplement.get("prior_findings"):
+                    result["dispositions"] = [dict(finding_hash=k, criterion_id="", evidence_refs=["candidate"],
+                        reason="The fixture candidate explicitly retains the previously disputed behavior.") for k in prior]
             if case.endswith("-negative"):
                 blocker = body["authority"]["findings"][0]["criterion_id"]
                 if not any(r["criterion_id"] == blocker for r in body["authority"]["coverage"]):

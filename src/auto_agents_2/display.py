@@ -214,6 +214,8 @@ class ProgressDisplay:
                 progress = f"按验收计划补齐 {data['scheduled_deferrals']} 项后续核验记录"
             if data.get("resuming_dispositions"):
                 progress = "恢复待处置意见的核验"
+            if data.get("resuming_sources"):
+                progress = "已核对原回执，继续检查未完成的原文和后续答复关联"
             pending = f"，待处置旧意见 {data['pending_findings']} 条" if data.get("pending_findings") else ""
             if data.get("section"):
                 label = {"start":"复审准备", "source":"原文行为核对", "module":"分模块审查",

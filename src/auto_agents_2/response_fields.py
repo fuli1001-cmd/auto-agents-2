@@ -9,6 +9,7 @@ from .util import digest
 
 VERSION = 3
 INTAKE_REVIEW_VERSION = 5
+SOURCE_REVIEW_VERSION = 6
 
 
 def frozen_fields(schema, context, version):
@@ -18,6 +19,8 @@ def frozen_fields(schema, context, version):
         allowed.add(4)
     if basis.get("scope") == "coverage_review" and "intake_evidence" in basis:
         allowed.update((4, INTAKE_REVIEW_VERSION))
+        if "intake_plan" in basis:
+            allowed.add(SOURCE_REVIEW_VERSION)
     if type(version) is not int or version not in allowed:
         raise StateConflict("Unsupported frozen response presentation")
     return ResponseFields(schema, context, version=version) if version else None
@@ -86,6 +89,7 @@ class ResponseFields:
         self.tables = set()
         self.crosschecks = set()
         self.probe = None
+        self.source_behavior = None
         self.intake_proof = None
         self.guide = {}
         self.defs = self.schema.get("$defs", {})
@@ -147,6 +151,36 @@ class ResponseFields:
         self.tables.add(id(table))
         self.then(table, lambda rows: [identity(entry, rows[key]) for key, entry in slots.items() if rows[key] is not None])
 
+    def _source_behavior(self, basis, check):
+        from .intake_evidence import answer_order
+
+        # The answer selects either schedule targets or replacement units.
+        # A nonrequirement has no schedule targets by construction.
+        def variant(kind, **fields):
+            return object_schema({"kind": {"type": "string", "const": kind},
+                                  "expectation": check["properties"]["expectation"], **fields})
+
+        required = variant("required", targets=check["properties"]["targets"])
+        context = variant("context")
+        replacement = variant("superseded", superseded_by={
+            "type": "array", "items": {"type": "string"},
+            "description": "Nonempty distinct uN selections from later submitted answers replacing this focus."})
+        for branch in (context, replacement):
+            self.then(branch, lambda row: {**row, "targets": []})
+        self.source_behavior = self.defs["SourceBehavior"] = {"anyOf": [required, context, replacement]}
+        self.guide["submitted_source_order"] = ["input", *answer_order(basis)]
+        self.guide["source_inventory"] = (
+            "For every named focus read its full line and the submitted amendments. Use required with all "
+            "applicable rN targets and the observable expectation. A missing allocation must block, use "
+            "aN for the gap. For context give only the reason. For superseded select superseded_by from "
+            "intake_evidence.units (uN, never rN), citing exactly which later submitted answer clauses "
+            "replace this focus and why. Omit targets for both context and superseded. Neither an answer "
+            "nor a replacement grants approval. Use null for unknowns. Each blocking finding on a source "
+            "line must cite a trigger or outcome on that line. If relying on supersession instead, each link "
+            "needs a trigger or outcome in the selected replacement units. Use the latest correction code "
+            "and instruction. Earlier errors in history are for comparison. Preserve "
+            "unrelated objections for their own line or joint review in open_concern. Never invent a link.")
+
     def _review(self):
         ctx = self.context
         basis = ctx.get("controller_review_basis")
@@ -184,6 +218,8 @@ class ResponseFields:
                 "trigger and observable outcome with all applicable rN targets, including prototype and runtime. "
                 "Use context for nonrequirements and explain supersession with the actual newer source. "
                 "A missing or inadequate allocation must block the line with a finding. Use null for unknowns.")
+            if self.version == SOURCE_REVIEW_VERSION:
+                self._source_behavior(basis, check)
         if "probes" in item["properties"]:
             remove(item, "probes")
             probe = deepcopy(self.defs["AcceptanceProbe"])
@@ -199,7 +235,7 @@ class ResponseFields:
             proof = deepcopy(self.defs["IntakeFindingAuthority" if "intake_evidence" in basis else "FindingAuthority"])
             if "intake_evidence" in basis:
                 self.intake_proof = proof
-                if self.version == INTAKE_REVIEW_VERSION:
+                if self.version >= INTAKE_REVIEW_VERSION:
                     links = proof["properties"]["obligations"]
                     remove(proof, "obligations")
                     self.guide["intake_link_contract"] = (
@@ -323,7 +359,7 @@ class ResponseFields:
             for criterion in criteria:
                 for entry in criterion.pop("findings"):
                     proof = entry.pop("proof")
-                    if self.version == INTAKE_REVIEW_VERSION:
+                    if self.version >= INTAKE_REVIEW_VERSION:
                         proof["obligations"] = proof.pop("acceptance_links") or []
                     if select_lines:
                         cid = criterion["criterion_id"]
@@ -349,6 +385,9 @@ class ResponseFields:
         def verdict(row, criteria, assessment, findings):
             concern = row.pop("open_concern")
             row["approved"] = (len(criteria) == len(rows) and not concern.strip()
+                               and (self.version != SOURCE_REVIEW_VERSION or all(
+                                   c["kind"] != "superseded" or c.get("superseded_by")
+                                   for item in criteria for c in item.get("checks", [])))
                                and (not case_counts or all(len(c.get("checks", [])) == case_counts.get(c["criterion_id"], 0)
                                                            for c in criteria))
                                and assessment["choices_complete"] and assessment["requirements_preserved"]
@@ -567,6 +606,10 @@ class ResponseFields:
         if "$ref" in node:
             return self._walk(value, self.defs[node["$ref"].split("/")[-1]], restore=restore)
         if "anyOf" in node and value is not None:
+            if (not restore and node is self.source_behavior and isinstance(value, dict)
+                    and value.get("kind") == "superseded" and value.get("superseded_by") is None):
+                # Keep the rest of the batch, but let item validation reject a missing selection.
+                value = {**value, "superseded_by": []}
             choices = [s for s in node["anyOf"] if s.get("type") != "null"]
             if len(choices) == 1:
                 return self._walk(value, choices[0], restore=restore)
@@ -586,7 +629,7 @@ class ResponseFields:
                 value = {**dict.fromkeys(props, ""), **value}
             if node is self.intake_proof and not restore:
                 # Preserve the objection for targeted correction when its links are missing.
-                if self.version == INTAKE_REVIEW_VERSION:
+                if self.version >= INTAKE_REVIEW_VERSION:
                     if value.get("acceptance_links") in (None, []):
                         value = {**value, "acceptance_links": None}
                 else:

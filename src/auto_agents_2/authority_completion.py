@@ -21,6 +21,7 @@ _SCOPES = {("coverage_review", "coverage_review"): "coverage_review", ("review",
            ("review", "plan_review"): "plan_patch", ("review", "protection_review"): "test_changes",
            ("review", "implementation_review"): "implementation", ("verify", "final_review"): "verify",
            ("review", "preview_review"): "preview_contract"}
+_STALLED = "独立补审连续两轮没有进展，已保留逐项结果。"
 
 
 def supports(ticket, context):
@@ -328,6 +329,98 @@ def original(engine, rid, operation, request, schema, work, access, slot, reject
     return {**evidence, **diagnostic}, {name: digest(value) for name, value in rows.items()}
 
 
+def _saved_contribution(session, state, stage, request, schema, work, number, versions):
+    """Read a completed child under its own frozen presentation and exact managed receipt."""
+    engine, store, rid, key = session.engine, session.store, session.run, session.key
+    child = key + "/round/" + str(number)
+    invocation = "invocation/" + child
+    if invocation not in state["observations"]:
+        return None
+    saved = store.get(rid, invocation) or {}
+    receipt = saved.get("provider_receipt") or {}
+    if not receipt.get("identity") or not receipt.get("ordinary_transport"):
+        return None
+    presentation = "presentation/" + child + "/" + receipt["identity"]
+    ref = store.get(rid, presentation)
+    if not ref or ref.get("identity") != receipt["identity"]:
+        return None
+    view = engine.artifacts.json(ref["artifact"])
+    if view.get("response_fields_version") not in versions:
+        return None
+    task = view["payload"].get("authority_completion", {})
+    if "artifact" in task:
+        task = engine.artifacts.json(task["artifact"])
+    context = {**request, "authority_completion": task}
+    transport = receipt["ordinary_transport"]
+    retained = engine._retained_ordinary_completion(
+        stage, context, schema, work, rid, child, session.access, tree_hash(work),
+        saved, require_retired_cleanup=True)
+    if (not retained or retained[4] or transport["selection"] != state["selection"]
+            or transport["logical_attempt"] != digest([child, session.access.input_seal, key])):
+        raise StateConflict("旧意见补审缺少对应的受管回执。")
+    return retained[3], task, {presentation: digest(ref)}
+
+
+def _resume_verified_stop(session, state, updated, presentations):
+    next_child = session.key + "/round/" + str(state["round"])
+    del updated["stopped"]
+    review_completion.save(session.store, session.run, session.key, state, updated, stage=session.stage,
+        total=session.total, authority=session.authority, unused_operation=next_child,
+        guards={**session.guards, **state["observations"], **presentations})
+    return updated
+
+
+def _retry_source_section(session, state, stage, request, work):
+    """Reopen one stalled v5 source batch once, never discard or adopt a disputed answer."""
+    from .response_fields import INTAKE_REVIEW_VERSION
+
+    basis = request["controller_review_basis"]
+    plan = basis["intake_plan"]
+    if (stage != "coverage_review" or plan["version"] != intake_plan.LEGACY_PROTOCOL
+            or state.get("stopped") != _STALLED or state.get("result") or "source_retry_round" in state
+            or state["no_progress"] != 2 or len(state["sections"]) < 2):
+        return state
+    pending = intake_plan.next_section(plan, set(basis["response_contract"]["criterion_ids"]) - state["items"].keys())
+    ids = set(pending["ids"])
+    if (pending["scope"] != "source" or not ids or any(
+            entry["received"] or entry["ids"] != pending["ids"] for entry in state["sections"][-2:])):
+        return state
+    session.prepare(state)
+    schema = part_schema(coverage_schema(SectionResult, basis, revision=False), False)
+    # The old dictionary kept the first error even after it changed. Rebuild
+    # the pending entries in receipt order. Keep the exact old record for audit.
+    corrections = {cid: error for cid, error in state["corrections"].items() if cid not in ids}
+    presentations = {}
+    for entry in state["sections"]:
+        if not ids.intersection(entry["ids"]):
+            continue
+        saved = _saved_contribution(session, state, stage, request, schema, work, entry["round"],
+                                    {INTAKE_REVIEW_VERSION})
+        if not saved:
+            return state
+        part, task, guards = saved
+        if (task.get("section", {}).get("scope") != "source"
+                or task.get("pending_criterion_ids") != entry["ids"]):
+            raise StateConflict("原文核对的提交范围与批次回执不一致。")
+        presentations.update(guards)
+        errors, disputed = {}, {}
+        items = _items(part.response, basis, entry["ids"], errors=errors)
+        intake_plan.retain_concerns(part.response, items, disputed, plan)
+        if (sorted(items) != entry["received"] or any(state["items"].get(k) != v for k, v in items.items())
+                or any(state["disputed"].get(k) != v for k, v in disputed.items())):
+            raise StateConflict("原文核对的已保存判断或异议缺失。")
+        failures = {cid: err for cid, err in errors.items() if cid in ids}
+        if entry["round"] >= state["round"] - 2 and (failures.keys() != ids or any(
+                err["code"] not in {"unbound_behavior_classification", "unrelated_intake_source"}
+                for err in failures.values())):
+            return state
+        corrections = _reopen_items(basis, {}, failures, corrections)
+    updated = {**state, "source_retry_round": state["round"], "corrections": corrections,
+               "previous_source_stop": {"reason": state["stopped"], "no_progress": state["no_progress"],
+                                        "corrections": {k:v for k,v in state["corrections"].items() if k in ids}}}
+    return _resume_verified_stop(session, state, updated, presentations)
+
+
 def _retry_dispositions(session, state, stage, request, schema, work):
     """Allow one new answer for a frozen pre-v3 disposition with unexpanded observation keys."""
     from .response_fields import observation_slots
@@ -339,37 +432,14 @@ def _retry_dispositions(session, state, stage, request, schema, work):
             or set(state["items"]) != {c["id"] for c in basis["criteria"]}):
         return state
     session.prepare(state)
-    engine, store, rid, key = session.engine, session.store, session.run, session.key
-    child = key + "/round/" + str(state["round"] - 1)
-    invocation = "invocation/" + child
-    if invocation not in state["observations"]:
+    saved = _saved_contribution(session, state, stage, request, part_schema(schema, True), work,
+                                state["round"] - 1, {1, 2})
+    if not saved:
         return state
-    saved = store.get(rid, invocation) or {}
-    receipt = saved.get("provider_receipt") or {}
-    if not receipt.get("identity") or not receipt.get("ordinary_transport"):
-        return state
-    presentation = "presentation/" + child + "/" + receipt["identity"]
-    ref = store.get(rid, presentation)
-    if not ref or ref.get("identity") != receipt["identity"]:
-        return state
-    view = engine.artifacts.json(ref["artifact"])
-    if view.get("response_fields_version") not in (1, 2):
-        return state
-    task = view["payload"].get("authority_completion", {})
-    if "artifact" in task:
-        task = engine.artifacts.json(task["artifact"])
+    part, task, guards = saved
     if (task.get("pending_criterion_ids") != [] or task.get("prior_findings") != pending
             or task.get("retained_items") != state["items"]):
         return state
-    context = {**request, "authority_completion": task}
-    transport = receipt["ordinary_transport"]
-    retained = engine._retained_ordinary_completion(
-        stage, context, part_schema(schema, True), work, rid, child, session.access, tree_hash(work),
-        saved, require_retired_cleanup=True)
-    if (not retained or retained[4] or transport["selection"] != state["selection"]
-            or transport["logical_attempt"] != digest([child, session.access.input_seal, key])):
-        raise StateConflict("旧意见补审缺少对应的受管回执。")
-    part = retained[3]
     body = _body(part.response)
     if (body.authority.coverage or body.findings or body.authority.findings
             or body.authority.basis_hash != basis["hash"] or body.authority.candidate_hash != basis["candidate_hash"]):
@@ -381,16 +451,9 @@ def _retry_dispositions(session, state, stage, request, schema, work):
                for d in part.dispositions):
         return state
     updated = {**state, "disposition_retry_round": state["round"], "disposition_feedback": errors}
-    del updated["stopped"]
     if "revision_feedback" in state:
         updated["revision_feedback"] = _revision_feedback(body.authority, basis)
-    next_child = key + "/round/" + str(state["round"])
-    unused = ["invocation/" + next_child, "provider-result/" + next_child]
-    unused.extend("infra/" + next_child + "/" + name for name in engine.config.load().providers)
-    review_completion.save(store, rid, key, state, updated, stage=session.stage, total=session.total,
-        authority=session.authority, guards={**session.guards, **state["observations"],
-            presentation: digest(ref), **dict.fromkeys(unused, digest(None))})
-    return updated
+    return _resume_verified_stop(session, state, updated, guards)
 
 
 async def resume(engine, rid, stage, operation, request, schema, work, access, slot, rejection_key, rejection):
@@ -531,6 +594,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
     binding["selection"] = selection
     if planned:
         intake_plan.verify_sections(basis["intake_plan"], key, state, evidence["retained"])
+        if state.get("stopped"):
+            state = _retry_source_section(session, state, stage, request, work)
     if state.get("stopped"):
         state = _retry_dispositions(session, state, stage, request, schema, work)
 
@@ -638,7 +703,7 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
         elif state.get("full_review") and not items and not mapping_items:
             updated["stopped"] = "完整重审未取得可核验的条目，已保留原审查及本轮记录。"
         elif review_completion.stalled(updated):
-            updated["stopped"] = "独立补审连续两轮没有进展，已保留逐项结果。"
+            updated["stopped"] = _STALLED
         return updated
 
     def publish(state):

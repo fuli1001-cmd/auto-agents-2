@@ -1408,9 +1408,11 @@ class ProviderRouter:
     def _freeze_context(self, artifacts, key, stage, context, workspace, run_id, operation, identity, *, response_version=None):
         prepared = ContextPlanner(artifacts, self.config.load().sensitive_paths).prepare(stage, context, workspace, operation, run_id=run_id)
         from .research_rereview import pinned_presentation
-        from .response_fields import INTAKE_REVIEW_VERSION, VERSION
+        from .response_fields import INTAKE_REVIEW_VERSION, SOURCE_REVIEW_VERSION, VERSION
         if response_version is not None:
             prepared.response_fields_version = response_version
+        elif "intake_plan" in (context.get("controller_review_basis") or {}):
+            prepared.response_fields_version = SOURCE_REVIEW_VERSION
         elif "intake_evidence" in (context.get("controller_review_basis") or {}):
             prepared.response_fields_version = INTAKE_REVIEW_VERSION
         elif context.get("intake_supplement"):

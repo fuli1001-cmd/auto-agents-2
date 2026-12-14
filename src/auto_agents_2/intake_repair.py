@@ -114,7 +114,7 @@ def _check_correction(correction, issue, basis, history):
         raise ValueError(code)
 
     try:
-        check_links(basis, proof, reject)
+        check_links(basis, proof, reject, replacements=issue.get("replacement_units", ()))
     except ValueError as exc:
         return str(exc)
     policy = basis["intake_evidence"]
@@ -371,6 +371,10 @@ async def prepare(engine, rid, pending, guards, *, unresolved=None):
     existing = engine.store.get(rid, state_key(pending)) if pending.get("candidate") else None
     recover = existing is None or existing.get("archive_bound")
     legacy = _legacy_trials(engine.store, rid, policy, guards, engine=engine if recover else None)
+    # Only the verified receipt supplies replacements, never a proposed repair.
+    replacements = {row["criterion_id"]: sorted({u for check in row.get("checks", [])
+                                                 for u in check.get("superseded_by", [])})
+                    for row in review["authority"].get("coverage", []) if row.get("checks")}
     items, gaps = {}, {}
     for finding in review["authority"]["findings"]:
         index = finding["finding_index"]
@@ -406,6 +410,8 @@ async def prepare(engine, rid, pending, guards, *, unresolved=None):
             gaps[slot] = {"proof": finding, "finding": detail, "fixed": fixed, "retained": retained,
                           "previous": previous,
                           "missing": missing, "legacy": earlier, "required": required}
+            if chosen := replacements.get(finding.get("criterion_id")):
+                gaps[slot]["replacement_units"] = chosen
         if trials:
             items[slot] = {"trials": trials}
     if gaps:

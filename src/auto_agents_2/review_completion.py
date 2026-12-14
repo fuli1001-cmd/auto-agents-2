@@ -48,7 +48,7 @@ def require_sources(store, db, run, expected):
         raise StateConflict("补审依据或用户回答在保存前发生变化。")
 
 
-def save(store, run, key, previous, state, *, stage, total, guards=None, authority=None):
+def save(store, run, key, previous, state, *, stage, total, guards=None, authority=None, unused_operation=None):
     summary = {"stage": stage, "round": previous["round"] if previous else 0, "verified": len(state["items"]), "total": total,
                "added": len(set(state["items"]) - set((previous or {}).get("items", {}))),
                "no_progress": state["no_progress"], "stopped": state.get("message") or state.get("stopped"),
@@ -72,11 +72,19 @@ def save(store, run, key, previous, state, *, stage, total, guards=None, authori
         summary["scheduled_deferrals"] = len(state["scheduled_deferrals"])
     if previous and previous.get("stopped") and state.get("disposition_retry_round") == state["round"]:
         summary["resuming_dispositions"] = True
+    if previous and previous.get("stopped") and state.get("source_retry_round") == state["round"]:
+        summary["resuming_sources"] = True
 
     def guard(db, _):
         require_sources(store, db, run, authority)
         def get(name):
             return store.checkpoint_get_db(db, run, name)
+        if unused_operation:
+            from .design_rejection import _claims
+            if (get("invocation/" + unused_operation) is not None
+                    or get("provider-result/" + unused_operation) is not None
+                    or any(v is not None for v in _claims(store, db, run, unused_operation).values())):
+                raise StateConflict("下一轮补审已有调用记录，不能重新派发。")
         if (get(key) != previous or get("control/cancel")
                 or any(digest(get(name)) != sha for name, sha in (guards or {}).items())):
             raise StateConflict("Review completion evidence changed before publication")

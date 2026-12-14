@@ -242,7 +242,7 @@ class WorkflowAuthority:
                                                      crosscheck=checks is not None)
                 if "intake_plan" in pending["spec"]["contracts"]:
                     from . import intake_plan
-                    if not checks or pending["spec"]["contracts"]["intake_plan"] != intake_plan.PROTOCOL:
+                    if not checks or pending["spec"]["contracts"]["intake_plan"] not in intake_plan.SUPPORTED:
                         raise StateConflict("无法核对本版需求的分批审查协议。")
                     basis = intake_plan.extend(basis, context["assessment"], previous, pending)
         from .review_reading import reading_contract

@@ -1,5 +1,6 @@
 """Per-source inventory, independent sections, and cross-generation evidence."""
 
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 
@@ -399,9 +400,229 @@ def test_large_list_on_one_input_line_keeps_every_focus_once():
     assert len({v["id"] for p in parts for v in p["cases"].values()}) == 500
 
 
-@pytest.mark.parametrize("product", ["codex", "antigravity"], indirect=True)
-async def test_managed_sections_resume_without_repeating_items(product, monkeypatch):  # noqa: F811
-    engine, fixture, alias, kind, _ = product
+def replacement_example(*, legacy=False, previous=None):
+    doc = draft()
+    # Lexical unit order (a before z) is deliberately different from submission order.
+    answers = [
+        dict(id="z", prompt="Estimate?", answer="Display an estimate", artifact_hash="first"),
+        dict(id="a", prompt="Export?", answer="Accept shorter valid exports", artifact_hash="last"),
+    ]
+    base = make_basis(
+        "coverage_review",
+        {"assessment": doc},
+        original="Enforce the range\nUse a title",
+        specification={},
+        submitted_answers=answers,
+        source_identity={},
+    )
+    version = intake_plan.LEGACY_PROTOCOL if legacy else intake_plan.PROTOCOL
+    basis = intake_plan.extend(
+        intake_evidence.extend_basis(base, doc, previous, crosscheck=True),
+        doc,
+        previous,
+        dict(base="base", baseline_hash="base", request={}, spec={"contracts": {"intake_plan": version}}),
+    )
+    raw = authority_review({"controller_review_basis": basis}, approved=False).model_dump()
+    authority = raw["authority"]
+    (proof,) = authority["findings"]
+    row = next(r for r in authority["coverage"] if r.get("checks"))
+    for item in authority["coverage"]:
+        item["status"] = "unverified" if item is row else "satisfied"
+    row["checks"][0].update(
+        kind="superseded",
+        targets=[],
+        superseded_by=["u3"],
+        expectation="A later answer permits delivery below the estimate",
+    )
+    proof.update(
+        criterion_id=row["criterion_id"],
+        kind="source_dispute",
+        method_source="candidate",
+        method_quote="Measure simulated bars",
+        source_quote="",
+        obligations=[
+            dict(
+                target="r1",
+                trigger="u3",
+                expected="u3",
+                gap="No short output",
+                counterexample="Block short exports",
+                verification="Compare a shorter output with an in-range output",
+            )
+        ],
+    )
+    return basis, raw, row, proof
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_new_wire_distinguishes_background_schedule_and_superseding_evidence(legacy):
+    from auto_agents_2.response_fields import SOURCE_REVIEW_VERSION
+
+    basis, raw, row, proof = replacement_example(legacy=legacy)
+    schema = coverage_schema(ReviewResult, basis, revision=False)
+    fields = frozen_fields(schema, {"controller_review_basis": basis}, SOURCE_REVIEW_VERSION)
+    assert fields.guide["submitted_source_order"] == ["input", "answer:z", "answer:a"]
+    next(r for r in raw["authority"]["coverage"] if r.get("checks") and r is not row)["checks"][0].update(
+        kind="context", targets=[]
+    )
+    wire = native_answers(
+        raw, fields.guide, fields.schema, criteria=basis["criteria"], sources=basis["sources"]
+    )
+    slots = {
+        k: v for value in wire["authority"]["coverage"].values() for k, v in value.get("checks", {}).items()
+    }
+    assert "targets" not in slots["u1_1"] and "targets" not in slots["u2_1"]
+    assert slots["u1_1"]["superseded_by"] == ["u3"] and slots["u3_1"]["targets"] == ["r1"]
+    result = decode(fields, wire)
+    assert not result["approved"] and result["authority"]["findings"] == [proof]
+    assert schema.model_validate(result).model_dump() == raw
+    validate_review(result, basis)
+    del slots["u1_1"]["superseded_by"]
+    missing = decode(fields, wire)
+    assert not missing["approved"] and missing["findings"] == raw["findings"]
+    with pytest.raises(InvalidAuthorityReview, match="missing_or_duplicate_replacement_units"):
+        validate_review(missing, basis)
+
+
+def test_replacement_must_be_a_selected_later_answer_for_this_line():
+    basis, raw, row, proof = replacement_example()
+    check = row["checks"][0]
+    for selected in (["u1"], ["u2"], ["u99"], ["r1"], [], ["u3", "u3"]):
+        check["superseded_by"] = selected
+        with pytest.raises(InvalidAuthorityReview, match="replacement"):
+            validate_review(raw, basis)
+    check["superseded_by"] = ["u4"]
+    with pytest.raises(InvalidAuthorityReview, match="unrelated_intake_source"):
+        validate_review(raw, basis)
+    check["superseded_by"] = ["u3"]
+    extra = dict(proof["obligations"][0], trigger="u2", expected="u2")
+    proof["obligations"].append(extra)
+    with pytest.raises(InvalidAuthorityReview, match="unrelated_intake_source"):
+        validate_review(raw, basis)
+    proof["obligations"].pop()
+    rows = {c["source_line"]["source"]: c["id"] for c in basis["criteria"] if "source_line" in c}
+    by_id = {r["criterion_id"]: r for r in raw["authority"]["coverage"]}
+    older = by_id[rows["answer:z"]]["checks"][0]
+    older.update(kind="superseded", targets=[], superseded_by=["u3"])
+    validate_review(raw, basis)
+    newer = by_id[rows["answer:a"]]["checks"][0]
+    newer.update(kind="superseded", targets=[], superseded_by=["u4"])
+    with pytest.raises(InvalidAuthorityReview, match="invalid_replacement_source"):
+        validate_review(raw, basis)
+
+
+def test_repeated_failure_uses_latest_error_preserves_concerns_and_routes_other_lines():
+    from auto_agents_2.authority_completion import _items, _reopen_items
+
+    basis, raw, row, proof = replacement_example(legacy=True)
+    cid = row["criterion_id"]
+    schema = coverage_schema(SectionResult, basis, revision=False)
+    del row["checks"][0]["superseded_by"]
+    row["checks"][0]["targets"] = ["r1"]
+    proof["obligations"][0].update(trigger="u2", expected="u2")
+    corrections, disputed = {}, {}
+    for code in ("unbound_behavior_classification", "unrelated_intake_source"):
+        part = schema.model_validate({**raw, "open_concern": "Check the shorter output"})
+        errors = {}
+        items = _items(part, basis, [cid], errors=errors)
+        assert not items and errors[cid]["code"] == code
+        intake_plan.retain_concerns(part, items, disputed, basis["intake_plan"])
+        corrections = _reopen_items(basis, items, errors, corrections)
+        assert corrections[cid]["code"] == code
+        row["checks"][0]["targets"] = []
+    latest = corrections[cid]
+    assert latest["history"][0]["code"] == "unbound_behavior_classification"
+    assert latest["line"] == 1 and latest["previous_links"] == [proof["obligations"]]
+    assert latest["focuses"] == {"u1_1": "u1"}
+    assert latest["cannot_anchor_this_line"] == ["u2"] and latest["later_answer_units_to_check"] == []
+    part.authority.coverage = []
+    errors = {}
+    assert not _items(part, basis, [cid], errors=errors)
+    latest = _reopen_items(basis, {}, errors, corrections)[cid]
+    assert latest["code"] == "incomplete_source_inventory"
+    assert latest["history"][-1]["code"] == "unrelated_intake_source"
+    other = next(c["id"] for c in basis["criteria"] if "u2" in c.get("source_line", {}).get("units", {}))
+    request = {"controller_review_basis": basis, "authority_completion": {"corrections": corrections}}
+    section = {"scope": "source", "topics": ["input"], "ids": [other]}
+    intake_plan.scope_request(
+        request, section, dict(source_retry_round=5, items={}, disputed=disputed), basis["intake_plan"]
+    )
+    task = request["authority_completion"]
+    assert task["corrections"] == {}
+    assert any(v.get("proofs") == [proof] for v in task["related_objections"].values())
+    assert len(disputed) > len(task["related_objections"])
+
+
+def test_old_supersession_is_readable_but_cannot_expand_its_scope_or_skip_new_selection(monkeypatch):
+    monkeypatch.setattr(intake_plan, "MAX_ROWS", 4)
+    old, _, row, _ = replacement_example(legacy=True)
+    raw = authority_review({"controller_review_basis": old}).model_dump()
+    active = next(r for r in raw["authority"]["coverage"] if r["criterion_id"] == row["criterion_id"])
+    active["checks"][0].update(kind="superseded", targets=[], expectation="Replaced by the export answer")
+    validate_review(raw, old)
+    previous = dict(basis=old, review=raw, review_hash=digest(raw), owned_candidate=draft())
+    new, *_ = replacement_example(previous=previous)
+    assert new["intake_plan"]["inputs"] == old["intake_plan"]["inputs"]
+    kept = intake_plan.reusable(new, previous)
+    assert kept and active["criterion_id"] not in kept
+    active["checks"][0]["superseded_by"] = ["u3"]
+    validate_review(raw, old)
+    previous["review_hash"] = digest(raw)
+    linked, *_ = replacement_example(previous=previous)
+    assert active["criterion_id"] in linked["intake_plan"]["reuse"]
+
+
+async def test_repair_of_replacement_keeps_exact_submitted_links(tmp_path, monkeypatch):
+    from auto_agents_2 import intake_repair
+
+    engine, run, *_ = setup(tmp_path)
+    basis, raw, row, proof = replacement_example()
+    engine.store.checkpoint(
+        run,
+        "authority/reviews/" + digest(raw),
+        dict(review=raw, review_hash=digest(raw), basis=basis, owned_candidate=draft()),
+    )
+    link = intake_evidence.Obligation.model_validate(proof["obligations"][0])
+    old = intake_repair._trial(
+        basis["intake_evidence"], link, "change_verification", "interaction", "Earlier check"
+    )
+    engine.store.checkpoint(run, intake_repair.LEDGER, {old["obligation"]: [old]})
+
+    async def diagnose(engine, run, pending, basis, gaps, guards, history):
+        issue = gaps["f1"]
+        assert issue["replacement_units"] == ["u3"]
+        correction = intake_repair.Correction(
+            slot="f1",
+            classification="repeated_failure",
+            obligations=[link],
+            strategy="change_verification",
+            verification_path="execution",
+            cause="No lower-bound export",
+            next_method="Measure two real files",
+            difference="Measure actual duration",
+        )
+        trials = intake_repair._check_correction(correction, issue, basis, history)
+        assert isinstance(trials, list) and trials[0]["expected"]["source"] == "answer:a"
+        assert (
+            intake_repair._check_correction(correction, {**issue, "replacement_units": []}, basis, history)
+            == "unrelated_intake_source"
+        )
+        return {"f1": {"trials": trials}}
+
+    monkeypatch.setattr(intake_repair, "_complete", diagnose)
+    pending = dict(
+        review=raw,
+        metadata=draft(),
+        phase="review_rejected",
+        authority_sources=engine.authority.identity(run),
+    )
+    _, updates = await intake_repair.prepare(engine, run, pending, {})
+    assert len(updates[intake_repair.LEDGER][old["obligation"]]) == 2
+
+
+@contextmanager
+def managed_sections(runtime, monkeypatch, *, legacy=False):
+    engine, fixture, alias, kind, _ = runtime
     monkeypatch.setattr(intake_plan, "MAX_ROWS", 4)
     store, run = engine.store, fixture.run
     candidates = engine.authoring.candidates
@@ -409,7 +630,7 @@ async def test_managed_sections_resume_without_repeating_items(product, monkeypa
     spec.contracts.update(
         intake_evidence=intake_evidence.VERSION,
         intake_crosscheck=intake_evidence.CROSSCHECK,
-        intake_plan=intake_plan.PROTOCOL,
+        intake_plan=intake_plan.LEGACY_PROTOCOL if legacy else intake_plan.PROTOCOL,
         acceptance_schedule=VERSION,
     )
     ref = sealed(candidates, candidates.create(spec, fixture.base), lambda work: None)
@@ -431,7 +652,8 @@ async def test_managed_sections_resume_without_repeating_items(product, monkeypa
     op = "coverage-review/0"
     access = WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal)
     data = candidates.record(ref)
-    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="authority-completion")
+    case = "authority-completion-source-retry" if legacy else "authority-completion"
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case=case)
 
     async def invoke():
         return await engine._invoke(
@@ -450,6 +672,12 @@ async def test_managed_sections_resume_without_repeating_items(product, monkeypa
         coverage_source(store, ref, op),
         source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]),
     ):
+        yield engine, store, run, op, pending, invoke
+
+
+@pytest.mark.parametrize("product", ["codex", "antigravity"], indirect=True)
+async def test_managed_sections_resume_without_repeating_items(product, monkeypatch):  # noqa: F811
+    with managed_sections(product, monkeypatch) as (_, store, run, op, pending, invoke):
         save = review_completion.Session.save
 
         def interrupt(session, before, after):
@@ -478,3 +706,76 @@ async def test_managed_sections_resume_without_repeating_items(product, monkeypa
         store.checkpoint(run, first, {})
         with pytest.raises(StateConflict):
             await invoke()
+
+
+@pytest.mark.parametrize("product", ["codex"], indirect=True)
+async def test_legacy_source_stop_requires_completed_receipts_and_an_unused_next_round(product, monkeypatch):  # noqa: F811
+    from auto_agents_2.display import ProgressDisplay
+    from auto_agents_2.response_fields import INTAKE_REVIEW_VERSION
+
+    with managed_sections(product, monkeypatch, legacy=True) as (engine, store, run, op, pending, invoke):
+        original = engine.agent._freeze_context
+
+        def version_five(*args, **kwargs):
+            kwargs["response_version"] = INTAKE_REVIEW_VERSION
+            return original(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine.agent, "_freeze_context", version_five)
+            with pytest.raises(review_completion.ReviewCompletionStopped):
+                await invoke()
+        key = [e["data"]["operation"] for e in store.events(run) if e["kind"] == "review.completion"][-1]
+        stopped = store.get(run, key)
+        assert stopped["no_progress"] == 2 and stopped["disputed"] and stopped["round"] == 3
+        assert not store.get(run, "invocation/" + op)
+
+        cleanup = next(k for k in stopped["observations"] if k.startswith("provider-cleanup/"))
+        get = store.checkpoint_get_db
+        for bad_key in (cleanup, "provider-result/" + key + "/round/3"):
+            with monkeypatch.context() as patch:
+
+                def missing_or_claimed(db, rid, name, *args):
+                    return {"changed": True} if name == bad_key else get(db, rid, name, *args)
+
+                patch.setattr(store, "checkpoint_get_db", missing_or_claimed)
+                with pytest.raises(StateConflict):
+                    await invoke()
+            assert store.get(run, key) == stopped
+        assert sum(e["kind"] == "agent.started" for e in store.events(run)) == 2
+
+        # A crash after reopening must retain the same grant and next physical round.
+        save = review_completion.save
+
+        def interrupt(*args, **kwargs):
+            save(*args, **kwargs)
+            if kwargs.get("unused_operation"):
+                raise InterruptedError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(review_completion, "save", interrupt)
+            with pytest.raises(InterruptedError):
+                await invoke()
+        reopened = store.get(run, key)
+        assert reopened["source_retry_round"] == 3 and "stopped" not in reopened
+        assert all(
+            reopened[k] == stopped[k]
+            for k in ("items", "disputed", "sections", "observations", "no_progress")
+        )
+        result = await invoke()
+        assert result.approved and result == await invoke()
+        final = store.get(run, key)
+        assert (
+            final["disputed"] == stopped["disputed"]
+            and final["dispositions"].keys() == final["disputed"].keys()
+        )
+        assert final["sections"][2]["scope"] == "source" and final["sections"][3]["scope"] == "module"
+        (resume,) = [
+            e
+            for e in store.events(run)
+            if e["kind"] == "review.completion" and e["data"].get("resuming_sources")
+        ]
+        display = ProgressDisplay(None, False)
+        messages = []
+        display.message = messages.append
+        display.event(resume)
+        assert "已核对原回执" in messages[0]
