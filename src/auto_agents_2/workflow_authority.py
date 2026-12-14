@@ -22,6 +22,7 @@ from .util import digest
 REVIEW_CANDIDATES = {"coverage_review": "assessment", "research": "research", "design": "design",
                      "plan": "plan", "plan_patch": "plan", "test_changes": "candidate_changes"}
 CORRECTION_OWNERS = {"clarify", "provider_research", "prototype", "design", "plan"}
+MIXED_SOURCE_OWNERS = "Mixed source owners require a single explicit correction mapping"
 
 
 def review_candidate(kind, context):
@@ -39,6 +40,30 @@ SOURCE_CORRECTION_EXHAUSTED = (
 def source_correction_facts(basis):
     return digest([basis["source_identity"]["capture"], basis["source_identity"].get("authority/submitted-answers"),
                    basis.get("correction_facts")])
+
+
+def _kept_schedule_dispute(basis, finding):
+    """A historical method can still be present verbatim in the pending draft."""
+    revision = basis["revision"]
+    key = finding["method_source"]
+    source = basis["sources"][key]
+    ident = source.get("revision_item_id")
+    if not ident or key != f"revision:old:{ident}" or ident not in revision["kept"]:
+        return False
+    old = revision["old"][ident]
+    current_key = f"revision:new:{ident}"
+    current = basis["sources"].get(current_key, {})
+    if (old["field"] != "acceptance_clause"
+            or source.get("revision_binding") != revision["binding"]
+            or source.get("root") != "reentry_previous:" + old["source_document_hash"]
+            or current.get("kind") != "proposal" or current.get("revision_item_id") != ident
+            or source.get("value") != old["value"] or current.get("value") != old["value"]
+            or current.get("text") != source["text"]):
+        return False
+    if "intake_evidence" in basis:
+        targets = basis["intake_evidence"]["targets"]
+        return any(targets[link["target"]].get("criterion") == current_key for link in finding["obligations"])
+    return True
 
 
 class WorkflowAuthority:
@@ -656,10 +681,16 @@ class WorkflowAuthority:
                 or pending["metadata"] != proof.get("owned_candidate")
                 or pending.get("authority_sources") != basis["source_identity"]):
             return False
+        historical = 0
         for finding in findings:
             key = finding["method_source"]
             source = basis["sources"][key]
-            if finding["owner"] != "clarify" or source["kind"] != "proposal":
+            if finding["owner"] != "clarify":
+                return False
+            if source["kind"] == "accepted_interpretation" and _kept_schedule_dispute(basis, finding):
+                historical += 1
+                continue
+            if source["kind"] != "proposal":
                 return False
             if key == "candidate":
                 continue
@@ -667,6 +698,14 @@ class WorkflowAuthority:
             leaf = revision["new"].get(ident)
             if key != f"revision:new:{ident}" or leaf is None or leaf["value"] != source["value"]:
                 return False
+        if historical:
+            if historical == len(findings):
+                return False  # Preserve the existing correction path for a historical source alone.
+            # Rebuild the kept set from the active baseline and the exact current
+            # candidate. This affects routing only, never the saved findings.
+            from .contract_reentry import current_revision
+            current_revision(lambda key: self.store.get(rid, key), basis, pending["metadata"],
+                             self.store.submitted_answers(rid))
         return True
 
     def source_correction_request(self, rid, raw):
@@ -697,7 +736,7 @@ class WorkflowAuthority:
         method_sources = {proof["basis"]["sources"][f["method_source"]].get("root", f["method_source"])
                           for f in findings}
         if len(method_sources) != 1:
-            raise StateConflict("Mixed source owners require a single explicit correction mapping")
+            raise StateConflict(MIXED_SOURCE_OWNERS)
         method_source = next(iter(method_sources))
         previous_kind = proof["basis"]["sources"][method_source]["kind"]
         previous = (proof.get("owned_candidate") if method_source == "candidate"

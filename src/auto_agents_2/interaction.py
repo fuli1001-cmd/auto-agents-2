@@ -97,6 +97,10 @@ def question_for_display(prompt, interaction):
     from .completion_dispatch import UNRESOLVED_STDERR
     if prompt.startswith(UNRESOLVED_STDERR + "\n"):
         return (UNRESOLVED_STDERR + "\n请先暂停，核对该次调用的诊断记录后再重新检查。", interaction)
+    from .workflow_authority import MIXED_SOURCE_OWNERS
+    if prompt.startswith(MIXED_SOURCE_OWNERS + "\n需要处理："):
+        return ("审查意见引用了不同来源的条目，无法确认应修订哪份记录。进度和意见已保存。\n"
+                "请先暂停，确认这些条目与当前版本的对应关系后再重新核对。", interaction)
     from .repair_history import PREREQUISITE_REASONS
     for reason in PREREQUISITE_REASONS.values():
         if prompt.startswith(reason + "\n需要处理："):

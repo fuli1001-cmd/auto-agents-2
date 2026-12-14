@@ -15,6 +15,20 @@ from auto_agents_2.models import UserQuestion
 from auto_agents_2.store import Store
 
 
+def test_mixed_review_sources_show_specific_guidance_without_changing_choices():
+    from auto_agents_2.faults import StateConflict
+    from auto_agents_2.interaction import question_for_display
+
+    prompt = StateConflict("Mixed source owners require a single explicit correction mapping").requirement.prompt()
+    choices = choice_spec(["已处理，重新核对", "暂停，稍后续跑"], ["retry", "pause"], yes_no=True)
+    shown, interaction = question_for_display(prompt, choices)
+    assert "审查" in shown and "来源" in shown and "暂停" in shown and "重新核对" in shown
+    assert "Mixed source owners" not in shown and "准备工作" not in shown
+    assert interaction is choices
+    other = StateConflict("Unrelated state conflict").requirement.prompt()
+    assert "准备工作" in question_for_display(other, choices)[0]
+
+
 async def eventually(predicate):
     async with asyncio.timeout(3):
         while not predicate():

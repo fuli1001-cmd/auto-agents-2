@@ -968,6 +968,72 @@ def test_multiple_scope_disputes_in_current_draft_stay_with_intake(tmp_path, sou
         authority.route_dispute(rid, review)
 
 
+@pytest.mark.parametrize("case", ["kept", "changed", "renamed", "wrong_link", "stale_binding", "history_only"])
+def test_historical_schedule_dispute_requires_an_exact_current_row(tmp_path, case):
+    from auto_agents_2.intake_evidence import extend_basis
+
+    workflow, rid = setup(tmp_path)
+    authority, store = workflow.authority, workflow.store
+    original = store.get(rid, "clarify")
+    requirement = original["requirements"][0]["id"]
+    original["acceptance_schedule"] = [
+        dict(requirement_id=requirement, key=key, acceptance_index=0, behavior=behavior,
+             source_ref="input", quote="retain all accepted business assertions", owner="checks",
+             due="verify", evidence="execution")
+        for key, behavior in (("delete", "Check deletion"), ("submit", "Check submission"))]
+    store.checkpoint(rid, "clarify", original)
+    rollback(workflow, rid, "clarify")
+    candidate = deepcopy(original)
+    if case == "changed":
+        candidate["acceptance_schedule"][0]["behavior"] = "Check deletion and shared references"
+    if case == "renamed":
+        candidate["acceptance_schedule"][0]["key"] = "other"
+    context, _ = review_for(workflow, rid, "clarify", candidate)
+    basis = extend_basis(context["controller_review_basis"], candidate, None)
+    context["controller_review_basis"] = basis
+    raw = authority_review(context).model_dump()
+    raw.update(approved=False, summary="Test shared references")
+    raw["authority"]["revision_dispositions"] = []
+    sources = [("old", "delete", "r2" if case == "wrong_link" else "r1")]
+    if case != "history_only":
+        sources.extend([("new", candidate["acceptance_schedule"][0]["key"], "r1"), ("new", "submit", "r2")])
+    for index, (side, key, target) in enumerate(sources):
+        ident, = [k for k, row in basis["revision"][side].items()
+                  if row["field"] == "acceptance_clause" and row["value"]["key"] == key]
+        name = f"revision:{side}:{ident}"
+        quote = basis["sources"][name]["text"]
+        raw["findings"].append(dict(severity="blocking", location=name, description="Missing control",
+                                    evidence="Only the target record is checked", resolution="Test both records"))
+        raw["authority"]["findings"].append(dict(finding_index=index, criterion_id=name, owner="clarify",
+            kind="source_dispute", source_quote=quote, method_source=name, method_quote=quote,
+            observation_refs=["candidate"], rationale="Required assertions are missing",
+            obligations=[dict(target=target, trigger="u1", expected="u1", gap="Unchecked reference",
+                              counterexample="Both records removed", verification="Read second record")]))
+        next(c for c in raw["authority"]["coverage"] if c["criterion_id"] == name)["status"] = "unverified"
+    review = ReviewResult.model_validate(raw)
+    authority.record(rid, review, context, "fixture-schedule")
+    pending = dict(phase="sealed", candidate={"id": "fixture"}, metadata=candidate,
+                   authority_sources=basis["source_identity"])
+    store.checkpoint(rid, "candidate/clarify", pending)
+    active = store.get(rid, ACTIVE)
+    if case == "stale_binding":
+        store.checkpoint(rid, ACTIVE, None)
+    if case == "history_only":
+        request, _ = authority.source_correction_request(rid, raw)
+        assert request["previous"] == original
+    elif case == "kept":
+        for phase in ("sealed", "review_rejected"):
+            store.checkpoint(rid, "candidate/clarify", {**pending, "phase": phase})
+            assert authority.route_dispute(rid, review) is None
+        assert store.get(rid, ACTIVE) == active
+        assert authority.receipt(rid, raw)["review"] == raw
+    else:
+        with pytest.raises(StateConflict):
+            authority.route_dispute(rid, review)
+    assert store.get(rid, "authority/correction") is None
+    assert store.get(rid, "authority/accepted/clarify") is None
+
+
 def test_partial_revision_items_keep_quote_errors_local_and_mappings_global(tmp_path):
     from auto_agents_2.authority_completion import _items
     from auto_agents_2.review_authority import review_schema
