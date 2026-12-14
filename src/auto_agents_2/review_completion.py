@@ -58,6 +58,9 @@ def save(store, run, key, previous, state, *, stage, total, guards=None, authori
         summary["round"] = state["replayed_round"]
     if "disputed" in state:
         summary["pending_findings"] = len(state["disputed"].keys() - state.get("dispositions", {}).keys())
+    if "sections" in state:
+        summary["section"] = state["sections"][-1]["scope"] if state["sections"] else "start"
+        summary["reused_count"] = state["reused_count"]
     if not previous and state.get("reused_original"):
         summary["reused_original"] = True
     if not previous and state.get("local_relink"):

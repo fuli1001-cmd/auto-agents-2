@@ -245,6 +245,10 @@ def check_links(basis, proof, fail):
         fail("wrong_intake_obligation_target")
     if policy.get("crosscheck"):
         criterion = next(c for c in basis["criteria"] if c["id"] == proof.criterion_id)
+        if line := criterion.get("source_line"):
+            units = {case["unit"] for case in line["cases"].values()}
+            if not any(link.trigger in units or link.expected in units for link in proof.obligations):
+                fail("unrelated_intake_source")
         group = criterion.get("crosscheck")
         if group and not any(link.target in group["rows"] or link.target == group["acceptance"]
                              for link in proof.obligations):

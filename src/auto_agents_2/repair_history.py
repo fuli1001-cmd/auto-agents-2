@@ -928,7 +928,7 @@ async def resume_intake_feedback(engine, rid, context):
 
 async def intake_feedback(engine, rid, pending, review, context, *, questions=()):
     """The pre-acceptance clarification loop has an author parent instead of a stage permit."""
-    from . import intake_evidence, intake_repair
+    from . import intake_evidence, intake_progress, intake_repair
     from .recovery import FailureRecord, RecoveryDecision
 
     store = engine.store
@@ -974,6 +974,12 @@ async def intake_feedback(engine, rid, pending, review, context, *, questions=()
             assessment, trials = await intake_repair.complete_legacy(
                 engine, rid, pending, failure, observed, previous, guards, changed, exc)
             method = None
+    progress = None
+    if assessment and pending["spec"]["contracts"].get("intake_crosscheck") == intake_evidence.CROSSCHECK:
+        progress = intake_progress.record(engine, rid, review)
+        if progress:
+            guards[intake_progress.PREFIX + digest(review)] = progress
+            assessment["progress"] = {k:v for k,v in progress.items() if k not in ("open","seen")}
     context["repair_assessment"] = assessment or (method.model_dump() if method else {
         "observations": observed, "instruction": REPAIR_INSTRUCTIONS})
     updates = {"clarify_context": context, **trials}
@@ -1002,3 +1008,4 @@ async def intake_feedback(engine, rid, pending, review, context, *, questions=()
         return {}
     store.checkpoints(rid, {**updates, **attempts}, publication=guard,
                       event=("clarify.coverage_rejected", {"new_method": bool(method or assessment)}))
+    intake_progress.after_handoff(progress)

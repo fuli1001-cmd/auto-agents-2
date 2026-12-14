@@ -17,7 +17,9 @@ async def intake(tmp_path, monkeypatch, *, legacy=False):
     if legacy:
         original = CandidateSpec.for_run
         def old_spec(*args, **kwargs):
-            kwargs["contracts"].pop("acceptance_schedule", None)
+            # A pre-schedule candidate predates the dependent review contracts too.
+            for name in ("acceptance_schedule", "intake_evidence", "intake_crosscheck", "intake_plan"):
+                kwargs["contracts"].pop(name, None)
             return original(*args, **kwargs)
         monkeypatch.setattr(CandidateSpec, "for_run", old_spec)
         invoke = agent.invoke

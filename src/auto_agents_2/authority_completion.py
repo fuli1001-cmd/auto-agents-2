@@ -4,7 +4,7 @@ from pathlib import Path
 
 from pydantic import ValidationError, create_model
 
-from . import completion_dispatch, intake_relink, review_completion
+from . import completion_dispatch, intake_plan, intake_relink, review_completion
 from .config import Profile, validate_extra_args
 from .errors import ConfigurationError
 from .evidence import invocation_identity
@@ -32,6 +32,10 @@ def supports(ticket, context):
 
 class Contribution(Record):
     pass
+
+
+class SectionResult(ReviewResult):
+    open_concern: str
 
 
 @lru_cache(maxsize=32)
@@ -74,6 +78,9 @@ def _body(response):
 
 def _joined(response, basis, items):
     review = _body(response).model_dump()
+    if isinstance(response, SectionResult):
+        # Already reflected in the verdict, summary and durable dispositions.
+        review.pop("open_concern")
     findings, proofs, coverage = [], [], []
     for criterion in basis["criteria"]:
         item = items[criterion["id"]]
@@ -397,9 +404,15 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
     selected = engine.config.resolve_ordinary(stage)
     selection = selected["fingerprint"]
     body_schema = schema.model_fields["review"].annotation if "review" in schema.model_fields else schema
-    evidence, guards = original(engine, rid, operation, request, schema, work, access, slot, rejection_key, rejection)
+    planned = slot is None and basis.get("intake_plan", {}).get("batched")
+    if planned:
+        evidence, guards = intake_plan.prepare(engine, rid, stage, operation, request, schema, work, access, rejection_key)
+    else:
+        evidence, guards = original(engine, rid, operation, request, schema, work, access, slot, rejection_key, rejection)
     raw = evidence["response"]
     binding = {"basis": basis["hash"], "parent": digest(guards)}
+    if planned:
+        binding["plan"] = digest(basis["intake_plan"])
 
     linked = evidence.get("local_relink")
     if linked is not None:
@@ -408,7 +421,13 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
     session = review_completion.Session(engine, rid, key, access, binding, guards, basis["source_identity"],
                                         basis["scope"], len(ids))
     state = store.get(rid, key)
-    if linked is not None:
+    if planned and state is None:
+        state = {**binding, "selection": selection, "guards": guards, "round": 1,
+                 "items": evidence["retained"], "no_progress": 0, "corrections": {},
+                 "observations": {}, "disputed": {}, "dispositions": {}, "mappings": {},
+                 "feedback": None, "sections": [], "reused_count": len(evidence["retained"])}
+        session.save(None, state)
+    elif linked is not None:
         if state is None:
             items = _items(linked, basis, ids)
             if set(items) != set(ids):
@@ -510,6 +529,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                                                         "to": selection, "provider": selected["provider"]}))
         state = updated
     binding["selection"] = selection
+    if planned:
+        intake_plan.verify_sections(basis["intake_plan"], key, state, evidence["retained"])
     if state.get("stopped"):
         state = _retry_dispositions(session, state, stage, request, schema, work)
 
@@ -517,11 +538,17 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
         if linked is not None or state.get("local_relink"):
             raise StateConflict("本地补全不能派发模型审查。")
         pending = [cid for cid in ids if cid not in state["items"]]
+        section = intake_plan.next_section(basis["intake_plan"], set(pending)) if planned else None
+        specialist = section is not None and section["scope"] != "integration"
+        if section:
+            pending = section["ids"]
         context = {**request, "authority_completion": {"pending_criterion_ids": pending,
                    "retained_items": state["items"], "corrections": state["corrections"], "feedback": state["feedback"],
                    "instruction": "Return response with coverage and findings only for pending IDs. The verdict, "
                    "adopted choices, preservation obligations and all stage-specific fields apply to the entire "
                    "review. Keep retained blockers. Identify every evidence gap against its actual criterion."}}
+        if section:
+            intake_plan.scope_request(context, section, state, basis["intake_plan"])
         if state.get("full_review") and state["round"] == 1:
             context["authority_completion"]["instruction"] = (
                 "Review the complete frozen candidate and all supplied criteria independently. "
@@ -531,6 +558,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                 **state["revision_feedback"], "instruction": "Supply revision_dispositions for the entire revision. "
                 "Review previous mappings against the frozen basis before retaining or correcting them."}
         outstanding = {k: v for k, v in state.get("disputed", {}).items() if k not in state.get("dispositions", {})}
+        if specialist:
+            outstanding = {}
         if outstanding:
             context["authority_completion"].update(prior_findings=outstanding, disposition_instruction=
                 "Account for each prior blocking finding by hash. Cite observed evidence and explain its disposition. "
@@ -546,9 +575,12 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
             needed_actions = {digest(pair): pair for pair in sorted(actions(contracts)) if digest(pair) not in state["mappings"]}
             context["authority_completion"].update(pending_actions=list(needed_actions.values()),
                                                     retained_mappings=list(state["mappings"].values()))
+        response_type = (coverage_schema(SectionResult, basis, revision=not specialist and bool(basis.get("revision")))
+                         if planned else schema)
         round_ = completion_dispatch.Round(engine, rid, stage, key + "/round/" + str(state["round"]), access,
-                    context, part_schema(schema, bool(outstanding)), key, state, guards, basis["source_identity"])
+                    context, part_schema(response_type, bool(outstanding)), key, state, guards, basis["source_identity"])
         part, observations = await completion_dispatch.run_round(round_)
+        received = part
         items, errors = dict(state["items"]), {}
         feedback = None
         if part:
@@ -572,7 +604,10 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
             accepted, disposition_errors = _dispositions(outstanding, part.dispositions if part else [], items, basis)
             resolved.update(accepted)
         result = None
-        if part and set(items) == set(ids) and resolved.keys() == state.get("disputed", {}).keys():
+        disputed = dict(state.get("disputed", {}))
+        if planned and received:
+            intake_plan.retain_concerns(review, items, disputed, basis["intake_plan"], joint=not specialist)
+        if (part and not specialist and set(items) == set(ids) and resolved.keys() == disputed.keys()):
             try:
                 joined = _joined(part.response, basis, items)
                 if basis["scope"] == "preview_contract":
@@ -590,9 +625,13 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                    "corrections": corrections, "dispositions": resolved, "mappings": mapping_items, "observations": {**state["observations"], **observations}}
         updated["round_selections"] = {**state.get("round_selections", {}), round_.operation: {
             "provider": selected["provider"], "selection": selection}}
+        if section:
+            updated.update(disputed=disputed, sections=[*state["sections"], {
+                **section, "round":state["round"], "receipts":sorted(observations),
+                "received":sorted(set(items)-set(state["items"]))}])
         if outstanding:
             updated["disposition_feedback"] = disposition_errors
-        if part and "revision_feedback" in state:
+        if part and ("revision_feedback" in state or planned and not specialist and basis.get("revision") and not result):
             updated["revision_feedback"] = _revision_feedback(_body(part.response).authority, basis)
         if result is not None:
             updated["result"] = engine.artifacts.put(result.model_dump(), stage)
@@ -603,6 +642,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
         return updated
 
     def publish(state):
+        if planned:
+            intake_plan.verify_sections(basis["intake_plan"], key, state, evidence["retained"])
         config = engine.config.load()
         if engine.config.resolve_ordinary(stage, config=config)["fingerprint"] != selection:
             raise StateConflict("补审执行期间服务或模型已变更，请核对已保存的回执。")
@@ -620,6 +661,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                   "completion": key, "result": result.model_dump(), "artifact": state["result"],
                   "execution_provider": config.active_provider, "execution_protocol": ORDINARY_EXECUTION_PROTOCOL}
         completed = {**rejection, "phase": "completed", "completion": key, "result": state["result"]}
+        if planned:
+            completed["plan"] = state["plan"]
 
         def commit(db, _):
             review_completion.require_sources(store, db, rid, basis["source_identity"])
@@ -658,7 +701,21 @@ def replay(engine, rid, stage, operation, request, schema, work, access, rejecti
         logical = get("invocation/" + operation) or {}
         original_state = {k: v for k, v in completed.items() if k not in {"completion", "result"}}
         original_state["phase"] = "rejected"
+        if basis.get("intake_plan", {}).get("batched"):
+            if (completed.get("plan") != digest(basis["intake_plan"]) or completed["plan"] != state.get("plan")
+                    or not state.get("sections") or state["sections"][-1]["scope"] != "integration"):
+                raise StateConflict("需求分批复审缺少最终联合审查。")
+            intake_plan.verify_sections(basis["intake_plan"], key, state)
+            original_state = None
         historical = {**(before or {}), "invocation/" + operation: None, rejection_key: original_state}
+        if original_state is None and "candidate/clarify" not in historical:
+            current = get("candidate/clarify") or {}
+            if (current.get("phase") == "sealed" and current.get("review") == logical.get("result")
+                    and (current.get("review") or {}).get("approved")):
+                # The author checkpoints the positive verdict before running the
+                # local coverage commands. Only undo these two subsequent fields.
+                historical["candidate/clarify"] = {k:v for k,v in current.items()
+                                                   if k not in {"review","coverage_execution"}}
         guards = state.get("guards") or {}
         if (not guards or digest(guards) != state.get("parent") or not state.get("observations")
                 or get(rejection_key) != completed or completed.get("completion") != key

@@ -122,6 +122,10 @@ class ProposalRecovery:
         identity = digest(inputs)
         key = "proposal-recovery/requests/" + identity
         state = store.get(rid, key, {})
+        if (not state and stage == "coverage_review" and fresh and workspace_access is not None
+                and (context.get("controller_review_basis") or {}).get("intake_plan", {}).get("batched")):
+            return await authority_completion.resume(engine, rid, stage, operation, context, schema, work,
+                                                     workspace_access, None, key, {})
         if not state and plan_review_completion.applies(engine, rid, stage, operation, workspace_access, state, key):
             return await plan_review_completion.resume(engine, rid, operation, context, schema, work,
                                                        workspace_access, key, state)

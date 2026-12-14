@@ -240,6 +240,11 @@ class WorkflowAuthority:
                     raise StateConflict("未知的需求交叉核对协议。")
                 basis = intake_evidence.extend_basis(basis, context["assessment"], previous,
                                                      crosscheck=checks is not None)
+                if "intake_plan" in pending["spec"]["contracts"]:
+                    from . import intake_plan
+                    if not checks or pending["spec"]["contracts"]["intake_plan"] != intake_plan.PROTOCOL:
+                        raise StateConflict("无法核对本版需求的分批审查协议。")
+                    basis = intake_plan.extend(basis, context["assessment"], previous, pending)
         from .review_reading import reading_contract
         context = {**context, "controller_review_basis": basis}
         # A new disclosed reading contract changes only this review request. Old

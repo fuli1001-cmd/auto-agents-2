@@ -549,6 +549,15 @@ class _Selection:
             self.mark(key, "inline", "Stage input contract" if key in KNOWN else "Unclassified mandatory extension", value)
         self.prototype_review_reading()
         self.review_reading()
+        if self.purpose == "clarify" and (context.get("workspace_authoring") or {}).get("contracts", {}).get("intake_plan"):
+            feedback = self.result.payload.get("review_feedback") or {}
+            authority = feedback.get("authority") or {}
+            rows = authority.get("coverage", [])
+            if any(r.get("checks") for r in rows):
+                cited = {f["criterion_id"] for f in authority["findings"]}
+                authority["coverage"] = [r for r in rows if r["status"] != "satisfied" or r["criterion_id"] in cited]
+                authority["all_assessments"] = self.reference(rows, "review_feedback.authority.coverage",
+                    "All earlier behavior assessments. Consult related positive checks alongside each objection.")
         self.evidence_dependencies()
         self.deduplicate_contracts()
         self.result.payload["input_contract"] = {"version": self.result.version, "purpose": self.purpose,
@@ -659,10 +668,30 @@ class _Selection:
         # contract; bodies remain available for grounding, never as new authority.
         view["sources"] = material(basis["sources"], "controller_review_basis.sources",
             "Complete exact source lookup catalogue; read relevant full entries for quotations and preservation")
+        task = self.original.get("authority_completion") or {}
+        section = task.get("section") if basis.get("intake_plan") else None
+        specialist = section and section["scope"] != "integration"
+        if section:
+            # Only the reading view is partitioned. The ticket, answer slots, and
+            # final validator still use the original, complete request.
+            pending = set(task["pending_criterion_ids"])
+            view["intake_plan"] = material(basis["intake_plan"], "controller_review_basis.intake_plan",
+                                           "Original partition and reuse identities")
+            view["all_criteria"] = material(basis["criteria"], "controller_review_basis.criteria",
+                "Full catalogue for dependent clauses and joint review")
+            if not specialist:
+                from .intake_plan import joint_reading
+                payload["authority_completion"] = joint_reading(basis, task, material)
+            view["criteria"] = [c for c in basis["criteria"] if c["id"] in pending]
+            view["response_contract"]["criterion_ids"] = [c["id"] for c in view["criteria"]]
+            payload["controller_review_reading"] = {**reading, "instruction":task["instruction"],
+                "section":section, "identity":"The hashes bind the complete review. Answer only the listed positions."}
         for key in ("criteria", "correction", "revision", "intake_evidence"):
-            if len(json.dumps(basis.get(key), ensure_ascii=False)) > TEXT_INLINE:
-                view[key] = material(basis[key], "controller_review_basis." + key,
-                    "Complete review obligations; read all entries before deciding", required=True)
+            if len(json.dumps(view.get(key), ensure_ascii=False)) > TEXT_INLINE:
+                path = "section_criteria" if section and key == "criteria" else key
+                view[key] = material(view[key], "controller_review_basis." + path,
+                    "Frozen review material; use the complete relevant entries" if section else
+                    "Complete review obligations; read all entries before deciding", required=not specialist or key != "revision")
         payload["controller_review_basis"] = view
         for key, value in list(payload.items()):
             if key in {"controller_review_basis", "controller_review_reading", "context_files", "project"}:
@@ -670,9 +699,12 @@ class _Selection:
                 # and uses its read_on_demand marker for the native read probe.
                 continue
             if len(json.dumps(value, ensure_ascii=False)) > TEXT_INLINE:
+                optional = (section and key in {"review_feedback", "repair_assessment"}
+                            or specialist and key in {"controller_contract_reentry","feedback", "controller_reentry"})
                 payload[key] = material(value, key,
+                    "Relevant prior context" if optional else
                     "Complete selected review input; read before deciding and follow its nested material references",
-                    required=True)
+                    required=not optional)
 
     def deduplicate_contracts(self):
         payload = self.result.payload

@@ -3848,7 +3848,7 @@ class WorkflowEngine:
         return await self._candidate_task(rid, task, base, plan, context)
 
     async def _candidate_intake(self, rid, integration, context, *, operation="clarify"):
-        from . import intake_evidence
+        from . import intake_evidence, intake_plan
         from .candidate_workspace import CandidateRef, CandidateSpec
         from .models import IntakeMetadata
         from .skill_candidates import CONTRACT, require_fresh_candidate_umask
@@ -3880,13 +3880,16 @@ class WorkflowEngine:
         if not pending:
             sequence = self.store.get(rid, "author-sequence/clarify", 0) + 1
             path = f"docs/requirements/{rid}.md"
+            planned = (operation == "clarify" and isinstance(self.agent, ProviderRouter)
+                       and self.config.load().automation.enabled)
             spec = CandidateSpec.for_run(self.store, run=rid, operation=operation, stage="clarify",
                 purpose="clarification_reentry" if operation != "clarify" else "specification",
                 generation=sequence, allowed_paths=[path], generated_paths=[path],
                 sensitive_paths=self.config.load().sensitive_paths,
                 contracts={"authority": digest(self.authority.identity(rid)), "input": digest(context.get("raw_requirements")),
                            "acceptance_schedule": ACCEPTANCE_VERSION, "intake_evidence": intake_evidence.VERSION,
-                           "intake_crosscheck": intake_evidence.CROSSCHECK})
+                           "intake_crosscheck": intake_evidence.CROSSCHECK,
+                           **({"intake_plan": intake_plan.PROTOCOL} if planned else {})})
             if CONTRACT in spec.contracts:
                 require_fresh_candidate_umask()
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/clarify", "aa2: accepted clarification inputs")
@@ -3985,6 +3988,9 @@ class WorkflowEngine:
                     ReviewResult, Path(ref.source), rid, operation, fresh=True, interactive_retry=False,
                     workspace_access=WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal))
             self._require_intake_binding(rid, pending)
+            if review.approved and pending["spec"]["contracts"].get("intake_plan"):
+                from . import intake_progress
+                intake_progress.record(self, rid, review.model_dump())
             pending.update(review=review.model_dump(), phase="sealed" if review.approved else "review_rejected")
             self.store.checkpoint(rid, "candidate/clarify", pending)
             recovery = coverage_rereview.active_for_intake(self.store, rid, pending)

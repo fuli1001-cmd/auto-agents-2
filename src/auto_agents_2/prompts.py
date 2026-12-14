@@ -159,6 +159,16 @@ class PromptCompiler:
         task = ROLES[stage] + visual_instructions(purpose)
         workspace_contract = context.get("workspace_authoring") or {}
         contracts = workspace_contract.get("contracts", {}) if isinstance(workspace_contract, dict) else {}
+        if stage == "clarify" and contracts.get("intake_plan"):
+            task += (" Check every submitted condition and observable outcome before sealing the draft. "
+                     "For alternatives such as double-click, refresh and retry, account for each applicable "
+                     "path and its explicit verification at the correct stage. Trace each open objection to "
+                     "all sibling cases, producers and consumers. Keep existing requirement and schedule keys "
+                     "stable when their meaning is unchanged. Preserve unrelated accepted work and open choices.")
+            if (context.get("repair_assessment") or {}).get("progress", {}).get("mode") in {"sweep", "pause"}:
+                task += (" Repeated late discoveries require a comprehensive pass across the original input and "
+                         "all submitted answers. Look beyond the listed findings for analogous omissions, "
+                         "boundary cases, recovery behavior and cross-module consequences in this revision.")
         if stage == "provider_research" and contracts.get("citation_policy"):
             from .research_dates import SOURCE_RULE
             task += "\n" + SOURCE_RULE
@@ -398,7 +408,12 @@ class PromptCompiler:
                 "Use verdict=null if a complete overall assessment is premature. When only the verdict remains, "
                 "return criteria=[]. A retained blocking finding prevents approval."
             )
-        if context.get("authority_completion"):
+        assignment = context.get("controller_review_reading") or context.get("authority_completion") or {}
+        section = assignment.get("section")
+        if section:
+            task += (" This is one part of a frozen review. The listed criteria and response positions are "
+                     "the entire assignment for this call. " + assignment["instruction"])
+        elif context.get("authority_completion"):
             task += (" The response is a contribution to an existing review. Return only pending coverage and "
                      "mapped findings identified in authority_completion. Include overall obligations, choices, "
                      "and stage-specific fields for the combined review including the retained rows.")

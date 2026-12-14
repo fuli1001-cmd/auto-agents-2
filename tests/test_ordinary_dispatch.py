@@ -1769,7 +1769,9 @@ async def test_historical_allocation_supplements_proposal_and_independent_assess
                "submitted_answers": [], "project": engine.contexts.build(work)}
     new_spec = CandidateSpec.for_run
     def historical_spec(*args, **kwargs):
-        kwargs["contracts"].pop("acceptance_schedule", None)
+        # Exercise the real pre-schedule contract before independently migrating it.
+        for name in ("acceptance_schedule", "intake_evidence", "intake_crosscheck", "intake_plan"):
+            kwargs["contracts"].pop(name, None)
         return new_spec(*args, **kwargs)
     with launch.controller_lock(store.root):
         with monkeypatch.context() as legacy:

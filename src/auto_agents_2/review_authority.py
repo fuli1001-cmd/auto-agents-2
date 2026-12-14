@@ -167,7 +167,28 @@ class CheckedIntakeRevision(IntakeRevisionAssessment):
     coverage: list[CheckedCriterion]
 
 
-def _assessment_type(revision, intake, crosscheck=False):
+class BehaviorCheck(Record):
+    case_id: str
+    kind: Literal["required", "context", "superseded"]
+    targets: list[str] = Field(description="All applicable rN schedule rows. Use aN only to report a gap.")
+    expectation: str = Field(description="Trigger and observable outcome, or the reason this is context or superseded.")
+
+
+class IndexedCriterion(CheckedCriterion):
+    checks: list[BehaviorCheck] = []
+
+
+class IndexedIntake(IntakeAssessment):
+    coverage: list[IndexedCriterion]
+
+
+class IndexedIntakeRevision(IntakeRevisionAssessment):
+    coverage: list[IndexedCriterion]
+
+
+def _assessment_type(revision, intake, crosscheck=False, indexed=False):
+    if indexed:
+        return IndexedIntakeRevision if revision else IndexedIntake
     if crosscheck:
         return CheckedIntakeRevision if revision else CheckedIntake
     if intake:
@@ -176,11 +197,11 @@ def _assessment_type(revision, intake, crosscheck=False):
 
 
 @lru_cache(maxsize=32)
-def review_schema(schema, revision=False, *, intake=False, crosscheck=False):
+def review_schema(schema, revision=False, *, intake=False, crosscheck=False, indexed=False):
     """New invocations require the record; old persisted models remain readable."""
     if issubclass(schema, ReviewResult):
         return create_model("Authority" + schema.__name__, __base__=schema,
-                            authority=(_assessment_type(revision, intake, crosscheck), ...))
+                            authority=(_assessment_type(revision, intake, crosscheck, indexed), ...))
     if ("review" in schema.model_fields and isinstance(schema.model_fields["review"].annotation, type)
             and issubclass(schema.model_fields["review"].annotation, ReviewResult)):
         return create_model("Authority" + schema.__name__, __base__=schema,
@@ -189,7 +210,7 @@ def review_schema(schema, revision=False, *, intake=False, crosscheck=False):
 
 
 def coverage_schema(schema, basis, *, revision):
-    return review_schema(schema, revision, intake="intake_evidence" in basis,
+    return review_schema(schema, revision, intake="intake_evidence" in basis, indexed="intake_plan" in basis,
                          crosscheck=basis.get("intake_evidence", {}).get("crosscheck") == CROSSCHECK)
 
 
@@ -505,12 +526,13 @@ def validate_review(value, basis, *, criterion_id=None):
         authority = raw.get("authority")
         intake = "intake_evidence" in basis
         crosscheck = basis.get("intake_evidence", {}).get("crosscheck") == CROSSCHECK
+        indexed = "intake_plan" in basis
         if criterion_id is not None and basis.get("revision") and isinstance(authority, dict):
             # Dispositions describe the whole revision. The final joined review validates them.
-            assessment = _assessment_type(False, intake, crosscheck).model_validate(
+            assessment = _assessment_type(False, intake, crosscheck, indexed).model_validate(
                 {k: v for k, v in authority.items() if k != "revision_dispositions"})
         else:
-            assessment = _assessment_type(bool(basis.get("revision")), intake, crosscheck).model_validate(authority)
+            assessment = _assessment_type(bool(basis.get("revision")), intake, crosscheck, indexed).model_validate(authority)
     except (ValidationError, TypeError, AttributeError):
         fail("required_authority_fields")
     if assessment.basis_hash != basis["hash"] or assessment.candidate_hash != basis["candidate_hash"]:
@@ -524,6 +546,9 @@ def validate_review(value, basis, *, criterion_id=None):
     coverage = {r.criterion_id: r for r in assessment.coverage}
     if len(coverage) != len(assessment.coverage) or set(coverage) != expected_ids:
         fail("incomplete_or_duplicate_coverage")
+    if indexed:
+        from .intake_plan import validate_inventory
+        validate_inventory(basis, criteria, coverage, fail)
     if crosscheck:
         for cid, row in coverage.items():
             expected = criteria[cid].get("crosscheck", {}).get("rows", [])

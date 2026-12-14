@@ -215,7 +215,15 @@ class ProgressDisplay:
             if data.get("resuming_dispositions"):
                 progress = "恢复待处置意见的核验"
             pending = f"，待处置旧意见 {data['pending_findings']} 条" if data.get("pending_findings") else ""
-            self.message(f"{stage}补审核验 {data['verified']}/{data['total']} 项，{progress}{pending}。"
+            if data.get("section"):
+                label = {"start":"复审准备", "source":"原文行为核对", "module":"分模块审查",
+                         "integration":"联合审查"}[data["section"]]
+                stage = f"需求{label}"
+                if data["section"] == "start":
+                    progress = f"复用 {data['reused_count']} 项已核验证据"
+            else:
+                stage += "补审核验"
+            self.message(f"{stage} {data['verified']}/{data['total']} 项，{progress}{pending}。"
                          + (data["stopped"] or ""))
         elif kind == "provider.changed":
             self.message(f"当前 provider：{data['to']}")
@@ -286,6 +294,11 @@ class ProgressDisplay:
             self.message("已找到上次的成果和检查记录，正在按本阶段的要求重新审查。")
         elif kind == "acceptance.response_correction":
             self.message("上次的回复未能通过核对，正在重新获取需求验收范围。")
+        elif kind == "clarify.coverage_progress":
+            next_mode = {"sweep":"下一版集中排查。", "pause":"修订进度停滞，将暂停。",
+                         "incremental":"", "complete":"本轮覆盖审查已通过。"}[data["mode"]]
+            self.message(f"需求验收义务｜新增 {data['new']}，解决 {data['resolved']}，重复 {data['repeated']}，"
+                         f"重新出现 {data['reopened']}，未核实 {data['unknown']}，待解决 {data['remaining']}。{next_mode}")
         elif kind == "clarify.coverage_rejected":
             self.message("已对照上次的需求修法，正在按新方法修订并复审。"
                          if data.get("new_method") else "需求覆盖审查发现还有条目需要补充或核对，正在修订这份需求草稿。")

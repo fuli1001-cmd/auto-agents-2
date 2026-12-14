@@ -168,10 +168,22 @@ class ResponseFields:
         self.fixed(owner, basis_hash=basis["hash"], candidate_hash=basis["candidate_hash"])
         field = "criteria" if plan else "coverage"
         item_name = "PlanCriterion" if plan else "CriterionAssessment"
-        if not plan and "CheckedCriterion" in self.defs:
+        if not plan and "IndexedCriterion" in self.defs:
+            item_name = "IndexedCriterion"
+        elif not plan and "CheckedCriterion" in self.defs:
             item_name = "CheckedCriterion"
         item = deepcopy(self.defs[item_name])
         remove(item, "criterion_id")
+        if "checks" in item["properties"] and item_name == "IndexedCriterion":
+            remove(item, "checks")
+            check = deepcopy(self.defs["BehaviorCheck"])
+            remove(check, "case_id")
+            self.defs["SourceBehavior"] = check
+            self.guide["source_inventory"] = (
+                "Account for each named source focus in its full line and context. Identify each required "
+                "trigger and observable outcome with all applicable rN targets, including prototype and runtime. "
+                "Use context for nonrequirements and explain supersession with the actual newer source. "
+                "A missing or inadequate allocation must block the line with a finding. Use null for unknowns.")
         if "probes" in item["properties"]:
             remove(item, "probes")
             probe = deepcopy(self.defs["AcceptanceProbe"])
@@ -227,7 +239,7 @@ class ResponseFields:
                 statements = {r["id"]: r["statement"] for r in current}
             finding = deepcopy(self.defs["Finding"])
             put(finding, "proof", proof)
-            if item_name == "CheckedCriterion":
+            if item_name in {"CheckedCriterion", "IndexedCriterion"}:
                 # Do not inline the full finding schema once per acceptance group.
                 self.defs["CheckedFinding"] = finding
                 finding = {"$ref": "#/$defs/CheckedFinding"}
@@ -250,6 +262,18 @@ class ResponseFields:
         available = {ref: key for key, ref in witnesses.items()}
         variants = {}
         for slot, criterion in zip(self.guide["criteria"], current, strict=True):
+            if line := criterion.get("source_line"):
+                variant = {**item, "properties": dict(item["properties"]), "required": list(item["required"])}
+                cases = line["cases"]
+                checks = object_schema({key: {"anyOf": [{"$ref": "#/$defs/SourceBehavior"}, {"type": "null"}]}
+                                        for key in cases})
+                self.tables.add(id(checks))
+                self.crosschecks.add(id(variant))
+                self.then(checks, lambda values, cases=cases: [
+                    {"case_id": cases[key]["id"], **entry} for key, entry in values.items() if entry is not None])
+                put(variant, "checks", checks)
+                owner["properties"][field]["properties"][slot] = {"anyOf": [variant, {"type": "null"}]}
+                continue
             if group := criterion.get("crosscheck"):
                 # Each position belongs to an exact row in this group, including on partial replay.
                 variant = {**item, "properties": dict(item["properties"]), "required": list(item["required"])}
@@ -272,7 +296,14 @@ class ResponseFields:
                 owner["properties"][field]["properties"][slot] = {
                     "anyOf": [{"$ref": "#/$defs/" + variants[options]}, {"type": "null"}]}
         observations = observation_slots(basis)
-        goals = {f"g{i}": c["id"] for i, c in enumerate(basis["criteria"], 1)}
+        references = basis["criteria"]
+        if (basis.get("intake_plan") and not basis["correction"] and not basis["unsupported"]
+                and "dispositions" not in self.schema["properties"]):
+            # No amendment needs preservation IDs. Only submitted/accepted goals
+            # can be referenced here, never the hundreds of local check IDs.
+            from .review_authority import GOAL_KINDS
+            references = [c for c in references if c["kind"] in GOAL_KINDS]
+        goals = {f"g{i}": c["id"] for i, c in enumerate(references, 1)}
         self.guide.update(observations=observations, criterion_references=goals)
         proof_node = self.defs["PlanFindingEvidence"] if plan else proof
         self.selections(proof_node, "observation_refs", observations, multiple=True)
@@ -314,9 +345,12 @@ class ResponseFields:
         retained = [x["coverage"] for x in supplement.get("retained_items", {}).values()]
         retained += supplement.get("retained_coverage", []) + supplement.get("retained_criteria", [])
         probe_counts = {r["id"]: len(r["crosscheck"]["rows"]) for r in rows if r.get("crosscheck")}
+        case_counts = {r["id"]: len(r["source_line"]["cases"]) for r in rows if r.get("source_line")}
         def verdict(row, criteria, assessment, findings):
             concern = row.pop("open_concern")
             row["approved"] = (len(criteria) == len(rows) and not concern.strip()
+                               and (not case_counts or all(len(c.get("checks", [])) == case_counts.get(c["criterion_id"], 0)
+                                                           for c in criteria))
                                and assessment["choices_complete"] and assessment["requirements_preserved"]
                                and (not probe_counts or all(
                                    len(c.get("probes", [])) == probe_counts.get(c["criterion_id"], 0)
@@ -338,12 +372,16 @@ class ResponseFields:
         else:
             for node in nodes:
                 if {"approved", "findings", "authority"} <= node.get("properties", {}).keys():
+                    keep = "open_concern" in node["properties"]
                     remove(node, "findings", "approved")
                     put(node, "open_concern", {"type": "string"})
-                    def finish(row):
+                    def finish(row, keep_concern=keep):
                         a = row["authority"]
                         row["findings"] = a.pop("_finding_bodies")
+                        concern = row["open_concern"]
                         verdict(row, a["coverage"], a, row["findings"])
+                        if keep_concern:
+                            row["open_concern"] = concern
                         return row
                     self.then(node, finish)
 
@@ -539,8 +577,10 @@ class ResponseFields:
             return [self._walk(row, node["items"], restore=restore) for row in value]
         if isinstance(value, dict) and "properties" in node:
             props = node["properties"]
-            if id(node) in self.crosschecks and not restore and value.get("probes") is None:
-                value = {**value, "probes": {}}
+            if id(node) in self.crosschecks and not restore:
+                name = "checks" if "checks" in props else "probes"
+                if value.get(name) is None:
+                    value = {**value, name: {}}
             if node is self.probe and not restore:
                 # Retain incomplete probes and any associated concerns for the group supplement.
                 value = {**dict.fromkeys(props, ""), **value}

@@ -139,7 +139,60 @@ def _check_correction(correction, issue, basis, history):
     return trials
 
 
-def _legacy_trials(store, rid, policy, guards):
+def _archived_methods(engine, rid, owners, guards):
+    """Index the original diagnoses by permit AND verified row, even after topic rollover."""
+    from . import repair_history as history
+
+    store = engine.store
+    result = {}
+    with store.connect() as db:
+        records = store.checkpoint_rows_db(db, rid, prefix="repair/diagnosis/")
+    for key, record in records:
+        if not record or record.get("permit") not in owners or record.get("version") not in {
+                history.METHOD_PROTOCOL, history.INTAKE_METHOD_PROTOCOL}:
+            continue
+        owner = record["permit"]
+        request = "recovery/invocation-inputs/" + digest(["recovery_diagnosis", key])
+        call = "invocation/" + key
+        saved, frozen = store.get(rid, call), store.get(rid, request)
+        if not saved or not frozen:
+            continue  # An unbound legacy reservation still blocks the same path.
+        context = frozen["context"]
+        comparison = {k: context.get(k) for k in ("previous", "current")}
+        review = context.get("failure", {}).get("evidence", {}).get("review")
+        review_key = "authority/reviews/" + digest(review)
+        candidate = record["candidate"]
+        if (not review or digest(candidate) != owner or candidate.get("run") != rid
+                or record.get("intake_review") != digest(review) or digest(context) != record["request"]
+                or key != "repair/diagnosis/" + digest([record["version"], owner, comparison])
+                or saved.get("logical_input") != request or saved.get("candidate_seal") != candidate["seal"]
+                or not saved.get("artifact") or engine.artifacts.json(saved["artifact"]) != saved.get("result")):
+            raise StateConflict("旧版修法与封存的诊断请求或候选不一致。")
+        proof = engine.authority.receipt(rid, review)
+        if (digest(proof) != record["guards"].get(review_key)
+                or record.get("authority_sources") != proof["basis"]["source_identity"]
+                or context.get("comparison_hash") != digest(comparison)):
+            raise StateConflict("旧版修法失去了对应的审查回执。")
+        method = history.MethodAssessment.model_validate(saved["result"])
+        if (method.action != "clarify" or method.prerequisite != "in_scope"
+                or method.comparison_hash != digest(comparison)):
+            continue
+        guards.update({key: record, call: saved, request: frozen})
+        reviewed = history._intake_review_rows(engine, rid, {
+            "review": review, "candidate": candidate, "metadata": proof["owned_candidate"]}, guards)
+        for change in method.comparisons:
+            if not change.change_supported or change.current_id not in reviewed:
+                continue
+            topic, rows = reviewed[change.current_id]
+            for fact in comparison["current"].get(topic, []):
+                if (fact["id"] == change.current_id and fact.get("review") == proof["review_hash"]
+                        and change.target == "criterion/" + fact["clause"]):
+                    for row in rows:
+                        result.setdefault((owner, row, change.strategy), set()).add((change.next_method, change.expected))
+    return result
+
+
+def _legacy_trials(store, rid, policy, guards, *, engine=None):
     """Carry existing reservation owners across the protocol boundary, including non-adjacent attempts."""
     from typing import get_args
 
@@ -147,7 +200,7 @@ def _legacy_trials(store, rid, policy, guards):
 
     with store.connect() as db:
         keys = set(store.checkpoint_keys_db(db, rid, prefix="repair/trial/"))
-    result = {}
+    result, reservations = {}, []
     for slot, target in policy["targets"].items():
         if not target.get("key"):
             continue
@@ -158,18 +211,22 @@ def _legacy_trials(store, rid, policy, guards):
                 continue
             owner = guards[key] = store.get(rid, key)
             if owner:
-                methods = {(entry["method"], entry.get("expected", "")) for name, record in guards.items()
-                           if name.startswith("repair/intake/") and record
-                           for entry in record.get("methods_tried", [])
-                           if entry["permit"] == owner and entry["strategy"] == strategy}
-                if policy.get("crosscheck") == CROSSCHECK:
-                    entries = [dict(strategy=strategy, path=target["evidence"], method=method, expected=expected,
-                                    slot=slot) for method, expected in sorted(methods or {("", "")})]
-                else:
-                    # Keep the input identity of already scheduled v4 supplements.
-                    entries = [dict(strategy=strategy, path=target["evidence"], method=method)
-                               for method in sorted({m for m, _ in methods} or {""})]
-                result.setdefault(slot, []).extend(entries)
+                reservations.append((slot, target, row, strategy, owner))
+    archived = _archived_methods(engine, rid, {r[-1] for r in reservations}, guards) if engine and reservations else {}
+    for slot, target, row, strategy, owner in reservations:
+        methods = archived.get((owner, row, strategy)) or {
+                   (entry["method"], entry.get("expected", "")) for name, record in guards.items()
+                   if name.startswith("repair/intake/") and record
+                   for entry in record.get("methods_tried", [])
+                   if entry["permit"] == owner and entry["strategy"] == strategy}
+        if policy.get("crosscheck") == CROSSCHECK:
+            entries = [dict(strategy=strategy, path=target["evidence"], method=method, expected=expected,
+                            slot=slot) for method, expected in sorted(methods or {("", "")})]
+        else:
+            # Keep the input identity of already scheduled v4 supplements.
+            entries = [dict(strategy=strategy, path=target["evidence"], method=method)
+                       for method in sorted({m for m, _ in methods} or {""})]
+        result.setdefault(slot, []).extend(entries)
     return result
 
 
@@ -234,7 +291,7 @@ async def _complete(engine, rid, pending, basis, gaps, guards, history):
     session = review_completion.Session(engine, rid, key, access, binding, frozen, authority, "clarify", len(gaps))
     state = store.get(rid, key)
     if state is None:
-        state = {**binding, "items": {}, "round": 1, "no_progress": 0, "observations": {}, "errors": {}}
+        state = {**binding, "archive_bound": True, "items": {}, "round": 1, "no_progress": 0, "observations": {}, "errors": {}}
         session.save(None, state)
 
     async def step(before):
@@ -310,7 +367,10 @@ async def prepare(engine, rid, pending, guards, *, unresolved=None):
     policy = basis["intake_evidence"]
     history = guards[LEDGER] = engine.store.get(rid, LEDGER)
     history = history or {}
-    legacy = _legacy_trials(engine.store, rid, policy, guards)
+    # Never change the inputs of an already reserved supplement on upgrade.
+    existing = engine.store.get(rid, state_key(pending)) if pending.get("candidate") else None
+    recover = existing is None or existing.get("archive_bound")
+    legacy = _legacy_trials(engine.store, rid, policy, guards, engine=engine if recover else None)
     items, gaps = {}, {}
     for finding in review["authority"]["findings"]:
         index = finding["finding_index"]
