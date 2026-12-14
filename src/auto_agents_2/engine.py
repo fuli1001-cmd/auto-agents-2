@@ -3848,7 +3848,7 @@ class WorkflowEngine:
         return await self._candidate_task(rid, task, base, plan, context)
 
     async def _candidate_intake(self, rid, integration, context, *, operation="clarify"):
-        from . import intake_evidence, intake_plan
+        from . import intake_contract, intake_evidence
         from .candidate_workspace import CandidateRef, CandidateSpec
         from .models import IntakeMetadata
         from .skill_candidates import CONTRACT, require_fresh_candidate_umask
@@ -3880,16 +3880,15 @@ class WorkflowEngine:
         if not pending:
             sequence = self.store.get(rid, "author-sequence/clarify", 0) + 1
             path = f"docs/requirements/{rid}.md"
-            planned = (operation == "clarify" and isinstance(self.agent, ProviderRouter)
-                       and self.config.load().automation.enabled)
+            product_review = operation == "clarify" and isinstance(self.agent, ProviderRouter)
             spec = CandidateSpec.for_run(self.store, run=rid, operation=operation, stage="clarify",
                 purpose="clarification_reentry" if operation != "clarify" else "specification",
                 generation=sequence, allowed_paths=[path], generated_paths=[path],
                 sensitive_paths=self.config.load().sensitive_paths,
                 contracts={"authority": digest(self.authority.identity(rid)), "input": digest(context.get("raw_requirements")),
-                           "acceptance_schedule": ACCEPTANCE_VERSION, "intake_evidence": intake_evidence.VERSION,
-                           "intake_crosscheck": intake_evidence.CROSSCHECK,
-                           **({"intake_plan": intake_plan.PROTOCOL} if planned else {})})
+                           "acceptance_schedule": ACCEPTANCE_VERSION,
+                           **({"intake_evidence": intake_contract.VERSION} if product_review else
+                              {"intake_evidence": intake_evidence.VERSION, "intake_crosscheck": intake_evidence.CROSSCHECK})})
             if CONTRACT in spec.contracts:
                 require_fresh_candidate_umask()
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/clarify", "aa2: accepted clarification inputs")
@@ -3983,12 +3982,18 @@ class WorkflowEngine:
                     raise StateConflict("Clarification review lost its exact author generation")
                 turn = generation - 1  # Preserve coverage-review/0 for the original generation.
             operation = f"coverage-review/{turn}"
+            request = self._coverage_request(context, result.model_dump(), ref)
+            access = WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal)
+            if (isinstance(self.agent, ProviderRouter) and pending["spec"]["contracts"].get("intake_plan")
+                    and not coverage_rereview.active_for_intake(self.store, rid, pending)):
+                from .intake_transition import prepare
+                operation = prepare(self, rid, pending, request, Path(ref.source), operation, access)
             with coverage_source(self.store, ref, operation):
-                review = await self._invoke("coverage_review", self._coverage_request(context, result.model_dump(), ref),
+                review = await self._invoke("coverage_review", request,
                     ReviewResult, Path(ref.source), rid, operation, fresh=True, interactive_retry=False,
-                    workspace_access=WorkspaceAccess(mode="read_only", purpose="coverage_review", candidate=ref, input_seal=ref.seal))
+                    workspace_access=access)
             self._require_intake_binding(rid, pending)
-            if review.approved and pending["spec"]["contracts"].get("intake_plan"):
+            if review.approved and pending["spec"]["contracts"].get("intake_plan") and not operation.endswith("/product"):
                 from . import intake_progress
                 intake_progress.record(self, rid, review.model_dump())
             pending.update(review=review.model_dump(), phase="sealed" if review.approved else "review_rejected")

@@ -118,6 +118,9 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
                          "statement": "\n".join([requirement["description"], *requirement["acceptance"]])})
     criteria.extend(acceptance_clauses.criteria({**specification, "acceptance_schedule": schedule} if schedule is not None
                                               else specification, "prototype", prototype=True))
+    if source.get("verification_cases"):
+        from .intake_contract import attach_cases
+        attach_cases(criteria, source["verification_cases"])
     if specification.get("visual_brief"):
         criteria.append({"id": "specification:visual_brief", "origin": "accepted_specification",
                          "statement": "Keep DESIGN.md and the prototype consistent with the accepted visual brief: "

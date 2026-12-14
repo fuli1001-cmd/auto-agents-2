@@ -149,6 +149,9 @@ elif case.startswith("authority-completion"):
                 if prior := supplement.get("prior_findings"):
                     result["dispositions"] = [dict(finding_hash=k, criterion_id=blocker, evidence_refs=["candidate"],
                         reason="The retained candidate still violates this criterion.") for k in prior]
+    elif "intake_contract" in context["controller_review_basis"]:
+        assert "intake_plan" not in context["controller_review_basis"]
+        result = body
     elif case in {"authority-completion-lines-negative", "authority-completion-legacy-negative", "authority-completion-slots-negative",
                   "authority-completion-reuse", "authority-completion-reuse-negative"}:
         if case == "authority-completion-legacy-negative":
@@ -445,6 +448,12 @@ elif "workspace_authoring" in context:
                    "rationale":"Fixture coverage classification"}],
         verification=[{"argv":["/bin/true"], "cwd":"."}] if case.endswith("-checks") else [],
         ui_changes=False).model_dump(mode="json")
+    if case == "product-revision" and first_review.exists():
+        assert context["workspace_authoring"]["repair_basis"]
+        result["repair_account"] = dict(trigger="Missing observable outcome",cause_and_evidence="No persistence statement",
+            affected_scope="R1",change="Describe persistence",original_case="Retain README",related_case="Restart",
+            counterexample="Remove README",expected_observation="README is present")
+        doc.write_text("# Disposable local fixture requirement\nThe fixture README remains present after restart.\n")
     if case == "allocation-completion":
         for cid in ("R2", "R3"):
             result["requirements"].append({**result["requirements"][0], "id": cid})
@@ -468,7 +477,7 @@ else:
     assert basis["scope"] == "coverage_review"
     if rereview and "-C" in provider:
         assert provider[provider.index("-s") + 1] == "read-only"
-    reject = (case == "coverage-replan" or mixed_history) and not first_review.exists()
+    reject = (case in {"coverage-replan", "product-revision"} or mixed_history) and not first_review.exists()
     launch_log = first_review.with_name("inert-coverage-launches")
     previous = launch_log.read_text().splitlines() if launch_log.exists() else []
     if rereview:
@@ -476,12 +485,19 @@ else:
             print("retry" if "validation_feedback" in context else "original", file=stream)
     negative = rereview and len(previous) == 2 and case in {"coverage-rereview-negative", "coverage-rereview-dispute"}
     result = authority_review(context, approved=not (reject or negative)).model_dump(mode="json")
-    if rereview and (len(previous) < 2 or case.endswith("-invalid")):
+    if case == "product-revision":
+        assert "intake_contract" in basis and "intake_plan" not in basis
+        if reject:
+            first_review.touch()
+        else:
+            result["authority"]["resolutions"] = [dict(concerns=["h1"],action="covered",source="candidate",
+                quote="The fixture README remains present after restart.",targets=[],reason="Persistence is explicit.")]
+    elif rereview and (len(previous) < 2 or case.endswith("-invalid")):
         if len(previous) == 1:
             result["authority"]["coverage"].append(result["authority"]["coverage"][0])
         else:
             result["authority"]["coverage"].pop()
-    if reject or negative and case.endswith("-dispute"):
+    if (reject and case != "product-revision") or negative and case.endswith("-dispute"):
         # This is the native-shaped authority finding that requests the normal
         # controller replan rather than a different generic negative verdict.
         method = basis["sources"]["candidate"]
@@ -702,7 +718,7 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setattr(native, "_linux_login", lambda: (os.getuid(), home))
     monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
     substitute = engine.project.parent / "inert-bwrap"
-    workflow = case in {"metadata-multifield", "allocation-completion", "workflow", "design-replan", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
+    workflow = case in {"metadata-multifield", "allocation-completion", "workflow", "design-replan", "product-revision", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
         ("coverage-rereview-", "design-format", "plan-response-", "research-lineage", "research-rereview-", "authority-completion"))
     script = (
         f"#!{sys.executable}\n"

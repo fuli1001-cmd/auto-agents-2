@@ -66,7 +66,10 @@ def require_repair_account(metadata, basis_hash):
 
 def author_context(spec, context):
     """Exact controller workspace contract supplied with a writer request."""
+    from . import intake_contract
     from .intake_evidence import CROSSCHECK
+    if spec.stage == "clarify" and spec.contracts.get("intake_evidence") == intake_contract.VERSION:
+        context = {**context, "schedule_instructions": intake_contract.AUTHOR}
     if spec.stage == "clarify" and spec.contracts.get("intake_crosscheck") == CROSSCHECK:
         context = {**context, "schedule_instructions": (
             "For a complete proposal return the ENTIRE acceptance_schedule in metadata, including unchanged "
@@ -653,7 +656,7 @@ def protection_context(ref, context, seal, precheck, *, recording_binding=None):
     return request
 
 
-def author_instructions(stage, purpose=None, *, controlled_fields=False):
+def author_instructions(stage, purpose=None, *, controlled_fields=False, product_contract=False):
     roles = {
         "clarify": "Write the complete requirement document at the exact controller path. Preserve stable requirement IDs, "
                    "unaffected acceptance criteria and submitted answers; report coverage and genuine product questions in metadata.",
@@ -680,9 +683,14 @@ def author_instructions(stage, purpose=None, *, controlled_fields=False):
     if stage not in roles:
         raise StateConflict("Unknown direct author stage")
     from .acceptance_clauses import REPAIR_INSTRUCTIONS, REPAIR_SEMANTICS, timing_instructions
-    roles[stage] += "\n" + (REPAIR_SEMANTICS if controlled_fields else REPAIR_INSTRUCTIONS)
+    if stage == "clarify" and product_contract:
+        from .intake_contract import AUTHOR
+        roles[stage] += "\n" + AUTHOR
+    else:
+        roles[stage] += "\n" + (REPAIR_SEMANTICS if controlled_fields else REPAIR_INSTRUCTIONS)
     if stage == "clarify":
-        roles[stage] += "\n" + timing_instructions(controlled_fields)
+        if not product_contract:
+            roles[stage] += "\n" + timing_instructions(controlled_fields)
         from .prompts import ROLES
         from .visual_design import visual_instructions
 

@@ -834,7 +834,11 @@ class ProviderRouter:
                 family = "visual-comparison-v1"
             elif access:
                 from .authoring import author_instructions
-                prompt = author_instructions(stage, access.purpose, controlled_fields=fields is not None) + "\n<context>\n" + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>"
+                from .intake_contract import VERSION as PRODUCT_CONTRACT
+                contracts = semantic_context.get("workspace_authoring", {}).get("contracts", {})
+                prompt = author_instructions(stage, access.purpose, controlled_fields=fields is not None,
+                    product_contract=contracts.get("intake_evidence") == PRODUCT_CONTRACT)
+                prompt += "\n<context>\n" + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>"
                 family = "workspace-files-v1"
             else:
                 prompt, family = self.compiler.compile(stage, prompt_context, eff["model"], eff["prompt_profile"])

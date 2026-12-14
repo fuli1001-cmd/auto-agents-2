@@ -159,6 +159,13 @@ class PromptCompiler:
         task = ROLES[stage] + visual_instructions(purpose)
         workspace_contract = context.get("workspace_authoring") or {}
         contracts = workspace_contract.get("contracts", {}) if isinstance(workspace_contract, dict) else {}
+        from . import intake_contract
+        product_author = stage == "clarify" and contracts.get("intake_evidence") == intake_contract.VERSION
+        product_review = stage == "coverage_review" and "intake_contract" in context.get("controller_review_basis", {})
+        if product_author:
+            task += " " + intake_contract.AUTHOR
+        if product_review:
+            task = intake_contract.REVIEW
         if stage == "clarify" and contracts.get("intake_plan"):
             task += (" Check every submitted condition and observable outcome before sealing the draft. "
                      "For alternatives such as double-click, refresh and retry, account for each applicable "
@@ -206,7 +213,7 @@ class PromptCompiler:
             task += "\n" + HANDOFF_RULE
         scoped_author = isinstance(workspace_contract, dict) and (
             workspace_contract.get("repair_basis") or "acceptance_schedule" in workspace_contract.get("contracts", {}))
-        if (scoped_author or "repair_assessment" in context or "controller_acceptance_schedule" in context or any(
+        if not product_review and not product_author and (scoped_author or "repair_assessment" in context or "controller_acceptance_schedule" in context or any(
                 isinstance(value, dict) and "acceptance_schedule" in value for value in
                 (context.get("controller_authority_scope"), context.get("specification"), context.get("assessment")))):
             from .acceptance_clauses import REPAIR_INSTRUCTIONS, REPAIR_SEMANTICS, timing_instructions

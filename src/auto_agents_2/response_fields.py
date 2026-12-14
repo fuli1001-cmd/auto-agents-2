@@ -90,6 +90,7 @@ class ResponseFields:
         self.crosschecks = set()
         self.probe = None
         self.source_behavior = None
+        self.contract_owner = None
         self.intake_proof = None
         self.guide = {}
         self.defs = self.schema.get("$defs", {})
@@ -181,6 +182,49 @@ class ResponseFields:
             "and instruction. Earlier errors in history are for comparison. Preserve "
             "unrelated objections for their own line or joint review in open_concern. Never invent a link.")
 
+    def _intake_contract(self, basis, owner):
+        self.contract_owner = owner
+        contract = basis["intake_contract"]
+        self.guide["product_scope"] = (
+            "One assessment per position. Check the full input and all submitted answers, the actual document "
+            "and each requirement's scheduled outcomes. Never use later_stage here. Report all concrete product "
+            "gaps together. Test cases for a stated outcome belong to the scheduled gate.")
+        if contract["concerns"]:
+            self.guide["prior_concern_rules"] = (
+                "For approval include every hN exactly once in resolutions. Group only concerns supported by "
+                "the same evidence. covered requires an exact candidate quote. superseded requires the exact "
+                "answer:<id> and quote. For verification-only examples use source and quote empty, specify "
+                "existing rN targets matching each [requirement, acceptance index, due, owner, evidence] anchor. Never postpone "
+                "a product gap. A rejection may use [] and must give specific actionable blocking findings.")
+        if "revision_dispositions" not in owner["properties"]:
+            return
+        rev = basis["revision"]
+        item = self.defs["RevisionDisposition"]
+        for attr, prefix, keys in (("old_ids","o",rev["changed"]), ("new_ids","n",rev["added"])):
+            self.selections(item, attr, {prefix + str(i): k for i,k in enumerate(keys,1)}, multiple=True)
+        groups = contract["pairs"]
+        self.guide["mapping_rule"] = (
+            "Use oN and nN in revision_dispositions, including for withdrawals and changed meaning. "
+            "An nN pointing to rN names that exact current schedule entry. Only approval needs full mappings.")
+        if not groups:
+            return
+        self.guide["mapping_rule"] += (
+            " In preserved_groups explicitly select a requirement only if ALL listed old/new pairs for that "
+            "group preserve meaning and evidence under owner_reentry. Explain the comparison. For any exception "
+            "use individual dispositions for the entire group. Never repeat automatically paired IDs.")
+        put(owner,"preserved_groups",{"type":"array","items":object_schema({
+            "requirement":{"type":"string","enum":list(groups)}, "reason":{"type":"string","minLength":1}})})
+        def expand(row):
+            selected = row.pop("preserved_groups")
+            for choice in selected:
+                for old, new in groups[choice["requirement"]]:
+                    row["revision_dispositions"].append({
+                        "operation":"replace","old_ids":[old],"new_ids":[new],
+                        "authority":[{"source":"owner_reentry","quote":rev["sources"]["owner_reentry"]["text"]}],
+                        "reason":choice["reason"]})
+            return row
+        self.then(owner,expand)
+
     def _review(self):
         ctx = self.context
         basis = ctx.get("controller_review_basis")
@@ -200,6 +244,8 @@ class ResponseFields:
         deferred = [r for r in rows if r.get("clause") and r.get("later")]
         current = [r for r in rows if not (r.get("clause") and r.get("later"))]
         self.fixed(owner, basis_hash=basis["hash"], candidate_hash=basis["candidate_hash"])
+        if "intake_contract" in basis:
+            self._intake_contract(basis, owner)
         field = "criteria" if plan else "coverage"
         item_name = "PlanCriterion" if plan else "CriterionAssessment"
         if not plan and "IndexedCriterion" in self.defs:
@@ -250,7 +296,8 @@ class ResponseFields:
             select_lines = self.version >= 2 and basis["scope"] == "coverage_review"
             if select_lines:
                 feedback = supplement.get("revision_feedback") or {}
-                if "previous_dispositions" in feedback and "revision_dispositions" in owner["properties"]:
+                if ("intake_contract" not in basis and "previous_dispositions" in feedback
+                        and "revision_dispositions" in owner["properties"]):
                     original = owner["properties"]["revision_dispositions"]
                     put(owner, "revision_dispositions", {"anyOf": [
                         original, {"type": "string", "enum": ["retain_previous_dispositions"]}],
@@ -620,6 +667,10 @@ class ResponseFields:
             return [self._walk(row, node["items"], restore=restore) for row in value]
         if isinstance(value, dict) and "properties" in node:
             props = node["properties"]
+            if not restore and node is self.contract_owner:
+                # Keep partial findings for correction. Empty selections cannot
+                # satisfy the approval-time completeness checks.
+                value = {**{k: [] for k in ("preserved_groups", "resolutions") if k in props}, **value}
             if id(node) in self.crosschecks and not restore:
                 name = "checks" if "checks" in props else "probes"
                 if value.get(name) is None:

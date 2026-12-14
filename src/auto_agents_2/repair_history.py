@@ -351,7 +351,7 @@ def _changed_obligations(engine, rid, pending, guards):
         return {}
     with engine.store.connect() as db:
         parents = [(key, draft) for key, draft in engine.store.checkpoint_rows_db(
-            db, rid, prefix="candidate/clarify-history/") if draft.get("candidate") == pending["parent"]
+            db, rid, prefix="candidate/clarify-history/") if isinstance(draft, dict) and draft.get("candidate") == pending["parent"]
             and key.endswith("/" + digest(draft))]
     if len(parents) != 1:
         return {}
@@ -438,7 +438,7 @@ def intake_trial_updates(engine, rid, pending, result, observed, prior, guards, 
                 candidates = store.checkpoint_rows_db(db, rid, prefix="candidate/clarify-history/")
                 archived[owner] = {}
                 for key, draft in candidates:
-                    if digest(draft.get("candidate")) == owner and key.endswith("/" + digest(draft)):
+                    if isinstance(draft, dict) and digest(draft.get("candidate")) == owner and key.endswith("/" + digest(draft)):
                         guards[key] = draft
                         archived[owner].update(_intake_review_rows(engine, rid, draft, guards))
         previous = [items for old_topic, items in archived[owner].values() if old_topic == topic]
@@ -913,14 +913,15 @@ def intake_question_key(pending, review):
 
 
 async def resume_intake_feedback(engine, rid, context):
-    from . import intake_evidence, intake_repair
+    from . import intake_contract, intake_evidence, intake_repair
 
     pending = engine.store.get(rid, "candidate/clarify") or {}
     review = pending.get("review")
     if pending.get("phase") != "review_rejected" or not review or review == context.get("review_feedback"):
         return
     questions = engine.store.decision_questions(rid, [intake_question_key(pending, review)])
-    if (questions or pending.get("spec", {}).get("contracts", {}).get("intake_evidence") == intake_evidence.VERSION
+    if (questions or pending.get("spec", {}).get("contracts", {}).get("intake_evidence") in
+            (intake_evidence.VERSION, intake_contract.VERSION)
             or engine.store.get(rid, intake_repair.state_key(pending))):
         context["review_feedback"] = review
         await intake_feedback(engine, rid, pending, review, context, questions=questions)
@@ -932,6 +933,10 @@ async def intake_feedback(engine, rid, pending, review, context, *, questions=()
     from .recovery import FailureRecord, RecoveryDecision
 
     store = engine.store
+    receipt = store.get(rid, "authority/reviews/" + digest(review))
+    if receipt and receipt.get("basis", {}).get("intake_contract"):
+        from .intake_contract import feedback
+        return feedback(engine, rid, pending, review, context, engine.authority.receipt(rid, review))
     if pending.get("spec", {}).get("contracts", {}).get("acceptance_schedule") != VERSION:
         store.checkpoint(rid, "clarify_context", context)
         return

@@ -197,7 +197,26 @@ class IndexedIntakeRevision(IntakeRevisionAssessment):
     coverage: list[IndexedCriterion]
 
 
-def _assessment_type(revision, intake, crosscheck=False, indexed=False):
+class ConcernResolution(Record):
+    concerns: list[str] = Field(min_length=1, description="Exact hN keys sharing this disposition and evidence.")
+    action: Literal["covered", "superseded", "verification"]
+    source: str = Field(description="candidate for covered, answer:<id> for superseded, empty for verification.")
+    quote: str = Field(description="Exact supporting text from source, empty for verification.")
+    targets: list[str] = Field(description="Existing rN acceptance rows for verification, otherwise empty.")
+    reason: str = Field(min_length=1)
+
+
+class ReconciledIntake(AuthorityAssessment):
+    resolutions: list[ConcernResolution]
+
+
+class ReconciledRevision(RevisionAuthorityAssessment):
+    resolutions: list[ConcernResolution]
+
+
+def _assessment_type(revision, intake, crosscheck=False, indexed=False, reconcile=False):
+    if reconcile:
+        return ReconciledRevision if revision else ReconciledIntake
     if indexed:
         return IndexedIntakeRevision if revision else IndexedIntake
     if crosscheck:
@@ -208,11 +227,11 @@ def _assessment_type(revision, intake, crosscheck=False, indexed=False):
 
 
 @lru_cache(maxsize=32)
-def review_schema(schema, revision=False, *, intake=False, crosscheck=False, indexed=False):
+def review_schema(schema, revision=False, *, intake=False, crosscheck=False, indexed=False, reconcile=False):
     """New invocations require the record; old persisted models remain readable."""
     if issubclass(schema, ReviewResult):
         return create_model("Authority" + schema.__name__, __base__=schema,
-                            authority=(_assessment_type(revision, intake, crosscheck, indexed), ...))
+                            authority=(_assessment_type(revision, intake, crosscheck, indexed, reconcile), ...))
     if ("review" in schema.model_fields and isinstance(schema.model_fields["review"].annotation, type)
             and issubclass(schema.model_fields["review"].annotation, ReviewResult)):
         return create_model("Authority" + schema.__name__, __base__=schema,
@@ -222,6 +241,7 @@ def review_schema(schema, revision=False, *, intake=False, crosscheck=False, ind
 
 def coverage_schema(schema, basis, *, revision):
     return review_schema(schema, revision, intake="intake_evidence" in basis, indexed="intake_plan" in basis,
+                         reconcile=bool(basis.get("intake_contract", {}).get("concerns")),
                          crosscheck=basis.get("intake_evidence", {}).get("crosscheck") == CROSSCHECK)
 
 
@@ -330,7 +350,7 @@ def response_contract(criteria, sources, observations, unsupported):
 
 def make_basis(kind, context, *, original, specification, accepted_design=None,
                accepted_plan=None, design_adoptions=None, source_hash="", source_identity=None,
-               correction=None, submitted_answers=(), revision=None, document_reader=None):
+               correction=None, submitted_answers=(), revision=None, document_reader=None, verification_cases=None):
     """All arguments labelled accepted come from controller state, not proposals."""
     if kind not in KINDS:
         raise ValueError("Unregistered authority consumer: " + str(kind))
@@ -383,6 +403,9 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
     from .acceptance_clauses import criteria as clause_criteria
     criteria.extend(clause_criteria({"acceptance_schedule": context.get("controller_acceptance_schedule",
                                        (specification or {}).get("acceptance_schedule", []))}, kind))
+    if verification_cases:
+        from .intake_contract import attach_cases
+        attach_cases(criteria, verification_cases)
     candidate = candidate_data(kind, context)
     sources["candidate"] = {"kind": "proposal", "owner": owner, "text": text(candidate)}
     if correction and correction.get("owner") == owner:
@@ -538,12 +561,13 @@ def validate_review(value, basis, *, criterion_id=None):
         intake = "intake_evidence" in basis
         crosscheck = basis.get("intake_evidence", {}).get("crosscheck") == CROSSCHECK
         indexed = "intake_plan" in basis
+        reconcile = bool(basis.get("intake_contract", {}).get("concerns"))
         if criterion_id is not None and basis.get("revision") and isinstance(authority, dict):
             # Dispositions describe the whole revision. The final joined review validates them.
-            assessment = _assessment_type(False, intake, crosscheck, indexed).model_validate(
+            assessment = _assessment_type(False, intake, crosscheck, indexed, reconcile).model_validate(
                 {k: v for k, v in authority.items() if k != "revision_dispositions"})
         else:
-            assessment = _assessment_type(bool(basis.get("revision")), intake, crosscheck, indexed).model_validate(authority)
+            assessment = _assessment_type(bool(basis.get("revision")), intake, crosscheck, indexed, reconcile).model_validate(authority)
     except (ValidationError, TypeError, AttributeError):
         fail("required_authority_fields")
     if assessment.basis_hash != basis["hash"] or assessment.candidate_hash != basis["candidate_hash"]:
@@ -557,6 +581,9 @@ def validate_review(value, basis, *, criterion_id=None):
     coverage = {r.criterion_id: r for r in assessment.coverage}
     if len(coverage) != len(assessment.coverage) or set(coverage) != expected_ids:
         fail("incomplete_or_duplicate_coverage")
+    if "intake_contract" in basis and any(
+            r.status == "later_stage" or not r.reason.strip() for r in coverage.values()):
+        fail("invalid_product_decision")
     replacements = {}
     if indexed:
         from .intake_plan import validate_inventory
@@ -694,6 +721,9 @@ def validate_review(value, basis, *, criterion_id=None):
                 fail("invalid_amendment_source_or_preservation")
     from .contract_reentry import validate_revision
     validate_revision(assessment, basis, review.approved, fail)
+    if "intake_contract" in basis:
+        from .intake_contract import validate
+        validate(basis, assessment, review.approved, fail)
     return assessment
 
 

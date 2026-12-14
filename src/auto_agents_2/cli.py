@@ -463,12 +463,22 @@ def status(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
         delivery = ({name: current["data"][name] for name in ("delivery_phase", "delivery_commit")
                      if name in current["data"]} if current else {})
         reviews = []
+        intake_status = {}
         if current:
             with store.connect() as db:
                 reviews = [value for _, value in store.checkpoint_rows_db(
                     db, current["id"], prefix="review-completion/status/")]
+            from .intake_contract import VERSION as PRODUCT_INTAKE
+            from .util import digest
+            intake = store.get(current["id"], "clarify_context") or {}
+            repair = intake.get("repair_assessment") or {}
+            feedback = intake.get("review_feedback") or {}
+            if (not store.get(current["id"], "clarify") and repair.get("version") == PRODUCT_INTAKE
+                    and repair.get("review") == digest(feedback)):
+                intake_status["requirements_review"] = {"revision": repair["attempt"], "summary": feedback["summary"],
+                                                        "findings": feedback["findings"]}
         console.print_json(data={"review_completion": reviews, "run": current, "questions": store.pending(current["id"]) if current else [],
-                                **prototype,
+                                **prototype, **intake_status,
                                 "automation_policy": {"enabled": cfg.automation.enabled,
                                     "continuation": "rules_then_decision", "count_limits_enforced": False,
                                     "scope": "generation_and_prepublication_verification",

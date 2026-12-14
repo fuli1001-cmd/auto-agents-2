@@ -130,6 +130,10 @@ def source_context(store, artifacts, rid, specification=None):
     answers = store.submitted_answers(rid)
     if answers:
         source["submitted_answers"] = answers
+    from .intake_contract import verification_cases
+    cases = verification_cases(lambda key: store.get(rid, key), "prototype")
+    if cases:
+        source["verification_cases"] = cases
     from .prototype_downloads import download_capture_profile
     return {"controller_prototype_contract": prototype_contract(), "prototype_requirement_source": source,
             "controller_prototype_download_capture": download_capture_profile()}

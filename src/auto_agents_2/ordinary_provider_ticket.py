@@ -564,6 +564,14 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
                 else operation != expected_operation or context.get("review_kind") != review_kind)):
         raise PolicyViolation("Ordinary phase review lost its current candidate and independent review inputs")
     _review_basis(router, stage, run, operation, workspace, context, schema, wire, review_kind)
+    if source_stage == "clarify" and context["controller_review_basis"].get("intake_contract"):
+        from .intake_evidence import previous_receipt
+        authority = WorkflowAuthority(SimpleNamespace(store=router.store, config=router.config,
+                                      artifacts=ArtifactStore(router.store.root, store=router.store)))
+        previous_receipt(authority, run, pending, rows)
+        if operation.endswith("/product"):
+            from .intake_transition import current
+            current(router.store, run, pending, operation, get=get, rows=rows)
     if source_stage == "provider_research":
         from . import research_gate
 

@@ -438,6 +438,7 @@ class _Selection:
 
     def prepare(self):
         context = self.original
+        product = (context.get("controller_review_basis") or {}).get("intake_contract")
         allowed = CONTRACTS[self.purpose] | (set() if self.purpose in {"material_probe", "provider_probe"} else SHARED)
         if self.purpose == "provider_research":
             report = context.get("workspace_authoring", {}).get("contracts", {}).get("research_report")
@@ -451,7 +452,12 @@ class _Selection:
             if key in KNOWN and key not in allowed:
                 self.mark(key, "not_selected", "Not consumed by this invocation purpose", value)
                 continue
-            if key == "project" and isinstance(value, dict):
+            if product and context.get("controller_review_reading") and key in {
+                    "raw_requirements", "feedback", "review_feedback", "repair_assessment",
+                    "controller_contract_reentry", "controller_reentry", "assessment"}:
+                # Product reading below selects one complete view for each artifact.
+                self.result.payload[key] = copy.deepcopy(value)
+            elif key == "project" and isinstance(value, dict):
                 paths = set()
                 def locations(v):
                     if isinstance(v, dict):
@@ -662,6 +668,10 @@ class _Selection:
             return pointer
 
         payload = self.result.payload
+        if "intake_contract" in basis:
+            from .intake_contract import reading as product_reading
+            product_reading(payload, basis, material)
+            return
         view = copy.deepcopy(basis)
         # The full source catalogue mostly repeats submitted/adopted/candidate
         # text and individual plan clauses. Keep exact lookup keys in the response

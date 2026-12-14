@@ -50,6 +50,8 @@ def _validate_item(basis, cid, item, artifacts):
            "authority": {"basis_hash": basis["hash"], "candidate_hash": basis["candidate_hash"],
                          "coverage": [item["coverage"]], "findings": item["proofs"], "choices_complete": True,
                          "requirements_preserved": True, "explanation": "Criterion validation"}}
+    if basis.get("intake_contract", {}).get("concerns"):
+        raw["authority"]["resolutions"] = []  # Reconciled once on the combined verdict.
     checked = validate_review(raw, basis, criterion_id=cid)
     if artifacts is not None and basis.get("citation_documents"):
         from .research_dates import validate_citations

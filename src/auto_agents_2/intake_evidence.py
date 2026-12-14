@@ -4,6 +4,7 @@ import re
 from pydantic import Field
 
 from .contract_reentry import catalogue
+from .errors import PolicyViolation
 from .faults import StateConflict
 from .models import Record
 from .util import digest
@@ -68,7 +69,9 @@ def parent_record(store, run, pending, guards):
         return None
     with store.connect() as db:
         matches = [(key, draft) for key, draft in store.checkpoint_rows_db(
-            db, run, prefix="candidate/clarify-history/") if draft.get("candidate") == parent]
+            db, run, prefix="candidate/clarify-history/") if isinstance(draft, dict) and draft.get("candidate") == parent]
+    if not matches:
+        raise PolicyViolation("Ordinary provider request lost its archived clarification parent")
     if len(matches) != 1 or not matches[0][0].endswith("/" + digest(matches[0][1])):
         raise StateConflict("无法核对上版需求候选的唯一封存记录。")
     key, draft = matches[0]

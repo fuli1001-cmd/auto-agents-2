@@ -8,7 +8,8 @@ REVIEW_INLINE = 64000
 
 
 def reading_contract(basis):
-    if len(json.dumps(basis, ensure_ascii=False)) <= REVIEW_INLINE:
+    contract = basis.get("intake_contract")
+    if not (contract and (basis.get("revision") or contract["concerns"])) and len(json.dumps(basis, ensure_ascii=False)) <= REVIEW_INLINE:
         return None
     return {
         "version": REVIEW_READING_VERSION,

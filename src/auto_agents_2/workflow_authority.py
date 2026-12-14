@@ -126,8 +126,11 @@ class WorkflowAuthority:
     def author_scope(self, rid, stage):
         correction = self.store.get(rid, "authority/correction")
         from .clause_migration import schedule
+        from .intake_contract import verification_cases
+        cases = verification_cases(lambda key: self.store.get(rid, key), stage)
         clauses = schedule(self.store, rid, self.store.get(rid, "clarify") or {}, stage)
         return {"version": 1, "owner": stage,
+            **({"verification_cases": cases} if cases else {}),
             **({"acceptance_schedule": clauses} if clauses is not None else {}),
             "meaning": "Produce only this stage's owned proposal. Usage notes, research, suggested methods and review "
                        "instructions are not user statements, mandatory acceptance or permission. Technical selections "
@@ -219,7 +222,9 @@ class WorkflowAuthority:
                         context[research_gate.KEY] = policy
                 if revision_context := pending["request"].get("research_revision"):
                     context["research_revision"] = revision_context
-        basis = make_basis(kind, context, original=original, specification=specification,
+        from .intake_contract import verification_cases
+        cases = verification_cases(lambda key: self.store.get(rid, key), kind, context.get("task"))
+        basis = make_basis(kind, context, original=original, specification=specification, verification_cases=cases,
             accepted_design=design if kind != "design" else None,
             accepted_plan=self.store.get(rid, "plan"), design_adoptions=choices,
             source_hash=tree_hash(work), source_identity=self.identity(rid),
@@ -227,20 +232,28 @@ class WorkflowAuthority:
             correction=self.store.get(rid, "authority/correction"), revision=revision,
             document_reader=self.document_text)
         if kind == "coverage_review":
-            from . import intake_evidence
+            from . import intake_contract, intake_evidence
             pending = self.store.get(rid, "candidate/clarify") or {}
             version = pending.get("spec", {}).get("contracts", {}).get("intake_evidence")
             if version and context.get("candidate_seal"):
-                if (version != intake_evidence.VERSION or pending["metadata"] != context["assessment"]
+                if (version not in (intake_evidence.VERSION, intake_contract.VERSION)
+                        or pending["metadata"] != context["assessment"]
                         or pending["candidate"]["seal"] != context["candidate_seal"]):
                     raise StateConflict("需求复审与本轮候选或证据协议不符。")
                 previous = intake_evidence.previous_receipt(self, rid, pending, {})
                 checks = pending["spec"]["contracts"].get("intake_crosscheck")
                 if checks not in (None, intake_evidence.CROSSCHECK):
                     raise StateConflict("未知的需求交叉核对协议。")
-                basis = intake_evidence.extend_basis(basis, context["assessment"], previous,
-                                                     crosscheck=checks is not None)
-                if "intake_plan" in pending["spec"]["contracts"]:
+                transition = None
+                if operation.endswith("/product") and version == intake_evidence.VERSION:
+                    from .intake_transition import current
+                    transition = current(self.store, rid, pending, operation)
+                if version == intake_contract.VERSION or transition:
+                    basis = intake_contract.extend(basis, context["assessment"], previous, pending, transition)
+                else:
+                    basis = intake_evidence.extend_basis(basis, context["assessment"], previous,
+                                                         crosscheck=checks is not None)
+                if "intake_plan" in pending["spec"]["contracts"] and not transition:
                     from . import intake_plan
                     if not checks or pending["spec"]["contracts"]["intake_plan"] not in intake_plan.SUPPORTED:
                         raise StateConflict("无法核对本版需求的分批审查协议。")
@@ -253,7 +266,7 @@ class WorkflowAuthority:
         reading = reading_contract(basis)
         if reading:
             context["controller_review_reading"] = reading
-        if "intake_evidence" in basis:
+        if "intake_evidence" in basis or "intake_contract" in basis:
             return context, coverage_schema(schema, basis, revision=revision is not None)
         return context, review_schema(schema, revision is not None)
 

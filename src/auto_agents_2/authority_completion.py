@@ -542,6 +542,11 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                     errors[cid] = {**errors.get(cid, {}), "code": "invalid_source_selection",
                                    "invalid_selections": invalid, "criterion_statement": criterion["statement"]}
                 if (initial.authority.basis_hash, initial.authority.candidate_hash) == (basis["hash"], basis["candidate_hash"]):
+                    if ("intake_contract" in basis and not initial.approved
+                            and not any(f.severity != "minor" for f in initial.findings)):
+                        # A missing mapping or bad row cannot clear a separate negative verdict.
+                        problem = {"concern": initial.summary, "reason": initial.authority.explanation}
+                        disputed[digest(problem)] = problem
                     for index, finding in enumerate(initial.findings):
                         proofs = [p for p in initial.authority.findings if p.finding_index == index]
                         if finding.severity == "minor" or (len(proofs) == 1 and proofs[0].criterion_id in items):
@@ -700,6 +705,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
             updated["revision_feedback"] = _revision_feedback(_body(part.response).authority, basis)
         if result is not None:
             updated["result"] = engine.artifacts.put(result.model_dump(), stage)
+        elif "intake_contract" in basis:
+            updated["stopped"] = "需求决策补审仍缺少有效判断或异议处置，已保留原始答复，停止自动补审。"
         elif state.get("full_review") and not items and not mapping_items:
             updated["stopped"] = "完整重审未取得可核验的条目，已保留原审查及本轮记录。"
         elif review_completion.stalled(updated):
