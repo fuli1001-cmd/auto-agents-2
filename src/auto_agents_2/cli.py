@@ -476,7 +476,8 @@ def status(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
             if (not store.get(current["id"], "clarify") and repair.get("version") == PRODUCT_INTAKE
                     and repair.get("review") == digest(feedback)):
                 intake_status["requirements_review"] = {"revision": repair["attempt"], "summary": feedback["summary"],
-                                                        "findings": feedback["findings"]}
+                                                        "findings": feedback["findings"],
+                                                        **({"progress": repair["progress"]} if "progress" in repair else {})}
         console.print_json(data={"review_completion": reviews, "run": current, "questions": store.pending(current["id"]) if current else [],
                                 **prototype, **intake_status,
                                 "automation_policy": {"enabled": cfg.automation.enabled,

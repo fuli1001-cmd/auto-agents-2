@@ -917,7 +917,21 @@ async def resume_intake_feedback(engine, rid, context):
 
     pending = engine.store.get(rid, "candidate/clarify") or {}
     review = pending.get("review")
-    if pending.get("phase") != "review_rejected" or not review or review == context.get("review_feedback"):
+    if pending.get("phase") != "review_rejected" or not review:
+        return
+    if review == context.get("review_feedback"):
+        from . import intake_revision
+        prior = context.get("repair_assessment") or {}
+        if prior.get("version") == intake_contract.VERSION and prior.get("review") == digest(review):
+            saved = engine.store.get(rid, "clarify_context") or {}
+            if saved.get("repair_assessment") != prior or saved.get("review_feedback") != review:
+                raise StateConflict("需求修订交接与已保存的审查不一致。")
+            proof = engine.authority.receipt(rid, review)
+            if "progress" not in prior:
+                intake_contract.feedback(engine, rid, pending, review, context, proof, previous_context=saved)
+            elif intake_revision.evaluate(engine, rid, proof, {})[0] != prior["progress"]:
+                raise StateConflict("需求进度与历次独立审查不一致。")
+            await intake_revision.clarify_stall(engine, rid, pending, context)
         return
     questions = engine.store.decision_questions(rid, [intake_question_key(pending, review)])
     if (questions or pending.get("spec", {}).get("contracts", {}).get("intake_evidence") in
@@ -936,7 +950,10 @@ async def intake_feedback(engine, rid, pending, review, context, *, questions=()
     receipt = store.get(rid, "authority/reviews/" + digest(review))
     if receipt and receipt.get("basis", {}).get("intake_contract"):
         from .intake_contract import feedback
-        return feedback(engine, rid, pending, review, context, engine.authority.receipt(rid, review))
+        from .intake_revision import clarify_stall
+        feedback(engine, rid, pending, review, context, engine.authority.receipt(rid, review))
+        await clarify_stall(engine, rid, pending, context)
+        return
     if pending.get("spec", {}).get("contracts", {}).get("acceptance_schedule") != VERSION:
         store.checkpoint(rid, "clarify_context", context)
         return

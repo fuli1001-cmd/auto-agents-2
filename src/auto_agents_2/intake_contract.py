@@ -3,11 +3,10 @@
 from collections import Counter, defaultdict
 
 from .faults import StateConflict
-from .review_completion import ReviewCompletionStopped, require_sources
+from .review_completion import require_sources
 from .util import digest
 
 VERSION = "intake-contract-v1"
-MAX_REVISIONS = 1
 
 AUTHOR = (
     "Write a concise product contract. Preserve all submitted goals, explicit constraints, exceptions, "
@@ -218,52 +217,62 @@ def validate(basis, assessment, approved, fail):
         fail("unresolved_product_concerns")
 
 
-def feedback(engine, rid, pending, review, context, proof):
-    """One consolidated handoff per verified rejection. A restart cannot reset the counter."""
+def feedback(engine, rid, pending, review, context, proof, *, previous_context=None):
+    """Publish one decision and the corresponding author instructions atomically."""
+    from . import intake_revision
+
     contract = proof["basis"]["intake_contract"]
     if (
         pending.get("phase") != "review_rejected"
+        or pending.get("review") != review
+        or proof["review"] != review
         or proof["owned_candidate"] != pending["metadata"]
         or review["approved"]
         or proof["basis"]["source_identity"] != pending["authority_sources"]
     ):
         raise StateConflict("需求修订缺少当前草稿的独立退回意见。")
-    name = "authority/reviews/" + proof["review_hash"]
+    guards = {"authority/reviews/" + proof["review_hash"]: digest(proof)}
+    progress, best = intake_revision.evaluate(engine, rid, proof, guards)
     feedback = {
         "version": VERSION,
         "review": proof["review_hash"],
         "attempt": contract["attempt"],
         "action": "clarify",
         "instruction": AUTHOR,
+        "progress": progress,
+        "revision": intake_revision.guidance(progress, best, proof),
     }
-    context.update(review_feedback=review, repair_assessment=feedback)
+    updated = {**context, "review_feedback": review, "repair_assessment": feedback}
+
+    expected = pending["authority_sources"]
+    if previous_context is not None:
+        # Only the previous handoff itself may have advanced since the review.
+        expected = {**expected, "clarify_context": digest(previous_context)}
 
     def guard(db, _):
         store = engine.store
-        require_sources(store, db, rid, pending["authority_sources"])
+        require_sources(store, db, rid, expected)
         if (
             store.checkpoint_get_db(db, rid, "candidate/clarify") != pending
-            or store.checkpoint_get_db(db, rid, name) != proof
+            or any(digest(store.checkpoint_get_db(db, rid, k)) != sha for k, sha in guards.items())
             or store.checkpoint_get_db(db, rid, "control/cancel")
         ):
             raise StateConflict("保存需求修订时输入或审查记录已变化。")
         return {}
 
-    stop = contract["attempt"] >= MAX_REVISIONS
     engine.store.checkpoints(
         rid,
-        {"clarify_context": context},
+        {"clarify_context": updated},
         publication=guard,
         event=(
-            "clarify.contract_rejected",
-            {"attempt": contract["attempt"], "count": len(review["findings"]), "stopped": stop},
+            "clarify.contract_rejected" if previous_context is None else "clarify.contract_resumed",
+            {"attempt": contract["attempt"], "count": progress["remaining"],
+             "mode": progress["mode"], "previously_blocked_passed": progress["closed"],
+             "unconfirmed": progress["unconfirmed"], "regressed": len(progress["regressed"]),
+             "best": progress["best"], "stopped": progress["mode"] == "stalled"},
         ),
     )
-    if stop:
-        raise ReviewCompletionStopped(
-            f"需求修订后仍有 {len(review['findings'])} 条意见，已保存草稿和具体意见。"
-            "自动修订已停止，请用 aa2 status 核对具体意见后再续跑。"
-        )
+    context.update(updated)
 
 
 def revision_view(basis):

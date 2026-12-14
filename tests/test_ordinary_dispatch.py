@@ -448,12 +448,16 @@ elif "workspace_authoring" in context:
                    "rationale":"Fixture coverage classification"}],
         verification=[{"argv":["/bin/true"], "cwd":"."}] if case.endswith("-checks") else [],
         ui_changes=False).model_dump(mode="json")
-    if case == "product-revision" and first_review.exists():
+    if case in {"product-revision", "product-progress"} and first_review.exists():
         assert context["workspace_authoring"]["repair_basis"]
         result["repair_account"] = dict(trigger="Missing observable outcome",cause_and_evidence="No persistence statement",
             affected_scope="R1",change="Describe persistence",original_case="Retain README",related_case="Restart",
             counterexample="Remove README",expected_observation="README is present")
         doc.write_text("# Disposable local fixture requirement\nThe fixture README remains present after restart.\n")
+        if case == "product-progress" and context["repair_assessment"]["attempt"]:
+            assert context["repair_assessment"]["progress"]["mode"] == "advance"
+            assert context["repair_assessment"]["progress"]["remaining"] == 1
+            doc.write_text(doc.read_text() + "The original content is also preserved.\n")
     if case == "allocation-completion":
         for cid in ("R2", "R3"):
             result["requirements"].append({**result["requirements"][0], "id": cid})
@@ -478,6 +482,8 @@ else:
     if rereview and "-C" in provider:
         assert provider[provider.index("-s") + 1] == "read-only"
     reject = (case in {"coverage-replan", "product-revision"} or mixed_history) and not first_review.exists()
+    if case == "product-progress":
+        reject = basis["intake_contract"]["attempt"] < 2
     launch_log = first_review.with_name("inert-coverage-launches")
     previous = launch_log.read_text().splitlines() if launch_log.exists() else []
     if rereview:
@@ -485,7 +491,23 @@ else:
             print("retry" if "validation_feedback" in context else "original", file=stream)
     negative = rereview and len(previous) == 2 and case in {"coverage-rereview-negative", "coverage-rereview-dispute"}
     result = authority_review(context, approved=not (reject or negative)).model_dump(mode="json")
-    if case == "product-revision":
+    if case == "product-progress":
+        first_review.touch()
+        attempt = basis["intake_contract"]["attempt"]
+        auth = result["authority"]
+        if not attempt:
+            result["findings"].append({**result["findings"][0], "description":"Missing persistence"})
+            target = next(c for c in basis["criteria"] if c["id"] == "product:R1")
+            auth["findings"].append({**auth["findings"][0], "finding_index":1, "criterion_id":target["id"],
+                                      "source_quote":target["statement"]})
+            next(r for r in auth["coverage"] if r["criterion_id"] == target["id"])["status"]="violated"
+        else:
+            auth["resolutions"] = [dict(concerns=["h2"],action="covered",source="candidate",
+                quote="The fixture README remains present after restart.",targets=[],reason="Persistence is explicit.")]
+            if attempt == 2:
+                auth["resolutions"].append(dict(concerns=["h1","h3"],action="covered",source="candidate",
+                    quote="The original content is also preserved.",targets=[],reason="Contents are preserved."))
+    elif case == "product-revision":
         assert "intake_contract" in basis and "intake_plan" not in basis
         if reject:
             first_review.touch()
@@ -497,7 +519,7 @@ else:
             result["authority"]["coverage"].append(result["authority"]["coverage"][0])
         else:
             result["authority"]["coverage"].pop()
-    if (reject and case != "product-revision") or negative and case.endswith("-dispute"):
+    if (reject and case not in {"product-revision","product-progress"}) or negative and case.endswith("-dispute"):
         # This is the native-shaped authority finding that requests the normal
         # controller replan rather than a different generic negative verdict.
         method = basis["sources"]["candidate"]
@@ -719,7 +741,7 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setenv("CODEX_HOME", str(app) if kind == "codex" else str(home / ".codex"))
     substitute = engine.project.parent / "inert-bwrap"
     workflow = case in {"metadata-multifield", "allocation-completion", "workflow", "design-replan", "product-revision", "coverage-replan", "coverage-correction", "coverage-correction-twice"} or case.startswith(
-        ("coverage-rereview-", "design-format", "plan-response-", "research-lineage", "research-rereview-", "authority-completion"))
+        ("coverage-rereview-", "design-format", "plan-response-", "research-lineage", "research-rereview-", "authority-completion", "product-progress"))
     script = (
         f"#!{sys.executable}\n"
         "import pathlib, sys\n"

@@ -195,7 +195,14 @@ class ResponseFields:
                 "the same evidence. covered requires an exact candidate quote. superseded requires the exact "
                 "answer:<id> and quote. For verification-only examples use source and quote empty, specify "
                 "existing rN targets matching each [requirement, acceptance index, due, owner, evidence] anchor. Never postpone "
-                "a product gap. A rejection may use [] and must give specific actionable blocking findings.")
+                "a product gap. On rejection identify which previous blockers were demonstrably resolved in "
+                "resolutions, even when another gap remains at the same position. Leave unproven claims open. "
+                "State every remaining blocker under its actual criterion. Distinguish recurring defects from "
+                "new regressions and explain what observable behavior still needs to change.")
+            if contract["attempt"]:
+                self.guide["previous_blockers"] = {
+                    name: item["proofs"][0]["criterion_id"] for name,item in contract["concerns"].items()
+                    if item["origin"] == contract["parent"] and item.get("proofs")}
         if "revision_dispositions" not in owner["properties"]:
             return
         rev = basis["revision"]

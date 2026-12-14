@@ -23,7 +23,6 @@ from auto_agents_2.review_authority import (
     make_basis,
     validate_review,
 )
-from auto_agents_2.review_completion import ReviewCompletionStopped
 from auto_agents_2.review_reading import reading_contract
 from auto_agents_2.util import digest
 
@@ -236,7 +235,7 @@ def test_compact_slot_mapping_needs_an_explicit_semantic_selection():
     assert not contract.comparisons(rev)
 
 
-async def test_single_revision_budget_survives_restart_and_no_diagnostic_call(tmp_path, monkeypatch):
+async def test_unchanged_revision_switches_method_once_on_restart_without_diagnostic_call(tmp_path, monkeypatch):
     engine, run, *_ = setup(tmp_path)
     store = engine.store
 
@@ -262,13 +261,10 @@ async def test_single_revision_budget_survives_restart_and_no_diagnostic_call(tm
         )
         store.checkpoints(run, {"candidate/clarify": pending, "authority/reviews/" + digest(raw): prior})
         context = store.get(run, "clarify_context", {})
-        if not cycle:
-            await repair_history.resume_intake_feedback(engine, run, context)
-        else:
-            with pytest.raises(ReviewCompletionStopped):
-                await repair_history.resume_intake_feedback(engine, run, context)
+        await repair_history.resume_intake_feedback(engine, run, context)
         saved = store.get(run, "clarify_context")
         assert saved["review_feedback"] == raw and saved["repair_assessment"]["attempt"] == cycle
+        assert saved["repair_assessment"]["progress"]["mode"] == ("reconcile" if cycle else "revise")
         await repair_history.resume_intake_feedback(engine, run, saved)
     assert sum(e["kind"] == "clarify.contract_rejected" for e in store.events(run)) == 2
 

@@ -299,9 +299,18 @@ class ProgressDisplay:
         elif kind == "clarify.contract_transition":
             self.message(f"已保留旧审查的 {data['verified']} 项判断和 {data['concerns']} 条待核意见，"
                          "将直接核对现有草稿的业务需求和验收范围。")
-        elif kind == "clarify.contract_rejected":
-            action = "自动修订已停止，可用 aa2 status 查看原因。" if data["stopped"] else "将一次修订所有已确认的缺口。"
-            self.message(f"需求审查仍有 {data['count']} 条意见。{action}")
+        elif kind in {"clarify.contract_rejected", "clarify.contract_resumed"}:
+            action = {
+                "revise": "正在合并修订。",
+                "advance": "复审确认问题减少，继续修订剩余项。",
+                "check": "意见条数减少，继续核对尚无解决依据的旧问题。",
+                "retarget": "原问题已取得进展，继续处理其他要求中新发现的缺口。",
+                "focus": "正在针对遗留问题改用局部修法。",
+                "restore": "正在对照较好版本，修复新增或复发的问题。",
+                "reconcile": "正在比对原始需求与历次答复，排查矛盾或遗漏。",
+                "stalled": "现有修法未能继续减少问题，需核对具体预期。",
+            }.get(data.get("mode"), "自动修订已停止。" if data["stopped"] else "正在合并修订。")
+            self.message(f"需求审查仍有 {data['count']} 条阻断意见。{action}")
         elif kind == "clarify.coverage_progress":
             next_mode = {"sweep":"下一版集中排查。", "pause":"修订进度停滞，将暂停。",
                          "incremental":"", "complete":"本轮覆盖审查已通过。"}[data["mode"]]

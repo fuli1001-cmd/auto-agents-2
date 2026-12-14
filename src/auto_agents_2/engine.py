@@ -5,6 +5,7 @@ import os
 import shlex
 from contextlib import nullcontext
 from contextvars import ContextVar
+from itertools import count
 from pathlib import Path
 from typing import Awaitable, Callable
 from urllib.parse import quote
@@ -2583,10 +2584,15 @@ class WorkflowEngine:
             retained = reentry.context(rid, work)
             if retained.get("status") == "verified_reentry":
                 context["controller_reentry"] = retained
+            from .intake_contract import VERSION as PRODUCT_CONTRACT
             from .repair_history import resume_intake_feedback
             context["submitted_answers"] = self.store.submitted_answers(rid)
             await resume_intake_feedback(self, rid, context)
-            for turn in range(20):
+            product_edits = 0
+            for turn in count():
+                if turn - product_edits >= 20:
+                    raise Replan("clarify", "Clarification batch ended without accepted coverage. "
+                                 "Assess the persisted answers and review findings before another attempt.")
                 # Replans may originate after prototype/design answers, outside this
                 # loop. Reload bound external answers rather than trusting summaries
                 # or a persisted snapshot; automatic decisions are not requirements.
@@ -2642,6 +2648,12 @@ class WorkflowEngine:
                         raise PolicyViolation("Independent coverage rejected the first isolated Codex project")
                     from .repair_history import intake_feedback
                     await intake_feedback(self, rid, pending, review.model_dump(), context)
+                    # Product edits have their own receipt-bound convergence rule.
+                    # Count questions and legacy iterations against their original batch only.
+                    repair = context.get("repair_assessment") or {}
+                    if (repair.get("version") == PRODUCT_CONTRACT and repair.get("progress", {}).get("mode")
+                            and repair.get("review") == digest(review.model_dump())):
+                        product_edits += 1
                     continue
                 assessment = result.model_dump()
                 brief_updates = UIDesign(self.store, self.artifacts).brief_updates(
@@ -2656,9 +2668,6 @@ class WorkflowEngine:
                     self.store.checkpoints(rid, accepted_updates)
                 context.update(contract_reentry_context(lambda key: self.store.get(rid, key)))
                 break
-            else:
-                raise Replan("clarify", "Clarification batch ended without accepted coverage. "
-                             "Assess the persisted answers and review findings before another attempt.")
         result = parse_intake(assessment)
         if getattr(result, "output_protocol", None) == "workspace-files-v1":
             pending = self.store.get(rid, "candidate/clarify", {})
