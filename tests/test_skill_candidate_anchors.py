@@ -83,15 +83,16 @@ def test_fresh_candidate_umask_preflight_and_prepared_replay(source, layout):
     spec = CandidateSpec.for_run(source.store, run=source.run, operation="umask-fixture", stage="implement",
                                  purpose="implementation", generation=1, allowed_paths=["*"])
     before = reservation_state(source)
-    message = create_with_umask(source, spec, 0o077)
-    assert "Controller umask 0077 yields anchor mode 0700 and source parent mode 0700" in message
+    message = create_with_umask(source, spec, 0o002)
+    assert "Controller umask 0002 yields anchor mode 0755 and source parent mode 0775" in message
     assert "restart the AA2 controller with umask 022" in message
     assert reservation_state(source) == before
     assert not (source.store.root / "candidates").exists()
     assert not (source.store.root / "candidate-control").exists()
     assert not list((source.store.root / "processes").glob("*.json"))
 
-    ref = CandidateRef.model_validate_json(create_with_umask(source, spec, 0o022))
+    ref = CandidateRef.model_validate_json(create_with_umask(source, spec, 0o077))
+    assert Path(ref.source).parent.stat().st_mode & 0o777 == 0o700
     service = CandidateWorkspace(source.store, ResourceManager(source.store, Cleanup(min_free_bytes=0)))
     data = service.record(ref)
     assert data["status"] == "PREPARED" and not data.get("writer")
@@ -111,12 +112,15 @@ def test_fresh_candidate_umask_preflight_and_prepared_replay(source, layout):
     assert source.store.root.stat().st_mode & 0o777 == 0o700
 
 
-def test_fresh_skill_clarify_checks_umask_before_reserving_author_sequence(source):
+@pytest.mark.parametrize("mask", [0o002, 0o077])
+def test_fresh_skill_clarify_checks_umask_before_reserving_author_sequence(source, mask):
     freeze(source)
     before = reservation_state(source)
     refs = git(source.project, "show-ref")
-    message = run_controller(0o077, """
+    message = run_controller(mask, """
 import asyncio
+import errno
+import os
 import sys
 from pathlib import Path
 from auto_agents_2.engine import WorkflowEngine
@@ -124,12 +128,16 @@ from auto_agents_2.faults import HumanIntervention
 
 project = Path(sys.argv[1])
 workflow = WorkflowEngine(project)
+def unsupported(*args, **kwargs):
+    raise OSError(errno.ENOTSUP, "No default ACL")
+
+os.setxattr = unsupported
 try:
     asyncio.run(workflow._candidate_intake(sys.argv[2], project, {"raw_requirements": "Fixture request"}))
 except HumanIntervention as exc:
     print(exc)
 """, str(source.project), source.run)
-    assert "restart the AA2 controller with umask 022" in message
+    assert "umask 022" in message
     assert reservation_state(source) == before
     assert git(source.project, "show-ref") == refs
 

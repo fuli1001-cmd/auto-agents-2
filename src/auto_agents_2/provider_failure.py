@@ -316,6 +316,7 @@ class ProviderFailureFacts:
         self._protocol_session = None
         self._protocol_session_drift = False
         self._protocol_activity_after_terminal = False
+        self._interrupted_tool_failure = False
         self.failures = []
         self.failure_count = 0
         self.errors = []
@@ -349,6 +350,11 @@ class ProviderFailureFacts:
             self.errors.append(row)
 
     def event(self, event):
+        if self.kind == "codex" and event.get("type") == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and (item.get("error") or item.get("status") in {"failed", "denied"}
+                                          or item.get("exit_code") not in (None, 0)):
+                self._interrupted_tool_failure = True
         session = (event.get("thread_id") if self.kind == "codex" and event.get("type") == "thread.started"
                    else event.get("conversation_id") if self.kind == "antigravity" else None)
         if session:
@@ -409,6 +415,16 @@ class ProviderFailureFacts:
             elif typ == "error":
                 self._error("error", event.get("error", event.get("message")),
                             exact_envelope=set(event) == {"type", "message"})
+
+    def clean_interruption(self):
+        """Only an unfinished turn with no refusal or unresolved diagnostics may be retired."""
+        stderr = self.streams.get("stderr")
+        return (self.projection_complete and not self.result_seen and not self.terminal_count
+                and not self.error_count and not self.tool_error_count and not self._protocol_session_drift
+                and not self._interrupted_tool_failure
+                and not (self.sources - {"stderr"})
+                and (not stderr or stderr_classification(self.kind, {
+                    "bytes": stderr["bytes"], "sha256": stderr["digest"].hexdigest()}) == "codex_stdin_notice"))
 
     def _observe_protocol_session(self, session):
         if type(session) is not str:

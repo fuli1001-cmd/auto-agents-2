@@ -16,7 +16,7 @@ INITIALIZATION_UNKNOWN = "skill_candidate_initialization_unknown: no replacement
 
 
 def require_fresh_candidate_umask():
-    """Check Linux creation modes without changing the controller's umask."""
+    """Return whether fresh public source needs a scoped default ACL."""
     try:
         with Path("/proc/self/status").open("rb") as status:
             raw_mask = next((line.removeprefix(b"Umask:").strip()
@@ -25,10 +25,12 @@ def require_fresh_candidate_umask():
         raw_mask = b""
     if re.fullmatch(rb"0[0-7]{3}", raw_mask):
         mask = int(raw_mask, 8)
+        if mask == 0o077:
+            return True
         # Anchors request 0755. Materialized source parents use mkdir's default 0777.
         anchor_mode, parent_mode = 0o755 & ~mask, 0o777 & ~mask
         if (anchor_mode, parent_mode) == (0o755, 0o755):
-            return
+            return False
         reason = (f"Controller umask {mask:04o} yields anchor mode {anchor_mode:04o} and source parent "
                   f"mode {parent_mode:04o}. Fresh skill candidates require both modes to be 0755.")
     else:
@@ -70,6 +72,8 @@ def reservation_value(spec, commit, cid, edit_authority):
 
 
 def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edit_authority=None, *, preparation=None):
+    from .candidate_preparation import ordinary_source
+
     key, legacy_key, guard, request = reservation_inputs(spec, commit, parent, initialization, edit_authority)
     with candidates.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -84,8 +88,8 @@ def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edi
             if spec.stage == "clarify":
                 from .clarify_anchor_recovery import claim_materialization
                 if claim_materialization(candidates, db, spec, key, reservation):
-                    return reservation["candidate"], True
-            return reservation["candidate"], False
+                    return reservation["candidate"], True, ordinary_source(candidates.store.root, spec.run)
+            return reservation["candidate"], False, None
         # Preserve earlier slot records byte-for-byte. A changed request cannot
         # allocate another source under the same operation/generation.
         for old_key, previous in candidates.store.checkpoint_rows_db(db, spec.run, prefix="skills/candidate-slot/"):
@@ -96,12 +100,11 @@ def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edi
                     or old_key == key and previous.get("edit_authority") != edit_authority):
                 raise StateConflict("skill_candidate_reservation_changed")
             candidates.store._put(db, spec.run, guard, {"request": request, "candidate": previous["candidate"]})
-            return previous["candidate"], False
-        if preparation is None:
-            require_fresh_candidate_umask()
+            return previous["candidate"], False, None
+        creation = preparation or ordinary_source(candidates.store.root, spec.run)
         candidates.store._put(db, spec.run, key, reservation_value(spec, commit, cid, edit_authority))
         candidates.store._put(db, spec.run, guard, {"request": request, "candidate": cid})
-    return cid, True
+    return cid, True, creation
 
 
 def anchor_paths(candidates, spec, policy_ref, directories=()):

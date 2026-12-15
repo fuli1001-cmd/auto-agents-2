@@ -708,8 +708,9 @@ class CandidateWorkspace:
                     raise StateConflict("Parent candidate requires exact accepted-commit or explicit merge reconciliation")
                 accepted_parent = True
         cid = identifier("candidate")
+        creation = None
         if skill_policy is not None:
-            cid, new = reserve_candidate(self, spec, commit, parent, initialization, cid, edit_authority,
+            cid, new, creation = reserve_candidate(self, spec, commit, parent, initialization, cid, edit_authority,
                                          preparation=preparation)
             if not new:
                 retained = self.store.get(spec.run, self._key(cid), {})
@@ -745,8 +746,8 @@ class CandidateWorkspace:
                    **({"initialization": initialization["receipt"]} if initialization is not None else {})}
         self.store.checkpoint(spec.run, key, initial)
         source = base / "source"
-        if preparation is not None:
-            root_contract = preparation.create_source(base)
+        if creation is not None:
+            root_contract = creation.create_source(base)
         else:
             source.mkdir(parents=True)
             with directory_fd(source) as root:

@@ -3857,10 +3857,11 @@ class WorkflowEngine:
         return await self._candidate_task(rid, task, base, plan, context)
 
     async def _candidate_intake(self, rid, integration, context, *, operation="clarify"):
-        from . import intake_contract, intake_evidence
+        from . import intake_contract, intake_edits, intake_evidence, intake_interruption
         from .candidate_workspace import CandidateRef, CandidateSpec
         from .models import IntakeMetadata
-        from .skill_candidates import CONTRACT, require_fresh_candidate_umask
+        from .candidate_preparation import ordinary_source
+        from .skill_candidates import CONTRACT
         candidates, key = self.authoring.candidates, "candidate/clarify"
         pending = self.store.get(rid, key, {})
         if pending and pending.get("anchor_successor") and pending["phase"] == "authoring":
@@ -3872,6 +3873,9 @@ class WorkflowEngine:
             return await self._invoke("clarify", context, IntakeResult, integration, rid, operation,
                                       interactive_retry=False, _persisted_only=True)
         identity = digest([context, self.authority.identity(rid)])
+        interrupted = None
+        edit_base = None
+        parent = None
         if pending and pending.get("input") != identity:
             current_sources = self.authority.identity(rid)
             answer_transition = (pending.get("phase") in {"sealed", "accepted"} and pending.get("metadata")
@@ -3884,37 +3888,62 @@ class WorkflowEngine:
             self.store.checkpoint(rid, "candidate/clarify-history/" + digest(pending), pending)
             parent = pending["candidate"]
             pending = {}
-        else:
-            parent = None
+        elif (pending and operation == "clarify" and isinstance(self.agent, ProviderRouter)
+              and pending.get("phase") == "authoring" and not pending.get("anchor_successor")
+              and pending["spec"]["contracts"].get("intake_evidence") == intake_contract.VERSION):
+            with self.store.connect() as db:
+                interrupted = intake_interruption.inspect(self, rid, pending, db)
+            if interrupted:
+                if (pending["integration"] != str(integration) or pending["baseline_hash"] != tree_hash(integration)
+                        or pending["base"] != git(integration, "rev-parse", "HEAD")):
+                    raise StateConflict("需求编写中断后，项目基线发生了变化。")
+                parent, pending = pending["parent"], {}
         if not pending:
             sequence = self.store.get(rid, "author-sequence/clarify", 0) + 1
             path = f"docs/requirements/{rid}.md"
             product_review = operation == "clarify" and isinstance(self.agent, ProviderRouter)
+            edit_base = intake_edits.base_for(self, rid, parent, context) if product_review else None
             spec = CandidateSpec.for_run(self.store, run=rid, operation=operation, stage="clarify",
                 purpose="clarification_reentry" if operation != "clarify" else "specification",
                 generation=sequence, allowed_paths=[path], generated_paths=[path],
                 sensitive_paths=self.config.load().sensitive_paths,
                 contracts={"authority": digest(self.authority.identity(rid)), "input": digest(context.get("raw_requirements")),
                            "acceptance_schedule": ACCEPTANCE_VERSION,
+                           **({intake_edits.KEY: digest(edit_base)} if edit_base else {}),
                            **({"intake_evidence": intake_contract.VERSION} if product_review else
                               {"intake_evidence": intake_evidence.VERSION, "intake_crosscheck": intake_evidence.CROSSCHECK})})
             if CONTRACT in spec.contracts:
-                require_fresh_candidate_umask()
+                ordinary_source(self.store.root, rid)
             base = self.workspaces.checkpoint(integration, f"refs/aa2/{rid}/stage-input/clarify", "aa2: accepted clarification inputs")
             pending = {"output_protocol": "workspace-files-v1", "input": identity, "request": context,
                 "spec": spec.model_dump(), "base": base, "baseline_hash": tree_hash(integration),
                 "integration": str(integration), "authority_sources": self.authority.identity(rid),
                 "parent": parent, "phase": "authoring"}
+            if edit_base:
+                pending["request"] = {**context, intake_edits.BASE: edit_base}
             if reset := intake_evidence.reset_history(self.store, rid, pending):
                 pending["review_reset"] = reset
-            self.store.checkpoints(rid, {key: pending, "author-sequence/clarify": sequence})
+            if interrupted:
+                intake_interruption.publish(self, rid, interrupted, pending)
+            else:
+                self.store.checkpoints(rid, {key: pending, "author-sequence/clarify": sequence})
         if pending.get("output_protocol") != "workspace-files-v1":
             raise StateConflict("Unknown clarification candidate protocol")
         sealed = pending["phase"] in {"sealed", "answered", "review_rejected", "accepted"}
         if not sealed and not pending.get("metadata"):
+            if intake_edits.KEY in pending["spec"]["contracts"] and edit_base is None:
+                edit_base = intake_edits.base_for(self, rid, pending["parent"], context)
+                if not edit_base or pending["request"] != {**context, intake_edits.BASE: edit_base}:
+                    raise StateConflict("需求修订与已核实的原始草稿不一致。")
             outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"],
                 pending["request"], parent=CandidateRef.model_validate(pending["parent"]) if pending.get("parent") else None)
-            pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=outcome.metadata.model_dump(), phase="authored")
+            authored = outcome.metadata
+            if intake_edits.KEY in pending["spec"]["contracts"]:
+                try:
+                    authored = intake_edits.materialize(edit_base, authored)
+                except ValueError as exc:
+                    raise Replan("clarify", str(exc)) from exc
+            pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=authored.model_dump(), phase="authored")
             self.store.checkpoint(rid, key, pending)
         metadata = IntakeMetadata.model_validate(pending["metadata"])
         if (metadata.acceptance_schedule is not None

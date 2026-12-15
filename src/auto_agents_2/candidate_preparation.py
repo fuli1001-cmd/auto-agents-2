@@ -1,4 +1,4 @@
-"""Scoped creation modes for a freshly authorized architecture source."""
+"""Scoped creation modes for newly allocated candidate sources."""
 import errno
 import os
 import stat
@@ -116,31 +116,41 @@ def _parent(fd):
     return _identity(info)
 
 
-def _creation_uses_acl():
+def ordinary_source(state, run):
+    """Probe inside the private run directory before reserving a new slot."""
     from .skill_candidates import require_fresh_candidate_umask
 
-    with Path("/proc/self/status").open("rb") as status:
-        mask = next((line.removeprefix(b"Umask:").strip() for line in status if line.startswith(b"Umask:")), b"")
-    if mask == b"0077":
-        return True
-    require_fresh_candidate_umask()
-    return False
+    if not require_fresh_candidate_umask():
+        return None
+    try:
+        path = state
+        for name in ("candidates", run):
+            with directory_fd(path) as parent:
+                _parent(parent)
+                try:
+                    os.mkdir(name, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+            path /= name
+        return SourceCreation.probe(path, use_acl=True)
+    except (OSError, WorkspacePreparationError) as exc:
+        from .faults import HumanRequirement
+        raise HumanIntervention(HumanRequirement(kind="external_input",
+            reason="当前文件系统无法核实新候选目录的创建权限。",
+            action="请暂停后用 (umask 022 && aa2 run --project 项目路径) 续跑。",
+            resume_condition="候选源码目录和文件的创建权限已经核实。"),
+            reason_code="skill_candidate_creation_mode_unavailable", phase="candidate_preparation") from exc
 
 
 @dataclass(frozen=True)
-class CandidatePreparation:
+class SourceCreation:
     path: Path
     parent: tuple
-    generation: int
-    authorization: str
     use_acl: bool
-    admit: Callable | None = field(default=None, repr=False)
 
     @classmethod
-    def probe(cls, state, run, generation, authorization, *, admit=None):
-        path = state / "candidates" / run
+    def probe(cls, path, *, use_acl):
         try:
-            use_acl = _creation_uses_acl()
             with directory_fd(path) as parent:
                 identity = _parent(parent)
                 name = identifier(".preparation")
@@ -149,25 +159,11 @@ class CandidatePreparation:
                     _no_acl(probe)
                     _source(probe, "source", use_acl=use_acl, cleanup=True)
                 os.fsync(parent)
-            return cls(path, identity, generation, authorization, use_acl, admit)
+            return cls(path, identity, use_acl)
         except OSError as exc:
             raise WorkspacePreparationError(
                 f"Candidate workspace creation probe failed ({errno.errorcode.get(exc.errno, 'filesystem error')})"
             ) from None
-        except StateConflict:
-            raise
-        except HumanIntervention as exc:
-            raise WorkspacePreparationError(exc.requirement.reason) from None
-
-    def require(self, store, spec):
-        if (self.path != store.root / "candidates" / spec.run
-                or (spec.operation, spec.stage, spec.purpose, spec.generation) !=
-                   ("design", "design", "architecture", self.generation)
-                or spec.contracts.get("corrected_design_reentry") != self.authorization):
-            raise WorkspacePreparationError("Candidate creation strategy belongs to another reservation")
-        with directory_fd(self.path) as parent:
-            if _parent(parent) != self.parent or _creation_uses_acl() != self.use_acl:
-                raise WorkspacePreparationError("Candidate parent or creation mode changed since the probe")
 
     def create_source(self, base):
         try:
@@ -184,3 +180,34 @@ class CandidatePreparation:
             raise WorkspacePreparationError(
                 f"Candidate source initialization failed ({errno.errorcode.get(exc.errno, 'filesystem error')})"
             ) from None
+
+
+@dataclass(frozen=True)
+class CandidatePreparation:
+    source: SourceCreation
+    generation: int
+    authorization: str
+    admit: Callable | None = field(default=None, repr=False)
+
+    @classmethod
+    def probe(cls, state, run, generation, authorization, *, admit=None):
+        from .skill_candidates import require_fresh_candidate_umask
+        try:
+            source = SourceCreation.probe(state / "candidates" / run, use_acl=require_fresh_candidate_umask())
+        except HumanIntervention as exc:
+            raise WorkspacePreparationError(exc.requirement.reason) from None
+        return cls(source, generation, authorization, admit)
+
+    def require(self, store, spec):
+        from .skill_candidates import require_fresh_candidate_umask
+        if (self.source.path != store.root / "candidates" / spec.run
+                or (spec.operation, spec.stage, spec.purpose, spec.generation) !=
+                   ("design", "design", "architecture", self.generation)
+                or spec.contracts.get("corrected_design_reentry") != self.authorization):
+            raise WorkspacePreparationError("Candidate creation strategy belongs to another reservation")
+        with directory_fd(self.source.path) as parent:
+            if _parent(parent) != self.source.parent or require_fresh_candidate_umask() != self.source.use_acl:
+                raise WorkspacePreparationError("Candidate parent or creation mode changed since the probe")
+
+    def create_source(self, base):
+        return self.source.create_source(base)

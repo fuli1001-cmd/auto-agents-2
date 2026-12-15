@@ -164,6 +164,8 @@ def _blocking_question(store, db, rid, question, created):
 
 
 def _owner_spec(candidates, db, rid, owner):
+    from . import acceptance_clauses, intake_contract, intake_evidence
+
     store = candidates.store
     spec = CandidateSpec.model_validate(owner["spec"])
     scope = [f"docs/requirements/{rid}.md"]
@@ -173,12 +175,21 @@ def _owner_spec(candidates, db, rid, owner):
     policy = store.checkpoint_get_db(db, rid, "skills/policy")
     captured = store.checkpoint_get_db(db, rid, "capture")
     request = owner["request"]
+    # An interrupted directory allocation predates any writer. Match only
+    # complete contracts issued by the corresponding clarification entry point.
+    extra = {}
+    if "acceptance_schedule" in spec.contracts:
+        extra["acceptance_schedule"] = acceptance_clauses.VERSION
+        if operation == "clarify" and spec.contracts.get("intake_evidence") == intake_contract.VERSION:
+            extra["intake_evidence"] = intake_contract.VERSION
+        else:
+            extra.update(intake_evidence=intake_evidence.VERSION, intake_crosscheck=intake_evidence.CROSSCHECK)
     if (set(owner) != OWNER_FIELDS or owner["phase"] != "authoring" or owner["output_protocol"] != PROTOCOL
             or not valid_operation or not policy or spec != CandidateSpec(run=rid, operation=operation, stage="clarify",
                 purpose="specification" if operation == "clarify" else "clarification_reentry", generation=spec.generation,
                 allowed_paths=scope, generated_paths=scope, sensitive_paths=spec.sensitive_paths,
                 contracts={"authority": digest(authority), "input": digest(request.get("raw_requirements")),
-                           CONTRACT: policy["hash"]})
+                           CONTRACT: policy["hash"], **extra})
             or spec.model_dump() != owner["spec"] or owner["authority_sources"] != authority
             or owner["input"] != digest([request, authority])
             or request.get("raw_requirements") != candidates.artifacts.read(captured["artifact"])

@@ -159,11 +159,13 @@ class PromptCompiler:
         task = ROLES[stage] + visual_instructions(purpose)
         workspace_contract = context.get("workspace_authoring") or {}
         contracts = workspace_contract.get("contracts", {}) if isinstance(workspace_contract, dict) else {}
-        from . import intake_contract
+        from . import intake_contract, intake_edits
         product_author = stage == "clarify" and contracts.get("intake_evidence") == intake_contract.VERSION
         product_review = stage == "coverage_review" and "intake_contract" in context.get("controller_review_basis", {})
         if product_author:
             task += " " + intake_contract.AUTHOR
+            if intake_edits.KEY in contracts:
+                task += " " + intake_edits.INSTRUCTIONS
         if product_review:
             task = intake_contract.REVIEW
         if stage == "clarify" and contracts.get("intake_plan"):

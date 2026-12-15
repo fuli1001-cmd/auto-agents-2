@@ -46,7 +46,8 @@ def registered_author_schema(stage, purpose, spec):
         spec = spec.model_dump()
     schema = AUTHOR_SCHEMAS.get((stage, purpose))
     if schema is IntakeMetadata and spec["contracts"].get("acceptance_schedule") == VERSION:
-        schema = ScopedIntakeMetadata
+        from .intake_edits import KEY, IntakeEdits
+        schema = IntakeEdits if KEY in spec["contracts"] else ScopedIntakeMetadata
     if (stage, purpose) == ("provider_research", "research") and spec["contracts"].get(SCOPE):
         schema = ResearchOperationsMetadata
     return repair_metadata(schema) if schema is not None and spec.get("repair_basis") else schema
@@ -66,10 +67,14 @@ def require_repair_account(metadata, basis_hash):
 
 def author_context(spec, context):
     """Exact controller workspace contract supplied with a writer request."""
-    from . import intake_contract
+    from . import intake_contract, intake_edits
     from .intake_evidence import CROSSCHECK
     if spec.stage == "clarify" and spec.contracts.get("intake_evidence") == intake_contract.VERSION:
         context = {**context, "schedule_instructions": intake_contract.AUTHOR}
+        if intake_edits.KEY in spec.contracts:
+            if digest(context.get(intake_edits.BASE)) != spec.contracts[intake_edits.KEY]:
+                raise StateConflict("需求增量修订与原审查依据不一致。")
+            context["schedule_instructions"] = intake_edits.INSTRUCTIONS
     if spec.stage == "clarify" and spec.contracts.get("intake_crosscheck") == CROSSCHECK:
         context = {**context, "schedule_instructions": (
             "For a complete proposal return the ENTIRE acceptance_schedule in metadata, including unchanged "

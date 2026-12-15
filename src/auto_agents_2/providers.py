@@ -953,7 +953,10 @@ class ProviderRouter:
             secret_values = [v for k, v in env.items() if any(s in k.upper() for s in ("TOKEN", "SECRET", "API_KEY", "PASSWORD"))]
             display_settings = (transport.display_profile_settings(eff, env)
                                 if isinstance(transport, CodexTransport) else {})
+            intake_writer = (stage == "clarify" and shared_launch is not None and access is not None
+                             and access.mode == "candidate_write" and access.purpose == "specification")
             self.store.event(run_id, "agent.started", {"attempt": aid, "operation": operation, "stage": stage,
+                             **({"pause_evidence": 1} if intake_writer else {}),
                              **display_settings,
                              "provider": eff["provider"], "level": eff["level"], "model": eff["model"],
                              "effort": eff["effort"],
@@ -1330,10 +1333,16 @@ class ProviderRouter:
                         return  # Unknown remains occupied; no fabricated not-started proof.
                     if shared_launch is not None and outcome == "success":
                         return  # The exact writer cleanup was published atomically with completion.
+                    interruption = {}
+                    if intake_writer and outcome == "interrupted":
+                        interruption["clean_interruption"] = bool(
+                            cancellation is not None and not getattr(cancellation, "__notes__", ())
+                            and not decoder.finished and not decoder.error and not getattr(decoder, "stream_error", "")
+                            and not os.path.lexists(out / "result.json") and failure_facts.clean_interruption())
                     self.store.checkpoint(run_id, "candidate-cleanup/" + data["writer"]["attempt"], {
                         "version": 1, "attempt": data["writer"]["attempt"], "transport_attempt": aid,
                         "status": "cleaned", "supervisor": str(process.record), "lease": access.lease,
-                        "outcome": outcome})
+                        "outcome": outcome, **interruption})
 
                 await finalize_async(
                     *([save_failure] if outcome == "error" else []),

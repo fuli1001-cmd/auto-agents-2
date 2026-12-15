@@ -469,6 +469,19 @@ elif "workspace_authoring" in context:
         result["acceptance_schedule"] = [dict(key="preserve-readme", requirement_id="R1", acceptance_index=0,
             behavior="The fixture README remains present", source_ref="input", quote=context["raw_requirements"],
             owner="develop", due="verify", evidence="source")]
+        if case.startswith("design-format-reentry-"):
+            # The deliberate architecture rejection needs a clause due at design.
+            # The source check stays mandatory at final verification.
+            result["acceptance_schedule"].append(dict(key="design-readme", requirement_id="R1",
+                acceptance_index=0, behavior="Describe README preservation in the architecture.",
+                source_ref="input", quote=context["raw_requirements"], owner="design", due="design",
+                evidence="document"))
+    if "intake_edits" in context["workspace_authoring"]["contracts"]:
+        assert context["controller_intake_base"]["rows"]["r1"]["key"] == "preserve-readme"
+        result = dict(summary=summary, repair_account=result["repair_account"], questions=[], requirements=[],
+            coverage=[], verification=None, ui=None, additions=[], edits=[dict(row="r1", finding="f1",
+            old_text="", text="Preserve content." if context["repair_assessment"]["attempt"] else "Check restart.",
+            source=None, allocation=None)])
 elif "decision_request" in context:
     request = context["decision_request"]
     assert (rereview or case.startswith("coverage-correction")) and request["kind"] == "recovery_action"

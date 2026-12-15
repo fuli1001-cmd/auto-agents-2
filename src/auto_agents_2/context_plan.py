@@ -489,6 +489,9 @@ class _Selection:
                     retained["sources"] = [self.research(row, f"ui_design.sources.sources[{i}]")
                                            for i, row in enumerate(retained["sources"])]
                 self.result.payload[key] = out
+            elif key == "controller_intake_base" and self.purpose == "clarify" and len(str(value)) > TEXT_INLINE:
+                self.result.payload[key] = self.reference(value, key,
+                    "Reviewed draft. Use the frozen row handles for the requested local edits.", required=True)
             elif key == "history" and isinstance(value, list):
                 self.result.payload[key] = self.history(value, key)
             elif key in {"retrieved_sources", "design_evidence"} and isinstance(value, list):
