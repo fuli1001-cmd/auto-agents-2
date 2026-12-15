@@ -109,6 +109,7 @@ def concern(origin, finding, proofs, basis):
 
 
 def extend(basis, draft, previous, pending, transition=None):
+    from . import intake_matrix, intake_scope
     from .intake_revision import TRACKING
     from .review_authority import response_contract
 
@@ -155,6 +156,19 @@ def extend(basis, draft, previous, pending, transition=None):
         "schedule": {f"r{i}": row for i, row in enumerate(draft["acceptance_schedule"], 1)},
         "pairs": comparisons(basis.get("revision")),
     }
+    settings = pending.get("spec", {}).get("contracts", {})
+    if intake_matrix.KEY in settings:
+        rows = intake_matrix.bind(pending["request"], settings)
+        if rows and pending["request"]["raw_requirements"] != basis["sources"]["input"]["text"]:
+            raise StateConflict("验收表与审查原文不一致。")
+        contract[intake_matrix.KEY] = settings[intake_matrix.KEY]
+        contract["inherited_count"] = len(rows)
+        contract["inspection"] = intake_scope.inspection(basis, draft, previous, contract)
+        for criterion in criteria:
+            if criterion["id"] == "stage:acceptance-schedule":
+                criterion["statement"] += " " + intake_scope.CHECK
+            if criterion["id"].startswith("product:"):
+                criterion["scheduled_rows"] = contract["inspection"]["groups"][criterion["id"][8:]]
     repair = pending.get("request", {}).get("repair_assessment") or {}
     progress = repair.get("progress") or {}
     if attempt and progress.get("tracking") == TRACKING:
@@ -351,6 +365,8 @@ def reading(payload, basis, material):
         "attempt": contract["attempt"],
         "records": lookup(contract, "controller_review_basis.intake_contract"),
     }
+    if "inspection" in contract:
+        view["intake_contract"]["inspection"] = contract["inspection"]
     if contract["concerns"]:
         short = {
             k: {field: v[field] for field in ("description", "resolution", "anchors")}
@@ -361,8 +377,21 @@ def reading(payload, basis, material):
         view["revision"] = required(revision_view(basis), "revision_comparison")
         view["original_revision"] = lookup(basis["revision"], "controller_review_basis.revision")
     payload["controller_review_basis"] = view
-    draft = payload["assessment"]
-    payload["assessment"] = required({**draft, "acceptance_schedule": contract["schedule"]}, "assessment")
+    draft = {**payload["assessment"], "acceptance_schedule": contract["schedule"]}
+    inspection = contract.get("inspection", {})
+    extra = ""
+    if inspection.get("reusable") and not payload.get("authority_completion"):
+        from .intake_scope import split
+        draft, unchanged = split(draft, inspection)
+        payload["unchanged_assessment"] = material(
+            unchanged, "unchanged_assessment",
+            "Previously satisfied unchanged groups. Consult for dependencies and quotations. "
+            "Read in full before approval.", required=False)
+        extra = (
+            " Assessment contains global fields and the changed and affected groups. "
+            "The unchanged_assessment material contains the remaining groups, with the original rN keys. "
+            "Review the affected groups first. Independently read and check both parts before approval.")
+    payload["assessment"] = required(draft, "assessment")
     for k in (
         "history",
         "review_feedback",
@@ -380,8 +409,9 @@ def reading(payload, basis, material):
     payload["controller_review_reading"] = {
         **payload["controller_review_reading"],
         "instruction": REVIEW
-        + " Full original input and answers appear as the criterion statements. The rN schedule in assessment "
-        "is the exact current allocation. Hashes bind the full immutable basis. Prior concerns are objections, "
+        + extra
+        + " Full original input and answers appear as the criterion statements. The rN keys name the exact "
+        "current allocation. Hashes bind the full immutable basis. Prior concerns are objections, "
         "not additional requirements. Inspect original records for disputed details.",
     }
 

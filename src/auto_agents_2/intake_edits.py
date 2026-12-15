@@ -1,7 +1,7 @@
 """Materialize sparse author proposals against an independently reviewed intake."""
 from copy import deepcopy
 
-from . import intake_contract, intake_evidence
+from . import intake_contract, intake_evidence, intake_matrix
 from .acceptance_clauses import AcceptanceClause, Gate, Producer, Proof
 from .faults import StateConflict
 from .models import (
@@ -91,6 +91,8 @@ def base_for(engine, run, parent, context):
         raise StateConflict("需求修订的原始验收条款与审查记录不符。")
     return {
         "review": proof["review_hash"],
+        **({intake_matrix.KEY: basis["intake_contract"][intake_matrix.KEY]}
+           if intake_matrix.KEY in basis["intake_contract"] else {}),
         "findings": {f"f{i}": item["description"] for i, item in enumerate(review["findings"], 1)},
         "rows": rows,
         **{k: draft[k] for k in ("requirements", "coverage", "verification", *Interface.model_fields) if k in draft},
@@ -115,6 +117,7 @@ def materialize(base, changes):
     rows = data.pop("rows")
     findings = data.pop("findings")
     data.pop("review")
+    data.pop(intake_matrix.KEY, None)
     touched = set()
     for edit in changes.edits:
         if edit.row in touched or edit.row not in rows or edit.finding not in findings:

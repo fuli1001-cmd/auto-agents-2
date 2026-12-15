@@ -94,6 +94,12 @@ class ResponseFields:
         self.intake_proof = None
         self.guide = {}
         self.defs = self.schema.get("$defs", {})
+        if "assignments" in self.schema["properties"] and context.get("controller_acceptance_rows"):
+            assignment = deepcopy(self.defs["Assignment"])
+            remove(assignment, "row")
+            lines = context["controller_acceptance_rows"]
+            self.positions(self.schema, "assignments", assignment, sorted(lines, key=lines.get),
+                           prefix="a", name="submitted_rows", identity=lambda key, row: {**row, "row": key})
         self._review()
         self._plan()
         self._recovery()
@@ -341,8 +347,14 @@ class ResponseFields:
         witnesses = {f"w{i}": ref for i, ref in enumerate(sorted({
             w for r in current for w in r.get("witnesses", [])}), 1)}
         self.guide["execution_witnesses"] = witnesses
+        inspection = basis.get("intake_contract", {}).get("inspection")
+        reusable = inspection["reusable"] if inspection and not supplement else {}
 
         def bind(cid, row):
+            if row == "confirmed" and cid in reusable:
+                # An explicit independent confirmation can reuse the earlier
+                # rationale. A missing or null decision still has no answer.
+                return {"criterion_id": cid, "status": "satisfied", "reason": reusable[cid], "findings": []}
             row = dict(row)
             refs = row.pop("witnesses", [])
             if any(f"[observation:{ref}]" in row["reason"] and key not in refs for key, ref in witnesses.items()):
@@ -352,6 +364,20 @@ class ResponseFields:
             return {**row, "criterion_id": cid}
 
         self.positions(owner, field, item, [r["id"] for r in current], prefix="c", name="criteria", identity=bind)
+        if reusable:
+            owner["properties"]["requirements_preserved"]["description"] = (
+                "True only after checking the whole current contract, both assessment parts and "
+                "all prior concerns against the full submitted input and answers.")
+            self.guide["confirmed_rule"] = (
+                "Only for eligible unchanged criteria, select 'confirmed' to reaffirm the previous "
+                "judgment and reason after checking all dependencies. Otherwise supply a fresh assessment "
+                "with any findings. Null means unknown. Recheck the entire contract before approval.")
+            self.guide["confirmable"] = {}
+            table = owner["properties"][field]["properties"]
+            for slot, cid in self.guide["criteria"].items():
+                if cid in reusable:
+                    self.guide["confirmable"][slot] = cid
+                    table[slot] = {"anyOf": [*table[slot]["anyOf"], {"type": "string", "enum": ["confirmed"]}]}
         available = {ref: key for key, ref in witnesses.items()}
         variants = {}
         for slot, criterion in zip(self.guide["criteria"], current, strict=True):

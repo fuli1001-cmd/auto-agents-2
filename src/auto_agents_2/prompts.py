@@ -168,6 +168,12 @@ class PromptCompiler:
                 task += " " + intake_edits.INSTRUCTIONS
         if product_review:
             task = intake_contract.REVIEW
+            inspection = context["controller_review_basis"]["intake_contract"].get("inspection")
+            if inspection:
+                from .intake_scope import CHECK, RECHECK
+                task += " " + CHECK
+                if inspection["reusable"]:
+                    task += " " + RECHECK
         if stage == "clarify" and contracts.get("intake_plan"):
             task += (" Check every submitted condition and observable outcome before sealing the draft. "
                      "For alternatives such as double-click, refresh and retry, account for each applicable "

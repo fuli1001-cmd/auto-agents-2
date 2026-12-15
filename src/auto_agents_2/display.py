@@ -299,6 +299,12 @@ class ProgressDisplay:
             self.message("上次的回复未能通过核对，正在重新获取需求验收范围。")
         elif kind == "research.html_budget_resumed":
             self.message(f"已保留调研报告及已核实的资料。正在按新的正文上限重新采集 {len(data['outcomes'])} 份资料。")
+        elif kind == "clarify.review_scope":
+            if data["eligible"]:
+                self.message(f"需求复审重点核对 {data['changed']} 项改动和 {data['affected']} 项关联要求，"
+                             f"另有 {data['eligible']} 项可复用上次判断，批准前仍须完整核对。")
+            elif data["inherited"]:
+                self.message(f"已保留原文中的 {data['inherited']} 条验收要求，正在完整审查 {data['total']} 项需求。")
         elif kind == "clarify.contract_transition":
             self.message(f"已保留旧审查的 {data['verified']} 项判断和 {data['concerns']} 条待核意见，"
                          "将直接核对现有草稿的业务需求和验收范围。")

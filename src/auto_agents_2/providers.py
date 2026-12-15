@@ -956,6 +956,13 @@ class ProviderRouter:
                                 if isinstance(transport, CodexTransport) else {})
             intake_writer = (stage == "clarify" and shared_launch is not None and access is not None
                              and access.mode == "candidate_write" and access.purpose == "specification")
+            if stage == "coverage_review" and not semantic_context.get("authority_completion"):
+                contract = (semantic_context.get("controller_review_basis") or {}).get("intake_contract", {})
+                if inspection := contract.get("inspection"):
+                    self.store.event(run_id, "clarify.review_scope", {
+                        "inherited": contract["inherited_count"], "total": len(inspection["groups"]),
+                        "changed": len(inspection["changed"]), "affected": len(inspection["affected"]),
+                        "eligible": len(inspection["reusable"])})
             self.store.event(run_id, "agent.started", {"attempt": aid, "operation": operation, "stage": stage,
                              **({"pause_evidence": 1} if intake_writer else {}),
                              **display_settings,
@@ -1433,6 +1440,7 @@ class ProviderRouter:
             prepared.response_fields_version = 4
         elif (not pinned_presentation(self.store, run_id, operation)
               and (context.keys() & {"controller_review_basis", "prototype_review_basis", "scope_allocation",
+                                     "controller_acceptance_rows",
                                      "controller_evidence_capabilities", "controller_research_acquisition",
                                      "delivery_design_input", "delivery_design_transition", "comparison_hash",
                                      "recording_review_binding"} or (context.get("workspace_authoring") or {}).get("repair_basis"))):

@@ -182,6 +182,9 @@ def _owner_spec(candidates, db, rid, owner):
         extra["acceptance_schedule"] = acceptance_clauses.VERSION
         if operation == "clarify" and spec.contracts.get("intake_evidence") == intake_contract.VERSION:
             extra["intake_evidence"] = intake_contract.VERSION
+            from . import intake_matrix
+            if intake_matrix.KEY in spec.contracts:
+                extra[intake_matrix.KEY] = digest(intake_matrix.baseline(request))
         else:
             extra.update(intake_evidence=intake_evidence.VERSION, intake_crosscheck=intake_evidence.CROSSCHECK)
     if (set(owner) != OWNER_FIELDS or owner["phase"] != "authoring" or owner["output_protocol"] != PROTOCOL

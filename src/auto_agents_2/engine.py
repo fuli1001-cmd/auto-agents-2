@@ -3857,7 +3857,7 @@ class WorkflowEngine:
         return await self._candidate_task(rid, task, base, plan, context)
 
     async def _candidate_intake(self, rid, integration, context, *, operation="clarify"):
-        from . import intake_contract, intake_edits, intake_evidence, intake_interruption
+        from . import intake_contract, intake_edits, intake_evidence, intake_interruption, intake_matrix
         from .candidate_workspace import CandidateRef, CandidateSpec
         from .models import IntakeMetadata
         from .candidate_preparation import ordinary_source
@@ -3903,12 +3903,17 @@ class WorkflowEngine:
             path = f"docs/requirements/{rid}.md"
             product_review = operation == "clarify" and isinstance(self.agent, ProviderRouter)
             edit_base = intake_edits.base_for(self, rid, parent, context) if product_review else None
+            matrix = {}
+            if product_review and (not edit_base or intake_matrix.KEY in edit_base):
+                matrix[intake_matrix.KEY] = (edit_base[intake_matrix.KEY] if edit_base else
+                                            digest(intake_matrix.baseline(context)))
             spec = CandidateSpec.for_run(self.store, run=rid, operation=operation, stage="clarify",
                 purpose="clarification_reentry" if operation != "clarify" else "specification",
                 generation=sequence, allowed_paths=[path], generated_paths=[path],
                 sensitive_paths=self.config.load().sensitive_paths,
                 contracts={"authority": digest(self.authority.identity(rid)), "input": digest(context.get("raw_requirements")),
                            "acceptance_schedule": ACCEPTANCE_VERSION,
+                           **matrix,
                            **({intake_edits.KEY: digest(edit_base)} if edit_base else {}),
                            **({"intake_evidence": intake_contract.VERSION} if product_review else
                               {"intake_evidence": intake_evidence.VERSION, "intake_crosscheck": intake_evidence.CROSSCHECK})})
@@ -3938,14 +3943,22 @@ class WorkflowEngine:
             outcome = await self.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"],
                 pending["request"], parent=CandidateRef.model_validate(pending["parent"]) if pending.get("parent") else None)
             authored = outcome.metadata
-            if intake_edits.KEY in pending["spec"]["contracts"]:
-                try:
+            try:
+                if intake_edits.KEY in pending["spec"]["contracts"]:
                     authored = intake_edits.materialize(edit_base, authored)
-                except ValueError as exc:
-                    raise Replan("clarify", str(exc)) from exc
+                elif isinstance(authored, intake_matrix.MappedIntake):
+                    authored = intake_matrix.materialize(intake_matrix.bind(context, pending["spec"]["contracts"]), authored)
+            except ValueError as exc:
+                raise Replan("clarify", str(exc)) from exc
             pending.update(candidate=outcome.candidate_ref.model_dump(), metadata=authored.model_dump(), phase="authored")
             self.store.checkpoint(rid, key, pending)
         metadata = IntakeMetadata.model_validate(pending["metadata"])
+        if intake_matrix.KEY in pending["spec"]["contracts"] and not metadata.questions:
+            rows = intake_matrix.bind(context, pending["spec"]["contracts"])
+            try:
+                intake_matrix.require_preserved(rows, metadata.acceptance_schedule or [])
+            except ValueError as exc:
+                raise Replan("clarify", str(exc)) from exc
         if (metadata.acceptance_schedule is not None
                 and pending["spec"]["contracts"].get("acceptance_schedule") != ACCEPTANCE_VERSION):
             raise StateConflict("This requirements candidate has no reservation for a new acceptance schedule")
