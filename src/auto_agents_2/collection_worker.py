@@ -101,7 +101,7 @@ def attachment_inventory(directory, policy):
             'entries': sorted(rows, key=lambda row: row['path'])}
 
 
-def execute(root, request):
+def execute(root, request, *, body=None):
     artifacts = ArtifactStore(root)
     action = request["action"]
     if action == "attachment_inventory":
@@ -118,10 +118,12 @@ def execute(root, request):
             raise
         kind = "text/plain"
     else:
-        raw = base64.b64decode(request["raw"], validate=True)
-        if len(raw) > MAX_REQUIREMENTS_BYTES:
-            raise ValueError("Document exceeds acquisition limit")
+        from .http_body import research_body_limit
         kind = request["mime"]
+        raw = body if body is not None else base64.b64decode(request["raw"], validate=True)
+        limit = research_body_limit(kind) if action == "research" else MAX_REQUIREMENTS_BYTES
+        if len(raw) > limit:
+            raise ValueError("Document exceeds acquisition limit")
     if action == "research":
         from .research_sections import extract_sections
         text, encoding, sections = extract_sections(raw, kind, source_url=request["final_url"])
@@ -140,15 +142,35 @@ def execute(root, request):
                 "encoding": encoding, "captured_at": now(), "extractor_version": "structured-text-v4",
                 "raw": raw_ref, "artifact": extracted, "hash": extracted["hash"],
                 "section_index": artifacts.put(sections, "research_section_index")}
-    return {**metadata, "manifest": artifacts.put(metadata, "research_manifest"), "excerpt": text}
+    return {**metadata, "manifest": artifacts.put(metadata, "research_manifest"),
+            **({"excerpt": text} if body is None else {})}
+
+
+def read_request(stream):
+    from .http_body import research_body_limit
+
+    raw = stream.readline(8 * 1024**2 + 1)
+    if len(raw) > 8 * 1024**2:
+        raise ValueError("Collection request exceeds limit")
+    request = json.loads(raw)
+    if "body_bytes" not in request:
+        if stream.read(1):
+            raise ValueError("Trailing collection request")
+        return request, None
+    size = request.pop("body_bytes")
+    if (request["action"] != "research" or "raw" in request or type(size) is not int
+            or not 0 < size <= research_body_limit(request["mime"])):
+        raise ValueError("Invalid research body header")
+    body = stream.read(size + 1)
+    if len(body) != size:
+        raise ValueError("Research body size mismatch")
+    return request, body
 
 
 def main():
     try:
-        raw = sys.stdin.buffer.read(8 * 1024**2 + 1)
-        if len(raw) > 8 * 1024**2:
-            raise ValueError("Collection request exceeds limit")
-        result = execute(Path(sys.argv[1]), json.loads(raw))
+        request, body = read_request(sys.stdin.buffer)
+        result = execute(Path(sys.argv[1]), request, body=body)
         reply = {"result": result}
     except CollectionError as exc:
         reply = {"error": str(exc), "details": exc.details}

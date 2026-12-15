@@ -77,6 +77,7 @@ FAILURE_REASONS = {
     "permission": "缺少完成此操作的权限",
     "missing_file": "找不到需要的文件或程序",
     "invalid_structured_response": "模型回复未通过核对",
+    "PROVIDER_STDOUT_UNVERIFIED": "标准输出中有未核实的事件，模型结果未被采纳",
     "unavailable": "本次未能从模型服务取得结果",
     "prototype_route": "需要检查的原型页面找不到或无法确定",
     "prototype_ambiguous_action": "一个检查动作同时找到了多个页面元素",
@@ -296,6 +297,8 @@ class ProgressDisplay:
             self.message("已找到上次的成果和检查记录，正在按本阶段的要求重新审查。")
         elif kind == "acceptance.response_correction":
             self.message("上次的回复未能通过核对，正在重新获取需求验收范围。")
+        elif kind == "research.html_budget_resumed":
+            self.message(f"已保留调研报告及已核实的资料。正在按新的正文上限重新采集 {len(data['outcomes'])} 份资料。")
         elif kind == "clarify.contract_transition":
             self.message(f"已保留旧审查的 {data['verified']} 项判断和 {data['concerns']} 条待核意见，"
                          "将直接核对现有草稿的业务需求和验收范围。")

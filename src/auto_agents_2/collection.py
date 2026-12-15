@@ -45,7 +45,15 @@ async def run_collection(root, request, *, timeout=30, paths=()):
         root.parent, dict(os.environ), root, [root, *paths])
     async def exchange():
         async def send():
-            process.stdin.write(json.dumps(request).encode())
+            if request.get("action") == "research" and isinstance(request.get("raw"), bytes):
+                raw = request["raw"]
+                header = {k: v for k, v in request.items() if k != "raw"}
+                process.stdin.write(json.dumps({**header, "body_bytes": len(raw)}).encode() + b"\n")
+                for start in range(0, len(raw), 65536):
+                    process.stdin.write(raw[start:start + 65536])
+                    await process.stdin.drain()
+            else:
+                process.stdin.write(json.dumps(request).encode())
             await process.stdin.drain()
             process.stdin.close()
         async def receive(stream, limit):

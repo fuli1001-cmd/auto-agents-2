@@ -522,6 +522,25 @@ class CandidateWorkspace:
             raise StateConflict("Candidate identity changed; preserve its directory")
         return data
 
+    def unaccepted_document_hash(self, ref, data, document):
+        """Bind a cleaned writer's private tree without treating any of its edits as a proposal."""
+        from .skill_candidates import require_binding
+        require_binding(self, ref, data)
+        initial = self.artifacts.json(ref.seal)
+        if (initial["origin"] != "baseline" or initial["candidate"] != ref.id
+                or initial["predecessor"] != (data["parent"] or {}).get("seal")):
+            raise StateConflict("Unaccepted document lost its original input seal")
+        live = collect(Path(ref.source), sensitive_paths=data["spec"]["sensitive_paths"],
+                       placeholders=data["placeholders"], expected_root=[*ref.directory_identity, ref.directory_mode],
+                       comparison=ref.version, private_root=self.store.root)
+        for change in delta(initial["entries"], live):
+            path, after = change["path"], change["after"]
+            if not (path == document and after and after["kind"] == "file" and after["mode"] == 0o644
+                    or Path(path) in Path(document).parents and change["before"] is None
+                    and after == {"kind": "directory", "mode": 0o755}):
+                raise StateConflict("Unaccepted writer changed files outside the original document scope")
+        return digest(live)
+
     def derived_ref(self, ref):
         """Reconcile only this candidate's durable, contiguous controller derivations."""
         data = self.store.get(ref.run, self._key(ref.id), {})

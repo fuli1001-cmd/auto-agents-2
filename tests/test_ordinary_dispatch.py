@@ -92,7 +92,8 @@ first_review = pathlib.Path(__file__).with_name("inert-first-coverage-review")
 bad_method = "Research requires an invented implementation method."
 research_lineage = case.startswith("research-lineage")
 mixed_history = case == "research-lineage-mixed"
-acquisition_format = case == "research-lineage-format-acquisition"
+html_recheck = case == "research-lineage-html"
+acquisition_format = case == "research-lineage-format-acquisition" or html_recheck
 revised_method = ("Research now requires a different invented implementation method." if mixed_history
                   else "Any suitable implementation method can satisfy the requirement.")
 if case == "allocation-completion" and context.get("scope_allocation"):
@@ -381,6 +382,11 @@ elif research_lineage and "workspace_authoring" in context and "controller_resea
     url = "https://docs.example.test/replacement" if acquisition_format and acquisition else "https://docs.example.test/spec"
     result = DocumentMetadata(summary="Offline research", sources=[SourceEvidence(
         url=url, claim="The README is preserved", version="fixture-v1")]).model_dump(mode="json")
+    if html_recheck and not acquisition:
+        result["sources"].append({**result["sources"][0], "url": "https://docs.example.test/cached"})
+    if html_recheck and acquisition:
+        doc.write_text("Never accept this rejected writer's draft.")
+        print("EXAMPLE_UNVERIFIED_STDOUT", flush=True)
     if acquisition_format and acquisition:
         result = ResearchRecoveryMetadata(**result, acquisition_resolution={
             "episode_id": acquisition["episode_id"], "status": "ready", "missing_information": [],
@@ -391,7 +397,11 @@ elif research_lineage and "workspace_authoring" in context and "controller_resea
 elif research_lineage and context.get("review_kind") == "research":
     basis = context["controller_review_basis"]
     correction = basis["correction"]
-    source, = context["retrieved_sources"]
+    if html_recheck:
+        source, cached = context["retrieved_sources"]
+        assert cached["url"].endswith("/cached") and source["url"].endswith("/spec")
+    else:
+        source, = context["retrieved_sources"]
     assert source["excerpt"].strip() == "Verified fixture reference for the retained README"
     assert "raw-only" not in prompt and source["raw_response"]["required_read"] is False
     raw = source["raw_response"]["artifact"]
@@ -464,7 +474,7 @@ elif "workspace_authoring" in context:
             result["coverage"].append({**result["coverage"][0], "requirement_id": cid})
     if case == "metadata-multifield":
         result.pop("summary")
-    if (not research_lineage and case != "metadata-multifield"
+    if ((not research_lineage or html_recheck) and case != "metadata-multifield"
             and context["workspace_authoring"]["contracts"].get("acceptance_schedule")):
         result["acceptance_schedule"] = [dict(key="preserve-readme", requirement_id="R1", acceptance_index=0,
             behavior="The fixture README remains present", source_ref="input", quote=context["raw_requirements"],

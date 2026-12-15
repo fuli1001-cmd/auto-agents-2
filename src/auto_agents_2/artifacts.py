@@ -204,10 +204,10 @@ class ArtifactStore:
         if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
             raise ValueError("Invalid artifact address")
         path = self.root / sha[:2] / sha
-        if ref.get("kind") == "research_response":
-            from .http_body import MAX_BODY
+        if ref.get("kind") in {"research_response", "research_extracted"}:
+            from .http_body import MAX_RESEARCH_HTML
             from .safe_files import read_regular
-            data = read_regular(path, MAX_BODY)
+            data = read_regular(path, MAX_RESEARCH_HTML)
             if type(ref.get("bytes")) is not int or len(data) != ref["bytes"]:
                 raise ValueError("Research response size differs from its reference")
         else:

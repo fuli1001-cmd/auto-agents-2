@@ -44,6 +44,7 @@ from . import prototype_review_slots
 from .provider_failure import (
     COMMAND_DENIAL_DIAGNOSTIC,
     NativeProtocolIncompatible,
+    NativeStdoutRejected,
     ProviderFailureFacts,
     denial_diagnostic,
     failure_evidence,
@@ -984,10 +985,10 @@ class ProviderRouter:
 
             def decode(line):
                 nonlocal session
+                event = failure_facts.parse_event(line, load_json)
+                if event is None:
+                    return
                 try:
-                    event = load_json(line)
-                    if not isinstance(event, dict):
-                        raise ValueError("Expected object")
                     try:
                         failure_facts.event(event)
                     except (ValueError, TypeError, RecursionError):
@@ -1010,10 +1011,8 @@ class ProviderRouter:
                         detail = what + ("执行中" if typ == "item.started" else "已返回")
                     if detail:
                         observe("stdout", detail, force=True)
-                except (ValueError, TypeError):
-                    failure_facts.stream("stdout_non_json", line)
-                    errors.append(scrub_text(line.decode(errors="replace")[:2000], secret_values))
-                    del errors[:-100]
+                except (ValueError, TypeError) as exc:
+                    raise ProviderError("Malformed provider progress event") from exc
 
             try:
                 scope = current_call(self.store, run_id, stage, operation)
@@ -1351,10 +1350,12 @@ class ProviderRouter:
                     lambda: self.store.add_usage(run_id, eff["provider"], aid, "invocation", decoder.usage.model_dump()),
                     lambda: self.store.event(run_id, "agent.finished", {"attempt": aid, "complete": decoder.finished,
                         "outcome": outcome, "last_output": last_output,
+                        **failure_facts.stdout_summary(),
                         **({"failure_observation": failure_ref, "failure_observation_status": "saved"}
                            if failure_ref is not None else
                            {"failure_observation_status": "unavailable"} if outcome == "error" else {}),
-                        "diagnostic": ("invalid_structured_response" if isinstance(failure_error, InvalidStructuredResponse)
+                        "diagnostic": (NativeStdoutRejected.code if isinstance(failure_error, NativeStdoutRejected)
+                            else "invalid_structured_response" if isinstance(failure_error, InvalidStructuredResponse)
                             else getattr(decoder, "failure_diagnostic", "") or
                             diagnostic_summary(decoder.error or getattr(decoder, "stream_error", "") or "".join(errors))) if outcome == "error" else ""}))
                 if outcome == "success" and process is not None and cache_invocation.get("handle"):

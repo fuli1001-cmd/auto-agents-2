@@ -11,7 +11,7 @@ from .faults import StateConflict
 from .managed_process import ManagedProcess, spawn_managed
 from .ordinary_business_mounts import prepare_business_policy, require_adapter_outside_project
 from .provider_cleanup import fact
-from .provider_failure import NativeProtocolIncompatible
+from .provider_failure import NativeProtocolIncompatible, NativeStdoutRejected
 from .provider_permissions import ProviderInvocationPolicy
 from .safe_files import read_regular
 from .skill_projection import prepare_projection
@@ -79,14 +79,29 @@ def native_result(kind, decoder, facts, process, output, *, load_json=json.loads
     if kind == "antigravity":
         _, parsed = decoder.require_agy_native_result(facts, returncode=process.returncode)
         return parsed
-    facts.require_compatible_protocol(decoder, returncode=process.returncode,
-                                     expected_session=decoder.session or None)
+    try:
+        facts.require_compatible_protocol(decoder, returncode=process.returncode,
+                                          expected_session=decoder.session or None)
+    except NativeStdoutRejected:
+        # Diagnose the response independently. A matching file never clears
+        # unknown activity in the event stream or authorizes another launch.
+        try:
+            _codex_result(decoder, output, load_json)
+        except NativeProtocolIncompatible:
+            facts.result_agreement = "unverified"
+        else:
+            facts.result_agreement = "matched"
+        raise
+    return _codex_result(decoder, output, load_json)
+
+
+def _codex_result(decoder, output, load_json):
     try:
         parsed = load_json(read_regular(output, 32 * 1024 * 1024))
         if (str(UUID(decoder.session)) != decoder.session or len(decoder.messages) != 1
                 or load_json(decoder.messages[0]) != parsed):
             raise ValueError
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError, RecursionError):
         raise NativeProtocolIncompatible("Native Codex result file and same-session terminal output must agree") from None
     return parsed
 

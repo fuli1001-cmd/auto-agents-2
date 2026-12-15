@@ -17,7 +17,7 @@ from .errors import (
     ResearchURLRejected,
     http_failure_details,
 )
-from .http_body import ACQUISITION_TIMEOUT, acquisition_deadline, read_body
+from .http_body import ACQUISITION_TIMEOUT, MAX_BODY, acquisition_deadline, read_body, research_body_limit
 from .managed_process import joined
 from .models import SourceEvidence
 from .network import PublicHTTPTransport, public_address
@@ -150,11 +150,16 @@ class ResearchService:
                                     final = urljoin(final, response.headers["location"])
                                     continue
                                 response.raise_for_status()
-                                try:
-                                    data = await read_body(response)
-                                except DocumentBodyLimitExceeded as error:
-                                    raise history.document_failure(error) from None
                                 mime = response.headers.get("content-type", "")
+                                limit = research_body_limit(mime)
+                                encoded = response.headers.get("content-encoding", "identity").strip().lower()
+                                try:
+                                    data = await read_body(response, MAX_BODY if encoded != "identity" else limit,
+                                                           decoded_limit=limit)
+                                except DocumentBodyLimitExceeded as error:
+                                    # A rejection under the new budget is never a legacy recheck.
+                                    error.details["research_body_policy"] = "html-v1"
+                                    raise history.document_failure(error) from None
                                 break
                             except Exception as error:
                                 observed_error = error
@@ -200,8 +205,15 @@ class ResearchService:
         import base64
 
         from .collection import run_collection
+        payload = data if len(data) > MAX_BODY else base64.b64encode(data).decode()
         result = await run_collection(self.artifacts.store.root, {"action": "research", "source": url,
-            "final_url": final, "mime": mime, "raw": base64.b64encode(data).decode()}, timeout=ACQUISITION_TIMEOUT)
+            "final_url": final, "mime": mime, "raw": payload}, timeout=ACQUISITION_TIMEOUT)
+        if isinstance(payload, bytes):
+            # The helper returns immutable references, not a second large JSON encoding.
+            if result["raw"]["hash"] != digest(data) or result["hash"] != result["artifact"]["hash"]:
+                raise AA2Error("Large research document does not match its collection receipt")
+            read = asyncio.to_thread(self.artifacts.bytes, result["artifact"])
+            result["excerpt"] = (await joined(asyncio.create_task(read))).decode()
         if resolver is not None or policy is not None:
             evidence = resolver.evidence() if resolver is not None else {}
             if policy is not None:

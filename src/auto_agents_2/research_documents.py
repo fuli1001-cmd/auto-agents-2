@@ -13,12 +13,12 @@ from urllib.parse import urldefrag, urlsplit
 
 from .errors import AA2Error
 from .faults import StateConflict
-from .http_body import MAX_BODY
+from .http_body import MAX_RESEARCH_HTML, research_body_limit
 from .safe_files import read_regular
 from .util import digest, identifier
 
 MAX_CAUSE_ATTEMPTS = 3  # Initial capture plus at most two retries of one stable cause.
-MAX_PROJECTED_RAW_BYTES = 32 * 1024**2
+MAX_PROJECTED_RAW_BYTES = 96 * 1024**2
 REF_KINDS = {"raw": "research_response", "artifact": "research_extracted",
              "manifest": "research_manifest", "section_index": "research_section_index"}
 CAUSE_FIELDS = ("category", "error_type", "connection_phase", "connection_scope",
@@ -114,7 +114,7 @@ def commit(store, rid, dispatch, expected, updates, event):
 
 
 def _artifact(store, db, rid, ref, kind):
-    limit = MAX_BODY if kind == REF_KINDS["raw"] else 32 * 1024**2
+    limit = MAX_RESEARCH_HTML if kind == REF_KINDS["raw"] else 32 * 1024**2
     if (type(ref) is not dict or set(ref) != {"hash", "kind", "bytes"}
             or ref.get("kind") != kind or type(ref.get("bytes")) is not int
             or not 0 <= ref["bytes"] <= limit
@@ -145,7 +145,10 @@ def raw_response_materials(store, rid, rows):
             sha = ref.get("hash") if isinstance(ref, dict) else None
             if isinstance(sha, str) and selected.get(sha) == ref:
                 continue
-            total += len(_artifact(store, db, rid, ref, REF_KINDS["raw"]))
+            size = len(_artifact(store, db, rid, ref, REF_KINDS["raw"]))
+            if size > research_body_limit(retrieval.get("mime_type", "")):
+                raise StateConflict("Research document exceeds its media type limit")
+            total += size
             if total > MAX_PROJECTED_RAW_BYTES:
                 raise StateConflict("Research response materials exceed the aggregate byte limit")
             selected[sha] = ref
@@ -164,6 +167,8 @@ def validate_capture(store, rid, url, retrieval):
         raise StateConflict("Research document source, manifest or extractor is invalid")
     with store.connect() as db:
         bodies = {key: _artifact(store, db, rid, retrieval[key], kind) for key, kind in REF_KINDS.items()}
+        if len(bodies["raw"]) > research_body_limit(retrieval["mime_type"]):
+            raise StateConflict("Research document exceeds its media type limit")
         try:
             manifest = json.loads(bodies["manifest"])
             index = json.loads(bodies["section_index"])
@@ -304,6 +309,10 @@ class ResearchDocumentLedger:
                     for row in outcomes for failure in self.failures(row)]
         if observed:
             last, failure = observed[-1]
+            if record.get("html_recheck") and len(outcomes) == len(observed) == 1:
+                from .research_capture_resume import eligible
+                if eligible(self, record, last, failure):
+                    return None
             # A consumed prerequisite covers only its exact old refusal.
             # It never skips later failures or resets any cause's attempt count.
             for row, fact in reversed(observed):

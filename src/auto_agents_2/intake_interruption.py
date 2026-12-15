@@ -1,16 +1,14 @@
 """Retire a confirmed, interrupted clarification writer without reusing its lease or output."""
 import json
 import os
-from pathlib import Path
 
 from . import intake_edits
 from .authoring import author_context
-from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess, collect, delta
+from .candidate_workspace import CandidateRef, CandidateSpec, WorkspaceAccess
 from .faults import StateConflict
 from .ordinary_managed_launch import require_controller_lock
 from .provider_cleanup import require as require_cleanup
 from .review_authority import source_identity
-from .skill_candidates import require_binding
 from .util import digest
 
 
@@ -47,22 +45,6 @@ def _events(db, run, operation, attempt):
                        "ORDER BY seq LIMIT 1", (run, finished)).fetchone()
     _require(first and json.loads(first[0]).get("status") == "PAUSED")
     return events["agent.started"], events["agent.spawned"]
-
-
-def _source(candidates, ref, data, document):
-    require_binding(candidates, ref, data)
-    initial = candidates.artifacts.json(ref.seal)
-    _require(initial["origin"] == "baseline" and initial["candidate"] == ref.id
-             and initial["predecessor"] == (data["parent"] or {}).get("seal"))
-    live = collect(Path(ref.source), sensitive_paths=data["spec"]["sensitive_paths"],
-                   placeholders=data["placeholders"], expected_root=[*ref.directory_identity, ref.directory_mode],
-                   comparison=ref.version, private_root=candidates.store.root)
-    for change in delta(initial["entries"], live):
-        path, after = change["path"], change["after"]
-        _require(path == document and after and after["kind"] == "file" and after["mode"] == 0o644
-                 or Path(path) in Path(document).parents and change["before"] is None
-                 and after == {"kind": "directory", "mode": 0o755})
-    return digest(live)
 
 
 def inspect(engine, rid, pending, db):
@@ -140,7 +122,7 @@ def inspect(engine, rid, pending, db):
         _require(provider == "codex" and "clean_interruption" not in cleanup)
     return {"owner": pending, "claim_key": claim_key, "claim": claim, "author": author,
             "cleanup": cleanup, "provider_cleanup": fact, "candidate": data,
-            "tree": _source(candidates, ref, data, document)}
+            "tree": candidates.unaccepted_document_hash(ref, data, document)}
 
 
 def publish(engine, rid, interrupted, successor):

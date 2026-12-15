@@ -157,6 +157,14 @@ def known_exception(error, phase):
             action="检查这次模型回复的失败记录。",
             resume_condition="核对完成后，从当前阶段继续。",
             evidence_refs=failure_references(error), evidence=error.evidence), reason_code=error.code, phase=phase)
+    from .provider_failure import NativeProtocolIncompatible
+    if isinstance(error, NativeProtocolIncompatible):
+        from .installation_failure import failure_references
+        return HumanIntervention(HumanRequirement(kind="external_input",
+            reason=error.user_reason,
+            action="请暂停并检查该次调用的结构化输出和清理记录。",
+            resume_condition="由控制器核对调用记录并确认可用的恢复路径。",
+            evidence_refs=failure_references(error), evidence=error.evidence), reason_code=error.code, phase=phase)
     if isinstance(error, (ConfigurationError, ProviderError)):
         from .installation_failure import failure_references
         requirement = HumanRequirement(kind="external_input",

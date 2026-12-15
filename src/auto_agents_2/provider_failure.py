@@ -303,6 +303,13 @@ def verified_refresh_lines(fact):
 class NativeProtocolIncompatible(ProviderError):
     """An observed capability refusal, never transport retry or failover authority."""
 
+    user_reason = "模型调用的完成记录或结果一致性未通过核对。"
+
+
+class NativeStdoutRejected(NativeProtocolIncompatible):
+    code = "PROVIDER_STDOUT_UNVERIFIED"
+    user_reason = "模型调用已结束，标准输出中有未核实的事件，结果未被采纳。"
+
 
 class ProviderFailureFacts:
     """Observe protocol facts independently of the decoder's acceptance decisions."""
@@ -326,6 +333,56 @@ class ProviderFailureFacts:
         self.sources = set()
         self.streams = {}
         self._stderr_prefix = bytearray()
+        self._line = 0
+        self._events = 0
+        self._stdout_counts = {}
+        self._stdout_lines = []
+        self.result_agreement = None
+
+    def parse_event(self, line, load_json):
+        """Parse one stdout frame. Only exact, content-free framing exceptions are benign."""
+        self._line += 1
+        offset = None
+        harmless = False
+        if self.kind == "codex" and not line.strip(b" \t\r"):
+            category, harmless = "blank", True
+        elif (self.kind == "codex" and not self._events and not self._stdout_counts.get("stdin_notice")
+              and (len(line) + 1, hashlib.sha256(line + b"\n").hexdigest()) in _CODEX_STDIN_NOTICES):
+            category, harmless = "stdin_notice", True
+        else:
+            try:
+                event = load_json(line)
+            except UnicodeDecodeError as error:
+                category, offset = "invalid_encoding", error.start
+            except json.JSONDecodeError as error:
+                category, offset = "invalid_json", error.pos
+            except (TypeError, ValueError, RecursionError):
+                # Includes duplicate fields rejected by the strict loader.
+                category = "strict_json_rejected"
+            else:
+                if isinstance(event, dict):
+                    self._events += 1
+                    return event
+                category = "non_object"
+        self._stdout_counts[category] = self._stdout_counts.get(category, 0) + 1
+        if harmless:
+            return None
+        self.stream("stdout_non_json", line)
+        if len(self._stdout_lines) < 64:
+            self._stdout_lines.append({
+                "line": self._line, "classification": category, "bytes": len(line),
+                "sha256": hashlib.sha256(line).hexdigest(), "offset": offset,
+                "phase": "after_terminal" if self.result_seen else "events" if self._events else "prefix",
+                "signals": native_signals(line[:4096].decode(errors="replace")),
+                "sample_truncated": len(line) > 4096,
+            })
+        return None
+
+    def stdout_summary(self):
+        if not self._stdout_counts:
+            return {}
+        return {"stdout_counts": dict(self._stdout_counts),
+                "unverified_lines": self.streams.get("stdout_non_json", {}).get("chunks", 0)}
 
     def stream(self, source, chunk):
         state = self.streams.setdefault(source, {"bytes": 0, "chunks": 0, "digest": hashlib.sha256()})
@@ -456,9 +513,11 @@ class ProviderFailureFacts:
                    if self.kind == "antigravity" else False)
         if (decoder.kind != self.kind or returncode != 0 or not self.result_seen
                 or not self.projection_complete or self.terminal_count != 1 or self.failure_count
-                or self._protocol_activity_after_terminal or not success or not decoder.finished or decoder.error
-                or "stdout_non_json" in self.sources):
+                or self._protocol_activity_after_terminal or not success or not decoder.finished or decoder.error):
             raise NativeProtocolIncompatible("Selected provider operation did not demonstrate a complete structured protocol")
+        if "stdout_non_json" in self.sources:
+            raise NativeStdoutRejected("Selected provider operation did not demonstrate a complete structured protocol"
+                                       " (unverified stdout events)")
         if expected_session is not None and (not expected_session or self._protocol_session_drift
                 or self._protocol_session != expected_session or decoder.session != expected_session):
             raise NativeProtocolIncompatible("Selected provider did not demonstrate continuation of the required native session")
@@ -473,6 +532,11 @@ class ProviderFailureFacts:
         streams = {source: {"bytes": state["bytes"], "chunks": state["chunks"], "sha256": state["digest"].hexdigest()}
                    for source, state in self.streams.items()}
         diagnostic = {}
+        if self._stdout_counts:
+            diagnostic.update(self.stdout_summary(), stdout_lines=self._stdout_lines)
+            diagnostic["stdout_lines_truncated"] = diagnostic["unverified_lines"] > len(self._stdout_lines)
+        if self.result_agreement:
+            diagnostic["result_agreement"] = self.result_agreement
         if "stderr" in streams:
             sample = self._stderr_prefix.decode(errors="replace")
             stamp = sample[:_STAMP_LENGTH]
