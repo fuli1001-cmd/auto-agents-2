@@ -188,7 +188,10 @@ class ResponseFields:
         self.guide["product_scope"] = (
             "One assessment per position. Check the full input and all submitted answers, the actual document "
             "and each requirement's scheduled outcomes. Never use later_stage here. Report all concrete product "
-            "gaps together. Test cases for a stated outcome belong to the scheduled gate.")
+            "gaps together. Test cases for a stated outcome belong to the scheduled gate. "
+            "For a missing submitted behavior, quote the exact governing clause from the original input "
+            "or applicable answer inside 「」 in the finding's evidence. Distinguish it from candidate text. "
+            "Describe the correction directly when the expectation is already stated.")
         if contract["concerns"]:
             self.guide["prior_concern_rules"] = (
                 "For approval include every hN exactly once in resolutions. Group only concerns supported by "

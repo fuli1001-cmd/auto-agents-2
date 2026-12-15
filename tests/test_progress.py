@@ -62,6 +62,19 @@ def test_live_steps_keep_history_and_isolate_parallel_output(monkeypatch):
     assert "最近输出" not in output.getvalue()
 
 
+def test_product_review_shows_resolution_and_remaining_work_separately():
+    output = StringIO()
+    display = ProgressDisplay(Console(file=output, width=200), False)
+    display.event(event("clarify.contract_resumed", 101, previously_blocked_passed=5, count=3,
+                        mode="retarget", stopped=False))
+    display.event(event("clarify.contract_rejected", 102, count=3, mode="stalled", stopped=True))
+    display.close()
+    text = output.getvalue()
+    assert "解决了上轮 5 条意见" in text and "本轮有 3 条阻断意见" in text
+    assert "继续修订新发现的遗漏" in text and "已保存审查记录" in text
+    assert "需核对具体预期" not in text
+
+
 def test_plain_output_only_records_step_transitions():
     output = StringIO()
     display = ProgressDisplay(Console(file=output, width=200), False)

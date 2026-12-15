@@ -1,9 +1,39 @@
 """Choose the next product edit from independent decisions on the same submitted scope."""
 
-from collections import defaultdict
+import re
+from collections import Counter, defaultdict
 
 from .faults import StateConflict
 from .util import digest
+
+TRACKING = "submitted-clauses-v1"
+_QUOTES = re.compile(r'「([^」]+)」|“([^”]+)”|"([^"\n]+)"')
+_BOUNDARY = re.compile(r"[。！？；;|\n]|[.!?](?=\s|$)")
+
+
+def _anchor(sources, item, finding):
+    """Only immutable submitted text can give a broad criterion finer granularity.
+
+    Normalize expanding or shortening a citation to the same source clause.
+    Candidate prose, reviewer wording and row numbers are not stable identities.
+    """
+    if item["kind"] not in {"defect", "evidence_gap"}:
+        return None
+    quotes = [match[match.lastindex] for match in _QUOTES.finditer(finding["evidence"])]
+    if item["criterion_id"] == "input:goals" or item["criterion_id"].startswith("answer:"):
+        quotes.append(item["source_quote"])
+    for quote in quotes:
+        quote = quote.strip()
+        if not quote or not any(c.isalnum() for c in quote):
+            continue
+        hits = [(name, text) for name, text in sources.items() if quote in text]
+        if len(hits) != 1:
+            continue
+        name, text = hits[0]
+        start = text.index(quote)
+        if start == text.rfind(quote):
+            return name, sum(1 for _ in _BOUNDARY.finditer(text, 0, start))
+    return None
 
 
 def _content(draft):
@@ -20,17 +50,21 @@ def _content(draft):
     return digest([structure, documents])
 
 
-def _blockers(proof):
+def _blockers(proof, topics=None):
     """Use criterion identities and controller-bound findings, never a model's summary or score."""
     from .intake_contract import concern
+    from .intake_evidence import _sources
 
     result = defaultdict(set)
+    sources = _sources(proof["basis"])
     for item in proof["review"]["authority"]["findings"]:
         if item["kind"] == "advisory":
             continue
         finding = proof["review"]["findings"][item["finding_index"]]
         record = concern(proof["review_hash"], finding, [item], proof["basis"])
         result[item["criterion_id"]].add(record["identity"])
+        if topics is not None:
+            topics[record["identity"]] = _anchor(sources, item, finding)
     if not result:
         raise StateConflict("需求退回缺少已核实的阻断意见。")
     return dict(result)
@@ -81,15 +115,42 @@ def _comparison(prior, current, passed, dispositions):
     return closed, unknown
 
 
-def evaluate(engine, rid, proof, guards):
-    """Only a verified new low can replenish automatic recovery strategies."""
+def _outcomes(previous, current, old_topics, topics, passed, dispositions):
+    """Match surviving objections before crediting independently verified closures."""
+    # If either side is ambiguous, compare the whole position conservatively.
+    # Otherwise an issue that moves to a different row still counts as open.
+    broad = {pos for rows, links in ((previous, old_topics), (current, topics))
+             for pos, ids in rows.items() if any(links[k] is None for k in ids)}
+    old, new, verified = Counter(), Counter(), Counter()
+    for pos, ids in previous.items():
+        for k in ids:
+            key = pos if pos in broad else old_topics[k]
+            old[key] += 1
+            if pos in passed or k in dispositions:
+                verified[key] += 1
+    for pos, ids in current.items():
+        new.update(pos if pos in broad else topics[k] for k in ids)
+    gone = old - new
+    closed = sum((gone & verified).values())
+    return closed, sum(gone.values()) - closed
+
+
+def evaluate(engine, rid, proof, guards, *, legacy=False):
+    """Reconstruct each verified edit. A new low alone can reset exhausted methods."""
     previous = best = None
     best_passed, best_rows = set(), {}
     best_count = fewest = None
     drafts, tried, seen_positions = set(), set(), set()
     initial_scope = set()
+    contract = proof["basis"]["intake_contract"]
+    # Reconstruct methods already spent under the earlier policy exactly. The
+    # first upgraded handoff, including a paused one, takes effect at its review.
+    since = contract.get("tracking_from", contract["attempt"])
+    seen_topics, prior_topics, resolved = set(), {}, set()
     for current in _chain(engine, rid, proof, guards):
-        open_rows = _blockers(current)
+        tracking = not legacy and current["basis"]["intake_contract"]["attempt"] >= since
+        topics = {}
+        open_rows = _blockers(current, None if legacy else topics)
         remaining = sum(map(len, open_rows.values()))
         content = _content(current["owned_candidate"])
         passed = {
@@ -103,6 +164,11 @@ def evaluate(engine, rid, proof, guards):
         regression = []
         reference = best
         new_positions = sorted(open_rows.keys() - seen_positions)
+        known_now = set(topics.values()) - {None}
+        fresh = known_now - seen_topics
+        continuing = known_now & set(prior_topics.values())
+        reopened = known_now - fresh - continuing
+        first_closures = set()
         if previous is None:
             mode = "revise"
             initial_scope = passed | open_rows.keys()
@@ -113,8 +179,23 @@ def evaluate(engine, rid, proof, guards):
                 for choice in current["review"]["authority"].get("resolutions", [])
                 for name in choice["concerns"]
             }
-            closed, unknown = _comparison(previous, open_rows, passed, dispositions)
+            if tracking:
+                closed, unknown = _outcomes(previous, open_rows, prior_topics, topics, passed, dispositions)
+            else:
+                closed, unknown = _comparison(previous, open_rows, passed, dispositions)
+            # A clause may be mentioned at a different review position or by
+            # multiple findings. Credit it once, only when all are accounted for.
+            absent = set(prior_topics.values()) - known_now - {None}
+            unresolved = {prior_topics[k] for pos, ids in previous.items() if pos not in passed
+                          for k in ids - dispositions if k in prior_topics}
+            first_closures = absent - unresolved - resolved
+            resolved.update(first_closures)
             regression = sorted(open_rows.keys() & best_passed)
+            if tracking:
+                # A previously satisfied row may now carry a different gap,
+                # or a surviving objection that moved from a neighbouring row.
+                regression = [pos for pos in regression
+                              if any(topics[k] is None or topics[k] in reopened for k in open_rows[pos])]
             # Compare with the best known draft too. Alternating, splitting or
             # renaming problems cannot buy unlimited productive revisions.
             gained, lost = _comparison(best_rows, open_rows, passed, dispositions)
@@ -132,8 +213,19 @@ def evaluate(engine, rid, proof, guards):
                 # A reviewer can merge findings on a broad criterion. Follow
                 # a strictly shrinking list without treating omissions as fixes.
                 mode = "check"
+            elif (tracking and not repeat and closed and not unknown and not reopened
+                  and (fresh or (new_positions and not continuing)) and open_rows.keys() <= initial_scope):
+                # Each submitted clause is eligible only on first discovery.
+                # The historic minimum and spent strategies remain intact.
+                mode = "retarget"
+            elif (tracking and not repeat and closed and not unknown and first_closures
+                  and not reopened and remaining < sum(map(len, previous.values()))):
+                # Keep working through a shrinking batch of newly discovered
+                # omissions, even if another draft once had fewer objections.
+                mode = "continue"
             elif (
-                remaining == best_count
+                not tracking
+                and remaining == best_count
                 and not repeat
                 and not unknown
                 and previous.keys() & passed
@@ -154,12 +246,14 @@ def evaluate(engine, rid, proof, guards):
                 mode = "stalled"
         if mode in {"revise", "advance"}:
             best, best_count, best_passed, best_rows = current, remaining, passed, open_rows
-        elif mode not in {"check", "retarget"}:
+        elif mode in {"restore", "focus", "reconcile"}:
             tried.add(mode)
         seen_positions.update(open_rows)
+        seen_topics.update(known_now)
+        prior_topics = topics
         fewest = min(remaining, fewest) if fewest is not None else remaining
         previous = open_rows
-    return {
+    progress = {
         "mode": mode,
         "remaining": remaining,
         "best": best_count,
@@ -170,15 +264,21 @@ def evaluate(engine, rid, proof, guards):
         "new_positions": new_positions,
         "positions": sorted(open_rows),
         "best_review": best["review_hash"],
-        "tried": sorted(tried - {"stalled"}),
-    }, reference or best
+        "tried": sorted(tried),
+    }
+    if not legacy:
+        progress.update(tracking=TRACKING, tracking_from=since, new_clauses=len(fresh),
+                        recurring_clauses=len(continuing), reopened_clauses=len(reopened),
+                        first_closures=len(first_closures))
+    return progress, reference or best
 
 
 _METHODS = {
     "revise": "Resolve all distinct product gaps together in the sealed draft.",
     "advance": "The independent review confirmed progress. Preserve the verified outcomes and edit only the remaining gaps and direct dependencies.",
+    "continue": "The review confirmed more submitted behaviors. Keep those fixes and edit only the remaining gaps and direct dependencies.",
     "check": "Fewer findings were reported but some earlier gaps lack evidence. Preserve the improvements and explicitly address the outstanding behaviors from both reviews. Do not treat omissions as fixes.",
-    "retarget": "Previously disputed behavior passed independent review, but different criteria now have blockers. Preserve the confirmed fix and address the newly identified scope without repeating earlier edits.",
+    "retarget": "The independent review confirmed earlier fixes and identified other gaps. Preserve the fixes. Apply the submitted requirements directly to the missing behaviors and their scheduled evidence, even within the same requirement.",
     "focus": "A broad edit did not reduce outstanding gaps. Compare each failed behavior with its actual observable outcome. Make a local correction using a materially different method. Keep other clauses stable.",
     "restore": "The latest edit introduced or reopened gaps. Compare the supplied previously satisfied criteria to the current draft. Restore lost outcomes while keeping valid new changes. Do not roll back the document.",
     "reconcile": "Repeated or incomplete evidence. Reconcile the disputed criteria with the original input and later answers, identify contradictions or alternate readings, then make a single consistent correction. Distinguish a test example from a missing product rule. Do not repeat the earlier method.",
@@ -213,39 +313,38 @@ def guidance(progress, best, proof):
     return guide
 
 
-async def clarify_stall(engine, rid, pending, context):
-    """Resume a specific unresolved decision, never grant another identical edit on restart."""
+def _examples(review):
     from .interaction import user_text
 
-    feedback = context.get("repair_assessment") or {}
-    progress = feedback.get("progress") or {}
-    if progress.get("mode") != "stalled":
-        return
-    review = pending["review"]
-    proof = engine.authority.receipt(rid, review)
-    if (
-        feedback.get("review") != proof["review_hash"]
-        or context.get("review_feedback") != review
-        or proof.get("owned_candidate") != pending["metadata"]
-    ):
-        raise StateConflict("待澄清的意见与当前草稿不一致。")
-    # Reuse the answer if interrupted between submission and the next reservation.
-    key = "clarify/contract-" + proof["review_hash"] + "/0"
-    binding = digest([pending["candidate"], proof["review_hash"], progress])
     issues = list(
         dict.fromkeys(
             user_text(f["description"]) for f in review["findings"] if f["severity"] in {"blocking", "major"}
         )
     )
-    examples = "\n".join("- " + text[:240] for text in issues[:3])
+    return "\n".join("- " + text[:240] for text in issues[:3])
+
+
+def previous_question(pending, progress):
+    """Reconstruct the exact pre-upgrade text request without ever submitting an answer."""
+    from .interaction import question_text
+
+    review = pending["review"]
+    review_hash = digest(review)
     prompt = (
         "已尝试不同修法，独立复审仍未确认以下问题得到解决。\n"
-        + examples
+        + _examples(review)
         + "\n请补充预期行为或指出应以哪条原要求为准。答复会作为正式需求参与下一轮复审。"
     )
-    await engine._ask(rid, key, prompt, binding)
-    if engine.store.get(rid, "candidate/clarify") != pending or not any(
-        a["key"] == key and a["artifact_hash"] == binding and a["answer"].strip()
-        for a in engine.store.submitted_answers(rid)
-    ):
-        raise StateConflict("未找到与当前审查绑定的有效答复。")
+    return {"key": "clarify/contract-" + review_hash + "/0", "prompt": question_text(prompt),
+            "artifact_hash": digest([pending["candidate"], review_hash, progress]), "interaction": {"kind": "text"}}
+
+
+def check_stall(context):
+    """An exhausted edit is not a product decision. Author questions have their own gate."""
+    from .review_completion import ReviewCompletionStopped
+
+    if context["repair_assessment"]["progress"]["mode"] == "stalled":
+        raise ReviewCompletionStopped(
+            "需求修订未能核实新的进展，已保留草稿和审查记录。请维护人员检查重复出现或缺少依据的意见。\n"
+            + _examples(context["review_feedback"])
+        )

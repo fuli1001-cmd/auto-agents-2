@@ -109,6 +109,7 @@ def concern(origin, finding, proofs, basis):
 
 
 def extend(basis, draft, previous, pending, transition=None):
+    from .intake_revision import TRACKING
     from .review_authority import response_contract
 
     # The original revision catalogue and its mandatory separate mapping validation stay intact.
@@ -154,6 +155,13 @@ def extend(basis, draft, previous, pending, transition=None):
         "schedule": {f"r{i}": row for i, row in enumerate(draft["acceptance_schedule"], 1)},
         "pairs": comparisons(basis.get("revision")),
     }
+    repair = pending.get("request", {}).get("repair_assessment") or {}
+    progress = repair.get("progress") or {}
+    if attempt and progress.get("tracking") == TRACKING:
+        start = prior.get("tracking_from", prior["attempt"])
+        if repair.get("review") != contract["parent"] or progress.get("tracking_from") != start:
+            raise StateConflict("需求修订的进度与上次审查不一致。")
+        contract["tracking_from"] = start
     body = {k: v for k, v in basis.items() if k != "hash"}
     body.update(
         criteria=criteria,
@@ -217,7 +225,7 @@ def validate(basis, assessment, approved, fail):
         fail("unresolved_product_concerns")
 
 
-def feedback(engine, rid, pending, review, context, proof, *, previous_context=None):
+def feedback(engine, rid, pending, review, context, proof, *, previous_context=None, retire=None):
     """Publish one decision and the corresponding author instructions atomically."""
     from . import intake_revision
 
@@ -258,6 +266,8 @@ def feedback(engine, rid, pending, review, context, proof, *, previous_context=N
             or store.checkpoint_get_db(db, rid, "control/cancel")
         ):
             raise StateConflict("保存需求修订时输入或审查记录已变化。")
+        if retire is not None:
+            store.retire_unanswered_db(db, rid, retire)
         return {}
 
     engine.store.checkpoints(
@@ -269,6 +279,8 @@ def feedback(engine, rid, pending, review, context, proof, *, previous_context=N
             {"attempt": contract["attempt"], "count": progress["remaining"],
              "mode": progress["mode"], "previously_blocked_passed": progress["closed"],
              "unconfirmed": progress["unconfirmed"], "regressed": len(progress["regressed"]),
+             "new_clauses": progress["new_clauses"], "recurring_clauses": progress["recurring_clauses"],
+             "reopened_clauses": progress["reopened_clauses"],
              "best": progress["best"], "stopped": progress["mode"] == "stalled"},
         ),
     )

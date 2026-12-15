@@ -929,9 +929,25 @@ async def resume_intake_feedback(engine, rid, context):
             proof = engine.authority.receipt(rid, review)
             if "progress" not in prior:
                 intake_contract.feedback(engine, rid, pending, review, context, proof, previous_context=saved)
-            elif intake_revision.evaluate(engine, rid, proof, {})[0] != prior["progress"]:
-                raise StateConflict("需求进度与历次独立审查不一致。")
-            await intake_revision.clarify_stall(engine, rid, pending, context)
+            else:
+                progress = prior["progress"]
+                legacy = "tracking" not in progress
+                if (proof.get("owned_candidate") != pending.get("metadata")
+                        or prior.get("attempt") != proof["basis"]["intake_contract"]["attempt"]
+                        or intake_revision.evaluate(engine, rid, proof, {}, legacy=legacy)[0] != progress):
+                    raise StateConflict("需求进度与历次独立审查不一致。")
+                if legacy and progress["mode"] == "stalled":
+                    question = intake_revision.previous_question(pending, progress)
+                    records = engine.store.decision_questions(rid, [question["key"]])
+                    if any(row["answer"] is not None for row in records):
+                        # A committed answer belongs to the next submitted scope.
+                        if (len(records) != 1 or records[0]["artifact_hash"] != question["artifact_hash"]
+                                or not records[0]["answer"].strip()):
+                            raise StateConflict("需求答复与已保存的停点不符。")
+                        return
+                    intake_contract.feedback(engine, rid, pending, review, context, proof,
+                                             previous_context=saved, retire=question)
+            intake_revision.check_stall(context)
         return
     questions = engine.store.decision_questions(rid, [intake_question_key(pending, review)])
     if (questions or pending.get("spec", {}).get("contracts", {}).get("intake_evidence") in
@@ -950,9 +966,9 @@ async def intake_feedback(engine, rid, pending, review, context, *, questions=()
     receipt = store.get(rid, "authority/reviews/" + digest(review))
     if receipt and receipt.get("basis", {}).get("intake_contract"):
         from .intake_contract import feedback
-        from .intake_revision import clarify_stall
+        from .intake_revision import check_stall
         feedback(engine, rid, pending, review, context, engine.authority.receipt(rid, review))
-        await clarify_stall(engine, rid, pending, context)
+        check_stall(context)
         return
     if pending.get("spec", {}).get("contracts", {}).get("acceptance_schedule") != VERSION:
         store.checkpoint(rid, "clarify_context", context)

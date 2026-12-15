@@ -13,25 +13,30 @@ from auto_agents_2 import intake_contract, intake_revision, repair_history
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.response_fields import frozen_fields
 from auto_agents_2.review_authority import validate_review
+from auto_agents_2.review_completion import ReviewCompletionStopped
 from auto_agents_2.util import digest
 
 GOAL = "input:goals"
 PRODUCT = "product:R"
 
 
-def rejection(engine, run, previous, positions, *, change, closed=0, note=""):
+def rejection(engine, run, previous, positions, *, change, closed=0, note="", citations=None, request=None):
     doc = draft()
     doc["requirements"][0]["description"] = change
     doc["summary"] = note
     identity = engine.authority.identity(run)
-    ctx, basis, schema = example(doc, previous=previous, identity=identity)
+    text = "Show real progress。Refresh lists。"
+    if citations is not None:
+        text += "".join(f"Requirement number {i} must be checked。" for i in range(1, 64))
+    ctx, basis, schema = example(doc, previous=previous, identity=identity, original=text, request=request)
     contract = basis["intake_contract"]
     issues = [
         dict(
             severity="blocking",
             location=k,
             description=f"Missing outcome {i} {note}",
-            evidence="Draft leaves behavior open",
+            evidence=(f"Original 「Requirement number {citations[i]} must be checked」" if citations is not None
+                      else "Draft leaves behavior open"),
             resolution=f"Check outcome {i}",
         )
         for i, k in enumerate(positions)
@@ -142,7 +147,19 @@ async def test_stagnation_changes_approach_and_a_real_gain_releases_new_work(tmp
     assert progress["mode"] == "advance" and progress["tried"] == []
 
 
-async def test_exhaustion_asks_about_actual_gap_and_resumes_same_question(tmp_path, monkeypatch):
+def legacy_question(engine, run, proof):
+    pending = engine.store.get(run, "candidate/clarify")
+    progress, best = intake_revision.evaluate(engine, run, proof, {}, legacy=True)
+    assert progress["mode"] == "stalled"
+    repair = dict(version=intake_contract.VERSION, review=proof["review_hash"],
+                  attempt=proof["basis"]["intake_contract"]["attempt"], action="clarify",
+                  instruction=intake_contract.AUTHOR, progress=progress,
+                  revision=intake_revision.guidance(progress, best, proof))
+    engine.store.checkpoint(run, "clarify_context", dict(review_feedback=proof["review"], repair_assessment=repair))
+    return intake_revision.previous_question(pending, progress)
+
+
+async def test_legacy_exhaustion_preserves_the_exact_question_and_submitted_answer(tmp_path, monkeypatch):
     engine, run, *_ = setup(tmp_path)
     prior = None
     for n in range(3):
@@ -155,8 +172,9 @@ async def test_exhaustion_asks_about_actual_gap_and_resumes_same_question(tmp_pa
         raise InterruptedError
 
     monkeypatch.setattr(engine, "question_handler", interrupt)
+    question = legacy_question(engine, run, prior)
     with pytest.raises(InterruptedError):
-        await handoff(engine, run)
+        await engine._ask(run, **question)
     (pending,) = engine.store.pending(run)
     assert pending["key"].startswith("clarify/contract-")
     engine.store.answer(pending["id"], "Show actual progress through the refresh.")
@@ -165,6 +183,128 @@ async def test_exhaustion_asks_about_actual_gap_and_resumes_same_question(tmp_pa
     updated = rejection(engine, run, prior, [PRODUCT], change="Unchanged")
     assert updated["basis"]["intake_contract"]["attempt"] == 0
     assert (await handoff(engine, run))["progress"]["mode"] == "revise"
+
+
+def paused_revision(engine, run):
+    prior = None
+    for index, count in enumerate((12, 7, 2, 4, 7, 5, 3)):
+        prior = rejection(engine, run, prior, [PRODUCT] * count, change=f"Draft {index}",
+                          closed=len(prior["review"]["findings"]) if prior else 0,
+                          citations=list(range(index * 8 + 1, index * 8 + count + 1)))
+    question = legacy_question(engine, run, prior)
+    return prior, engine.store.request(run, **question)
+
+
+async def test_real_progress_above_minimum_upgrades_once_and_keeps_editing(tmp_path):
+    engine, run, *_ = setup(tmp_path)
+    prior, question = paused_revision(engine, run)
+    store = engine.store
+    pending = store.get(run, "candidate/clarify")
+    store.update(run, status="PAUSED")
+    store.update(run, status="RUNNING")
+    result = await handoff(engine, run)
+    assert result["progress"]["mode"] == "retarget"
+    assert result["progress"]["remaining"] == result["progress"]["new_clauses"] == 3
+    assert result["progress"]["closed"] == 5 and not result["progress"]["unconfirmed"]
+    assert result["progress"]["best"] == 2 and result["progress"]["tried"] == ["focus", "reconcile", "restore"]
+    assert not store.pending(run) and not store.submitted_answers(run)
+    assert store.question(question["id"]) == {**question, "superseded": 1}
+    assert pending == store.get(run, "candidate/clarify")
+    assert await handoff(engine, run) == result
+    assert sum(e["kind"] == "clarify.contract_resumed" for e in store.events(run)) == 1
+    # Removing one of the new issues reaches the historic minimum, but is
+    # still verified progress. Retain the other two and the previous limits.
+    prior = rejection(engine, run, prior, [PRODUCT] * 2, change="Amended", closed=1,
+                      citations=[50, 51], request=store.get(run, "clarify_context"))
+    progress = (await handoff(engine, run))["progress"]
+    assert progress["mode"] == "continue" and progress["first_closures"] == 1
+    assert progress["recurring_clauses"] == 2 and progress["best"] == 2
+    assert progress["tracking_from"] == result["progress"]["tracking_from"]
+    assert len(progress["tried"]) == 3
+    # Rewording findings cannot restart automated attempts or ask the user
+    # to supply the same explicit product requirement.
+    rejection(engine, run, prior, [PRODUCT] * 2, change="Reworded", closed=2,
+              citations=[50, 51], request=store.get(run, "clarify_context"))
+    for _ in range(2):
+        with pytest.raises(ReviewCompletionStopped, match="未能核实新的进展"):
+            await handoff(engine, run)
+    assert not store.pending(run) and not store.submitted_answers(run)
+
+
+@pytest.mark.parametrize("damage", ["answer", "binding", "rollback", "progress"])
+async def test_stale_or_contested_stall_cannot_be_retired(tmp_path, monkeypatch, damage):
+    engine, run, *_ = setup(tmp_path)
+    store = engine.store
+    _, question = paused_revision(engine, run)
+    if damage == "binding":
+        store.request(run, question["key"], "Different decision", question["artifact_hash"], {"kind": "text"})
+    if damage == "progress":
+        saved = store.get(run, "clarify_context")
+        saved["repair_assessment"]["progress"]["closed"] += 1
+        store.checkpoint(run, "clarify_context", saved)
+    if damage == "answer":
+        persist = store.checkpoints
+
+        def race(*args, **kwargs):
+            store.answer(question["id"], "Keep the user's decision.")
+            return persist(*args, **kwargs)
+
+        monkeypatch.setattr(store, "checkpoints", race)
+    if damage == "rollback":
+        def crash(*args, **kwargs):
+            raise StateConflict("Interruption before handoff commit")
+
+        monkeypatch.setattr(store, "_put", crash)
+    original = store.get(run, "clarify_context")
+    with pytest.raises(StateConflict):
+        await handoff(engine, run)
+    assert not store.question(question["id"])["superseded"]
+    assert store.get(run, "clarify_context") == original
+    if damage == "answer":
+        assert store.submitted_answers(run)[0]["answer"] == "Keep the user's decision."
+    assert not any(e["kind"] == "clarify.contract_resumed" for e in store.events(run))
+
+
+async def test_same_criterion_with_unverified_disappearance_or_reopened_source(tmp_path):
+    engine, run, *_ = setup(tmp_path)
+    first = rejection(engine, run, None, [PRODUCT], change="Draft", citations=[1])
+    await handoff(engine, run)
+    second = rejection(engine, run, first, [PRODUCT], change="Another draft", citations=[2],
+                       request=engine.store.get(run, "clarify_context"))
+    progress = (await handoff(engine, run))["progress"]
+    assert progress["mode"] != "retarget" and progress["unconfirmed"] == 1 and not progress["closed"]
+    rejection(engine, run, second, [PRODUCT], change="Back to first gap", citations=[1], closed=1,
+              request=engine.store.get(run, "clarify_context"))
+    progress = (await handoff(engine, run))["progress"]
+    assert progress["reopened_clauses"] == 1 and not progress["new_clauses"]
+    assert progress["mode"] not in {"retarget", "advance", "continue"}
+
+
+async def test_moving_an_objection_to_another_criterion_is_not_progress(tmp_path):
+    engine, run, *_ = setup(tmp_path)
+    first = rejection(engine, run, None, [GOAL], change="Before", citations=[7])
+    await handoff(engine, run)
+    rejection(engine, run, first, [PRODUCT], change="Moved objection", citations=[7], closed=1,
+              request=engine.store.get(run, "clarify_context"))
+    progress = (await handoff(engine, run))["progress"]
+    assert progress["mode"] == "focus"
+    assert progress["recurring_clauses"] == 1
+    assert not progress["closed"] and not progress["new_clauses"]
+
+
+def test_source_anchors_ignore_paraphrases_ambiguous_quotes_and_disputes():
+    item = {"criterion_id": PRODUCT, "kind": "defect"}
+    sources = {"input": "用户明确继续后只恢复必要分支。暂停时保留历史。", "answer:1": "启动时保留历史。"}
+
+    def anchor(evidence):
+        return intake_revision._anchor(sources, item, {"evidence": evidence})
+
+    assert anchor("「用户明确继续后只恢复必要分支」") == anchor("适用“只恢复必要分支”")
+    assert anchor("「用户明确继续后只恢复必要分支」") != anchor("「暂停时保留历史」")
+    assert anchor("「保留历史」") is None
+    assert anchor("「补充文字」") is None
+    item["kind"] = "source_dispute"
+    assert anchor("「暂停时保留历史」") is None
 
 
 async def test_legacy_one_round_stop_is_upgraded_once_without_losing_receipts(tmp_path):

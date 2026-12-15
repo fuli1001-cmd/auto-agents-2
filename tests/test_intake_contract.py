@@ -35,6 +35,7 @@ def example(
     revision=None,
     concerns=None,
     identity=None,
+    request=None,
 ):
     doc = doc or draft()
     base = make_basis(
@@ -49,7 +50,7 @@ def example(
         base,
         doc,
         previous,
-        dict(base="baseline", baseline_hash="same"),
+        dict(base="baseline", baseline_hash="same", request=request or {}),
         {"concerns": concerns} if concerns else None,
     )
     ctx = {"assessment": doc, "raw_requirements": original, "controller_review_basis": basis}

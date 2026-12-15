@@ -2033,6 +2033,20 @@ class Store:
                              (rid, key, artifact_hash)).fetchone()
             return self._question(row)
 
+    def retire_unanswered_db(self, db, rid, expected):
+        """Retire only the exact obsolete question in the caller's publication transaction."""
+        from .faults import StateConflict
+        rows = db.execute("SELECT * FROM questions WHERE run_id=? AND key=? AND superseded=0",
+                          (rid, expected["key"])).fetchall()
+        if not rows:  # The handoff can commit before the prompt is created.
+            return
+        value = self._question(rows[0])
+        if (len(rows) != 1 or value["answer"] is not None
+                or any(value[k] != expected[k] for k in ("key", "artifact_hash", "prompt", "interaction"))):
+            raise StateConflict("待处理问题与需求修订停点不一致。")
+        db.execute("UPDATE questions SET superseded=1 WHERE id=? AND answer IS NULL", (value["id"],))
+        self._event(db, rid, "question.superseded", {"key": value["key"], "question_id": value["id"]})
+
     def supersede_questions(self, rid, key, *, include_answered=False):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
