@@ -27,7 +27,7 @@ def _short(value):
 
 
 def repair_notes(failure, observed, prior, assessment, guards):
-    """Use the actual conflicting trial, even when it predates the last repair."""
+    """Display each issue with its matched method. Several issues can share a strategy."""
     pending = failure.evidence.get("pending", {})
     review_id = pending.get("repair_review")
     proof = guards.get("authority/prototype-reviews/" + (review_id or "")) or {}
@@ -36,22 +36,29 @@ def repair_notes(failure, observed, prior, assessment, guards):
     if review_id and digest(review) == review_id:
         findings = {digest([review_id, i]): r["description"] for i, r in enumerate(review["findings"])}
     methods = {r.current_id: r for r in assessment.comparisons} if assessment else {}
-    lines = []
+    groups = []
+    detailed = any((f.get("clause") or "").startswith("clause:") for facts in observed.values() for f in facts)
     for topic, facts in observed.items():
         for fact in facts:
             row = methods.get(fact["id"])
             issue = findings.get(fact["id"]) or fact.get("observation")
             if (not issue or "failure" in fact and "inputs" in fact
-                    or fact.get("clause") == "stage:prototype" and len(findings) > 1):
+                    or fact.get("clause") == "stage:prototype" and detailed):
                 continue
-            lines.append("问题　" + _short(issue))
+            lines = ["问题　" + _short(issue)]
             if row:
-                previous = prior.get(topic, {}).get("methods_tried", [])
-                old = next((m["method"] for m in reversed(previous)
-                            if m["strategy"] == row.strategy and m["target"] == row.target), row.previous_method)
+                attempt = prior.get(topic, {})
+                method = attempt.get("method")
+                comparisons = method.get("comparisons", []) if isinstance(method, dict) else []
+                old = next((m.get("next_method") for m in comparisons if m.get("current_id") == row.previous_id), None)
+                if not old:
+                    old = next((m["method"] for m in reversed(attempt.get("methods_tried", []))
+                                if m["strategy"] == row.strategy and m["target"] == row.target), row.previous_method)
                 lines.extend(["旧修法　" + _short(old), "拟用修法　" + _short(row.next_method)])
-            if len(lines) >= 9:
-                return lines
+            groups.append(lines)
+    lines = [line for group in groups[:9] for line in group]
+    if len(groups) > 9:
+        lines.append(f"另有 {len(groups) - 9} 项问题，请查看完整审查记录。")
     return lines
 
 

@@ -11,12 +11,14 @@ from auto_agents_2 import prototype_trials, repair_history
 from auto_agents_2.artifacts import ArtifactStore
 from auto_agents_2.errors import RecoveryPathExhausted
 from auto_agents_2.faults import StateConflict
+from auto_agents_2.prompts import PromptCompiler
 from auto_agents_2.prototype_review import PrototypeFinding, review_basis
 from auto_agents_2.recovery import FailureRecord
 from auto_agents_2.recovery_notices import repair_notes
 from auto_agents_2.store import Store
 from auto_agents_2.ui_comparison import observed_reference
 from auto_agents_2.util import digest
+from auto_agents_2.workflow_authority import WorkflowAuthority
 
 CLAUSE = {"requirement_id": "R1", "key": "edit", "acceptance_index": 0, "source_ref": "input",
           "quote": "Check the form", "behavior": "Edit", "owner": "prototype", "due": "prototype",
@@ -27,7 +29,8 @@ TARGET = "criterion/" + CID
 OWNER = "recovery/permits/" + digest("original")
 
 
-def rejected(engine, run, name, value, *, both=True, extra=None, refs=None, summary=None, expected="Ready"):
+def rejected(engine, run, name, value, *, both=True, extra=None, refs=None, summary=None, expected="Ready",
+             evidence="Inspect the form", coverage=None, page=None, location="index.html"):
     spec = {"requirements": [{"id": "R1", "description": "Check", "acceptance": ["Check the form"]}],
             "acceptance_schedule": [CLAUSE]}
     actions, declarations, views = [], [], []
@@ -49,17 +52,33 @@ def rejected(engine, run, name, value, *, both=True, extra=None, refs=None, summ
     source = {"status": "available", "raw_requirements": "Check the form"}
     basis = review_basis(source, spec, {"identity": identity}, views)
     issue = PrototypeFinding(criterion_id=CID, kind="defect", owner="prototype",
-        requested_capability="none", severity="major", location="index.html", evidence="Inspect the form",
+        requested_capability="none", severity="major", location=location, evidence=evidence,
         description="Field accepts a placeholder", resolution="Validate visible content",
         observation=refs or "image:0:0" + (" image:1:0" if both else "") + " checked the form",
         evidence_refs=["candidate", "browser"])
     findings = [issue]
     if summary:
-        findings.append(issue.model_copy(update={"criterion_id": "stage:prototype", "observation": summary}))
+        findings.append(issue.model_copy(update={"criterion_id": "stage:prototype", "observation": summary,
+                                                  "evidence": "Check the stage"}))
     review = prototype_verdict({"prototype_review_basis": basis}, approved=False, findings=findings).model_dump()
+    if coverage:
+        next(row for row in review["coverage"] if row["criterion_id"] == CID)["rationale"] = coverage
     proof = {"basis": basis, "source": source, "source_identity": {}, "review": review}
     engine.store.checkpoint(run, "authority/prototype-reviews/" + digest(review), proof)
     candidate = {"id": name, "seal": digest(name)}
+    if page is not None:
+        raw = engine.artifacts.put(page, "candidate_file")
+        source = str(engine.store.root / "candidates" / run / name / "source")
+        seal = engine.artifacts.put({"version": 2, "origin": "author", "candidate": name, "source": source,
+            "directory_identity": [1, 2], "root_mode": 493, "delta": [], "author_delta": [], "cleanup": {"status": "cleaned"},
+            "entries": {"design/prototypes/index.html": {"kind": "file", "hash": raw["hash"], "object": raw}}},
+            "source_seal")
+        candidate = {"id": name, "source": source, "seal": seal}
+        engine.store.checkpoint(run, "workspace-candidate/" + name, {"version": 1, "protocol": "workspace-files-v1",
+            "ref": candidate, "spec": {"run": run}, "seals": [seal], "author_seal": seal, "cleanup": {"status": "cleaned"}})
+        engine.config = SimpleNamespace(load=lambda: SimpleNamespace(sensitive_paths=[]))
+        reader = WorkflowAuthority(engine)
+        engine.authority.document_text = lambda ref: reader.document_text(ref) if "seal" in ref else engine.artifacts.read(ref)
     binding = {"candidate": candidate, "seal": candidate["seal"]}
     report = {"source_hash": digest(name), "candidate": candidate, "actions_hash": digest(actions),
               "execution_binding": digest(binding), "results": views, "error": "", "version": 14}
@@ -90,7 +109,7 @@ def case(tmp_path, value="new input", *, old_extra=None, old_refs=None, **kwargs
     comparison = digest({"previous": prior, "current": observed})
     result = repair_history.MethodAssessment(comparison_hash=comparison, action="prototype", prerequisite="in_scope",
         comparisons=[dict(current_id=fact["id"], previous_id="prior", relationship="distinct_cause",
-            cause="new invalid case", location="form", previous_method="join lines", next_method="check content",
+            cause="new invalid case", location=fact["location"], previous_method="join lines", next_method="check content",
             original_case="placeholder", sibling_case="new form", counterexample="real scene",
             expected="show a correction", strategy="change_rule", previous_strategy="change_rule",
             target=TARGET, previous_target=TARGET, change_supported=True, current_fact=fact["observation"],
@@ -230,3 +249,92 @@ def test_excerpt_cannot_hide_the_repeated_input_of_a_mixed_observation(tmp_path)
 def test_changed_assertion_cannot_repurpose_an_old_control(tmp_path):
     engine, rid, failure, result, ctx, _ = case(tmp_path, old_extra="new input", expected="Different expectation")
     assert not compare(engine, rid, failure, result, ctx)
+
+
+PAIR = "image:0:0 和 image:1:0"
+SOURCE = {"refs": "The reported input was inferred from source.", "coverage": PAIR,
+          "location": "design/prototypes/index.html:2–3，validate",
+          "page": '<script>\nfunction validate() {\n  return "Ready";\n}\n</script>'}
+
+
+def test_observation_evidence_and_sealed_source_resolve_the_same_trial(tmp_path):
+    keys = []
+    for i, fields in enumerate(({"refs": PAIR}, {"refs": "Source trace", "evidence": PAIR}, SOURCE)):
+        engine, rid, failure, result, ctx, coarse = case(tmp_path / str(i), **fields)
+        guards = {}
+        separated = prototype_trials.distinctions(engine, rid, failure, result, ctx["current"], ctx["previous"], guards)
+        repair_history.validate(result, ctx, separate=separated)
+        trial, = repair_history.trial_keys(result, ctx["current"], ctx["previous"], separate=separated)
+        assert trial != coarse
+        if fields is SOURCE:
+            assert guards["workspace-candidate/renamed"]["ref"] == engine.store.get(rid, "prototype/pending")["candidate"]
+        keys.append(trial)
+    assert len(set(keys)) == 1
+
+
+def test_source_summary_shares_only_verified_clause_routes(tmp_path):
+    engine, rid, failure, result, ctx, _ = case(tmp_path, summary="Review the same source", **SOURCE)
+    stage, clause = result.comparisons
+    stage.location = "Inspect design/prototypes/index.html:2–3 in the sealed candidate"
+    separate = compare(engine, rid, failure, result, ctx)
+    assert set(separate) == {stage.current_id, clause.current_id}
+    repair_history.validate(result, ctx, separate=separate)
+    clause.location = "design/prototypes/index.html:2–30"
+    assert not compare(engine, rid, failure, result, ctx)
+
+
+@pytest.mark.parametrize("change", [
+    {"coverage": "image:0:0"}, {"coverage": "no views"}, {"coverage": "image:0:0 至 image:5:0"},
+    {"refs": "image:0:0"}, {"evidence": "image:1:0"}, {"evidence": "image:0:0 image:1:0 image:999:0"},
+    {"location": "design/prototypes/other.html:2–3"}, {"location": "design/prototypes/index.html:1–2"},
+    {"location": "design/prototypes/index.html:2–30"}, {"page": SOURCE["page"].replace("Ready", "Ready now")},
+    {"extra": "unrelated edit", "coverage": "image:0:0 至 image:3:0"}, {"value": "old input"},
+])
+def test_coverage_cannot_bypass_a_missing_or_conflicting_binding(tmp_path, change):
+    engine, rid, failure, result, ctx, _ = case(tmp_path, **{**SOURCE, **change})
+    assert not compare(engine, rid, failure, result, ctx)
+    with pytest.raises(RecoveryPathExhausted):
+        repair_history.validate(result, ctx)
+
+
+def test_archived_source_requires_the_actual_candidate_seal(tmp_path):
+    engine, rid, failure, result, ctx, _ = case(tmp_path, **SOURCE)
+    key = "workspace-candidate/renamed"
+    engine.store.checkpoint(rid, key, {**engine.store.get(rid, key), "author_seal": {}})
+    with pytest.raises(StateConflict):
+        compare(engine, rid, failure, result, ctx)
+
+
+def test_a_mixed_finding_cannot_hide_a_repeated_input_in_evidence(tmp_path):
+    engine, rid, failure, result, ctx, _ = case(tmp_path, refs=PAIR, extra="old input", evidence="image:2:0 至 image:3:0")
+    assert not compare(engine, rid, failure, result, ctx)
+
+
+def test_repair_notes_pair_each_issue_and_disclose_any_omissions(tmp_path):
+    _, _, failure, result, ctx, _ = case(tmp_path)
+    fact = ctx["current"][TOPIC][0]
+    previous = ctx["previous"][TOPIC]
+    previous["method"] = {"comparisons": []}
+    result.comparisons.clear()
+    for i in range(10):
+        identity = f"case-{i}"
+        previous["method"]["comparisons"].append({"current_id": identity, "next_method": f"old-{i}"})
+        result.comparisons.append(SimpleNamespace(current_id=identity, previous_id=identity,
+            strategy="change_rule", target=TARGET, next_method=f"new-{i}"))
+    rows = [{**fact, "id": f"case-{i}", "observation": f"issue-{i}"} for i in range(10)]
+    shown = repair_notes(failure, {TOPIC: rows[:4]}, ctx["previous"], result, {})
+    assert shown == [line for i in range(4) for line in (f"问题　issue-{i}", f"旧修法　old-{i}", f"拟用修法　new-{i}")]
+    assert "另有 1 项" in repair_notes(failure, {TOPIC: rows}, ctx["previous"], result, {})[-1]
+
+
+def test_prototype_review_distinguishes_executed_controls_from_source_only_examples():
+    compiler = PromptCompiler()
+    for detail in ({}, {"prototype_review_slots": {"version": 1}}, {"prototype_review_completion": {"round": 1}}):
+        prompt, _ = compiler.compile("review", {"review_kind": "prototype", **detail})
+        assert "exact desktop and mobile image IDs" in prompt
+        assert "unexecuted counterexample inferred from source" in prompt
+        assert "Use image IDs only in visual_assessment.image_refs" not in prompt
+    other, _ = compiler.compile("review", {"review_kind": "implementation"})
+    assert "exact desktop and mobile image IDs" not in other
+    author, _ = compiler.compile("prototype", {})
+    assert "preserve working cases and exercise the reported counterexamples" in author

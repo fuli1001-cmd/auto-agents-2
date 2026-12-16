@@ -11,7 +11,7 @@ from .research_contract import RESEARCH_PUBLICATION_RULE, RESEARCH_SOURCE_RULE, 
 from .visual_design import visual_instructions
 
 INVOCATION_CONTRACT_VERSION = "2026-10-16.2"
-PROMPT_VERSION = "2026-11-11.prototype-file-inspection-v2"
+PROMPT_VERSION = "2026-12-16.prototype-interaction-evidence-v1"
 CORE = COMMON
 SOURCES = {
     "openai": "https://developers.openai.com/api/docs/guides/latest-model#prompting-best-practices",
@@ -246,7 +246,10 @@ class PromptCompiler:
                      "Use the supplied source and admitted materials to author this static proposal. Do not "
                      "probe the host toolchain or search host directories for media or other prototype assets. "
                      "When the original requirements permit simulated processing, use clearly identified local "
-                     "or inline demo data rather than introducing a production-tool prerequisite. Preserve explicit "
+                     "or inline demo data rather than introducing a production-tool prerequisite. State the scope "
+                     "of the simulation. Exercise real UI transitions with representative inputs and contrasting "
+                     "simulated outcomes. On revision preserve working cases and exercise the reported counterexamples "
+                     "through the affected controls. Preserve explicit "
                      "requirements for real files, decoding, checks and approval; do not fake media bytes or waive "
                      "missing evidence. After a concrete native denial, stop that operation and target without "
                      "changing commands, paths or tools to bypass it. Report the actual remaining gap through the "
@@ -258,6 +261,13 @@ class PromptCompiler:
             task += prototype_instructions(purpose, context)
             if stage == "review":
                 from .prototype_review_slots import KEY
+                task += (" For interaction findings, cite the relevant route and exact desktop and mobile image IDs "
+                         "in each observation when available. For a stage summary cite the same cases as its findings. "
+                         "Distinguish an observed control case from an unexecuted counterexample inferred from source. "
+                         "Identify the affected code in location. Never invent missing observations. "
+                         "When local simulation is permitted, tie each blocker to a required prototype interaction. "
+                         "Assess general processing accuracy at its assigned gate. Enforce all explicit requirements "
+                         "for this stage and report broken controls and missing evidence.")
                 if KEY in context:
                     task += review_instructions(slots=True)
                     if context.get("prototype_review_completion"):
@@ -268,7 +278,7 @@ class PromptCompiler:
                              "Follow prototype_review_completion for prior findings and the combined verdict. "
                              "In coverage, findings and dispositions, use only the exact evidence_refs identifiers "
                              "candidate, browser and requirements. Use browser for observed interaction. "
-                             "Use image IDs only in visual_assessment.image_refs.")
+                             "Use exact image IDs in visual_assessment.image_refs and cite them in the observation text.")
                 else:
                     task += review_instructions()
         if stage == "decision":
