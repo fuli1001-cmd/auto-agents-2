@@ -7,7 +7,7 @@ from test_provider_terminal_state import fixture_router
 
 from auto_agents_2.artifacts import ArtifactStore
 from auto_agents_2.engine import WorkflowEngine
-from auto_agents_2.errors import ProviderError
+from auto_agents_2.errors import ProviderError, RecoveryStopped
 from auto_agents_2.faults import known_exception
 from auto_agents_2.models import ReviewResult
 from auto_agents_2.provider_failure import COMMAND_DENIAL_DIAGNOSTIC, TOOL_DENIAL_DIAGNOSTIC
@@ -106,14 +106,25 @@ async def test_denial_display_preserves_prerequisite_identity_and_existing_promp
         observed.append(store.request(run, question_key, prompt, artifact, interaction))
         raise StopAtQuestion
     engine = SimpleNamespace(store=store, _ask=ask)
+    if not old or not answer:
+        with pytest.raises(RecoveryStopped, match=COMMAND_DENIAL_DIAGNOSTIC) as stopped:
+            await WorkflowEngine._wait_prerequisite(engine, rid, boundary)
+        store.stop_recovery(rid, stopped.value)
+        assert not observed and not store.pending(rid)
+        assert store.get(rid, "prerequisite/" + identity, 0) == 0
+        if old:
+            saved = store.question(old["id"])
+            assert saved["superseded"] and saved["prompt"] == old["prompt"] and saved["answer"] is None
+        ordinary = known_exception(ProviderError("Fixture", evidence=error.evidence), "prototype")
+        with pytest.raises(RecoveryStopped):
+            await WorkflowEngine._wait_prerequisite(engine, rid, ordinary)
+        assert not observed and not store.pending(rid)
+        return
     with pytest.raises(StopAtQuestion):
         await WorkflowEngine._wait_prerequisite(engine, rid, boundary)
     q = observed[0]
     assert q["key"] == key and q["artifact_hash"] == identity
-    if retained:
-        assert q["id"] == old["id"] and q["prompt"] == old["prompt"] and q["answer"] == answer
-    else:
-        assert COMMAND_DENIAL_DIAGNOSTIC in q["prompt"] and q["answer"] is None
+    assert q["id"] == old["id"] and q["prompt"] == old["prompt"] and q["answer"] == answer
     assert store.get(rid, "prerequisite/" + identity, 0) == 0
 
     # A later read failure removes only the optional hint, not the saved wording.

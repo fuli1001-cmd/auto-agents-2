@@ -11,7 +11,7 @@ from .contract_corrections import (
     validate_contract_references,
     validate_contract_review,
 )
-from .errors import AA2Error, InvalidEvidenceReference, InvalidStructuredResponse
+from .errors import AA2Error, InvalidEvidenceReference, InvalidStructuredResponse, RecoveryStopped
 from .evidence import assess_observation
 from .evidence_refs import controller_context_catalog
 from .execution_stages import current_stage_contract, stage_contract
@@ -22,7 +22,6 @@ from .faults import (
     StateConflict,
     route_failure,
 )
-from .interaction import choice_spec
 from .models import CheckResult, ImplementationResult, parse_intake, parse_plan
 from .plan_revision import (
     PlanPatch,
@@ -93,13 +92,11 @@ class RecoveryController:
             resume_condition="采集配置或录制输入已变化；相同配置不会重复执行测试，也不会自动修改业务代码。")
         self.store.record_fault(rid, {"route": "human", "reason_code": "evidence_collection_failed", "phase": "verification",
                                      "human_requirement": requirement.model_dump()})
-        while (all(row.get("capture_policy_hash") == policy_identity(self.store.root) for row in failed)
-               and all(row.get("source_hash") == tree_hash(work) for row in failed)):
-            count = self.store.get(rid, key, 0)
-            await self.engine._ask(rid, f"evidence-capture/{identity}/{count}",
-                requirement.prompt(),
-                identity)
-            self.store.checkpoint(rid, key, count + 1)
+        if (all(row.get("capture_policy_hash") == policy_identity(self.store.root) for row in failed)
+                and all(row.get("source_hash") == tree_hash(work) for row in failed)):
+            old = self.store.decision_questions(rid, [f"evidence-capture/{identity}/{self.store.get(rid, key, 0)}"])
+            raise RecoveryStopped(requirement.reason + requirement.action, reason_code="evidence_collection_failed",
+                                  retire=[q["id"] for q in old])
         return True
 
     async def delivery_decision(self, rid, work, feedback, scopes, *, observation=None):
@@ -924,9 +921,12 @@ class RecoveryController:
             diagnosis_feedback=active.get("diagnosis_feedback"))
 
     async def _grant(self, rid, key, reason):
-        interaction = choice_spec(["授权这一次操作", "暂停，稍后续跑"], ["continue", "pause"], yes_no=True)
-        interaction["pause_on"] = "n"
-        await self.engine._ask(rid, key, reason, digest([key, reason]), interaction)
+        prior = self.store.decision_questions(rid, [key])
+        if not prior or prior[0]["answer"] is None:
+            raise RecoveryStopped("交付诊断已达到授权边界或修正后仍未通过校验。请核对交付记录和诊断结果。",
+                                  reason_code="delivery_diagnosis", retire=[q["id"] for q in prior])
+        previous = self.store.question(prior[0]["id"])
+        await self.engine._ask(rid, key, previous["prompt"], previous["artifact_hash"], previous["interaction"])
 
     def _finish(self, rid, active, updates, *, replan=None, successor=None):
         # State transition and completion receipt share a SQLite transaction.

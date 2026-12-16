@@ -6,6 +6,7 @@ import pytest
 from test_provider_terminal_state import COMPLETE, MESSAGE, START, TURN, fixture_router
 
 from auto_agents_2.artifacts import ArtifactStore
+from auto_agents_2.errors import RecoveryStopped
 from auto_agents_2.models import ReviewResult
 from auto_agents_2.prompt_rules import REVIEW_RESPONSIBILITY
 from auto_agents_2.prompts import PromptCompiler
@@ -273,16 +274,14 @@ async def test_normal_prerequisite_grants_only_exact_integrity_failure(tmp_path,
     store.checkpoint(rid, "infra/other/codex", {"pending": False, "failures": 7, "grant": 0})
     error = ReviewMaterialChanged("Damaged review inputs").bind_failure(key, failed)
     workflow = WorkflowEngine(project, agent=router, sandbox=router.sandbox)
-    answers = []
-
-    async def answer(question):
-        answers.append(question)
-        if changed:
-            store.checkpoint(rid, key, {**failed, "failures": 5})
-        return "y"
-
-    workflow.question_handler = answer
+    workflow.question_handler = lambda _: pytest.fail("Never prompt to retry damaged inputs")
+    with pytest.raises(RecoveryStopped):
+        await workflow._wait_prerequisite(rid, error)
+    question, = store.pending(rid)
+    assert store.get(rid, key) == failed
+    store.answer(question["id"], "y", question["artifact_hash"])
     if changed:
+        store.checkpoint(rid, key, {**failed, "failures": 5})
         with pytest.raises(StateConflict, match="exact failed invocation"):
             await workflow._wait_prerequisite(rid, error)
         assert store.get(rid, key)["failures"] == 5
@@ -294,7 +293,7 @@ async def test_normal_prerequisite_grants_only_exact_integrity_failure(tmp_path,
         assert result.summary == "Fixture review rejected"
         assert store.get(rid, key)["failures"] == 4
         assert store.get(rid, key)["grant"] == 3
-    assert len(answers) == 1
+    assert not store.pending(rid) and store.question(question["id"])["answer"] == "y"
     assert store.get(rid, "infra/other/codex") == {"pending": False, "failures": 7, "grant": 0}
 
 
@@ -309,8 +308,6 @@ async def test_corrupt_material_with_invalid_json_never_becomes_format_retry(tmp
 
 
 async def test_pending_integrity_question_is_reused_after_restart(tmp_path):
-    import asyncio
-
     from auto_agents_2.engine import WorkflowEngine
 
     router, project, store, rid = fixture_router(tmp_path, [], retries=3)
@@ -318,24 +315,21 @@ async def test_pending_integrity_question_is_reused_after_restart(tmp_path):
     state = {"pending": False, "failures": 1, "grant": 0, "error_kind": "review_material_changed",
              "error_input": "same-input", "material_failure_reason": "Original exact integrity failure"}
     store.checkpoint(rid, key, state)
-    seen = []
+    def fail(question):
+        pytest.fail("Integrity recovery requires the original operator record")
 
-    async def pause(question):
-        seen.append(question["id"])
-        raise asyncio.CancelledError()
-
-    workflow = WorkflowEngine(project, agent=router, sandbox=router.sandbox, question_handler=pause)
+    workflow = WorkflowEngine(project, agent=router, sandbox=router.sandbox, question_handler=fail)
     first = ReviewMaterialChanged("Original exact integrity failure").bind_failure(key, state)
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RecoveryStopped):
         await workflow._wait_prerequisite(rid, first)
-
-    async def resume(question):
-        seen.append(question["id"])
-        return "y"
-
-    restarted = WorkflowEngine(project, agent=router, sandbox=router.sandbox, question_handler=resume)
+    original, = store.pending(rid)
+    restarted = WorkflowEngine(project, agent=router, sandbox=router.sandbox, question_handler=fail)
     replay = ReviewMaterialChanged("Saved review material failure").bind_failure(key, store.get(rid, key))
+    with pytest.raises(RecoveryStopped):
+        await restarted._wait_prerequisite(rid, replay)
+    assert store.pending(rid) == [original] and store.get(rid, key) == state
+    store.answer(original["id"], "y", original["artifact_hash"])
     await restarted._wait_prerequisite(rid, replay)
-    assert len(seen) == 2 and seen[0] == seen[1]
+    assert not store.pending(rid)
     assert store.get(rid, key)["failures"] == 1 and store.get(rid, key)["grant"] == 1
     assert "error_input" not in store.get(rid, key)

@@ -84,11 +84,17 @@ def _quotes_fact(quote, observation):
     return bool(quote.strip()) and any(isinstance(v, str) and quote in v for v in values)
 
 
-def trial_keys(result, observed, prior):
+def trial_key(topic, action, row):
+    return "repair/trial/" + digest([METHOD_PROTOCOL, topic, action, row.strategy, row.target])
+
+
+def trial_keys(result, observed, prior, *, separate=None):
     """Stable across changes to review wording, attempt IDs and proposal text."""
     topics = {fact["id"]: topic for topic in prior for fact in observed[topic]}
-    keys = {"repair/trial/" + digest([METHOD_PROTOCOL, topics[row.current_id], result.action, row.strategy, row.target])
-            for row in result.comparisons}
+    keys = set()
+    for row in result.comparisons:
+        coarse = trial_key(topics[row.current_id], result.action, row)
+        keys.update((separate or {}).get(row.current_id) or {coarse})
     return sorted(keys)
 
 
@@ -534,7 +540,7 @@ def previous_attempts(store, rid, observed, permit_key):
     return guards, prior
 
 
-def validate(result, request, changed=None):
+def validate(result, request, changed=None, *, separate=()):
     current = {obs["id"]: topic for topic in request["previous"] for obs in request["current"][topic]}
     assessments = {r.current_id: r for r in result.comparisons}
     if (result.comparison_hash != request["comparison_hash"] or result.action not in request["allowed_actions"]
@@ -569,7 +575,8 @@ def validate(result, request, changed=None):
                 and (row.previous_target in _location_words(current_fact.get("location", ""))
                      or row.previous_target in request.get("current_schedule_keys", {}).get(identity, ())))
             quotes_match = _quotes_fact(row.current_fact, current_fact) and _quotes_fact(row.previous_fact, previous_fact)
-            repeated = row.previous_strategy == row.strategy and same_target and not _obligation_change(row, changed)
+            repeated = (row.previous_strategy == row.strategy and same_target
+                        and identity not in separate and not _obligation_change(row, changed))
             if (row.previous_id == identity or not row.change_supported or not quotes_match or repeated
                     or row.target not in request["method_targets"][topic]
                     or any(attempt["method"].strip().casefold() == row.next_method.strip().casefold()
@@ -582,7 +589,8 @@ def validate(result, request, changed=None):
                         "input:goals", "stage:acceptance-schedule"}:
                     reason = ("两轮修订针对同一验收条目，尚未核实本轮新增的验收要求。"
                               "需要能对应到该条目的需求原文，以及上一轮已补齐的检查和本轮仍缺的检查。")
-                raise RecoveryPathExhausted({"comparison": result.comparison_hash}, reason)
+                raise RecoveryPathExhausted({"comparison": result.comparison_hash}, reason,
+                                            proposal=result if quotes_match and repeated else None)
             if row.previous_target not in previous_targets:
                 reason = ("上一轮检查记录无法核实诊断引用的修订目标，请明确先前改过的条目。"
                           if result.action == "clarify" else "现有检查记录无法支持另一种可验证的修法。")
@@ -743,7 +751,8 @@ def previous_intake_targets(engine, rid, intake, prior, guards, *, resolve_citat
     return result
 
 
-async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, guards, changed=None):
+async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, guards, changed=None, *,
+                   separate=None):
     store = engine.store
     intake = store.get(rid, "candidate/clarify") or {}
     spec = store.get(rid, "clarify") or {}
@@ -805,8 +814,11 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
         result = await _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_key,
                                          key, METHOD_PROTOCOL, context, guards)
         guards.update(history_guards)
+        if separate is not None and result.action == "prototype" and result.prerequisite == "in_scope":
+            from .prototype_trials import distinctions
+            separate.update(distinctions(engine, rid, failure, result, observed, prior, guards))
         try:
-            validate(result, validation, changed)
+            validate(result, validation, changed, separate=separate or ())
         except UnboundPreviousTarget:
             if not historical:
                 raise

@@ -10,15 +10,13 @@ from .action_authority import STAGE_REENTRY_ACTIONS, reentry_reason, route_actio
 from .decisions import DecisionRequest, DecisionResult, decision_request_identity
 from .execution_stages import stage_contract
 from .faults import HumanIntervention, HumanRequirement, StateConflict, route_failure
-from .interaction import choice_spec
+from .errors import RecoveryPathExhausted, RecoveryStopped
 from .models import Record, parse_plan
 from .preview_evidence import PreviewEvidence
 from .recovery import (
     Diagnosis,
     RecoveryDecision,
     RecoveryProposal,
-    check_rows,
-    failure_summary,
     implemented_candidate,
 )
 from .recovery_identity import (
@@ -26,7 +24,7 @@ from .recovery_identity import (
     binding_matches_failure,
     failure_contract,
 )
-from .errors import RecoveryPathExhausted
+from .recovery_notices import repair_notes, stop_reason
 from .recovery_progress import RecoveryProgress
 from .stage_responsibilities import ACTION_OWNERS
 from .util import digest
@@ -391,15 +389,6 @@ class RecoveryPolicy:
         legacy = self.legacy_questions(rid, failure, active) if design_rejection is None else {}
         question_keys = list(dict.fromkeys([*legacy, question_key, *supersede_keys]))
         questions = self.store.decision_questions(rid, question_keys)
-        if (snapshot and bound and not prior and binding_matches_failure(bound, failure.model_dump())
-                and bound.get("source_hash") == source and bound.get("plan_hash") == plan_hash
-                and snapshot["request"]["evidence"].get("repair_observations")):
-            waiting = next((q for q in questions if q["key"] == question_key and q["answer"] is None), None)
-            if waiting:
-                retained = self.store.question(waiting["id"])
-                await self.engine._ask(rid, question_key, retained["prompt"], retained["artifact_hash"],
-                                       retained["interaction"])
-                questions = self.store.decision_questions(rid, question_keys)
         if any(q["key"] in supersede_keys and q["answer"] is not None for q in questions):
             raise StateConflict("Additional user input arrived for a technical recovery; preserve it for reassessment")
         answered = [q for q in questions if q["answer"] is not None]
@@ -545,8 +534,8 @@ class RecoveryPolicy:
         rule = routing.route == "rule"
         from . import repair_history
         from .clause_migration import schedule
-        observed, assessment = {}, None
-        trial_updates = {}
+        observed, assessment, rejected = {}, None, None
+        trial_updates, separate = {}, {}
         trial_block = None
         specification = self.store.get(rid, "clarify") or {}
         retained_intake = self.store.get(rid, "candidate/clarify") or {}
@@ -567,18 +556,19 @@ class RecoveryPolicy:
             routing = routing.model_copy(update={"route": "human", "reason_code": "repair_method_unconfirmed"})
             trial_block = "现有检查记录无法支持另一种可验证的修法。"
             rule = False
-        elif previous_attempts and cfg.enabled and not questions and not human_cycle:
+        elif previous_attempts and cfg.enabled and not answered and not human_cycle:
             try:
                 assessment = await repair_history.diagnose(self.engine, rid, failure, observed, previous_attempts,
-                                                           permit_key, choices, history_guards)
+                                                           permit_key, choices, history_guards, separate=separate)
             except RecoveryPathExhausted as exc:
                 trial_block = str(exc)
+                rejected = exc.proposal
             guards.update(history_guards)
             if assessment:
-                for trial in repair_history.trial_keys(assessment, observed, previous_attempts):
+                for trial in repair_history.trial_keys(assessment, observed, previous_attempts, separate=separate):
                     guards[trial] = self.store.get(rid, trial)
                     if guards[trial] is not None:
-                        trial_block = "同一问题已按这套办法试过一轮，需要核对原因或提供新的依据。"
+                        trial_block = "该修法已有尝试记录，未核实不同的触发条件或验证依据。"
                     trial_updates[trial] = permit_key
             if trial_block:
                 if required_diagnosis:
@@ -680,7 +670,6 @@ class RecoveryPolicy:
         self.store.event(rid, "recovery.routing", {"failure": failure.id, "action": suggested.action,
             **routing.model_dump()})
         legacy_answer = None
-        answered_cycle = False
         if answered:
             # Persisted old answers authorize only their original action, never a whole cycle.
             old = self.store.question(answered[-1]["id"])
@@ -690,8 +679,6 @@ class RecoveryPolicy:
                 if selected not in choices:
                     raise StateConflict("The answered action no longer matches current recovery evidence")
                 legacy_answer = old["key"]
-            else:
-                answered_cycle = True
         elif human_cycle:
             actor = "human"
             grant[slot] -= 1
@@ -721,43 +708,15 @@ class RecoveryPolicy:
         if manual and exclusions and result_key is not None and not answered and not human_cycle:
             self.progress.stop(rid, failure, work, plan, cid, operation, exclusions,
                 "同证据的无效恢复路径已停止；决策未找到有效替代动作：" + result.reason, author_materials=author_materials)
-        if manual:
+        notes = (repair_notes(failure, observed, previous_attempts, assessment or rejected, guards)
+                 if manual or separate else [])
+        if manual and not answered:
+            reason_code = "decision_unavailable" if result_key else routing.reason_code
+            raise RecoveryStopped(stop_reason(suggested.action, reason_code, trial_block, notes, failure),
+                reason_code=reason_code, evidence_refs=[snapshot_key, *failure.evidence_refs], failure=failure,
+                retire=[q["id"] for q in questions if q["key"] == question_key or q["key"] in legacy])
+        if answered:
             if not legacy_answer:
-                requirement = routing.human_requirement or HumanRequirement(
-                    kind="authorization" if repeated_reentry or not cfg.enabled else "decision_unavailable",
-                    reason=(trial_block or ("上一轮返回这个阶段后，同一个问题仍然存在。" if repeated_reentry else result.reason)),
-                    action=f"决定是否执行 {suggested.action}，范围仅限下列已核对的任务与路径。",
-                    resume_condition="取得对应范围的明确授权，且源码、计划及检查依据仍与本请求一致。",
-                    evidence_refs=failure.evidence_refs)
-                self.store.checkpoint(rid, "recovery/human-requirement", requirement.model_dump())
-                self.store.record_fault(rid, {"failure": failure.id, "phase": failure.phase, "route": "human",
-                    "reason_code": requirement.kind, "human_requirement": requirement.model_dump()})
-                summary = failure_summary(check_rows(failure.evidence),
-                        candidate_error=failure.evidence.get("candidate_error"),
-                        validation_error=failure.evidence.get("validation_error"),
-                        review=failure.evidence.get("review"), environment_error=failure.evidence.get("environment_error"))
-                if prototype_failure and prototype_failure["kind"] == "declaration":
-                    summary = "原型场景声明：" + prototype_failure["detail"]
-                elif prototype_failure:
-                    summary = "原型浏览器检查未通过。"
-                prompt = ("当前故障：\n" + summary
-                    + "\n恢复需要人工决定：" + requirement.prompt()
-                    + ("\n原恢复请求：" + suggested.reason if repeated_reentry or result.reason != suggested.reason else "")
-                    + "\n允许范围：" + ("; ".join(t.id + ": " + ", ".join(t.allowed_paths) for t in scoped)
-                                               or ", ".join(paths) or "控制器声明的当前操作")
-                    + "\n先执行：" + suggested.action
-                    + ("\n本次仅重采已批准原型并独立复核，随后核验当前任务候选；不修改原型或重新批准设计。"
-                       if suggested.action == "prototype_recheck" else
-                       "\n本次比较归档合同、核验构建并执行完整隔离生产预览及清理，结果交回当前任务审查。"
-                       if suggested.action == "preview_recheck" else
-                       "\n本次仅批准返回所示阶段；其校验、独立审查及原型人审仍须执行。" if transition else
-                       "\n本轮只允许重新执行当前已声明的操作并核验结果。" if candidates is not None else
-                       "\n本轮至多一次诊断及一次格式修正、一次局部计划修订或每个所列任务一次范围内修复及验证。")
-                    + "\n累计次数只记录，不因本次授权清零。")
-                interaction = choice_spec(["授权展示的一轮恢复", "暂停，稍后续跑"], ["continue", "pause"], yes_no=True)
-                interaction["pause_on"] = "n"
-                if not answered_cycle:
-                    await self.engine._ask(rid, question_key, prompt, digest([request.model_dump(), prompt]), interaction)
                 grant = {} if transition or controller_return or suggested.action in {"prototype_recheck", "preview_recheck"} else {"scope_hash": scope_hash, "diagnosis": 2, "dispatch": 1}
                 if grant:
                     grant[slot] -= 1
@@ -828,6 +787,7 @@ class RecoveryPolicy:
             raise StateConflict("Recovery authorization changed; preserve the unapplied proposal")
         self.store.event(rid, "recovery.authorized", {"owner": failure.origin_id, "cycle": cid,
             "action": choice.action, "actor": actor, "reason": result.reason,
+            **({"repair_notes": notes} if separate and notes else {}),
             **({"method": assessment.comparisons[0].strategy} if trial_updates and actor != "human" else {})})
         self.store.record_fault(rid, {"failure": failure.id, "phase": failure.phase,
             "route": "human" if actor == "human" else "decision" if actor == "agent" else "rule",

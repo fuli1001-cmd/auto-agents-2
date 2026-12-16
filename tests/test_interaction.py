@@ -149,6 +149,8 @@ def test_superseded_version_cannot_be_answered(tmp_path):
 
 async def test_explicit_pause_preserves_answer_and_reasks_after_resume(tmp_path):
     from test_workflow import CodingAgent, engine
+
+    from auto_agents_2.interaction import external_retry_choices
     workflow = engine(tmp_path, CodingAgent())
     rid = workflow.store.admit("test", {})["id"]
     asked = []
@@ -158,9 +160,10 @@ async def test_explicit_pause_preserves_answer_and_reasks_after_resume(tmp_path)
         return "n" if len(asked) == 1 else "y"
 
     workflow.question_handler = pause
+    args = (rid, "provider/test", "模型服务可能临时中断（HTTP 503）。", "v1", external_retry_choices())
     with pytest.raises(asyncio.CancelledError):
-        await workflow._ask(rid, "provider/test", "修复后回复 retry。", "v1")
-    assert await workflow._ask(rid, "provider/test", "修复后回复 retry。", "v1") == "continue"
+        await workflow._ask(*args)
+    assert await workflow._ask(*args) == "retry"
     assert asked[0]["id"] != asked[1]["id"]
     with workflow.store.connect() as db:
         assert db.execute("SELECT answer,superseded FROM questions WHERE id=?", (asked[0]["id"],)).fetchone()[:] == ("n", 1)

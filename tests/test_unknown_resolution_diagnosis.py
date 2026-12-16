@@ -13,6 +13,7 @@ from test_workflow import CodingAgent, engine
 
 from auto_agents_2.engine import WorkflowEngine
 from auto_agents_2.environment import Environment, EnvironmentManager
+from auto_agents_2.errors import RecoveryStopped
 from auto_agents_2.faults import HumanIntervention
 from auto_agents_2.models import Change, ImplementationResult
 from auto_agents_2.state_codec import delete_query_db, update_wire_db
@@ -175,7 +176,7 @@ async def test_real_prerequisites_still_wait_without_diagnosis_or_install_retry(
         raise asyncio.CancelledError()
 
     workflow.question_handler = leave_pending
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RecoveryStopped):
         await workflow._wait_prerequisite(rid, boundary)
     assert len(workflow.store.pending(rid)) == 1
     assert workflow.store.pending(rid)[0]["answer"] is None
@@ -216,7 +217,7 @@ async def old_wait(workflow, rid, boundary, monkeypatch):
     workflow.question_handler = pause
     with monkeypatch.context() as patch:
         patch.setattr(resolution_diagnosis, "admit", lambda *args: False)
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(RecoveryStopped):
             await workflow._wait_prerequisite(rid, boundary)
     workflow.question_handler = original
     return workflow.store.pending(rid)[0]
@@ -547,10 +548,8 @@ async def test_consumed_old_pause_answer_remains_human_boundary(tmp_path, monkey
 
     workflow, rid, _, _, _, boundary = await failed_command(tmp_path)
 
-    async def answer_pause(question):
-        return "n"
-
-    workflow.question_handler = answer_pause
+    question = await old_wait(workflow, rid, boundary, monkeypatch)
+    workflow.store.answer(question["id"], "n", question["artifact_hash"])
     with monkeypatch.context() as patch:
         patch.setattr(resolution_diagnosis, "admit", lambda *args: False)
         with pytest.raises(asyncio.CancelledError):
@@ -565,9 +564,10 @@ async def test_consumed_old_pause_answer_remains_human_boundary(tmp_path, monkey
         raise asyncio.CancelledError()
 
     workflow.question_handler = wait_again
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RecoveryStopped):
         await workflow._resume_environment_waits(rid)
-    assert len(calls) == 1 and not workflow.store.get(rid, "recovery/active")
+    assert calls == [] and not workflow.store.get(rid, "recovery/active")
+    assert workflow.store.question(question["id"])["answer"] == "n"
     assert workflow.agent.implementations == 1
 
 
@@ -584,7 +584,7 @@ async def test_active_recovery_cannot_skip_its_external_prerequisite(tmp_path, m
         raise asyncio.CancelledError()
 
     workflow.question_handler = stop
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(asyncio.CancelledError if answer else RecoveryStopped):
         await workflow._resume_environment_waits(rid)
     assert workflow.store.get(rid, "recovery/active") == active
     assert workflow.store.get(rid, "environment/prerequisite-wait")

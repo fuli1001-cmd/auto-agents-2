@@ -1,5 +1,4 @@
 """Continuation decisions are evidence-bound, durable, and independent of old ceilings."""
-import asyncio
 import sqlite3
 import sys
 from pathlib import Path
@@ -15,6 +14,7 @@ from auto_agents_2.errors import (
     AA2Error,
     PatchRepairExhausted,
     PostCommitError,
+    RecoveryStopped,
     RetryableInfrastructureError,
 )
 from auto_agents_2.interaction import choice_spec
@@ -40,6 +40,18 @@ async def authorize(workflow, rid, work, contract, record, **kwargs):
     active = workflow.store.get(rid, "recovery/active")
     return await workflow.recovery_policy.authorize(rid, record, active, work, contract,
         adjudicate(record), operation="fixture", **kwargs)
+
+
+def legacy_cycle_question(store, rid):
+    """Seed the old interaction from the exact still-frozen request."""
+    with store.connect() as db:
+        key = store.checkpoint_keys_db(db, rid, prefix="recovery/request-snapshots/", order="rowid_desc")[0]
+    request = store.get(rid, key)["request"]
+    prompt = "Legacy scoped recovery"
+    interaction = choice_spec(["Authorize", "Pause"], ["continue", "pause"], yes_no=True)
+    interaction["pause_on"] = "n"
+    return store.request(rid, "recovery-cycle/" + key.split("/")[-1], prompt,
+                         digest([request, prompt]), interaction)
 
 
 async def test_legacy_ceiling_and_stall_cannot_prevent_first_diagnosis(tmp_path):
@@ -152,7 +164,7 @@ async def test_old_answer_retains_single_action_scope(tmp_path):
     assert workflow.store.question(question["id"])["answer"] == "y"
 
 
-async def test_one_human_cycle_covers_diagnosis_and_scoped_dispatch(tmp_path):
+async def test_only_previously_answered_cycle_covers_diagnosis_and_scoped_dispatch(tmp_path):
     workflow, rid, _, _, record = ready(tmp_path)
     rule_key = "recovery/rules/" + digest(["T3", record.step, sorted(record.obligations), "diagnose"])
     workflow.store.checkpoint(rid, rule_key, {"previous": True})
@@ -162,14 +174,14 @@ async def test_one_human_cycle_covers_diagnosis_and_scoped_dispatch(tmp_path):
             return DecisionResult(action="ask_user", reason="User should choose whether to spend another attempt")
         return await original(stage, *args, **kwargs)
     workflow.agent.invoke = defer
-    questions = []
-    async def approve(question):
-        questions.append(question)
-        assert "本轮至多" in question["prompt"] and "T3" in question["prompt"]
-        return "y"
-    workflow.question_handler = approve
+    workflow.question_handler = lambda q: pytest.fail("Unexpected recovery prompt")
+    with pytest.raises(RecoveryStopped):
+        await workflow.recovery.resume(rid)
+    assert not workflow.store.pending(rid)
+    prior = legacy_cycle_question(workflow.store, rid)
+    workflow.store.answer(prior["id"], "y")
     await workflow.recovery.resume(rid)
-    assert len(questions) == 1
+    assert workflow.store.question(prior["id"])["answer"] == "y"
     actions = workflow.store.recovery_history(rid, "T3")["recent"]
     assert [a["action"]["action"] for a in actions] == ["diagnose", "repair"]
     assert all(a["actor"] == "human" for a in actions)
@@ -207,11 +219,10 @@ async def test_decision_failure_does_not_recursively_authorize_itself(tmp_path):
         calls.append(args[0])
         return DecisionResult(action="approve", selected_action="invented", reason="invalid", evidence_refs=["failure"])
     workflow.agent.invoke = invalid
-    async def pause(_):
-        return "n"
-    workflow.question_handler = pause
-    with pytest.raises(asyncio.CancelledError):
+    workflow.question_handler = lambda q: pytest.fail("A failed decision cannot request a retry")
+    with pytest.raises(RecoveryStopped):
         await authorize(workflow, rid, work, contract, record, force_decision=True)
+    assert not workflow.store.pending(rid)
     assert calls == ["decision", "decision"]
     assert not workflow.store.recovery_history(rid, "T3")["recent"]
 
@@ -363,12 +374,10 @@ async def test_pending_human_authorization_cannot_follow_plan_drift(tmp_path):
     async def defer(*args, **kwargs):
         return DecisionResult(action="ask_user", reason="Need user information")
     workflow.agent.invoke = defer
-    async def interrupt(question):
-        raise asyncio.CancelledError()
-    workflow.question_handler = interrupt
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RecoveryStopped):
         await authorize(workflow, rid, work, contract, record, force_decision=True)
-    question = workflow.store.pending(rid)[0]
+    assert not workflow.store.pending(rid)
+    question = legacy_cycle_question(workflow.store, rid)
     workflow.store.answer(question["id"], "y")
     contract.tasks[2].allowed_paths.append("new-scope.py")
     workflow.store.checkpoint(rid, "plan", contract.model_dump())

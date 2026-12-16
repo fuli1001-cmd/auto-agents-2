@@ -12,7 +12,7 @@ from auto_agents_2 import engine as engine_module
 from auto_agents_2.engine import Replan
 from auto_agents_2.errors import PrototypeBrowserError
 from auto_agents_2.faults import HumanIntervention, StateConflict
-from auto_agents_2.interaction import question_for_display
+from auto_agents_2.interaction import choice_spec, question_for_display
 from auto_agents_2.models import BrowserAction
 from auto_agents_2.prototype_recovery import browser_failure
 from auto_agents_2.replanning import browser_criteria
@@ -175,17 +175,20 @@ async def test_v13_capture_wait_preserves_pause_and_rechecks_same_candidate(tmp_
     async def stop(*args):
         raise PrototypeBrowserError("Previous observation", [], failure_kind="browser_capture")
 
-    async def pause(question):
-        shown, _ = question_for_display(question["prompt"], question["interaction"])
-        assert "截图" in shown and "同一份原型" in shown
-        return "n"
-
     with monkeypatch.context() as old:
         old.setattr(engine, "browser_check_version", lambda: 13)
         old.setattr("auto_agents_2.engine.inspect_prototype", stop)
-        with pytest.raises(HumanIntervention):
+        with pytest.raises(HumanIntervention) as blocked:
             await run(case)
-        engine.question_handler = pause
+        identity = engine.store.get(rid, "environment/prerequisite-wait")["identity"]
+        menu = choice_spec(["已处理，重新核对", "暂停，稍后续跑"], ["retry", "pause"], yes_no=True)
+        menu["pause_on"] = "n"
+        prompt = blocked.value.requirement.prompt()
+        shown, _ = question_for_display(prompt, menu)
+        assert "截图" in shown and "同一份原型" in shown
+        question = engine.store.request(rid, f"prerequisite/{identity}/0", prompt, identity, menu)
+        engine.store.answer(question["id"], "n", identity)
+        engine.question_handler = lambda q: pytest.fail("A local browser failure cannot ask for a retry")
         with pytest.raises(asyncio.CancelledError):
             await engine._resume_environment_waits(rid)
     before = engine.store.get(rid, "prototype/pending")
@@ -193,12 +196,8 @@ async def test_v13_capture_wait_preserves_pause_and_rechecks_same_candidate(tmp_
     report = wait["requirement"]["evidence"]["report"]
     assert engine.artifacts.json(report)["version"] == 13
 
-    async def retry(question):
-        assert question["artifact_hash"] == wait["identity"]
-        return "y"
-
-    engine.question_handler = retry
     await engine._resume_environment_waits(rid)
+    assert engine.store.question(question["id"])["answer"] == "n" and not engine.store.pending(rid)
     engine.question_handler = approve
     await run(case)
     after = engine.store.get(rid, "prototype/pending")

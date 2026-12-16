@@ -15,6 +15,7 @@ from auto_agents_2.errors import (
     InvalidStructuredResponse,
     PostCommitError,
     ProviderError,
+    RecoveryStopped,
 )
 from auto_agents_2.evidence import invocation_identity
 from auto_agents_2.interaction import choice_spec
@@ -138,16 +139,17 @@ async def test_legacy_ceiling_does_not_prevent_a_new_decision(tmp_path, kind, ce
 
 
 @pytest.mark.asyncio
-async def test_disabled_automation_uses_existing_human_path(tmp_path):
+async def test_disabled_automation_stops_before_new_grant(tmp_path):
     workflow, rid = setup(tmp_path)
     configure(workflow, automation={"enabled": False})
     async def approve(question):
         return "y"
     workflow.question_handler = approve
-    await grant(workflow, rid)
+    with pytest.raises(RecoveryStopped):
+        await grant(workflow, rid)
     assert not workflow.agent.calls
     records = [v for k, v in workflow.store.delivery_evidence(rid).items() if k.startswith("decisions/applied/")]
-    assert records[0]["actor"] == "human"
+    assert not records and not workflow.store.pending(rid)
 
 
 @pytest.mark.asyncio
@@ -237,16 +239,14 @@ async def test_decision_failure_is_bounded_and_never_approves_its_retry(tmp_path
         count += 1
         raise error
     workflow.agent.invoke = invalid
-    async def pause(question):
-        assert question["key"].startswith("grant/")
-        return "n"
-    workflow.question_handler = pause
-    with pytest.raises(asyncio.CancelledError):
+    workflow.question_handler = lambda _: pytest.fail("A failed decision cannot request another grant")
+    with pytest.raises(RecoveryStopped):
         await grant(workflow, rid)
     assert count == calls
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RecoveryStopped):
         await grant(workflow, rid)
     assert count == calls
+    assert not workflow.store.pending(rid)
 
 
 @pytest.mark.parametrize("error", [ValueError("controller fault"), AA2Error("controller fault"), None])
@@ -543,7 +543,7 @@ async def test_real_task_keeps_progressing_past_four_rounds_and_stops_when_verif
 
 
 @pytest.mark.asyncio
-async def test_review_wording_changes_are_not_progress_and_decision_can_request_pause(tmp_path):
+async def test_review_wording_changes_are_not_progress_and_recovery_stops(tmp_path):
     class RejectedAgent(ApprovingAgent):
         iterations = 0
         async def invoke(self, stage, context, schema, *args, **kwargs):
@@ -567,17 +567,15 @@ async def test_review_wording_changes_are_not_progress_and_decision_can_request_
     task = TaskSpec(id="T1", title="value", description="value", requirement_ids=["R1"], allowed_paths=["value.py"],
         acceptance=["correct behavior"], checks=[command])
     contract = PlanResult(summary="value", document="value", tasks=[task], final_checks=[command])
-    async def pause(question):
-        assert "Repeated review rejection" in question["prompt"]
-        return "n"
-    workflow.question_handler = pause
+    workflow.question_handler = lambda _: pytest.fail("Unexpected technical retry prompt")
     workflow.store.checkpoint(rid, "plan", contract.model_dump())
     workflow.workspaces.allocate(rid, "integration", base)
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RecoveryStopped):
         for _ in range(3):
             with pytest.raises(RecoveryNeeded) as caught:
                 await workflow._task(rid, task, base, contract, {"specification": {}})
             workflow.recovery.submit(rid, caught.value.failure)
             await workflow.recovery.resume(rid)
     assert agent.iterations == 3 and agent.calls
+    assert not workflow.store.pending(rid)
     assert workflow.store.get(rid, "rounds/T1")["stalled"] == 2

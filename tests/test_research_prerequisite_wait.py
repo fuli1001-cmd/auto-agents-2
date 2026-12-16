@@ -189,18 +189,19 @@ async def paused_engine(tmp_path, monkeypatch, *, normal=False, unknown=False, l
         if not normal:
             await capture_started(task, state["closing"])
             task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            # Normal startup includes the real WSL storage observation before
-            # acquisition. The cancellation contract starts at capture/answer,
-            # not at a five-second whole-workflow startup deadline.
-            await asyncio.wait_for(task, 30)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 30)
+        else:
+            result = await asyncio.wait_for(task, 30)
+            assert result["status"] == "PAUSED" and result["data"]["last_error"] == "RECOVERY_STOPPED"
     finally:
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     state["block"] = False
     rid = workflow.store.current()["id"]
-    return workflow, agent, rid, state, questions
+    assert not questions
+    return workflow, agent, rid, state, workflow.store.pending(rid)
 
 
 @pytest.mark.parametrize("unknown", [False, True])
@@ -223,11 +224,12 @@ async def test_source_wait_survives_normal_or_cancel_restart_before_verify(tmp_p
     monkeypatch.setattr(ResearchService, "verify", forbidden)
     restarted = engine(workflow.project, agent)
     restarted.question_handler = pause
-    with pytest.raises(asyncio.CancelledError):
-        await restarted.start()
-    assert calls == [] and questions[0]["artifact_hash"] == wait["identity"]
+    result = await restarted.start()
+    assert result["status"] == "PAUSED" and result["data"]["last_error"] == "RECOVERY_STOPPED"
+    stored, = restarted.store.pending(rid)
+    assert not questions and calls == [] and stored["artifact_hash"] == wait["identity"]
     if original_questions:
-        assert questions[0]["id"] == original_questions[0]["id"]
+        assert stored["id"] == original_questions[0]["id"]
     assert workflow.store.get(rid, WAIT) == wait
 
 
@@ -251,12 +253,16 @@ async def test_real_matching_answer_rechecks_and_still_requires_independent_revi
     monkeypatch.setattr(ResearchService, "verify", verify)
     restarted = engine(workflow.project, agent)
     restarted.question_handler = answer
+    stopped = await restarted.start()
+    assert stopped["status"] == "PAUSED" and not calls and not questions
+    pending, = workflow.store.pending(rid)
+    workflow.store.answer(pending["id"], "y", wait["identity"])
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(restarted.start(), 8)
-    assert calls == [True] and len(questions) == 1 and agent.research_reviews == 1
+    assert calls == [True] and not questions and agent.research_reviews == 1
     assert workflow.store.get(rid, WAIT) is None
     assert workflow.store.get(rid, "prerequisite/" + wait["identity"]) == 1
-    assert workflow.store.get(rid, CONSUMED + wait["id"])["question_id"] == questions[0]["id"]
+    assert workflow.store.get(rid, CONSUMED + wait["id"])["question_id"] == pending["id"]
     assert workflow.store.get(rid, "provider_research")["verified_sources"]
     assert workflow.store.run(rid)["data"]["replans"] == 0
 
@@ -279,8 +285,10 @@ async def test_pause_and_old_positive_answer_do_not_release_later_refusal(tmp_pa
     monkeypatch.setattr(ResearchService, "verify", verify)
     restarted = engine(workflow.project, agent)
     restarted.question_handler = answer
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(restarted.start(), 8)
+    assert (await restarted.start())["status"] == "PAUSED" and not calls and not questions
+    pending, = workflow.store.pending(rid)
+    workflow.store.answer(pending["id"], "y", first["identity"])
+    assert (await asyncio.wait_for(restarted.start(), 8))["status"] == "PAUSED" and not questions
     second = workflow.store.get(rid, WAIT)
     assert calls == [True] and second["id"] != first["id"] and second["identity"] != first["identity"]
     assert workflow.store.get(rid, "prerequisite/" + first["identity"]) == 1
@@ -294,12 +302,15 @@ async def test_pause_and_old_positive_answer_do_not_release_later_refusal(tmp_pa
 
     again = engine(workflow.project, agent)
     again.question_handler = pause
+    pending, = workflow.store.pending(rid)
+    workflow.store.answer(pending["id"], "n", second["identity"])
     with pytest.raises(asyncio.CancelledError):
         await again.start()
+    assert (await again.start())["status"] == "PAUSED"
     assert calls == [] and workflow.store.get(rid, WAIT) == second
 
 
-async def test_recording_hardhold_does_not_clear_after_ordinary_network_yes(tmp_path, monkeypatch):
+async def test_recording_hardhold_cannot_ask_for_an_ordinary_network_yes(tmp_path, monkeypatch):
     from test_workflow import engine
     original_record = ResearchAcquisitionRecovery.observe
 
@@ -327,9 +338,9 @@ async def test_recording_hardhold_does_not_clear_after_ordinary_network_yes(tmp_
     monkeypatch.setattr(ResearchService, "verify", forbidden)
     restarted = engine(workflow.project, agent)
     restarted.question_handler = answer
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(restarted.start(), 8)
-    assert len(questions) == 2 and calls == []
+    result = await asyncio.wait_for(restarted.start(), 8)
+    assert result["status"] == "PAUSED" and result["data"]["last_error"] == "RECOVERY_STOPPED"
+    assert questions == [] and calls == []
     assert workflow.store.get(rid, HARD) == hard and workflow.store.get(rid, WAIT) is None
     assert not workflow.store.has_event(rid, "research.prerequisite_consumed")
 
@@ -390,9 +401,9 @@ async def test_legacy_refusal_without_new_wait_is_hard_stopped_not_retagged(tmp_
     monkeypatch.setattr(ResearchService, "verify", forbidden)
     restarted = engine(workflow.project, agent)
     restarted.question_handler = pause
-    with pytest.raises(asyncio.CancelledError):
-        await restarted.start()
-    assert calls == [] and new_questions
+    result = await restarted.start()
+    assert result["status"] == "PAUSED" and result["data"]["last_error"] == "RECOVERY_STOPPED"
+    assert calls == [] and not new_questions
     saved = workflow.store.question(original_question["id"])
     assert saved["artifact_hash"] == original_question["artifact_hash"] and not saved["superseded"]
     assert saved["answer"] is None and workflow.store.get(rid, WAIT) is None

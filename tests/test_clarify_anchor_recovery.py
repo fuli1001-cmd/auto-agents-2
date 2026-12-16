@@ -38,11 +38,11 @@ def cli(wait, command, *args):
 
 async def pause_wait(workflow, rid):
     async def operator(question):
-        raise asyncio.CancelledError
+        pytest.fail("Anchor recovery requires an explicit operator command")
 
     workflow.question_handler = operator
-    with pytest.raises(asyncio.CancelledError):
-        await workflow.start(run_id=rid, stop_after="provider_research")
+    result = await workflow.start(run_id=rid, stop_after="provider_research")
+    assert result["status"] == "PAUSED" and result["data"]["last_error"] == "RECOVERY_STOPPED"
     fault = workflow.store.get(rid, "recovery/current-fault")
     identity = digest([fault["reason_code"], fault["phase"], fault["human_requirement"]])
     question, = [row for row in workflow.store.pending(rid) if row["artifact_hash"] == identity]

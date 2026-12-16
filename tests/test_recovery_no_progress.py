@@ -9,7 +9,7 @@ from test_recovery_policy import ready
 from test_workflow import engine
 
 from auto_agents_2.decisions import DecisionResult
-from auto_agents_2.errors import RecoveryPathExhausted
+from auto_agents_2.errors import RecoveryPathExhausted, RecoveryStopped
 from auto_agents_2.recovery import Diagnosis, adjudicate
 from auto_agents_2.workspace import tree_hash
 
@@ -177,7 +177,7 @@ def test_stopped_selection_cannot_replace_an_existing_user_question(tmp_path):
     assert len(workflow.store.pending(rid)) == 1
 
 
-async def test_disabled_automation_keeps_human_authorization_for_an_alternative(tmp_path):
+async def test_disabled_automation_stops_without_granting_an_alternative(tmp_path):
     from test_decisions import configure
 
     workflow, rid, work, plan, record = ready(tmp_path)
@@ -194,10 +194,11 @@ async def test_disabled_automation_keeps_human_authorization_for_an_alternative(
     workflow.question_handler = approve
     active = workflow.store.get(rid, 'recovery/active')
     suggested = adjudicate(record).model_copy(update={'action': 'repair'})
-    decision, key = await policy.authorize(rid, record, active, work, plan, suggested,
-        operation='alternative', force_decision=True)
-    assert decision.action == 'repair' and len(questions) == 1
-    assert workflow.store.get(rid, key)['actor'] == 'human'
+    with pytest.raises(RecoveryStopped, match="自动决策已关闭"):
+        await policy.authorize(rid, record, active, work, plan, suggested,
+            operation='alternative', force_decision=True)
+    assert not questions and not workflow.store.pending(rid)
+    assert not workflow.store.recovery_history(rid, record.origin_id)["recent"]
     assert not workflow.agent.calls
     assert 'diagnose' not in policy.diagnosis_actions(rid, record, work, plan)
 

@@ -9,7 +9,7 @@ from test_recovery_contracts import failure, plan
 from test_recovery_policy import ready
 
 from auto_agents_2.decisions import DecisionResult
-from auto_agents_2.errors import AA2Error, PostCommitError
+from auto_agents_2.errors import AA2Error, PostCommitError, RecoveryStopped
 from auto_agents_2.interaction import choice_spec
 from auto_agents_2.recovery import Diagnosis, adjudicate, evidence_references
 from auto_agents_2.recovery_identity import legacy_failure_records
@@ -34,7 +34,8 @@ def legacy_blocked_authorizer(workflow, monkeypatch):
         workflow.store.checkpoint(rid, "recovery/authorization-inputs/" + suffix, binding)
         interaction = choice_spec(["授权", "暂停"], ["continue", "pause"], yes_no=True)
         interaction["pause_on"] = "n"
-        await workflow._ask(rid, "recovery-cycle/" + suffix, "旧版恢复请求\n先执行：blocked", suffix, interaction)
+        question = workflow.store.request(rid, "recovery-cycle/" + suffix, "旧版恢复请求\n先执行：blocked", suffix, interaction)
+        await workflow.question_handler(question)
         pytest.fail("The legacy fixture only writes a pending unanswered question")
     monkeypatch.setattr(workflow.recovery_policy, "authorize", authorize)
     return original
@@ -118,16 +119,13 @@ async def test_inconclusive_decision_committed_before_interrupt_is_not_called_tw
     assert workflow.store.get(rid, "recovery/active") is None
 
 
-async def test_decision_can_request_a_real_human_choice(tmp_path):
+async def test_model_abstention_cannot_create_a_diagnosis_approval_prompt(tmp_path):
     agent = InconclusiveAgent(actions=("ask_user",))
     workflow, rid, _, _, _ = ready(tmp_path, agent, proposal_failure())
-    async def leave_open(question):
-        assert "A product choice needs user input" in question["prompt"]
-        assert "先执行：diagnose" in question["prompt"] and "先执行：blocked" not in question["prompt"]
-        raise asyncio.CancelledError()
-    workflow.question_handler = leave_open
-    with pytest.raises(asyncio.CancelledError):
+    workflow.question_handler = lambda _: pytest.fail("Automatic diagnosis cannot ask for a new round")
+    with pytest.raises(RecoveryStopped, match="检查问题原因"):
         await workflow.recovery.resume(rid)
+    assert not workflow.store.pending(rid)
     assert agent.calls == [("recovery_diagnosis", True), ("decision", True)]
     assert not any(a["actor"] == "human" for a in workflow.store.recovery_history(rid, "T3")["recent"])
 

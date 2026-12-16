@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shlex
 from contextlib import nullcontext
 from contextvars import ContextVar
@@ -50,6 +51,7 @@ from .errors import (
     PrototypeBrowserError,
     ProviderError,
     RecoveryPathExhausted,
+    RecoveryStopped,
     RetryableInfrastructureError,
     ToolchainUnavailable,
     VerificationPreparationError,
@@ -71,7 +73,7 @@ from .faults import (
     StateConflict,
     known_exception,
 )
-from .interaction import choice_spec, is_prototype_approval, question_text
+from .interaction import choice_spec, external_retry_choices, interactive_question, is_prototype_approval, question_text
 from .issues import IssueLedger
 from .review_completion import ReviewCompletionStopped
 from .models import (
@@ -324,7 +326,9 @@ class WorkflowEngine:
                     return self._pause_coverage_rereview(rid, coverage_rereview.Paused(
                         "Cancellation blocks the authorized coverage re-review."))
                 self.store.checkpoint(rid, "control/cancel", False)
-            self.store.update(rid, status="RUNNING", pause_reason=None, incident_id=None)
+            self.store.update(rid, status="RUNNING", pause_reason=None, incident_id=None,
+                              **({"last_error": None} if run["data"].get("last_error") in {
+                                  RecoveryStopped.code, RecoveryPathExhausted.code} else {}))
             from .review_authority import VERSION as authority_version
             self.store.checkpoint(rid, "authority/protocol", authority_version)
             if self.store.get(rid, "replanning/evidence/contracts") is None:
@@ -428,7 +432,7 @@ class WorkflowEngine:
                         if recording is not None and not recording["audit_recorded"]:
                             raise self._internal_error(rid, exc) from None
                         await self._wait_prerequisite(rid, exc)
-                    except ReviewCompletionStopped:
+                    except (ReviewCompletionStopped, RecoveryStopped):
                         raise
                     except ControllerContractError as exc:
                         raise self._internal_error(rid, exc) from None
@@ -456,6 +460,8 @@ class WorkflowEngine:
                             await self._wait_prerequisite(rid, boundary)
                         else:
                             raise self._internal_error(rid, exc) from None
+            except RecoveryStopped as exc:
+                return self.store.stop_recovery(rid, exc)
             except asyncio.CancelledError:
                 if self.store.get(rid, "control/cancel"):
                     journal = self.store.get(rid, "delivery/journal", {})
@@ -550,7 +556,9 @@ class WorkflowEngine:
         # crash between answer persistence and consuming that answer.
         current = self.store.get(rid, "environment/prerequisite-wait")
         if current:
-            await self._wait_prerequisite(rid, self._environment_boundary(current))
+            boundary = self._environment_boundary(current)
+            if not self._resume_browser_observation(rid, current, boundary):
+                await self._wait_prerequisite(rid, boundary)
         while pending := self._environment_waits(rid):
             active = self.store.get(rid, "recovery/active") or {}
             if active.get("failure", {}).get("evidence", {}).get("resolution_diagnosis"):
@@ -558,6 +566,40 @@ class WorkflowEngine:
                 # recovery runs. Other prerequisites retain their old semantics.
                 return
             await self._wait_prerequisite(rid, self._environment_boundary(next(iter(pending.values()))))
+
+    def _resume_browser_observation(self, rid, current, boundary):
+        """A fresh run can reobserve local pages. Never manufacture a prerequisite answer."""
+        evidence = boundary.requirement.evidence
+        if evidence.get("authority") not in {"controller_browser_startup", "controller_browser_observation"}:
+            return False
+        key = "prerequisite/" + current["identity"]
+        attempt = self.store.get(rid, key, 0)
+        question_keys = [f"{key}/{attempt}"]
+        questions = self.store.decision_questions(rid, question_keys)
+        if any(q["answer"] is not None for q in questions):
+            return False
+        ref = evidence.get("report")
+        if not ref or self.store.get(rid, "prototype_browser_report") != ref:
+            raise StateConflict("原型检查的中断记录已发生变化。")
+        report = self.artifacts.json(ref)
+        if (report.get("failure_kind") not in PROTOTYPE_BROWSER_INTERRUPTED
+                or report["failure_kind"] == "browser_cleanup" or not report.get("error")
+                or re.search(r"denied|forbidden|EACCES|EPERM|拒绝|权限", report["error"], re.I)):
+            return False
+
+        def guard(db, _):
+            if (self.store.checkpoint_get_db(db, rid, "environment/prerequisite-wait") != current
+                    or self.store.checkpoint_get_db(db, rid, "prototype_browser_report") != ref
+                    or self.store.checkpoint_get_db(db, rid, key, 0) != attempt
+                    or self.store._decision_questions(db, rid, question_keys) != questions):
+                raise StateConflict("原型复查前的中断记录或答复已变化。")
+            for q in questions:
+                db.execute("UPDATE questions SET superseded=1 WHERE id=? AND answer IS NULL", (q["id"],))
+            return {}
+
+        self.store.checkpoints(rid, {"environment/prerequisite-wait": None,
+            "recovery/prototype-browser-observation/" + ref["hash"]: ref}, publication=guard)
+        return True
 
     def _pause_coverage_rereview(self, rid, error):
         self.store.update(rid, status="PAUSED", pause_reason=str(error), last_error=error.code)
@@ -581,9 +623,7 @@ class WorkflowEngine:
                 error = research.wait_error(source_wait)
         requirement = error.requirement.model_dump()
         identity = digest([error.reason_code, error.phase, requirement])
-        # A recorded external failure must await its original answer before a
-        # restart runs the installer again and manufactures a second observation.
-        # Legacy unrelated prerequisite behavior is deliberately unchanged.
+        # Keep the exact observation until the responsible recovery path resolves it.
         command_failure = error.requirement.evidence.get("authority") == "external_command_observation"
         observed_environment = command_failure or (error.reason_code == "prototype_browser_startup_failed"
             and error.requirement.evidence.get("authority") == "controller_browser_startup") or (
@@ -609,18 +649,35 @@ class WorkflowEngine:
         interaction["pause_on"] = "n"
         question_key = f"{key}/{attempt}"
         prompt = error.requirement.prompt()
-        if error.reason_code == ProviderError.code or error.requirement._native_denial_diagnostic:
-            # Optional denial observations may become unavailable on restart;
-            # neither gaining nor losing a hint may rewrite an existing question.
-            retained = self.store.decision_questions(rid, [question_key])
-            prior = next((q for q in retained if q["artifact_hash"] == identity), None)
-            if prior:
-                prompt = self.store.question(prior["id"])["prompt"]
+        from .recovery_notices import external_retry, prerequisite_reason
+        from .review_materials import ReviewMaterialChanged
+        from .skill_candidates import ANCHOR_MODE_MISMATCH, INITIALIZATION_UNKNOWN
+        retained = self.store.decision_questions(rid, [question_key])
+        prior = next((q for q in retained if q["artifact_hash"] == identity), None)
+        outage = external_retry(error)
         preparation_question = None
-        answer_receipt = {}
         if command_failure:
             from .candidate_environment_prerequisite import bind_question
             preparation_question = bind_question(self, rid, pending, question_key, prompt, interaction)
+        if prior and prior["answer"] is not None:
+            original = self.store.question(prior["id"])
+            prompt, interaction = original["prompt"], original["interaction"]
+        elif outage and not source_wait:
+            prompt = outage
+            interaction = external_retry_choices()
+        else:
+            reason = prerequisite_reason(error, artifacts=getattr(self, "artifacts", None), rid=rid)
+            # Offline recovery commands bind the unanswered record to the original
+            # evidence. Keep that handle without entering WAITING_USER or dispatching.
+            if (command_failure or source_wait or isinstance(error, ReviewMaterialChanged)
+                    or error.reason_code == "prototype_evidence_capability_unavailable"
+                    or error.requirement.reason in {ANCHOR_MODE_MISMATCH, INITIALIZATION_UNKNOWN}):
+                handle = prior or self.store.request(rid, question_key, question_text(prompt), identity, interaction)
+                reason += f"\n已保留原始前提记录 {handle['id']}，供对应的恢复流程核对。"
+                retained = []
+            raise RecoveryStopped(reason, reason_code=error.reason_code,
+                evidence_refs=error.requirement.evidence_refs, retire=[q["id"] for q in retained])
+        answer_receipt = {}
         if preparation_question is None:
             await self._ask(rid, question_key, prompt, identity, interaction)
         else:
@@ -634,7 +691,6 @@ class WorkflowEngine:
             research.consume_wait(rid, source_wait, matching[0]["id"])
             return
         updates = {key: attempt + 1}
-        from .review_materials import ReviewMaterialChanged
         if isinstance(error, ReviewMaterialChanged):
             failure = error.requirement.evidence.get("review_material_failure", {})
             failed_key, expected = failure.get("key"), failure.get("state")
@@ -1309,14 +1365,19 @@ class WorkflowEngine:
         incident = Incident(self.store, rid)
         if incident.active():
             raise incident.stop("another_decision_required")
-        if interaction is None and (key.startswith(("incident/", "provider/", "round-budget/"))
-                                    or key in {"token-budget", "coverage-evidence", "disk-space"}):
-            prompt = prompt.replace("回复 retry", "确认重试").replace("回复 continue", "确认继续")
-            interaction = choice_spec(["已处理，继续", "暂停，稍后续跑"], ["continue", "pause"], yes_no=True)
-            interaction["pause_on"] = "n"
         prompt = question_text(prompt)
-        interaction = interaction or {"kind": "text"}
-        question = self.store.request(rid, key, prompt, artifact_hash, interaction)
+        if interaction is None:
+            interaction = {"kind": "text"}
+        if interactive_question({"key": key, "interaction": interaction}):
+            question = self.store.request(rid, key, prompt, artifact_hash, interaction)
+        else:
+            receipts = [q for q in self.store.decision_questions(rid, [key])
+                        if q["artifact_hash"] == artifact_hash and q["answer"] is not None]
+            if len(receipts) != 1:
+                raise RecoveryStopped("未找到与本次操作匹配的已提交答复，已保留原记录。")
+            question = self.store.question(receipts[0]["id"])
+            if question["superseded"] or question["prompt"] != prompt or question["interaction"] != interaction:
+                raise StateConflict("原答复所绑定的问题已经变化。")
         if question["answer"] is None and self.store.run(rid)["status"] != "WAITING_USER":
             self.store.update(rid, status="WAITING_USER")
         if question["answer"] is None:
@@ -1789,9 +1850,14 @@ class WorkflowEngine:
         except ProviderError as exc:
             if not interactive_retry or isinstance(exc, InvalidStructuredResponse):
                 raise
-            await self._ask(rid, f"provider/{key}", f"可用 provider 暂时无法完成任务：{exc}\n处理上述问题后回复 retry。", digest(str(exc)))
-            if isinstance(self.agent, ProviderRouter):
-                self.agent.grant_retry(rid, key)
+            from .recovery_notices import provider_interruption
+            outage = provider_interruption(exc, stage, invocation_config.active_provider)
+            if not outage or workspace_access is not None or native:
+                raise
+            await self._ask(rid, f"provider/{key}", outage, digest([identity, outage]), external_retry_choices())
+            self.store.supersede_questions(rid, f"provider/{key}", include_answered=True)
+            if tree_hash(workspace) != source_before or self.config.load() != invocation_config:
+                raise StateConflict("模型服务中断后，项目或配置已发生变化。")
             await self._storage_boundary(rid, "provider", force=True)
             result = await self.agent.invoke(stage, context, schema, workspace, rid, key, fresh)
         if not writing and tree_hash(workspace) != source_before:

@@ -5,7 +5,7 @@ from test_candidate_intake import publish, setup
 
 from auto_agents_2 import clause_migration, repair_history
 from auto_agents_2.candidate_workspace import CandidateSpec
-from auto_agents_2.errors import RecoveryPathExhausted
+from auto_agents_2.errors import RecoveryPathExhausted, RecoveryStopped
 from auto_agents_2.faults import StateConflict
 from auto_agents_2.models import IntakeMetadata, ScopedIntakeMetadata
 from auto_agents_2.recovery import FailureRecord, RecoveryDecision
@@ -226,13 +226,10 @@ async def test_repeated_nonprototype_failure_runs_readonly_diagnosis_before_new_
     assert engine.store.get(rid, second)["method_trial"]["method"] == digest(method)
     policy.start(rid, second)
     policy.complete(rid, second, {"status": "fixture_completed"})
-    async def pause(question):
-        assert "同一问题已按这套办法试过一轮" in question["prompt"] or "现有检查记录无法支持" in question["prompt"]
-        return "n"
-    engine.question_handler = pause
-    import asyncio
-    with pytest.raises(asyncio.CancelledError):
+    engine.question_handler = lambda _: pytest.fail("No retry prompt on an unverified method")
+    with pytest.raises(RecoveryStopped, match="现有检查记录无法支持"):
         await attempt(3)
+    assert not engine.store.pending(rid)
 
 
 def test_shared_clause_distinct_causes_and_no_evidence_are_not_automatic_retries():

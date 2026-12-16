@@ -286,13 +286,17 @@ async def test_gateway_status_and_ambiguity_each_send_one_reply(relay, tmp_path,
 
 def test_bridge_posts_whole_terminal_question_and_only_one_final_receipt(tmp_path, monkeypatch):
     from auto_agents_2 import hermes_bridge
+    from auto_agents_2.interaction import external_retry_choices
+    from auto_agents_2.recovery_notices import interruption
 
     store = Store(tmp_path)
     rid = store.admit("fixture", {})["id"]
     options = [{"key": key, "value": key, "label": label} for key, label in
                [("y", "已处理，重新核对"), ("n", "暂停，稍后续跑")]]
-    q = store.request(rid, "recovery", "当前操作未通过路径、权限或候选完整性核对；保留现场。",
-                      "version", {"kind": "choice", "options": options})
+    legacy = store.request(rid, "recovery", "当前操作未通过路径、权限或候选完整性核对；保留现场。",
+                           "old", {"kind": "choice", "options": options})
+    prompt = interruption("外部资料服务", "provider_research", "HTTP 503", "重新获取同一份资料")
+    q = store.request(rid, "prerequisite/source/0", prompt, "version", external_retry_choices())
     store.update(rid, status="WAITING_USER")
     view = question_view(q)
     body = {"event": "b" * 64, "run": rid, "binding": view["binding"], "question": q["id"],
@@ -301,6 +305,7 @@ def test_bridge_posts_whole_terminal_question_and_only_one_final_receipt(tmp_pat
     sent = []
     def exchange(host, op, project_id, data="", key=None):
         if op == "sync":
+            assert json.loads(data)["questions"] == [view]
             return json.dumps(next(inbox))
         if op in {"notify", "result"}:
             sent.append((op, data))
@@ -309,7 +314,7 @@ def test_bridge_posts_whole_terminal_question_and_only_one_final_receipt(tmp_pat
     hermes_bridge.bridge(tmp_path, rid, "fixture")
     header = f"aa2 · {tmp_path.name} · Q{view['code']}"
     assert sent == [
-        ("notify", header + "\nAA2 无法确认当前文件和保存的进度一致，已保留进度。\n建议先暂停，查明问题后再重新检查。"
-                   "\ny. 已处理，重新核对\nn. 暂停，稍后续跑\n请选择 [y/n]："),
+        ("notify", header + "\n" + prompt + "\ny. 重试本次请求\nn. 保存进度，暂时退出\n请选择 [y/n]："),
         ("result", header + " · 已保存"),
     ]
+    assert store.question(legacy["id"])["answer"] is None

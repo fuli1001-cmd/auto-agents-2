@@ -341,6 +341,8 @@ class ProgressDisplay:
         elif kind == "research.correcting_citation":
             self.message("已有正文支持报告结论，正在更正引用日期并重新核对报告。")
         elif kind == "recovery.authorized" and data.get("method"):
+            if data.get("repair_notes"):
+                self.message("本次审查引用了不同的交互输入。以下修法仍需复验。\n" + "\n".join(data["repair_notes"]))
             method = {"change_source": "换用有依据的资料", "correct_interpretation": "修正对要求的理解",
                       "change_rule": "修正处理规则", "change_data_flow": "修正数据传递方式",
                       "repair_environment": "修复运行环境", "change_verification": "调整核对步骤",

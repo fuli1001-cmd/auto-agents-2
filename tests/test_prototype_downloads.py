@@ -323,6 +323,7 @@ async def test_normal_retry_of_old_controller_gap_reobserves_once_and_keeps_reje
     from test_prototype_recovery import prototype_fixture
 
     from auto_agents_2.engine import Replan
+    from auto_agents_2.errors import RecoveryStopped
     from auto_agents_2.faults import HumanIntervention
     from auto_agents_2.models import IntakeResult
     from auto_agents_2.prototype_review import PrototypeFinding
@@ -365,7 +366,7 @@ async def test_normal_retry_of_old_controller_gap_reobserves_once_and_keeps_reje
     workflow.question_handler = paused
     with pytest.raises(HumanIntervention) as rejected:
         await workflow._prepare_prototype(rid, tmp_path, spec, spec.model_dump(), {}, spec.document)
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RecoveryStopped):
         await workflow._wait_prerequisite(rid, rejected.value)
     question = workflow.store.pending(rid)[0]
     assert question["key"].startswith("prerequisite/")

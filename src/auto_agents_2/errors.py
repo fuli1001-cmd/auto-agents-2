@@ -2,12 +2,25 @@ class AA2Error(Exception):
     code = "AA2_ERROR"
 
 
+class RecoveryStopped(AA2Error):
+    """A technical recovery has no verified next action. The iteration is resumable."""
+    code = "RECOVERY_STOPPED"
+
+    def __init__(self, reason, *, reason_code="unverified_recovery", evidence_refs=(), retire=(), failure=None):
+        self.reason_code = reason_code
+        self.evidence_refs = list(evidence_refs)
+        self.retire = list(retire)
+        self.failure = failure
+        super().__init__(reason)
+
+
 class RecoveryPathExhausted(AA2Error):
     """No useful permitted action remains on these unchanged recovery facts."""
     code = "RECOVERY_PATH_EXHAUSTED"
 
-    def __init__(self, evidence, reason):
+    def __init__(self, evidence, reason, *, proposal=None):
         self.evidence = evidence
+        self.proposal = proposal
         super().__init__(reason)
 
 

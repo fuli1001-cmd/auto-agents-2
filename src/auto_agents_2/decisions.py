@@ -12,10 +12,11 @@ from .errors import (
     InvalidStructuredResponse,
     PolicyViolation,
     ProviderError,
+    RecoveryStopped,
 )
 from .evidence_refs import controller_context_catalog
 from .execution_stages import stage_contract
-from .interaction import choice_spec, is_prototype_approval
+from .interaction import is_prototype_approval
 from .models import Record
 from .progress import safe_event
 from .recovery_identity import action_contract, failure_contract
@@ -166,7 +167,7 @@ class DecisionService:
             return key, result
         error = saved.get("error")
         detail = (f"字段 {error['field']}，错误 {error['code']}" if isinstance(error, dict) else str(error))
-        result = DecisionResult(action="ask_user", reason=f"自动决策未返回有效结论（{detail}），保留现场并交由用户决定。")
+        result = DecisionResult(action="ask_user", reason=f"自动决策未返回有效结论（{detail}），已保留原请求和失败记录。")
         self.store.checkpoint(rid, key, {**saved, "result": result.model_dump(),
             "validation_version": VALIDATION_VERSION, "fallback": True})
         return key, result
@@ -276,9 +277,11 @@ class DecisionService:
         key = "automation/human/" + digest([owner, action, progress])
         if self.store.get(rid, key):
             return
-        interaction = choice_spec(["授权这一次操作", "暂停，稍后续跑"], ["continue", "pause"], yes_no=True)
-        interaction["pause_on"] = "n"
-        await self.engine._ask(rid, key, reason + "\n仅授权这一次操作；历史计数保持不变。", digest([action, progress]), interaction)
+        prior = self.store.decision_questions(rid, [key])
+        if not prior or prior[0]["answer"] is None:
+            raise RecoveryStopped("技术恢复缺少已核验的执行依据，未增加执行次数。", retire=[q["id"] for q in prior])
+        previous = self.store.question(prior[0]["id"])
+        await self.engine._ask(rid, key, previous["prompt"], previous["artifact_hash"], previous["interaction"])
         self.store.checkpoint(rid, key, {"actor": "human", "owner": owner, "action": action, "progress": progress})
 
     async def ensure_progress(self, rid, owner, action):
@@ -319,8 +322,6 @@ class DecisionService:
         elif policy.enabled:
             self.store.event(rid, "decision.deferred", {"owner": owner, "reason":
                 "当前授权需要人工核对。累计次数和停滞记录不构成停止条件。"})
-        interaction = choice_spec(["授权这一次操作", "暂停，稍后续跑"], ["continue", "pause"], yes_no=True)
-        interaction["pause_on"] = "n"
         answered = [q for q in self.store.decision_questions(rid, [question_key]) if q["answer"] is not None]
         if answered:
             # The key binds this specific action and consumed count. A wording-only
@@ -328,7 +329,8 @@ class DecisionService:
             previous = self.store.question(answered[-1]["id"])
             await self.engine._ask(rid, question_key, previous["prompt"], previous["artifact_hash"], previous["interaction"])
         else:
-            await self.engine._ask(rid, question_key, reason, digest([question_key, reason]), interaction)
+            raise RecoveryStopped("未取得新的执行依据，已保留检查结果和累计次数。",
+                                  retire=[q["id"] for q in questions])
         if tree_hash(work) != source:
             raise AA2Error("Decision evidence source changed while waiting; preserve the candidate")
         questions = self.store.decision_questions(rid, [question_key])

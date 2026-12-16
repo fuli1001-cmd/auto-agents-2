@@ -656,6 +656,21 @@ class Store:
                    (status or row["status"], stage or row["stage"], now(), json.dumps(body), rid))
         self._event(db, rid, "run.updated", {"status": status, "stage": stage, **data})
 
+    def stop_recovery(self, rid, error):
+        """Retain the failure, and retire only the still-unanswered obsolete retry question."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            record = {"reason_code": error.reason_code, "reason": str(error), "evidence_refs": error.evidence_refs}
+            for qid in error.retire:
+                db.execute("UPDATE questions SET superseded=1 WHERE id=? AND run_id=? AND answer IS NULL", (qid, rid))
+            if error.failure is not None:
+                record.update(failure=error.failure.id, phase=error.failure.phase)
+                self._put(db, rid, "recovery/current-fault", {"route": "stopped", **record})
+            self._put(db, rid, "recovery/stops/" + digest(record), record)
+            self._event(db, rid, "recovery.stopped", record)
+            self._update_run(db, rid, status="PAUSED", last_error=error.code, pause_reason=str(error))
+        return self.run(rid)
+
     def record_fault(self, rid, record, *, pause=False):
         """Save the classification and retire generic legacy prompts atomically."""
         with self.connect() as db:
@@ -1764,19 +1779,27 @@ class Store:
 
     def _frontend_recovery_snapshot(self, db, rid, *, replay_question=None):
         from .candidate_frontend_recovery import OWNER, QUEUE, WAIT
+        from .errors import RecoveryStopped
         from .faults import StateConflict
         from .research_acquisition import WAIT as RESEARCH_WAIT
         from .review_authority import source_identity
 
         active = db.execute("SELECT id,status,stage FROM runs WHERE status NOT IN ('SUCCEEDED','CANCELLED') "
                             "ORDER BY created DESC LIMIT 2").fetchall()
-        if len(active) != 1 or active[0]["id"] != rid or active[0]["status"] != "WAITING_USER":
-            raise StateConflict("Frontend preparation recovery requires the active WAITING_USER iteration")
+        if len(active) != 1 or active[0]["id"] != rid or active[0]["status"] not in {"WAITING_USER", "PAUSED"}:
+            raise StateConflict("Frontend preparation recovery requires the stopped prerequisite owner")
 
         def get(key, default=None):
             return self.checkpoint_get_db(db, rid, key, default)
 
         owner, wait = get(OWNER), get(WAIT)
+        if active[0]["status"] == "PAUSED":
+            data = json.loads(db.execute("SELECT data FROM runs WHERE id=?", (rid,)).fetchone()[0])
+            fault = get("recovery/current-fault")
+            if (data.get("last_error") != RecoveryStopped.code or not wait or not fault
+                    or fault.get("reason_code") != wait.get("reason_code") or fault.get("phase") != wait.get("phase")
+                    or fault.get("human_requirement") != wait.get("requirement")):
+                raise StateConflict("The pause is not bound to this frontend preparation failure")
         try:
             candidate = owner["candidate"]["id"]
             identity = wait["identity"]

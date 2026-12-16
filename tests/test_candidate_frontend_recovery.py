@@ -23,6 +23,7 @@ from auto_agents_2.errors import (
     BusyProject,
     EnvironmentCommandError,
     PolicyViolation,
+    RecoveryStopped,
     RetryableInfrastructureError,
     ToolchainUnavailable,
 )
@@ -128,13 +129,11 @@ async def waiting(tmp_path, monkeypatch):
         with pytest.raises(RetryableInfrastructureError) as failure:
             await engine._candidate_intake_review(rid, metadata, context, 0)
         boundary = known_exception(failure.value, store.run(rid)["stage"])
-        task = asyncio.create_task(engine._wait_prerequisite(rid, boundary))
-        await asyncio.sleep(0)
+        with pytest.raises(RecoveryStopped) as stopped:
+            await engine._wait_prerequisite(rid, boundary)
+        store.stop_recovery(rid, stopped.value)
         question, = store.pending(rid)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    assert store.run(rid)["status"] == "WAITING_USER"
+    assert store.run(rid)["status"] == "PAUSED"
 
     return engine, store, rid, question
 
@@ -182,7 +181,7 @@ async def test_native_cli_plan_and_unavailable_recovery_preserve_wait_and_prepar
     removed = await asyncio.to_thread(_cli, "claim-frontend-recovery", store, rid, question["id"],
                                       "--expected-sha256", planned["plan_sha256"])
     assert removed.exit_code == 2 and not _reservations(store, rid)
-    assert store.question(question["id"]) == question and store.run(rid)["status"] == "WAITING_USER"
+    assert store.question(question["id"]) == question and store.run(rid)["status"] == "PAUSED"
     assert {name: store.get(rid, name) for name in before} == before
     ref = engine.authoring.candidates.derived_ref(_candidate(store, rid))
     commands = engine._intake_coverage_commands(

@@ -4,13 +4,13 @@ from io import StringIO
 import pytest
 from rich.console import Console
 from test_decisions import ApprovingAgent, configure
-from test_recovery_policy import ready
+from test_recovery_policy import legacy_cycle_question, ready
 
 from auto_agents_2.action_authority import STAGE_REENTRY_ACTIONS, route_action
 from auto_agents_2.decisions import DecisionResult
 from auto_agents_2.display import ProgressDisplay
 from auto_agents_2.engine import Replan
-from auto_agents_2.interaction import question_for_display
+from auto_agents_2.errors import RecoveryStopped
 from auto_agents_2.faults import HumanIntervention, StateConflict
 from auto_agents_2.recovery import Diagnosis, RecoveryDecision
 
@@ -47,9 +47,10 @@ async def test_pending_stage_question_is_reassessed_but_existing_answers_keep_th
     async def pause(question):
         raise asyncio.CancelledError
     workflow.question_handler = pause
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RecoveryStopped):
         await transition(workflow, rid, work, plan, failure, "design")
-    old = workflow.store.pending(rid)[0]
+    assert not workflow.store.pending(rid)
+    old = legacy_cycle_question(workflow.store, rid)
     if answer:
         workflow.store.answer(old["id"], answer)
     configure(workflow, automation={"enabled": True})
@@ -99,9 +100,10 @@ async def test_completed_design_diagnosis_resumes_through_decision_without_anoth
         raise asyncio.CancelledError
     workflow.question_handler = pause
     workflow.store.checkpoint(rid, "rounds/T3", {"round": 12})
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RecoveryStopped):
         await workflow.recovery.resume(rid)
-    question = workflow.store.pending(rid)[0]
+    assert not workflow.store.pending(rid)
+    question = legacy_cycle_question(workflow.store, rid)
     configure(workflow, automation={"enabled": True})
     await workflow.recovery.resume(rid)
     assert [stage for stage, _ in workflow.agent.calls] == ["recovery_diagnosis", "decision"]
@@ -196,7 +198,7 @@ async def test_controller_replan_uses_reason_instead_of_stall_count(tmp_path, mo
     workflow.question_handler = pause
     with monkeypatch.context() as patch:
         patch.setattr(workflow.recovery_policy, "authorize", old_rule)
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(RecoveryStopped):
             await workflow._resume_replan(rid)
     assert workflow.agent.calls == [("decision", True)]
 
@@ -209,20 +211,12 @@ async def test_controller_replan_uses_reason_instead_of_stall_count(tmp_path, mo
     assert store.get(rid, history["pending"]["permit"])["actor"] == "rule"
     assert not store.pending(rid)
 
-    async def approve(question):
-        prompt, interaction = question_for_display(question["prompt"], question["interaction"])
-        assert "同一个问题仍然存在" in prompt and "建议暂停" in prompt
-        assert "界面设计简报使用了无法核对的需求来源" in prompt
-        assert "source_refs" not in prompt
-        assert [row["value"] for row in interaction["options"]] == ["continue", "pause"]
-        return "y"
-
-    workflow.question_handler = approve
     workflow._controller_replan(rid, Replan("clarify", "visual_brief has unknown or duplicate source_refs: density"))
-    await workflow._resume_replan(rid)
-    history = store.get(rid, "recovery/gate-history/2")
-    assert store.get(rid, history["pending"]["permit"])["actor"] == "human"
-    assert store.run(rid)["data"]["replans"] == 3
+    with pytest.raises(RecoveryStopped, match="同一问题") as stopped:
+        await workflow._resume_replan(rid)
+    assert "界面设计简报" in str(stopped.value) and "source_refs" not in str(stopped.value)
+    assert not store.pending(rid) and not store.get(rid, "recovery/gate-history/2")
+    assert store.run(rid)["data"]["replans"] == 2
     assert store.get(rid, "rounds/T3") == {"round": 12}
     assert workflow.agent.calls == [("decision", True)]
 

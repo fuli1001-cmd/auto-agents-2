@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 from .errors import AA2Error
-from .interaction import question_binding, question_for_display, user_text
+from .interaction import interactive_question, question_binding, question_for_display, user_text
 from .store import Store
 from .util import digest
 
@@ -115,6 +115,9 @@ def handle_reply(store, rid, request):
         return "已保存"
     if request["run"] != rid:
         return "原迭代已结束"
+    question = store.question(request["question"])
+    if not question or not interactive_question(question):
+        return "未提交，请查看当前问题和有效选项"
     try:
         store.answer(request["question"], request["answer"], request["artifact"], weixin_receipt=receipt)
     except AA2Error:
@@ -133,7 +136,8 @@ def bridge(project, rid, host):
         while not select.select([sys.stdin], [], [], 0)[0]:
             try:
                 run = store.run(rid)
-                questions = [question_view(q) for q in store.pending(rid)] if run["status"] in {"WAITING_USER", "RUNNING"} else []
+                questions = ([question_view(q) for q in store.pending(rid) if interactive_question(q)]
+                             if run["status"] in {"WAITING_USER", "RUNNING"} else [])
                 state = dict(version=1, session=session, project=project.name, run=rid, stage=run["stage"],
                              status=run["status"], questions=questions)
                 replies = json.loads(exchange(host, "sync", project_id, json.dumps(state, ensure_ascii=False)))

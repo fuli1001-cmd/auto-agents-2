@@ -22,7 +22,7 @@ from auto_agents_2.candidate_environment_prerequisite import (
     retain,
 )
 from auto_agents_2.candidate_workspace import CandidateRef, ExecutionBinding, execution_scope
-from auto_agents_2.errors import EnvironmentCommandError
+from auto_agents_2.errors import EnvironmentCommandError, RecoveryStopped
 from auto_agents_2.faults import StateConflict
 
 
@@ -106,7 +106,7 @@ async def failed_case(tmp_path, monkeypatch, *, cut=False, after_command=None, a
                 raise
 
     async def pause(question):
-        raise asyncio.CancelledError('Original external prerequisite remains unanswered')
+        pytest.fail('An unknown preparation failure must stop without asking for a retry')
 
     put = workflow.artifacts.put
     def after_receipt(body, kind):
@@ -124,8 +124,12 @@ async def failed_case(tmp_path, monkeypatch, *, cut=False, after_command=None, a
     monkeypatch.setattr(workflow.environments, 'ensure_candidate', fail)
     monkeypatch.setattr(workflow, 'question_handler', pause)
     monkeypatch.setattr(workflow.artifacts, 'put', after_receipt)
-    with pytest.raises(expected):
-        await workflow.start(requirements_text='Add numbers')
+    if cut or after_command or after_output or after_question:
+        with pytest.raises(expected):
+            await workflow.start(requirements_text='Add numbers')
+    else:
+        result = await workflow.start(requirements_text='Add numbers')
+        assert result['status'] == 'PAUSED' and result['data']['last_error'] == RecoveryStopped.code
     rid = workflow.store.current()['id']
     saved = workflow.store.get(rid, 'develop/task/T1')
     ref = CandidateRef.model_validate(saved['candidate'])

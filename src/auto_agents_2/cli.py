@@ -17,9 +17,11 @@ from rich.text import Text
 from .config import Config, ConfigStore, default_config
 from .display import ProgressDisplay, paused_reason, runtime_instructions
 from .engine import WorkflowEngine
-from .errors import AA2Error, BusyProject, ConfigurationError, IncompleteIteration, PlanRepairStopped
+from .errors import (
+    AA2Error, BusyProject, ConfigurationError, IncompleteIteration, PlanRepairStopped, RecoveryPathExhausted, RecoveryStopped,
+)
 from .faults import HumanIntervention, InternalWorkflowError
-from .interaction import choice_spec, prompt_answer
+from .interaction import choice_spec, interactive_question, prompt_answer
 from .models import PreviewSpec, ReviewResult
 from .providers import ProviderRouter
 from .requirements import validate_requirements_text
@@ -52,6 +54,9 @@ def fail(exc: Exception):
 
 
 def fail_run(exc: AA2Error):
+    if type(exc) in {RecoveryStopped, RecoveryPathExhausted}:
+        typer.echo(f"[{exc.code}] 已停止，进度已保存。\n{exc}", err=True)
+        raise typer.Exit(2)
     if isinstance(exc, ReviewCompletionStopped):
         message = str(exc)
     elif isinstance(exc, (InternalWorkflowError, PlanRepairStopped)):
@@ -251,6 +256,11 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
         if (status == "PAUSED" and result["data"].get("last_error") == PlanRepairStopped.code
                 and result["data"].get("pause_reason") == PlanRepairStopped.reason):
             raise PlanRepairStopped({})
+        if (status == "PAUSED" and result["data"].get("last_error") == RecoveryStopped.code
+                and result["data"].get("pause_reason")):
+            raise RecoveryStopped(result["data"]["pause_reason"])
+        if status == "PAUSED" and result["data"].get("last_error") == RecoveryPathExhausted.code:
+            raise RecoveryPathExhausted({}, "现有依据下的修复方案已用尽，请核对失败证据和已尝试的修法。")
         label = {"SUCCEEDED": "交付完成", "CANCELLED": "本次运行已停止｜已收到停止请求"}.get(
             status, "本次运行已结束")
         if status == "PAUSED":
@@ -478,7 +488,11 @@ def status(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
                 intake_status["requirements_review"] = {"revision": repair["attempt"], "summary": feedback["summary"],
                                                         "findings": feedback["findings"],
                                                         **({"progress": repair["progress"]} if "progress" in repair else {})}
-        console.print_json(data={"review_completion": reviews, "run": current, "questions": store.pending(current["id"]) if current else [],
+        pending = store.pending(current["id"]) if current else []
+        retained = [{k: q[k] for k in ("id", "key", "artifact_hash")} for q in pending if not interactive_question(q)]
+        console.print_json(data={"review_completion": reviews, "run": current,
+                                "questions": [q for q in pending if interactive_question(q)],
+                                **({"recovery_records": retained} if retained else {}),
                                 **prototype, **intake_status,
                                 "automation_policy": {"enabled": cfg.automation.enabled,
                                     "continuation": "rules_then_decision", "count_limits_enforced": False,
@@ -560,6 +574,8 @@ def respond(answer: Annotated[str | None, typer.Option("--answer")] = None, proj
         pending = store.pending(current["id"]) if current else []
         if request:
             pending = [q for q in pending if q["id"] == request]
+        else:
+            pending = [q for q in pending if interactive_question(q)]
         if len(pending) != 1:
             raise AA2Error("需要唯一待处理问题；使用 --request 指定 status 显示的问题")
         if (not request and pending[0]["key"] == "prototype-approval"
