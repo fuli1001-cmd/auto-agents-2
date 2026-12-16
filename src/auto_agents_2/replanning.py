@@ -92,6 +92,7 @@ def browser_criteria(actions, results, *, failure_kind=None) -> dict[str, bool |
             valid_page = 200 <= row.get("status", 0) < 400
             action_failure = bool(row.get("failed_action") and failure_kind in {
                 "prototype_ambiguous_action", "prototype_text_mismatch"})
+            recheck = row.get("failed_recheck") or {}
             completed = row.get("actions", []) if valid_page and (not row.get("errors") or action_failure) else []
             for index, action in enumerate(sequence):
                 if action["action"] not in {"expect_visible", "expect_text"}:
@@ -100,6 +101,10 @@ def browser_criteria(actions, results, *, failure_kind=None) -> dict[str, bool |
                 success = completed[:index + 1] == prefix
                 failed = (valid_page and action_failure and completed == sequence[:index]
                           and row["failed_action"] == action)
+                if (valid_page and row.get("errors") and recheck.get("mismatch") is True
+                        and row.get("actions") == sequence and recheck.get("index") == index
+                        and recheck.get("action") == action and failure_kind == "prototype_terminal_mismatch"):
+                    failed = True
                 criteria[f"assertion/{width}/{digest(prefix)}"] = True if success else False if failed else None
                 observed_failure |= failed
                 executed_assertion |= success

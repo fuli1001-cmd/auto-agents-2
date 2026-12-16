@@ -255,7 +255,8 @@ async def test_scroll_state_loss_fails_without_replaying_down_or_losing_first_pn
             await browser.close()
 
 
-async def test_version_upgrade_rechecks_automation_and_never_rebinds_changed_actions(tmp_path, monkeypatch):
+@pytest.mark.parametrize('old_version', [12, 13])
+async def test_version_upgrade_rechecks_automation_and_never_rebinds_changed_actions(tmp_path, monkeypatch, old_version):
     from test_prototype_approvals import approval_fixture
 
     from auto_agents_2.approvals import prototype_identity
@@ -267,7 +268,7 @@ async def test_version_upgrade_rechecks_automation_and_never_rebinds_changed_act
     original = workflow.store.get(rid, 'prototype_approval')
     actions = document.model_dump()['browser_actions']
     human = workflow.approvals.human(rid, tmp_path, actions)
-    assert design.PROTOTYPE_BROWSER_VERSION == 13
+    assert design.PROTOTYPE_BROWSER_VERSION == 14
     assert 'mouse_down' in prototype_contract()['actions']
     assert prototype_contract()['hash'] != '67466f6c4e9c784732d40a0151d75b38600ee0e3930b9b362c03fdca11bd5a61'
     basis, _ = workflow.approvals.review_inputs(rid, tmp_path, actions, original['visuals'])
@@ -277,7 +278,7 @@ async def test_version_upgrade_rechecks_automation_and_never_rebinds_changed_act
     old_basis['hash'] = digest({k:v for k,v in old_basis.items() if k != 'hash'})
     assert not valid_basis(old_basis)
     old = copy.deepcopy(original)
-    old['browser_version'] = 12
+    old['browser_version'] = old_version
     workflow.store.checkpoint(rid, 'prototype_approval', old)
     assert workflow.approvals.current(rid, tmp_path, actions, workflow.browser_check_version()) is None
     assert workflow.approvals.human(rid, tmp_path, actions) == human

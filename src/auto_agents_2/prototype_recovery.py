@@ -8,7 +8,8 @@ from .util import digest, scrub_text
 
 PENDING = "prototype/pending"
 REPORT = "docs/aa2/prototype.md"
-BROWSER_FAILURES = {"prototype_route", "prototype_ambiguous_action", "prototype_text_mismatch", "prototype_page_error"}
+BROWSER_FAILURES = {"prototype_route", "prototype_ambiguous_action", "prototype_text_mismatch", "prototype_page_error",
+                    "prototype_terminal_mismatch"}
 
 
 def declarations(engine, phase, requirements):
@@ -47,7 +48,18 @@ def browser_failure(phase, report):
         return None
     if code in {"prototype_text_mismatch", "prototype_ambiguous_action"} and not failed:
         return None
-    if failed:
+    if code == "prototype_terminal_mismatch":
+        sequence = [a for a in document["browser_actions"] if a["route"] == row.get("route")]
+        recheck = row.get("failed_recheck") or {}
+        index = recheck.get("index")
+        if (failed or not row.get("screenshot") or row.get("actions") != sequence
+                or type(index) is not int or not 0 <= index < len(sequence)
+                or recheck.get("mismatch") is not True or recheck.get("action") != sequence[index]
+                or any(not a["action"].startswith("expect_") for a in sequence[index:])
+                or any(r["index"] == index for r in row.get("intermediate_assertions", []))):
+            raise StateConflict("Prototype terminal check lost its original completed action")
+        failed = recheck
+    elif failed:
         sequence = [action for action in document["browser_actions"] if action["route"] == row.get("route")]
         completed = row.get("actions", [])
         if sequence[:len(completed) + 1] != [*completed, failed]:

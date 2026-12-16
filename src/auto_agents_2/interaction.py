@@ -105,6 +105,13 @@ def question_for_display(prompt, interaction):
     if prompt.startswith(MIXED_SOURCE_OWNERS + "\n需要处理："):
         return ("审查意见引用了不同来源的条目，无法确认应修订哪份记录。进度和意见已保存。\n"
                 "请先暂停，确认这些条目与当前版本的对应关系后再重新核对。", interaction)
+    from .errors import PROTOTYPE_BROWSER_INTERRUPTED
+    for kind, reason in PROTOTYPE_BROWSER_INTERRUPTED.items():
+        if prompt.startswith(reason + "。\n需要处理：查看保存的检查记录，"):
+            if kind == "browser_capture":
+                reason = "上次原型检查在截图或复核页面状态时中断"
+            return (reason + "。\n处理故障后，可用当前检查器重新检查同一份原型。"
+                    "如有未解决的权限拒绝，请暂停。", interaction)
     from .prototype_research import CHANGED
     if prompt.startswith(CHANGED + "\n需要处理："):
         return (CHANGED + "\n请先暂停，检查研究验收记录和归档资料是否完整，再重新核对。", interaction)

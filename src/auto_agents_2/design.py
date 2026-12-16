@@ -32,7 +32,7 @@ from .safe_files import directory_fd, regular_file
 from .sandbox import SandboxRunner
 from .util import async_file_lock, atomic_write, digest, identifier, scrub_text
 
-PROTOTYPE_BROWSER_VERSION = 13
+PROTOTYPE_BROWSER_VERSION = 14
 BROWSER_RUNTIME = {}
 APPLICATION_VIEWPORTS = ((1440, 900), (390, 844))
 
@@ -210,17 +210,30 @@ class RenderedTextMismatch(AssertionError):
     """The page rendered exactly one visible target with different text."""
 
 
-async def _expect_rendered_text(locator, expected):
+class RenderedTargetAbsent(AssertionError):
+    """The last successful DOM observation found a missing or hidden target."""
+
+
+async def _expect_rendered_text(locator, expected, *, targets=None):
     """One atomic layout/text observation per retry; not a pixel visibility proof."""
     from playwright.async_api import Error
 
     observation = None
     deadline = asyncio.timeout(10)
     try:
-        async with deadline:
+        async with deadline, AsyncExitStack() as probe:
             while True:
                 try:
-                    observation = await locator.evaluate_all(r"""(elements, expected) => {
+                    # A handle is evidence of identity only if it is still the unique
+                    # element at the instant the rendered-text predicate succeeds.
+                    target = None
+                    if targets is not None:
+                        await probe.aclose()
+                        handles = await locator.first.element_handles()
+                        if handles:
+                            target = handles[0]
+                            probe.push_async_callback(target.dispose)
+                    observation = await locator.evaluate_all(r"""(elements, [expected, target]) => {
                         try {
                             const normalize = s => s.replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ');
                             const hasBox = rects => [...rects].some(r => r.width > 0 && r.height > 0);
@@ -262,8 +275,9 @@ async def _expect_rendered_text(locator, expected):
                             } else {
                                 return {count:1, visible:true, unsupported:element.namespaceURI, matches:false};
                             }
+                            const label = normalize(text), matches = label === normalize(expected);
                             return {count:1, visible:true, text:text.slice(0, 500),
-                                    matches:normalize(text) === normalize(expected)};
+                                    observedLabel:matches && element === target ? label : null, matches};
                         } catch (error) {
                             // Page-thrown strings can equal driver lifecycle errors.
                             // Preserve their origin before Playwright serializes them.
@@ -274,7 +288,7 @@ async def _expect_rendered_text(locator, expected):
                             } catch { /* Unreadable details still mean script failure. */ }
                             return {script_error: {type: typeof error, message}};
                         }
-                    }""", expected)
+                    }""", [expected, target])
                 except Error as exc:
                     # evaluate_all has no native assertion retry. Re-resolve the
                     # locator after only these canonical driver lifecycle errors.
@@ -295,38 +309,85 @@ async def _expect_rendered_text(locator, expected):
                 if observation["count"] > 1:
                     raise AssertionError("expect_text requires one element; selector matched multiple elements")
                 if observation["matches"]:
-                    return
+                    if target is not None and observation.get("observedLabel") is not None:
+                        targets.push_async_callback(probe.pop_all().aclose)
+                        return target, observation["observedLabel"]
+                    return None
                 await asyncio.sleep(.1)
     except TimeoutError:
         if not deadline.expired():
             raise
         mismatch = observation and observation.get("visible") and "text" in observation
-        failure = RenderedTextMismatch if mismatch else AssertionError
+        absent = observation and (observation.get("count") == 0 or observation.get("visible") is False)
+        failure = RenderedTextMismatch if mismatch else RenderedTargetAbsent if absent else AssertionError
         raise failure(f"Expected visible rendered text {expected!r}; last observation: {observation}") from None
 
 
-async def exercise(page, actions, route, completed=None, downloads=None):
+def _terminal_start(sequence):
+    index = len(sequence)
+    while index and sequence[index - 1].action.startswith("expect_"):
+        index -= 1
+    return index
+
+
+async def _record_transition(row, prior, index, target, label):
+    """Retire only a proven earlier label of the very same control, before any capture."""
+    frame = await target.owner_frame()
+    if frame is None:
+        return
+    previous = prior.setdefault(frame, {})
+    different = {i: node for i, (node, before) in previous.items() if before != label}
+    if different:
+        matches = await target.evaluate("""(current, nodes) => {
+            const same = [];
+            for (let i = 0; i < nodes.length; i++) same[i] = current === nodes[i];
+            return same;
+        }""", list(different.values()))
+        for position, same in zip(different, matches, strict=True):
+            if same is True:
+                row.setdefault("intermediate_assertions", []).append({"index": position, "superseded_by": index})
+                del previous[position]
+    previous[index] = (target, label)
+
+
+async def exercise(page, actions, route, completed=None, downloads=None, *, row=None):
     validate_browser_actions(actions)
     if completed is None:
         completed = []
-    for index, step in enumerate(a for a in actions if a.route == route):
-        if downloads is not None:
-            downloads.window = {"phase": "action", "action_index": index, "action": step.model_dump()}
-        locator = page.locator(step.selector)
-        if step.action == "expect_visible":
-            await locator.wait_for(state="visible", timeout=10000)
-        elif step.action == "expect_text":
-            await _expect_rendered_text(locator, step.value)
-        elif step.action == "mouse_down":
-            await locator.hover(timeout=10000)
-            await page.mouse.down(button="left")
-        elif step.action in {"fill", "press"}:
-            await getattr(locator, step.action)(step.value, timeout=10000)
-        else:
-            await getattr(locator, step.action)(timeout=10000)
-        completed.append(step.model_dump())
-        if downloads is not None:
-            await downloads.after_action(settle=not step.action.startswith("expect_"))
+    sequence = [a for a in actions if a.route == route]
+    start = _terminal_start(sequence)
+    track = (row is not None and not (start and sequence[start - 1].action == "mouse_down")
+             and len({a.value for a in sequence[start:] if a.action == "expect_text"}) > 1)
+    prior = {}
+    async with AsyncExitStack() as handles:
+        if track:
+            # A Frame can survive navigation. Its old document's handles cannot.
+            def forget(frame):
+                prior.pop(frame, None)
+
+            page.on("framenavigated", forget)
+            handles.callback(page.remove_listener, "framenavigated", forget)
+        for index, step in enumerate(sequence):
+            if downloads is not None:
+                downloads.window = {"phase": "action", "action_index": index, "action": step.model_dump()}
+            locator = page.locator(step.selector)
+            if step.action == "expect_visible":
+                await locator.wait_for(state="visible", timeout=10000)
+            elif step.action == "expect_text":
+                observed = await _expect_rendered_text(locator, step.value,
+                                                       targets=handles if track and index >= start else None)
+                if observed:
+                    await _record_transition(row, prior, index, *observed)
+            elif step.action == "mouse_down":
+                await locator.hover(timeout=10000)
+                await page.mouse.down(button="left")
+            elif step.action in {"fill", "press"}:
+                await getattr(locator, step.action)(step.value, timeout=10000)
+            else:
+                await getattr(locator, step.action)(timeout=10000)
+            completed.append(step.model_dump())
+            if downloads is not None:
+                await downloads.after_action(settle=not step.action.startswith("expect_"))
     return completed
 
 
@@ -349,11 +410,28 @@ async def capture_page(page, image, row, actions=()):
                capture_origin=initial, tiles=[])
     if row["errors"]:
         return
-    terminal = []
-    for action in reversed([a for a in actions if a.route == row["route"]]):
-        if not action.action.startswith("expect_"):
-            break
-        terminal.insert(0, action)
+    sequence = [a for a in actions if a.route == row["route"]]
+    intermediate = {r["index"] for r in row.get("intermediate_assertions", [])}
+    indexes = [i for i in range(_terminal_start(sequence), len(sequence)) if i not in intermediate]
+    terminal = [sequence[i] for i in indexes]
+
+    async def recheck():
+        from playwright.async_api import TimeoutError as BrowserTimeout
+
+        checked = []
+        try:
+            await exercise(page, terminal, row["route"], checked)
+        except Exception as exc:
+            if len(checked) < len(terminal):
+                index = indexes[len(checked)]
+                action = sequence[index]
+                failure = row["failed_recheck"] = {"index": index, "action": action.model_dump(),
+                    "mismatch": isinstance(exc, (RenderedTextMismatch, RenderedTargetAbsent))}
+                if action.action == "expect_visible" and isinstance(exc, BrowserTimeout):
+                    # A timeout alone doesn't establish that the target disappeared.
+                    failure["mismatch"] = not await page.locator(action.selector).is_visible()
+            raise
+
     width, height = initial["width"], initial["height"]
     if width <= 0 or height <= 0:
         raise AA2Error("Screenshot viewport has no area")
@@ -364,7 +442,7 @@ async def capture_page(page, image, row, actions=()):
     if len(xs) * len(ys) > 64:
         raise AA2Error("Page exceeds the 64 viewport screenshot capture limit")
     try:
-        await exercise(page, terminal, row["route"])
+        await recheck()
         for y in ys:
             for x in xs:
                 if (x, y) == (initial["x"], initial["y"]):
@@ -374,15 +452,24 @@ async def capture_page(page, image, row, actions=()):
                 if (any(current[k] != initial[k] for k in ("width", "height", "content_width", "content_height"))
                         or abs(current["x"] - x) > 1 or abs(current["y"] - y) > 1):
                     raise AA2Error("Page geometry changed during screenshot capture")
-                await exercise(page, terminal, row["route"])
+                await recheck()
                 tile = image.with_name(image.stem + f"-tile-{len(row['tiles'])}.png")
                 await page.screenshot(path=str(tile), full_page=False, caret="initial")
                 row["tiles"].append({"screenshot": str(tile), **current})
-                await exercise(page, terminal, row["route"])
+                await recheck()
     finally:
         await finalize_async(lambda: page.evaluate(
             "p => scrollTo({left: p.x, top: p.y, behavior: 'instant'})", initial), original=sys.exception())
-    await exercise(page, terminal, row["route"])
+    await recheck()
+
+
+def _capture_failure(row):
+    recheck = row.get("failed_recheck")
+    if not recheck:
+        return "browser_capture"
+    if recheck["mismatch"] and len(row["errors"]) == 1:
+        return "prototype_terminal_mismatch"
+    return "browser_observation_unconfirmed"
 
 
 def prototype_routes(directory: Path, actions) -> list[tuple[str, str]]:
@@ -555,7 +642,7 @@ async def _observe_prototype(directory, output, actions, results):
                                     observation_failure = "browser_navigation"
                             if 200 <= row["status"] < 400 and observation_failure is None:
                                 try:
-                                    await exercise(page, actions, route, completed, downloads)
+                                    await exercise(page, actions, route, completed, downloads, row=row)
                                 except Exception as exc:
                                     prior_errors = len(errors)
                                     errors.append(scrub_text(str(exc)))
@@ -582,7 +669,11 @@ async def _observe_prototype(directory, output, actions, results):
                                 row["screenshot"] = str(image)
                             except Exception as exc:
                                 errors.append(scrub_text(str(exc)))
-                                observation_failure = observation_failure or "browser_capture"
+                                kind = _capture_failure(row)
+                                if kind == "prototype_terminal_mismatch":
+                                    check_failure = kind
+                                else:
+                                    observation_failure = observation_failure or kind
                             if activity:
                                 activity.output()
                                 activity.progress(len(results), len(routes) * 2)
@@ -722,7 +813,7 @@ async def _inspect_application(spec, workspace, output, environment, sandbox, ro
                             try:
                                 response = await page.goto(f"http://127.0.0.1:{port}{route}", wait_until="networkidle")
                                 row["status"] = response.status if response else 0
-                                await exercise(page, spec.actions, route, completed)
+                                await exercise(page, spec.actions, route, completed, row=row)
                             except Exception as exc:
                                 errors.append(scrub_text(str(exc)))
                                 sequence = [a for a in spec.actions if a.route == route]
@@ -749,7 +840,8 @@ async def _inspect_application(spec, workspace, output, environment, sandbox, ro
                         if OWNERSHIP_FAILURE in errors:
                             raise PreviewOwnershipError(OWNERSHIP_FAILURE)
                         if errors or not 200 <= row["status"] < 400:
-                            raise PrototypeBrowserError("Implemented UI browser checks failed", results)
+                            kind = _capture_failure(row) if row.get("failed_recheck") else None
+                            raise PrototypeBrowserError("Implemented UI browser checks failed", results, failure_kind=kind)
             finally:
                 original = sys.exception()
                 try:
