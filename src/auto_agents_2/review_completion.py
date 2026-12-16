@@ -74,6 +74,8 @@ def save(store, run, key, previous, state, *, stage, total, guards=None, authori
         summary["resuming_dispositions"] = True
     if previous and previous.get("stopped") and state.get("source_retry_round") == state["round"]:
         summary["resuming_sources"] = True
+    if previous and previous.get("stopped") and state.get("previous_document_stop", {}).get("round") == state["round"]:
+        summary["resuming_research_evidence"] = True
 
     def guard(db, _):
         require_sources(store, db, run, authority)

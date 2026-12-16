@@ -9,10 +9,12 @@ import pytest
 from authority_review_fixtures import authority_review
 from test_authority_workflow import BAD_METHOD, GOOD_METHOD
 from test_decisions import ApprovingAgent
+from test_research_document_ledger import capture
 from test_workflow import engine
 
 from auto_agents_2.models import DocumentResult, Finding, SourceEvidence
 from auto_agents_2.research import ResearchService
+from auto_agents_2.research_report import END, START
 
 
 class ResearchCorrectionAgent(ApprovingAgent):
@@ -59,10 +61,7 @@ class ResearchCorrectionAgent(ApprovingAgent):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drop_sources", [False, True])
-async def test_research_correction_must_be_reviewed_and_closed(tmp_path, monkeypatch, drop_sources):
-    async def fixture_sources(*args):
-        return []
-    monkeypatch.setattr(ResearchService, "verify", fixture_sources)
+async def test_research_correction_must_be_reviewed_and_closed(tmp_path, local_research, drop_sources):
     project = tmp_path / "project"
     project.mkdir()
     request = tmp_path / "request.md"
@@ -91,9 +90,10 @@ class CorrectedEmptyAgent(ResearchCorrectionAgent):
 
 @pytest.fixture
 def local_research(monkeypatch):
-    async def retrieve(*args):
-        return []
-    monkeypatch.setattr(ResearchService, "verify", retrieve)
+    async def retrieve(service, url):
+        assert url == "https://fixture.invalid/reference"
+        return capture(service.artifacts, url, "Offline reference for the proposed research method.")
+    monkeypatch.setattr(ResearchService, "capture", retrieve)
 
 
 def scenario(tmp_path, agent):
@@ -115,7 +115,9 @@ async def test_corrected_empty_research_closes_same_dispute_without_changing_bud
     correction = workflow.store.get(rid, "authority/correction")
     assert document["sources"] == [] and "document" not in document
     assert workflow.authority.document_text(document["document_refs"][0]) == GOOD_METHOD
-    assert workflow.authority.document_text(correction["previous"]["document_refs"][0]) == BAD_METHOD
+    previous = workflow.authority.document_text(correction["previous"]["document_refs"][0])
+    body, marker, appendix = previous.partition("\n\n" + START)
+    assert body == BAD_METHOD and marker and appendix.rstrip().endswith(END)
     assert (workflow.store.root / "worktrees" / rid / "integration/docs/aa2/provider_research.md").read_text() == GOOD_METHOD
     assert correction["completed"]["artifact_hash"] == digest(document)
     assert agent.reviews == 2 and workflow.store.run(rid)["data"]["replans"] == 1

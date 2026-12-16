@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from threading import Barrier
 
 import httpx
@@ -71,6 +72,12 @@ async def offline_rereview(tmp_path, monkeypatch, outcome, *, overlap=()):
     monkeypatch.setattr(engine, "_storage_boundary", no_storage_change)
     monkeypatch.setattr(engine, "_wait_prerequisite", prerequisite)
     with monkeypatch.context() as old:
+        # The v8 request used v1 source manifests and predates per-method repair
+        # observations. Only setup uses those defaults. Admission and resume
+        # still check every retained receipt and the actual files.
+        candidates = engine.authoring.candidates
+        old.setattr(candidates, "create", partial(candidates.create, comparison=1))
+        old.setattr("auto_agents_2.repair_history.observations", lambda *_: {})
         old.setattr(ResearchService, "capture", offline_capture)
         old.setattr(context_plan, "presentation_version", lambda purpose: context_plan.CONTEXT_VERSION)
         research = context_plan._Selection.research

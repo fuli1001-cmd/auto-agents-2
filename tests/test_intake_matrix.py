@@ -65,6 +65,24 @@ def test_only_explicit_unambiguous_rows_are_bound():
         intake_matrix.bind(dict(raw_requirements=RAW + " "), {intake_matrix.KEY: "stale"})
 
 
+def test_verified_draft_correction_keeps_original_rows_without_rewriting_old_reservations():
+    rows = intake_matrix.extract(RAW)
+    context = dict(raw_requirements=RAW, submitted_answers=[], controller_reentry={"status": "verified_reentry"},
+                   feedback={"stage": "clarify", "correction_request": {"owner": "clarify", "action": "clarify"}})
+    assert intake_matrix.baseline(context) == rows
+    assert intake_matrix.bind(context, {intake_matrix.KEY: digest(rows)}) == rows
+    assert not intake_matrix.bind(context, {intake_matrix.KEY: intake_matrix.EMPTY})
+    for replacement in ({"submitted_answers": [{"answer": "Retire AC-01"}]},
+                        {"controller_contract_reentry": {"binding": "old"}},
+                        {"controller_reentry": {"status": "unverified_reentry"}},
+                        {"controller_reentry": {"status": "verified_reentry", "retained_prototype": {"id": "old"}}},
+                        {"feedback": {**context["feedback"], "preserved_specification": {"version": 1}}}):
+        changed = {**context, **replacement}
+        assert not intake_matrix.baseline(changed)
+        with pytest.raises(StateConflict):
+            intake_matrix.bind(changed, {intake_matrix.KEY: digest(rows)})
+
+
 def test_frozen_assignment_positions_keep_all_conditions_and_minimum_evidence():
     rows, proposal = sample()
     fields = frozen_fields(type(proposal), {intake_matrix.CONTEXT: {k: v["line"] for k, v in rows.items()}}, 1)
@@ -103,6 +121,26 @@ def inspect_draft(doc, body, previous=None):
 
 
 BODY = "# Spec\n## R1 First\nOne\n## R2 Second\nTwo\n## R3 Third\nThree\n"
+
+
+def test_stable_proposal_correction_rechecks_disputed_and_affected_groups():
+    from auto_agents_2.intake_scope import inspection
+
+    doc = intake_matrix.materialize(*sample()).model_dump()
+    _, prior = inspect_draft(doc, BODY)
+    _, current = inspect_draft(doc, BODY.replace("One", "Fixed"), prior)
+    basis = current["basis"]
+    correction = {"owner": "clarify", "previous_kind": "proposal", "clauses": ["R2 must retain the title"],
+                  "preserve_ids": ["input:goals"]}
+    prior["basis"]["correction"] = correction
+    basis["correction"] = deepcopy(correction)
+    contract = basis["intake_contract"]
+    plan = inspection(basis, current["owned_candidate"], prior, contract)
+    assert plan["changed"] == ["R1"] and plan["affected"] == ["R2"]
+    assert set(plan["reusable"]) == {"product:R3"}
+    assert not inspection(basis, current["owned_candidate"], prior, {**contract, "inherited_count": 0})["reusable"]
+    basis["correction"]["clauses"].append("new objection")
+    assert not inspection(basis, current["owned_candidate"], prior, contract)["reusable"]
 
 
 def test_only_unchanged_independent_groups_are_eligible_for_explicit_confirmation(tmp_path):

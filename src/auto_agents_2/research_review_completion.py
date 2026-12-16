@@ -6,15 +6,14 @@ from dataclasses import replace
 
 from pydantic import ValidationError
 
+from . import research_gate
+from . import review_completion as completion
 from .errors import InvalidStructuredResponse, PolicyViolation
 from .faults import StateConflict
 from .models import Finding, Record
 from .review_authority import AuthorityAssessment, InvalidAuthorityReview, validate_review
-from .util import digest
-
-
-from . import review_completion as completion
 from .review_completion import ReviewCompletionStopped
+from .util import digest
 
 
 class ResearchReviewPart(Record):
@@ -26,6 +25,7 @@ class ResearchReviewPart(Record):
 
 _CURRENT = ContextVar("research_review_completion", default=None)
 _STATE_VERSION = 2
+_NEEDS_OBSERVATION = "acceptance_clause_needs_observed_result"
 _VERDICT_ERRORS = {
     "approval_requires_complete_assessment": "通过结论缺少完整的核对依据",
     "verdict_requires_grounded_findings": "总体结论与逐项核对的结果不一致",
@@ -38,7 +38,7 @@ _AMENDMENT_ERRORS = {"correction_requires_complete_old_new_mapping", "invalid_am
 def retains_initial_response(code):
     return code in _AMENDMENT_ERRORS or code in {
         "incomplete_or_duplicate_coverage", "cite_specific_due_acceptance_clause", "invalid_research_date_citation",
-        "invalid_research_version_impact", "research_version_dispute_requires_impact",
+        "invalid_research_version_impact", "research_version_dispute_requires_impact", _NEEDS_OBSERVATION,
     }
 
 
@@ -181,6 +181,7 @@ def _request(source, state, pending):
         "pending_criterion_ids": pending,
         "retained_coverage": [item["coverage"] for item in state["items"].values()],
         "retained_findings": [finding for item in state["items"].values() for finding in item["findings"]],
+        **({"research_document_evidence": state["document_evidence"]} if "document_evidence" in state else {}),
         "instruction": (
             "Return coverage and mapped findings only for the listed pending IDs. Preserve the exact original "
             "basis and candidate hashes. Use the retained coverage and findings to state the overall verdict, "
@@ -191,6 +192,117 @@ def _request(source, state, pending):
                                       if cid in pending_ids or pending_ids.intersection(item.get("specific_criteria", []))},
             "validation_feedback": state.get("validation_feedback", {})} if state["version"] >= _STATE_VERSION else {}),
     }}
+
+
+def _verify_stalled_rounds(source, state, pending, guards):
+    """Verify each saved judgment against the last round assigned to its criterion."""
+    from .ordinary_coverage_recovery import _failure
+
+    engine, run = source.engine, source.run
+    basis = source.request["controller_review_basis"]
+
+    def get(name):
+        value = engine.store.get(run, name)
+        guards[name] = digest(value)
+        return value
+
+    failure, work_hash = _failure(source, get, count=source.state["active"]["attempt"])
+    verified = {}
+    for n in range(1, state["round"]):
+        child = source.operation + "/coverage-completion/" + str(n)
+        saved = get("invocation/" + child) or {}
+        receipt = saved.get("provider_receipt") or {}
+        transport = receipt.get("ordinary_transport") or {}
+        if (not receipt.get("identity") or not receipt.get("attempt") or not saved.get("execution_provider")
+                or transport.get("logical_attempt") != digest([child, source.access.input_seal, failure["id"]])):
+            raise StateConflict("研究补审缺少原轮次对应的调用回执。")
+        ref = get("presentation/" + child + "/" + receipt["identity"]) or {}
+        if ref.get("identity") != receipt["identity"]:
+            raise StateConflict("研究补审的原始请求记录已变化。")
+        view = engine.artifacts.json(ref["artifact"])
+        task = view["payload"]["research_review_completion"]
+        if "artifact" in task:
+            task = engine.artifacts.json(task["artifact"])
+        if view.get("response_fields_version") != 1 or "research_document_evidence" in task:
+            raise StateConflict("本轮已经提供过研究证据选项。")
+        context = {**source.request, "research_review_completion": task}
+        for name in ("provider-result/" + child, "infra/" + child + "/" + saved["execution_provider"],
+                     "provider-cleanup/" + receipt["attempt"]):
+            get(name)
+        retained = engine._retained_ordinary_completion("review", context, ResearchReviewPart, source.work,
+            run, child, source.access, work_hash, saved, require_retired_cleanup=True)
+        if not retained or retained[4]:
+            raise StateConflict("研究补审缺少已完成的受管回执。")
+        requested = task["pending_criterion_ids"]
+        errors = {}
+        for cid in requested:
+            verified.pop(cid, None)
+        verified.update(_items(retained[3], basis, requested, artifacts=engine.artifacts, errors=errors))
+        if n >= state["round"] - 2 and (requested != pending
+                or {cid: err["code"] for cid, err in errors.items()} != state["validation_feedback"]):
+            raise StateConflict("研究补审的停点与最近两次审查不一致。")
+    if verified != state["items"]:
+        raise StateConflict("已保存的研究判断或意见与原始答复不一致。")
+
+
+def _check_available_evidence(basis, state):
+    # An initial reviewer can always report a genuine gap. Once a satisfaction
+    # has failed on an empty selection, another identical request cannot fix it.
+    choices = state.get("document_evidence", {})
+    if choices and choices != research_gate.document_witnesses(basis):
+        raise StateConflict("研究补审可选资料与原始审查依据不一致。")
+    for row in basis["criteria"]:
+        cid = row["id"]
+        if (row.get("witnesses") == [] and cid not in state["items"] and cid not in choices
+                and state.get("criterion_corrections", {}).get(cid, {}).get("code") == _NEEDS_OBSERVATION):
+            clause = row["clause"]
+            raise ReviewCompletionStopped(
+                f"研究条款 {clause['requirement_id']}（{clause['key']}）没有可选的核验证据。"
+                "请核对采集资料、接口关联及验收阶段。已保留审查进度，停止重复补审。")
+
+
+def _legacy_evidence_request(basis, state):
+    return (state["version"] == _STATE_VERSION and "document_evidence" not in state
+            and (basis.get(research_gate.KEY) or {}).get("version") == research_gate.LEGACY_VERSION)
+
+
+def _enable_document_evidence(source, key, state, child):
+    """Expose new choices on an unused child without changing the parent or crediting progress."""
+    from .research_rereview import _capture_evidence
+
+    basis = source.request["controller_review_basis"]
+    if not _legacy_evidence_request(basis, state):
+        return state
+    pending = [row["id"] for row in basis["criteria"] if row["id"] not in state["items"]]
+    witnesses = research_gate.document_witnesses(basis)
+    if not set(pending).intersection(witnesses):
+        return state
+    engine, run = source.engine, source.run
+    guards = {source.key: digest(source.state)}
+    updated = {**state, "document_evidence": witnesses}
+    if state.get("stopped"):
+        if (state["no_progress"] != 2 or state["round"] < 3 or not set(pending) <= witnesses.keys()
+                or state.get("validation_feedback") != dict.fromkeys(pending, _NEEDS_OBSERVATION)
+                or source.state.get("authority_validation", {}).get("code") != _NEEDS_OBSERVATION):
+            return state
+        try:
+            _verify_stalled_rounds(source, state, pending, guards)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            raise StateConflict("无法核实原研究补审回执，保留已保存的停点。") from exc
+        updated["previous_document_stop"] = {"round": state["round"], "message": updated.pop("message"),
+                                             "no_progress": state["no_progress"], "digest": digest(state)}
+        del updated["stopped"]
+    candidate = engine.store.get(run, "candidate/provider_research") or {}
+    if (candidate.get("phase") != "sealed" or candidate.get("integrated")
+            or candidate.get("candidate") != source.access.candidate.model_dump()
+            or candidate.get("document") != source.request["research"]
+            or candidate.get("retrieved") != source.request["retrieved_sources"]):
+        raise StateConflict("研究补审与封存报告或资料不符。")
+    guards["candidate/provider_research"] = digest(candidate)
+    _capture_evidence(engine, run, candidate, lambda name: engine.store.get(run, name), guards)
+    completion.save(engine.store, run, key, state, updated, stage="research", total=len(basis["criteria"]),
+                    authority=basis["source_identity"], guards=guards, unused_operation=child)
+    return updated
 
 
 @contextmanager
@@ -294,7 +406,7 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
         if (store.get(run, key) != state or store.get(run, "control/cancel")
                 or basis["source_identity"] != engine.authority.identity(run)):
             raise StateConflict("Research review inputs or progress changed")
-        if state.get("result") or state.get("stopped"):
+        if state.get("result") or (state.get("stopped") and not _legacy_evidence_request(basis, state)):
             return state
         if not engine.config.load().automation.enabled:
             raise ReviewCompletionStopped("研究补审已保存，自动补审已关闭。")
@@ -306,7 +418,11 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
             # later unused operation can revalidate the remaining old rows.
             upgraded = _upgrade_items(state, basis, engine.artifacts)
             checkpoint(state, upgraded)
-            return upgraded
+            state = upgraded
+        if not existing:
+            state = _enable_document_evidence(source, key, state, child)
+            if not state.get("stopped"):
+                _check_available_evidence(basis, state)
         return state
 
     async def step(state):

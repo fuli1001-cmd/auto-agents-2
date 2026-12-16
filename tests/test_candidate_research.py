@@ -414,11 +414,18 @@ async def test_research_repair_uses_archived_report_sources_and_checks_preservat
     assert len(calls) == 4 and len(captures) == 1
 
 
-@pytest.mark.parametrize("problem", ["missing_scope", "missing_source"])
-async def test_operation_checklist_is_checked_before_review_and_reused_on_repair(tmp_path, monkeypatch, problem):
+@pytest.mark.parametrize(("problem", "evidence"), [
+    ("missing_scope", "document"), ("missing_source", "document"), ("missing_source", "external")])
+async def test_operation_checklist_is_checked_before_review_and_reused_on_repair(tmp_path, monkeypatch, problem, evidence):
     from auto_agents_2.context_plan import ContextPlanner
     from auto_agents_2.research_gate import KEY, notes
-    from auto_agents_2.research_operations import DIAGNOSTIC, DIMENSIONS, REVIEW, SCOPE, ResearchOperationsMetadata
+    from auto_agents_2.research_operations import (
+        DIAGNOSTIC,
+        DIMENSIONS,
+        REVIEW,
+        SCOPE,
+        ResearchOperationsMetadata,
+    )
     from auto_agents_2.review_authority import InvalidAuthorityReview, validate_review
 
     workflow, rid, work, context, agent, captures = setup(tmp_path, monkeypatch)
@@ -426,7 +433,7 @@ async def test_operation_checklist_is_checked_before_review_and_reused_on_repair
     requirement = spec["requirements"][0]
     spec["acceptance_schedule"] = [dict(requirement_id=requirement["id"], acceptance_index=0,
         key="media-upload", behavior="Document what the upload accepts and returns", source_ref="input",
-        quote=requirement["acceptance"][0], owner="provider_research", due="provider_research", evidence="document")]
+        quote=requirement["acceptance"][0], owner="provider_research", due="provider_research", evidence=evidence)]
     workflow.store.checkpoint(rid, "clarify", spec)
     invoke = agent.invoke
 
@@ -484,6 +491,11 @@ async def test_operation_checklist_is_checked_before_review_and_reused_on_repair
                     "resolution": "Consider displaying the optional label during design."}
         approved = authority_review(ctx, findings=[advisory])
         approved.authority["findings"][0].update(criterion_id=operation, owner="design", source_quote=statement)
+        if evidence == "external":
+            decision, = (c for c in basis["criteria"] if c["id"] in row["clause_ids"])
+            assert len(decision["witnesses"]) == 1
+            version, = (ref for ref in basis["observations"] if ref.startswith("citation-version:"))
+            approved.authority["findings"][0].update(observation_refs=[version])
         return approved
 
     monkeypatch.setattr(agent, "invoke", respond)
@@ -500,3 +512,5 @@ async def test_operation_checklist_is_checked_before_review_and_reused_on_repair
     assert "未见明确日期" in (work / "docs/aa2/provider_research.md").read_text()
     followup, = notes(workflow, rid, research)
     assert followup["owner"] == "design" and followup["description"] == "Optional response label"
+    if evidence == "external":
+        assert followup["source_refs"][0].startswith("citation-version:")

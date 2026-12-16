@@ -328,8 +328,9 @@ elif case.startswith("research-rereview-") and "workspace_authoring" in context 
         version="fixture-v1") for i in range(5)]).model_dump(mode="json")
 elif case.startswith("research-rereview-") and context.get("review_kind") == "research":
     basis = context["controller_review_basis"]
-    method = basis["sources"]["candidate"]["text"].strip().splitlines()[-1]
-    assert method.startswith("The report relies on captured identity version ")
+    # The generated capture appendix follows the author's disputed sentence.
+    method, = (line for line in basis["sources"]["candidate"]["text"].splitlines()
+               if line.startswith("The report relies on captured identity version "))
     rows = context["retrieved_sources"]
     assert len(rows) == 5
     child = context["input_contract"]["version"] == "context-v9"

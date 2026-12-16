@@ -506,6 +506,8 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
                     "previous_excerpt": finding["excerpt"],
                     "instruction": "Check this previously rejected attribution in the complete current report and "
                                    "source rows. Verify against the captured text and preserve supported capabilities."})
+        if decision_policy and decision_policy["version"] == research_gate.VERSION:
+            criteria[:] = research_gate.witness_criteria(body)
     from .contract_reentry import extend_basis
     extend_basis(body, revision)
     body["response_contract"] = response_contract(criteria, sources, observations, body["unsupported"])
@@ -572,7 +574,12 @@ def validate_review(value, basis, *, criterion_id=None):
         fail("required_authority_fields")
     if assessment.basis_hash != basis["hash"] or assessment.candidate_hash != basis["candidate_hash"]:
         fail("stale_review_binding")
-    criteria = {c["id"]: c for c in basis["criteria"]}
+    rows = basis["criteria"]
+    if basis["scope"] == "research":
+        from . import research_gate
+        if (basis.get(research_gate.KEY) or {}).get("version") == research_gate.LEGACY_VERSION:
+            rows = research_gate.witness_criteria(basis)
+    criteria = {c["id"]: c for c in rows}
     expected_ids = set(criteria)
     if criterion_id is not None:
         if criterion_id not in criteria:
@@ -596,7 +603,7 @@ def validate_review(value, basis, *, criterion_id=None):
             if any(not p.counterexample.strip() or not p.observation.strip()
                    or p.counterexample.strip() == p.observation.strip() for p in row.probes):
                 fail("missing_intake_counterexample")
-    from .acceptance_clauses import check_timing, check_finding
+    from .acceptance_clauses import check_finding, check_timing
     check_timing(coverage, criteria, fail)
     from .acceptance_clauses import validate_witnesses
     validate_witnesses(coverage, criteria, fail)

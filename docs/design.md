@@ -1623,6 +1623,15 @@ The controller checks coverage, source quotations and stage order. The independe
 coverage reviewer checks the meaning against the original input and submitted
 answers, including any explicitly required early demonstration.
 
+A verified return to clarification for a draft correction keeps the original
+numbered acceptance rows and their minimum evidence when there are no submitted
+answers, retained approvals or accepted contracts to reconcile. An already
+reserved writer keeps its frozen assignments. Within the same correction of a
+proposal, a reviewer can explicitly reaffirm an unchanged, independent group.
+Changes to the correction or global inputs require fresh judgments. The full
+input, disputed groups, dependencies, prior objections and amendment mappings
+remain subject to independent review.
+
 Authors and reviewers receive the same allocation. For example, a prototype can
 show how a user confirms a proposed duration using representative structured data.
 A separate runtime clause can require interpreting a previously unseen story and
@@ -1690,6 +1699,14 @@ while the repair feedback identifies the blocking problems. The original
 acceptance schedule and the full independent research gate continue to apply.
 Existing started reviews retain their original request and decisions.
 
+For an external evidence clause owned by and due at provider research, the
+scoped reviewer can select the captured source set bound to the clause and
+operation checklist. This selection supports documented capabilities only.
+Account access and live behavior remain separate claims. Final verification
+still requires the mapped checks and their actual external artifacts. A minor
+advisory can cite a bound version snapshot with a rationale. Date correction
+and substantive version disputes retain their distinct validation rules.
+
 New source appendices also record an article update date when the retained page
 has clear article-level metadata. Uncertain dates remain unknown. Explicitly
 required versions and version-dependent capabilities still require evidence.
@@ -1700,6 +1717,12 @@ against the full original review basis. An invalid mapping reopens the affected
 item and its applicable due clauses while preserving the other verified items.
 The merged review needs the complete authority and citation checks before it
 can be recorded as an independent verdict.
+An empty evidence selection that prevented satisfaction stops identical
+supplements. A stalled v1 research decision can expose newly available document
+choices once on an unused round after rechecking its receipts, retained rows,
+sealed report and captures. Only the pending clauses receive new judgments.
+The original request, prior stop, resolved items and progress counters remain
+recorded. A restart alone grants no additional attempt.
 Progress accounting records partial gains and distinguishes missing or changed
 observations from a previously passing criterion that demonstrably failed.
 

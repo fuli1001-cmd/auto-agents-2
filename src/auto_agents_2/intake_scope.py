@@ -87,13 +87,19 @@ def inspection(basis, draft, previous, contract):
         rows.setdefault(clause["requirement_id"], []).append(name)
     full = {"groups": rows, "changed": sorted(rows), "affected": [], "reusable": {}}
     if (not previous or not contract["attempt"] or not groups or basis.get("revision")
-            or basis.get("correction") or previous["review"]["approved"]):
+            or previous["review"]["approved"]):
         return full
     prior = previous["basis"]
     old = previous["owned_candidate"]
-    if (prior.get("correction") or prior.get("revision") or _sources(prior) != _sources(basis)
+    correction = basis.get("correction")
+    if (prior.get("correction") != correction or prior.get("revision") or _sources(prior) != _sources(basis)
             or _globals(old) != _globals(draft) or digest({"assessment": old}) != prior["candidate_hash"]):
         return full
+    if correction:
+        from .intake_matrix import KEY
+        if (correction.get("owner") != "clarify" or correction.get("previous_kind") != "proposal"
+                or not contract.get("inherited_count") or prior["intake_contract"].get(KEY) != contract[KEY]):
+            return full
     earlier = _groups(old)
     if groups.keys() != earlier.keys():
         return full
@@ -114,6 +120,13 @@ def inspection(basis, draft, previous, contract):
     # A finding on the whole input can cite several local groups. References
     # only expand the recheck, never prove that an issue was resolved.
     old_schedule = prior["intake_contract"]["schedule"]
+    if correction:
+        # The whole-input and amendment decisions are always fresh. Also
+        # recheck local groups named in the disputed method or kept IDs.
+        for detail in correction["clauses"] + correction["preserve_ids"]:
+            affected.update(references.findall(detail))
+            affected.update(_citations(detail, old_schedule))
+            affected.update(k for k in ids if detail in now[k] or detail in then[k])
     for finding in previous["review"]["findings"]:
         detail = "\n".join(finding.values())
         affected.update(references.findall(detail))

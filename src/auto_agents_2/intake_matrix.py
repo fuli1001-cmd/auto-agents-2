@@ -87,12 +87,23 @@ def extract(text):
 def baseline(context):
     # A subsequent decision may retire individual clauses. Never mechanically
     # restore them across a new submission or an accepted-contract revision.
-    if any(context.get(k) for k in ("submitted_answers", "controller_contract_reentry", "controller_reentry")):
+    if context.get("submitted_answers") or context.get("controller_contract_reentry"):
         return {}
+    if reentry := context.get("controller_reentry"):
+        feedback = context.get("feedback") or {}
+        correction = feedback.get("correction_request") or {}
+        if (reentry.get("status") != "verified_reentry" or reentry.get("retained_prototype")
+                or feedback.get("preserved_specification") or feedback.get("preserved_plan")
+                or feedback.get("stage") != "clarify" or correction.get("action") != "clarify"
+                or correction.get("owner") != "clarify"):
+            return {}
     return extract(context.get("raw_requirements") or "")
 
 
 def bind(context, contracts):
+    if context.get("controller_reentry") and contracts[KEY] == EMPTY:
+        # A previously reserved reentry with no assignments keeps its exact writer schema.
+        return {}
     rows = baseline(context)
     if digest(rows) != contracts[KEY]:
         raise StateConflict("验收表与本次冻结的需求输入不一致。")

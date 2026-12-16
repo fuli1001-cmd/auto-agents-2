@@ -256,7 +256,11 @@ class ResponseFields:
         supplement = (ctx.get("authority_completion") or ctx.get("research_review_completion")
                       or ctx.get("plan_review_completion") or {})
         pending = set(supplement.get("pending_criterion_ids", [r["id"] for r in basis["criteria"]]))
-        rows = [r for r in basis["criteria"] if r["id"] in pending]
+        catalogue = basis["criteria"]
+        if supplement.get("research_document_evidence"):
+            from .research_gate import witness_criteria
+            catalogue = witness_criteria(basis)
+        rows = [r for r in catalogue if r["id"] in pending]
         deferred = [r for r in rows if r.get("clause") and r.get("later")]
         current = [r for r in rows if not (r.get("clause") and r.get("later"))]
         self.fixed(owner, basis_hash=basis["hash"], candidate_hash=basis["candidate_hash"])
@@ -347,6 +351,13 @@ class ResponseFields:
         witnesses = {f"w{i}": ref for i, ref in enumerate(sorted({
             w for r in current for w in r.get("witnesses", [])}), 1)}
         self.guide["execution_witnesses"] = witnesses
+        if witnesses and basis["scope"] == "research" and basis.get("research_decisions"):
+            self.guide["research_document_evidence"] = (
+                "Each external research witness binds the clause to controller_research_operations and "
+                "retrieved_sources. Inspect the relevant captures and select the offered key for satisfaction. "
+                "Identify the supporting operations and sources in reason. These keys establish documented "
+                "behavior only. Keep account access and live results unknown unless independently observed. "
+                "Report missing required evidence as unverified with a grounded finding.")
         inspection = basis.get("intake_contract", {}).get("inspection")
         reusable = inspection["reusable"] if inspection and not supplement else {}
 

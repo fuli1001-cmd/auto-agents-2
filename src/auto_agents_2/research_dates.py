@@ -52,15 +52,20 @@ def date_reference(finding):
     return refs[0] if len(refs) == 1 else None
 
 
+def version_snapshot(basis, ref):
+    doc = basis.get("citation_documents", {}).get(ref.replace("citation-version:", "citation-date:", 1))
+    if doc and basis.get("observations", {}).get(ref) == digest(doc):
+        return doc
+
+
 def validate_citations(assessment, basis, artifacts, fail):
     documents = basis.get("citation_documents", {})
     for finding in assessment.findings:
         versions = [ref for ref in finding.observation_refs if ref.startswith("citation-version:")]
         if versions:
-            if (finding.kind not in {"evidence_gap", "source_dispute", "defect"}
+            if (finding.kind not in {"evidence_gap", "source_dispute", "defect", "advisory"}
                     or any(ref.startswith("citation-date:") for ref in finding.observation_refs)
-                    or not finding.rationale.strip() or any(
-                        ref.replace("citation-version:", "citation-date:", 1) not in documents for ref in versions)):
+                    or not finding.rationale.strip() or any(not version_snapshot(basis, ref) for ref in versions)):
                 fail("invalid_research_version_impact")
             continue
         if not any(ref.startswith("citation-date:") for ref in finding.observation_refs):

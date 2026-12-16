@@ -4,7 +4,8 @@ from .research_operations import checked_scope
 from .util import digest
 
 KEY = "research_decisions"
-VERSION = "research-decisions-v1"
+LEGACY_VERSION = "research-decisions-v1"
+VERSION = "research-decisions-v2"
 NOTES = "research_review_notes"
 
 AUTHOR_RULE = (
@@ -41,8 +42,8 @@ def review_key(operation):
     return "research/decision-review/" + operation
 
 
-def _binding(pending, operation, scope):
-    return {"version": VERSION, "operation": operation, "scope": digest(scope),
+def _binding(pending, operation, scope, version=VERSION):
+    return {"version": version, "operation": operation, "scope": digest(scope),
             "candidate": digest(pending["candidate"]), "document": digest(pending["document"]),
             "retrieved": digest(pending["retrieved"])}
 
@@ -64,7 +65,7 @@ def reserve(store, run, operation, candidate, document, retrieved):
     key = review_key(operation)
     binding = _binding(pending, operation, scope)
     if saved := store.get(run, key):
-        if saved != binding:
+        if saved not in (binding, _binding(pending, operation, scope, LEGACY_VERSION)):
             raise StateConflict("研究审查的报告或验收范围已经变化。")
         return
 
@@ -89,9 +90,50 @@ def policy(store, run, operation, pending, scope):
     marker = store.get(run, review_key(operation))
     if marker is None:
         return None
-    if not scope or marker != _binding(pending, operation, scope):
+    version = marker.get("version") if isinstance(marker, dict) else None
+    if not scope or version not in (LEGACY_VERSION, VERSION) or marker != _binding(pending, operation, scope, version):
         raise StateConflict("研究审查缺少相符的报告、资料或验收范围。")
-    return {"version": VERSION, "blocking_clauses": sorted(scope)}
+    return {"version": version, "blocking_clauses": sorted(scope)}
+
+
+def document_witnesses(basis):
+    """Bind each due research decision to its frozen checklist and captured sources."""
+    from .research_dates import version_snapshot
+    from .research_operations import REVIEW
+
+    decision = basis.get(KEY) or {}
+    if basis.get("scope") != "research" or decision.get("version") not in (VERSION, LEGACY_VERSION):
+        return {}
+    observations = basis["observations"]
+    documents = basis.get("citation_documents")
+    if not documents or not observations.get(REVIEW) or not observations.get("retrieved_sources"):
+        return {}
+    for key, doc in documents.items():
+        text = doc.get("text") or {}
+        version = key.replace("citation-date:", "citation-version:", 1)
+        if (text.get("kind") != "research_extracted" or type(text.get("bytes")) is not int or text["bytes"] <= 0
+                or not text.get("hash") or key != "citation-date:" + digest([doc.get("url"), text["hash"]])
+                or observations.get(key) != digest(doc) or not version_snapshot(basis, version)):
+            return {}
+    mapped = {cid for row in basis["criteria"] if row["kind"] == "research_evidence"
+              and row["id"].startswith("stage:research-operation-")
+              for cid in row.get("clause_ids", [])}
+    result = {}
+    for row in basis["criteria"]:
+        clause = row.get("clause")
+        cid = row["id"]
+        if (clause and row.get("witnesses") == [] and not row["later"]
+                and row["gate"] == clause["owner"] == clause["due"] == "provider_research"
+                and clause["evidence"] == "external" and cid in decision["blocking_clauses"] and cid in mapped):
+            result[cid] = digest([cid, observations[REVIEW], observations["retrieved_sources"]])
+    return result
+
+
+def witness_criteria(basis):
+    """Keep a dispatched v1 basis immutable, including its original empty witness lists."""
+    choices = document_witnesses(basis)
+    return [{**row, "witnesses": [choices[row["id"]]]} if row["id"] in choices
+            else row for row in basis["criteria"]]
 
 
 def review_notes(review):

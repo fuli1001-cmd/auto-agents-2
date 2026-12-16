@@ -217,6 +217,8 @@ class ProgressDisplay:
                 progress = "恢复待处置意见的核验"
             if data.get("resuming_sources"):
                 progress = "已核对原回执，继续检查未完成的原文和后续答复关联"
+            if data.get("resuming_research_evidence"):
+                progress = "已核对原审查和采集资料，继续核验剩余条款"
             pending = f"，待处置旧意见 {data['pending_findings']} 条" if data.get("pending_findings") else ""
             if data.get("section"):
                 label = {"start":"复审准备", "source":"原文行为核对", "module":"分模块审查",
