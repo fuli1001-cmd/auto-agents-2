@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import Field, ValidationError, model_serializer
 
-from . import acceptance_clauses
+from . import acceptance_clauses, prototype_research
 from .errors import InvalidStructuredResponse
 from .models import Finding, Record, ReviewResult
 from .prototype_contract import prototype_contract
@@ -211,6 +211,11 @@ def validate_review(value, basis, source, *, criterion_id=None):
 
     acceptance_clauses.check_timing(coverage, criteria, fail)
     for row in review.coverage:
+        fixed = prototype_research.coverage(criteria[row.criterion_id], source)
+        if fixed:
+            if row.model_dump() != fixed:
+                fail("changed_accepted_research")
+            continue
         clause = criteria[row.criterion_id].get("clause")
         if clause and row.status == "satisfied":
             if clause["evidence"] in {"execution", "external"}:
@@ -352,9 +357,10 @@ def review_valid(value, basis, source):
         return False
 
 
-def rejection(review):
+def rejection(review, *, research_gaps=()):
     """Return a finite owning stage and grounded facts, not summary/resolution instructions."""
-    findings = [finding for finding in review.findings if finding.kind != "advisory"]
+    findings = [finding for finding in review.findings if finding.kind != "advisory"
+                and not (finding.owner == "controller" and finding.criterion_id in research_gaps)]
     owner = ("controller" if any(f.owner == "controller" for f in findings)
              else "clarify" if any(f.owner == "clarify" for f in findings) else "prototype")
     reason = "\n".join(f"[{f.criterion_id}; {f.kind}; owner={f.owner}] {f.observation} "

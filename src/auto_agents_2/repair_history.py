@@ -486,6 +486,11 @@ def observations(engine, rid, failure, suggested):
                 clause = p.get("criterion_id")
                 if not clause or p.get("kind") == "advisory":
                     continue
+                # A mixed refusal keeps the complete original receipt. A UI
+                # revision cannot spend a repair attempt on controller evidence.
+                if (pending.get("stage") == suggested.action == "prototype"
+                        and basis.get("authority") == "prototype_review_only" and p.get("owner") == "controller"):
+                    continue
                 topic = _review_topic(failure.origin_id, p, basis)
                 found.setdefault(topic, []).append({"id": digest([review_id, i]), "review": review_id, "clause": clause,
                     "location": f["location"], "observation": f.get("observation") or f["evidence"],

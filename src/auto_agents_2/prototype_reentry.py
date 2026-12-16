@@ -161,6 +161,9 @@ class PrototypeReentry:
         matches = []
         for key, record in reviews:
             basis, review, source = (record.get(name, {}) for name in ("basis", "review", "source"))
+            if pending.get("research_reassessment") and pending.get("review") != review:
+                # The same browser observation also has a prior, superseded research refusal.
+                continue
             identity = record.get("source_identity", {})
             if (basis.get("candidate_hash") != candidate
                     or basis.get("observations_hash") != digest(pending["visuals"])

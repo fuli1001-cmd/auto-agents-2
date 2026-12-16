@@ -141,6 +141,10 @@ class PrototypeApprovals:
         self.store.checkpoint(rid, "recovery/prototype-review-history/" + ref["hash"], ref)
         return ref
 
+    def review_source(self, rid, source, schedule):
+        from .prototype_research import review_source
+        return review_source(lambda k: self.store.get(rid, k), self.artifacts, source, schedule)
+
     def review_inputs(self, rid, work, actions, visuals, *, prototype_pending=None):
         source = source_context(self.store, self.artifacts, rid)["prototype_requirement_source"]
         specification = self.store.get(rid, "clarify", {})
@@ -149,6 +153,7 @@ class PrototypeApprovals:
         from .clause_migration import schedule
         # A historical pending is provided only when validating its original, pre-allocation refusal.
         allocation = [] if prototype_pending is not None else schedule(self.store, rid, specification, "prototype")
+        source = self.review_source(rid, source, allocation)
         basis = review_basis(source, specification, prototype_identity(work, actions), visuals, visual.get("ui_design"),
                              document_reader=self.document_reader, schedule=allocation)
         return basis, source

@@ -58,6 +58,9 @@ def save(store, run, key, previous, state, *, stage, total, guards=None, authori
         summary["round"] = state["replayed_round"]
     if "disputed" in state:
         summary["pending_findings"] = len(state["disputed"].keys() - state.get("dispositions", {}).keys())
+    if stage == "prototype" and summary["complete"]:
+        summary["unresolved_criteria"] = sum(
+            item["coverage"]["status"] in {"violated", "unverified"} for item in state["items"].values())
     if "sections" in state:
         summary["section"] = state["sections"][-1]["scope"] if state["sections"] else "start"
         summary["reused_count"] = state["reused_count"]

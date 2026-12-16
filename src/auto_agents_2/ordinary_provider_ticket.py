@@ -146,6 +146,8 @@ _PROTOTYPE_REVIEW_OPERATION = "prototype-review"
 
 
 def prototype_review_operation(ref, pending):
+    if pending.get("research_reassessment"):
+        return _PROTOTYPE_REVIEW_OPERATION + "/reassess/" + digest([ref.seal, pending["research_reassessment"]])
     if pending.get("version_reassessment"):
         return _PROTOTYPE_REVIEW_OPERATION + "/candidate/" + digest([ref.seal, pending["version_reassessment"]])
     if pending.get("scope_reassessment"):
@@ -334,6 +336,9 @@ def _review_basis(router, stage, run, operation, workspace, context, schema, wir
 
 
 def _prototype_review_owner(router, get, rows, context, schema, operation, access, data, request_hash):
+    from .prototype_research import require_binding
+
+    require_binding(get, context.get("prototype_requirement_source", {}), rows)
     source = _PROTOTYPE_REVIEW.get()
     ref = access.candidate
     if data["spec"]["purpose"] == "prototype_admission_review":
@@ -380,6 +385,12 @@ def _prototype_review_owner(router, get, rows, context, schema, operation, acces
     basis = context.get("prototype_review_basis")
     if not context_basis_current(basis, context) or basis["candidate_hash"] != digest([fingerprint, actions_hash]):
         raise PolicyViolation("Ordinary prototype review lost its exact prototype review basis")
+    if marker := pending.get("research_reassessment"):
+        prior_key = "authority/prototype-reviews/" + marker["review"]
+        prior = rows[prior_key] = get(prior_key) or {}
+        if (marker["basis"] != basis["hash"] or digest(prior.get("review")) != marker["review"]
+                or prior["review"] != context.get("feedback", {}).get("previous_rejection")):
+            raise PolicyViolation("Prototype reassessment lost its previous rejection or research binding")
     from .clause_migration import schedule, slot
     specification = get("clarify") or {}
     expected_schedule = schedule(router.store, ref.run, specification, "prototype")

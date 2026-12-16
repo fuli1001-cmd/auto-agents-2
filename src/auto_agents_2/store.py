@@ -1527,6 +1527,7 @@ class Store:
             review = get(accepted.get("review_key", "")) or {}
             if owner == "prototype":
                 from .approvals import PrototypeApprovals, prototype_identity
+                from .prototype_research import require_binding
                 from .prototype_review import validate_review as validate_prototype
                 approval = updates.get("prototype_approval", {})
                 review = get("authority/prototype-reviews/" + digest(pending.get("review"))) or {}
@@ -1551,6 +1552,7 @@ class Store:
                 if reference is not None and (updates.get(REFERENCE) != reference
                         or reference["prototype_identity"] != binding["identity"]):
                     raise StateConflict("Prototype UI scenarios lost their approval binding")
+                require_binding(get, review["source"])
                 validate_prototype(review["review"], review["basis"], review["source"])
                 if review["review"].get("approved") is not True:
                     raise StateConflict("A rejected prototype review cannot publish")

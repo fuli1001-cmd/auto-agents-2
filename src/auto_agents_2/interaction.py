@@ -105,6 +105,15 @@ def question_for_display(prompt, interaction):
     if prompt.startswith(MIXED_SOURCE_OWNERS + "\n需要处理："):
         return ("审查意见引用了不同来源的条目，无法确认应修订哪份记录。进度和意见已保存。\n"
                 "请先暂停，确认这些条目与当前版本的对应关系后再重新核对。", interaction)
+    from .prototype_research import CHANGED
+    if prompt.startswith(CHANGED + "\n需要处理："):
+        return (CHANGED + "\n请先暂停，检查研究验收记录和归档资料是否完整，再重新核对。", interaction)
+    if "\n需要处理：核对所引用的真实要求及当前阶段" in prompt:
+        from .util import scrub_text
+        match = re.search(r"(?m)^\[[^\]\n]+; evidence_gap; owner=controller\] ([^\n]+)", prompt)
+        detail = user_text(scrub_text(match[1].split(" (evidence: ", 1)[0]))[:240] if match else ""
+        return ("原型审查未通过，当前检查无法提供所需证据。\n" + (detail + "\n" if detail else "")
+                + "请先暂停，核对这项要求的验收阶段和可用证据。重新核对不会跳过验收。", interaction)
     from .repair_history import PREREQUISITE_REASONS
     for reason in PREREQUISITE_REASONS.values():
         if prompt.startswith(reason + "\n需要处理："):

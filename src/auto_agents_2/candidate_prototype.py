@@ -1,6 +1,7 @@
 """Same-source prototype authoring, observation, consent and stage publication."""
 from pathlib import Path
 
+from . import prototype_research
 from . import prototype_versions as versions
 from .approvals import prototype_identity
 from .candidate_workspace import (
@@ -436,7 +437,7 @@ class CandidatePrototype:
                     raise StateConflict("Cannot refresh a browser report belonging to another prototype")
                 pending["version_reassessment"] = digest([pending["report"], engine.browser_check_version()])
                 retained = engine.artifacts.put(pending, "prototype-observation-history")
-                for field in ("browser_started", "report", "visuals", "review", "ui_reference"):
+                for field in ("browser_started", "report", "visuals", "review", "ui_reference", "research_reassessment"):
                     pending.pop(field, None)
                 self.store.checkpoints(rid, {KEY: pending, "prototype_browser_report": None,
                     "recovery/prototype-observation/" + retained["hash"]: retained})
@@ -497,12 +498,17 @@ class CandidatePrototype:
                 from .clause_migration import ensure
                 await ensure(engine, rid, assessment)
             basis, source = engine.approvals.review_inputs(rid, work, actions, pending["visuals"])
+            pending, previous = prototype_research.resume(engine, rid, pending, basis, source)
             if "review" not in pending:
                 from .ordinary_provider_ticket import prototype_review_operation, prototype_review_source
                 review_context = {"specification": assessment, "prototype": document.model_dump(),
                     "review_kind": "prototype", "design_evidence": pending["retrieved"],
                     "browser_evidence": pending["visuals"], "controller_browser_report": report,
                     "project": engine.contexts.build(work)}
+                if previous:
+                    review_context["feedback"] = {"previous_rejection": previous,
+                        "instruction": "Reassess the previous concerns against the accepted documentary research "
+                                       "and the current prototype. Preserve all outstanding requirements."}
                 if reference:
                     review_context["ui_reference"] = reference
                     review_context["controller_ui_scenarios"] = (

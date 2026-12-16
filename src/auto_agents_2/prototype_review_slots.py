@@ -1,6 +1,8 @@
 """Model-facing answer positions for an otherwise unchanged prototype review."""
 import json
 
+from . import prototype_research
+
 KEY = "prototype_review_slots"
 
 
@@ -29,15 +31,19 @@ def contract(context):
     supplement = context.get("prototype_review_completion")
     pending = set(supplement["pending_criterion_ids"]) if supplement is not None else None
     clauses = scheduled_deferrals(basis)
+    research = {row["id"]: fixed for row in basis["criteria"]
+                if (fixed := prototype_research.coverage(row, context.get("prototype_requirement_source", {})))}
     criteria = {
         f"c{index}": row["id"] for index, row in enumerate(basis["criteria"], 1)
-        if row["id"] not in clauses
+        if row["id"] not in clauses and row["id"] not in research
     }
     answers = [slot for slot, cid in criteria.items() if pending is None or cid in pending]
     deferred = {cid: due for cid, due in clauses.items() if pending is None or cid in pending}
     findings = {f"f{index}": identity for index, identity in enumerate(
         sorted(supplement["prior_findings"]), 1)} if supplement is not None else {}
-    return {"version": 1, "criteria": criteria, "answers": answers, "deferred": deferred, "prior_findings": findings}
+    fixed = {cid: row for cid, row in research.items() if pending is None or cid in pending}
+    return {"version": 1, "criteria": criteria, "answers": answers, "deferred": deferred, "prior_findings": findings,
+            **({"accepted_research": fixed} if fixed else {})}
 
 
 def provider_schema(schema, slots):
@@ -92,6 +98,9 @@ def request_view(slots, supplement):
             "from the accepted schedule. Keep any conflict with a current user requirement visible under the exact "
             "current source criterion. Use short positions in visual_assessment.criterion_slots. "
             "Follow these response fields when reading historical or retained records."
+            + (" The controller carries accepted_research from the verified upstream review. "
+               "Keep any contradictory UI behavior or unmet current requirement visible in its own answer."
+               if slots.get("accepted_research") else "")
         ),
         **({"disposition_targets": {
             pos: [slot for slot, cid in slots["criteria"].items() if cid in targets]
@@ -134,6 +143,7 @@ def canonical_response(value, slots, basis):
     """Convert validated answers back into the existing coverage and finding records."""
     criteria = slots["criteria"]
     coverage = [deferred_coverage(cid, due) for cid, due in slots["deferred"].items()]
+    coverage.extend(slots.get("accepted_research", {}).values())
     findings = []
     for slot in slots["answers"]:
         if (answer := value["answers"][slot]) is None:

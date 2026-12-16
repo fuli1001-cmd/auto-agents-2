@@ -122,10 +122,12 @@ def document_witnesses(basis):
     for row in basis["criteria"]:
         clause = row.get("clause")
         cid = row["id"]
-        if (clause and row.get("witnesses") == [] and not row["later"]
+        if (clause and not row["later"]
                 and row["gate"] == clause["owner"] == clause["due"] == "provider_research"
                 and clause["evidence"] == "external" and cid in decision["blocking_clauses"] and cid in mapped):
-            result[cid] = digest([cid, observations[REVIEW], observations["retrieved_sources"]])
+            witness = digest([cid, observations[REVIEW], observations["retrieved_sources"]])
+            if row.get("witnesses") == [] or (decision["version"] == VERSION and row.get("witnesses") == [witness]):
+                result[cid] = witness
     return result
 
 

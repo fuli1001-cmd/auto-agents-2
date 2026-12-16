@@ -1411,6 +1411,8 @@ class WorkflowEngine:
         clauses = schedule(self.store, rid, spec, "prototype")
         if clauses is not None:
             controlled["controller_acceptance_schedule"] = clauses
+            controlled["prototype_requirement_source"] = self.approvals.review_source(
+                rid, controlled["prototype_requirement_source"], clauses)
         basis = review_basis(controlled["prototype_requirement_source"], spec,
                              prototype_identity(work, actions), context.get("browser_evidence", []), visual.get("ui_design"),
                              document_reader=self.authority.document_text, schedule=clauses)
@@ -1445,9 +1447,9 @@ class WorkflowEngine:
             return result
         return validate_provider_review(result, context, store=self.store, artifacts=self.artifacts, run=rid)
 
-    def _prototype_rejection(self, review, *, product_replan=True):
+    def _prototype_rejection(self, review, *, product_replan=True, research_gaps=()):
         review = PrototypeReview.model_validate(review.model_dump() if hasattr(review, "model_dump") else review)
-        owner, reason = rejection(review)
+        owner, reason = rejection(review, research_gaps=research_gaps)
         if owner == "controller":
             ref = self.artifacts.put(review.model_dump(), "prototype-capability-gap")
             raise HumanIntervention(HumanRequirement(kind="external_input", reason=reason,
@@ -1456,7 +1458,7 @@ class WorkflowEngine:
                 evidence_refs=[ref["hash"]], evidence={"review": ref}),
                 reason_code="prototype_evidence_capability_unavailable", phase="prototype")
         if product_replan or owner != "prototype":
-            findings = {finding.kind for finding in review.findings}
+            findings = {f.kind for f in review.findings if f.owner == owner}
             diagnostic = ("prototype_review_scope" if owner == "clarify" else
                           "prototype_review_defect_and_gap" if {"defect", "evidence_gap"} <= findings else
                           "prototype_review_defect" if "defect" in findings else "prototype_review_gap")
