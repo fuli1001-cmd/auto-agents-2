@@ -27,16 +27,22 @@ TARGET = "criterion/" + CID
 OWNER = "recovery/permits/" + digest("original")
 
 
-def rejected(engine, run, name, value, *, both=True):
+def rejected(engine, run, name, value, *, both=True, extra=None, refs=None, summary=None, expected="Ready"):
     spec = {"requirements": [{"id": "R1", "description": "Check", "acceptance": ["Check the form"]}],
             "acceptance_schedule": [CLAUSE]}
-    route = "/index.html?case=" + name
-    actions = [dict(route=route, action="fill", selector="#input-" + name, value=value),
-               dict(route=route, action="expect_text", selector="#result", value="Ready")]
-    text = block("aa2-ui-scenarios", [{"id": name, "route": route, "requirements": ["R1"],
-                                      "fixture": "Form", "fixture_actions": [1]}])
+    actions, declarations, views = [], [], []
+    for label, content in [(name, value), (name + "-other", extra)]:
+        if content is None:
+            continue
+        route = "/index.html?case=" + label
+        sequence = [dict(route=route, action="fill", selector="#input-" + label, value=content),
+                    dict(route=route, action="expect_text", selector="#result", value=expected)]
+        actions.extend(sequence)
+        views.extend(rows(route, sequence))
+        declarations.append({"id": label, "route": route, "requirements": ["R1"],
+                             "fixture": "Form", "fixture_actions": [len(actions) - 1]})
+    text = block("aa2-ui-scenarios", declarations)
     document = {"document_refs": [engine.artifacts.put(text)], "browser_actions": actions}
-    views = rows(route, actions)
     for view in views:
         view["image_artifact"] = engine.artifacts.put(PNG, "screenshot")
     identity = digest([digest(name), digest(actions)])
@@ -45,9 +51,12 @@ def rejected(engine, run, name, value, *, both=True):
     issue = PrototypeFinding(criterion_id=CID, kind="defect", owner="prototype",
         requested_capability="none", severity="major", location="index.html", evidence="Inspect the form",
         description="Field accepts a placeholder", resolution="Validate visible content",
-        observation="image:0:0" + (" image:1:0" if both else "") + " checked the form",
+        observation=refs or "image:0:0" + (" image:1:0" if both else "") + " checked the form",
         evidence_refs=["candidate", "browser"])
-    review = prototype_verdict({"prototype_review_basis": basis}, approved=False, findings=[issue]).model_dump()
+    findings = [issue]
+    if summary:
+        findings.append(issue.model_copy(update={"criterion_id": "stage:prototype", "observation": summary}))
+    review = prototype_verdict({"prototype_review_basis": basis}, approved=False, findings=findings).model_dump()
     proof = {"basis": basis, "source": source, "source_identity": {}, "review": review}
     engine.store.checkpoint(run, "authority/prototype-reviews/" + digest(review), proof)
     candidate = {"id": name, "seal": digest(name)}
@@ -60,14 +69,15 @@ def rejected(engine, run, name, value, *, both=True):
             "report": engine.artifacts.put(report, "prototype-browser")}
 
 
-def case(tmp_path, value="new input", *, both=True):
+def case(tmp_path, value="new input", *, old_extra=None, old_refs=None, **kwargs):
     store = Store(tmp_path)
     run = store.admit("Fixture", {})["id"]
     artifacts = ArtifactStore(store.root, store=store)
     engine = SimpleNamespace(store=store, artifacts=artifacts,
                              authority=SimpleNamespace(document_text=artifacts.read, identity=lambda _: {}))
-    old = rejected(engine, run, "old", "old input")
-    current = rejected(engine, run, "renamed", value, both=both)
+    old = rejected(engine, run, "old", "old input", extra=old_extra, refs=old_refs,
+                   summary="image:0:0 image:1:0" if kwargs.get("summary") else None)
+    current = rejected(engine, run, "renamed", value, **kwargs)
     pending = {"stage": "prototype", "generation": 1, "controller_owned": True,
                "repair_review": digest(current["review"])}
     failure = FailureRecord.create(kind="contract", component="controller", origin_id="gates",
@@ -89,10 +99,26 @@ def case(tmp_path, value="new input", *, both=True):
                "allowed_actions": ["prototype"], "method_targets": {TOPIC: {TARGET: "form"}}}
     coarse, = repair_history.trial_keys(result, observed, prior)
     previous = {"stage": "prototype", "generation": 0, "repair_review": digest(old["review"])}
-    method = {"comparisons": [{"target": TARGET, "strategy": "change_rule", "next_method": "join lines"}]}
+    method = {"comparisons": [{"target": TARGET, "strategy": "change_rule", "next_method": "join lines",
+                               "current_id": digest([previous["repair_review"], 0]),
+                               "current_fact": old["review"]["findings"][0]["observation"]}]}
+    if kwargs.get("summary"):
+        topic = digest(["gates", "prototype", "prototype", "stage:prototype"])
+        target = "criterion/stage:prototype"
+        stage, = observed[topic]
+        prior[topic] = deepcopy(prior[TOPIC])
+        prior[topic]["methods_tried"][0]["target"] = target
+        context["method_targets"][topic] = {target: "stage"}
+        result.comparisons.insert(0, result.comparisons[0].model_copy(update={
+            "current_id": stage["id"], "current_fact": stage["observation"], "target": target, "previous_target": target}))
+        context["comparison_hash"] = result.comparison_hash = digest({"previous": prior, "current": observed})
+        method["comparisons"].append({"target": target, "strategy": "change_rule", "next_method": "join lines",
+                                      "current_id": digest([previous["repair_review"], 1]),
+                                      "current_fact": old["review"]["findings"][1]["observation"]})
+    keys = repair_history.trial_keys(result, observed, prior)
     store.checkpoints(run, {"prototype/pending": current, "prototype_browser_report": current["report"],
-        coarse: OWNER, "repair/method/" + OWNER: method, OWNER: {
-            "method_trial": {"version": 2, "keys": [coarse], "method": digest(method)}, "phase": "completed",
+        **dict.fromkeys(keys, OWNER), "repair/method/" + OWNER: method, OWNER: {
+            "method_trial": {"version": 2, "keys": keys, "method": digest(method)}, "phase": "completed",
             "outcome": {"status": "gate_reset", "stage": "prototype"},
             "authority_failure": {"evidence": {"pending": previous}}},
         "recovery/gate-history/0": {"version": 1, "pending": {**previous, "permit": OWNER, "granted": True},
@@ -138,3 +164,69 @@ def test_changed_scenario_evidence_is_not_a_new_method(tmp_path):
     engine.store.checkpoint(rid, "prototype/pending", pending)
     with pytest.raises(StateConflict):
         prototype_trials.distinctions(engine, rid, failure, result, ctx["current"], ctx["previous"], {})
+
+
+def compare(engine, rid, failure, result, context):
+    return prototype_trials.distinctions(engine, rid, failure, result, context["current"], context["previous"], {})
+
+
+def test_reviewed_image_range_binds_both_cases_and_only_shared_stage_evidence(tmp_path):
+    engine, rid, failure, result, ctx, _ = case(tmp_path, extra="second edit",
+        refs="image:0:0 至 image:3:0", summary="image:2:0 和 image:3:0")
+    stage, clause = result.comparisons
+    separate = compare(engine, rid, failure, result, ctx)
+    repair_history.validate(result, ctx, separate=separate)
+    assert len(separate[clause.current_id]) == 2 and len(separate[stage.current_id]) == 1
+    assert not separate[stage.current_id] & separate[clause.current_id]
+    result.comparisons.reverse()
+    assert compare(engine, rid, failure, result, ctx) == separate
+
+
+@pytest.mark.parametrize("refs", ["image:0:0 和 image:3:0", "image:3:0 至 image:0:0",
+                                 "image:0:0 至 image:999999999:0", "image:0:0 至 image:3:1"])
+def test_unpaired_or_invalid_image_endpoints_do_not_expand(tmp_path, refs):
+    engine, rid, failure, result, ctx, _ = case(tmp_path, extra="second edit", refs=refs)
+    assert not compare(engine, rid, failure, result, ctx)
+
+
+def test_stage_summary_cannot_borrow_an_unrelated_clause_or_a_different_route(tmp_path):
+    engine, rid, failure, result, ctx, _ = case(tmp_path, extra="new input", summary="image:2:0 和 image:3:0")
+    stage, clause = result.comparisons
+    separate = compare(engine, rid, failure, result, ctx)
+    assert clause.current_id in separate and stage.current_id not in separate
+    with pytest.raises(RecoveryPathExhausted):
+        repair_history.validate(result, ctx, separate=separate)
+
+
+def test_preexisting_control_is_not_a_trial_of_an_unrelated_defect(tmp_path):
+    engine, rid, failure, result, ctx, coarse = case(tmp_path, old_extra="new input")
+    separate = compare(engine, rid, failure, result, ctx)
+    repair_history.validate(result, ctx, separate=separate)
+    key, = repair_history.trial_keys(result, ctx["current"], ctx["previous"], separate=separate)
+    assert key != coarse and engine.store.get(rid, coarse) == OWNER
+    engine.store.checkpoint(rid, key, "spent")
+    result.comparisons[0].next_method = "reword the new method"
+    assert compare(engine, rid, failure, result, ctx) == separate
+    assert engine.store.get(rid, key) == "spent"
+    result.comparisons[0].relationship = "shared_cause"
+    assert not compare(engine, rid, failure, result, ctx)
+
+
+@pytest.mark.parametrize("old_refs", ["image:0:0 至 image:3:0", "image:0:0 至 image:2:0",
+                                      "image:0:0", "no paired case"])
+def test_unresolved_or_already_cited_old_input_remains_blocked(tmp_path, old_refs):
+    engine, rid, failure, result, ctx, _ = case(tmp_path, old_extra="new input", old_refs=old_refs)
+    assert not compare(engine, rid, failure, result, ctx)
+
+
+def test_excerpt_cannot_hide_the_repeated_input_of_a_mixed_observation(tmp_path):
+    engine, rid, failure, result, ctx, _ = case(tmp_path, extra="old input",
+        refs="image:0:0 至 image:1:0 和 image:2:0 至 image:3:0")
+    assert not compare(engine, rid, failure, result, ctx)
+    result.comparisons[0].current_fact = "image:0:0 至 image:1:0"
+    assert not compare(engine, rid, failure, result, ctx)
+
+
+def test_changed_assertion_cannot_repurpose_an_old_control(tmp_path):
+    engine, rid, failure, result, ctx, _ = case(tmp_path, old_extra="new input", expected="Different expectation")
+    assert not compare(engine, rid, failure, result, ctx)

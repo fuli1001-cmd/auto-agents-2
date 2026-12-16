@@ -2,12 +2,23 @@
 from __future__ import annotations
 
 import re
+from typing import NamedTuple
 
 from .errors import AA2Error
 from .faults import StateConflict
 from .prototype_review import validate_review
 from .ui_comparison import document_text, observed_reference
 from .util import digest
+
+_STAGE = "criterion/stage:prototype"
+_IMAGE = re.compile(r"(?<![A-Za-z0-9_:])image:([0-9]+):([0-9]+)(?![A-Za-z0-9_:])")
+
+
+class _ReviewedCases(NamedTuple):
+    review: dict
+    basis: dict
+    actions: list
+    scenarios: list
 
 
 def _trigger(value):
@@ -38,32 +49,52 @@ def _verified_cases(engine, phase, proof):
     reference = observed_reference(document_text(engine, document), actions, report["results"], requirements, identity)
     if reference != phase["ui_reference"]:
         raise StateConflict("原型修法比较的场景、动作或截图已变化。")
-    return reference["scenarios"]
+    return _ReviewedCases(proof["review"], basis, actions, reference["scenarios"])
 
 
-def _cited_inputs(engine, phase, proof, row, cases):
-    basis = proof["basis"]
-    cid = row.target.removeprefix("criterion/")
+def _image_refs(text, catalog):
+    """Resolve explicit ranges of whole views, never infer a pair from unrelated endpoints."""
+    matches = list(_IMAGE.finditer(text))
+    ids = {match[0] for match in matches}
+    if not ids or not ids <= catalog.keys():
+        return set()
+    for first, last in zip(matches, matches[1:]):
+        if text[first.end():last.start()].strip().lower() not in {"至", "到", "–", "—", "-", "to", "through"}:
+            continue
+        start, end = int(first[1]), int(last[1])
+        if first[2] != "0" or last[2] != "0" or not start < end < len(catalog):
+            return set()
+        ids.update(f"image:{i}:0" for i in range(start + 1, end))
+    return ids if ids <= catalog.keys() else set()
+
+
+def _cited_inputs(engine, cases, comparison):
+    target, quote = comparison["target"], comparison.get("current_fact")
+    basis = cases.basis
+    cid = target.removeprefix("criterion/")
     criterion = next((c for c in basis["criteria"] if c["id"] == cid), {})
     clause = criterion.get("clause", {})
-    if (clause.get("owner") != "prototype" or clause.get("evidence") != "interaction"
-            or clause.get("due") != "prototype"):
-        return set()
-    review_id = digest(proof["review"])
-    finding = next((f for i, f in enumerate(proof["review"]["findings"])
-                    if digest([review_id, i]) == row.current_id), None)
+    stage = target == _STAGE and criterion.get("origin") == "controller_stage"
+    if not stage and (clause.get("owner") != "prototype" or clause.get("evidence") != "interaction"
+                      or clause.get("due") != "prototype"):
+        return {}
+    review_id = digest(cases.review)
+    finding = next((f for i, f in enumerate(cases.review["findings"])
+                    if digest([review_id, i]) == comparison.get("current_id")), None)
     if (not finding or finding["criterion_id"] != cid or finding["owner"] != "prototype"
             or finding["kind"] != "defect" or not {"candidate", "browser"}.issubset(finding["evidence_refs"])
-            or row.current_fact not in finding["observation"]):
-        return set()
-    cited = set(re.findall(r"(?<![\w:])image:[0-9]+:[0-9]+(?![0-9:])", row.current_fact))
-    if not cited or not cited <= basis["visual_evidence"].keys():
-        return set()
-    images = [basis["visual_evidence"][ref] for ref in cited]
-    actions = phase["document"]["browser_actions"]
-    inputs = set()
-    for case in cases:
-        if clause["requirement_id"] not in case["requirements"] or not case["fixture_actions"]:
+            or not quote or quote not in finding["observation"]):
+        return {}
+    # An excerpt must not select only the new half of a mixed observation.
+    catalog = basis["visual_evidence"]
+    refs = _image_refs(quote, catalog)
+    if not refs or refs != _image_refs(finding["observation"], catalog):
+        return {}
+    images = [catalog[key] for key in refs]
+    actions = cases.actions
+    inputs = {}
+    for case in cases.scenarios:
+        if not case["fixture_actions"] or (not stage and clause["requirement_id"] not in case["requirements"]):
             continue
         # Require the review to cite both actual views of the same interaction.
         if not all({"route": case["route"], "viewport": view["viewport"],
@@ -79,8 +110,36 @@ def _cited_inputs(engine, phase, proof, row, cases):
         index = max((i for i, a in enumerate(actions) if a["route"] == case["route"]
                      and a["action"] == "fill" and a["value"].strip()), default=-1)
         if 0 <= index < max(case["fixture_actions"]):
-            inputs.add(_trigger(actions[index]["value"]))
+            inputs[case["route"]] = _trigger(actions[index]["value"])
     return inputs
+
+
+def _other_scenario(engine, row, method, old, current, cited_inputs, reused):
+    """An old fixture can be newly implicated in a different, independently reviewed defect."""
+    if row.relationship != "distinct_cause" or row.target == _STAGE:
+        return False
+    reviewed = set()
+    for previous in method["comparisons"]:
+        if previous["target"] != row.target or previous["strategy"] != row.strategy:
+            continue
+        cited = _cited_inputs(engine, old, previous)
+        if not cited:
+            return False
+        # A partial citation cannot prove a new case, but must still protect
+        # every edit on that old route against being classified as unused.
+        catalog = old.basis["visual_evidence"]
+        reviewed.update(catalog[k]["route"] for k in _image_refs(previous["current_fact"], catalog))
+    used = {_trigger(a["value"]) for a in old.actions if a["action"] == "fill" and a["route"] in reviewed}
+    if not used or not reused.isdisjoint(used):
+        return False
+
+    # Prove that the same control case was already observed outside the old
+    # finding. Changing an assertion or moving an input to another flow is insufficient.
+    def sequence(case):
+        return (tuple(sorted(case["requirements"])), tuple((a["action"], a["value"]) for a in case["actions"]))
+
+    controls = {sequence(c) for c in old.scenarios if c["route"] not in reviewed and c["fixture_actions"]}
+    return all(sequence(c) in controls for c in current.scenarios if cited_inputs.get(c["route"]) in reused)
 
 
 def distinctions(engine, rid, failure, result, observed, prior, guards):
@@ -110,7 +169,7 @@ def _distinctions(engine, rid, failure, result, observed, prior, guards):
     current, historical, separate = None, {}, {}
     for row in result.comparisons:
         topic = topics.get(row.current_id)
-        if not topic or not row.target.startswith("criterion/clause:"):
+        if not topic or not (row.target.startswith("criterion/clause:") or row.target == _STAGE):
             continue
         coarse = trial_key(topic, result.action, row)
         owner = get(coarse)
@@ -138,7 +197,13 @@ def _distinctions(engine, rid, failure, result, observed, prior, guards):
                     or phase["report"] != get("prototype_browser_report")):
                 raise StateConflict("原型修法比较时当前审查、需求或浏览器记录已变化。")
             proof = get("authority/prototype-reviews/" + pending["repair_review"])
-            current = _verified_cases(engine, phase, proof)
+            cases = _verified_cases(engine, phase, proof)
+            current = {r.current_id: _cited_inputs(engine, cases, r.model_dump())
+                       for r in result.comparisons if r.current_id in topics}
+            # Stage summaries must share the very same double-viewed case with
+            # an interaction clause. They cannot unlock a trial independently.
+            linked = {route for r in result.comparisons if r.target.startswith("criterion/clause:")
+                      for route in current.get(r.current_id, {})}
         if owner not in historical:
             history = get("recovery/gate-history/" + str(previous["generation"])) or {}
             reset = history.get("pending", {})
@@ -150,10 +215,13 @@ def _distinctions(engine, rid, failure, result, observed, prior, guards):
                     or digest(old.get("review")) != previous["repair_review"]
                     or old.get("authority_sources") != phase["authority_sources"]):
                 return {}
-            _verified_cases(engine, old, get("authority/prototype-reviews/" + previous["repair_review"]))
-            historical[owner] = {_trigger(a["value"]) for a in old["document"]["browser_actions"] if a["action"] == "fill"}
-        inputs = _cited_inputs(engine, phase, proof, row, current)
-        if inputs and inputs.isdisjoint(historical[owner]):
+            old_cases = _verified_cases(engine, old, get("authority/prototype-reviews/" + previous["repair_review"]))
+            historical[owner] = old_cases, {_trigger(a["value"]) for a in old_cases.actions if a["action"] == "fill"}
+        old_cases, all_inputs = historical[owner]
+        cited = current[row.current_id]
+        inputs = {value for route, value in cited.items() if row.target != _STAGE or route in linked}
+        reused = inputs & all_inputs
+        if inputs and (not reused or _other_scenario(engine, row, method, old_cases, cases, cited, reused)):
             separate[row.current_id] = {"repair/trial/" + digest(["prototype-input-v1", coarse, value])
                                         for value in inputs}
     return separate
