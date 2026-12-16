@@ -141,12 +141,14 @@ def provider_interruption(error, stage, provider):
 def _native_outage(artifacts, rid, refs):
     """A terminal service error can explain a stop. It cannot renew a native launch."""
     from .errors import AA2Error
-    from .provider_failure import code
+    from .provider_failure import code, routing_timeout
 
     if not artifacts or not isinstance(refs, list) or len(refs) != 1:
         return None
     try:
         fact = artifacts.json(refs[0])
+        if fact.get("run_id") == rid and routing_timeout(fact):
+            return "Codex 工作区路由发现超时，可能是临时的外部服务中断。未能确认可安全重试，已保留原调用。"
         if (fact["authority"] != "provider_failure_observation" or fact["version"] != 1 or fact["run_id"] != rid
                 or fact["projection_complete"] is not True or fact["terminal_count"] != 1
                 or fact["terminal_failures"] != [fact["last_terminal"]] or fact["terminal_failures_truncated"]

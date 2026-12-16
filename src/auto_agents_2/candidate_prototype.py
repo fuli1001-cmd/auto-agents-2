@@ -13,7 +13,7 @@ from .candidate_workspace import (
 )
 from .design import CatalogUnavailable, DesignCatalog
 from .design_references import selected_proxy
-from .errors import AA2Error, PROTOTYPE_BROWSER_INTERRUPTED
+from .errors import AA2Error, PROTOTYPE_BROWSER_INTERRUPTED, ProviderError
 from .faults import StateConflict
 from .models import DocumentMetadata, ReviewResult
 from .prototype_contract import design_selection_feedback
@@ -355,14 +355,26 @@ class CandidatePrototype:
                 "contracts": {**pending["spec"]["contracts"], "authority": digest(pending["authority_sources"])}},
                 "parent": pending["candidate"], "request": pending["followup_context"],
                 "followup": pending["followup"] + 1, "phase": "prepared"}
-            for name in ("candidate", "document", "followup_context", "version_initialization"):
+            for name in ("candidate", "document", "followup_context", "version_initialization", "timeout_retry"):
                 pending.pop(name, None)
             self.store.checkpoints(rid, {"candidate/prototype-history/" + digest(old): old,
                 KEY: pending, "author-sequence/prototype": sequence})
         if not pending.get("document"):
-            outcome = await engine.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"],
-                pending["request"], parent=CandidateRef.model_validate(pending["parent"]) if pending.get("parent") else None,
-                initialization=pending.get("version_initialization"))
+            from .prototype_interruption import recover, require_successor
+
+            pending = await recover(self, rid, pending)
+            while True:
+                require_successor(engine, rid, pending)
+                try:
+                    outcome = await engine.authoring.generate(CandidateSpec.model_validate(pending["spec"]), pending["base"],
+                        pending["request"], parent=CandidateRef.model_validate(pending["parent"]) if pending.get("parent") else None,
+                        initialization=pending.get("version_initialization"))
+                    break
+                except ProviderError:
+                    successor = await recover(self, rid, pending)
+                    if successor is pending:
+                        raise
+                    pending = successor
             ref = outcome.candidate_ref
             seal = candidates.verify_seal(ref, ref.seal)
             document = outcome.metadata.model_copy(update={"output_protocol": "workspace-files-v1",

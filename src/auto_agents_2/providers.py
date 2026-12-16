@@ -43,11 +43,13 @@ from .prompts import PROMPT_VERSION, PromptCompiler
 from . import prototype_review_slots
 from .provider_failure import (
     COMMAND_DENIAL_DIAGNOSTIC,
+    CODEX_ROUTING_TIMEOUT,
     NativeProtocolIncompatible,
     NativeStdoutRejected,
     ProviderFailureFacts,
     denial_diagnostic,
     failure_evidence,
+    routing_timeout,
 )
 from .readview import VIEW_VERSION, create_artifact_view, create_view
 from .resources import ResourceManager
@@ -1304,6 +1306,10 @@ class ProviderRouter:
                     record = failure_facts.record(run_id=run_id, attempt=aid, stage=stage,
                         operation=operation, provider=eff["provider"], input_identity=input_identity,
                         process=process, decoder=decoder, phase=failure_phase, error=failure_errno)
+                    if routing_timeout(record):
+                        if decoder.messages or os.path.lexists(out / "result.json"):
+                            record["unresolved_activity"] = True
+                        decoder.failure_diagnostic = CODEX_ROUTING_TIMEOUT
                     ref = artifact_store.put(record, "provider_failure")
                     retained = {f"provider-failure/{aid}": ref}
                     if shared_launch is not None and isinstance(failure_error, InvalidStructuredResponse):

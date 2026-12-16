@@ -75,7 +75,13 @@ _CODEX_STDIN_NOTICES = {
     for line in (message + b"\n", message + b"\r\n")
 }
 CODEX_MODEL_REFRESH_TIMEOUT = "codex_model_refresh_timeout"
+CODEX_ROUTING_TIMEOUT = "workspace routing discovery timed out"
 _REFRESH_SUFFIX = b" ERROR codex_models_manager::manager: failed to refresh available models: request timed out\n"
+_TIMEOUT_LINES = (
+    _REFRESH_SUFFIX,
+    b" ERROR codex_models_manager::manager: failed to initialize model catalog: request timed out\n",
+    b'  WARN codex_mcp_startup: MCP server unavailable server_name="codex_apps" reason="startup timed out"\n',
+)
 _STAMP_LENGTH = len("2000-01-01T00:00:00.000000Z")
 _REFRESH_LENGTH = _STAMP_LENGTH + len(_REFRESH_SUFFIX)
 _MAX_RECEIVE_TIME = datetime.max.replace(tzinfo=timezone.utc).timestamp()
@@ -300,6 +306,71 @@ def verified_refresh_lines(fact):
             and native_signals(payload.decode("ascii")) == fact.get("stderr_signals"))
 
 
+def routing_timeout(fact):
+    """An exact failed Codex turn explains the outage, independently of retry eligibility."""
+    terminal = {"event": "turn.failed", "error": native_error({"message": CODEX_ROUTING_TIMEOUT})}
+    return (fact.get("authority") == "provider_failure_observation" and fact.get("version") == 1
+            and fact.get("kind") == "codex" and fact.get("phase") == "terminal_validation"
+            and fact.get("category") == "terminal_failure" and fact.get("projection_complete") is True
+            and fact.get("terminal_count") == fact.get("terminal_failure_count") == 1
+            and fact.get("terminal_failures_truncated") is False and fact.get("last_terminal") == terminal
+            and fact.get("terminal_failures") == [terminal])
+
+
+def verified_routing_timeout(fact):
+    """Reject mixed failures. Reconstruct all stderr bytes including line endings."""
+    if (not routing_timeout(fact) or fact.get("returncode") != 1 or fact.get("os_errno") is not None
+            or fact.get("result_seen") is not True or fact.get("decoder_finished") is not False
+            or fact.get("decoder_error_present") is not True or fact.get("tool_errors") != []
+            or fact.get("tool_error_count") != 0 or fact.get("tool_errors_truncated") is not False
+            or fact.get("errors_truncated") is not False or fact.get("stdout_counts")
+            or fact.get("result_agreement") or fact.get("unresolved_activity")):
+        return False
+    errors = fact.get("errors")
+    if not isinstance(errors, list) or not 1 <= len(errors) == fact.get("error_count") <= LIMIT:
+        return False
+    last = {"source": "error", **native_error(CODEX_ROUTING_TIMEOUT)}
+    retries = [{"source": "error", **native_error(f"Reconnecting... {n}/5 ({CODEX_ROUTING_TIMEOUT})")}
+               for n in range(1, 6)]
+    # Codex may omit the first notice, or restart the counter after reconnecting.
+    sequence = retries * (LIMIT // len(retries) + 1)
+    if errors[-1] != last or (len(errors) > 1 and errors[:-1] != sequence[1 - len(errors):]):
+        return False
+    sources = ["controller.terminal_validation", "error", "turn.failed"]
+    streams = fact.get("streams")
+    if not streams:
+        return streams == {} and fact.get("error_sources") == sources and not any(k.startswith("stderr_") for k in fact)
+    if (not isinstance(streams, dict) or set(streams) != {"stderr"}
+            or fact.get("error_sources") != sorted([*sources, "stderr"])
+            or fact.get("stderr_lines_truncated") is not False or fact.get("stderr_sample_truncated") is not False):
+        return False
+    lines = fact.get("stderr_lines")
+    if not isinstance(lines, list) or not 1 <= len(lines) <= LIMIT:
+        return False
+    content = b""
+    for row in lines:
+        stamp = row.get("timestamp") if isinstance(row, dict) else None
+        if not isinstance(stamp, str) or not stamp.isascii() or len(stamp) != _STAMP_LENGTH:
+            return False
+        try:
+            datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S.%fZ")
+        except ValueError:
+            return False
+        for suffix in _TIMEOUT_LINES:
+            line = stamp.encode("ascii") + suffix
+            if digest(line) == row.get("sha256"):
+                content += line
+                break
+        else:
+            return False
+    stream = streams["stderr"]
+    return (isinstance(stream, dict) and type(stream.get("chunks")) is int and 0 < stream["chunks"] <= len(content)
+            and stream.get("bytes") == len(content)
+            and stderr_classification("codex", stream, timestamp=lines[0]["timestamp"]) == fact.get("stderr_classification")
+            and stream.get("sha256") == digest(content) and native_signals(content.decode()) == fact.get("stderr_signals")
+            and _diagnostic_lines("codex", content, False)["stderr_lines"] == lines)
+
+
 class NativeProtocolIncompatible(ProviderError):
     """An observed capability refusal, never transport retry or failover authority."""
 
@@ -324,6 +395,7 @@ class ProviderFailureFacts:
         self._protocol_session_drift = False
         self._protocol_activity_after_terminal = False
         self._interrupted_tool_failure = False
+        self._unclassified_error = False
         self.failures = []
         self.failure_count = 0
         self.errors = []
@@ -394,6 +466,8 @@ class ProviderFailureFacts:
         self.sources.add(source)
 
     def _error(self, source, value, *, exact_envelope=True):
+        if not exact_envelope:
+            self._unclassified_error = True
         self.sources.add(source)
         self.error_count += 1
         if len(self.errors) < LIMIT:
@@ -466,6 +540,8 @@ class ProviderFailureFacts:
                 self.result_seen = True
                 terminal = {"event": typ}
                 if typ == "turn.failed":
+                    if set(event) != {"type", "error"}:
+                        self._unclassified_error = True
                     self.sources.add("turn.failed")
                     terminal["error"] = native_error(event.get("error"))
                 self._terminal(terminal, typ == "turn.failed")
@@ -532,6 +608,9 @@ class ProviderFailureFacts:
         streams = {source: {"bytes": state["bytes"], "chunks": state["chunks"], "sha256": state["digest"].hexdigest()}
                    for source, state in self.streams.items()}
         diagnostic = {}
+        if self.kind == "codex" and self.failure_count and (
+                self._interrupted_tool_failure or self._protocol_session_drift or self._unclassified_error):
+            diagnostic["unresolved_activity"] = True
         if self._stdout_counts:
             diagnostic.update(self.stdout_summary(), stdout_lines=self._stdout_lines)
             diagnostic["stdout_lines_truncated"] = diagnostic["unverified_lines"] > len(self._stdout_lines)

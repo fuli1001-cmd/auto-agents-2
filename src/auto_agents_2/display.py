@@ -60,6 +60,7 @@ def agent_label(data):
 
 
 FAILURE_REASONS = {
+    "workspace routing discovery timed out": "Codex 工作区路由发现超时，未取得模型回复",
     "provider response incomplete (max_output_tokens)": "模型回复过长，未能完整返回",
     "provider 限流或容量不足": "模型服务当前繁忙",
     "provider 连接异常": "与模型服务的连接出现问题",
