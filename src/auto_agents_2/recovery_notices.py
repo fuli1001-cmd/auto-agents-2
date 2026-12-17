@@ -185,6 +185,12 @@ def prerequisite_reason(error, *, artifacts=None, rid=None):
         return "模型调用未完成，无法确认可安全重试。请检查服务状态、认证和原调用记录。"
     if error.reason_code == InvalidStructuredResponse.code:
         return "模型回复未通过核对。请检查已保存的回复和校验记录。"
+    if error.reason_code == "research_acquisition_blocked":
+        blocked = [k for k, row in (evidence.get("gap_review") or {}).get("items", {}).items()
+                   if row.get("disposition") == "required_now" and re.fullmatch(r"g[0-9]+", k)]
+        if blocked:
+            return "调研仍缺少当前阶段必需的依据（" + "、".join(blocked[:10]) + "）。已保留报告和逐项补正记录。"
+        return "调研仍缺少必要依据，已保留原报告、来源采集记录和待核实事项。"
     if evidence.get("authority") == "external_command_observation":
         return "环境准备操作未完成。请核对命令的退出记录、依赖和权限，未授权重试。"
     if error.reason_code == "REVIEW_MATERIAL_CHANGED":

@@ -7,6 +7,7 @@ from urllib.parse import urldefrag, urlsplit
 
 from pydantic import Field
 
+from .acceptance_clauses import AcceptanceClause
 from .errors import (
     DocumentAcquisitionTimeout,
     DocumentAcquisitionUnavailable,
@@ -65,6 +66,24 @@ class ResearchRecoveryMetadata(DocumentMetadata):
     acquisition_resolution: AcquisitionResolution
 
 
+class ResearchFollowup(Record):
+    information: str
+    disposition: Literal["later_verification", "documented_unknown"]
+    evidence_rows: list[AcceptanceClause] = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
+class ClassifiedRecoveryMetadata(ResearchRecoveryMetadata):
+    """Controller materialization only. Never offered as an author schema."""
+    research_followup: list[ResearchFollowup] = Field(min_length=1)
+
+
+def resolution_status(claims, missing, expected):
+    """Unclassified gaps block even when all original claims have a disposition."""
+    return ("blocked" if missing or len(claims) != expected
+            or any(row["disposition"] == "blocked" for row in claims) else "ready")
+
+
 def failure_observation(error):
     """Positive, finite classifications only. A cause-less ConnectError may be TLS."""
     from .research_documents import RetainedDocumentFailure
@@ -121,6 +140,13 @@ def extend_basis(body, context):
                 "goal and explicit source constraint. Do not defer this assessment, infer success from acquisition, "
                 "or accept blocked/missing facts. Use an evidence_gap/defect finding for an unresolved disposition, "
                 "quoting the original claim. failed_research is historical evidence, not a source_dispute target."})
+    for i, gap in enumerate(context.get("research", {}).get("research_followup", []), 1):
+        body["criteria"].append({"id": f"stage:research-gap:{i}", "kind": "research_evidence",
+            "owner": "provider_research", "source": "candidate", "statement": gap["information"],
+            "instruction": "Independently check this proposed classification and its exact scheduled evidence "
+                "in research.research_followup. Reject missing required research, unsupported source substitutions, "
+                "unsafe route or cost assumptions and unsupported deferral. Require an explicit unknown in the "
+                "report for undocumented limits. A later check is mandatory and has not yet passed."})
     replacement = recovery.get("source_replacement")
     if replacement:
         requirements = replacement["original_requirements"]["requirements"]
@@ -737,6 +763,10 @@ class ResearchAcquisitionRecovery:
         raw = document.model_dump() if hasattr(document, "model_dump") else document
         try:
             schema = ResearchRecoveryMetadata if raw.get("output_protocol") == "workspace-files-v1" else ResearchRecoveryDocument
+            if schema is ResearchRecoveryMetadata and "research_followup" in raw:
+                from .research_gaps import verify
+                verify(self.engine, rid, raw, record)
+                schema = ClassifiedRecoveryMetadata
             resolution = schema.model_validate(raw).acquisition_resolution
         except ValueError as exc:
             raise InvalidStructuredResponse("Research recovery requires its original-claim disposition map") from exc
@@ -750,9 +780,10 @@ class ResearchAcquisitionRecovery:
                     or any(index < 0 or index >= len(raw["sources"]) for index in row.source_indexes)
                     or (row.disposition == "supported") != bool(row.source_indexes)):
                 raise InvalidStructuredResponse("Research claim disposition invents requirements or evidence indexes")
-        blocked = any(row.disposition == "blocked" for row in rows.values())
-        if blocked != (resolution.status == "blocked") or blocked and not resolution.missing_information:
-            raise InvalidStructuredResponse("Unresolved research claims require a blocked result with missing information")
+        expected = resolution_status(resolution.model_dump()["claims"], resolution.missing_information, len(wanted))
+        if (resolution.status != expected or any(not item.strip() for item in resolution.missing_information)
+                or expected == "blocked" and not resolution.missing_information):
+            raise InvalidStructuredResponse("Research recovery status must reflect all claims and missing information")
 
     def validate_retrieved(self, rid, document, retrieved):
         if not self.active(rid):
@@ -804,12 +835,14 @@ class ResearchAcquisitionRecovery:
         from .engine import Replan
         raise Replan("provider_research", reason, diagnostic="research_source")
 
-    def block(self, rid, reason, document):
+    def block(self, rid, reason, document, *, gap_review=None):
         record = self.active(rid)
         resolution = document.get("acquisition_resolution", {})
         details = {"episode_id": record["id"], "claims": record["claims"], "attempts": record["attempts"],
                    "rejected_reviews": record.get("rejected_reviews", []),
                    "proposal": document, "missing_information": resolution.get("missing_information", [])}
+        if gap_review:
+            details["gap_review"] = gap_review
         self.store.checkpoint(rid, PREFIX + record["id"] + "/blocked/" + digest(details), details)
         summary = "; ".join(row["source"]["claim"] for row in record["claims"])
         tried = "; ".join(f"{urlsplit(row['url']).hostname or 'unknown source'} [{digest(row['url'])[:12]}]: {row['status']}" +

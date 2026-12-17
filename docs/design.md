@@ -1280,6 +1280,24 @@ also keeps its existing no-progress stop. Missing necessary information creates 
 explicit blocked prerequisite listing the actual attempts and gap. Human prototype
 approval and all downstream gates remain unchanged.
 
+The controller derives a blocked acquisition status for any missing disposition,
+blocked claim or outstanding information. The consumer also requires exact claim
+coverage and a nonempty description of any blocker. When all original claims
+are accounted for without a blocked claim, outstanding information remains
+unresolved until classified. Managed recovery can perform read-only metadata
+completion on that sealed report after verifying the original writer, input,
+cleanup and episode. This includes a retained pre-upgrade proposal with the
+same evidence. Only unanswered positions are presented again. Explicit blockers
+stop the operation. Two rounds without progress also stop it.
+
+A permitted documented unknown must reference the original research obligation.
+Later verification must reference later scheduled evidence. The controller keeps
+the original proposal, exact gap text, decisions and receipt, preserving the
+sealed file, source list and claim dispositions. Only a complete nonblocking
+classification may proceed to normal collection. Each follow-up has a mandatory
+independent review criterion. Approval still requires the original claim checks,
+source evidence and every applicable due clause. An unknown remains unverified.
+
 ### Provider-research document destinations
 
 Only the provider_research controller explicitly enables the document destination

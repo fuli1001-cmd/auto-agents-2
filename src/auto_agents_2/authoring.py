@@ -75,6 +75,14 @@ def author_context(spec, context):
     """Exact controller workspace contract supplied with a writer request."""
     from . import intake_contract, intake_edits, intake_matrix, intake_scope
     from .intake_evidence import CROSSCHECK
+    if spec.purpose == "research_recovery" and spec.contracts.get("research_gaps") == "research-gaps-v1":
+        context = {**context, "research_gap_instructions": (
+            "Give one disposition per original claim. For a necessary unsupported fact select blocked and "
+            "list what is needed now in missing_information. Any entry there blocks collection until resolved. "
+            "Explicitly record in the report any permitted unknowns, untested account permissions and checks "
+            "due later, with their relevant requirements and evidence. Put them in missing_information only "
+            "if they prevent a required research decision now. Never suppress an unresolved concern. "
+            "Distinguish documentation from actual runtime evidence. The controller computes overall status.")}
     if spec.stage == "clarify" and spec.contracts.get("intake_evidence") == intake_contract.VERSION:
         context = {**context, "schedule_instructions": intake_contract.AUTHOR}
         if intake_edits.KEY in spec.contracts:

@@ -654,6 +654,13 @@ class ResponseFields:
                            name="unresolved_findings", identity=lambda slot, row: {**row, "slot": slot})
         repair = (ctx.get("workspace_authoring") or {}).get("repair_basis")
         research = ctx.get("controller_research_acquisition") or {}
+        correction = ctx.get("workspace_metadata_correction") or {}
+        if correction.get("research_gaps") and "GapChoice" in self.defs:
+            item = deepcopy(self.defs["GapChoice"])
+            remove(item, "slot")
+            self.selections(item, "schedule_rows", {key: key for key in correction["schedule"]}, multiple=True)
+            self.positions(self.schema, "decisions", item, correction["research_gaps"],
+                           prefix="m", name="research_gaps", identity=lambda slot, row: {**row, "slot": slot})
         for node in [self.schema, *self.defs.values()]:
             props = node.get("properties", {})
             if "trigger" in props and "basis_hash" in props:
@@ -674,15 +681,16 @@ class ResponseFields:
                                identity=lambda cid, checked: cid if checked else None)
                 self.then(node, lambda row: {**row, "reviewed_requirements": [i for i in row["reviewed_requirements"] if i is not None]})
             if "episode_id" in props and "claims" in props and research:
+                from .research_acquisition import resolution_status
+
                 self.fixed(node, episode_id=research["episode_id"])
                 item = deepcopy(self.defs["ClaimDisposition"])
                 remove(item, "claim_id")
                 self.positions(node, "claims", item, [r["id"] for r in research["claims"]], prefix="q", name="claims",
                                identity=lambda cid, row: {**row, "claim_id": cid})
                 remove(node, "status")
-                self.then(node, lambda row: {**row, "status": "blocked" if row["missing_information"]
-                    or len(row["claims"]) != len(research["claims"])
-                    or any(r["disposition"] == "blocked" for r in row["claims"]) else "ready"})
+                self.then(node, lambda row: {**row, "status": resolution_status(
+                    row["claims"], row["missing_information"], len(research["claims"]))})
             if "comparisons" in props and ctx.get("comparison_hash"):
                 identifiers = [r["id"] for topic in sorted(ctx["previous"]) for r in ctx["current"][topic]]
                 ref = props["comparisons"]["items"]["$ref"].split("/")[-1]

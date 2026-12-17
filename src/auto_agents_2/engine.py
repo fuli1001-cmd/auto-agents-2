@@ -4257,7 +4257,7 @@ class WorkflowEngine:
         from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
         from .clause_migration import schedule
         from .models import DocumentMetadata
-        from .research_acquisition import ResearchRecoveryMetadata
+        from .research_acquisition import ClassifiedRecoveryMetadata, ResearchRecoveryMetadata
         candidates, key = self.authoring.candidates, "candidate/provider_research"
         recovery = ResearchAcquisitionRecovery(self)
         pending = self.store.get(rid, key, {})
@@ -4281,6 +4281,8 @@ class WorkflowEngine:
             sequence = self.store.get(rid, "author-sequence/provider_research", 0) + 1
             ordinary = not recovery.active(rid)
             contracts = {"authority": digest(sources), "citation_policy": research_dates.VERSION}
+            if not ordinary:
+                contracts["research_gaps"] = "research-gaps-v1"
             if ordinary:
                 generation = self.store.run(rid)["data"].get("replans", 0)
                 context = {**context, **research_report.context_for_repair(
@@ -4307,7 +4309,10 @@ class WorkflowEngine:
             raise StateConflict("Research authority, specification or submitted answers changed; preserve its report")
         schema = DocumentMetadata
         if pending["spec"]["purpose"] == "research_recovery":
-            schema = ResearchRecoveryMetadata
+            if bool(pending.get("gap_review")) != ("research_followup" in pending.get("document", {})):
+                raise StateConflict("调研补正记录与报告不匹配，已保留封存候选。", phase="provider_research")
+            schema = (ClassifiedRecoveryMetadata if "research_followup" in pending.get("document", {})
+                      else ResearchRecoveryMetadata)
         elif research_operations.checked_scope(pending):
             schema = research_operations.ResearchOperationsMetadata
         if not pending.get("document"):
@@ -4385,7 +4390,12 @@ class WorkflowEngine:
                         row["url"] for row in old["draft"]["document"]["sources"]):
                     raise Replan("provider_research", "引用修订改变了研究资料范围，需要重新核对完整报告。")
             if getattr(document, "acquisition_resolution", None) and document.acquisition_resolution.status == "blocked":
-                recovery.block(rid, "Research could not find a useful permitted continuation.", document.model_dump())
+                from .research_gaps import classify
+                corrected = await classify(self, rid, recovery, pending, ref, document)
+                if corrected is None:
+                    recovery.block(rid, "Research could not find a useful permitted continuation.", document.model_dump())
+                pending, document = corrected
+                recovery.validate(rid, document)
             if "retrieved" not in pending:
                 if self.authority.identity(rid) != pending["authority_sources"]:
                     raise StateConflict("Research authority changed before acquisition")
