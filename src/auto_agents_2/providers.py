@@ -11,6 +11,7 @@ from typing import Protocol
 from jsonschema import ValidationError, validate
 from pydantic import BaseModel
 
+from . import prototype_review_slots
 from .artifacts import ArtifactStore
 from .capabilities import ReadChallengeResult, challenge_files, confirm_read
 from .config import ConfigStore
@@ -34,22 +35,26 @@ from .evidence import invocation_identity
 from .faults import StateConflict
 from .materials import bundle, prepare_prompt, render_attachments
 from .models import Usage, strict_schema
+from .ordinary_provider_ticket import OrdinaryTicket
 from .output_limit_recovery import CALL, CORRECTION, Incident, current_call
 from .progress import capture_output
 from .prompt_rules import is_review
-from .provider_admission import SharedProviderUnqualified, require_supported_ordinary_selection, select_provider
-from .ordinary_provider_ticket import OrdinaryTicket
 from .prompts import PROMPT_VERSION, PromptCompiler
-from . import prototype_review_slots
+from .provider_admission import (
+    SharedProviderUnqualified,
+    require_supported_ordinary_selection,
+    select_provider,
+)
 from .provider_failure import (
-    COMMAND_DENIAL_DIAGNOSTIC,
     CODEX_ROUTING_TIMEOUT,
+    COMMAND_DENIAL_DIAGNOSTIC,
     NativeProtocolIncompatible,
     NativeStdoutRejected,
     ProviderFailureFacts,
     denial_diagnostic,
     failure_evidence,
     routing_timeout,
+    verified_websocket_reconnect,
 )
 from .readview import VIEW_VERSION, create_artifact_view, create_view
 from .resources import ResourceManager
@@ -985,6 +990,11 @@ class ProviderRouter:
             published = 0.0
             session = previous
 
+            def failure_record():
+                return failure_facts.record(run_id=run_id, attempt=aid, stage=stage,
+                    operation=operation, provider=eff["provider"], input_identity=input_identity,
+                    process=process, decoder=decoder, phase=failure_phase, error=failure_errno)
+
             def observe(stream, detail="", force=False):
                 nonlocal last_output, published
                 last_output = time.time()
@@ -1135,7 +1145,8 @@ class ProviderRouter:
                 if shared.role == "read_only" and any(semantic_context.get(name) for name in (
                         "authority_completion", "allocation_completion", "workspace_metadata_correction",
                         "prototype_review_completion", "research_review_completion", "plan_review_completion")):
-                    if (failure_facts.tool_error_count or failure_facts.error_count or not failure_facts.projection_complete
+                    if (failure_facts.tool_error_count or not failure_facts.projection_complete
+                            or failure_facts.error_count and not verified_websocket_reconnect(failure_record())
                             or "result.denied_actions" in failure_facts.sources):
                         raise ProviderError("补审调用包含工具拒绝或未核实的错误，已保留原操作。")
                 if (access or read_access) and ("result.denied_actions" in failure_facts.sources or not failure_facts.projection_complete):
@@ -1308,9 +1319,7 @@ class ProviderRouter:
 
                 def save_failure():
                     nonlocal failure_ref
-                    record = failure_facts.record(run_id=run_id, attempt=aid, stage=stage,
-                        operation=operation, provider=eff["provider"], input_identity=input_identity,
-                        process=process, decoder=decoder, phase=failure_phase, error=failure_errno)
+                    record = failure_record()
                     if routing_timeout(record):
                         if decoder.messages or os.path.lexists(out / "result.json"):
                             record["unresolved_activity"] = True

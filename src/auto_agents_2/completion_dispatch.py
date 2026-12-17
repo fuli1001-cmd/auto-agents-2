@@ -1,4 +1,5 @@
 """A read-only child of one proven, cleanly rejected ordinary provider request."""
+import json
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from .provider_failure import (
     verified_refresh_lines,
     verified_refresh_timeout,
     verified_routing_errors,
+    verified_websocket_reconnect,
 )
 from .util import digest
 from .workspace import tree_hash
@@ -73,7 +75,8 @@ def _legacy_review_diagnostic(db, fact, failure):
     return len(events) == stream["chunks"] and all(row[0] == "provider 诊断输出" for row in events)
 
 
-def rejected_parent(store, artifacts, db, get, *, run, stage, operation, provider, selection, attempt, identity, role):
+def rejected_parent(store, artifacts, db, get, *, run, stage, operation, provider, selection, attempt, identity, role,
+                    phases=_PHASES):
     """Verify ownership and completion only. This receipt cannot authorize a child call."""
     claim_key = "infra/" + operation + "/" + provider
     claim = get(claim_key) or {}
@@ -85,7 +88,7 @@ def rejected_parent(store, artifacts, db, get, *, run, stage, operation, provide
                 "provider": provider, "logical_attempt": attempt}.items())):
         raise StateConflict("补审无法核对原调用的身份或结果。")
     rows = _managed_rejection(store, artifacts, db, get, claim, selection, identity,
-                              reject_refusal=True, phases=_PHASES)
+                              reject_refusal=True, phases=phases)
     fact = artifacts.json(rows["provider-failure/" + claim["attempt"]])
     invalid_materials = db.execute(
         "SELECT 1 FROM events WHERE run_id=? AND kind='review.materials_invalid' "
@@ -149,6 +152,83 @@ class Round:
     @property
     def attempt(self):
         return self.logical_attempt or digest([self.operation, self.access.input_seal, self.key])
+
+
+def _require_reconnect_receipt(current, db, get, rows, fact):
+    """Bind the discarded reply to its original ticket. Never reopen that attempt."""
+    from .design_rejection import _claims
+    from .ordinary_provider_ticket import OrdinaryTicket
+
+    store, run, child = current.engine.store, current.run, current.operation
+    provider, attempt = fact["provider"], fact["attempt"]
+    slot = "infra/" + child + "/" + provider
+    claim = rows[slot]
+    cleanup = rows["provider-cleanup/" + attempt]
+    failure = rows["provider-failure/" + attempt]
+    if (not verified_websocket_reconnect(fact) or current.access.mode != "read_only" or current.access.lease
+            or _claims(store, db, run, child) != {slot: claim}):
+        raise StateConflict("补审的重连记录无法核实。")
+
+    # Reconstruct only the public ownership digest, with the three pre-dispatch slots vacant.
+    guards = {**current.guards, **current.state["observations"], current.key: digest(current.state)}
+    for name in ("skills/policy", "control/cancel", "workspace-candidate/" + current.access.candidate.id):
+        guards[name] = digest(get(name))
+    guards.update(dict.fromkeys((slot, "invocation/" + child, "provider-result/" + child), digest(None)))
+    wire = strict_schema(current.schema)
+    ticket = OrdinaryTicket(1, store.root, run, current.stage, child, "read_only", current.access.purpose,
+        current.work, provider, "codex", current.state["selection"], current.attempt,
+        digest(current.access.model_dump()), digest(current.access.input_seal), digest(wire),
+        digest([current.context, wire]), current.key, tuple(sorted(guards.items())), tuple(sorted(current.authority.items())))
+    if claim.get("owner") != digest(ticket.public_record()):
+        raise StateConflict("补审的原始派发依据已变化。")
+
+    lifecycle = []
+    errors, replied = 0, False
+    for kind, data in db.execute(
+        "SELECT kind,data FROM events WHERE run_id=? AND kind LIKE 'agent.%' AND "
+        "(json_extract(data,'$.attempt')=? OR json_extract(data,'$.operation')=?) ORDER BY seq",
+        (run, attempt, child)):
+        row = json.loads(data)
+        if row.get("attempt") != attempt:
+            raise StateConflict("同一补审轮次存在其他调用。")
+        if kind != "agent.output":
+            lifecycle.append((kind, row))
+        # Legacy observations lack the post-reconnect message flag. These stdout
+        # events are emitted for every error and completed message, without sampling.
+        elif row.get("stream") == "stdout" and row.get("detail") == "provider 报错":
+            errors += 1
+            replied = False
+        elif row.get("stream") == "stdout" and row.get("detail") == "响应内容已返回":
+            replied = True
+    if (not replied or errors != fact["error_count"]
+            or [kind for kind, _ in lifecycle] != ["agent.started", "agent.spawned", "agent.failure", "agent.finished"]):
+        raise StateConflict("补审缺少唯一的派发与结束记录。")
+    start, spawned, failed, end = (row for _, row in lifecycle)
+    terminal = fact["phase"] == "terminal_validation"
+    if (any(start.get(k) != cleanup[k] for k in ("operation", "stage", "provider", "config_hash"))
+            or spawned.get("pid") != cleanup["supervisor_pid"]
+            or failed != {"attempt": attempt, "stage": current.stage, "operation": child, "artifact": failure}
+            or end.get("outcome") != "error" or end.get("complete") is not True
+            or end.get("failure_observation") != failure or end.get("failure_observation_status") != "saved"
+            or end.get("diagnostic") != ("provider 正在重试或重连" if terminal else "invalid_structured_response")):
+        raise StateConflict("补审终态与清理回执不一致。")
+
+
+def rejected_round(current, db, get, provider, source_hash):
+    engine, access = current.engine, current.access
+    selection = current.state["selection"]
+    identity = invocation_identity(current.stage, current.context, current.schema, current.work, engine.config.load(),
+        source_hash, digest(["ordinary-shared-transport-v1", provider, selection]))
+    prototype = (current.stage == "review" and access.purpose == "prototype_review"
+                 and "prototype_review_completion" in current.context)
+    rows, fact = rejected_parent(engine.store, engine.artifacts, db, get, run=current.run, stage=current.stage,
+        operation=current.operation, provider=provider, selection=selection, attempt=current.attempt, identity=identity,
+        role="read_only", phases=(*_PHASES, "terminal_validation") if prototype else _PHASES)
+    if fact["phase"] == "terminal_validation" or fact.get("error_count"):
+        _require_reconnect_receipt(current, db, get, rows, fact)
+    else:
+        require_dispatch(db, fact, rows, "read_only", None)
+    return rows
 
 
 def registered(router, run, operation):
@@ -238,12 +318,7 @@ async def _run_round(current):
         def get(name):
             return store.checkpoint_get_db(db, run, name)
         if result is None:
-            selection = current.state["selection"]
-            identity = invocation_identity(stage, current.context, current.schema, current.work, engine.config.load(),
-                tree_hash(current.work), digest(["ordinary-shared-transport-v1", provider, selection]))
-            rows = rejected(store, engine.artifacts, db, get, run=run, stage=stage, operation=child,
-                            provider=provider, selection=selection, attempt=current.attempt, identity=identity,
-                            role="read_only")
+            rows = rejected_round(current, db, get, provider, tree_hash(current.work))
         else:
             saved = get(invocation) or {}
             receipt = saved.get("provider_receipt") or {}

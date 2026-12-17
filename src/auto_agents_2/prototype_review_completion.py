@@ -5,7 +5,6 @@ from dataclasses import replace
 from . import completion_dispatch
 from . import ordinary_coverage_recovery as ordinary
 from . import review_completion as completion
-from .evidence import invocation_identity
 from .faults import StateConflict
 from .models import Record
 from .prototype_review import (
@@ -240,6 +239,12 @@ def _request(source, state):
 
 def _child(key, state):
     return key + "/round/" + str(state["round"])
+
+
+def _round(source, key, state, guards, authority):
+    child = _child(key, state)
+    return completion_dispatch.Round(source.engine, source.run, "review", child, source.access, _request(source, state),
+        PrototypePart, key, state, guards, authority, logical_attempt=digest([child, source.access.input_seal]))
 
 
 def rejected_responses(engine, request, validations):
@@ -611,16 +616,11 @@ def complete_scheduled(source, key, current, binding, validations, parent_guards
             return engine.store.checkpoint_get_db(db, rid, name)
 
         while replay["round"] < current["round"] and not replay.get("result") and not replay.get("stopped"):
-            child = _child(key, replay)
-            wire = _request(source, replay)
-            retained = _retained_round(source, child, wire, binding["selection"], work_hash, db, get)
+            previous = _round(source, key, replay, parent_guards, engine.authority.identity(rid))
+            wire = previous.context
+            retained = _retained_round(source, previous.operation, wire, binding["selection"], work_hash, db, get)
             if retained is None:
-                # Only already consumed, verified schema failures can occur within the history.
-                seen = completion_dispatch.rejected(engine.store, engine.artifacts, db, get, run=rid,
-                    stage="review", operation=child, provider=provider, selection=binding["selection"],
-                    attempt=digest([child, source.access.input_seal]), identity=invocation_identity(
-                        "review", wire, PrototypePart, source.work, engine.config.load(), work_hash,
-                        digest(["ordinary-shared-transport-v1", provider, binding["selection"]])), role="read_only")
+                seen = completion_dispatch.rejected_round(previous, db, get, provider, work_hash)
                 part = None
                 seen = {name: digest(v) for name, v in seen.items()}
             else:
@@ -711,14 +711,11 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
         return result
 
     async def step(current):
-        context = _request(source, current)
-        child = _child(key, current)
-        round_ = completion_dispatch.Round(engine, rid, "review", child, access, context, PrototypePart,
-            key, current, parent_guards, authority, logical_attempt=digest([child, access.input_seal]))
+        round_ = _round(source, key, current, parent_guards, authority)
         part, seen = await completion_dispatch.run_round(round_)
         if part is not None:
             part = normalize_observations(part, request)
-        updated = evaluate(request, current, context, part, seen)
+        updated = evaluate(request, current, round_.context, part, seen)
         if updated.get("result"):
             updated["result"] = engine.artifacts.put(updated["result"], "completed_prototype_review")
         return updated

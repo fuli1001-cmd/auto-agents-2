@@ -248,6 +248,12 @@ _ROUTING = {
     index: native_error(f"Reconnecting... {index}/5 (workspace routing discovery failed)")
     for index in range(1, 6)
 }
+_WEBSOCKET_RECONNECTS = tuple(
+    {"source": "error", **native_error(
+        f"Reconnecting... {index}/5 (stream disconnected before completion: "
+        "websocket closed by server before response.completed)")}
+    for index in range(1, 6)
+)
 
 
 def routing_retry(row):
@@ -304,6 +310,45 @@ def verified_refresh_lines(fact):
     return (len(payload) == stream.get("bytes") and digest(bytes(payload)) == stream.get("sha256")
             and _diagnostic_lines("codex", bytes(payload), False)["stderr_lines"] == lines
             and native_signals(payload.decode("ascii")) == fact.get("stderr_signals"))
+
+
+def verified_websocket_reconnect(fact):
+    """Recognize only recovered Codex disconnects, never a verdict or a retry grant."""
+    errors = fact.get("errors")
+    if (fact.get("version") != 1 or fact.get("authority") != "provider_failure_observation"
+            or fact.get("kind") != "codex" or fact.get("category") != "controller_rejected"
+            or fact.get("phase") not in ("terminal_validation", "structured_response", "response_schema_validation")
+            or fact.get("returncode") != 0 or fact.get("os_errno") is not None
+            or fact.get("projection_complete") is not True or fact.get("result_seen") is not True
+            or fact.get("decoder_finished") is not True or fact.get("decoder_error_present") is not False
+            or fact.get("terminal_count") != 1 or fact.get("last_terminal") != {"event": "turn.completed"}
+            or fact.get("terminal_failure_count") != 0 or fact.get("terminal_failures") != []
+            or fact.get("terminal_failures_truncated") is not False or fact.get("unresolved_activity")
+            or fact.get("tool_error_count") != 0 or fact.get("tool_errors") != []
+            or fact.get("tool_errors_truncated") is not False or fact.get("result_agreement")
+            or fact.get("unverified_lines") or fact.get("stdout_lines_truncated")
+            or type(fact.get("error_count")) is not int or not isinstance(errors, list)
+            or not 0 < len(errors) == fact["error_count"] <= LIMIT or fact.get("errors_truncated") is not False
+            or any(row not in _WEBSOCKET_RECONNECTS for row in errors)):
+        return False
+    sources = ["controller." + fact["phase"], "error"]
+    streams = fact.get("streams")
+    if streams == {}:
+        return fact.get("error_sources") == sources and not any(k.startswith("stderr_") for k in fact)
+    if (not isinstance(streams, dict) or set(streams) != {"stderr"} or not isinstance(streams["stderr"], dict)
+            or fact.get("error_sources") != [*sources, "stderr"] or fact.get("stderr_sample_truncated") is not False
+            or fact.get("stderr_lines_truncated") is not False):
+        return False
+    stream = streams["stderr"]
+    if (type(stream.get("chunks")) is not int or type(stream.get("bytes")) is not int
+            or not 0 < stream["chunks"] <= stream["bytes"]):
+        return False
+    if verified_refresh_lines(fact):
+        return True
+    if verified_refresh_timeout(fact):
+        payload = fact["stderr_timestamp"].encode("ascii") + _REFRESH_SUFFIX
+        return fact.get("stderr_lines") == _diagnostic_lines("codex", payload, False)["stderr_lines"]
+    return stderr_classification("codex", stream) == fact.get("stderr_classification") == "codex_stdin_notice"
 
 
 def routing_timeout(fact):
@@ -431,6 +476,7 @@ class ProviderFailureFacts:
         self._protocol_activity_after_terminal = False
         self._interrupted_tool_failure = False
         self._unclassified_error = False
+        self._awaiting_reconnect_reply = False
         self.failures = []
         self.failure_count = 0
         self.errors = []
@@ -518,6 +564,8 @@ class ProviderFailureFacts:
     def event(self, event):
         if self.kind == "codex" and event.get("type") == "item.completed":
             item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message" and item.get("text"):
+                self._awaiting_reconnect_reply = False
             if isinstance(item, dict) and (item.get("error") or item.get("status") in {"failed", "denied"}
                                           or item.get("exit_code") not in (None, 0)):
                 self._interrupted_tool_failure = True
@@ -581,6 +629,7 @@ class ProviderFailureFacts:
                     terminal["error"] = native_error(event.get("error"))
                 self._terminal(terminal, typ == "turn.failed")
             elif typ == "error":
+                self._awaiting_reconnect_reply = True
                 self._error("error", event.get("error", event.get("message")),
                             exact_envelope=set(event) == {"type", "message"})
 
@@ -643,8 +692,10 @@ class ProviderFailureFacts:
         streams = {source: {"bytes": state["bytes"], "chunks": state["chunks"], "sha256": state["digest"].hexdigest()}
                    for source, state in self.streams.items()}
         diagnostic = {}
-        if self.kind == "codex" and self.failure_count and (
-                self._interrupted_tool_failure or self._protocol_session_drift or self._unclassified_error):
+        reconnect = self.errors and self.errors[0] in _WEBSOCKET_RECONNECTS
+        if self.kind == "codex" and (self.failure_count or reconnect) and (
+                self._interrupted_tool_failure or self._protocol_session_drift or self._unclassified_error
+                or reconnect and self._awaiting_reconnect_reply):
             diagnostic["unresolved_activity"] = True
         if self._stdout_counts:
             diagnostic.update(self.stdout_summary(), stdout_lines=self._stdout_lines)
