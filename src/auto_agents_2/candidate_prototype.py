@@ -11,7 +11,9 @@ from .candidate_workspace import (
     execution_scope,
     source_identity_scope,
 )
-from .design import CatalogUnavailable, DesignCatalog
+from .design import DesignCatalog
+from .design_availability import load_catalog
+from .design_direction import selected_documents
 from .design_references import selected_proxy
 from .errors import AA2Error, PROTOTYPE_BROWSER_INTERRUPTED, ProviderError
 from .faults import StateConflict
@@ -137,6 +139,13 @@ class CandidatePrototype:
         prior = {row["url"]: row for row in (visual.sources(rid) or {}).get("sources", [])}
         choices = {row["url"] for row in pending["design_candidates"]}
         selected = [row for row in document.sources if row.url in choices | set(prior)]
+        study = self.engine.artifacts.json(pending["visual_study"]) if pending.get("visual_study") else {}
+        if study.get("selection"):
+            expected = set(selected_documents(study))
+            if choices != expected:
+                raise StateConflict("Prototype references differ from the frozen direction")
+            if not expected <= {row.url for row in selected}:
+                raise Replan("prototype", "Cite all primary and supporting DESIGN.md sources in the chosen direction.")
         if choices and (not selected or ("visual_study" in pending and not choices.intersection(r.url for r in selected))):
             raise Replan("prototype", "Cite the chosen pinned DESIGN.md candidate URL before producing a new design")
         selections = [row.model_dump() for row in document.design_selection]
@@ -144,7 +153,6 @@ class CandidatePrototype:
                          or {row["url"] for row in selections} != {row.url for row in selected}):
             raise Replan("prototype", design_selection_feedback({row.url for row in selected}, selections, choices))
         if "visual_study" in pending:
-            study = self.engine.artifacts.json(pending["visual_study"])
             prior.update({row["url"]: row for row in study["materials"]["sources"]})
         fresh = [row for row in selected if row.url not in prior]
         acquired = await self.engine._research_service(rid).verify(fresh) if fresh else []
@@ -152,8 +160,13 @@ class CandidatePrototype:
         retrieved = ([{**available[row.url], **row.model_dump()} for row in selected]
                      if selected else list((visual.sources(rid) or {}).get("sources", [])))
         if retrieved:
+            roles = {item["url"]: item["role"] for item in study.get("selection", {}).get("references", [])}
+            for row in retrieved:
+                if row["url"] in roles:
+                    row["design_role"] = roles[row["url"]]
             retrieved = visual.retain(rid, retrieved, selections=selections,
                 origin={"prototype_candidate": digest(document.model_dump()),
+                        **({"selection": study["selection"]} if study.get("selection") else {}),
                         "brief": self.store.get(rid, "ui_design/brief")})["sources"]
         return retrieved
 
@@ -279,15 +292,15 @@ class CandidatePrototype:
             else:
                 if frozen_design_candidates is not None:
                     request["design_candidates"] = frozen_design_candidates
+                elif specification.visual_brief:
+                    rows = await load_catalog(
+                        engine, rid, original, [base, assessment, engine.authority.identity(rid), variant, original])
+                    request["design_candidates"] = rows or []
+                    if rows is None:
+                        request["design_catalog_unavailable"] = True
                 else:
-                    try:
-                        request["design_candidates"] = await DesignCatalog.project_candidates(
-                            engine.environments.shared, engine.resources, engine.sandbox, rid, original, proxy=selected_proxy(cfg))
-                    except (CatalogUnavailable, TimeoutError):
-                        if not specification.visual_brief:
-                            raise
-                        request["design_candidates"] = []
-                        self.store.event(rid, "design.reference_unavailable", {"label": "设计目录不可达，继续项目视觉选型"})
+                    request["design_candidates"] = await DesignCatalog.project_candidates(
+                        engine.environments.shared, engine.resources, engine.sandbox, rid, original, proxy=selected_proxy(cfg))
             study_ref = None
             if specification.frontend and specification.ui_changes and specification.visual_brief:
                 # A full-page correction inherits the already selected direction when its
@@ -306,9 +319,11 @@ class CandidatePrototype:
                     study_ref = prior_study
                     study = engine.artifacts.json(study_ref)
                 else:
-                    study = await prepare_study(engine, rid, integration, base, assessment, request, cfg, compare=defer_human)
+                    study = await prepare_study(engine, rid, integration, base, assessment, request,
+                                                engine.config.load(), compare=defer_human)
                     study_ref = engine.artifacts.put(study, "design-study")
-                choices = [row for row in request.get("design_candidates", []) if row["url"] == study["primary"]]
+                choices = [row for url in selected_documents(study)
+                           for row in request.get("design_candidates", []) if row["url"] == url]
                 request["design_candidates"] = choices
             sequence = self.store.get(rid, "author-sequence/prototype", 0) + 1
             spec = CandidateSpec.for_run(self.store, run=rid, operation="prototype", stage="prototype", purpose="prototype",

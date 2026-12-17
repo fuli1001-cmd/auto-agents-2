@@ -1,8 +1,8 @@
 """User-visible prototype revisions and their checked, immutable preview inputs."""
 from contextlib import ExitStack
-from threading import Lock
 from html import escape
 from pathlib import Path
+from threading import Lock
 from urllib.parse import quote
 
 from .candidate_workspace import CandidateRef, execution_scope
@@ -115,6 +115,68 @@ class PrototypeGallery(ExitStack):
                 self.servers[ref.id] = server
             return self.servers[ref.id].url + quote(relative)
 
+    def reference_details(self, pending):
+        """Render only the archived study of this version. Never fetch remote gallery content."""
+        from .design_availability import gap_message, label
+        from .visual_design import UIDesign
+
+        ref = pending.get("visual_study")
+        if not ref:
+            return "<p>此版本没有封存的视觉选型记录。</p>"
+        if ref["hash"] != pending["spec"]["contracts"].get("visual_study"):
+            raise StateConflict("Prototype gallery lost its frozen visual study")
+        artifacts = self.engine.artifacts
+        study = artifacts.json(ref)
+        materials = study["materials"]
+        docs = {r["url"]: r for r in materials["sources"]}
+        images = {r.get("catalog_url", r["source_url"]): r for r in materials["images"]}
+        selection = study.get("selection", {})
+        chosen = selection.get("references", [])
+        if not chosen and study["primary"] != "project":
+            chosen = [{"role": "primary", "url": study["primary"],
+                       "adaptation": study.get("nomination", {}).get("reason", "")}]
+        checks = {item["source"]: item for row in (pending.get("review", {}).get("visual_assessment") or [])
+                  for item in row.get("reference_checks", [])}
+        lines = ["<h3>设计依据</h3>"]
+        if not chosen:
+            lines.append("<p><strong>项目自身设计</strong> · " + escape(study.get("reason") or
+                         "此版本未采用外部主参考。") + "</p>")
+        for item in chosen:
+            url = item["url"]
+            role = "主要参考" if item["role"] == "primary" else "辅助参考"
+            links = []
+            if url in docs:
+                source = UIDesign(self.engine.store, artifacts)._source(docs[url])
+                body = source["retrieval"]["artifact"]
+                name = body["hash"] + ".txt"
+                atomic_write(self.root / name, artifacts.bytes(body))
+                links.append(f'<a href="{name}">设计文档 · {escape(source["pinned_revision"][:10])}</a>')
+            if url in images:
+                picture = images[url]["image_artifact"]
+                name = picture["hash"] + ".png"
+                atomic_write(self.root / name, artifacts.bytes(picture))
+                links.append(f'<a href="{name}">静态参考截图</a>')
+            lines.append(f'<p><strong>{role} · {escape(label(url))}</strong>　' + " · ".join(links)
+                         + "<br>" + escape(item["adaptation"]) + "</p>")
+            check = checks.get(item.get("id"))
+            if check:
+                lines.append("<p>独立审查 · " + escape(check["inherited"]) + " " + escape(check["adaptation"]) + "</p>")
+        if plan := selection.get("plan"):
+            lines.append("<details><summary>视觉方案与取舍</summary><ul>")
+            for field in ("palette_type", "layout_spacing", "components", "responsive_language"):
+                lines.append("<li>" + escape(plan[field]) + "</li>")
+            for comparison in study["decision"]["comparisons"]:
+                lines.append("<li>" + escape(label(comparison["url"])) + " · " + escape(comparison["fit"])
+                             + " " + escape(comparison["limitation"]) + "</li>")
+            if choice := study.get("composition_choice"):
+                lines.append("<li>样稿比较 · " + escape(choice["observations"]) + " " + escape(choice["tradeoff"]) + "</li>")
+            lines.append("</ul></details>")
+        if study.get("catalog_description_gap"):
+            lines.append("<p>未取得目录简介 · " + escape(study["catalog_description_gap"]) + "</p>")
+        if materials["gaps"]:
+            lines.append("<p>未取得的材料 · " + escape("、".join(map(gap_message, materials["gaps"]))) + "</p>")
+        return "".join(lines)
+
     def section(self, name, row):
         key = row["snapshot"]["hash"]
         if key in self.sections:
@@ -145,7 +207,8 @@ class PrototypeGallery(ExitStack):
             pictures.append(f'<a href="{filename}"><img width="300" src="{filename}" alt="{width}px 预览"></a>')
         origin = "基于 " + row["parent"] if row["parent"] else "独立设计"
         section = (f'<section><h2>{name} · {origin}</h2><p>{escape(row["summary"])}</p>'
-                   + " · ".join(links) + "<p>" + " ".join(pictures) + "</p></section>")
+                   + " · ".join(links) + "<p>" + " ".join(pictures) + "</p>"
+                   + '<div class="references">' + self.reference_details(pending) + "</div></section>")
         self.sections[key] = section
         return section
 
@@ -157,8 +220,11 @@ class PrototypeGallery(ExitStack):
         sections = [self.section(name, row) for name, row in rows]
         atomic_write(self.root / "index.html", '<!doctype html><html lang="zh"><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1"><title>原型版本</title>'
-            '<style>body{font:16px system-ui;max-width:70rem;margin:2rem auto;padding:0 1rem}'
-            'img{max-width:100%;vertical-align:top}section{border-top:1px solid #aaa}</style>'
+            '<style>body{font:16px/1.65 system-ui;max-width:70rem;margin:2rem auto;padding:0 1rem;color:#192c30}'
+            'img{max-width:100%;vertical-align:top}section{border-top:1px solid #bbc7c9;padding:1rem 0}'
+            '.references{padding:1rem 1.25rem;border-radius:12px;background:#f2f6f6;overflow-wrap:anywhere}'
+            '.references h3{margin:0}.references p,li{margin:.6rem 0}summary{cursor:pointer;font-weight:600}'
+            'a,summary{color:#09615e}a{text-underline-offset:3px}</style>'
             f'<h1>原型版本</h1><p>当前答复目标 {escape(catalog["active"])}</p>' + "".join(sections), 0o600)
         return self.index.url
 

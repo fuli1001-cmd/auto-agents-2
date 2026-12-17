@@ -463,7 +463,8 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
                  cached_design=None, research_answers=None):
     spec, ref = data["spec"], access.candidate
     author = access.mode == "candidate_write"
-    if author and stage == "prototype" and access.purpose in {"visual_nomination", "visual_compositions"}:
+    if author and stage == "prototype" and access.purpose in {
+            "visual_nomination", "visual_compositions", "visual_direction", "visual_alternatives"}:
         from .authoring import author_context
         from .visual_study import owner_slot
         owner = owner_slot(spec)
@@ -842,7 +843,7 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
             drawn = get(study_op) or {}
             if (stage != "review" or operation != study_op + "/compare" or schema is not Comparison
                     or access.mode != "read_only" or data["status"] != "EXECUTION_AUTHORIZED"
-                    or data["spec"]["purpose"] != "visual_compositions" or data.get("parent")
+                    or data["spec"]["purpose"] not in {"visual_compositions", "visual_alternatives"} or data.get("parent")
                     or pending.get("candidate") != ref.model_dump() or pending.get("request") != context
                     or drawn.get("candidate") != ref.model_dump() or "choice" in drawn
                     or not drawn.get("views") or drawn["views"] != context.get("study_views")):

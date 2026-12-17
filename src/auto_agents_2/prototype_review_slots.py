@@ -43,6 +43,8 @@ def contract(context):
         sorted(supplement["prior_findings"]), 1)} if supplement is not None else {}
     fixed = {cid: row for cid, row in research.items() if pending is None or cid in pending}
     return {"version": 1, "criteria": criteria, "answers": answers, "deferred": deferred, "prior_findings": findings,
+            **({"reference_ids": basis["reference_ids"]} if basis.get("reference_ids")
+               and "consistency" in visual_dimensions(context) else {}),
             **({"accepted_research": fixed} if fixed else {})}
 
 
@@ -98,6 +100,11 @@ def request_view(slots, supplement):
             "from the accepted schedule. Keep any conflict with a current user requirement visible under the exact "
             "current source criterion. Use short positions in visual_assessment.criterion_slots. "
             "Follow these response fields when reading historical or retained records."
+            + (" Inspect ui_design.study.selection, its documents and previews. In consistency cite prototype "
+               "image_refs covering every supplied viewport. Compare the primary palette, typography, layout, "
+               "spacing and components and each supporting adaptation. Record inherited details and departures "
+               "for language, task and screen size in reference_checks for the listed IDs. Use null for a missing "
+               "answer. Differences from examples alone are advisory." if slots.get("reference_ids") else "")
             + (" The controller carries accepted_research from the verified upstream review. "
                "Keep any contradictory UI behavior or unmet current requirement visible in its own answer."
                if slots.get("accepted_research") else "")
@@ -136,6 +143,13 @@ def complete_missing(value, slots):
         value["answers"] = dict.fromkeys(slots["answers"]) | value["answers"]
     if isinstance(value.get("dispositions"), dict):
         value["dispositions"] = dict.fromkeys(slots["prior_findings"]) | value["dispositions"]
+    visuals = value.get("visual_assessment")
+    if slots.get("reference_ids") and isinstance(visuals, dict) and isinstance(visuals.get("consistency"), dict):
+        row = visuals["consistency"]
+        checks = row.get("reference_checks", {})
+        if isinstance(checks, dict):
+            value["visual_assessment"] = {**visuals, "consistency": {
+                **row, "reference_checks": dict.fromkeys(slots["reference_ids"]) | checks}}
     return value
 
 
@@ -189,6 +203,23 @@ def verdict_schema(schema, context):
         "type": "object", "additionalProperties": False, "required": dims,
         "properties": {d: {"anyOf": [{"$ref": "#/$defs/VisualAssessment"}, {"type": "null"}]} for d in dims},
     }
+    ids = context["prototype_review_basis"].get("reference_ids")
+    if ids and "consistency" in dims:
+        from copy import deepcopy
+
+        from .models import strict_schema
+        from .prototype_review import ReferenceCheck
+
+        check = strict_schema(ReferenceCheck)
+        del check["properties"]["source"]
+        check["required"].remove("source")
+        consistency = deepcopy(visual)
+        consistency["properties"]["reference_checks"] = {
+            "type": "object", "additionalProperties": False, "required": ids,
+            "properties": {key: {"anyOf": [check, {"type": "null"}]} for key in ids},
+        }
+        consistency["required"].append("reference_checks")
+        schema["properties"]["visual_assessment"]["properties"]["consistency"]["anyOf"][0] = consistency
 
 
 def verdict(value, context):
@@ -201,5 +232,9 @@ def verdict(value, context):
     approved = not concern and not blockers and all(row is not None and row["status"] in {"satisfied", "later_stage"}
                                                     for row in [*retained, *answers])
     visuals = [{"dimension": dim, **row} for dim, row in value["visual_assessment"].items() if row is not None]
+    for row in visuals:
+        if "reference_checks" in row:
+            row["reference_checks"] = [{"source": key, **check} for key, check in row["reference_checks"].items()
+                                       if check is not None]
     return {**value, "approved": approved, "visual_assessment": visuals,
             "summary": value["summary"] + ("\n" + concern if concern else "")}

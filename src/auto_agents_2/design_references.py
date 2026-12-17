@@ -16,6 +16,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from .design import inspect_prototype
+from .design_index import cache_directory, checked_document, publish
 from .errors import AA2Error
 from .faults import StateConflict
 from .http_body import read_body
@@ -24,8 +25,8 @@ from .network_proxy import ProxySettings
 from .research import public_url
 from .research_destinations import ResearchDestinationPolicy, source_cookie_jar
 from .research_dns import HTTPSJSONResolver
+from .safe_files import read_regular
 from .util import digest
-
 
 LOCAL_SEARCH_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
     "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7",
@@ -55,11 +56,17 @@ class StaticPage(HTMLParser):
         super().__init__()
         self.url = url
         self.parts, self.assets, self.links = [], {}, []
+        self.catalog_preview = None
         self.hidden = 0
         self.style = False
         self.has_text = False
 
     def handle_starttag(self, tag, attrs):
+        if tag == "iframe" and not self.hidden:
+            entry = re.fullmatch(r"https://getdesign\.md/([a-zA-Z0-9._-]+)/design-md", self.url)
+            if entry and dict(attrs).get("src") == f"/design-md/{entry[1]}/preview.html":
+                # Only collect this catalog route. No frame is included in the offline HTML.
+                self.catalog_preview = urljoin(self.url, dict(attrs)["src"])
         if tag in {"script", "template", "iframe", "noscript"}:
             self.hidden += 1
         if self.hidden or tag not in self.tags:
@@ -107,6 +114,74 @@ class DesignAcquisition:
             HTTPSJSONResolver(cfg.research_resolver, self.settings) if cfg.research_resolver else None
         )
         self.search_url = os.environ.get("AA2_DESIGN_SEARCH_URL", "")
+
+    async def pinned(self, row):
+        from .collection import run_collection
+        from .models import SourceEvidence
+
+        url = row["url"]
+        self.service.admit(url)
+        evidence = SourceEvidence(url=url, claim="Candidate visual reference")
+        binding = row.get("pinned_document")
+        raw = checked_document(cache_directory(self.engine), row) if binding else None
+        if raw is None:
+            [source] = await self.service.verify([evidence])
+            if binding and source["retrieval"]["raw"]["hash"] != binding["sha256"]:
+                raise StateConflict("Downloaded reference differs from the pinned design index")
+            return source
+        receipt = await run_collection(self.engine.store.root, {
+            "action": "research", "source": url, "final_url": url, "mime": "text/markdown", "raw": raw})
+        if receipt["raw"]["hash"] != digest(raw):
+            raise StateConflict("Extracted visual reference lost its Git blob binding")
+        return {**evidence.model_dump(), "retrieval": receipt, "git_blob": binding["blob"],
+                "verification_level": "pinned Git document; product fit requires review"}
+
+    async def catalog_preview(self, row, workspace):
+        """Share only rendered catalog previews. Never publish project or user-supplied examples."""
+        url, entry = row["url"], row["entry"]
+        self.service.admit(entry)
+        artifacts = self.engine.artifacts
+        shared = self.engine.environments.shared
+        cache = None
+        if shared.enabled and row.get("pinned_document") and re.fullmatch(
+                r"https://getdesign\.md/[A-Za-z0-9._-]+/design-md", entry):
+            cache = cache_directory(self.engine) / "previews"
+            name = digest([1, url, entry, row["pinned_document"]])
+            try:
+                saved = json.loads(read_regular(cache / name, 16 * 1024))
+            except FileNotFoundError:
+                saved = None
+            if saved is not None:
+                info = saved["info"]
+                if (saved["binding"] != digest([name, info]) or info["catalog_url"] != url
+                        or not re.fullmatch("[0-9a-f]{64}", info["image_hash"])):
+                    raise StateConflict("Catalog preview lost its source binding")
+                self.service.admit(info["source_url"])
+                self.service.admit(info["final_url"])
+                raw = read_regular(cache / info["image_hash"], 16 * 1024**2)
+                if digest(raw) != info["image_hash"] or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise StateConflict("Cached design preview changed")
+                ref = artifacts.put(raw, "design-reference-image")
+                return {**info, "image_artifact": ref, "cached": True,
+                        "screenshot": str(artifacts.root / ref["hash"][:2] / ref["hash"])}
+        final, _, raw = await self.fetch(entry)
+        page = StaticPage(final)
+        page.feed(raw.decode("utf-8", errors="replace"))
+        preview = page.catalog_preview or next((link for link in page.links if "/preview" in link), None)
+        if not preview:
+            return None
+        await self.engine._ensure_browser(self.rid, workspace)
+        result = {**await self.capture(preview), "purpose": "style preview", "catalog_url": url}
+        if cache and all(result[k].startswith("https://getdesign.md/") and not urlsplit(result[k]).query
+                         and not urlsplit(result[k]).fragment
+                         for k in ("source_url", "final_url")):
+            image = artifacts.bytes(result["image_artifact"])
+            if len(image) <= 16 * 1024**2 and image.startswith(b"\x89PNG\r\n\x1a\n"):
+                info = {k: v for k, v in result.items() if k not in {"screenshot", "image_artifact"}}
+                info["image_hash"] = digest(image)
+                publish(cache, info["image_hash"], image)
+                publish(cache, name, json.dumps({"info": info, "binding": digest([name, info])}).encode())
+        return result
 
     async def fetch(self, url):
         public_url(url)

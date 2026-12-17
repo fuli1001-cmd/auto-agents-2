@@ -742,7 +742,7 @@ class CandidateWorkspace:
             ordinary = (spec.purpose in {"specification", "research", "research_recovery", "architecture",
                                          "prototype", "initial_plan", "implementation", "documentation",
                                          "task_repair", "merge_repair", "plan_amendment",
-                                         "visual_nomination", "visual_compositions"}
+                                         "visual_nomination", "visual_compositions", "visual_direction", "visual_alternatives"}
                         and not ({"legacy_plan_document", "delivery_plan_reentry", "delivery_scope_successor"}
                                  & spec.contracts.keys())
                         and initialization is None and preparation is None and edit_authority is None

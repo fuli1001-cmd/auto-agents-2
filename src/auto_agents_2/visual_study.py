@@ -16,10 +16,20 @@ from .candidate_workspace import (
     source_identity_scope,
 )
 from .design import inspect_prototype
+from .design_availability import available_materials, required_urls
+from .design_direction import (
+    CHOOSE,
+    PAIR,
+    SELECT_INSTRUCTION,
+    NamedReference,
+    PairedPages,
+    bind_decision,
+    source_table,
+)
 from .design_references import DesignAcquisition, catalog_descriptions
-from .errors import AA2Error
+from .errors import AA2Error, InvalidStructuredResponse, PolicyViolation
 from .faults import HumanIntervention, StateConflict
-from .models import Record, SourceEvidence, WorkspaceMetadata
+from .models import Record, WorkspaceMetadata
 from .progress import observe_activity
 from .util import digest
 
@@ -42,8 +52,10 @@ class Nomination(WorkspaceMetadata):
     reason: str = Field(min_length=1)
     key_page: str = Field(min_length=1)
     catalog_urls: list[str] = Field(
-        max_length=3, description="Ordered shortlist of suitable supplied catalog URLs."
+        max_length=5, description="Shortlist of up to five supplied catalog URLs, without a final selection."
     )
+    required: list[NamedReference] = Field(default_factory=list, max_length=3,
+        description="Only explicitly required references from user_inputs. Include them in the shortlist or examples.")
     public_examples: list[str] = Field(
         max_length=2, description="Public official demo or documentation pages for layout gaps."
     )
@@ -115,99 +127,37 @@ async def _author(engine, rid, base, operation, purpose, paths, request):
     return await engine.authoring.generate(spec, base, request)
 
 
-async def _materials(engine, rid, acquisition, nomination, choices, baseline, workspace):
-    from .errors import (
-        DocumentAcquisitionTimeout,
-        DocumentAcquisitionUnavailable,
-        ResearchDestinationRejected,
-        ResearchResolverUnavailable,
-    )
+async def _judgment(engine, rid, base, operation, purpose, filename, request, validate):
+    """Allow one correction of a sealed proposal, never replay a refused operation."""
+    from .engine import Replan
 
-    sources, images, gaps = [], [], []
-    urls = {row["url"]: row for row in choices}
-    if not set(nomination.catalog_urls) <= urls.keys():
-        raise AA2Error("Visual shortlist contains an unknown catalog document")
-    for url in dict.fromkeys(nomination.catalog_urls):
+    candidates = engine.authoring.candidates
+    for attempt in range(2):
+        op = operation if not attempt else operation + "/correction"
+        outcome = await _author(engine, rid, base, op, purpose, ["design/prototypes/aa2-study/" + filename], request)
+        ref = outcome.candidate_ref
+        record = candidates.record(ref)
+        with source_identity_scope(ref, record["spec"]["sensitive_paths"], record["placeholders"]):
+            if record["status"] == "AUTHOR_SEALED":
+                candidates.precheck(ref)
+            seal = candidates.verify_seal(ref, ref.seal)
         try:
-            from .visual_design import UIDesign
-
-            cache_key = "ui_design/pinned-source/" + digest(url)
-            source = engine.store.get(rid, cache_key)
-            if source is None:
-                [source] = await acquisition.service.verify(
-                    [SourceEvidence(url=url, claim="Candidate visual reference")]
-                )
-                source = UIDesign(engine.store, engine.artifacts)._source(source)
-                engine.store.checkpoint(rid, cache_key, source)
-            elif UIDesign(engine.store, engine.artifacts)._source(source) != source or source["url"] != url:
-                raise StateConflict("Cached design source differs from its acquisition")
-        except (
-            DocumentAcquisitionTimeout,
-            DocumentAcquisitionUnavailable,
-            ResearchResolverUnavailable,
-            ResearchDestinationRejected,
-        ) as exc:
-            gaps.append({"source": url, "status": type(exc).__name__})
-            continue
-        sources.append(source)
-    for source in sources:
-        entry = urls[source["url"]].get("entry")
-        if entry:
-            try:
-                page_url, _, raw = await acquisition.fetch(entry)
-                from .design_references import StaticPage
-
-                page = StaticPage(page_url)
-                page.feed(raw.decode("utf-8", errors="replace"))
-                preview = next((link for link in page.links if "/preview" in link), None)
-                if preview:
-                    await engine._ensure_browser(rid, workspace)
-                    images.append(
-                        {
-                            **await acquisition.capture(preview),
-                            "purpose": "style preview",
-                            "catalog_url": source["url"],
-                        }
-                    )
-            except HumanIntervention:
-                raise
-            except (httpx.HTTPError, TimeoutError, AA2Error) as exc:
-                gaps.append({"source": entry, "status": type(exc).__name__})
-
-    async def capture_examples(examples):
-        for url in dict.fromkeys(examples):
-            try:
-                await engine._ensure_browser(rid, workspace)
-                images.append({**await acquisition.capture(url), "purpose": "public page"})
-                return True
-            except HumanIntervention:
-                raise
-            except (ValueError, httpx.HTTPError, TimeoutError, AA2Error) as exc:
-                gaps.append({"source_hash": digest(url), "status": type(exc).__name__})
-        return False
-
-    found = await capture_examples(nomination.public_examples)
-    if not found and nomination.search_terms and acquisition.search_url:
-        try:
-            examples = await acquisition.search(nomination.search_terms)
-        except (OSError, ValueError, TypeError, KeyError, httpx.HTTPError, TimeoutError, AA2Error) as exc:
-            gaps.append({"status": type(exc).__name__, "source": "configured search"})
-        else:
-            await capture_examples(examples)
-    ids = [row["url"] for row in sources] + [
-        row["source_url"] for row in images if row["purpose"] == "public page"
-    ]
-    if baseline or not ids:
-        ids.insert(0, "project")
-    return {"source_ids": ids, "sources": sources, "images": images, "gaps": gaps}
+            return validate(outcome.metadata), seal
+        except InvalidStructuredResponse as exc:
+            if attempt:
+                raise Replan("prototype", str(exc)) from exc
+            request = {**request, "rejected_proposal": outcome.metadata.model_dump(),
+                       "correction": str(exc) + ". Return a complete corrected proposal for the same inputs."}
 
 
 async def prepare_study(engine, rid, work, base, specification, request, cfg, *, compare=False):
     baseline = request.get("design_baseline", "")
     choices = request.get("design_candidates", [])
+    no_catalog = request.get("design_catalog_unavailable", False)
     authority = engine.authority.identity(rid)
     key = "ui_design/study/" + digest(
-        [2, base, specification, authority, choices, baseline, request.get("prototype_version"), request.get("feedback"), compare]
+        [2, base, specification, authority, None if no_catalog else choices, baseline,
+         request.get("prototype_version"), request.get("feedback"), compare]
     )
     store = engine.store
     saved = store.get(rid, key, {})
@@ -230,17 +180,21 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
         }
         store.checkpoint(rid, key, {"result": engine.artifacts.put(result, "design-study")})
         return result
+    from .prototype_contract import source_context
+    source = source_context(store, engine.artifacts, rid)["prototype_requirement_source"]
+    user_texts = [source.get("raw_requirements", ""), *(a["answer"] for a in source.get("submitted_answers", [])),
+                  (request.get("prototype_version") or {}).get("feedback", "")]
     acquisition = DesignAcquisition(engine, rid, cfg)
     if cfg.design_reference_use_proxy and not cfg.download_proxy_url:
         store.event(rid, "design.network", {"label": "代理地址为空，本次直连"})
     if "catalog" not in saved:
         markdown = ""
-        if choices:
+        if choices and not any(r.get("pinned_document") for r in choices):
             readme = choices[0]["url"].split("/design-md/")[0] + "/README.md"
             try:
                 _, _, data = await acquisition.fetch(readme)
                 markdown = data.decode()
-            except HumanIntervention:
+            except (HumanIntervention, PolicyViolation):
                 raise
             except (ValueError, AA2Error, httpx.HTTPError, TimeoutError) as exc:
                 saved["catalog_description_gap"] = type(exc).__name__
@@ -248,33 +202,32 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
         store.checkpoint(rid, key, saved)
     with observe_activity(store, rid, "选择视觉参考"):
         if "nomination" not in saved:
-            outcome = await _author(
-                engine,
-                rid,
-                base,
-                key + "/select",
-                SELECT,
-                ["design/prototypes/aa2-study/selection.md"],
-                {
+            previous = store.get(rid, key + "/select/owner")
+            def check_shortlist(value):
+                if not set(value.catalog_urls) <= {item["url"] for item in saved["catalog"]}:
+                    raise InvalidStructuredResponse("Visual shortlist contains an unknown catalog document")
+                required_urls(value, user_texts)
+                return value.model_dump()
+
+            shortlist, seal = await _judgment(
+                engine, rid, base, key + "/select", SELECT, "selection.md",
+                previous["request"] if previous else {
                     **common,
-                    "reference_catalog": saved["catalog"],
+                    "reference_catalog": [{k: v for k, v in row.items() if k not in {"pinned_document", "revision"}}
+                                          for row in saved["catalog"]],
+                    **({"catalog_gap": "The user elected original design after a catalog outage. Supply only "
+                        "explicitly required public examples, no optional discovery."} if no_catalog else {}),
+                    "user_inputs": [text for text in user_texts if text],
                     "instruction": "Inspect project styles/assets, audience, main task, page type and desired density. Nominate "
-                    "up to three catalog entries; explain fit, select a representative page. Reuse established "
-                    "visual identity for local edits. Explore for new ambiguous style or explicit redesign. "
-                    "Supply public references only for concrete gaps. Return metadata; no file edits needed. " + (
-                        "" if compare else "Choose a direction for one complete prototype. When supplied, use the "
-                        "user direction in prototype_version.feedback. Explain your choice of reference."),
-                },
+                    "three to five distinct catalog entries where suitable and available. Treat profile keywords "
+                    "as search hints only. Identify a representative page and explain the shortlist. No final "
+                    "ranking until the full documents have been acquired. Preserve an established style for local "
+                    "edits. Explore for new ambiguous styles or explicit redesign. Respect user_inputs including "
+                    "prototype_version.feedback. Include every explicitly required site in required with an exact "
+                    "user quote. Use a public example for an explicitly required site outside the catalog or a "
+                    "specific layout gap only. Return metadata only. No edits.",
+                }, check_shortlist,
             )
-            nomination_ref = outcome.candidate_ref
-            candidates = engine.authoring.candidates
-            record = candidates.record(nomination_ref)
-            with source_identity_scope(
-                nomination_ref, record["spec"]["sensitive_paths"], record["placeholders"]
-            ):
-                if record["status"] == "AUTHOR_SEALED":
-                    candidates.precheck(nomination_ref)
-            seal = candidates.verify_seal(nomination_ref, nomination_ref.seal)
             assets = {}
             size = 0
             for name, entry in sorted(seal.entries.items()):
@@ -294,25 +247,54 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                 if len(assets) == 12:
                     break
             saved["project_assets"] = assets
-            saved["nomination"] = outcome.metadata.model_dump()
+            saved["nomination"] = shortlist
             store.checkpoint(rid, key, saved)
         nomination = Nomination.model_validate(saved["nomination"])
-        if "materials" not in saved:
-            saved["materials"] = await _materials(
-                engine, rid, acquisition, nomination, saved["catalog"], baseline, work
-            )
-            store.checkpoint(rid, key, saved)
-    materials = saved["materials"]
+        required = required_urls(nomination, user_texts)
+        if no_catalog and not required and "materials" not in saved:
+            saved["materials"] = {"sources": [], "images": [], "source_ids": ["project"],
+                                  "gaps": [], "original_requested": True}
+        materials = await available_materials(engine, rid, key, saved, nomination, required, baseline, work, cfg)
     result = {
-        "version": 2,
+        "version": 3,
         "nomination": saved["nomination"],
-        "primary": materials["source_ids"][0],
+        "primary": "project",
         "materials": materials,
         "instruction": DIRECTION,
+        "attempts": saved.get("attempts", []),
+        "catalog_description_gap": "目录获取失败" if no_catalog else saved.get("catalog_description_gap"),
     }
-    if compare and nomination.explore and not baseline_required(common):
+    directions = []
+    if not materials.get("original_requested") and (materials["sources"] or materials["images"]):
+        table = source_table(engine, materials)
+        mandatory = [r for r, row in table.items() if row["url"] in required]
+        if "decision" not in saved:
+            with observe_activity(store, rid, "比较已核验的设计参考"):
+                saved["decision"], _ = await _judgment(
+                    engine, rid, base, key + "/direction", CHOOSE, "direction.md", {
+                        **common, "references": table, "required_source_ids": mandatory,
+                        "explore": nomination.explore, "key_page": nomination.key_page,
+                        "instruction": SELECT_INSTRUCTION},
+                    lambda value: bind_decision(engine.artifacts, table, value, required, nomination.explore))
+                store.checkpoint(rid, key, saved)
+        result["decision"] = saved["decision"]
+        directions = saved["decision"]["directions"]
+    paired = len(directions) == 2
+    if paired or (compare and nomination.explore and not baseline_required(common)):
         result.update(await compositions(engine, rid, work, base, key, common, nomination,
-                                         materials, saved.get("project_assets", {})))
+                                         materials, saved.get("project_assets", {}), directions))
+    if directions:
+        winner = result["composition_choice"]["winner"] if paired else "a"
+        result["selection"] = directions[0 if winner == "a" else 1]
+        result["primary"] = result["selection"]["references"][0]["url"]
+        result["instruction"] += (
+            " Follow selection.plan. The primary determines visual language. Adapt supporting references only "
+            "for their assigned purposes. Other candidates were compared only. Explain adopted details and "
+            "deliberate departures. Cite all selected documents with their individual adaptations.")
+    elif materials.get("original_requested"):
+        result["reason"] = "外部参考未能获取，用户选择依据项目需求原创设计。"
+    else:
+        result["reason"] = nomination.reason
     if engine.authority.identity(rid) != authority:
         raise StateConflict("Visual study authority changed before completion")
     saved["result"] = engine.artifacts.put(result, "design-study")
@@ -335,7 +317,7 @@ def materialize_pages(artifacts, preview, paths, entries, assets):
             destination.write_bytes(data)
 
 
-async def compositions(engine, rid, work, base, key, common, nomination, materials, project_assets):
+async def compositions(engine, rid, work, base, key, common, nomination, materials, project_assets, directions=()):
     from .candidate_workspace import CandidateRef
     from .engine import Replan
 
@@ -357,20 +339,28 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
             "identical content, assets, time, state, core palette and type roles from ONE primary source. "
             "Use the supplied assets/ paths for existing project images. Vary composition, hierarchy, proportions or density substantially. No external resources.",
         }
+        paired = len(directions) == 2
+        if paired:
+            request.update(page_directions=dict(zip(("a", "b"), directions, strict=True)),
+                instruction="Write the two self-contained key pages at a.html and b.html using the corresponding "
+                "page_directions. Use identical realistic project content, assets, viewport states, task and time. "
+                "Vary visual hierarchy, layout and style according to each plan. No external resources.")
+        elif directions:
+            request["page_direction"] = directions[0]
         record = engine.store.get(rid, op, {})
         with observe_activity(engine.store, rid, "生成并渲染两张关键页样稿"):
             if "candidate" not in record:
-                outcome = await _author(engine, rid, base, op, DRAW, paths, request)
+                outcome = await _author(engine, rid, base, op, PAIR if paired else DRAW, paths, request)
                 record = {
                     "candidate": outcome.candidate_ref.model_dump(),
                     "metadata": outcome.metadata.model_dump(),
                 }
                 engine.store.checkpoint(rid, op, record)
             ref = CandidateRef.model_validate(record["candidate"])
-            metadata = Compositions.model_validate(record["metadata"])
-            if metadata.primary not in materials["source_ids"] or (
-                baseline_required(common) and metadata.primary != "project"
-            ):
+            metadata = (PairedPages if paired else Compositions).model_validate(record["metadata"])
+            if not paired and (metadata.primary not in materials["source_ids"]
+                               or directions and metadata.primary != directions[0]["references"][0]["url"]
+                               or baseline_required(common) and metadata.primary != "project"):
                 raise Replan("prototype", "Select one supplied primary visual reference")
             data = candidates.record(ref)
             with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
@@ -413,6 +403,7 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                 query = {
                     "study_views": views,
                     "directions": material_view(materials),
+                    **({"page_directions": request["page_directions"]} if paired else {}),
                     "brief": common["specification"],
                     "composition": metadata.model_dump(),
                     "instruction": "Inspect the actual desktop and mobile "
@@ -445,7 +436,7 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
         if choice.winner != "revise":
             winner = choice.winner + ".html"
             return {
-                "primary": metadata.primary,
+                **({} if paired else {"primary": metadata.primary}),
                 "composition_choice": choice.model_dump(),
                 "project_assets": project_assets,
                 "winning_source": seal.entries[directory + "/" + winner]["object"],

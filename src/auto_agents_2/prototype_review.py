@@ -6,6 +6,7 @@ from collections import Counter
 from typing import Literal
 
 from pydantic import Field, ValidationError, model_serializer
+from pydantic.json_schema import SkipJsonSchema
 
 from . import acceptance_clauses, prototype_research
 from .errors import InvalidStructuredResponse
@@ -48,12 +49,27 @@ class PrototypeFinding(Finding):
                              "A quote from a different criterion or candidate prose does not establish this binding.")
 
 
+class ReferenceCheck(Record):
+    source: str = Field(description="Short selected source ID from ui_design.study.selection.references.")
+    inherited: str = Field(min_length=1, description="Specific visible evidence compared with this source's assigned role.")
+    adaptation: str = Field(min_length=1, description="Adaptations, departures, limitations or concerns for this product.")
+
+
 class VisualAssessment(Record):
     dimension: Literal["hierarchy", "density", "plain_language", "consistency"]
     judgment: Literal["supports_goal", "advisory", "requirement_defect", "not_observable"]
     observation: str = Field(min_length=1)
     image_refs: list[str] = []
     criterion_ids: list[str] = []
+    # Only the new, source-bound presentation schedules checks. Keep legacy review schemas stable.
+    reference_checks: SkipJsonSchema[list[ReferenceCheck]] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def omit_empty_checks(self, handler):
+        data = handler(self)
+        if not self.reference_checks:
+            data.pop("reference_checks", None)
+        return data
 
 
 class PrototypeReview(ReviewResult):
@@ -142,6 +158,9 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
                 "browser": "Supplied controller browser_evidence: executed actions, errors, actual screenshots and dimensions.",
                 "requirements": "Original capture and accepted specification; normative source, not proof of implementation."},
             "browser_available": bool(visuals)}
+    selection = (ui_design or {}).get("study", {}).get("selection")
+    if selection:
+        body["reference_ids"] = [r["id"] for r in selection["references"]]
     return {**body, "hash": digest(body)}
 
 
@@ -149,7 +168,14 @@ def valid_basis(basis):
     fields = {"version", "authority", "protocol_hash", "source_hash", "specification_hash",
               "candidate_hash", "observations_hash", "criteria", "evidence_refs", "browser_available", "hash",
               "visual_design_hash", "visual_evidence"}
-    return (isinstance(basis, dict) and set(basis) == fields and basis.get("version") == REVIEW_VERSION
+    if isinstance(basis, dict) and "reference_ids" in basis:
+        ids = basis["reference_ids"]
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 3
+                or not all(isinstance(k, str) and k for k in ids) or len(set(ids)) != len(ids)):
+            return False
+        fields.add("reference_ids")
+    return (isinstance(basis, dict) and set(basis) == fields
+            and basis.get("version") == REVIEW_VERSION
             and basis.get("authority") == "prototype_review_only"
             and isinstance(basis.get("visual_evidence"), dict)
             and basis.get("protocol_hash") == prototype_contract()["hash"]
@@ -279,10 +305,21 @@ def validate_visual_row(row, basis, criteria, approved, findings, fail):
         fail("unknown_visual_observation")
     if len(row.criterion_ids) != len(set(row.criterion_ids)) or not set(row.criterion_ids) <= set(criteria):
         fail("unknown_visual_criterion")
+    expected = basis.get("reference_ids", []) if row.dimension == "consistency" else []
+    observed = [item.source for item in row.reference_checks]
+    if row.judgment != "not_observable" and expected:
+        if (len(observed) != len(expected) or set(observed) != set(expected)
+                or any(not r.inherited.strip() or not r.adaptation.strip() for r in row.reference_checks)):
+            fail("incomplete_design_reference_checks")
+        images = basis["visual_evidence"]
+        if {item["viewport"] for item in images.values()} != {images[k]["viewport"] for k in row.image_refs}:
+            fail("design_reference_checks_missing_viewport")
+    elif observed:
+        fail("unexpected_design_reference_checks")
     if row.judgment == "not_observable":
         if row.image_refs:
             fail("unobserved_visual_claim_has_images")
-        if basis["visual_evidence"] and approved:
+        if (basis["visual_evidence"] or expected) and approved:
             fail("available_images_require_visual_assessment")
     elif not row.image_refs:
         fail("visual_judgment_requires_images")

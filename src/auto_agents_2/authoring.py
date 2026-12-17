@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .candidate_workspace import CandidateRef, CandidateSpec, CandidateWorkspace, WorkspaceAccess
+from .design_direction import CHOOSE, PAIR, Decision, PairedPages
 from .errors import InvalidStructuredResponse, PolicyViolation
 from .faults import StateConflict
 from .models import DocumentMetadata, ImplementationMetadata, IntakeMetadata, PlanMetadata
@@ -25,6 +26,8 @@ AUTHOR_SCHEMAS = {
     ("provider_research", "research_recovery"): ResearchRecoveryMetadata,
     ("prototype", "prototype"): DocumentMetadata,
     ("prototype", SELECT): Nomination,
+    ("prototype", CHOOSE): Decision,
+    ("prototype", PAIR): PairedPages,
     ("prototype", DRAW): Compositions,
     ("design", "architecture"): DocumentMetadata,
     ("plan", "initial_plan"): PlanMetadata,
@@ -682,8 +685,9 @@ def author_instructions(stage, purpose=None, *, controlled_fields=False, product
                              "and limits. Return the full sources metadata; retrieval does not establish claim correctness. "
                              + RESEARCH_SOURCE_RULE,
         "prototype": "Edit only the scoped static prototype, DESIGN.md and its explanation document. Keep assets local, "
-                     "preserve all UI obligations, and return complete browser actions. When design_candidates is nonempty, cite an exact "
-                     "pinned DESIGN.md URL from design_candidates in sources and include the matching design_selection entry. "
+                     "preserve all UI obligations, and return complete browser actions. When ui_design.study.selection is present, "
+                     "apply its plan and cite every selected DESIGN.md URL from design_candidates in sources with its own "
+                     "design_selection entry. Otherwise cite at least one exact candidate when supplied. "
                      "Independent browser review and "
                      "original human approval still follow. Never approve your own prototype.",
         "design": "Write the scoped architecture Markdown: boundaries, invariants, APIs, concurrency, migrations and "
@@ -696,7 +700,7 @@ def author_instructions(stage, purpose=None, *, controlled_fields=False, product
         "readme": "Edit scoped project documentation and placeholder configuration examples, with reproducible local "
                   "environment setup, locked dependencies, startup and checks. Preserve upstream contracts and product code.",
     }
-    if purpose in (SELECT, DRAW):
+    if purpose in (SELECT, CHOOSE, DRAW, PAIR):
         roles["prototype"] = "Follow the scoped visual study instruction and return the supplied metadata schema."
     if stage not in roles:
         raise StateConflict("Unknown direct author stage")

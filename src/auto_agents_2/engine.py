@@ -1531,7 +1531,8 @@ class WorkflowEngine:
         from .repair_history import MethodAssessment, RepairAssessment
         if schema in (ScheduleProposal, ScheduleAssessment, RepairAssessment, MethodAssessment):
             return context, schema
-        if workspace_access and workspace_access.purpose in {"visual_nomination", "visual_compositions", "visual_comparison"}:
+        if workspace_access and workspace_access.purpose in {
+                "visual_nomination", "visual_compositions", "visual_comparison", "visual_direction", "visual_alternatives"}:
             return context, schema
         if stage == "provider_research":
             # Refresh only at a new logical call. ProposalRecovery keeps this input frozen.

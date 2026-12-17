@@ -19,6 +19,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 import httpx
 
 from .cleanup import finalize_async
+from .design_index import INDEX_VERSION, RAW, REPOSITORY, index_documents, search_order
 from .errors import AA2Error, PrototypeBrowserError, PrototypeBrowserStartupError
 from .evidence import NODE_RUNTIME_CACHES
 from .models import validate_browser_actions
@@ -50,8 +51,9 @@ class DesignCatalog:
     async def candidates(self, requirement_text: str) -> list[dict]:
         index = self.cache / "index.json"
         data = json.loads(index.read_text()) if index.exists() else {}
-        if data.get("source") != "git-commit":
-            data = await self._git_catalog()
+        if data.get("source") != "git-commit" or (
+                (self.cache / "repository/.git").is_dir() and data.get("profile_version") != INDEX_VERSION):
+            data = await self._git_catalog(data) if data.get("source") == "git-commit" else await self._git_catalog()
             atomic_write(index, json.dumps(data))
         return self._candidates(data, requirement_text)
 
@@ -68,6 +70,9 @@ class DesignCatalog:
         async with async_file_lock(shared.root / "locks/design-catalog.lock"):
             if target.exists():
                 data = read_json(target / "index.json")
+                if data.get("profile_version") != INDEX_VERSION and (target / "repository/.git").is_dir():
+                    data = await cls(target, sandbox, proxy=proxy)._git_catalog(data)
+                    atomic_write(target / "index.json", json.dumps(data))
             else:
                 with resources.temporary("design-catalog") as scratch:
                     data = await cls(scratch, sandbox, proxy=proxy)._git_catalog()
@@ -89,12 +94,12 @@ class DesignCatalog:
         paths = [n["path"] for n in data.get("tree", []) if n["path"].endswith("DESIGN.md")]
         if not paths:
             raise AA2Error("Design catalog contains no DESIGN.md files")
-        words = requirement_text.lower().split()
-        paths.sort(key=lambda p: (-sum(w in p.lower() for w in words if len(w) > 2), p))
-        return [{"path": p, "url": f"https://raw.githubusercontent.com/VoltAgent/awesome-design-md/{sha}/{quote(p)}",
+        profiles = data.get("profiles", {})
+        paths.sort(key=search_order(profiles, requirement_text))
+        return [{**profiles.get(p, {}), "path": p, "url": f"{RAW}{sha}/{quote(p)}",
                  "revision": sha} for p in paths]
 
-    async def _git_catalog(self):
+    async def _git_catalog(self, existing=None):
         """Resolve an actual commit through public Git, without relying on API quota."""
         self.cache.mkdir(parents=True, exist_ok=True)
         repo = self.cache / "repository"
@@ -106,11 +111,17 @@ class DesignCatalog:
                 'all_proxy', 'http_proxy', 'https_proxy', 'no_proxy', 'git_config_parameters', 'git_config_count'}}
             route = ['-c', 'http.proxy=' + self.proxy, '-c', 'http.followRedirects=false']
 
-        async def command(args):
+        variables.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
+
+        async def command(args, batch=None):
+            if args[0] != "clone":
+                args = ["-C", str(repo), *args]
             process = await self.sandbox.spawn(["git", *route, "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", *args],
                                                self.cache, variables, [repo])
             try:
                 async with asyncio.timeout(120):
+                    if batch:
+                        process.stdin.write(batch)
                     stdout, stderr = await capture_output(process)
                 if process.returncode:
                     detail = stderr.decode(errors="replace")[-1500:]
@@ -119,18 +130,20 @@ class DesignCatalog:
                             "connection reset", "couldn't connect", "502", "503", "504")):
                         raise CatalogUnavailable("Design catalog could not be reached on the selected route")
                     raise AA2Error("Design catalog Git fetch failed: " + detail)
-                return stdout.decode()
+                return stdout
             finally:
                 await self.sandbox.stop(process)
 
         if not (repo / ".git").exists():
             if repo.exists():
                 shutil.rmtree(repo)
-            await command(["clone", "--depth", "1", "--filter=blob:none", "--no-checkout", "--single-branch", "--branch", "main",
-                           "https://github.com/VoltAgent/awesome-design-md.git", str(repo)])
-        sha = (await command(["-C", str(repo), "rev-parse", "HEAD"])).strip()
-        paths = (await command(["-C", str(repo), "ls-tree", "-r", "--name-only", "-z", "HEAD"])).split("\0")
-        return {"source": "git-commit", "sha": sha, "tree": [{"path": path} for path in paths if path]}
+            await command(["clone", "--depth", "1", "--filter=blob:limit=1m", "--no-checkout",
+                           "--single-branch", "--branch", "main", REPOSITORY, str(repo)])
+        if existing is None:
+            sha = (await command(["rev-parse", "HEAD"])).decode().strip()
+            paths = (await command(["ls-tree", "-r", "--name-only", "-z", sha])).decode().split("\0")
+            existing = {"source": "git-commit", "sha": sha, "tree": [{"path": path} for path in paths if path]}
+        return await index_documents(self.cache, existing, command)
 
 
 class PreviewServer:
