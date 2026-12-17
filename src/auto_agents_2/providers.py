@@ -1451,10 +1451,11 @@ class ProviderRouter:
             prepared.response_fields_version = 4
         elif (not pinned_presentation(self.store, run_id, operation)
               and (context.keys() & {"controller_review_basis", "prototype_review_basis", "scope_allocation",
-                                     "controller_acceptance_rows",
+                                     "controller_acceptance_rows", "controller_research_base",
                                      "controller_evidence_capabilities", "controller_research_acquisition",
                                      "delivery_design_input", "delivery_design_transition", "comparison_hash",
-                                     "recording_review_binding"} or (context.get("workspace_authoring") or {}).get("repair_basis"))):
+                                     "recording_review_binding"} or (context.get("workspace_authoring") or {}).get("repair_basis")
+                                     or (context.get("workspace_authoring") or {}).get("contracts", {}).get("research_workflow"))):
             coverage = (context.get("controller_review_basis") or {}).get("scope") == "coverage_review"
             dispositions = (context.get("authority_completion") or {}).get("prior_findings")
             prepared.response_fields_version = VERSION if dispositions else min(VERSION, 2 if coverage else 1)

@@ -55,7 +55,7 @@ def reserve(store, run, operation, candidate, document, retrieved):
     from .research_review_operation import LEGACY, PENDING, SUCCESSOR
 
     pending = store.get(run, PENDING) or {}
-    if (candidate is None or pending.get("spec", {}).get("purpose") != "research"
+    if (candidate is None or pending.get("spec", {}).get("purpose") not in {"research", "research_recovery"}
             or pending.get("phase") != "sealed" or pending.get("integrated")
             or not pending.get("capture_appendix") or pending.get("candidate") != candidate.model_dump()
             or pending.get("document") != document or pending.get("retrieved") != retrieved
@@ -88,14 +88,72 @@ def reserve(store, run, operation, candidate, document, retrieved):
     store.checkpoints(run, {}, publication=publish)
 
 
-def policy(store, run, operation, pending, scope):
+def policy(store, run, operation, pending, scope, *, schedule=None):
     marker = store.get(run, review_key(operation))
     if marker is None:
         return None
     version = marker.get("version") if isinstance(marker, dict) else None
     if not scope or version not in (LEGACY_VERSION, VERSION) or marker != _binding(pending, operation, scope, version):
         raise StateConflict("研究审查缺少相符的报告、资料或验收范围。")
-    return {"version": version, "blocking_clauses": sorted(scope)}
+    policy = {"version": version, "blocking_clauses": sorted(scope)}
+    from . import research_report
+    if pending["spec"]["contracts"].get(research_report.FLOW) == research_report.CURRENT:
+        policy["targeted"] = True
+        if pending["spec"]["purpose"] == "research_recovery":
+            from .acceptance_clauses import criteria
+            from .research_operations import DIMENSIONS
+
+            doc = pending["document"]
+            claims = doc["acquisition_resolution"]["claims"]
+            links = {}
+            for op in doc["research_operations"]["operations"]:
+                cited = {c["source"] - 1 for field in DIMENSIONS for c in op[field]["citations"]}
+                for cid in op["clause_ids"]:
+                    links.setdefault(cid, set()).update(cited)
+            requirements = {row["id"]: row["clause"]["requirement_id"] for row in
+                            criteria({"acceptance_schedule": schedule}, "research") if row["id"] in scope}
+            policy["supported_sources"] = {
+                cid: sorted({index for row in claims if row["disposition"] == "supported"
+                             and req in row["requirement_ids"] for index in row["source_indexes"]
+                             if index in links.get(cid, set())})
+                for cid, req in requirements.items()}
+    return policy
+
+
+def review_positions(fields, basis, owner, item, observations):
+    """Only offered due positions may carry a product defect or evidence gap."""
+    import copy
+
+    policy = basis.get(KEY) or {}
+    if not policy.get("targeted"):
+        return
+    slots = fields.guide["criteria"]
+    allowed = {v: k for k, v in slots.items() if v in policy["blocking_clauses"]}
+    rows = {r["id"]: r for r in basis["criteria"]}
+    fields.guide["research_blocking_positions"] = {
+        slot: [rows[cid]["clause"]["requirement_id"], rows[cid]["clause"]["key"]]
+        for cid, slot in allowed.items()}
+    fields.guide["research_finding_rule"] = (
+        "Place each defect or evidence_gap once under its due research_blocking_positions slot. "
+        "Name related claims, operations and affected fields together in that finding. Select the matching "
+        "operation:<ID>:<dimension> observation keys when the issue can be localized. Check the same "
+        "condition across sibling endpoints and versions. Other positions admit only advisory notes or "
+        "a real dispute about the governing source. Do not assert unsupported coverage. Preserve missing "
+        "judgments and open concerns. Always reassess overall scope, previous objections and all due clauses.")
+    if inspection := policy.get("inspection"):
+        fields.guide["research_focus"] = {k: v for k, v in inspection.items() if k != "reusable"}
+    # The underlying validator still checks all mappings, statuses, authority and evidence.
+    support = copy.deepcopy(item)
+    restricted = support["properties"]["findings"]["items"]["properties"]["proof"]
+    restricted["properties"]["kind"]["enum"] = ["advisory", "source_dispute"]
+    fields.selections(restricted, "observation_refs", observations, multiple=True)
+    fields.defs["ResearchSupportingAnswer"] = support
+    table = owner["properties"]["coverage"]["properties"]
+    for slot, cid in slots.items():
+        if cid not in allowed:
+            table[slot] = {"anyOf": [{"$ref": "#/$defs/ResearchSupportingAnswer"}
+                                     if v.get("$ref") == "#/$defs/Answer_criteria" else v
+                                     for v in table[slot]["anyOf"]]}
 
 
 def _documents(basis):
@@ -133,7 +191,8 @@ def document_witnesses(basis):
         cid = row["id"]
         if (clause and not row["later"]
                 and row["gate"] == clause["owner"] == clause["due"] == "provider_research"
-                and clause["evidence"] == "external" and cid in decision["blocking_clauses"] and cid in mapped):
+                and clause["evidence"] == "external" and cid in decision["blocking_clauses"] and cid in mapped
+                and ("supported_sources" not in decision or decision["supported_sources"].get(cid))):
             witness = digest([cid, observations[REVIEW], observations["retrieved_sources"]])
             if row.get("witnesses") == [] or (decision["version"] == VERSION and row.get("witnesses") == [witness]):
                 result[cid] = witness

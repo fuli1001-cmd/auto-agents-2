@@ -1740,6 +1740,29 @@ matching captured bodies to the next author. The current independent review
 checks preservation and validates the required operations' input, limits,
 rejection and output rules against the authoritative sources.
 
+New managed authors register `research-workflow-v1` when reserving a candidate.
+This includes acquisition replacements. Both use the same direct workspace
+instructions, scoped operation checklist, generated appendix, review positions
+and independent approval. The appendix labels the author's declared version
+separately from page metadata and capture time. Initial proposals may group
+independent claims about the same document version. The controller expands
+them into distinct source rows before collection and preserves every claim ID
+through recovery. The document ledger continues to admit each URL separately.
+
+For a scoped revision the previous authorized stage return binds the exact
+earlier candidate, baseline, upstream inputs and scope. A failed acquisition
+can supply a sealed draft without a verdict when the recorded attempt and
+permit match it. An actual review rejection carries the review identity through
+replanning and crash recovery. A new candidate inherits the draft through the
+usual candidate initialization. The author selects retained source rows and
+operations in final order, edits the report in place and can explicitly retain
+prior claim dispositions. The controller rebinds one-based checklist citations
+and zero-based evidence indexes through the selected source identities.
+Ambiguous selections, lost dependencies, missing answers and conflicting edits
+cannot approve the candidate. Review and publication use the complete result.
+Large acquisition histories remain available as exact materials alongside the
+current claims, outcomes, restrictions and failure observations.
+
 For new ordinary reports with accepted research clauses, the author uses a
 structured checklist mapped to those clauses. Each operation records inputs,
 limits, rejection behavior and results with cited source sections, or explains
@@ -1763,6 +1786,22 @@ review's earlier advisories remain available as handoff notes during repair,
 while the repair feedback identifies the blocking problems. The original
 acceptance schedule and the full independent research gate continue to apply.
 Existing started reviews retain their original request and decisions.
+
+Scoped review offers defect and evidence-gap fields only at due clause
+positions. Advisory notes and genuine source disputes retain their original
+handling. An operation and dimension can be selected as a bound observation.
+For an unchanged scope, unambiguously delimited operation sections can support
+explicit reaffirmation of earlier satisfied local judgments. Changes to the
+body, checklist, source snapshots, claim links, related operations or prior
+disputes expand the recheck. Ambiguous ownership, a changed global contract
+or a changed correction requires fresh assessment. Entire-report approval
+and the decision on every due clause remain independent.
+
+Repair history preserves the original topic and trial ledgers. A rule-authorized
+research return can distinguish independent issues only when verified review
+receipts identify different operations and dimensions with disjoint captured
+documents under the same catalogue. Ambiguity, required diagnosis, repeated
+re-entry or recorded method trials retain the normal comparison path.
 
 For an external evidence clause owned by and due at provider research, the
 scoped reviewer can select the captured source set bound to the clause and

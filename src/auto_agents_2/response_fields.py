@@ -397,6 +397,8 @@ class ResponseFields:
                 "Identify supporting operations, sources and unknowns in reason. Reject insufficient "
                 "evidence. Documentation cannot verify account permissions or live execution.")
         inspection = basis.get("intake_contract", {}).get("inspection")
+        if basis["scope"] == "research":
+            inspection = (basis.get("research_decisions") or {}).get("inspection")
         reusable = inspection["reusable"] if inspection and not supplement else {}
 
         def bind(cid, row):
@@ -414,9 +416,10 @@ class ResponseFields:
 
         self.positions(owner, field, item, [r["id"] for r in current], prefix="c", name="criteria", identity=bind)
         if reusable:
-            owner["properties"]["requirements_preserved"]["description"] = (
-                "True only after checking the whole current contract, both assessment parts and "
-                "all prior concerns against the full submitted input and answers.")
+            if basis["scope"] != "research":
+                owner["properties"]["requirements_preserved"]["description"] = (
+                    "True only after checking the whole current contract, both assessment parts and "
+                    "all prior concerns against the full submitted input and answers.")
             self.guide["confirmed_rule"] = (
                 "Only for eligible unchanged criteria, select 'confirmed' to reaffirm the previous "
                 "judgment and reason after checking all dependencies. Otherwise supply a fresh assessment "
@@ -474,6 +477,9 @@ class ResponseFields:
         goals = {f"g{i}": c["id"] for i, c in enumerate(references, 1)}
         self.guide.update(observations=observations, criterion_references=goals)
         proof_node = self.defs["PlanFindingEvidence"] if plan else proof
+        if basis["scope"] == "research":
+            from .research_gate import review_positions
+            review_positions(self, basis, owner, item, observations)
         self.selections(proof_node, "observation_refs", observations, multiple=True)
         for name in ("TechnicalChoice", "ObligationSource", "AmendmentAssessment"):
             if name in self.defs:
@@ -658,6 +664,15 @@ class ResponseFields:
 
     def _recovery(self):
         ctx = self.context
+        retained_claims = {}
+        if "controller_research_base" in ctx:
+            from .research_edits import presentation
+            retained_claims = presentation(self)
+        elif (ctx.get("workspace_authoring", {}).get("contracts", {}).get("research_workflow")
+              and not ctx.get("workspace_metadata_correction") and not ctx.get("controller_research_acquisition")
+              and "sources" in self.schema["properties"]):
+            from .research_edits import split_sources
+            split_sources(self)
         if self.version == 4 and ctx.get("intake_supplement") and "Correction" in self.defs:
             item = deepcopy(self.defs["Correction"])
             remove(item, "slot")
@@ -697,8 +712,16 @@ class ResponseFields:
                 self.fixed(node, episode_id=research["episode_id"])
                 item = deepcopy(self.defs["ClaimDisposition"])
                 remove(item, "claim_id")
+                def claim(cid, row):
+                    if row == "retain":
+                        return {**retained_claims[cid], "_retain": True}
+                    return {**row, "claim_id": cid}
                 self.positions(node, "claims", item, [r["id"] for r in research["claims"]], prefix="q", name="claims",
-                               identity=lambda cid, row: {**row, "claim_id": cid})
+                               identity=claim)
+                for slot, cid in self.guide["claims"].items():
+                    if cid in retained_claims:
+                        table = node["properties"]["claims"]["properties"]
+                        table[slot] = {"anyOf": [*table[slot]["anyOf"], {"type": "string", "enum": ["retain"]}]}
                 remove(node, "status")
                 self.then(node, lambda row: {**row, "status": resolution_status(
                     row["claims"], row["missing_information"], len(research["claims"]))})

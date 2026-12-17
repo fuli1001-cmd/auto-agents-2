@@ -10,6 +10,8 @@ from .util import digest
 PATH = "docs/aa2/provider_research.md"
 LEGACY = "research-report-v1"
 VERSION = "research-report-v2"
+FLOW = "research_workflow"
+CURRENT = "research-workflow-v1"
 START = "<!-- aa2:research-captures:start -->"
 END = "<!-- aa2:research-captures:end -->"
 SCOPE = (
@@ -47,6 +49,26 @@ def needs_appendix(pending):
     return active(pending) and "retrieved" in pending and "capture_appendix" not in pending
 
 
+def author_rules(contracts):
+    from .research_dates import SOURCE_RULE
+
+    rules = [
+        SCOPE, SOURCE_RULE,
+        "The controller records the article date or its absence, capture time and hash. Leave these to "
+        "the appendix. Use sources[].version for the applicable API/model version and any required revision. "
+        "Use one independently verifiable claim per source row. Split compound claims with different support "
+        "or necessity into separate rows, even at the same URL. A claim about task status does not establish "
+        "billing or usage fields. Distinguish optional comparison sources from required routes. "
+        "Check the exact version and endpoint for each field and exercise the same constraint across "
+        "related endpoints, including combinations, modes, defaults and explicit exceptions.",
+    ]
+    if research_operations.SCOPE in contracts:
+        rules.extend([research_operations.AUTHOR_RULE, research_gate.AUTHOR_RULE,
+                      "Start each operation section with a Markdown heading beginning with its exact ID. "
+                      "Keep shared policy and cross-operation rules separate. Preserve unrelated sections verbatim."])
+    return "\n".join(rules)
+
+
 def _body_without_appendix(text):
     if START not in text and END not in text:
         return text.rstrip()
@@ -56,7 +78,7 @@ def _body_without_appendix(text):
     return before.rstrip()
 
 
-def render(engine, rid, document, retrieved, *, article_dates=False):
+def render(engine, rid, document, retrieved, *, article_dates=False, versions=False):
     from .research_article_dates import article_date
     from .research_documents import validate_capture
 
@@ -69,9 +91,10 @@ def render(engine, rid, document, retrieved, *, article_dates=False):
     body = _body_without_appendix(original)
     lines = [START, "## 官方资料采集记录", ""]
     if article_dates:
+        version_column = " 声明的 API 或型号版本 |" if versions else ""
         lines += ["文章更新时间取自网页标注。采集时间取自 AA2 的原始采集记录，统一使用 UTC。", "",
-                  "| 来源序号 | 官方资料 | 文章更新时间 | 采集时间（UTC） | 正文 SHA-256 |",
-                  "| --- | --- | --- | --- | --- |"]
+                  f"| 来源序号 | 官方资料 |{version_column} 文章更新时间 | 采集时间（UTC） | 正文 SHA-256 |",
+                  "|" + " --- |" * (6 if versions else 5)]
     else:
         lines += ["以下时间由 AA2 从原始采集记录写入，统一使用 UTC。", "",
                   "| 来源序号 | 官方资料 | 采集时间（UTC） | 正文 SHA-256 |", "| --- | --- | --- | --- |"]
@@ -93,6 +116,9 @@ def render(engine, rid, document, retrieved, *, article_dates=False):
         time = datetime.fromtimestamp(capture["captured_at"], timezone.utc).isoformat(timespec="seconds")
         fields = [str(index), label]
         if article_dates:
+            if versions:
+                version = " ".join(source.get("version", "").split()) or "未声明"
+                fields.append(escape(version).replace("|", "&#124;").replace("`", "&#96;"))
             fields.append(checked[stamp] or "未见明确日期")
         lines.append("| " + " | ".join([*fields, time, f"`{capture['artifact']['hash']}`"]) + " |")
     if sources:
@@ -107,7 +133,8 @@ def seal(engine, rid, pending):
     ref = CandidateRef.model_validate(pending["candidate"])
     document = pending["document"]
     report_version = version(pending)
-    text = render(engine, rid, document, pending["retrieved"], article_dates=report_version == VERSION)
+    text = render(engine, rid, document, pending["retrieved"], article_dates=report_version == VERSION,
+                  versions=pending["spec"]["contracts"].get(FLOW) == CURRENT)
     candidates = engine.authoring.candidates
     receipt = None
     if text != engine.authority.document_text(document["document_refs"][0]):
@@ -208,7 +235,10 @@ def context_for_repair(get, generation, upstream, *, guard=None):
     previous, feedback, notes = binding
     ref, = previous["document"]["document_refs"]
     operations = previous["document"].get("research_operations")
+    followup = previous["document"].get("research_followup")
     return {"research_revision": {"report": ref, "feedback": feedback, "instruction": REVISION,
                                   **({"notes": notes} if notes else {}),
+                                  **({"unverified": followup} if followup and
+                                     previous["spec"]["contracts"].get(FLOW) == CURRENT else {}),
                                   **({"checklist": operations} if operations is not None else {})},
             "retrieved_sources": previous["retrieved"]}

@@ -102,7 +102,7 @@ def test_omitted_slot_and_wrong_due_stage_cannot_clear_a_gap():
         validate_review(review, basis)
 
 
-def scenario(project, monkeypatch, mode, *, external=False):
+def scenario(project, monkeypatch, mode, *, external=False, revision=False):
     project.mkdir()
     (project / "README.md").write_text("Offline baseline")
     ConfigStore(project).initialize()
@@ -132,8 +132,13 @@ if context.get("workspace_authoring", {}).get("stage") == "clarify":
     result["acceptance_schedule"].append({**result["acceptance_schedule"][0],
         "key": "protocol", "owner": "provider_research", "due": "provider_research", "evidence": "external"})
 if scope := context.get("research_operation_scope"):
-    result["research_operations"] = dict(operations=[], non_operation_clauses=[
-        dict(clause_id=k, reason="Initial source missing") for k in scope])
+    if context["workspace_authoring"]["contracts"].get("research_workflow"):
+        assert "Before writing the report" in context["research_instructions"]
+    citation = dict(source=len(result["sources"]), section="Fixture")
+    detail = dict(status="documented", detail="Fixture rule", citations=[citation])
+    result["research_operations"] = dict(non_operation_clauses=[], operations=[
+        dict(id="read", name="Read protocol", clause_ids=list(scope), input=detail,
+             limits=detail, rejections=detail, results=detail)])
 if supplement := context.get("research_review_completion"):
     assert len(supplement["pending_criterion_ids"]) == 1
     assert supplement["research_document_evidence"]
@@ -141,6 +146,27 @@ if supplement := context.get("research_review_completion"):
     auth = result["authority"]
     auth["coverage"] = [c for c in auth["coverage"] if c["criterion_id"] in supplement["pending_criterion_ids"]]
     auth["coverage"][0]["reason"] += " [observation:" + next(iter(supplement["research_document_evidence"].values())) + "]"
+sys.argv[2] = json.dumps(result)''')
+    if revision:
+        script = script.replace('doc.write_text(revised_method if correction else bad_method)', '''
+    if "controller_research_base" in context:
+        assert doc.exists() and "## read" in doc.read_text()
+        assert "research_revision" in context["controller_answer_positions"]
+    doc.write_text("## read Protocol\\n" + ("Fixed" if context.get("research_revision") else "Draft"))
+''').replace('        assert "stage:research-gap:1"', '        if not context.get("research_revision"): assert "stage:research-gap:1"'
+    ).replace('        assert context["research"]["research_followup"]',
+              '        if not context.get("research_revision"): assert context["research"]["research_followup"]'
+    ).replace('sys.argv[2] = json.dumps(result)', '''
+if context.get("review_kind") == "research" and not context.get("research_revision"):
+    result = authority_review(context, approved=False).model_dump(mode="json")
+    result["authority"]["findings"][0]["observation_refs"] = ["operation:read:input"]
+elif context.get("research_revision") and "workspace_authoring" in context:
+    assert context["research_revision"]["feedback"] and context["controller_research_base"]["claims"]
+    assert context["research_revision"]["unverified"][0]["information"] == "Runtime evidence"
+    assert context["research_revision"]["checklist"]["same_content"]
+    result["sources"] = ["s1"]
+    result["research_operations"]["operations"] = ["read"]
+    result["acquisition_resolution"] = dict(claims={"q1":"retain","q2":"retain"}, missing_information=[])
 sys.argv[2] = json.dumps(result)''')
     monkeypatch.setattr(transport, "_WORKFLOW_RESPONSE", script)
     transport.fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}", case="research-lineage-gaps")
@@ -170,6 +196,26 @@ sys.argv[2] = json.dumps(result)''')
     return engine, captures
 
 
+async def test_404_then_review_rejection_preserves_parent_checks_and_source_bindings(tmp_path, monkeypatch):
+    engine, calls = scenario(tmp_path / "project", monkeypatch, "later_verification", external=True, revision=True)
+    result = await engine.start(requirements_text="Preserve the committed README.", stop_after="provider_research")
+    run, store = result["id"], engine.store
+    assert result["data"]["pause_reason"] == "requested_stage_boundary"
+    pending = store.get(run, "candidate/provider_research")
+    prior = store.get(run, "recovery/gate-history/1")["checkpoints"]["candidate/provider_research"]
+    assert pending["parent"] == prior["candidate"] and prior["parent"]
+    assert pending["document"]["sources"] == prior["document"]["sources"]
+    assert "声明的 API 或型号版本" in engine.authority.document_text(pending["document"]["document_refs"][0])
+    assert pending["document"]["research_operations"] == prior["document"]["research_operations"]
+    assert pending["document"]["acquisition_resolution"]["claims"] == prior["document"]["acquisition_resolution"]["claims"]
+    assert pending["retrieved"][0]["retrieval"]["acquisition_receipt"]["reused"]
+    assert sorted(calls) == ["https://docs.example.test/cached", "https://docs.example.test/spec"]
+    text = engine.authority.document_text(pending["document"]["document_refs"][0])
+    assert "Fixed" in text and text.count("官方资料采集记录") == 1
+    assert engine.authority.accepted(run, "provider_research", store.get(run, "provider_research"))
+    assert not any(e["kind"] == "repair.diagnosis" for e in store.events(run))
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_replacement_document_evidence_on_first_review_and_frozen_supplement(tmp_path, monkeypatch, legacy):
     from auto_agents_2.candidate_workspace import CandidateSpec
@@ -179,6 +225,7 @@ async def test_replacement_document_evidence_on_first_review_and_frozen_suppleme
     store = engine.store
     reserve = CandidateSpec.for_run
     if legacy:
+        monkeypatch.setattr("auto_agents_2.research_edits.managed", lambda _: False)
         def old_reservation(*args, **kwargs):
             kwargs.get("contracts", {}).pop("research_acquisition_evidence", None)
             return reserve(*args, **kwargs)
@@ -241,14 +288,21 @@ async def test_managed_sealed_research_gap_correction(tmp_path, monkeypatch, cas
     assert sum(s.startswith("research-gap-review/") for s in starts) == 1
     assert sum(s.startswith("provider_research/workspace/") for s in starts) == 2
     assert sorted(calls) == ["https://docs.example.test/cached", "https://docs.example.test/spec"]
-    assert store.get(rid, "candidate/provider_research")["candidate"] == pending["candidate"]
+    current = store.get(rid, "candidate/provider_research")
     accepted = store.get(rid, "provider_research")
     if case == "resume":
+        from auto_agents_2.research_report import collection_document
+
+        original = collection_document(engine.artifacts, current)
+        assert original["document_refs"] == pending["document"]["document_refs"]
+        assert {**current["candidate"], "seal": original["document_refs"][0]["seal"]} == pending["candidate"]
+        assert "文章更新时间" in engine.authority.document_text(accepted["document_refs"][0])
         assert result["data"]["pause_reason"] == "requested_stage_boundary"
         assert accepted["acquisition_resolution"]["status"] == "ready"
         assert accepted["research_followup"][0]["information"] == "Runtime evidence"
         assert engine.authority.accepted(rid, "provider_research", accepted)
     else:
+        assert current["candidate"] == pending["candidate"]
         assert accepted is None and "research-review" not in starts
         assert result["status"] == "PAUSED"
         fault = store.get(rid, "recovery/current-fault")

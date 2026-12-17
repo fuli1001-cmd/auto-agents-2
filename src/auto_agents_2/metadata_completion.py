@@ -107,7 +107,12 @@ def author_evidence(engine, spec, context, schema, ref, invalid):
         rows = completion_dispatch.rejected(store, engine.artifacts, db, get, run=rid, stage=spec.stage,
             operation=operation, provider=provider, selection=selected, attempt=writer["attempt"],
             identity=identity, role="author")
-        if data.get("parent") or intake_edits.KEY in spec.contracts:
+        if "research_edits" in spec.contracts:
+            from .research_edits import bind_parent
+            bind_parent(get, rows, ref, data, engine.authoring.candidates)
+            if writer["request"] != digest([spec.model_dump(), phase["base"], context, data["parent"]]):
+                raise ControllerContractError("metadata_correction_registration")
+        elif data.get("parent") or intake_edits.KEY in spec.contracts:
             if (not data.get("parent") or spec.contracts.get(intake_scope.FOCUS) != intake_scope.VERSION
                     or intake_edits.KEY not in spec.contracts
                     or writer["request"] != digest([spec.model_dump(), phase["base"], context, data["parent"]])):

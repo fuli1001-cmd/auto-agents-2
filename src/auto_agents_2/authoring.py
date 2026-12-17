@@ -54,8 +54,12 @@ def registered_author_schema(stage, purpose, spec):
         schema = IntakeEdits if KEY in spec["contracts"] else ScopedIntakeMetadata
         if schema is ScopedIntakeMetadata and spec["contracts"].get(intake_matrix.KEY, intake_matrix.EMPTY) != intake_matrix.EMPTY:
             schema = intake_matrix.MappedIntake
-    if (stage, purpose) == ("provider_research", "research") and spec["contracts"].get(SCOPE):
-        schema = ResearchOperationsMetadata
+    if stage == "provider_research" and spec["contracts"].get(SCOPE):
+        from .research_acquisition import ScopedResearchRecovery
+        if purpose == "research":
+            schema = ResearchOperationsMetadata
+        elif purpose == "research_recovery":
+            schema = ScopedResearchRecovery
     return repair_metadata(schema) if schema is not None and spec.get("repair_basis") else schema
 
 
@@ -75,6 +79,10 @@ def author_context(spec, context):
     """Exact controller workspace contract supplied with a writer request."""
     from . import intake_contract, intake_edits, intake_matrix, intake_scope
     from .intake_evidence import CROSSCHECK
+    if spec.stage == "provider_research":
+        from . import research_report
+        if spec.contracts.get(research_report.FLOW) == research_report.CURRENT:
+            context = {**context, "research_instructions": research_report.author_rules(spec.contracts)}
     if spec.purpose == "research_recovery" and spec.contracts.get("research_gaps") == "research-gaps-v1":
         context = {**context, "research_gap_instructions": (
             "Give one disposition per original claim. For a necessary unsupported fact select blocked and "

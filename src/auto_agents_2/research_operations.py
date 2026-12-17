@@ -128,3 +128,8 @@ def add_criteria(body, checklist):
     body["criteria"].extend({**common, "id": "stage:research-operation-" + row["id"],
         "statement": "Check the documented input, limits, rejections and results for " + row["name"],
         "clause_ids": row["clause_ids"]} for row in checklist["operations"])
+    if (body.get("research_decisions") or {}).get("targeted"):
+        for operation in checklist["operations"]:
+            for field in DIMENSIONS:
+                key = f"operation:{operation['id']}:{field}"
+                body["observations"][key] = digest([operation["clause_ids"], operation["name"], operation[field]])

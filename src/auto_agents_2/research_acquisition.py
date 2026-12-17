@@ -20,6 +20,7 @@ from .errors import (
 from .faults import HumanIntervention, HumanRequirement, StateConflict
 from .models import DocumentMetadata, DocumentResult, Record
 from .research_contract import research_source_url_error
+from .research_operations import ResearchChecklist
 from .util import digest
 
 CURRENT = "recovery/research-acquisition/current"
@@ -66,6 +67,10 @@ class ResearchRecoveryMetadata(DocumentMetadata):
     acquisition_resolution: AcquisitionResolution
 
 
+class ScopedResearchRecovery(ResearchRecoveryMetadata):
+    research_operations: ResearchChecklist
+
+
 class ResearchFollowup(Record):
     information: str
     disposition: Literal["later_verification", "documented_unknown"]
@@ -76,6 +81,16 @@ class ResearchFollowup(Record):
 class ClassifiedRecoveryMetadata(ResearchRecoveryMetadata):
     """Controller materialization only. Never offered as an author schema."""
     research_followup: list[ResearchFollowup] = Field(min_length=1)
+
+
+class ClassifiedScopedRecovery(ClassifiedRecoveryMetadata):
+    research_operations: ResearchChecklist
+
+
+def recovery_schema(*, scoped, classified=False):
+    if classified:
+        return ClassifiedScopedRecovery if scoped else ClassifiedRecoveryMetadata
+    return ScopedResearchRecovery if scoped else ResearchRecoveryMetadata
 
 
 def resolution_status(claims, missing, expected):
@@ -595,7 +610,8 @@ class ResearchAcquisitionRecovery:
             # Durable observation precedes the normal Replan exception. Resume it,
             # rather than reacquiring the same failed candidate after a crash.
             from .engine import Replan
-            raise Replan("provider_research", pending["reason"], diagnostic="research_source")
+            raise Replan("provider_research", pending["reason"], diagnostic="research_source",
+                         repair_review=pending.get("repair_review"))
         if pending:
             history = self.store.get(rid, f"recovery/gate-history/{pending['generation']}", {})
             transition = history.get("pending", {})
@@ -762,11 +778,12 @@ class ResearchAcquisitionRecovery:
             return
         raw = document.model_dump() if hasattr(document, "model_dump") else document
         try:
-            schema = ResearchRecoveryMetadata if raw.get("output_protocol") == "workspace-files-v1" else ResearchRecoveryDocument
-            if schema is ResearchRecoveryMetadata and "research_followup" in raw:
-                from .research_gaps import verify
-                verify(self.engine, rid, raw, record)
-                schema = ClassifiedRecoveryMetadata
+            schema = ResearchRecoveryDocument
+            if raw.get("output_protocol") == "workspace-files-v1":
+                schema = recovery_schema(scoped="research_operations" in raw, classified="research_followup" in raw)
+                if "research_followup" in raw:
+                    from .research_gaps import verify
+                    verify(self.engine, rid, raw, record)
             resolution = schema.model_validate(raw).acquisition_resolution
         except ValueError as exc:
             raise InvalidStructuredResponse("Research recovery requires its original-claim disposition map") from exc
@@ -826,14 +843,14 @@ class ResearchAcquisitionRecovery:
         updated = {**record, "rejected_reviews": [*failures, failed]}
         if not duplicate:
             updated["pending"] = {"generation": self.store.run(rid)["data"].get("replans", 0),
-                "candidate_hash": digest(document), "reason": reason}
+                "candidate_hash": digest(document), "reason": reason, "repair_review": digest(serialized)}
         else:
             updated.pop("pending", None)
         self.store.checkpoint(rid, PREFIX + record["id"], updated)
         if duplicate:
             self.block(rid, "Independent research review rejected the same evidence again without progress.", document)
         from .engine import Replan
-        raise Replan("provider_research", reason, diagnostic="research_source")
+        raise Replan("provider_research", reason, diagnostic="research_source", repair_review=digest(serialized))
 
     def block(self, rid, reason, document, *, gap_review=None):
         record = self.active(rid)

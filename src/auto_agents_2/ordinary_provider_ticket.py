@@ -886,6 +886,11 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
                                  and recovery is not None and "candidate/clarify" in rows)
             if ordinary_clarification or coverage_decision:
                 _bind_clarification_parent(store, db, get, rows, ref, data, candidates)
+            elif (spec["stage"] == "provider_research" and "research_edits" in spec["contracts"]
+                  and (stage, access.purpose) in {("provider_research", spec["purpose"]),
+                                                  ("review", "research_review"), ("review", "protection_review")}):
+                from .research_edits import bind_parent
+                bind_parent(get, rows, ref, data, candidates)
             elif (stage, access.purpose) in {("prototype", "prototype"), ("review", "prototype_review")}:
                 if not (access.mode == "read_only" and rows["prototype/pending"].get("scope_reassessment")):
                     _bind_prototype_reentry_parent(db, get, rows, ref, data, candidates)

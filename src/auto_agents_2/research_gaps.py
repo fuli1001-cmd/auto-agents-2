@@ -73,7 +73,8 @@ def materialize(original, decisions, schedule):
         rows = [schedule[key] for key in choice.schedule_rows]
         followup.append({"information": information, "disposition": choice.disposition,
                          "reason": choice.reason, "evidence_rows": rows})
-    return acquisition.ClassifiedRecoveryMetadata.model_validate({
+    schema = acquisition.recovery_schema(scoped="research_operations" in original, classified=True)
+    return schema.model_validate({
         **original, "research_followup": followup,
         "acquisition_resolution": {**resolution, "status": "ready", "missing_information": []}})
 
@@ -89,12 +90,12 @@ def _writer(engine, rid, pending, ref, record):
     integration = Path(pending["integration"])
     _require(spec.run == ref.run == rid and spec.stage == spec.operation == STAGE
              and spec.purpose == "research_recovery" and spec.allowed_paths == [research_report.PATH]
-             and not pending.get("parent") and not pending.get("integrated") and "retrieved" not in pending
+             and not pending.get("integrated") and "retrieved" not in pending
              and pending["phase"] == "sealed" and data["status"] == "EXECUTION_AUTHORIZED"
              and data["author_seal"] == ref.seal and data["spec"] == pending["spec"]
              and pending["candidate"] == writer.get("candidate") == ref.model_dump()
              and writer.get("status") == "sealed" and writer.get("context") == author_context(spec, pending["request"])
-             and writer.get("request") == digest([pending["spec"], pending["base"], writer["context"], None])
+             and writer.get("request") == digest([pending["spec"], pending["base"], writer["context"], pending["parent"]])
              and data["baseline_commit"] == pending["base"] == git(integration, "rev-parse", "HEAD")
              and pending["baseline_hash"] == tree_hash(integration))
     access = WorkspaceAccess.model_validate(writer["access"])
@@ -103,8 +104,9 @@ def _writer(engine, rid, pending, ref, record):
              and access.input_seal == data["input_seal"]
              and access.candidate.model_copy(update={"seal": ref.seal}) == ref
              and invocation.get("result") == writer["metadata"])
+    from .authoring import registered_author_schema
     prepared, schema = engine._prepare_invocation_context(
-        STAGE, writer["context"], acquisition.ResearchRecoveryMetadata, Path(ref.source), rid, op, access)
+        STAGE, writer["context"], registered_author_schema(STAGE, spec.purpose, spec), Path(ref.source), rid, op, access)
     receipt = engine._retained_ordinary_completion(
         STAGE, prepared, schema, Path(ref.source), rid, op, access, digest(access.input_seal), invocation,
         require_retired_cleanup=True)
@@ -118,14 +120,25 @@ def _writer(engine, rid, pending, ref, record):
     _require(native["ordinary_transport"]["logical_attempt"] == writer["attempt"])
     keys = [key, "invocation/" + op, "provider-result/" + op, "infra/" + op + "/" + provider,
             "candidate-cleanup/" + writer["attempt"], "provider-cleanup/" + native["attempt"]]
-    return {k: digest(store.get(rid, k)) for k in keys}
+    guards = {k: digest(store.get(rid, k)) for k in keys}
+    if pending["parent"] or data["parent"]:
+        from .research_edits import bind_parent
+        rows = {}
+        bind_parent(lambda k: store.get(rid, k), rows, ref, data, engine.authoring.candidates)
+        # The current report and active episode have their own publication guards.
+        for name in (PENDING, acquisition.CURRENT, acquisition.PREFIX + record["id"]):
+            rows.pop(name, None)
+        guards.update({k: digest(v) for k, v in rows.items()})
+    return guards
 
 
 def verify(engine, rid, document, record):
     """Rebuild the correction on resume and again before accepting the independent verdict."""
     store = engine.store
     pending = store.get(rid, PENDING) or {}
-    key = PREFIX + digest([record["id"], pending.get("candidate")])
+    collected = research_report.collection_document(engine.artifacts, pending)
+    author_ref = {**pending["candidate"], "seal": collected["document_refs"][0]["seal"]}
+    key = PREFIX + digest([record["id"], author_ref])
     state = store.get(rid, key) or {}
     _require(state.get("result") and not state.get("blocked") and state.get("observations")
              and pending.get("gap_review") == digest(state)
@@ -133,8 +146,8 @@ def verify(engine, rid, document, record):
              and pending["document"] == document and all(digest(store.get(rid, name)) == sha
                 for name, sha in {**state["writer"], **state["observations"]}.items()))
     original = engine.artifacts.json(state["original"])
-    _require(digest(original) == state["proposal"] and engine.artifacts.json(state["result"]) == document
-             and materialize(original, state["items"], _schedule(store.get(rid, "clarify"))).model_dump() == document)
+    _require(digest(original) == state["proposal"] and engine.artifacts.json(state["result"]) == collected
+             and materialize(original, state["items"], _schedule(store.get(rid, "clarify"))).model_dump() == collected)
 
 
 async def classify(engine, rid, recovery, pending, ref, document):

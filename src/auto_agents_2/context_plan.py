@@ -436,6 +436,34 @@ class _Selection:
             out["selection"]["instruction"] = "Locate the claim in the supplied index/full text; missing context cannot support approval."
         return out
 
+    def acquisition(self, value):
+        """Keep original claims and every failure visible without repeating dispatches per URL."""
+        history = {key: value[key] for key in ("attempts", "documents")}
+        pointer = self.reference(history, "controller_research_acquisition.history",
+            "Full dispatches, attempts and outcomes for every URL. Check the original entries for "
+            "relevant sources, failures or restrictions. Never retry a denied or terminal operation.")
+        nested = {(ref["hash"], ref["kind"] == "research_response"): ref for ref in references(history)
+                  if {"kind", "bytes"} <= ref.keys()}
+        pointer["nested_materials"] = list(nested.values())
+        attempts = []
+        for attempt in value["attempts"]:
+            outcomes = []
+            for row in attempt["observations"]:
+                if row["status"] == "retrieved":
+                    observed = {k: v for k, v in row.items() if k != "retrieval"}
+                    capture = row["retrieval"]
+                    observed["retrieval"] = {k: capture[k] for k in
+                        ("artifact", "section_index", "captured_at", "final_url") if k in capture}
+                    outcomes.append(observed)
+                else:
+                    outcomes.append(row)
+            attempts.append({"id": attempt["id"], "generation": attempt["generation"], "observations": outcomes})
+        return {**{k: v for k, v in value.items() if k not in history}, "history": pointer,
+                "attempts": attempts, "documents": {
+                    url: [{k: v for k, v in row.items() if k in
+                          {"id", "status", "failure", "cause", "observed_failures", "boundary"}}
+                          for row in entry["outcomes"]] for url, entry in value["documents"].items()}}
+
     def prepare(self):
         context = self.original
         product = (context.get("controller_review_basis") or {}).get("intake_contract")
@@ -492,6 +520,14 @@ class _Selection:
             elif key == "source_sections" and self.purpose == "clarify" and len(value) > 64:
                 self.result.payload[key] = self.reference(value, key,
                     "Check every submitted section and table with the original text.", required=True)
+            elif (key == "controller_research_acquisition" and value.get("documents")
+                  and len(str(value)) > TEXT_INLINE and (self.purpose == "provider_research"
+                  and context.get("workspace_authoring", {}).get("contracts", {}).get("research_workflow")
+                  or self.purpose == "research" and context.get("research_decisions", {}).get("targeted"))):
+                self.result.payload[key] = self.acquisition(value)
+            elif key == "controller_research_base" and self.purpose == "provider_research" and len(str(value)) > TEXT_INLINE:
+                self.result.payload[key] = self.reference(value, key,
+                    "Frozen source positions, operation IDs and prior dispositions. Check their dependencies.", required=True)
             elif key == "controller_intake_base" and self.purpose == "clarify" and len(str(value)) > TEXT_INLINE:
                 self.result.payload[key] = self.reference(value, key,
                     "Reviewed draft. Use the frozen row handles for the requested local edits.", required=True)
@@ -505,7 +541,12 @@ class _Selection:
                                             for i, row in enumerate(value)]
             elif key == "research_revision":
                 text = self.artifacts.read(value["report"]["object"])
-                self.result.payload[key] = {**value, "report": self.reference(
+                revision = dict(value)
+                if (self.purpose == "provider_research" and revision.get("checklist") and
+                        revision["checklist"] == context.get("controller_research_base", {}).get("research_operations")):
+                    revision["checklist"] = {"source_ref": "controller_research_base.research_operations",
+                                             "same_content": True}
+                self.result.payload[key] = {**revision, "report": self.reference(
                     text, "research_revision.report", "Read the complete previously reviewed research draft", required=True)}
             elif key in {"unresolved_issues", "current_issues"} and isinstance(value, (list, dict)):
                 self.result.payload[key] = self.issues(value, key)

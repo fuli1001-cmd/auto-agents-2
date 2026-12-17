@@ -546,6 +546,12 @@ class RecoveryPolicy:
             observed = repair_history.observations(self.engine, rid, failure, suggested)
         history_guards, previous_attempts = repair_history.previous_attempts(self.store, rid, observed, permit_key)
         guards.update(history_guards)
+        independent = False
+        if (previous_attempts and controller_return and suggested.action == "provider_research"
+                and rule and not (required_diagnosis or repeated_reentry or exclusions)
+                and (not snapshot or snapshot["request"]["evidence"].get("independent_research_operations"))):
+            from .research_inspection import independent_repairs
+            independent = independent_repairs(self.engine, rid, observed, previous_attempts, guards)
         if required_diagnosis and (not cfg.enabled or not previous_attempts):
             raise RecoveryPathExhausted({"review": required_diagnosis["review"]},
                                         "需要可比较的修订证据和自动诊断，才能确认下一轮修法。")
@@ -556,7 +562,7 @@ class RecoveryPolicy:
             routing = routing.model_copy(update={"route": "human", "reason_code": "repair_method_unconfirmed"})
             trial_block = "现有检查记录无法支持另一种可验证的修法。"
             rule = False
-        elif previous_attempts and cfg.enabled and not answered and not human_cycle:
+        elif previous_attempts and cfg.enabled and not answered and not human_cycle and not independent:
             try:
                 assessment = await repair_history.diagnose(self.engine, rid, failure, observed, previous_attempts,
                                                            permit_key, choices, history_guards, separate=separate)
@@ -600,6 +606,8 @@ class RecoveryPolicy:
                 "tokens": self.store.usage_summary(rid)}}
         if observed:
             evidence["repair_observations"] = observed
+        if independent:
+            evidence["independent_research_operations"] = True
         if assessment:
             evidence["repair_assessment"] = assessment.model_dump()
         if author_materials:

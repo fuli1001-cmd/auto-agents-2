@@ -223,7 +223,11 @@ class WorkflowAuthority:
                         raise StateConflict("接口核对清单还未与当前研究要求及报告对应。")
                     context[research_operations.REVIEW] = {
                         "scope": operation_scope, **pending["document"]["research_operations"]}
-                    if policy := research_gate.policy(self.store, rid, operation, pending, operation_scope):
+                    if policy := research_gate.policy(self.store, rid, operation, pending, operation_scope, schedule=clauses):
+                        if policy.get("targeted"):
+                            from .research_inspection import inspection
+                            if focus := inspection(self, rid, pending):
+                                policy["inspection"] = focus
                         context[research_gate.KEY] = policy
                 if revision_context := pending["request"].get("research_revision"):
                     context["research_revision"] = revision_context

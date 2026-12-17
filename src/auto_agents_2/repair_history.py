@@ -498,9 +498,14 @@ def observations(engine, rid, failure, suggested):
                         and basis.get("authority") == "prototype_review_only" and p.get("owner") == "controller"):
                     continue
                 topic = _review_topic(failure.origin_id, p, basis)
+                scope = None
+                if basis.get("scope") == "research" and suggested.action == "provider_research":
+                    from .research_inspection import finding_scope
+                    scope = finding_scope(record, p)
                 found.setdefault(topic, []).append({"id": digest([review_id, i]), "review": review_id, "clause": clause,
                     "location": f["location"], "observation": f.get("observation") or f["evidence"],
                     "proposed_method": f["resolution"], "candidate": basis.get("candidate_hash"),
+                    **({"research_scope": scope} if scope else {}),
                     **({"author_reported_repair": account} if account else {})})
     task = engine.store.get(rid, "develop/task/" + failure.task_id) if failure.task_id else None
     for row in check_rows(failure.evidence):

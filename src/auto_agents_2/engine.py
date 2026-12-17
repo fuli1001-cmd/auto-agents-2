@@ -4253,11 +4253,11 @@ class WorkflowEngine:
                 raise StateConflict("Accepted specification checkout changed; preserve user edits")
 
     async def _candidate_research(self, rid, integration, context):
-        from . import research_capture_resume, research_dates, research_gate, research_operations, research_report
+        from . import research_capture_resume, research_dates, research_edits, research_gate, research_operations, research_report
         from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
         from .clause_migration import schedule
         from .models import DocumentMetadata
-        from .research_acquisition import ClassifiedRecoveryMetadata, ResearchRecoveryMetadata
+        from .research_acquisition import recovery_schema
         candidates, key = self.authoring.candidates, "candidate/provider_research"
         recovery = ResearchAcquisitionRecovery(self)
         pending = self.store.get(rid, key, {})
@@ -4281,28 +4281,33 @@ class WorkflowEngine:
             sequence = self.store.get(rid, "author-sequence/provider_research", 0) + 1
             ordinary = not recovery.active(rid)
             contracts = {"authority": digest(sources), "citation_policy": research_dates.VERSION}
+            managed = research_edits.managed(self.agent)
+            if managed:
+                contracts[research_report.FLOW] = research_report.CURRENT
+            specification = self.store.get(rid, "clarify") or {}
+            clauses = schedule(self.store, rid, specification, "research") or []
             if not ordinary:
                 contracts["research_gaps"] = "research-gaps-v1"
-                specification = self.store.get(rid, "clarify") or {}
-                clauses = schedule(self.store, rid, specification, "research") or []
                 if any(c["owner"] == c["due"] == "provider_research" and c["evidence"] == "external"
                        for c in clauses):
                     contracts[research_gate.ACQUISITION] = research_gate.ACQUISITION_VERSION
-            if ordinary:
+            if ordinary or managed:
                 generation = self.store.run(rid)["data"].get("replans", 0)
+                context = {k: v for k, v in context.items() if k not in {
+                    research_edits.BASE, research_operations.SCOPE, "research_revision", "retrieved_sources"}}
                 context = {**context, **research_report.context_for_repair(
                     lambda name: self.store.get(rid, name), generation, upstream)}
                 contracts["research_report"] = research_report.VERSION
-                specification = self.store.get(rid, "clarify") or {}
-                scope = research_operations.research_scope(
-                    specification, schedule(self.store, rid, specification, "research"))
+                scope = research_operations.research_scope(specification, clauses)
                 if scope:
                     context[research_operations.SCOPE] = scope
                     contracts[research_operations.SCOPE] = digest(scope)
                     contracts[research_gate.KEY] = research_gate.VERSION
+                    if managed and not parent:
+                        parent = research_edits.reserve(self, rid, generation, upstream, base, scope, context, contracts)
             spec = CandidateSpec.for_run(self.store, run=rid, operation="provider_research", stage="provider_research",
                 purpose="research" if ordinary else "research_recovery", generation=sequence,
-                allowed_paths=[research_report.PATH], generated_paths=[research_report.PATH] if ordinary else [],
+                allowed_paths=[research_report.PATH], generated_paths=[research_report.PATH] if ordinary or managed else [],
                 sensitive_paths=self.config.load().sensitive_paths,
                 contracts=contracts)
             pending = {"output_protocol": "workspace-files-v1", "spec": spec.model_dump(), "base": base,
@@ -4316,8 +4321,8 @@ class WorkflowEngine:
         if pending["spec"]["purpose"] == "research_recovery":
             if bool(pending.get("gap_review")) != ("research_followup" in pending.get("document", {})):
                 raise StateConflict("调研补正记录与报告不匹配，已保留封存候选。", phase="provider_research")
-            schema = (ClassifiedRecoveryMetadata if "research_followup" in pending.get("document", {})
-                      else ResearchRecoveryMetadata)
+            schema = recovery_schema(scoped=bool(research_operations.checked_scope(pending)),
+                                     classified="research_followup" in pending.get("document", {}))
         elif research_operations.checked_scope(pending):
             schema = research_operations.ResearchOperationsMetadata
         if not pending.get("document"):
