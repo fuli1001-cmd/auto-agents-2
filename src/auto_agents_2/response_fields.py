@@ -288,8 +288,11 @@ class ResponseFields:
         pending = set(supplement.get("pending_criterion_ids", [r["id"] for r in basis["criteria"]]))
         catalogue = basis["criteria"]
         if supplement.get("research_document_evidence"):
-            from .research_gate import witness_criteria
-            catalogue = witness_criteria(basis)
+            from .research_gate import acquisition_choices, document_witnesses, witness_criteria
+            options = document_witnesses(basis) or acquisition_choices(basis, ctx)
+            if options != supplement["research_document_evidence"]:
+                raise StateConflict("研究补审可选文档与原始依据不一致。")
+            catalogue = witness_criteria(basis, options)
         rows = [r for r in catalogue if r["id"] in pending]
         deferred = [r for r in rows if r.get("clause") and r.get("later")]
         current = [r for r in rows if not (r.get("clause") and r.get("later"))]
@@ -385,6 +388,14 @@ class ResponseFields:
                 "Identify the supporting operations and sources in reason. These keys establish documented "
                 "behavior only. Keep account access and live results unknown unless independently observed. "
                 "Report missing required evidence as unverified with a grounded finding.")
+        elif witnesses and basis["scope"] == "research" and ctx.get("controller_research_acquisition"):
+            self.guide["research_document_evidence"] = (
+                "The offered witness binds the current report, original claims and controller captures. "
+                "For the due external research clause inspect all applicable supported claims for that "
+                "requirement, their zero-based source_indexes and corresponding retrieved_sources. "
+                "Select the witness only if those documents substantiate the research decision. "
+                "Identify supporting operations, sources and unknowns in reason. Reject insufficient "
+                "evidence. Documentation cannot verify account permissions or live execution.")
         inspection = basis.get("intake_contract", {}).get("inspection")
         reusable = inspection["reusable"] if inspection and not supplement else {}
 

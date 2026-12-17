@@ -508,6 +508,9 @@ def make_basis(kind, context, *, original, specification, accepted_design=None,
                                    "source rows. Verify against the captured text and preserve supported capabilities."})
         if decision_policy and decision_policy["version"] == research_gate.VERSION:
             criteria[:] = research_gate.witness_criteria(body)
+        elif context.get(research_gate.ACQUISITION):
+            choices = research_gate.acquisition_choices(body, context)
+            criteria[:] = research_gate.witness_criteria(body, choices)
     from .contract_reentry import extend_basis
     extend_basis(body, revision)
     body["response_contract"] = response_contract(criteria, sources, observations, body["unsupported"])
@@ -579,6 +582,10 @@ def validate_review(value, basis, *, criterion_id=None):
         from . import research_gate
         if (basis.get(research_gate.KEY) or {}).get("version") == research_gate.LEGACY_VERSION:
             rows = research_gate.witness_criteria(basis)
+        elif identifiers := research_gate.acquisition_identifiers(basis):
+            # Old sealed requests keep their original hashes. A recovery
+            # supplement can explicitly cite the bound acquisition evidence.
+            rows = research_gate.witness_criteria(basis, identifiers)
     criteria = {c["id"]: c for c in rows}
     expected_ids = set(criteria)
     if criterion_id is not None:

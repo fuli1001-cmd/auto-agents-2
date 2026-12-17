@@ -69,6 +69,54 @@ def test_scoped_document_choice_is_explicit_and_does_not_prove_a_live_call():
         validate_review(final, verify)
 
 
+@pytest.mark.parametrize("damage", ["none", "unlinked", "excluded", "missing", "wrong_index", "receipt", "claim", "live"])
+def test_recovery_choice_requires_current_claim_to_document_link_and_explicit_selection(damage):
+    from auto_agents_2.research_acquisition import CONTEXT
+
+    base, specification = scenario()
+    capture = base["retrieved_sources"][0]
+    if damage != "receipt":
+        capture["retrieval"]["acquisition_receipt"] = {"version": 1, "operation_id": "capture"}
+    source = {k: v for k, v in capture.items() if k != "retrieval"}
+    if damage == "claim":
+        source["version"] = "other"
+    disposition = {"claim_id": "q", "disposition": "supported", "source_indexes": [0],
+                   "requirement_ids": ["R2" if damage == "unlinked" else "R1"], "reason": "Document support."}
+    if damage == "excluded":
+        disposition.update(disposition="not_required", source_indexes=[])
+    if damage == "wrong_index":
+        disposition.update(source_indexes=[1])
+    if damage == "live":
+        specification["acceptance_schedule"][0]["evidence"] = "execution"
+    document = {"output_protocol": "workspace-files-v1", "document_refs": [{"path": "report"}],
+        "sources": [source], "acquisition_resolution": {"episode_id": "e", "status": "ready",
+        "claims": [disposition], "missing_information": ["Unresolved"] if damage == "missing" else []}}
+    ctx = {"research": document, "retrieved_sources": [capture], "research_citation_policy": research_dates.VERSION,
+           CONTEXT: {"episode_id": "e", "claims": [{"id": "q", "source": {"claim": "Protocol"}}],
+                     "documents": {capture["url"]: {"outcomes": []}}}}
+    basis = make_basis("research", ctx, original="Protocol", specification=specification)
+    ctx["controller_review_basis"] = basis
+    assert not frozen_fields(completion.ResearchReviewPart, ctx, 1).guide["execution_witnesses"]
+    choices = research_gate.acquisition_choices(basis, ctx)
+    if damage != "none":
+        assert not choices
+        return
+    assert list(choices) == [CID]
+    ctx["research_review_completion"] = {"pending_criterion_ids": [CID], "research_document_evidence": choices}
+    fields = frozen_fields(completion.ResearchReviewPart, ctx, 1)
+    assert fields.guide["execution_witnesses"] == {"w1": choices[CID]}
+    assert "research_document_evidence" in fields.guide
+    raw = authority_review(ctx).model_dump()
+    wire = native_answers(raw, fields.guide, fields.schema)
+    with pytest.raises(InvalidAuthorityReview, match=MISSING):
+        validate_review(decode(fields, deepcopy(wire)), basis, criterion_id=CID)
+    wire["authority"]["coverage"]["c1"]["witnesses"] = ["w1"]
+    assert validate_review(decode(fields, wire), basis, criterion_id=CID)
+    capture["version"] = "changed"
+    with pytest.raises(StateConflict):
+        frozen_fields(completion.ResearchReviewPart, ctx, 1)
+
+
 @pytest.mark.parametrize("options", [{"mapped": False}, {"captured": False}, {"proof": "execution"}])
 def test_impossible_selection_stops_before_another_supplement_but_allows_rejection(options):
     ctx, _ = scenario(**options)

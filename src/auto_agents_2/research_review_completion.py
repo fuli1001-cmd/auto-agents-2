@@ -245,11 +245,12 @@ def _verify_stalled_rounds(source, state, pending, guards):
         raise StateConflict("已保存的研究判断或意见与原始答复不一致。")
 
 
-def _check_available_evidence(basis, state):
+def _check_available_evidence(basis, state, request=None):
     # An initial reviewer can always report a genuine gap. Once a satisfaction
     # has failed on an empty selection, another identical request cannot fix it.
     choices = state.get("document_evidence", {})
-    if choices and choices != research_gate.document_witnesses(basis):
+    if choices and choices != (research_gate.document_witnesses(basis)
+                               or research_gate.acquisition_choices(basis, request or {})):
         raise StateConflict("研究补审可选资料与原始审查依据不一致。")
     for row in basis["criteria"]:
         cid = row["id"]
@@ -271,15 +272,29 @@ def _enable_document_evidence(source, key, state, child):
     from .research_rereview import _capture_evidence
 
     basis = source.request["controller_review_basis"]
-    if not _legacy_evidence_request(basis, state):
+    replacement = (state["version"] == _STATE_VERSION and "document_evidence" not in state
+                   and not state.get("stopped") and research_gate.acquisition_choices(basis, source.request))
+    if not replacement and not _legacy_evidence_request(basis, state):
         return state
     pending = [row["id"] for row in basis["criteria"] if row["id"] not in state["items"]]
-    witnesses = research_gate.document_witnesses(basis)
+    witnesses = replacement or research_gate.document_witnesses(basis)
     if not set(pending).intersection(witnesses):
         return state
     engine, run = source.engine, source.run
     guards = {source.key: digest(source.state)}
     updated = {**state, "document_evidence": witnesses}
+    if replacement and state["round"] == 1:
+        # Reconstruct the retained items from the original response, never
+        # credit a missing answer or a stale edit to the progress record.
+        ref = source.state.get("initial_review_response")
+        if not ref:
+            return state
+        part = ResearchReviewPart.model_validate(engine.artifacts.json(ref))
+        errors = {}
+        items = _items(part, basis, [r["id"] for r in basis["criteria"]], artifacts=engine.artifacts, errors=errors)
+        corrections = _reopen_items(basis, items, errors, {})
+        if items != state["items"] or corrections != state.get("criterion_corrections"):
+            raise StateConflict("调研补审已核验的判断与封存的首次答复不一致。")
     if state.get("stopped"):
         if (state["no_progress"] != 2 or state["round"] < 3 or not set(pending) <= witnesses.keys()
                 or state.get("validation_feedback") != dict.fromkeys(pending, _NEEDS_OBSERVATION)
@@ -299,7 +314,8 @@ def _enable_document_evidence(source, key, state, child):
             or candidate.get("retrieved") != source.request["retrieved_sources"]):
         raise StateConflict("研究补审与封存报告或资料不符。")
     guards["candidate/provider_research"] = digest(candidate)
-    _capture_evidence(engine, run, candidate, lambda name: engine.store.get(run, name), guards)
+    _capture_evidence(engine, run, candidate, lambda name: engine.store.get(run, name), guards,
+                      **({"replacement": True} if replacement else {}))
     completion.save(engine.store, run, key, state, updated, stage="research", total=len(basis["criteria"]),
                     authority=basis["source_identity"], guards=guards, unused_operation=child)
     return updated
@@ -422,7 +438,7 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
         if not existing:
             state = _enable_document_evidence(source, key, state, child)
             if not state.get("stopped"):
-                _check_available_evidence(basis, state)
+                _check_available_evidence(basis, state, request)
         return state
 
     async def step(state):

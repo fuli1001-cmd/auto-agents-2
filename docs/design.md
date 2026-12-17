@@ -1788,6 +1788,16 @@ choices once on an unused round after rechecking its receipts, retained rows,
 sealed report and captures. Only the pending clauses receive new judgments.
 The original request, prior stop, resolved items and progress counters remain
 recorded. A restart alone grants no additional attempt.
+An acquisition replacement may have a claim disposition map in place of the
+original operation checklist. A supported claim links its original requirement
+IDs to specific zero-based entries in the replacement source list. Only
+research-owned external clauses due now and linked to captured sources can
+offer that document set as evidence. The controller verifies the dispatch,
+report, claim map, raw responses, extracted text and capture receipts. An
+unused supplement can offer the same choice for a previously sealed review
+without changing its original request. The reviewer must explicitly select
+the evidence and assess its relevance. Neither a removed claim nor later
+runtime evidence gains credit from that selection.
 Progress accounting records partial gains and distinguishes missing or changed
 observations from a previously passing criterion that demonstrably failed.
 

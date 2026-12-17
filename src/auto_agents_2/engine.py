@@ -4283,6 +4283,11 @@ class WorkflowEngine:
             contracts = {"authority": digest(sources), "citation_policy": research_dates.VERSION}
             if not ordinary:
                 contracts["research_gaps"] = "research-gaps-v1"
+                specification = self.store.get(rid, "clarify") or {}
+                clauses = schedule(self.store, rid, specification, "research") or []
+                if any(c["owner"] == c["due"] == "provider_research" and c["evidence"] == "external"
+                       for c in clauses):
+                    contracts[research_gate.ACQUISITION] = research_gate.ACQUISITION_VERSION
             if ordinary:
                 generation = self.store.run(rid)["data"].get("replans", 0)
                 context = {**context, **research_report.context_for_repair(
@@ -6570,12 +6575,18 @@ class WorkflowEngine:
         return ResearchService(self.artifacts, **options)
 
     def _research_review_request(self, rid, document, retrieved, candidate):
+        from . import research_gate
         from .codex_project_scope import active as first_codex_project
         from .research_review_operation import LEGACY, candidate_operation
 
         recovery = ResearchAcquisitionRecovery(self)
         recovery.validate_retrieved(rid, document, retrieved)
         acquisition = recovery.context(rid)
+        if acquisition and candidate and retrieved:
+            pending = self.store.get(rid, "candidate/provider_research") or {}
+            if pending.get("spec", {}).get("contracts", {}).get(research_gate.ACQUISITION) == research_gate.ACQUISITION_VERSION:
+                from .research_rereview import _capture_evidence
+                _capture_evidence(self, rid, pending, lambda k: self.store.get(rid, k), {}, replacement=True)
         operation = PlanReviewRecovery(self).research_operation(rid)
         if operation == LEGACY and candidate is not None and not first_codex_project(self.store, rid):
             operation = candidate_operation(lambda key: self.store.get(rid, key), candidate,

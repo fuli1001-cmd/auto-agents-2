@@ -7,6 +7,8 @@ KEY = "research_decisions"
 LEGACY_VERSION = "research-decisions-v1"
 VERSION = "research-decisions-v2"
 NOTES = "research_review_notes"
+ACQUISITION = "research_acquisition_evidence"
+ACQUISITION_VERSION = "acquisition-evidence-v1"
 
 AUTHOR_RULE = (
     "The research gate establishes that the required routes have a usable and evidence-backed basis for the next "
@@ -96,25 +98,32 @@ def policy(store, run, operation, pending, scope):
     return {"version": version, "blocking_clauses": sorted(scope)}
 
 
-def document_witnesses(basis):
-    """Bind each due research decision to its frozen checklist and captured sources."""
+def _documents(basis):
     from .research_dates import version_snapshot
-    from .research_operations import REVIEW
-
-    decision = basis.get(KEY) or {}
-    if basis.get("scope") != "research" or decision.get("version") not in (VERSION, LEGACY_VERSION):
-        return {}
     observations = basis["observations"]
     documents = basis.get("citation_documents")
-    if not documents or not observations.get(REVIEW) or not observations.get("retrieved_sources"):
-        return {}
+    if not documents or not observations.get("retrieved_sources"):
+        return False
     for key, doc in documents.items():
         text = doc.get("text") or {}
         version = key.replace("citation-date:", "citation-version:", 1)
         if (text.get("kind") != "research_extracted" or type(text.get("bytes")) is not int or text["bytes"] <= 0
                 or not text.get("hash") or key != "citation-date:" + digest([doc.get("url"), text["hash"]])
                 or observations.get(key) != digest(doc) or not version_snapshot(basis, version)):
-            return {}
+            return False
+    return True
+
+
+def document_witnesses(basis):
+    """Bind each due research decision to its frozen checklist and captured sources."""
+    from .research_operations import REVIEW
+
+    decision = basis.get(KEY) or {}
+    if basis.get("scope") != "research" or decision.get("version") not in (VERSION, LEGACY_VERSION):
+        return {}
+    observations = basis["observations"]
+    if not observations.get(REVIEW) or not _documents(basis):
+        return {}
     mapped = {cid for row in basis["criteria"] if row["kind"] == "research_evidence"
               and row["id"].startswith("stage:research-operation-")
               for cid in row.get("clause_ids", [])}
@@ -131,9 +140,69 @@ def document_witnesses(basis):
     return result
 
 
-def witness_criteria(basis):
+def acquisition_identifiers(basis):
+    """Derive only the identities reproducible from a frozen replacement review."""
+    from .research_acquisition import CONTEXT
+
+    observations = basis.get("observations", {})
+    if (basis.get("scope") != "research" or KEY in basis or not observations.get(CONTEXT)
+            or not observations.get("candidate") or observations["candidate"] != basis["candidate_hash"]
+            or "failed_research" not in basis["sources"] or not _documents(basis)):
+        return {}
+    return {row["id"]: digest([ACQUISITION_VERSION, row["id"], basis["candidate_hash"],
+                               observations[CONTEXT], observations["retrieved_sources"]])
+            for row in basis["criteria"] if (clause := row.get("clause")) and not row["later"]
+            and row["gate"] == clause["owner"] == clause["due"] == "provider_research"
+            and clause["evidence"] == "external" and row.get("witnesses") == []}
+
+
+def acquisition_choices(basis, request):
+    """Expose a document set only for clauses linked through supported, source-indexed claims."""
+    from .research_acquisition import CONTEXT
+    from .research_dates import document_refs
+
+    identifiers = acquisition_identifiers(basis)
+    if not identifiers:
+        return {}
+    observations = basis["observations"]
+    document = request.get("research") or {}
+    acquisition = request.get(CONTEXT) or {}
+    resolution = document.get("acquisition_resolution") or {}
+    retrieved = request.get("retrieved_sources", [])
+    sources = document.get("sources", [])
+    claims = resolution.get("claims", [])
+    wanted = {row["id"] for row in acquisition.get("claims", [])}
+    if (document.get("output_protocol") != "workspace-files-v1" or not document.get("document_refs")
+            or not sources or len(sources) != len(retrieved) or not acquisition.get("documents")
+            or digest({"research": document}) != basis["candidate_hash"]
+            or digest(acquisition) != observations[CONTEXT] or digest(retrieved) != observations["retrieved_sources"]
+            or document_refs(retrieved) != basis["citation_documents"]
+            or resolution.get("episode_id") != acquisition.get("episode_id") or resolution.get("status") != "ready"
+            or resolution.get("missing_information") or not wanted or {r["claim_id"] for r in claims} != wanted
+            or len(wanted) != len(claims)):
+        return {}
+    for source, captured in zip(sources, retrieved, strict=True):
+        capture = captured.get("retrieval") or {}
+        if (any(captured.get(k) != v for k, v in source.items()) or not capture.get("acquisition_receipt")
+                or not capture.get("hash") or capture["hash"] != capture.get("artifact", {}).get("hash")):
+            return {}
+    linked = set()
+    for claim in claims:
+        indexes = claim["source_indexes"]
+        if claim["disposition"] == "not_required" and not indexes:
+            continue
+        if (claim["disposition"] != "supported" or not indexes or len(indexes) != len(set(indexes))
+                or any(type(i) is not int or not 0 <= i < len(retrieved) for i in indexes)):
+            return {}
+        linked.update(claim["requirement_ids"])
+    return {r["id"]: identifiers[r["id"]] for r in basis["criteria"]
+            if r["id"] in identifiers and r["clause"]["requirement_id"] in linked}
+
+
+def witness_criteria(basis, choices=None):
     """Keep a dispatched v1 basis immutable, including its original empty witness lists."""
-    choices = document_witnesses(basis)
+    if choices is None:
+        choices = document_witnesses(basis)
     return [{**row, "witnesses": [choices[row["id"]]]} if row["id"] in choices
             else row for row in basis["criteria"]]
 

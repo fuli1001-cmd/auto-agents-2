@@ -205,7 +205,12 @@ class WorkflowAuthority:
             context.pop("research_revision", None)
             context.pop(research_operations.REVIEW, None)
             context.pop(research_gate.KEY, None)
+            context.pop(research_gate.ACQUISITION, None)
             pending = self.store.get(rid, "candidate/provider_research") or {}
+            if (pending.get("spec", {}).get("contracts", {}).get(research_gate.ACQUISITION)
+                    == research_gate.ACQUISITION_VERSION and pending.get("document") == context["research"]
+                    and pending.get("retrieved") == context.get("retrieved_sources")):
+                context[research_gate.ACQUISITION] = True
             if (research_report.active(pending) and pending.get("document") == context["research"]
                     and pending.get("retrieved") == context.get("retrieved_sources")):
                 if not pending.get("capture_appendix"):
@@ -279,9 +284,15 @@ class WorkflowAuthority:
         assessment = None if isinstance(result, (PlanReviewPart, ResearchReviewPart, Contribution)) else validate_review(result, basis)
         if assessment and "citation_documents" in basis:
             from .research_dates import validate_citations
+            from .research_gate import acquisition_choices, acquisition_identifiers
             def fail(code):
                 raise InvalidAuthorityReview(code, result.model_dump())
             validate_citations(assessment, basis, self.engine.artifacts, fail)
+            if identifiers := acquisition_identifiers(basis):
+                linked = acquisition_choices(basis, context)
+                if any(row.status == "satisfied" and row.criterion_id in identifiers
+                       and row.criterion_id not in linked for row in assessment.coverage):
+                    fail("acceptance_clause_needs_observed_result")
         current_sources = self.identity(rid)
         if basis["source_identity"] != current_sources:
             # A valid response to an old request is not a schema-format failure.

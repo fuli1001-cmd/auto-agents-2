@@ -102,7 +102,7 @@ def test_omitted_slot_and_wrong_due_stage_cannot_clear_a_gap():
         validate_review(review, basis)
 
 
-def scenario(project, monkeypatch, mode):
+def scenario(project, monkeypatch, mode, *, external=False):
     project.mkdir()
     (project / "README.md").write_text("Offline baseline")
     ConfigStore(project).initialize()
@@ -126,6 +126,22 @@ def scenario(project, monkeypatch, mode):
         result = {"decisions": {"m1": dict(disposition=MODE, schedule_rows=["s1"],
                                           reason="The sealed requirement schedules this check.")}}
     elif case == "metadata-multifield" and "summary"'''.replace("MODE", repr(mode)))
+    if external:
+        script = script.replace('sys.argv[2] = json.dumps(result)', '''
+if context.get("workspace_authoring", {}).get("stage") == "clarify":
+    result["acceptance_schedule"].append({**result["acceptance_schedule"][0],
+        "key": "protocol", "owner": "provider_research", "due": "provider_research", "evidence": "external"})
+if scope := context.get("research_operation_scope"):
+    result["research_operations"] = dict(operations=[], non_operation_clauses=[
+        dict(clause_id=k, reason="Initial source missing") for k in scope])
+if supplement := context.get("research_review_completion"):
+    assert len(supplement["pending_criterion_ids"]) == 1
+    assert supplement["research_document_evidence"]
+    assert "research_document_evidence" in context["controller_answer_positions"]
+    auth = result["authority"]
+    auth["coverage"] = [c for c in auth["coverage"] if c["criterion_id"] in supplement["pending_criterion_ids"]]
+    auth["coverage"][0]["reason"] += " [observation:" + next(iter(supplement["research_document_evidence"].values())) + "]"
+sys.argv[2] = json.dumps(result)''')
     monkeypatch.setattr(transport, "_WORKFLOW_RESPONSE", script)
     transport.fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}", case="research-lineage-gaps")
     captures = []
@@ -152,6 +168,47 @@ def scenario(project, monkeypatch, mode):
     monkeypatch.setattr(engine, "_storage_boundary", no_storage_change)
     engine.question_handler = forbid
     return engine, captures
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_replacement_document_evidence_on_first_review_and_frozen_supplement(tmp_path, monkeypatch, legacy):
+    from auto_agents_2.candidate_workspace import CandidateSpec
+    from auto_agents_2.research_review_completion import ReviewCompletionStopped
+
+    engine, calls = scenario(tmp_path / "project", monkeypatch, "later_verification", external=True)
+    store = engine.store
+    reserve = CandidateSpec.for_run
+    if legacy:
+        def old_reservation(*args, **kwargs):
+            kwargs.get("contracts", {}).pop("research_acquisition_evidence", None)
+            return reserve(*args, **kwargs)
+        monkeypatch.setattr(CandidateSpec, "for_run", old_reservation)
+    request = dict(requirements_text="Preserve the committed README.", stop_after="provider_research")
+    if legacy:
+        with monkeypatch.context() as old:
+            old.setattr("auto_agents_2.research_review_completion._enable_document_evidence",
+                        lambda source, key, state, child: state)
+            with pytest.raises(ReviewCompletionStopped, match="没有可选"):
+                await engine.start(**request)
+        run = store.current()["id"]
+        with store.connect() as db:
+            key, = store.checkpoint_keys_db(db, run, prefix="research-review-completion/")
+        initial = store.get(run, key)
+        assert len(initial["criterion_corrections"]) == 1
+        request = dict(run_id=run, stop_after="provider_research")
+    result = await engine.start(**request)
+    rid = result["id"]
+    assert len(calls) == 2
+    assert result["data"]["pause_reason"] == "requested_stage_boundary"
+    accepted = store.get(rid, "provider_research")
+    assert engine.authority.accepted(rid, "provider_research", accepted)
+    starts = [r["data"]["operation"] for r in store.events(rid) if r["kind"] == "agent.started"]
+    assert sum(s.startswith("provider_research/workspace/") for s in starts) == 2
+    assert sum("/coverage-completion/" in s for s in starts) == int(legacy)
+    if legacy:
+        final = store.get(rid, key)
+        assert initial["basis"] == final["basis"] and len(final["document_evidence"]) == 1
+        assert all(final["items"][k] == v for k, v in initial["items"].items())
 
 
 @pytest.mark.parametrize("case", ["resume", "blocked", "tamper"])

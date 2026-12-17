@@ -196,17 +196,26 @@ def _quiescent(engine, db, run, get):
              "A coverage re-review already owns this run")
 
 
-def _capture_evidence(engine, run, pending, get, history):
+def _capture_evidence(engine, run, pending, get, history, *, replacement=False):
     from .research_report import collection_document
 
     recovery = ResearchAcquisitionRecovery(engine)
     pointer = get(CURRENT)
     record = recovery.episode(run)
     document, retrieved = pending["document"], pending["retrieved"]
-    _require(pointer and record["collecting"] and not record.get("completed") and not record.get("pending")
+    if replacement:
+        _require(record and not record["collecting"] and record.get("attempts")
+                 and pending["spec"]["purpose"] == "research_recovery"
+                 and document["acquisition_resolution"]["status"] == "ready"
+                 and document["acquisition_resolution"]["episode_id"] == record["id"]
+                 and not get(HARD) and not get(WAIT), "Research replacement lost its active acquisition")
+        recovery.validate(run, document)
+        recovery.validate_retrieved(run, document, retrieved)
+    _require(pointer and (replacement or record["collecting"] and not record.get("pending"))
+             and not record.get("completed")
              and record["document_ledger_version"] == 1 and record["run_id"] == run
              and len(document["sources"]) == len(retrieved) and retrieved,
-             "Research re-review requires an unchanged, completed set of ordinary captures")
+             "Research re-review requires an unchanged, completed set of captures")
     collection = collection_document(engine.artifacts, pending)
     stamp = {**recovery.dispatch_binding(run, document), "candidate_hash": digest(collection)}
     ledger = ResearchDocumentLedger(recovery, run, pointer["key"], stamp)
