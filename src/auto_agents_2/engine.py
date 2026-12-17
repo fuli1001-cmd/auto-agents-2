@@ -3926,7 +3926,7 @@ class WorkflowEngine:
         return await self._candidate_task(rid, task, base, plan, context)
 
     async def _candidate_intake(self, rid, integration, context, *, operation="clarify"):
-        from . import intake_contract, intake_edits, intake_evidence, intake_interruption, intake_matrix
+        from . import intake_contract, intake_edits, intake_evidence, intake_interruption, intake_matrix, intake_scope
         from .candidate_workspace import CandidateRef, CandidateSpec
         from .models import IntakeMetadata
         from .candidate_preparation import ordinary_source
@@ -3974,6 +3974,7 @@ class WorkflowEngine:
             edit_base = intake_edits.base_for(self, rid, parent, context) if product_review else None
             matrix = {}
             if product_review and (not edit_base or intake_matrix.KEY in edit_base):
+                matrix[intake_scope.FOCUS] = intake_scope.VERSION
                 matrix[intake_matrix.KEY] = (edit_base[intake_matrix.KEY] if edit_base else
                                             digest(intake_matrix.baseline(context)))
             spec = CandidateSpec.for_run(self.store, run=rid, operation=operation, stage="clarify",
@@ -4014,7 +4015,8 @@ class WorkflowEngine:
             authored = outcome.metadata
             try:
                 if intake_edits.KEY in pending["spec"]["contracts"]:
-                    authored = intake_edits.materialize(edit_base, authored)
+                    authored = intake_edits.materialize(edit_base, authored, allow_appends=(
+                        pending["spec"]["contracts"].get(intake_scope.FOCUS) == intake_scope.VERSION))
                 elif isinstance(authored, intake_matrix.MappedIntake):
                     authored = intake_matrix.materialize(intake_matrix.bind(context, pending["spec"]["contracts"]), authored)
             except ValueError as exc:

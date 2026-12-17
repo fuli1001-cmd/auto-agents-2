@@ -157,6 +157,11 @@ def extend(basis, draft, previous, pending, transition=None):
         "pairs": comparisons(basis.get("revision")),
     }
     settings = pending.get("spec", {}).get("contracts", {})
+    if settings.get(intake_scope.FOCUS) == intake_scope.VERSION:
+        contract[intake_scope.FOCUS] = intake_scope.VERSION
+        contract["cross_check"] = intake_scope.SWEEP
+        contract["source_sections"] = intake_scope.source_sections(
+            basis["sources"]["input"]["text"], (previous or {}).get("review"))
     if intake_matrix.KEY in settings:
         rows = intake_matrix.bind(pending["request"], settings)
         if rows and pending["request"]["raw_requirements"] != basis["sources"]["input"]["text"]:
@@ -367,6 +372,18 @@ def reading(payload, basis, material):
     }
     if "inspection" in contract:
         view["intake_contract"]["inspection"] = contract["inspection"]
+    if "source_sections" in contract:
+        sections = contract["source_sections"]
+        view["intake_contract"]["source_sections"] = (sections if len(sections) <= 64 else
+                                                       required(sections, "source_sections"))
+        view["intake_contract"]["cross_check"] = contract["cross_check"]
+        if contract["concerns"]:
+            view["intake_contract"]["resolution_sources"] = {
+                key: lookup("\n".join(f"{i}\t{line}" for i, line in enumerate(source["text"].split("\n"), 1)),
+                            "resolution_sources." + key)
+                for key, source in basis["sources"].items()
+                if key == "candidate" or source["kind"] == "submitted_answer"
+            }
     if contract["concerns"]:
         short = {
             k: {field: v[field] for field in ("description", "resolution", "anchors")}
@@ -380,17 +397,24 @@ def reading(payload, basis, material):
     draft = {**payload["assessment"], "acceptance_schedule": contract["schedule"]}
     inspection = contract.get("inspection", {})
     extra = ""
-    if inspection.get("reusable") and not payload.get("authority_completion"):
+    if (inspection.get("reusable") or inspection.get("global_recheck")) and not payload.get("authority_completion"):
         from .intake_scope import split
         draft, unchanged = split(draft, inspection)
-        payload["unchanged_assessment"] = material(
-            unchanged, "unchanged_assessment",
-            "Previously satisfied unchanged groups. Consult for dependencies and quotations. "
-            "Read in full before approval.", required=False)
-        extra = (
-            " Assessment contains global fields and the changed and affected groups. "
-            "The unchanged_assessment material contains the remaining groups, with the original rN keys. "
-            "Review the affected groups first. Independently read and check both parts before approval.")
+        if inspection.get("global_recheck"):
+            payload["unchanged_assessment"] = required(unchanged, "unchanged_assessment")
+            extra = (
+                " Inspect the local changes and dependencies in assessment first. For each remaining group "
+                "in unchanged_assessment read its unchanged local content and give a fresh, concise judgment "
+                "on the impact of global_changes and any other omissions. No prior approval carries over.")
+        else:
+            payload["unchanged_assessment"] = material(
+                unchanged, "unchanged_assessment",
+                "Previously satisfied unchanged groups. Consult for dependencies and quotations. "
+                "Read in full before approval.", required=False)
+            extra = (
+                " Assessment contains global fields and the changed and affected groups. "
+                "The unchanged_assessment material contains the remaining groups, with the original rN keys. "
+                "Review the affected groups first. Independently read and check both parts before approval.")
     payload["assessment"] = required(draft, "assessment")
     for k in (
         "history",

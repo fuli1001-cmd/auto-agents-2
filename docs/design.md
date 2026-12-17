@@ -1658,6 +1658,27 @@ Changes to the correction or global inputs require fresh judgments. The full
 input, disputed groups, dependencies, prior objections and amendment mappings
 remain subject to independent review.
 
+New product drafts register `intake_focus=source-sections-v1`. The writer and
+reviewer receive a line index of the original input, including prose outside
+numbered acceptance tables. Unique quotations in earlier objections point to
+sections for checking related omissions. These hints have no approval authority.
+Changes to global prose or the visual brief keep every judgment fresh. The
+reading view separates direct changes and dependencies from the remaining
+mandatory groups. For prior objections the reviewer selects inclusive lines
+and optional Unicode columns in the numbered candidate or submitted answer.
+The controller reconstructs the quotation from the exact frozen source and
+checks its authority and disposition. Earlier reservations keep their schema.
+
+Several edits may append to one row in proposal order only when their finding
+IDs and added texts are distinct and none replaces text, changes a source or
+reassigns evidence. Conflicting row edits and ambiguous requirement or coverage
+updates enter read-only metadata completion on the sealed candidate. The
+controller verifies the original writer, cleanup, archived predecessor and
+rejection receipt, retains the other verified fields and checks the correction
+against the same schedule. Two consecutive rounds without progress stop the
+correction. The combined proposal still needs full validation and independent
+review before acceptance.
+
 Authors and reviewers receive the same allocation. For example, a prototype can
 show how a user confirms a proposed duration using representative structured data.
 A separate runtime clause can require interpreting a previously unseen story and

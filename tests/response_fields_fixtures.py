@@ -3,6 +3,17 @@ from copy import deepcopy
 
 
 def native_answers(response, guide, schema, *, criteria=(), sources=None):
+    def selection(text, quote):
+        if not quote or quote not in text:
+            return None
+        before = text[:text.index(quote)]
+        first = before.count("\n") + 1
+        span = {"first": first, "last": first + quote.count("\n")}
+        if quote != "\n".join(text.split("\n")[first-1:span["last"]]):
+            span.update(first_column=len(before.rsplit("\n", 1)[-1]) + 1,
+                        last_column=len((before + quote).rsplit("\n", 1)[-1]))
+        return span
+
     def encode(value, node):
         if "$ref" in node:
             return encode(value, schema["$defs"][node["$ref"].split("/")[-1]])
@@ -62,20 +73,13 @@ def native_answers(response, guide, schema, *, criteria=(), sources=None):
                 if pos:
                     table[pos] = row
             value[field] = table
+        if "quote_lines" in props and "concerns" in props:
+            value["quote_lines"] = selection((sources or {}).get(value["source"], {}).get("text", ""), value["quote"])
         if "source_lines" in props and "source_quote" in value:
             criterion = next((r for r in criteria if r["id"] == value["criterion_id"]), {})
             method = (sources or {}).get(value.get("method_source"), {})
             for field, text in (("source", criterion.get("statement", "")), ("method", method.get("text", ""))):
-                quote = value.get(field + "_quote", "")
-                selection = None
-                if quote and quote in text:
-                    before = text[:text.index(quote)]
-                    first = before.count("\n") + 1
-                    selection = {"first": first, "last": first + quote.count("\n")}
-                    if quote != "\n".join(text.split("\n")[first-1:selection["last"]]):
-                        selection.update(first_column=len(before.rsplit("\n", 1)[-1]) + 1,
-                                         last_column=len((before + quote).rsplit("\n", 1)[-1]))
-                value[field + "_lines"] = selection
+                value[field + "_lines"] = selection(text, value.get(field + "_quote", ""))
         if "witnesses" in props:
             value["witnesses"] = [w for w, ref in guide["execution_witnesses"].items() if ref in value["reason"]]
             for w in value["witnesses"]:

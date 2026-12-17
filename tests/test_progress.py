@@ -75,6 +75,16 @@ def test_product_review_shows_resolution_and_remaining_work_separately():
     assert "需核对具体预期" not in text
 
 
+def test_global_review_distinguishes_local_changes_from_remaining_required_checks():
+    output = StringIO()
+    display = ProgressDisplay(Console(file=output, width=200), False)
+    display.event(event("clarify.review_scope", 101, inherited=36, total=18, changed=4, affected=7,
+                        global_recheck=7, eligible=0))
+    display.close()
+    assert "4 项改动和 7 项关联要求" in output.getvalue()
+    assert "其余 7 项也须重新审查" in output.getvalue()
+
+
 def test_plain_output_only_records_step_transitions():
     output = StringIO()
     display = ProgressDisplay(Console(file=output, width=200), False)

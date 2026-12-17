@@ -55,7 +55,8 @@ def presentation(engine, run, operation, identity):
 
 
 def author_evidence(engine, spec, context, schema, ref, invalid):
-    from .ordinary_provider_ticket import _STAGE_WRITERS
+    from . import intake_edits, intake_scope
+    from .ordinary_provider_ticket import _STAGE_WRITERS, _bind_clarification_parent
 
     store, rid, work = engine.store, spec.run, Path(ref.source)
     operation = spec.operation + "/workspace/" + str(spec.generation)
@@ -78,7 +79,7 @@ def author_evidence(engine, spec, context, schema, ref, invalid):
                 or phase.get("phase") not in (None, "authoring") or phase.get("integrated")
                 or phase.get("metadata") or phase.get("document") or not isinstance(phase.get("request"), dict)
                 or author_context(spec, phase["request"]) != context
-                or data.get("initialization") or data.get("parent") or data.get("inspection_owner") or data.get("pending_derivation")
+                or data.get("initialization") or data.get("inspection_owner") or data.get("pending_derivation")
                 or any(name.startswith("delivery_") for name in spec.contracts)):
             raise ControllerContractError("metadata_correction_registration")
         if spec.stage == "implement":
@@ -106,6 +107,20 @@ def author_evidence(engine, spec, context, schema, ref, invalid):
         rows = completion_dispatch.rejected(store, engine.artifacts, db, get, run=rid, stage=spec.stage,
             operation=operation, provider=provider, selection=selected, attempt=writer["attempt"],
             identity=identity, role="author")
+        if data.get("parent") or intake_edits.KEY in spec.contracts:
+            if (not data.get("parent") or spec.contracts.get(intake_scope.FOCUS) != intake_scope.VERSION
+                    or intake_edits.KEY not in spec.contracts
+                    or writer["request"] != digest([spec.model_dump(), phase["base"], context, data["parent"]])):
+                raise ControllerContractError("metadata_correction_registration")
+            _bind_clarification_parent(store, db, get, rows, ref, data, engine.authoring.candidates)
+            review_key = "authority/reviews/" + context[intake_edits.BASE]["review"]
+            receipt = get(review_key) or {}
+            if (receipt.get("review") != context.get("review_feedback")
+                    or digest(receipt.get("review")) != context[intake_edits.BASE]["review"]
+                    or receipt["review"]["approved"]
+                    or receipt["basis"]["intake_contract"]["schedule"] != context[intake_edits.BASE]["rows"]):
+                raise StateConflict("补正缺少与上版需求排期一致的退回审查。")
+            rows[review_key] = receipt
         claim = rows["infra/" + operation + "/" + provider]
         if claim["attempt"] != invalid["attempt"] or cleanup["supervisor"] != claim["process_record"]:
             raise StateConflict("候选元数据引用了另一项调用。")
@@ -120,6 +135,8 @@ def author_evidence(engine, spec, context, schema, ref, invalid):
 
 
 async def resume(engine, spec, context, schema, ref, invalid, rejection_key, rejection):
+    from .intake_edits import field_errors
+
     store, rid = engine.store, spec.run
     active = rejection["active"]
     failure = active["failure"]
@@ -146,10 +163,15 @@ async def resume(engine, spec, context, schema, ref, invalid, rejection_key, rej
     if state is None:
         raw = engine.artifacts.json(invalid["response"])
         items = verified_fields(raw, wire, names, view, schema=schema, context=prepared) if view else {}
+        errors = field_errors(prepared, items)
+        for name in errors:
+            items.pop(name)
         if len(items) == len(names):
             # A cross-field validator may require a coordinated correction.
             items = {}
         state = {**binding, "round": 1, "items": items, "observations": {}, "no_progress": 0}
+        if errors:
+            state["field_errors"] = errors
         session.save(None, state)
 
     async def step(state):
@@ -157,6 +179,8 @@ async def resume(engine, spec, context, schema, ref, invalid, rejection_key, rej
         child = key + "/round/" + str(state["round"])
         request = {**prepared, "workspace_metadata_correction": {"candidate_seal": ref.seal,
                    "original_invalid_response": invalid, "pending_fields": list(pending), "retained_fields": state["items"]}}
+        if state.get("field_errors"):
+            request["workspace_metadata_correction"]["field_errors"] = state["field_errors"]
         round_ = completion_dispatch.Round(engine, rid, spec.stage, child, access, request, projection(schema, pending),
                                            key, state, guards, authority)
         part, observations = await completion_dispatch.run_round(round_)
@@ -176,6 +200,9 @@ async def resume(engine, spec, context, schema, ref, invalid, rejection_key, rej
         else:
             new = part.model_dump()
         items = {**state["items"], **new}
+        errors = field_errors(prepared, items)
+        for name in errors:
+            items.pop(name)
         result = None
         if set(items) == set(names):
             try:
@@ -189,6 +216,8 @@ async def resume(engine, spec, context, schema, ref, invalid, rejection_key, rej
                 items = {}
         updated = {**state, **review_completion.advance_progress(state, items), "items": items,
                    "round": state["round"] + 1, "observations": {**state["observations"], **observations}}
+        if errors or "field_errors" in state:
+            updated["field_errors"] = errors
         if result is not None:
             updated["result"] = engine.artifacts.put(result.model_dump(), "recovered_candidate_metadata")
         elif review_completion.stalled(updated):

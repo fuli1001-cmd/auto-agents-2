@@ -73,7 +73,7 @@ def require_repair_account(metadata, basis_hash):
 
 def author_context(spec, context):
     """Exact controller workspace contract supplied with a writer request."""
-    from . import intake_contract, intake_edits, intake_matrix
+    from . import intake_contract, intake_edits, intake_matrix, intake_scope
     from .intake_evidence import CROSSCHECK
     if spec.stage == "clarify" and spec.contracts.get("intake_evidence") == intake_contract.VERSION:
         context = {**context, "schedule_instructions": intake_contract.AUTHOR}
@@ -91,6 +91,20 @@ def author_context(spec, context):
                 context["schedule_instructions"] += (
                     " Submitted AC rows are immutable. Append checks or change allocation when needed. "
                     "Preserve their entire original behavior, evidence, identity and quote.")
+        if spec.contracts.get(intake_scope.FOCUS) == intake_scope.VERSION:
+            context["source_sections"] = intake_scope.source_sections(
+                context.get("raw_requirements") or "", context.get("review_feedback"))
+            context["schedule_instructions"] += " " + intake_scope.SWEEP
+            if intake_edits.KEY in spec.contracts:
+                context["schedule_instructions"] += (
+                    " Separate plain appends for different findings on one row are allowed with old_text='', "
+                    "source=null and allocation=null. Keep each finding ID and distinct text. Any replacement "
+                    "or source/allocation change must stand alone on its row. Preserve global prose and the "
+                    "visual brief verbatim unless a change is required. Keep local rules in their own section.")
+            else:
+                context["schedule_instructions"] += (
+                    " For a verified empty project classify new work as changed, with verification=[]. "
+                    "Use unknown only for uncertain existing behavior.")
     if spec.stage == "clarify" and spec.contracts.get("intake_crosscheck") == CROSSCHECK:
         context = {**context, "schedule_instructions": (
             "For a complete proposal return the ENTIRE acceptance_schedule in metadata, including unchanged "

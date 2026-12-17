@@ -964,6 +964,7 @@ class ProviderRouter:
                     self.store.event(run_id, "clarify.review_scope", {
                         "inherited": contract["inherited_count"], "total": len(inspection["groups"]),
                         "changed": len(inspection["changed"]), "affected": len(inspection["affected"]),
+                        **({"global_recheck": len(inspection["global_recheck"])} if "global_recheck" in inspection else {}),
                         "eligible": len(inspection["reusable"])})
             self.store.event(run_id, "agent.started", {"attempt": aid, "operation": operation, "stage": stage,
                              **({"pause_evidence": 1} if intake_writer else {}),
@@ -1210,6 +1211,10 @@ class ProviderRouter:
                         value = prototype_review_slots.canonical_response(
                             value, slots, semantic_context["prototype_review_basis"])
                     result = decode_model.model_validate(remap_references(value, prepared.reference_map, materials=prepared.payload))
+                    if access and stage == "clarify" and access.purpose == "specification":
+                        from .intake_edits import field_errors
+                        if field_errors(semantic_context, result.model_dump()):
+                            raise ValueError("Invalid edits against the reviewed requirement schedule")
                     if missing_revision or invalid_selections:
                         from .review_authority import InvalidAuthorityReview
                         code = "missing_revision_dispositions" if missing_revision else "invalid_source_selection"

@@ -1,4 +1,5 @@
 """Materialize sparse author proposals against an independently reviewed intake."""
+from collections import Counter
 from copy import deepcopy
 
 from . import intake_contract, intake_evidence, intake_matrix
@@ -110,20 +111,23 @@ def _upsert(original, updates, key):
     return list(index.values())
 
 
-def materialize(base, changes):
-    """Every untouched value, including evidence and timing, survives byte-for-byte."""
-    data = deepcopy(base)
-    raw = changes.model_dump()
-    rows = data.pop("rows")
-    findings = data.pop("findings")
-    data.pop("review")
-    data.pop(intake_matrix.KEY, None)
-    touched = set()
-    for edit in changes.edits:
-        if edit.row in touched or edit.row not in rows or edit.finding not in findings:
-            raise ValueError("Each clause edit needs a distinct current row and a current finding")
-        touched.add(edit.row)
+def _apply(rows, findings, edits, *, allow_appends):
+    # Keep the provider's order and each original finding. Replacements and
+    # changes of authority or timing must be the sole edit to their row.
+    counts = Counter(edit.row for edit in edits)
+    ids, texts = set(), set()
+    for index, edit in enumerate(edits, 1):
+        if edit.row not in rows or edit.finding not in findings:
+            raise ValueError(f"Edit {index} needs a current row and a current finding")
+        if counts[edit.row] > 1:
+            if (not allow_appends or edit.old_text or edit.source or edit.allocation
+                    or (edit.row, edit.finding) in ids or (edit.row, edit.text.strip()) in texts):
+                raise ValueError(f"Edit {index} conflicts on {edit.row}. Only distinct findings with "
+                                 "different plain appends may share a row")
+            ids.add((edit.row, edit.finding))
+            texts.add((edit.row, edit.text.strip()))
         row = rows[edit.row]
+        before = row.copy()
         if edit.old_text:
             if not edit.old_text.strip() or row["behavior"].count(edit.old_text) != 1 or not edit.text.strip():
                 raise ValueError("Clause replacement must identify one exact fragment and a nonempty correction")
@@ -133,8 +137,45 @@ def materialize(base, changes):
         for change in (edit.source, edit.allocation):
             if change:
                 row.update(change.model_dump())
-        if row == base["rows"][edit.row]:
+        if row == before:
             raise ValueError("Empty acceptance edit")
+
+
+def field_errors(context, values):
+    """Check independently correctable fields before the author receipt is accepted."""
+    from .intake_scope import FOCUS, VERSION
+
+    settings = (context.get("workspace_authoring") or {}).get("contracts", {})
+    if settings.get(FOCUS) != VERSION or KEY not in settings:
+        return {}
+    base = context.get(BASE)
+    if not base or digest(base) != settings[KEY]:
+        raise StateConflict("需求增量修订与已登记的上版草稿不匹配。")
+    errors = {}
+    if "edits" in values:
+        try:
+            _apply(deepcopy(base["rows"]), base["findings"],
+                   [ClauseEdit.model_validate(v) for v in values["edits"]], allow_appends=True)
+        except ValueError as exc:
+            errors["edits"] = str(exc)
+    for field, key in (("requirements", "id"), ("coverage", "requirement_id")):
+        if field in values:
+            try:
+                _upsert(base[field], values[field], key)
+            except ValueError as exc:
+                errors[field] = str(exc)
+    return errors
+
+
+def materialize(base, changes, *, allow_appends=True):
+    """Every untouched value, including evidence and timing, survives byte-for-byte."""
+    data = deepcopy(base)
+    raw = changes.model_dump()
+    rows = data.pop("rows")
+    findings = data.pop("findings")
+    data.pop("review")
+    data.pop(intake_matrix.KEY, None)
+    _apply(rows, findings, changes.edits, allow_appends=allow_appends)
     data["acceptance_schedule"] = [rows[f"r{i}"] for i in range(1, len(rows) + 1)] + raw["additions"]
     data["requirements"] = _upsert(data["requirements"], raw["requirements"], "id")
     data["coverage"] = _upsert(data["coverage"], raw["coverage"], "requirement_id")

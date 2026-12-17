@@ -36,9 +36,13 @@ if "context" not in globals() and kind != "codex" and payload:
 if "controller_answer_positions" in globals().get("context", {}):
     from response_fields_fixtures import native_answers
     schema = json.loads(pathlib.Path(provider[provider.index(schema_arg)+1]).read_text())
+    basis = context.get("controller_review_basis", {})
+    sources = basis.get("sources", {})
+    if numbered := basis.get("intake_contract", {}).get("resolution_sources"):
+        sources = {k: {"text": "\n".join(line.split("\t", 1)[1] for line in
+                   pathlib.Path(ref["artifact"]["location"]).read_text().split("\n"))} for k, ref in numbered.items()}
     result = native_answers(result, context["controller_answer_positions"], schema,
-        criteria=context.get("controller_review_basis", {}).get("criteria", []),
-        sources=context.get("controller_review_basis", {}).get("sources", {}))
+        criteria=basis.get("criteria", []), sources=sources)
     if case == "authority-completion-slots-negative" and context.get("authority_completion"):
         refs = schema["$defs"]["Answer_prior_findings"]["properties"]["evidence_refs"]
         if "enum" not in refs["items"]:

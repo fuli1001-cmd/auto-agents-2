@@ -47,6 +47,13 @@ def object_schema(properties):
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
 
+def span_schema():
+    number = {"type": "integer", "minimum": 1}
+    lines = {"first": number, "last": number}
+    return [{"type": "null"}, object_schema(lines),
+            object_schema({**lines, "first_column": number, "last_column": number})]
+
+
 def observation_slots(basis):
     return {f"e{i}": key for i, key in enumerate(sorted(basis["observations"]), 1)}
 
@@ -189,6 +196,8 @@ class ResponseFields:
             "unrelated objections for their own line or joint review in open_concern. Never invent a link.")
 
     def _intake_contract(self, basis, owner):
+        from . import intake_scope
+
         self.contract_owner = owner
         contract = basis["intake_contract"]
         self.guide["product_scope"] = (
@@ -199,10 +208,31 @@ class ResponseFields:
             "or applicable answer inside 「」 in the finding's evidence. Distinguish it from candidate text. "
             "Describe the correction directly when the expectation is already stated.")
         if contract["concerns"]:
+            evidence = "covered requires an exact candidate quote. superseded requires the exact answer:<id> and quote. "
+            if contract.get(intake_scope.FOCUS) == intake_scope.VERSION and "resolutions" in owner["properties"]:
+                resolution = self.defs["ConcernResolution"]
+                remove(resolution, "quote")
+                put(resolution, "quote_lines", {"anyOf": span_schema(), "description":
+                    "Select inclusive 1-based lines and optional Unicode columns in resolution_sources[source]. "
+                    "Ignore the line-number prefix and tab. Use null only for verification."})
+                evidence = ("For covered choose source=candidate. For superseded choose the replacing answer:<id>. "
+                            "Use quote_lines from the numbered resolution_sources material for that exact source. "
+                            "For verification set quote_lines to null. ")
+
+                def bind_resolution(row):
+                    span = row.pop("quote_lines")
+                    text = basis["sources"].get(row["source"], {}).get("text", "")
+                    quote = selected_text(text, span)
+                    if span is not None and (not quote or not quote.strip() or row["action"] == "verification"):
+                        self.invalid_selections.setdefault(basis["criteria"][0]["id"], []).append({
+                            "field": "resolution", "concerns": row["concerns"], "source": row["source"],
+                            "line_count": len(text.split("\n")) if text else 0, "selection": span})
+                    return {**row, "quote": quote or ""}
+
+                self.then(resolution, bind_resolution)
             self.guide["prior_concern_rules"] = (
                 "For approval include every hN exactly once in resolutions. Group only concerns supported by "
-                "the same evidence. covered requires an exact candidate quote. superseded requires the exact "
-                "answer:<id> and quote. For verification-only examples use source and quote empty, specify "
+                "the same evidence. " + evidence + "For verification-only examples use source and quote empty, specify "
                 "existing rN targets matching each [requirement, acceptance index, due, owner, evidence] anchor. Never postpone "
                 "a product gap. On rejection identify which previous blockers were demonstrably resolved in "
                 "resolutions, even when another gap remains at the same position. Leave unproven claims open. "
@@ -328,10 +358,7 @@ class ResponseFields:
                             row["revision_dispositions"] = deepcopy(feedback["previous_dispositions"])
                         return row
                     self.then(owner, restore_dispositions)
-                number = {"type": "integer", "minimum": 1}
-                lines = {"first": number, "last": number}
-                span_types = [{"type": "null"}, object_schema(lines),
-                              object_schema({**lines, "first_column": number, "last_column": number})]
+                span_types = span_schema()
                 for quote_type, owner_text in (("source", "this criterion's statement"),
                                               ("method", "the selected method_source text")):
                     remove(proof, quote_type + "_quote")

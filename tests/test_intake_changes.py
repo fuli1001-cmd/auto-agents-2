@@ -52,6 +52,39 @@ def test_only_affected_clause_changes_and_survives_another_revision():
     validate_schedule(second.acceptance_schedule, base["requirements"], {"input": "Resume and Cancel"})
 
 
+def test_distinct_findings_can_append_to_the_same_row_without_losing_either():
+    base, raw = revision()
+    base["findings"].update(f2="Check the first comparison.", f3="Check the second comparison.")
+    raw["edits"] += [dict(row="r55", finding=f"f{i}", old_text="", text=f"Compare {i}.") for i in (2, 3)]
+    original = deepcopy(base)
+    result = intake_edits.materialize(base, intake_edits.IntakeEdits(**raw))
+    assert base == original
+    rows = [row.model_dump() for row in result.acceptance_schedule]
+    assert [i for i, row in enumerate(rows, 1) if row != base["rows"][f"r{i}"]] == [41, 55]
+    assert rows[54]["behavior"] == original["rows"]["r55"]["behavior"] + " Compare 2. Compare 3."
+    validate_schedule(rows, result.model_dump()["requirements"], {"input": "Resume"})
+    with pytest.raises(ValueError):
+        intake_edits.materialize(base, intake_edits.IntakeEdits(**raw), allow_appends=False)
+
+
+@pytest.mark.parametrize("conflict", [
+    {"finding": "f1"}, {"text": " Stop queued work. "}, {"old_text": "Only"},
+    {"source": {"source_ref": "input", "quote": "Resume"}},
+    {"allocation": {"owner": "develop", "due": "develop", "evidence": "execution"}},
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ambiguous_same_row_edits_are_rejected_in_either_order(conflict, reverse):
+    base, raw = revision()
+    base["findings"]["f2"] = "Stop further dispatch."
+    raw["edits"].append({"row": "r41", "finding": "f2", "text": "Stop dispatch.", "old_text": "", **conflict})
+    if reverse:
+        raw["edits"].reverse()
+    original = deepcopy(base)
+    with pytest.raises(ValueError):
+        intake_edits.materialize(base, intake_edits.IntakeEdits(**raw))
+    assert base == original
+
+
 @pytest.mark.parametrize("fault", ["row", "finding", "duplicate", "missing", "ambiguous", "quote", "rewrite"])
 def test_bad_edit_does_not_drop_or_substitute_previous_terms(fault):
     base, raw = revision()
@@ -73,6 +106,57 @@ def test_bad_edit_does_not_drop_or_substitute_previous_terms(fault):
         result = intake_edits.materialize(base, intake_edits.IntakeEdits(**raw))
         validate_schedule(result.acceptance_schedule, base["requirements"], {"input": "Resume"})
     assert base == original
+
+
+@pytest.mark.parametrize("product", ["codex"], indirect=True)
+@pytest.mark.parametrize("repeat_conflict", [False, True])
+async def test_conflicting_edits_correct_only_metadata_on_the_sealed_revision(product, monkeypatch, repeat_conflict):  # noqa: F811
+    import test_ordinary_dispatch as transport
+
+    from auto_agents_2.review_completion import ReviewCompletionStopped
+
+    engine, fixture, alias, kind, _ = product
+    store, run = engine.store, fixture.run
+    script = transport._WORKFLOW_RESPONSE.replace(
+        'old_text="", text="Preserve content."', 'old_text="missing fragment", text="Preserve content."'
+    ).replace('    if case == "metadata-multifield" and "summary"', '''
+    if correction_fields["pending_fields"] == ["edits"]:
+        assert "exact fragment" in correction_fields["field_errors"]["edits"]
+        assert correction_fields["retained_fields"]["summary"] == "Revised fixture requirements"
+        assert "edits" not in correction_fields["retained_fields"]
+        assert "after restart" in next((workspace / "docs/requirements").glob("*.md")).read_text()
+        result = dict(edits=[dict(row="r1", finding="f1", old_text=BAD_FRAGMENT,
+            text="Check restart.", source=None, allocation=None)])
+    elif case == "metadata-multifield" and "summary"'''.replace(
+        "BAD_FRAGMENT", repr("missing fragment" if repeat_conflict else "")))
+    monkeypatch.setattr(transport, "_WORKFLOW_RESPONSE", script)
+    fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="product-revision")
+    work = engine.workspaces.allocate(run, "integration", fixture.base)
+    context = dict(raw_requirements=engine.artifacts.read(store.get(run, "capture")["artifact"]),
+                   submitted_answers=[], project=engine.contexts.build(work))
+    with controller_lock(store.root):
+        first = await engine._candidate_intake(run, work, context)
+        rejected = await engine._candidate_intake_review(run, first, context, 0)
+        assert not rejected.approved
+        previous = store.get(run, "candidate/clarify")
+        await repair_history.intake_feedback(engine, run, previous, rejected.model_dump(), context)
+        if repeat_conflict:
+            for _ in range(2):
+                with pytest.raises(ReviewCompletionStopped):
+                    await engine._candidate_intake(run, work, context)
+            assert not store.get(run, "clarify")
+        else:
+            second = await engine._candidate_intake(run, work, context)
+            assert second.acceptance_schedule[0].behavior.endswith("Check restart.")
+            assert store.get(run, "candidate/clarify")["parent"] == previous["candidate"]
+            approved = await engine._candidate_intake_review(run, second, context, 1)
+            assert approved.approved
+            publish(engine, run, second, approved)
+        calls = [v["data"]["operation"] for v in store.events(run) if v["kind"] == "agent.started"]
+        assert calls[:3] == ["clarify/workspace/1", "coverage-review/0", "clarify/workspace/2"]
+        assert len(calls) == 5 and calls[3].startswith("metadata-completion/")
+        assert calls[4].startswith("metadata-completion/") if repeat_conflict else calls[4] == "coverage-review/1"
+        assert not store.get(run, "replan_feedback")
 
 
 def test_pause_does_not_erase_a_terminal_error_or_denial():

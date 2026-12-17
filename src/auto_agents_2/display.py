@@ -306,7 +306,10 @@ class ProgressDisplay:
         elif kind == "research.html_budget_resumed":
             self.message(f"已保留调研报告及已核实的资料。正在按新的正文上限重新采集 {len(data['outcomes'])} 份资料。")
         elif kind == "clarify.review_scope":
-            if data["eligible"]:
+            if data.get("global_recheck"):
+                self.message(f"全局约定有变化，先核对 {data['changed']} 项改动和 {data['affected']} 项关联要求，"
+                             f"其余 {data['global_recheck']} 项也须重新审查。")
+            elif data["eligible"]:
                 self.message(f"需求复审重点核对 {data['changed']} 项改动和 {data['affected']} 项关联要求，"
                              f"另有 {data['eligible']} 项可复用上次判断，批准前仍须完整核对。")
             elif data["inherited"]:
