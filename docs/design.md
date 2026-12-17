@@ -537,7 +537,9 @@ Python 准备在真实 pip install 成功时保存官方 `--report` JSON 和完�
 
 项目声明 Playwright 时，EnvironmentManager 使用该项目锁定的 CLI 安装匹配浏览器，默认 Chromium；`environment.playwright_browsers` 可配置 chromium、firefox、webkit。目标命令使用 `PLAYWRIGHT_BROWSERS_PATH=0`，浏览器位于项目 node_modules 内，安装完成后才保存 Node 就绪记录，浏览器内容也计入依赖完整性和检查输入身份。目标运行环境采用无头模式，不继承 DISPLAY、WAYLAND_DISPLAY、XDG_RUNTIME_DIR 等桌面会话入口，避免 WSLg 干扰渲染帧；不修改宿主会话变量或放宽沙箱权限。VerificationService 仅执行检查，不安装浏览器；静态原型检查继续使用控制器自己的浏览器环境。
 
-新项目配置显式写出 `design_reference_use_proxy`、`conda_download_use_proxy` 和 `chromium_download_use_proxy`，初值均为 `false`。`download_proxy_url` 预填示例 `http://proxy.example.test:8080`。加载旧配置时，缺省代理地址仍按空值处理。
+新项目配置显式写出 `design_reference_use_proxy`、`conda_download_use_proxy` 和 `chromium_download_use_proxy`，默认均为 `false`。`download_proxy_url` 预填示例 `http://proxy.example.test:8080`。加载旧配置时，缺省代理地址仍按空值处理。
+
+`aa2 init --from-config` 同时导入源文件中显式提供的上述四项代理设置，包括 `false` 和空地址。已有项目保留源文件未指定的设置。新建项目若从旧配置导入已开启的代理开关而源文件缺少地址，则写入空地址，避免启用示例代理。合并后的配置须通过校验才可写入。
 
 顶层 `chromium_download_use_proxy` 默认关闭，保留 Playwright 安装命令继承的代理环境。打开时，Chromium 安装进程使用与 Conda 共用的 `download_proxy_url`，地址为空则直连。Chromium 与其他浏览器混装时分进程执行，Firefox 和 WebKit 继承原有环境。代理路由只影响实际安装，代理失败不换路由，共享缓存命中、离线准备、dry-run、可执行文件检查及缓存身份沿用原协议。
 

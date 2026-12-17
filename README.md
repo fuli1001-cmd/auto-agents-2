@@ -28,7 +28,9 @@ aa2 status --project ./demo
 aa2 logs --project ./demo
 ```
 
-已有同格式 provider 配置时，可使用 `aa2 init --project ./demo --from-config /path/to/config.json` 导入实例与 effort 映射；原配置不会被修改。
+可使用 `aa2 init --project ./demo --from-config /path/to/config.json` 导入 provider 实例、当前 provider、effort 映射和下载代理设置。源文件保持不变。
+
+下载代理设置包括 `download_proxy_url`、`design_reference_use_proxy`、`conda_download_use_proxy` 和 `chromium_download_use_proxy`。再次导入时，源文件明确写出的值会覆盖目标项目的对应设置，包括空地址和 `false`。源文件缺少的字段保留目标项目原值。
 
 `--requirements` 明确表示新的迭代。上一轮未完成时立即返回 `ITERATION_INCOMPLETE`，不读取新需求或切换 provider。没有 `--requirements` 时恢复已有迭代；如果命令启动时上一轮已经成功完成，交互终端会在显示运行指引后询问是否开始新迭代。没有 `--new` 或待启动队列。
 
@@ -246,7 +248,7 @@ pytest 验证保存控制器生成的 JUnit 报告与用例清单；只跳过测
 
 `aa2 doctor --project ...` 和运行/恢复的首次派发检查当前控制器 Python、Git、Conda、provider 启动解释器及实际沙箱权限。缺失工具会给出明确环境前提；不会安装软件、改 PATH/代理/TLS 或调用模型。项目环境准备另核验自己的 Python 前缀和 Node/npm；预检通过不代替依赖安装、测试或审批。
 
-新项目的 `.aa2/config.json` 会列出以下配置。启用时将示例地址替换为实际可达的、无凭据的 HTTP(S) 代理地址，并将所需开关改为 `true`。
+未导入代理设置时，新项目的 `.aa2/config.json` 会列出以下默认值。启用时将示例地址替换为实际可达的、无凭据的 HTTP(S) 代理地址，并将所需开关改为 `true`。
 
 ```json
 {

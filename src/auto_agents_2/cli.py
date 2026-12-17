@@ -76,7 +76,9 @@ def fail_run(exc: AA2Error):
 
 
 @app.command()
-def init(project: Project = Path("."), from_config: Annotated[Path | None, typer.Option("--from-config")] = None):
+def init(project: Project = Path("."), from_config: Annotated[
+    Path | None, typer.Option("--from-config", help="导入 provider 实例、effort 映射和下载代理设置。")
+] = None):
     """初始化项目配置，不安装目标依赖或改动全局设置。"""
     try:
         project = project.resolve()
@@ -98,10 +100,17 @@ def init(project: Project = Path("."), from_config: Annotated[Path | None, typer
                                          for name, value in imported["providers"].items()}
                     body["active_provider"] = imported["active_provider"]
                     body["efforts"].update(imported.get("efforts", {}))
+                    switches = ("design_reference_use_proxy", "conda_download_use_proxy", "chromium_download_use_proxy")
+                    for key in (*switches, "download_proxy_url"):
+                        if key in imported:
+                            body[key] = imported[key]
+                    if new_project and "download_proxy_url" not in imported and any(body[k] for k in switches):
+                        # Legacy configs with an enabled switch and no URL use a direct connection.
+                        body["download_proxy_url"] = ""
                     Config.model_validate(body)
                     write_json(config.path, body)
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-                raise AA2Error("Cannot read, validate or persist imported provider configuration") from exc
+                raise AA2Error("Cannot read, validate or persist imported configuration") from exc
         else:
             config.initialize(shared_cache=True)
         Store(project)
