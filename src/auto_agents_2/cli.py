@@ -629,6 +629,23 @@ def plan_clarify_anchor_recovery(
         fail(exc)
 
 
+@app.command("replace-rejected-research")
+def replace_rejected_research(
+    run_id: Annotated[str, typer.Option("--run")],
+    reviewed_failure: Annotated[str, typer.Option("--reviewed-failure", help="已人工核对输出及清理记录，确认无未解决拒绝的失败回执 SHA-256")],
+    project: Project = Path("."),
+):
+    """归档旧版 Codex 拒收的首次调研并登记独立新候选。保留暂停，续跑时会产生新用量。"""
+    from .research_capture_resume import replace_rejected
+
+    try:
+        project = project.resolve()
+        configuration(project)
+        console.print_json(data=replace_rejected(WorkflowEngine(project), run_id, reviewed_failure))
+    except AA2Error as exc:
+        fail(exc)
+
+
 @app.command("recover-clarify-anchor")
 def recover_clarify_anchor(
     run_id: Annotated[str, typer.Option("--run")],

@@ -101,6 +101,49 @@ def test_only_known_preamble_and_whitespace_can_be_ignored():
     assert not facts.clean_interruption()
 
 
+_SEARCH_START = (b'{"type":"item.started","item":{"id":"item_1","type":"web_search",'
+                 b'"id":"exec-00000000-0000-4000-8000-000000000001","query":"","action":{"type":"other"}}}')
+_SEARCH_END = (b'{"type":"item.completed","item":{"id":"item_1","type":"web_search",'
+               b'"id":"exec-00000000-0000-4000-8000-000000000001","query":"docs",'
+               b'"action":{"type":"search","queries":["docs"]},"results":[{"type":"text_result"}]}}')
+
+
+def test_codex_search_distinguishes_progress_and_execution_ids_without_relaxing_answers():
+    facts = ProviderFailureFacts("codex")
+    for line in (_SEARCH_START, _SEARCH_END):
+        item = facts.parse_event(bytearray(line), load_json)["item"]
+        assert item["id"] == "item_1"
+        assert item["search_id"] == "exec-00000000-0000-4000-8000-000000000001"
+        with pytest.raises(ValueError):
+            load_json(line)
+    facts, parser = codex_frames([_SEARCH_START, _SEARCH_END,
+        b'{"type":"item.completed","item":{"type":"agent_message","text":"accepted"}}'])
+    facts.require_compatible_protocol(parser, returncode=0, expected_session="t")
+    assert facts.stdout_summary()["unverified_lines"] == 0 and parser.messages == ["accepted"]
+    parser.feed(facts.parse_event(_SEARCH_START, load_json))
+    assert not parser.finished
+
+
+@pytest.mark.parametrize("bad", [
+    _SEARCH_START.replace(b"item.started", b"turn.completed"),
+    _SEARCH_START.replace(b"web_search", b"agent_message"),
+    _SEARCH_START.replace(b"item_1", b"other"),
+    _SEARCH_END.replace(b"exec-", b"unknown-"),
+    _SEARCH_END.replace(b'"query":', b'"id":"item_2","query":'),
+    _SEARCH_END.replace(b'"query":', b'"query":"first","query":'),
+    _SEARCH_END.replace(b'"action":', b'"status":"denied","action":'),
+    _SEARCH_END.replace(b'"queries":', b'"type":"other","queries":'),
+    _SEARCH_END.replace(b'"text_result"', b'"text_result","id":1,"id":2'),
+    _SEARCH_END.replace(b'"item":', b'"error":"failed","item":'),
+    b'{"type":"item.completed","item":' + _SEARCH_END + b'}',
+])
+def test_codex_search_does_not_hide_other_ambiguous_frames(bad):
+    facts, parser = codex_frames([_SEARCH_START, bad, _SEARCH_END])
+    with pytest.raises(NativeStdoutRejected):
+        facts.require_compatible_protocol(parser, returncode=0)
+    assert facts.stdout_summary()["stdout_counts"]["strict_json_rejected"] == 1
+
+
 def test_completed_turn_still_refuses_unknown_lines_and_keeps_content_free_evidence():
     facts, parser = codex_frames([b"EXAMPLE_PRIVATE_LINE", b"\xff", b"[]", b'{"x":1,"x":2}',
                                   b"Reading prompt from stdin...", *([b"EXAMPLE_PRIVATE_LINE"] * 15)])
@@ -123,16 +166,13 @@ def test_completed_turn_still_refuses_unknown_lines_and_keeps_content_free_evide
     assert facts.stdout_summary()["unverified_lines"] == 70
 
 
-async def test_recover_prior_collection_without_reissuing_rejected_writer(tmp_path, monkeypatch):
+def offline_research(tmp_path, monkeypatch, *, fail_capture):
     from test_ordinary_dispatch import _RESEARCH_RESPONSE, fixture_runtime
 
-    from auto_agents_2 import research_capture_resume as recovery
     from auto_agents_2.collection_worker import execute
     from auto_agents_2.config import ConfigStore
     from auto_agents_2.engine import WorkflowEngine
     from auto_agents_2.errors import DocumentAcquisitionUnavailable
-    from auto_agents_2.faults import StateConflict
-    from auto_agents_2.research_acquisition import ResearchAcquisitionRecovery
     from auto_agents_2.workspace import WorkspaceManager, git
 
     project = tmp_path / "project"
@@ -149,7 +189,7 @@ async def test_recover_prior_collection_without_reissuing_rejected_writer(tmp_pa
 
     async def capture(service, url):
         fetched.append(url)
-        if url.endswith("/spec") and fetched.count(url) == 1:
+        if fail_capture and url.endswith("/spec") and fetched.count(url) == 1:
             raise DocumentAcquisitionUnavailable(url, DocumentBodyLimitExceeded(MAX_BODY, "decoded", "size"))
         return execute(store.root, {"action": "research", "source": url, "final_url": url,
             "mime": "text/html", "raw": base64.b64encode(_RESEARCH_RESPONSE).decode()})
@@ -160,16 +200,108 @@ async def test_recover_prior_collection_without_reissuing_rejected_writer(tmp_pa
     async def preflight(*args, **kwargs):
         return {"version": 1, "ok": True, "checks": {}, "fixture": True}
 
-    async def pause(run, error):
-        assert error.reason_code == "PROVIDER_STDOUT_UNVERIFIED", str(error)
-        raise asyncio.CancelledError("pause after mixed output")
-
     monkeypatch.setattr(ResearchService, "capture", capture)
     monkeypatch.setattr(httpx.AsyncClient, "send", forbidden)
     monkeypatch.setattr(engine.toolchain, "check", preflight)
     monkeypatch.setattr(engine, "_storage_boundary", preflight)
-    monkeypatch.setattr(engine, "_wait_prerequisite", pause)
     engine.question_handler = forbidden
+    return engine, fetched, forbidden
+
+
+async def test_initial_search_rejection_needs_independent_review_and_fresh_candidate(tmp_path, monkeypatch):
+    import test_ordinary_dispatch as fixture
+    from typer.testing import CliRunner
+
+    from auto_agents_2 import provider_failure
+    from auto_agents_2 import research_capture_resume as recovery
+    from auto_agents_2.cli import app
+    from auto_agents_2.faults import StateConflict
+
+    # Emit the two search events between the turn start and the result, both
+    # before the upgrade and when the independent successor runs.
+    script = fixture._INERT_PROCESS.replace("        print(json.dumps(frame))", f"""
+        if frame.get("type") == "item.completed" and "controller_research_output" in context:
+            print({_SEARCH_START.decode()!r})
+            print({_SEARCH_END.decode()!r})
+        print(json.dumps(frame))""")
+    monkeypatch.setattr(fixture, "_INERT_PROCESS", script)
+    engine, fetched, forbidden = offline_research(tmp_path, monkeypatch, fail_capture=False)
+    store = engine.store
+    record = ProviderFailureFacts.record
+
+    def legacy(self, **kwargs):
+        result = record(self, **kwargs)
+        result.pop("stdout_protocol", None)
+        return result
+
+    with monkeypatch.context() as old:
+        old.setattr(provider_failure, "_codex_event", load_json)
+        old.setattr(ProviderFailureFacts, "record", legacy)
+        run = await engine.start(requirements_text="Preserve the committed README.", stop_after="provider_research")
+    rid = run["id"]
+    assert run["status"] == "PAUSED" and run["data"]["last_error"] == "RECOVERY_STOPPED"
+    pending = store.get(rid, recovery.PENDING)
+    original = store.get(rid, "clarify")
+    claim = store.get(rid, "infra/provider_research/workspace/1/codex")
+    failure = store.get(rid, "provider-failure/" + claim["attempt"])
+    fact = engine.artifacts.json(failure)
+    assert fact["stdout_counts"] == {"strict_json_rejected": 2} and fact["result_agreement"] == "matched"
+    with store.connect() as db:
+        end, = [json.loads(row[0]) for row in db.execute(
+            "SELECT data FROM events WHERE run_id=? AND kind='agent.finished' AND json_extract(data,'$.attempt')=?",
+            (rid, claim["attempt"]))]
+    for change in ({"stdout_protocol": "codex-search-ids-v1"}, {"result_agreement": "unverified"},
+                   {"unresolved_activity": True}, {"stdout_lines": fact["stdout_lines"][:1]}):
+        with pytest.raises(StateConflict):
+            recovery._require_reviewed_stdout({**fact, **change}, end)
+    first, second = fact["stdout_lines"]
+    denied = {**first, "signals": {**first["signals"], "public_codes": ["PERMISSION_DENIED"]}}
+    with pytest.raises(StateConflict):
+        recovery._require_reviewed_stdout({**fact, "stdout_lines": [denied, second]}, end)
+    assert recovery.resume(engine, rid, Path(pending["integration"]), pending) == pending
+    with pytest.raises(StateConflict):
+        recovery.replace_rejected(engine, rid, "0" * 64)
+    cleanup_key = "provider-cleanup/" + claim["attempt"]
+    cleanup = store.get(rid, cleanup_key)
+    store.checkpoint(rid, cleanup_key, {**cleanup, "status": "unknown"})
+    with pytest.raises(StateConflict):
+        recovery.replace_rejected(engine, rid, failure["hash"])
+    store.checkpoint(rid, cleanup_key, cleanup)
+    assert store.get(rid, recovery.PENDING) == pending and store.get(rid, recovery.ARCHIVE) is None
+    command = CliRunner().invoke(app, ["replace-rejected-research", "--project", str(engine.project),
+                                        "--run", rid, "--reviewed-failure", failure["hash"]])
+    assert command.exit_code == 0, command.output
+    assert not fetched and store.run(rid)["status"] == "PAUSED"
+    archived = store.get(rid, recovery.ARCHIVE)
+    assert archived["owner"] == pending and archived["claim"] == claim
+    assert not store.get(rid, "invocation/provider_research/workspace/1")
+    with pytest.raises(StateConflict):
+        recovery.replace_rejected(engine, rid, failure["hash"])
+    successor = store.get(rid, recovery.PENDING)
+    with pytest.raises(StateConflict):
+        recovery.resume(engine, rid, Path(pending["integration"]), {**successor, "request": {}})
+    monkeypatch.setattr(engine, "_wait_prerequisite", forbidden)
+    await engine.start(run_id=rid, stop_after="provider_research")
+    selected = store.get(rid, "provider_research")
+    assert selected and engine.authority.accepted(rid, "provider_research", selected)
+    assert store.get(rid, "clarify") == original and len(fetched) == 2
+    assert store.get(rid, "invocation/provider_research/workspace/2")
+    assert store.get(rid, "provider-failure/" + claim["attempt"]) == failure
+
+
+async def test_recover_prior_collection_without_reissuing_rejected_writer(tmp_path, monkeypatch):
+    from auto_agents_2 import research_capture_resume as recovery
+    from auto_agents_2.faults import StateConflict
+    from auto_agents_2.research_acquisition import ResearchAcquisitionRecovery
+
+    engine, fetched, forbidden = offline_research(tmp_path, monkeypatch, fail_capture=True)
+    store = engine.store
+
+    async def pause(run, error):
+        assert error.reason_code == "PROVIDER_STDOUT_UNVERIFIED", str(error)
+        raise asyncio.CancelledError("pause after mixed output")
+
+    monkeypatch.setattr(engine, "_wait_prerequisite", pause)
     with pytest.raises(asyncio.CancelledError, match="pause after mixed output"):
         await engine.start(requirements_text="Preserve the committed README.", stop_after="provider_research")
     rid = store.current()["id"]

@@ -382,6 +382,41 @@ class NativeStdoutRejected(NativeProtocolIncompatible):
     user_reason = "模型调用已结束，标准输出中有未核实的事件，结果未被采纳。"
 
 
+def _codex_event(line):
+    """Decode Codex stdout independently of the model's structured answer schema."""
+    search = None
+
+    def object_from_pairs(pairs):
+        nonlocal search
+        obj = dict(pairs)
+        if len(obj) == len(pairs):
+            return obj
+        # Codex exec flattens the web search's execution ID into the progress
+        # item, which already has an ID. Keep both and verify the enclosing
+        # event below so the exception cannot apply to arbitrary nested data.
+        keys = [key for key, _ in pairs]
+        expected = ["id", "type", "id", "query", "action"]
+        if (search is not None or keys not in (expected, expected + ["results"])
+                or obj["type"] != "web_search" or not re.fullmatch(r"item_[0-9]+", pairs[0][1])
+                or not re.fullmatch(r"exec-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", obj["id"])
+                or not isinstance(obj["query"], str) or not isinstance(obj["action"], dict)
+                or obj["action"].get("type") not in ("other", "search", "open_page", "find_in_page")
+                or not isinstance(obj.get("results", []), list)):
+            raise ValueError("Duplicate key in Codex event")
+        obj["search_id"], obj["id"] = obj["id"], pairs[0][1]
+        search = obj
+        return obj
+
+    event = json.loads(line, object_pairs_hook=object_from_pairs)
+    if search is not None and (
+            not isinstance(event, dict) or set(event) != {"type", "item"} or event["item"] is not search
+            or event["type"] not in ("item.started", "item.completed")
+            or event["type"] == "item.started" and (
+                search["query"] or search["action"] != {"type": "other"} or "results" in search)):
+        raise ValueError("Unexpected Codex search event")
+    return event
+
+
 class ProviderFailureFacts:
     """Observe protocol facts independently of the decoder's acceptance decisions."""
 
@@ -423,7 +458,7 @@ class ProviderFailureFacts:
             category, harmless = "stdin_notice", True
         else:
             try:
-                event = load_json(line)
+                event = _codex_event(line) if self.kind == "codex" else load_json(line)
             except UnicodeDecodeError as error:
                 category, offset = "invalid_encoding", error.start
             except json.JSONDecodeError as error:
@@ -614,6 +649,8 @@ class ProviderFailureFacts:
         if self._stdout_counts:
             diagnostic.update(self.stdout_summary(), stdout_lines=self._stdout_lines)
             diagnostic["stdout_lines_truncated"] = diagnostic["unverified_lines"] > len(self._stdout_lines)
+            if self.kind == "codex":
+                diagnostic["stdout_protocol"] = "codex-search-ids-v1"
         if self.result_agreement:
             diagnostic["result_agreement"] = self.result_agreement
         if "stderr" in streams:
