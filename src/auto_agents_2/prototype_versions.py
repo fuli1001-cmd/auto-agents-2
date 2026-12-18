@@ -184,6 +184,24 @@ class PrototypeGallery(ExitStack):
         from .interaction_design import observed
 
         lines = ["<h3>关键交互</h3><p>" + escape(study["interaction_scope"]) + "</p>"]
+        catalog = study.get("interaction_lookup", {}).get("candidates", {})
+        if catalog:
+            lines.append("<details><summary>交互参考目录 · 本版检索结果</summary><ul>")
+            for source_id, guide in catalog.items():
+                source = study["interaction_sources"].get(source_id)
+                title = escape(guide["category"] + " · " + guide["title"])
+                if source:
+                    body = source["document"]
+                    name = body["hash"] + ".txt"
+                    atomic_write(self.root / name, self.engine.artifacts.bytes(body))
+                    title = f'<a href="{name}">{title}</a>'
+                else:
+                    title += "（未取得正文）"
+                scenarios = [study["interactions"][task]["scenario"] for task in guide["tasks"]]
+                if scenarios:
+                    title += "　匹配场景 · " + escape("、".join(scenarios))
+                lines.append("<li>" + title + "　" + escape(guide["url"]) + "</li>")
+            lines.append("</ul></details>")
         review = pending.get("review") or {}
         checks = {row["criterion_id"]: row for row in review.get("coverage", [])}
         for key, item in study.get("interactions", {}).items():
@@ -210,7 +228,8 @@ class PrototypeGallery(ExitStack):
                 body = source["document"]
                 name = body["hash"] + ".txt"
                 atomic_write(self.root / name, self.engine.artifacts.bytes(body))
-                lines.append(f'<p>文档依据 · <a href="{name}">{escape(label(source["url"]))}</a>　'
+                title = catalog.get(citation["source"], {}).get("title") or label(source["url"])
+                lines.append(f'<p>文档依据 · <a href="{name}">{escape(title)}</a>　'
                              + escape(citation["quote"]) + "<br>" + escape(citation["applicability"]) + "</p>")
             if item["gap"]:
                 lines.append("<p>依据局限 · " + escape(item["gap"]) + "</p>")

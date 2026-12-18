@@ -8,6 +8,7 @@ from typing import Literal
 import httpx
 from pydantic import Field
 
+from . import interaction_catalog
 from . import interaction_design as interaction
 from .candidate_workspace import (
     CandidateSpec,
@@ -216,7 +217,12 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
             except (ValueError, AA2Error, httpx.HTTPError, TimeoutError) as exc:
                 saved["catalog_description_gap"] = type(exc).__name__
         saved["catalog"] = catalog_descriptions(markdown, choices)
+        # Keep previously started studies on their original nomination and acquisition contract.
+        if not no_catalog:
+            saved["interaction_catalog"] = interaction_catalog.snapshot()
         store.checkpoint(rid, key, saved)
+    catalog = saved.get("interaction_catalog")
+    catalog_index = interaction_catalog.index(catalog) if catalog else None
     with observe_activity(store, rid, "识别关键交互与设计参考"):
         if "nomination" not in saved:
             previous = store.get(rid, key + "/select/owner")
@@ -224,6 +230,8 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                 if not set(value.catalog_urls) <= {item["url"] for item in saved["catalog"]}:
                     raise InvalidStructuredResponse("Visual shortlist contains an unknown catalog document")
                 interaction.validate_tasks(value, origins)
+                if catalog:
+                    interaction_catalog.resolve(catalog, value.interaction_guides)
                 if inherited and (value.public_examples or value.search_terms):
                     raise InvalidStructuredResponse("Keep the existing visual design and study interactions only")
                 if no_catalog and value.interaction_guides:
@@ -241,6 +249,7 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                         "explicitly required public examples, no optional discovery."} if no_catalog else {}),
                     "user_inputs": [text for text in user_texts if text],
                     "interaction_origins": list(origins),
+                    **({"interaction_catalog": catalog_index} if catalog_index else {}),
                     "instruction": "Inspect project styles/assets, audience, main task, page type and desired density. Nominate "
                     "three to five distinct catalog entries where suitable and available. Treat profile keywords "
                     "as search hints only. Identify a representative page and explain the shortlist. No final "
@@ -249,6 +258,7 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                     "prototype_version.feedback. Include every explicitly required site in required with an exact "
                     "user quote. Use a public example for an explicitly required site outside the catalog or a "
                     "specific layout gap only. Return metadata only. No edits." + interaction.NOMINATE
+                    + (interaction_catalog.NOMINATE if catalog else "")
                     + (" Keep retained_design. Return explore=false, empty visual lists and search_terms. "
                        "Reassess all relevant interactions including prior decisions in light of feedback."
                        if inherited else ""),
@@ -295,7 +305,8 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
     directions = []
     if inherited:
         result = {k: v for k, v in inherited.items() if k not in {
-            "interactions", "interaction_trial", "interaction_sources", "interaction_gaps", "interaction_scope"}}
+            "interactions", "interaction_trial", "interaction_sources", "interaction_gaps", "interaction_scope",
+            "interaction_lookup"}}
         result["instruction"] = result["instruction"].removesuffix(interaction.APPLY)
         if "nomination" in result:
             result["nomination"] = {k: v for k, v in result["nomination"].items()
@@ -307,8 +318,21 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
     if tasks:
         documents = {k: {"url": v["url"], "document": v["document"]} for k, v in table.items() if "document" in v}
         skipped = {g["source"] for g in materials["gaps"]}
-        urls = [] if materials.get("original_requested") else [
-            url for url in nomination.interaction_guides if url not in skipped]
+        if no_catalog or materials.get("original_requested"):
+            urls = []
+        elif catalog:
+            # Freeze the order before any download. g1, g2, ... must still name the same
+            # documents if collection is interrupted or the ranking code later changes.
+            if "guide_plan" not in saved:
+                lookup, urls = interaction_catalog.lookup(catalog, tasks, nomination.interaction_guides, skipped)
+                saved["guide_plan"] = {"lookup": lookup, "urls": urls}
+                store.checkpoint(rid, key, saved)
+            plan = saved["guide_plan"]
+            if plan["lookup"]["hash"] != catalog["hash"]:
+                raise StateConflict("Interaction guide plan belongs to a different catalog")
+            result["interaction_lookup"], urls = plan["lookup"], plan["urls"]
+        else:
+            urls = [url for url in nomination.interaction_guides if url not in skipped]
         guides, gaps = await interaction_guides(engine, rid, acquisition, urls)
         documents.update(guides)
         result.update(interaction_sources=documents, interaction_gaps=gaps)
@@ -322,7 +346,7 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                 bound = {}
             if tasks or value.interaction_decisions:
                 bound["interactions"] = interaction.bind_choices(
-                    engine.artifacts, tasks, value.interaction_decisions, documents)
+                    engine.artifacts, tasks, value.interaction_decisions, documents, result.get("interaction_lookup"))
             return bound
 
         if "decision" not in saved:
@@ -334,6 +358,10 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                 "interaction_tasks": [t.model_dump() for t in tasks], "interaction_sources": documents,
                 "instruction": (SELECT_INSTRUCTION if visual else
                     "Keep project styling. Return empty comparisons and directions. No edits.") + interaction.DECIDE}
+            if "interaction_lookup" in result:
+                query["interaction_lookup"] = result["interaction_lookup"]
+                query["interaction_gaps"] = result["interaction_gaps"]
+                query["instruction"] += interaction_catalog.DECIDE
             with observe_activity(store, rid, "比较视觉与交互方案"):
                 saved["decision"], _ = await _judgment(
                     engine, rid, base, key + "/direction", CHOOSE, "direction.md",

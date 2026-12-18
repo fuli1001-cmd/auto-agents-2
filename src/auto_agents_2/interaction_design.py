@@ -20,7 +20,7 @@ NOMINATE = (
     "only for an explicit choice of pattern in that origin, never infer it from a workflow goal. "
     "For open choices seek applicable documented behavior, e.g. official pattern guides, WAI-ARIA APG, "
     "component behavior or comparable product help. Nominate up to two optional public interaction_guides "
-    "with relevant text. Use generic public URLs only, no project data, search or credentials. "
+    "with relevant text. For URLs use public links only, no project data, search or credentials. "
     "Keep explicitly required references in the existing required shortlist."
 )
 DECIDE = (
@@ -101,7 +101,7 @@ def validate_tasks(nomination, inputs):
         raise InvalidStructuredResponse("Use distinct guidance documents for identified tasks only")
 
 
-def bind_choices(artifacts, tasks, choices, documents):
+def bind_choices(artifacts, tasks, choices, documents, lookup=None):
     if len(choices) != len(tasks) or sum(c.trial for c in choices) > 1:
         raise InvalidStructuredResponse("Answer each interaction task once in order and request at most one trial")
     decisions = {}
@@ -113,6 +113,11 @@ def bind_choices(artifacts, tasks, choices, documents):
             raise InvalidStructuredResponse("Compare distinct options unless the pattern is explicitly prescribed")
         if not choice.evidence and not choice.gap.strip():
             raise InvalidStructuredResponse("Explain missing interaction evidence explicitly")
+        matched = {source for source, candidate in (lookup or {}).get("candidates", {}).items()
+                   if f"i{index}" in candidate["tasks"] and source in documents}
+        if matched and not choice.gap.strip() and not matched.intersection(c.source for c in choice.evidence):
+            raise InvalidStructuredResponse(
+                f"Interaction i{index}: cite applicable matched guidance {sorted(matched)} or explain its limits in gap")
         for cite in choice.evidence:
             document = documents.get(cite.source)
             quote = " ".join(cite.quote.split())
@@ -169,10 +174,14 @@ def schedule(study, criteria):
             "claims of prescribed behavior. Use unverified with a prototype source_inspection evidence_gap "
             "for an omitted key decision or missing justification. Personal preferences remain advisory.")})
     for key, item in study.get("interactions", {}).items():
+        guidance = ""
+        if "interaction_lookup" in study:
+            guidance = ("Check that matched guidance applies to this task, screen and platform, or assess "
+                        "the stated limitations. A catalog match alone never establishes behavior. ")
         criteria.append({"id": "interaction:" + key, "origin": "controller_stage",
             "statement": (
                 f"Evaluate the reasoning and actual usability of study.interactions.{key} ({item['scenario']}). "
-                "Check applicability of quotations vs inference and whether alternatives address the same task. "
+                f"Check applicability of quotations vs inference and whether alternatives address the same task. {guidance}"
                 "Inspect executed routes, interaction_trace and screenshots for entry, change and applicable exit. "
                 "Assess continuity, predictability, effort, feedback, exit/recovery and both screen sizes. "
                 "For satisfied include browser and an interaction assessment with terminal image_refs for "
