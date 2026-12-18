@@ -816,8 +816,27 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
             if digest(enriched) == retained_intake["request"]:
                 break
     if not historical or store.get(rid, key) is not None:
-        result = await _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_key,
-                                         key, METHOD_PROTOCOL, context, guards)
+        pending = failure.evidence.get("pending") or {}
+        study = (not reviewing_intake and failure.origin_id == "gates" and failure.step == "upstream"
+                 and pending.get("stage") == "prototype" and "prototype" in choices)
+        result = None
+        if not study or store.get(rid, key) is not None:
+            result = await _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_key,
+                                             key, METHOD_PROTOCOL, context, guards)
+        # A completed legacy missing-evidence diagnosis keeps its original receipt.
+        # The same repair attempt can use a new read-only request with verified study material.
+        if study and (result is None or result.prerequisite == "missing_evidence"):
+            from . import visual_study_recovery as study_recovery
+            evidence = study_recovery.diagnosis_evidence(engine, rid, pending, prior, guards)
+            if evidence:
+                version = study_recovery.PROTOCOL
+                operation = "repair/diagnosis/" + digest([version, permit_key, comparison])
+                request = {**context, "visual_study_evidence": evidence}
+                result = await _method_diagnosis(engine, rid, ref, intake, False, permit_key,
+                                                 operation, version, request, guards)
+        if result is None:
+            result = await _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_key,
+                                             key, METHOD_PROTOCOL, context, guards)
         guards.update(history_guards)
         if separate is not None and result.action == "prototype" and result.prerequisite == "in_scope":
             from .prototype_trials import distinctions
@@ -886,6 +905,9 @@ def ticket(store, db, get, rows, stage, context, schema, run, operation, access,
     version = METHOD_PROTOCOL if schema is MethodAssessment else VERSION
     if rejected and schema is MethodAssessment and context.get("previous_method_targets"):
         version = INTAKE_METHOD_PROTOCOL
+    elif not rejected and schema is MethodAssessment and context.get("visual_study_evidence"):
+        from .visual_study_recovery import PROTOCOL
+        version = PROTOCOL
     if (operation != "repair/diagnosis/" + digest([version, record.get("permit"),
             {"previous": context.get("previous"), "current": context.get("current")}]) or record.get("version") != version
             or (stage, access.purpose, access.mode) != ("recovery_diagnosis", "diagnosis", "read_only")

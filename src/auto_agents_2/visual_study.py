@@ -149,9 +149,17 @@ async def _judgment(engine, rid, base, operation, purpose, filename, request, va
             return validate(outcome.metadata), seal
         except InvalidStructuredResponse as exc:
             if attempt:
-                raise Replan("prototype", str(exc)) from exc
-            request = {**request, "rejected_proposal": outcome.metadata.model_dump(),
-                       "correction": str(exc) + ". Return a complete corrected proposal for the same inputs."}
+                raise Replan("prototype", str(exc), study_rejection={
+                    "operation": op, "request": digest(request), "candidate": ref.id,
+                    "proposal": digest(outcome.metadata.model_dump())}) from exc
+            retry = {**request, "rejected_proposal": outcome.metadata.model_dump()}
+            previous = engine.store.get(rid, op + "/correction/owner")
+            if previous:
+                if {k: v for k, v in previous["request"].items() if k != "correction"} != retry:
+                    raise StateConflict("Visual correction lost its frozen proposal or inputs")
+                request = previous["request"]
+            else:
+                request = {**retry, "correction": str(exc) + ". Return a complete corrected proposal for the same inputs."}
 
 
 async def prepare_study(engine, rid, work, base, specification, request, cfg, *, compare=False,
@@ -227,11 +235,23 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
         if "nomination" not in saved:
             previous = store.get(rid, key + "/select/owner")
             def check_shortlist(value):
-                if not set(value.catalog_urls) <= {item["url"] for item in saved["catalog"]}:
-                    raise InvalidStructuredResponse("Visual shortlist contains an unknown catalog document")
-                interaction.validate_tasks(value, origins)
+                errors = []
+                available = {item["url"] for item in saved["catalog"]}
+                unknown = [i for i, url in enumerate(value.catalog_urls, 1) if url not in available]
+                if unknown:
+                    errors.append(f"Visual shortlist contains an unknown catalog document at {unknown}. "
+                                  "Copy reference_catalog.url exactly, including /DESIGN.md")
+                try:
+                    interaction.validate_tasks(value, origins)
+                except InvalidStructuredResponse as exc:
+                    errors.append(str(exc))
                 if catalog:
-                    interaction_catalog.resolve(catalog, value.interaction_guides)
+                    try:
+                        interaction_catalog.resolve(catalog, value.interaction_guides)
+                    except InvalidStructuredResponse as exc:
+                        errors.append(str(exc))
+                if errors:
+                    raise InvalidStructuredResponse(". ".join(errors))
                 if inherited and (value.public_examples or value.search_terms):
                     raise InvalidStructuredResponse("Keep the existing visual design and study interactions only")
                 if no_catalog and value.interaction_guides:
@@ -249,6 +269,7 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                         "explicitly required public examples, no optional discovery."} if no_catalog else {}),
                     "user_inputs": [text for text in user_texts if text],
                     "interaction_origins": list(origins),
+                    "interaction_origin_texts": origins,
                     **({"interaction_catalog": catalog_index} if catalog_index else {}),
                     "instruction": "Inspect project styles/assets, audience, main task, page type and desired density. Nominate "
                     "three to five distinct catalog entries where suitable and available. Treat profile keywords "
@@ -338,15 +359,22 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
         result.update(interaction_sources=documents, interaction_gaps=gaps)
     if visual or tasks:
         def validate(value):
-            if visual:
-                bound = bind_decision(engine.artifacts, table, value, required, nomination.explore)
-            elif value.comparisons or value.directions:
-                raise InvalidStructuredResponse("Keep the project style and return empty visual lists")
-            else:
-                bound = {}
+            errors, bound = [], {}
+            try:
+                if visual:
+                    bound = bind_decision(engine.artifacts, table, value, required, nomination.explore)
+                elif value.comparisons or value.directions:
+                    errors.append("Keep the project style and return empty visual lists")
+            except InvalidStructuredResponse as exc:
+                errors.append(str(exc))
             if tasks or value.interaction_decisions:
-                bound["interactions"] = interaction.bind_choices(
-                    engine.artifacts, tasks, value.interaction_decisions, documents, result.get("interaction_lookup"))
+                try:
+                    bound["interactions"] = interaction.bind_choices(
+                        engine.artifacts, tasks, value.interaction_decisions, documents, result.get("interaction_lookup"))
+                except InvalidStructuredResponse as exc:
+                    errors.append(str(exc))
+            if errors:
+                raise InvalidStructuredResponse(". ".join(errors))
             return bound
 
         if "decision" not in saved:
@@ -356,6 +384,10 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                 "required_source_ids": [r for r, row in table.items() if row["url"] in required],
                 "explore": nomination.explore, "key_page": nomination.key_page,
                 "interaction_tasks": [t.model_dump() for t in tasks], "interaction_sources": documents,
+                "interaction_options_rule": {
+                    f"i{i}": "one prescribed option, trial=false" if task.prescribed_quote else
+                    "at least two distinct options, eligible for the single trial"
+                    for i, task in enumerate(tasks, 1)},
                 "instruction": (SELECT_INSTRUCTION if visual else
                     "Keep project styling. Return empty comparisons and directions. No edits.") + interaction.DECIDE}
             if "interaction_lookup" in result:

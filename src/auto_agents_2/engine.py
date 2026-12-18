@@ -170,11 +170,12 @@ _SAME_PROVIDER_DESIGN_RESUME = ContextVar("aa2_same_provider_design_resume", def
 
 class Replan(AA2Error):
     def __init__(self, stage: str, reason: str, *, supersede_keys=(), design_rejection=None, diagnostic=None,
-                 repair_review=None, prototype_failure=None):
+                 repair_review=None, prototype_failure=None, study_rejection=None):
         self.stage, self.reason = stage, reason
         self.diagnostic = diagnostic
         self.repair_review = repair_review
         self.prototype_failure = prototype_failure
+        self.study_rejection = study_rejection
         self.supersede_keys = list(supersede_keys)
         self.design_rejection = design_rejection
         super().__init__(reason)
@@ -762,6 +763,12 @@ class WorkflowEngine:
 
             self.store.prepare_replan(rid, exc.stage, exc.reason,
                 owner=lambda db, pending: bind_pending(self, rid, db, pending, exc.design_rejection))
+        elif exc.study_rejection is not None:
+            if exc.stage != "prototype":
+                raise StateConflict("Design study rejection belongs to the prototype stage")
+            self.store.prepare_replan(rid, exc.stage, exc.reason, owner=lambda db, pending: {
+                **pending, "controller_owned": True, "supersede_keys": exc.supersede_keys,
+                "study_rejection": exc.study_rejection})
         elif exc.prototype_failure is not None:
             from .prototype_recovery import PENDING
 

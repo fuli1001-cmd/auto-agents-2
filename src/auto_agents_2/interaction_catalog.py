@@ -4,8 +4,9 @@ from __future__ import annotations
 import re
 import unicodedata
 
-from .errors import InvalidStructuredResponse
+from .errors import InvalidStructuredResponse, ResearchURLRejected
 from .faults import StateConflict
+from .research import public_url
 from .util import digest
 
 APG = "https://www.w3.org/WAI/ARIA/apg/"
@@ -115,11 +116,16 @@ def index(catalog):
 def resolve(catalog, nominations):
     urls = []
     for ref in nominations:
-        if ref.startswith("catalog:"):
+        if ref.startswith("catalog:") or ref in catalog["entries"]:
             key = ref.removeprefix("catalog:")
             if key not in catalog["entries"]:
                 raise InvalidStructuredResponse("Choose a listed interaction catalog key")
             ref = catalog["entries"][key]["url"]
+        else:
+            try:
+                public_url(ref)
+            except (ValueError, ResearchURLRejected) as exc:
+                raise InvalidStructuredResponse("Use a listed catalog:<key> or public interaction guide URL") from exc
         if ref in urls:
             raise InvalidStructuredResponse("Duplicate interaction guide after catalog resolution")
         urls.append(ref)

@@ -86,7 +86,8 @@ def bind_decision(artifacts, table, decision, required, explore):
     if not table or not decision.directions:
         raise InvalidStructuredResponse("Choose a visual direction from the supplied references")
     if len(notes) != len(table) or {n.source for n in notes} != set(table):
-        raise InvalidStructuredResponse("Compare every available design reference exactly once")
+        raise InvalidStructuredResponse("Compare every available design reference exactly once. "
+                                        f"Use only {list(table)}. A preview belongs to its reference.")
     if len(decision.directions) == 2 and (not explore or len({d.primary for d in decision.directions}) != 2):
         raise InvalidStructuredResponse("Use distinct primary references only for requested exploration")
     for note in notes:

@@ -44,7 +44,7 @@ CONTRACTS = {
                   "controller_browser_report", "previous_prototype", "prototype", "design_evidence", "browser_evidence",
                   "controller_prototype_reentry", "controller_prototype_output",
                   "unresolved_issues", "controller_prototype_contract", "prototype_requirement_source", "prototype_review_basis",
-                  "controller_prototype_review_reading", "prototype_review_completion"},
+                  "controller_prototype_review_reading", "prototype_review_completion", "interaction_origin_texts"},
     "design": {"specification", "project", "provider_research", "prototype", "design_answer", "design",
                "design_review_evidence", "design_documents", "research_review_notes"},
     "plan": {"specification", "project", "design", "provider_research", "prototype", "plan",
@@ -67,7 +67,8 @@ CONTRACTS = {
                "verification_observation"},
     "recovery_diagnosis": {"failure", "plan", "project", "specification", "design", "task_budgets",
                            "diagnosis_feedback", "current_issues", "observations", "delivery_journal", "constraint", "preview_contracts",
-                           "allowed_actions", "diagnosis_request", "history", "previous_failure_observations", "current_task_results"},
+                           "allowed_actions", "diagnosis_request", "history", "previous_failure_observations", "current_task_results",
+                           "visual_study_evidence"},
     "decision": {"decision_request"},
     "patch_repair": {"patch_repair", "project", "execution_contract", "specification"},
     "material_probe": {"context_files", "screenshot"},
@@ -119,6 +120,7 @@ class _Selection:
     def __init__(self, artifacts, sources, stage, context, workspace, operation, run_id):
         self.artifacts, self.sources = artifacts, sources
         self.stage, self.original, self.workspace = stage, context, workspace
+        self.operation = operation
         self.purpose = purpose_for(stage, context, operation)
         self.result = PreparedContext({}, self.purpose, version=presentation_version(self.purpose))
         self.linked_remaining = LINKED_INLINE
@@ -468,6 +470,14 @@ class _Selection:
         context = self.original
         product = (context.get("controller_review_basis") or {}).get("intake_contract")
         allowed = CONTRACTS[self.purpose] | (set() if self.purpose in {"material_probe", "provider_probe"} else SHARED)
+        # Only these controller-owned calls carry a study or repair instruction. A
+        # visual comparison uses the generic review purpose, not the author role.
+        author = context.get("workspace_authoring") or {}
+        if (self.stage == "prototype" and author.get("purpose") in {
+                "visual_nomination", "visual_direction", "visual_compositions", "visual_alternatives"}
+                or self.stage == "review" and self.operation.startswith("ui_design/study/") and "study_views" in context
+                or self.stage == "recovery_diagnosis" and context.get("method_protocol")):
+            allowed.add("instruction")
         if self.purpose == "provider_research":
             report = context.get("workspace_authoring", {}).get("contracts", {}).get("research_report")
             if not report or not (context.get("research_revision") or context.get("citation_correction")):
