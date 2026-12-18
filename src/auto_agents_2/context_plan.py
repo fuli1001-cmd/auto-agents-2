@@ -42,7 +42,7 @@ CONTRACTS = {
                  "research_revision", "controller_research_report", "controller_research_operations", "research_decisions"},
     "prototype": {"specification", "project", "design_baseline", "design_candidates", "prototype_answer",
                   "controller_browser_report", "previous_prototype", "prototype", "design_evidence", "browser_evidence",
-                  "controller_prototype_reentry", "controller_prototype_output",
+                  "controller_prototype_reentry", "controller_prototype_output", "controller_prototype_simulation",
                   "unresolved_issues", "controller_prototype_contract", "prototype_requirement_source", "prototype_review_basis",
                   "controller_prototype_review_reading", "prototype_review_completion", "interaction_origin_texts"},
     "design": {"specification", "project", "provider_research", "prototype", "design_answer", "design",
@@ -68,7 +68,7 @@ CONTRACTS = {
     "recovery_diagnosis": {"failure", "plan", "project", "specification", "design", "task_budgets",
                            "diagnosis_feedback", "current_issues", "observations", "delivery_journal", "constraint", "preview_contracts",
                            "allowed_actions", "diagnosis_request", "history", "previous_failure_observations", "current_task_results",
-                           "visual_study_evidence"},
+                           "visual_study_evidence", "prototype_interactions"},
     "decision": {"decision_request"},
     "patch_repair": {"patch_repair", "project", "execution_contract", "specification"},
     "material_probe": {"context_files", "screenshot"},
@@ -473,6 +473,8 @@ class _Selection:
         # Only these controller-owned calls carry a study or repair instruction. A
         # visual comparison uses the generic review purpose, not the author role.
         author = context.get("workspace_authoring") or {}
+        if self.stage == "recovery_diagnosis" and context.get("prototype_interactions"):
+            allowed.add("prototype_requirement_source")
         if (self.stage == "prototype" and author.get("purpose") in {
                 "visual_nomination", "visual_direction", "visual_compositions", "visual_alternatives"}
                 or self.stage == "review" and self.operation.startswith("ui_design/study/") and "study_views" in context

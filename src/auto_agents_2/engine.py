@@ -1534,9 +1534,10 @@ class WorkflowEngine:
 
     def _prepare_invocation_context(self, stage, context, schema, workspace, rid, key, workspace_access=None):
         """The same controlled input preparation is used for calls and exact receipt checks."""
-        from .clause_migration import ScheduleProposal, ScheduleAssessment
-        from .repair_history import MethodAssessment, RepairAssessment
-        if schema in (ScheduleProposal, ScheduleAssessment, RepairAssessment, MethodAssessment):
+        from .clause_migration import ScheduleAssessment, ScheduleProposal
+        from .repair_history import InteractionAssessment, MethodAssessment, RepairAssessment
+
+        if schema in (ScheduleProposal, ScheduleAssessment, RepairAssessment, MethodAssessment, InteractionAssessment):
             return context, schema
         if workspace_access and workspace_access.purpose in {
                 "visual_nomination", "visual_compositions", "visual_comparison", "visual_direction", "visual_alternatives"}:

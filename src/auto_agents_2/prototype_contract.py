@@ -15,6 +15,34 @@ from .util import digest
 
 PROTOTYPE_VIEWPORTS = ((1440, 900), (390, 844))
 
+# Guidance for new proposals and independent reviews. The evidence protocol and
+# frozen acceptance schedule of existing candidates retain their identities.
+SIMULATION_SCOPE = (
+    " Where the user allows local simulation, distinguish the required UI transition from a service "
+    "decision scheduled for later execution. Keep the actual input, buttons, feedback, invalidation, "
+    "cancel, confirmation and resulting state changes observable. Document the finite sample inputs, "
+    "service outcomes and unsupported cases. Explicit prototype obligations always take precedence. "
+    "Keep later application checks mandatory."
+)
+SIMULATION_AUTHOR = SIMULATION_SCOPE + (
+    " Model service decisions with deterministic local data behind one shared boundary. For example, "
+    "use a small set of representative revisions with accepted, blocked and re-estimation outcomes. "
+    "An unchanged blocked item, unrelated edits or an unsupported revision must never silently authorize "
+    "resumption. Give useful feedback and keep the draft editable. Preserve ordinary editing and positive "
+    "controls. Never branch on test routes, selectors or action sequences. Avoid expanding a text parser "
+    "one phrasing at a time to simulate general understanding. Preserve all existing checks, cover the "
+    "reported trigger and contrasting states on both viewports and explain the simulation in the report."
+)
+SIMULATION_REVIEW = SIMULATION_SCOPE + (
+    " For each defect identify the due interaction and the required observable outcome. Distinguish "
+    "an actual UI or state-transition error from classification accuracy on an additional free-text variant. "
+    "For a finite simulation, a new wording alone does not expand the required input domain. Record "
+    "out-of-scope processing limits as advisory and retain their later checks. A documented limitation "
+    "cannot excuse a broken supported flow, bypassed confirmation, unsafe fallback, missing required "
+    "evidence or an explicit requirement. Treat prior proposed fixes as suggestions. State separately "
+    "what was exercised and what was inferred from the sealed source."
+)
+
 
 PROTOTYPE_DESIGN_SELECTION_RULE = (
     "For every pinned design-catalog or retained reference URL cited in sources, return exactly one "

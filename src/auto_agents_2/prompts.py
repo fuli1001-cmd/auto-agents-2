@@ -256,11 +256,14 @@ class PromptCompiler:
                      "current schema; do not claim a missing host tool, authentication failure or unavailable "
                      "connection without evidence. File application and execution remain with the controller.")
         if purpose == "prototype":
-            from .prototype_contract import prototype_instructions
+            from .prototype_contract import SIMULATION_AUTHOR, SIMULATION_REVIEW, prototype_instructions
             from .prototype_review import review_instructions
             task += prototype_instructions(purpose, context)
+            if stage == "prototype":
+                task += SIMULATION_AUTHOR
             if stage == "review":
                 from .prototype_review_slots import KEY
+                task += SIMULATION_REVIEW
                 task += (" For interaction findings, cite the relevant route and exact desktop and mobile image IDs "
                          "in each observation when available. For a stage summary cite the same cases as its findings. "
                          "Distinguish an observed control case from an unexecuted counterexample inferred from source. "

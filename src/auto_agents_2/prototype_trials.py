@@ -33,7 +33,7 @@ def _trigger(value):
     return digest([" ".join(line.split()) for line in value.strip().splitlines()])
 
 
-def _verified_cases(engine, phase, proof):
+def verified_cases(engine, phase, proof):
     document = phase["document"]
     actions = document["browser_actions"]
     report = engine.artifacts.json(phase["report"])
@@ -78,7 +78,7 @@ def _image_refs(text, catalog):
     return ids if ids <= catalog.keys() else set()
 
 
-def _finding_refs(finding, catalog):
+def finding_refs(finding, catalog):
     """Keep direct citations separate from the reviewer's proposed resolution."""
     refs = set()
     for field in ("observation", "evidence"):
@@ -91,13 +91,12 @@ def _finding_refs(finding, catalog):
     return refs
 
 
-def _source_routes(engine, cases, finding, comparison, eligible, get):
-    """Match an observed, distinguishing UI message in the exact cited page lines."""
-    location = _LOCATION.match(finding["location"])
-    if not location or not any(m.groups() == location.groups()
-                               for m in _LOCATION.finditer(comparison.get("location", ""))):
-        return set()
-    path, spans = location.groups()
+def cited_source(engine, cases, location, get):
+    """Resolve a review location against the sealed page, including material admission."""
+    match = _LOCATION.match(location)
+    if not match:
+        return None
+    path, spans = match.groups()
     candidate = cases.candidate
     owned = get("workspace-candidate/" + candidate["id"])
     if not owned or owned.get("ref") != candidate or owned.get("author_seal") != candidate["seal"]:
@@ -108,7 +107,7 @@ def _source_routes(engine, cases, finding, comparison, eligible, get):
         raise StateConflict("原型审查引用的源码与候选不一致。")
     entry = seal.entries.get(path)
     if not entry or entry.get("kind") != "file":
-        return set()
+        return None
     # Use only controller-admitted sealed bytes, never open a reviewer-supplied path.
     text = engine.authority.document_text({"path": path, "seal": candidate["seal"], "object": entry["object"]})
     lines = text.splitlines()
@@ -117,9 +116,21 @@ def _source_routes(engine, cases, finding, comparison, eligible, get):
         bounds = re.split("[-–—]", span)
         start, end = int(bounds[0]), int(bounds[-1])
         if not 1 <= start <= end <= len(lines):
-            return set()
+            return None
         cited.update(range(start - 1, end))
-    excerpt = "\n".join(lines[i] for i in sorted(cited))
+    return path, "\n".join(lines[i] for i in sorted(cited))
+
+
+def _source_routes(engine, cases, finding, comparison, eligible, get):
+    """Match an observed, distinguishing UI message in the exact cited page lines."""
+    location = _LOCATION.match(finding["location"])
+    if not location or not any(m.groups() == location.groups()
+                               for m in _LOCATION.finditer(comparison.get("location", ""))):
+        return set()
+    source = cited_source(engine, cases, finding["location"], get)
+    if not source:
+        return set()
+    path, excerpt = source
     messages = {}
     for case, edit in eligible:
         if "design/prototypes" + urlsplit(case["route"]).path != path:
@@ -133,6 +144,8 @@ def _source_routes(engine, cases, finding, comparison, eligible, get):
 
 
 def _cited_inputs(engine, cases, comparison, *, get=None, linked=None):
+    if comparison.get("strategy") == "isolate_simulation":
+        return {}
     target, quote = comparison["target"], comparison.get("current_fact")
     basis = cases.basis
     cid = target.removeprefix("criterion/")
@@ -151,7 +164,7 @@ def _cited_inputs(engine, cases, comparison, *, get=None, linked=None):
     catalog = basis["visual_evidence"]
     if _image_refs(quote, catalog) != _image_refs(finding["observation"], catalog):
         return {}
-    refs = _finding_refs(finding, catalog)
+    refs = finding_refs(finding, catalog)
     if refs is None:
         return {}
     by_source = not refs
@@ -214,7 +227,7 @@ def _other_scenario(engine, row, method, old, current, cited_inputs, reused):
         # every edit on that old route against being classified as unused.
         catalog = old.basis["visual_evidence"]
         finding = old.findings[previous["current_id"]]
-        reviewed.update(catalog[k]["route"] for k in _finding_refs(finding, catalog))
+        reviewed.update(catalog[k]["route"] for k in finding_refs(finding, catalog))
     used = {_trigger(a["value"]) for a in old.actions if a["action"] == "fill" and a["route"] in reviewed}
     if not used or not reused.isdisjoint(used):
         return False
@@ -283,7 +296,7 @@ def _distinctions(engine, rid, failure, result, observed, prior, guards):
                     or phase["report"] != get("prototype_browser_report")):
                 raise StateConflict("原型修法比较时当前审查、需求或浏览器记录已变化。")
             proof = get("authority/prototype-reviews/" + pending["repair_review"])
-            cases = _verified_cases(engine, phase, proof)
+            cases = verified_cases(engine, phase, proof)
             current = {r.current_id: _cited_inputs(engine, cases, r.model_dump(), get=get)
                        for r in result.comparisons if r.current_id in topics and r.target.startswith("criterion/clause:")}
             linked = {route for group in current.values() for route in group}
@@ -302,7 +315,7 @@ def _distinctions(engine, rid, failure, result, observed, prior, guards):
                     or digest(old.get("review")) != previous["repair_review"]
                     or old.get("authority_sources") != phase["authority_sources"]):
                 return {}
-            old_cases = _verified_cases(engine, old, get("authority/prototype-reviews/" + previous["repair_review"]))
+            old_cases = verified_cases(engine, old, get("authority/prototype-reviews/" + previous["repair_review"]))
             historical[owner] = old_cases, {_trigger(a["value"]) for a in old_cases.actions if a["action"] == "fill"}
         old_cases, all_inputs = historical[owner]
         cited = current[row.current_id]

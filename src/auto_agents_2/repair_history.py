@@ -64,6 +64,25 @@ class MethodAssessment(RepairAssessment):
     comparisons: list[MethodComparison] = Field(min_length=1)
 
 
+class InteractionBoundary(Record):
+    kind: Literal["required_interaction", "simulated_processing"]
+    prototype_quote: str = Field(min_length=1, description="Exact excerpt of the supplied current interaction obligation.")
+    execution_key: str = Field(description="Related later execution key for simulated processing, otherwise empty.")
+    source_quote: str = Field(min_length=1, description="Exact excerpt from the sealed source excerpt for this issue.")
+    scenario: str = Field(min_length=1, description="One exact supplied scenario ID for an executed control.")
+    reason: str = Field(min_length=1, description="What must work now, what is simulated, and what remains mandatory later.")
+
+
+class InteractionComparison(MethodComparison):
+    strategy: Literal[Strategy, "isolate_simulation"]
+    previous_strategy: Literal[Strategy, "isolate_simulation", "repeat_existing", "use_unverified_claim"]
+    boundary: InteractionBoundary | None
+
+
+class InteractionAssessment(MethodAssessment):
+    comparisons: list[InteractionComparison] = Field(min_length=1)
+
+
 PREREQUISITE_REASONS = {
     "user_choice": "下一步需要你决定产品要求。",
     "more_permission": "下一步超出了本轮已授权的范围。",
@@ -567,6 +586,13 @@ def validate(result, request, changed=None, *, separate=()):
                 or any(isinstance(v, str) and not v.strip() for v in row.model_dump().values())):
             raise RecoveryPathExhausted({"comparison": result.comparison_hash}, "上次修复仍有问题，尚未确认新的修法或可执行的验证步骤。")
         if isinstance(row, MethodComparison):
+            last = request["previous"][topic].get("method")
+            if (row.relationship == "shared_cause" and isinstance(last, dict)
+                    and any(item["current_id"] == row.previous_id and item.get("strategy") == "isolate_simulation"
+                            for item in last.get("comparisons", []))):
+                raise RecoveryPathExhausted({"comparison": result.comparison_hash},
+                    "同一原因已尝试隔离模拟处理。需要核实新的交互缺陷，不能仅凭新增输入变体继续修订。",
+                    proposal=result)
             current_fact = next(r for r in request["current"][topic] if r["id"] == identity)
             previous_fact = next(r for r in request["previous"][topic]["observations"] if r["id"] == row.previous_id)
             previous_prototype = previous_fact.get("prototype_failure")
@@ -823,6 +849,28 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
         if not study or store.get(rid, key) is not None:
             result = await _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_key,
                                              key, METHOD_PROTOCOL, context, guards)
+        if study and pending.get("repair_review"):
+            from . import prototype_simulation as simulation
+            version = simulation.PROTOCOL
+            operation = "repair/diagnosis/" + digest([version, permit_key, comparison])
+            retained = store.get(rid, operation)
+            # Older controllers diagnosed from the intake workspace alone. Never replace a
+            # successful unspent method, an unfinished call or an unresolved prerequisite.
+            occupied = (result is not None and result.prerequisite == "in_scope" and result.action == "prototype"
+                        and simulation.completed_trial(engine, rid, failure, result, context, guards))
+            if result is None or occupied:
+                inputs = simulation.evidence(engine, rid, pending, context, guards)
+                if inputs:
+                    request = {**context, **inputs,
+                               "instruction": context["instruction"] + simulation.INSTRUCTIONS}
+                    if occupied:
+                        request["occupied_method"] = result.model_dump()
+                    result = await _method_diagnosis(engine, rid, ref, intake, False, permit_key,
+                                                     operation, version, request, guards, schema=InteractionAssessment)
+                    if result.prerequisite == "in_scope":
+                        simulation.validate(result, inputs["prototype_interactions"])
+            if retained and not isinstance(result, InteractionAssessment):
+                raise StateConflict("原型交互诊断失去了原有的审查和场景绑定。")
         # A completed legacy missing-evidence diagnosis keeps its original receipt.
         # The same repair attempt can use a new read-only request with verified study material.
         if study and (result is None or result.prerequisite == "missing_evidence"):
@@ -858,7 +906,8 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
     return result
 
 
-async def _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_key, key, version, context, guards):
+async def _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_key, key, version, context, guards,
+                            *, schema=MethodAssessment):
     store = engine.store
     owner = {"version": version, "candidate": ref.model_dump(), "request": digest(context),
              "authority_sources": engine.authority.identity(rid), "permit": permit_key, "intake_review": digest(intake["review"]) if reviewing_intake else None,
@@ -877,7 +926,7 @@ async def _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_k
     data = engine.authoring.candidates.record(ref)
     access = WorkspaceAccess(mode="read_only", purpose="diagnosis", candidate=ref, input_seal=ref.seal)
     with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
-        result = await engine._invoke("recovery_diagnosis", context, MethodAssessment, Path(ref.source), rid, key,
+        result = await engine._invoke("recovery_diagnosis", context, schema, Path(ref.source), rid, key,
                                       fresh=True, interactive_retry=False, workspace_access=access)
     if engine.authority.identity(rid) != owner["authority_sources"] or store.get(rid, key) != owner:
         raise StateConflict("Repair diagnosis sources changed before use")
@@ -887,7 +936,7 @@ async def _method_diagnosis(engine, rid, ref, intake, reviewing_intake, permit_k
 
 
 def ticket(store, db, get, rows, stage, context, schema, run, operation, access, data):
-    if schema not in (RepairAssessment, MethodAssessment):
+    if schema not in (RepairAssessment, MethodAssessment, InteractionAssessment):
         return None
     record = get(operation) or {}
     intake = get("candidate/clarify") or {}
@@ -903,7 +952,14 @@ def ticket(store, db, get, rows, stage, context, schema, run, operation, access,
     elif data.get("status") not in {"COMMITTED", "INTEGRATED"} or not intake.get("integrated"):
         raise StateConflict("Repair diagnosis lost its accepted source")
     version = METHOD_PROTOCOL if schema is MethodAssessment else VERSION
-    if rejected and schema is MethodAssessment and context.get("previous_method_targets"):
+    if schema is InteractionAssessment or "prototype_interactions" in context:
+        from .prototype_simulation import PROTOCOL
+        if (schema is not InteractionAssessment or rejected or not context.get("prototype_interactions")
+                or not {"prototype/pending", "prototype_browser_report", "replanning/pending", "clarify"}
+                <= record.get("guards", {}).keys()):
+            raise StateConflict("原型交互诊断缺少封存的审查依据。")
+        version = PROTOCOL
+    elif rejected and schema is MethodAssessment and context.get("previous_method_targets"):
         version = INTAKE_METHOD_PROTOCOL
     elif not rejected and schema is MethodAssessment and context.get("visual_study_evidence"):
         from .visual_study_recovery import PROTOCOL

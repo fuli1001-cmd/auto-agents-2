@@ -81,6 +81,10 @@ def author_context(spec, context):
     """Exact controller workspace contract supplied with a writer request."""
     from . import intake_contract, intake_edits, intake_matrix, intake_scope
     from .intake_evidence import CROSSCHECK
+    if (spec.stage, spec.purpose) == ("prototype", "prototype") and getattr(spec, "repair_basis", None):
+        from .prototype_simulation import author_repair
+        if repair := author_repair(spec.repair_basis, context.get("feedback")):
+            context = {**context, "controller_prototype_simulation": repair}
     if spec.stage == "provider_research":
         from . import research_report
         if spec.contracts.get(research_report.FLOW) == research_report.CURRENT:
@@ -738,6 +742,9 @@ def author_instructions(stage, purpose=None, *, controlled_fields=False, product
             "edits suffice. The controller expands it against the frozen previous proposal before validation.")
     if purpose in (SELECT, CHOOSE, DRAW, PAIR):
         roles["prototype"] = "Follow the scoped visual study instruction and return the supplied metadata schema."
+    elif stage == "prototype":
+        from .prototype_contract import SIMULATION_AUTHOR
+        roles[stage] += SIMULATION_AUTHOR
     if stage not in roles:
         raise StateConflict("Unknown direct author stage")
     from .acceptance_clauses import REPAIR_INSTRUCTIONS, REPAIR_SEMANTICS, timing_instructions
