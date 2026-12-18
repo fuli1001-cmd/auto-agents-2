@@ -1,14 +1,16 @@
 """Model-facing answer positions for an otherwise unchanged prototype review."""
 import json
+from copy import deepcopy
 
-from . import prototype_research
+from . import acceptance_clauses, prototype_research
 
 KEY = "prototype_review_slots"
 
 
 def present(context, payload):
     """Freeze the wire contract only when preparing a new prototype presentation."""
-    from .prototype_reading import KEY as READING_KEY, RESPONSE_IDENTITY
+    from .prototype_reading import KEY as READING_KEY
+    from .prototype_reading import RESPONSE_IDENTITY
 
     payload[KEY] = request_view(contract(context), context.get("prototype_review_completion"))
     if reading := payload.get(READING_KEY):
@@ -25,9 +27,16 @@ def deferred_coverage(cid, due):
             "rationale": f"The accepted schedule assigns this entire clause to {due}."}
 
 
-def contract(context):
+def contract(context, *, version=None):
     """Derive slots from the full, controller-owned basis, before any projection."""
     basis = context["prototype_review_basis"]
+    if version is None:
+        # Scope-specific restrictions need an accepted schedule. Keep the original protocol
+        # for unallocated legacy reviews and saved before-upgrade presentations.
+        version = 2 if any(row.get("clause") for row in basis["criteria"]) else 1
+    if type(version) is not int or version not in (1, 2):
+        from .faults import StateConflict
+        raise StateConflict("Unknown prototype review presentation")
     supplement = context.get("prototype_review_completion")
     pending = set(supplement["pending_criterion_ids"]) if supplement is not None else None
     clauses = scheduled_deferrals(basis)
@@ -42,10 +51,89 @@ def contract(context):
     findings = {f"f{index}": identity for index, identity in enumerate(
         sorted(supplement["prior_findings"]), 1)} if supplement is not None else {}
     fixed = {cid: row for cid, row in research.items() if pending is None or cid in pending}
-    return {"version": 1, "criteria": criteria, "answers": answers, "deferred": deferred, "prior_findings": findings,
+    result = {"version": version, "criteria": criteria, "answers": answers, "deferred": deferred, "prior_findings": findings,
             **({"reference_ids": basis["reference_ids"]} if basis.get("reference_ids")
                and "consistency" in visual_dimensions(context) else {}),
             **({"accepted_research": fixed} if fixed else {})}
+    if version == 2:
+        rows = {row["id"]: row for row in basis["criteria"]}
+        result["rules"] = {s: _rule(criteria[s], rows) for s in answers}
+        due = {}
+        for slot, cid in criteria.items():
+            clause = rows[cid].get("clause")
+            if clause:
+                due.setdefault(clause["requirement_id"], []).append(slot)
+        result["due_by_requirement"] = {
+            slot: due.get(cid.split(":", 2)[2], []) for slot, cid in criteria.items()
+            if cid.startswith("requirement:") and slot in answers}
+        if findings:
+            from .prototype_review_completion import disposition_scope
+            targets = {}
+            for slot, identity in findings.items():
+                allowed, _ = disposition_scope(supplement["prior_findings"][identity], basis)
+                targets[slot] = [s for s, cid in criteria.items() if cid in allowed]
+            result["eligible_targets"] = targets
+    return result
+
+
+def _rule(cid, rows):
+    if cid.startswith("interaction:") or cid == "stage:interaction_scope":
+        return "interaction"
+    if rows[cid].get("origin") == "controller_stage":
+        return "stage"
+    if not acceptance_clauses.allows_product_finding(cid, rows):
+        return "source"
+    if rows[cid].get("clause"):
+        return "runtime" if rows[cid]["clause"]["evidence"] in {"execution", "external"} else "due"
+    return "current"
+
+
+def _restrict(schema, slots):
+    """Use shared definitions per role, keeping answer positions nullable for partial reviews."""
+    definitions = schema["$defs"]
+    kinds = {
+        "Advice": ("advisory", "prototype", ["none"]),
+        "Defect": ("defect", "prototype", ["none"]),
+        "ObservationGap": ("evidence_gap", "prototype", ["supported_browser_actions", "source_inspection"]),
+        "SourceGap": ("evidence_gap", "clarify", ["none"]),
+        "CapabilityGap": ("evidence_gap", "controller", ["unavailable"]),
+    }
+    for name, (kind, owner, capability) in kinds.items():
+        finding = deepcopy(definitions["PrototypeFinding"])
+        fields = finding["properties"]
+        fields["kind"]["enum"] = [kind]
+        fields["owner"]["enum"] = [owner]
+        fields["severity"]["enum"] = ["minor"] if kind == "advisory" else ["major", "blocking"]
+        fields["requested_capability"]["enum"] = capability
+        definitions[name] = finding
+    for slot, rule in slots["rules"].items():
+        branch = schema["properties"]["answers"]["properties"][slot]["anyOf"][0]
+        base = branch["$ref"].rsplit("/", 1)[-1]
+        name = base + "_" + rule
+        branch["$ref"] = "#/$defs/" + name
+        if name in definitions:
+            continue
+        check = definitions[name] = deepcopy(definitions[base])
+        statuses, allowed = ["unverified"], ["Advice"]
+        if rule != "runtime":
+            statuses.append("satisfied")
+        if rule != "source":
+            allowed.append("ObservationGap")
+        if rule not in {"interaction", "source"}:
+            statuses.append("violated")
+            allowed.append("Defect")
+        if rule not in {"interaction", "stage"}:
+            allowed.extend(["SourceGap", "CapabilityGap"])
+        if rule in {"source", "current"}:
+            statuses.append("later_stage")
+        check["properties"]["status"]["enum"] = statuses
+        check["properties"]["findings"]["items"] = {
+            "anyOf": [{"$ref": "#/$defs/" + key} for key in allowed]}
+    for slot, targets in slots.get("eligible_targets", {}).items():
+        branch = schema["properties"]["dispositions"]["properties"][slot]["anyOf"]
+        row = deepcopy(definitions["Disposition"])
+        row["properties"]["criterion_slot"]["enum"] = ["", *targets]
+        branch[0] = row
 
 
 def provider_schema(schema, slots):
@@ -72,8 +160,6 @@ def provider_schema(schema, slots):
     schema["required"].append("answers")
     interaction_slots = [s for s in slots["answers"] if slots["criteria"][s].startswith("interaction:")]
     if interaction_slots:
-        from copy import deepcopy
-
         from .interaction_design import Observation
         from .models import strict_schema
 
@@ -99,7 +185,22 @@ def provider_schema(schema, slots):
         }
         disposition["required"].append("criterion_slot")
         schema["properties"]["dispositions"] = positions(list(slots["prior_findings"]), "Disposition")
+    if slots["version"] == 2:
+        _restrict(schema, slots)
     return schema
+
+
+def check_rejected_shape(value, slots, context, *, derived_verdict):
+    """Recover a structurally complete but misassigned response for rejection and partial review only."""
+    from jsonschema import validate
+
+    from .models import strict_schema
+    from .prototype_review import PrototypeReview
+
+    shape = provider_schema(strict_schema(PrototypeReview), {**slots, "version": 1})
+    if derived_verdict:
+        verdict_schema(shape, context)
+    validate(value, shape)
 
 
 def request_view(slots, supplement):
@@ -113,6 +214,15 @@ def request_view(slots, supplement):
             "from the accepted schedule. Keep any conflict with a current user requirement visible under the exact "
             "current source criterion. Use short positions in visual_assessment.criterion_slots. "
             "Follow these response fields when reading historical or retained records."
+            + (" Follow rules per answer. source rows preserve goals and timing. Report interpretation conflicts "
+               "or unavailable capabilities there, but put prototype defects and missing observations ONLY on "
+               "the corresponding due clause, once. due_by_requirement maps broad slots to current clause "
+               "slots. Empty means no open clause at this gate. Keep future obligations deferred. A runtime "
+               "clause cannot pass on a static observation. stage and interaction "
+               "rows cannot grant new requirements; interaction process gaps are unverified. Use advisory for "
+               "nonblocking preferences. For each prior finding use its eligible_targets, or the empty slot "
+               "with an evidenced reason for withdrawal or deferral. Preserve every unresolved concern."
+               if slots["version"] == 2 else "")
             + (" Inspect ui_design.study.selection, its documents and previews. In consistency cite prototype "
                "image_refs covering every supplied viewport. Compare the primary palette, typography, layout, "
                "spacing and components and each supporting adaptation. Record inherited details and departures "

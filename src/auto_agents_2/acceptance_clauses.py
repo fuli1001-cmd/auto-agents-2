@@ -106,13 +106,18 @@ def check_timing(coverage, criteria_by_id, fail):
             fail("acceptance_clause_timing_mismatch")
 
 
-def check_finding(criterion_id, criteria_by_id, fail):
+def allows_product_finding(criterion_id, criteria_by_id):
     if not any("clause" in c for c in criteria_by_id.values()):
-        return
+        return True
     if criterion_id.startswith("answer:") and not any(
             c.get("clause", {}).get("source_ref") == criterion_id for c in criteria_by_id.values()):
-        return  # A later submitted answer has independent authority over its new requirement.
-    if criterion_id in {"user:original", "specification:document", "input:goals"} or criterion_id.startswith(("requirement:", "answer:")):
+        return True  # A later submitted answer has independent authority over its new requirement.
+    return (criterion_id not in {"user:original", "specification:document", "input:goals"}
+            and not criterion_id.startswith(("requirement:", "answer:")))
+
+
+def check_finding(criterion_id, criteria_by_id, fail):
+    if not allows_product_finding(criterion_id, criteria_by_id):
         fail("cite_specific_due_acceptance_clause")
 
 

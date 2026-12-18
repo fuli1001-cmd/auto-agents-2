@@ -707,7 +707,7 @@ def protection_context(ref, context, seal, precheck, *, recording_binding=None):
     return request
 
 
-def author_instructions(stage, purpose=None, *, controlled_fields=False, product_contract=False):
+def author_instructions(stage, purpose=None, *, controlled_fields=False, product_contract=False, action_patch=False):
     roles = {
         "clarify": "Write the complete requirement document at the exact controller path. Preserve stable requirement IDs, "
                    "unaffected acceptance criteria and submitted answers; report coverage and genuine product questions in metadata.",
@@ -730,6 +730,10 @@ def author_instructions(stage, purpose=None, *, controlled_fields=False, product
         "readme": "Edit scoped project documentation and placeholder configuration examples, with reproducible local "
                   "environment setup, locked dependencies, startup and checks. Preserve upstream contracts and product code.",
     }
+    if action_patch:
+        roles["prototype"] += (
+            " Encode the complete browser action contract using prototype_action_guide.patch when local "
+            "edits suffice. The controller expands it against the frozen previous proposal before validation.")
     if purpose in (SELECT, CHOOSE, DRAW, PAIR):
         roles["prototype"] = "Follow the scoped visual study instruction and return the supplied metadata schema."
     if stage not in roles:

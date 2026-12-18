@@ -783,9 +783,18 @@ class ProviderRouter:
             wire_schema = fields.schema if fields is not None else strict_schema(schema)
             if fields is not None and not fields.active:
                 fields = None
+            from . import prototype_actions
+            action_base = None
+            if stage == "prototype" and prototype_actions.KEY in context:
+                action_base = prototype_actions.wire_schema(
+                    wire_schema, semantic_context, context[prototype_actions.KEY], ArtifactStore(self.store.root))
+                if action_base is not None and (not access or
+                        (writer_data.get("parent") or {}).get("seal") != context[prototype_actions.KEY]["patch"]["candidate_seal"]):
+                    raise StateConflict("Prototype action edits require the exact authorized parent")
             slots = None
             if shared.purpose == "prototype_review" and prototype_review_slots.KEY in context:
-                slots = prototype_review_slots.contract(semantic_context)
+                slots = prototype_review_slots.contract(
+                    semantic_context, version=context[prototype_review_slots.KEY]["version"])
                 if context[prototype_review_slots.KEY] != prototype_review_slots.request_view(
                         slots, semantic_context.get("prototype_review_completion")):
                     raise StateConflict("Frozen prototype answer positions changed")
@@ -793,7 +802,8 @@ class ProviderRouter:
                 if prepared.response_fields_version:
                     prototype_review_slots.verdict_schema(wire_schema, semantic_context)
             write_json(schema_file, wire_schema)
-            load_json = prototype_review_slots.load_json if slots is not None or fields is not None else json.loads
+            load_json = (prototype_review_slots.load_json if slots is not None or fields is not None
+                         or action_base is not None else json.loads)
             role = _workspace_access.get()
             metadata_correction = bool(role and role[0] == operation and role[1].purpose == "metadata_correction")
             public_git_materials = None
@@ -845,7 +855,8 @@ class ProviderRouter:
                 from .intake_contract import VERSION as PRODUCT_CONTRACT
                 contracts = semantic_context.get("workspace_authoring", {}).get("contracts", {})
                 prompt = author_instructions(stage, access.purpose, controlled_fields=fields is not None,
-                    product_contract=contracts.get("intake_evidence") == PRODUCT_CONTRACT)
+                    product_contract=contracts.get("intake_evidence") == PRODUCT_CONTRACT,
+                    action_patch=action_base is not None)
                 prompt += "\n<context>\n" + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>"
                 family = "workspace-files-v1"
             else:
@@ -1209,7 +1220,19 @@ class ProviderRouter:
                         decode_schema = decode_fields.schema if decode_fields else strict_schema(decode_model)
                     if decode_fields is not None:
                         value = decode_fields.complete_missing(value)
-                    validate(value, decode_schema)
+                    rejected_assignment = None
+                    try:
+                        validate(value, decode_schema)
+                    except ValidationError as exc:
+                        if not slots or slots["version"] != 2 or "prototype_review_completion" in semantic_context:
+                            raise
+                        # Preserve independently usable answers if a transport ignores a restricted
+                        # position. Only the existing authority rejection may consume this response.
+                        prototype_review_slots.check_rejected_shape(
+                            value, slots, semantic_context, derived_verdict=prepared.response_fields_version)
+                        rejected_assignment = exc
+                    if action_base is not None:
+                        value = prototype_actions.expand(value, action_base)
                     invalid_selections = {}
                     if decode_fields is not None:
                         try:
@@ -1264,6 +1287,8 @@ class ProviderRouter:
                         if not isinstance(result, PrototypePart):
                             validate_provider_review(result, semantic_context, store=self.store,
                                                      artifacts=artifact_store, run=run_id)
+                            if rejected_assignment is not None:
+                                raise InvalidStructuredResponse("Invalid prototype review assignment") from rejected_assignment
                     elif shared.role == "read_only" and shared.purpose not in {"visual_comparison", "diagnosis", "metadata_correction"}:
                         self._validate_ordinary_review(run_id, operation, result, semantic_context, artifact_store)
                         if shared.purpose == "preview_review":
@@ -1468,6 +1493,9 @@ class ProviderRouter:
             coverage = (context.get("controller_review_basis") or {}).get("scope") == "coverage_review"
             dispositions = (context.get("authority_completion") or {}).get("prior_findings")
             prepared.response_fields_version = VERSION if dispositions else min(VERSION, 2 if coverage else 1)
+        if stage == "prototype" and "workspace_metadata_correction" not in context:
+            from . import prototype_actions
+            prototype_actions.present(context, prepared.payload, artifacts)
         if stage == "review" and context.get("review_kind") == "prototype" and context.get("prototype_review_basis"):
             prototype_review_slots.present(context, prepared.payload)
         ref = artifacts.put(prepared.record(), "prepared_context")

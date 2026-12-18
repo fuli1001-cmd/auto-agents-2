@@ -507,6 +507,10 @@ class _Selection:
                 elif self.purpose == "prototype":
                     scopes = (context.get("specification") or {}).get("prototype_paths", []) or ["design/prototypes", "DESIGN.md", "frontend/src"]
                 self.result.payload[key] = self.sources.select(self.workspace, scopes=scopes, paths=paths, purpose=self.purpose)
+                if self.purpose == "prototype" and (self.stage == "review" or
+                        context.get("workspace_authoring", {}).get("purpose") == "prototype"):
+                    from .prototype_media import present
+                    present(self.workspace, self.result.payload[key], self.reference)
             elif (key == "intake_evidence" and context.get("intake_supplement")
                   and len(json.dumps(value, ensure_ascii=False)) > TEXT_INLINE):
                 self.result.payload[key] = self.reference(value, key, "Complete frozen obligation choices", required=True)
@@ -668,6 +672,9 @@ class _Selection:
         view = copy.deepcopy(basis)
         view["visual_evidence"] = material(basis["visual_evidence"], "prototype_review_basis.visual_evidence",
             "Complete image-ID lookup catalogue; locate images actually inspected")
+        from .prototype_reading import focus_supplement
+        if focus_supplement(self.original, payload, view, material):
+            return
         if len(json.dumps(basis["criteria"], ensure_ascii=False)) > TEXT_INLINE:
             view["criteria"] = material(basis["criteria"], "prototype_review_basis.criteria",
                 "Complete original prototype criteria; assess every ID once", required=True)
