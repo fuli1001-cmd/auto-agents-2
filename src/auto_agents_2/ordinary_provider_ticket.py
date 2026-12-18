@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from . import research_acquisition
 from .artifacts import ArtifactStore
-from .authoring import AUTHOR_SCHEMAS, registered_author_schema
+from .authoring import registered_author_schema
 from .candidate_workspace import CandidateWorkspace
 from .errors import ControllerContractError, PolicyViolation
 from .models import EvidencePlanReview, ReviewResult, strict_schema
@@ -473,7 +473,7 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
         writer = get(slot) or {}
         if (pending.get("spec") != spec or spec["purpose"] != access.purpose
                 or spec["contracts"].get("visual_study") != digest(pending.get("request"))
-                or schema is not AUTHOR_SCHEMAS[(stage, access.purpose)]
+                or schema is not registered_author_schema(stage, access.purpose, spec)
                 or context != author_context(SimpleNamespace(**spec), pending["request"])
                 or writer.get("context") != context or writer.get("candidate") != ref.model_dump()
                 or writer.get("access") != access.model_dump() or writer.get("status") != "dispatched"):
@@ -836,12 +836,12 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
         if recovery is not None:
             producer, attempt, recovery_sources = recovery
         elif access.purpose == "visual_comparison":
-            from .visual_study import Comparison
+            from .visual_study import comparison_schema
             producer = operation + "/owner"
             pending = get(producer) or {}
             study_op = data["spec"]["operation"]
             drawn = get(study_op) or {}
-            if (stage != "review" or operation != study_op + "/compare" or schema is not Comparison
+            if (stage != "review" or operation != study_op + "/compare" or schema is not comparison_schema(context)
                     or access.mode != "read_only" or data["status"] != "EXECUTION_AUTHORIZED"
                     or data["spec"]["purpose"] not in {"visual_compositions", "visual_alternatives"} or data.get("parent")
                     or pending.get("candidate") != ref.model_dump() or pending.get("request") != context

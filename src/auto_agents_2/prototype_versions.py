@@ -168,9 +168,11 @@ class PrototypeGallery(ExitStack):
             for comparison in study["decision"]["comparisons"]:
                 lines.append("<li>" + escape(label(comparison["url"])) + " · " + escape(comparison["fit"])
                              + " " + escape(comparison["limitation"]) + "</li>")
-            if choice := study.get("composition_choice"):
+            if (choice := study.get("composition_choice")) and not study.get("unresolved"):
                 lines.append("<li>样稿比较 · " + escape(choice["observations"]) + " " + escape(choice["tradeoff"]) + "</li>")
             lines.append("</ul></details>")
+        if study.get("unresolved"):
+            lines.append(self.study_concerns(study))
         if study.get("catalog_description_gap"):
             lines.append("<p>未取得目录简介 · " + escape(study["catalog_description_gap"]) + "</p>")
         if materials["gaps"]:
@@ -178,6 +180,16 @@ class PrototypeGallery(ExitStack):
         if "interaction_scope" in study:
             lines.append(self.interaction_details(study, pending))
         return "".join(lines)
+
+    @staticmethod
+    def study_concerns(sample):
+        lines = ["<p>样稿比较未定，保留初选方案供完整原型验证。</p><ol>"]
+        for concern in sample["unresolved"]:
+            detail = concern.get("problem") or (concern["observations"] + " " + concern["tradeoff"])
+            if concern.get("correction"):
+                detail += " " + concern["correction"]["change"]
+            lines.append("<li>" + escape(detail) + "</li>")
+        return "".join([*lines, "</ol>"])
 
     def interaction_details(self, study, pending):
         from .design_availability import gap_message, label
@@ -216,13 +228,19 @@ class PrototypeGallery(ExitStack):
             lines.append("<p>初选依据 · " + escape(item["rationale"]) + "</p>")
             trial = study.get("interaction_trial", {})
             if trial.get("id") == key:
-                choice = trial["composition_choice"]
-                lines.append("<p>样稿实测 · " + escape(choice["observations"]) + " " + escape(choice["tradeoff"]) + "</p>")
+                if trial.get("unresolved"):
+                    lines.append(self.study_concerns(trial))
+                else:
+                    choice = trial["composition_choice"]
+                    lines.append("<p>样稿实测 · " + escape(choice["observations"]) + " " + escape(choice["tradeoff"]) + "</p>")
+                states = {str(i): row["state"] for i, row in enumerate(trial.get("cases", []), 1)}
                 for view in trial["comparison_views"]:
                     picture = view["image_artifact"]
                     name = picture["hash"] + ".png"
                     atomic_write(self.root / name, self.engine.artifacts.bytes(picture))
-                    lines.append(f'<a href="{name}">{escape(view["page"])} · {view["viewport"]}px</a> ')
+                    suffix = view.get("route", "").partition("?aa2-case=")[2]
+                    state = escape(states.get(suffix, "打开后"))
+                    lines.append(f'<a href="{name}">{escape(view["page"])} · {state} · {view["viewport"]}px</a> ')
             for citation in item["evidence"]:
                 source = study["interaction_sources"][citation["source"]]
                 body = source["document"]

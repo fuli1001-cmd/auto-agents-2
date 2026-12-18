@@ -8,7 +8,7 @@ from typing import Literal
 import httpx
 from pydantic import Field
 
-from . import interaction_catalog
+from . import interaction_catalog, study_samples
 from . import interaction_design as interaction
 from .candidate_workspace import (
     CandidateSpec,
@@ -23,15 +23,16 @@ from .design_direction import (
     CHOOSE,
     PAIR,
     SELECT_INSTRUCTION,
+    InteractionPages,
     NamedReference,
     PairedPages,
     bind_decision,
     source_table,
 )
 from .design_references import DesignAcquisition, catalog_descriptions
-from .errors import AA2Error, InvalidStructuredResponse, PolicyViolation
+from .errors import AA2Error, InvalidStructuredResponse, PolicyViolation, PrototypeBrowserError
 from .faults import HumanIntervention, StateConflict
-from .models import BrowserAction, Record, WorkspaceMetadata
+from .models import Record, WorkspaceMetadata
 from .progress import observe_activity
 from .util import digest
 
@@ -84,6 +85,21 @@ class Comparison(Record):
     tradeoff: str = Field(min_length=1)
 
 
+class SampleCorrection(Record):
+    issue: Literal["unequal_fixture", "indistinguishable_alternatives", "unreadable_layout"]
+    change: str = Field(min_length=1, max_length=500, description="One local change supported by the observed views.")
+
+
+class ScopedComparison(Comparison):
+    correction: SampleCorrection | None = Field(default=None, description=(
+        "Only for revise with a concrete defect in this comparison. Null for a winner or an "
+        "inconclusive comparison outside the available observations."))
+
+
+def comparison_schema(query):
+    return ScopedComparison if "sample_kind" in query else Comparison
+
+
 def baseline_required(common):
     return bool(
         common.get("design_baseline")
@@ -106,26 +122,43 @@ def owner_slot(spec):
 
 
 async def _author(engine, rid, base, operation, purpose, paths, request):
+    slot = operation + "/owner"
+    previous = engine.store.get(rid, slot)
+    generation = previous["spec"]["generation"] if previous else 1
+    authority = engine.authority.identity(rid)
+    interrupted = None
+    if purpose in (DRAW, PAIR):
+        original, request = request, study_samples.sample_input(request)
+    if previous and purpose in (DRAW, PAIR):
+        from . import study_interruption
+        # An old owner may still carry the full recovery context. Match it before projecting.
+        frozen = previous["request"]
+        if not any({**row, "instruction": frozen["instruction"]} == frozen for row in (request, original)):
+            raise StateConflict("Sample inputs changed during a frozen operation")
+        with engine.store.connect() as db:
+            interrupted = study_interruption.inspect(engine, rid, base, previous, db)
+        if not interrupted:
+            request = frozen
+    contracts = {"visual_study": digest(request), "authority": digest(authority)}
+    if (purpose == PAIR and "interaction_options" in request
+            and (not previous or interrupted or "study_steps" in previous["spec"]["contracts"])):
+        contracts["study_steps"] = "1"
     spec = CandidateSpec.for_run(
         engine.store,
         run=rid,
         operation=operation,
         stage="prototype",
         purpose=purpose,
-        generation=1,
+        generation=generation + int(bool(interrupted)),
         allowed_paths=paths,
         sensitive_paths=engine.config.load().sensitive_paths,
-        contracts={"visual_study": digest(request), "authority": digest(engine.authority.identity(rid))},
+        contracts=contracts,
     )
-    slot = owner_slot(spec.model_dump())
-    owner = {
-        "spec": spec.model_dump(),
-        "request": request,
-        "authority_sources": engine.authority.identity(rid),
-    }
-    previous = engine.store.get(rid, slot)
+    owner = {"spec": spec.model_dump(), "request": request, "authority_sources": authority}
     if previous is None:
         engine.store.checkpoint(rid, slot, owner)
+    elif interrupted:
+        study_interruption.publish(engine, rid, base, interrupted, owner)
     elif previous != owner:
         raise StateConflict("Visual author input changed during a frozen operation")
     return await engine.authoring.generate(spec, base, request)
@@ -278,7 +311,9 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                     "edits. Explore for new ambiguous styles or explicit redesign. Respect user_inputs including "
                     "prototype_version.feedback. Include every explicitly required site in required with an exact "
                     "user quote. Use a public example for an explicitly required site outside the catalog or a "
-                    "specific layout gap only. Return metadata only. No edits." + interaction.NOMINATE
+                    "specific layout gap only. Return metadata only. No edits. Name a single directly visible "
+                    "state for key_page. Put behavioral alternatives only in interaction_tasks."
+                    + interaction.NOMINATE + interaction.CAPABILITIES
                     + (interaction_catalog.NOMINATE if catalog else "")
                     + (" Keep retained_design. Return explore=false, empty visual lists and search_terms. "
                        "Reassess all relevant interactions including prior decisions in light of feedback."
@@ -328,7 +363,7 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
         result = {k: v for k, v in inherited.items() if k not in {
             "interactions", "interaction_trial", "interaction_sources", "interaction_gaps", "interaction_scope",
             "interaction_lookup"}}
-        result["instruction"] = result["instruction"].removesuffix(interaction.APPLY)
+        result["instruction"] = result["instruction"].removesuffix(interaction.TRIAL_LIMITS).removesuffix(interaction.APPLY)
         if "nomination" in result:
             result["nomination"] = {k: v for k, v in result["nomination"].items()
                                     if k not in {"interaction_tasks", "interaction_guides"}}
@@ -411,8 +446,8 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
         result.update(await compositions(engine, rid, work, base, key, common, nomination,
                                          materials, saved.get("project_assets", {}), directions))
     if directions:
-        winner = result["composition_choice"]["winner"] if paired else "a"
-        result["selection"] = directions[0 if winner == "a" else 1]
+        winner = None if result.get("unresolved") else result.get("composition_choice", {}).get("winner")
+        result["selection"] = directions[1 if paired and winner == "b" else 0]
         result["primary"] = result["selection"]["references"][0]["url"]
         result["instruction"] += (
             " Follow selection.plan. The primary determines visual language. Adapt supporting references only "
@@ -422,14 +457,20 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
         result["reason"] = "外部参考未能获取，用户选择依据项目需求原创设计。"
     elif not inherited:
         result["reason"] = nomination.reason
+    if result.get("unresolved"):
+        result["instruction"] += (
+            " Visual exploration was inconclusive. The initial plan is provisional. Address the unresolved "
+            "observations in the full prototype and explain how actual evidence resolves or limits each one.")
     if result.get("interactions"):
-        result["instruction"] += interaction.APPLY
+        result["sample_protocol"] = 1
+        result["instruction"] += interaction.APPLY + interaction.TRIAL_LIMITS
         for name, item in result["interactions"].items():
             if item["trial"]:
                 trial = await compositions(engine, rid, work, base, key + "/interaction", common, nomination,
                                            materials, saved.get("project_assets", {}),
                                            trial=item, style=result.get("selection", {"primary": result["primary"]}))
-                selected = 0 if trial["composition_choice"]["winner"] == "a" else 1
+                winner = None if trial.get("unresolved") else trial.get("composition_choice", {}).get("winner")
+                selected = {"a": 0, "b": 1}.get(winner, item["selected"])
                 result["interactions"] = {**result["interactions"], name: {**item, "selected": selected}}
                 result["interaction_trial"] = {"id": name, **trial}
     if engine.authority.identity(rid) != authority:
@@ -457,7 +498,7 @@ def materialize_pages(artifacts, preview, paths, entries, assets):
 async def compositions(engine, rid, work, base, key, common, nomination, materials, project_assets, directions=(),
                        *, trial=None, style=None):
     from .candidate_workspace import CandidateRef
-    from .engine import Replan
+    from .prototype_recovery import BROWSER_FAILURES
 
     candidates = engine.authoring.candidates
     directory = "design/prototypes/aa2-study/" + (digest(key) if trial else key.rsplit("/", 1)[1])[:16]
@@ -465,6 +506,7 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
     if any((work / path).exists() for path in paths):
         raise StateConflict("Visual study paths overlap project source")
     feedback = ""
+    unresolved = []
     for iteration in range(2):
         op = key + "/draw/" + str(iteration)
         request = {
@@ -478,19 +520,10 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
             "Use the supplied assets/ paths for existing project images. Vary composition, hierarchy, proportions or density substantially. No external resources.",
         }
         paired = len(directions) == 2 or bool(trial)
-        actions = []
         if trial:
             request.update(page_direction=style, scenario=trial["scenario"], constraint=trial["constraint"],
                 interaction_options=dict(zip(("a", "b"), trial["options"][:2], strict=True)),
-                instruction="Write two self-contained interactive key pages a.html and b.html with identical "
-                "content, starting state, task and visual style. Vary only the assigned interaction. The controller "
-                "will locate one visible stable context element [data-study-anchor], click [data-study-trigger] "
-                "and assert [data-study-result] visible in the resulting state. Implement using local HTML, JS "
-                "and CSS only. No downloads or external resources.")
-            actions = [BrowserAction(route="/" + path, action=action, selector=f"[data-study-{target}]",
-                                     value="interaction:trial" if target == "anchor" else "")
-                       for path in paths for action, target in (("expect_visible", "anchor"), ("click", "trigger"),
-                                                               ("expect_visible", "result"))]
+                instruction=study_samples.INTERACTIVE + interaction.CAPABILITIES)
         elif paired:
             request.update(page_directions=dict(zip(("a", "b"), directions, strict=True)),
                 instruction="Write the two self-contained key pages at a.html and b.html using the corresponding "
@@ -498,8 +531,11 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                 "Vary visual hierarchy, layout and style according to each plan. No external resources.")
         elif directions:
             request["page_direction"] = directions[0]
+        request["instruction"] += study_samples.LIGHTWEIGHT
+        if not trial:
+            request["instruction"] += study_samples.STATIC
         record = engine.store.get(rid, op, {})
-        with observe_activity(engine.store, rid, "生成并渲染两张关键页样稿"):
+        with observe_activity(engine.store, rid, "生成并操作交互样稿" if trial else "生成并渲染视觉样稿"):
             if "candidate" not in record:
                 outcome = await _author(engine, rid, base, op, PAIR if paired else DRAW, paths, request)
                 record = {
@@ -508,21 +544,28 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                 }
                 engine.store.checkpoint(rid, op, record)
             ref = CandidateRef.model_validate(record["candidate"])
-            metadata = (PairedPages if paired else Compositions).model_validate(record["metadata"])
+            schema = InteractionPages if trial else PairedPages if paired else Compositions
+            metadata = schema.model_validate(record["metadata"])
+            actions = study_samples.trial_actions(paths, metadata.cases) if trial else []
+            problem = study_samples.case_error(metadata.cases) if trial else ""
             if not paired and (metadata.primary not in materials["source_ids"]
                                or directions and metadata.primary != directions[0]["references"][0]["url"]
                                or baseline_required(common) and metadata.primary != "project"):
-                raise Replan("prototype", "Select one supplied primary visual reference")
+                problem = "Select one supplied primary visual reference"
             data = candidates.record(ref)
             with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
                 seal = candidates.verify_seal(ref, ref.seal)
                 if not all(path in seal.entries for path in paths):
-                    raise Replan("prototype", "Supply both requested composition pages")
+                    problem = "Supply both requested composition pages"
                 if data["status"] == "AUTHOR_SEALED":
                     candidates.precheck(ref)
                 if candidates.record(ref)["status"] == "PRECHECKED":
-                    await engine.authoring.review_protection(ref, request)
-                if "views" not in record:
+                    frozen = engine.store.get(rid, op + "/owner")
+                    await engine.authoring.review_protection(ref, frozen["request"])
+                if problem:
+                    record["sample_error"] = problem
+                    engine.store.checkpoint(rid, op, record)
+                if "views" not in record and not record.get("sample_error"):
                     binding = candidates.execution_binding(ref, [])
                     with (
                         execution_scope(binding, candidates),
@@ -531,57 +574,69 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                         await engine._ensure_browser(rid, Path(ref.source))
                         preview = scratch / "pages"
                         materialize_pages(engine.artifacts, preview, paths, seal.entries, project_assets)
-                        rows = await inspect_prototype(preview, scratch / "images", actions)
-                        for row in rows:
-                            if row["page"] not in paths:
-                                raise StateConflict("Visual study browser observed an unexpected page")
-                            row["page"] = Path(row["page"]).name
-                        record["views"] = engine._archive_visuals(rows)
+                        try:
+                            rows = await inspect_prototype(preview, scratch / "images", actions)
+                        except PrototypeBrowserError as exc:
+                            failed = next((v for v in reversed(exc.results) if v.get("errors")), None)
+                            if (exc.failure_kind not in BROWSER_FAILURES or not failed
+                                    or failed.get("page") not in paths):
+                                raise
+                            record["sample_error"] = (
+                                f"{exc.failure_kind} on {failed['route']} at {failed['viewport']}px "
+                                f"during {failed.get('failed_action') or failed.get('failed_recheck') or 'load'}")
+                            record["failed_views"] = engine._archive_visuals(exc.results)
+                        else:
+                            for row in rows:
+                                if row["page"] not in paths:
+                                    raise StateConflict("Visual study browser observed an unexpected page")
+                                row["page"] = Path(row["page"]).name
+                            record["views"] = engine._archive_visuals(rows)
                     candidates.verify_seal(ref, ref.seal)
                     engine.store.checkpoint(rid, op, record)
+        if record.get("sample_error"):
+            feedback = record["sample_error"]
+            unresolved.append({"problem": feedback})
+            continue
+        views = record["views"]
+        if not study_samples.complete(views, actions):
+            raise StateConflict("Sample comparison lost an exact page, viewport, action trace or screenshot")
         compare = op + "/compare"
-        with observe_activity(engine.store, rid, "比较桌面与手机样稿"):
+        with observe_activity(engine.store, rid, "比较交互操作与结果" if trial else "比较视觉层次与布局"):
             if "choice" not in record:
-                views = record["views"]
-                if {
-                    (v["page"], v["viewport"])
-                    for v in views
-                    if v["status"] == 200 and not v["errors"] and v.get("image_artifact")
-                } != {(p, w) for p in ("a.html", "b.html") for w in (1440, 390)}:
-                    raise Replan(
-                        "prototype", "Both visual compositions need verified desktop and mobile views"
-                    )
                 query = {
+                    "sample_kind": "interaction" if trial else "visual",
                     "study_views": views,
                     "directions": material_view(materials),
                     **({"page_directions": request["page_directions"]} if paired and not trial else {}),
-                    "brief": common["specification"],
-                    "composition": metadata.model_dump(),
-                    "instruction": "Inspect the actual desktop and mobile "
-                    "images. Select the composition with stronger hierarchy, fit and responsive behavior. "
-                    "Use revise when the fixture differs or only colors/copy change. Explain the tradeoff.",
+                    "brief": study_samples.sample_input(common)["specification"],
+                    "composition": record["metadata"],
+                    "instruction": study_samples.VISUAL_REVIEW,
                 }
                 if trial:
-                    if any(v.get("actions") != [a.model_dump() for a in actions if a.route == v.get("route")]
-                           or not interaction.observed(v) for v in views):
-                        raise Replan("prototype", "Both interaction samples need the executed action and state trace")
                     query.update(interaction_options=request["interaction_options"], scenario=trial["scenario"],
                         constraint=trial["constraint"], page_direction=style,
-                        instruction="Compare observed outcomes on both devices for the same task, including "
-                        "context movement, focus, effort and recovery. Select the better interaction and explain "
-                        "the costs. Flag unobserved behavior. Request revise for unequal fixtures, style changes "
-                        "or missing evidence. Use the user's language.")
+                        instruction=study_samples.TRIAL_REVIEW)
                 producer = {
                     "candidate": ref.model_dump(),
                     "request": query,
                     "authority_sources": engine.authority.identity(rid),
                 }
-                engine.store.checkpoint(rid, compare + "/owner", producer)
+                frozen = engine.store.get(rid, compare + "/owner")
+                if frozen:
+                    if "sample_kind" not in frozen["request"]:
+                        query.pop("sample_kind")
+                    query["instruction"] = frozen["request"]["instruction"]
+                    if frozen["request"]["brief"] == common["specification"]:
+                        query["brief"] = common["specification"]
+                    if producer != frozen:
+                        raise StateConflict("Comparison lost its original owner or evidence")
+                else:
+                    engine.store.checkpoint(rid, compare + "/owner", producer)
                 with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
                     answer = await engine._invoke(
                         "review",
                         query,
-                        Comparison,
+                        comparison_schema(query),
                         Path(ref.source),
                         rid,
                         compare,
@@ -591,10 +646,12 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                             purpose=COMPARE, mode="read_only", candidate=ref, input_seal=ref.seal
                         ),
                     )
-                record["choice"] = answer.model_dump()
+                record["choice"] = comparison_schema(query).model_validate(answer.model_dump()).model_dump()
                 engine.store.checkpoint(rid, op, record)
-        choice = Comparison.model_validate(record["choice"])
-        if choice.winner != "revise":
+        owner = engine.store.get(rid, compare + "/owner")
+        choice = comparison_schema(owner["request"]).model_validate(record["choice"])
+        correction = getattr(choice, "correction", None)
+        if choice.winner != "revise" and correction is None:
             winner = choice.winner + ".html"
             return {
                 **({} if paired else {"primary": metadata.primary}),
@@ -603,7 +660,21 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                 "winning_source": seal.entries[directory + "/" + winner]["object"],
                 "winning_source_path": directory + "/" + winner,
                 "winning_views": [v for v in record["views"] if v["page"] == winner],
-                **({"comparison_views": record["views"]} if trial else {}),
+                **({"comparison_views": views, "cases": metadata.model_dump()["cases"]} if trial else {}),
             }
-        feedback = choice.observations + " " + choice.tradeoff
-    raise Replan("prototype", "Visual compositions need correction: " + feedback)
+        unresolved.append(choice.model_dump())
+        if isinstance(choice, ScopedComparison):
+            if correction is None or choice.winner != "revise":
+                break
+            feedback = correction.change
+        else:
+            feedback = choice.observations + " " + choice.tradeoff
+    # Exploration cannot approve or reject a prototype. Keep the initial proposal and
+    # all objections visible to the author, independent reviewer and human approver.
+    engine.store.event(rid, "study.inconclusive", {"study": key, "attempts": len(unresolved)})
+    return {
+        "unresolved": unresolved,
+        **({"composition_choice": record["choice"]} if "choice" in record else {}),
+        **({"comparison_views": record.get("views", []), "cases": metadata.model_dump()["cases"]} if trial else {}),
+        **({"primary": metadata.primary} if not paired and metadata.primary in materials["source_ids"] else {}),
+    }

@@ -150,6 +150,10 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
                          "statement": "Keep DESIGN.md and the prototype consistent with the accepted visual brief: "
                                       + json.dumps(specification["visual_brief"], ensure_ascii=False)})
     study = (ui_design or {}).get("study", {})
+    if study.get("unresolved"):
+        criteria[0]["statement"] += (
+            " The visual study was inconclusive. Assess its unresolved concerns on the full prototype "
+            "using both viewport captures. Treat sample preferences as advisory. Preserve any evidence gaps.")
     interaction_design.schedule(study, criteria)
     images = {}
     for index, row in enumerate(visuals):

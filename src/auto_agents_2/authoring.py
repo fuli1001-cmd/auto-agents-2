@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .candidate_workspace import CandidateRef, CandidateSpec, CandidateWorkspace, WorkspaceAccess
-from .design_direction import CHOOSE, PAIR, Decision, PairedPages
+from .design_direction import CHOOSE, PAIR, Decision, InteractionPages, PairedPages
 from .errors import InvalidStructuredResponse, PolicyViolation
 from .faults import StateConflict
 from .models import DocumentMetadata, ImplementationMetadata, IntakeMetadata, PlanMetadata
@@ -48,6 +48,8 @@ def registered_author_schema(stage, purpose, spec):
     if hasattr(spec, "model_dump"):
         spec = spec.model_dump()
     schema = AUTHOR_SCHEMAS.get((stage, purpose))
+    if schema is PairedPages and spec["contracts"].get("study_steps") == "1":
+        schema = InteractionPages
     if schema is IntakeMetadata and spec["contracts"].get("acceptance_schedule") == VERSION:
         from . import intake_matrix
         from .intake_edits import KEY, IntakeEdits
@@ -742,7 +744,7 @@ def author_instructions(stage, purpose=None, *, controlled_fields=False, product
     if stage == "clarify" and product_contract:
         from .intake_contract import AUTHOR
         roles[stage] += "\n" + AUTHOR
-    else:
+    elif purpose not in (DRAW, PAIR):
         roles[stage] += "\n" + (REPAIR_SEMANTICS if controlled_fields else REPAIR_INSTRUCTIONS)
     if stage == "clarify":
         if not product_contract:
