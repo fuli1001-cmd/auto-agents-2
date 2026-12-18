@@ -6,6 +6,7 @@ from typing import Annotated
 from pydantic import Field, StringConstraints
 
 from .errors import InvalidStructuredResponse
+from .interaction_design import Choice
 from .models import Record, WorkspaceMetadata
 from .visual_design import UIDesign
 
@@ -42,8 +43,9 @@ class Direction(Record):
 
 
 class Decision(WorkspaceMetadata):
-    comparisons: list[ComparisonNote] = Field(min_length=1, max_length=7)
-    directions: list[Direction] = Field(min_length=1, max_length=2)
+    comparisons: list[ComparisonNote] = Field(max_length=7)
+    directions: list[Direction] = Field(max_length=2)
+    interaction_decisions: list[Choice] = Field(default_factory=list)
 
 
 class PairedPages(WorkspaceMetadata):
@@ -81,6 +83,8 @@ def source_table(engine, materials):
 
 def bind_decision(artifacts, table, decision, required, explore):
     notes = decision.comparisons
+    if not table or not decision.directions:
+        raise InvalidStructuredResponse("Choose a visual direction from the supplied references")
     if len(notes) != len(table) or {n.source for n in notes} != set(table):
         raise InvalidStructuredResponse("Compare every available design reference exactly once")
     if len(decision.directions) == 2 and (not explore or len({d.primary for d in decision.directions}) != 2):

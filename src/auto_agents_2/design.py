@@ -363,12 +363,36 @@ async def _record_transition(row, prior, index, target, label):
     previous[index] = (target, label)
 
 
-async def exercise(page, actions, route, completed=None, downloads=None, *, row=None):
+async def _interaction_sample(anchor, index):
+    """Re-resolve a declared selector after rendering. Never read form values or page text."""
+    from playwright.async_api import Error
+
+    try:
+        async with asyncio.timeout(3):
+            sample = await anchor.evaluate_all("""nodes => {
+                const rect = nodes.length === 1 ? nodes[0].getBoundingClientRect() : null;
+                const active = document.activeElement;
+                return {scroll: [scrollX, scrollY], matches: nodes.length,
+                    bounds: rect && [rect.x, rect.y, rect.width, rect.height],
+                    focus: active && {tag: active.tagName, id: active.id.slice(0, 100)}};
+            }""")
+    except (Error, TimeoutError):
+        return {"after": index, "unavailable": True}
+    return {"after": index, **sample}
+
+
+async def exercise(page, actions, route, completed=None, downloads=None, *, row=None, observe_interactions=False):
     validate_browser_actions(actions)
     if completed is None:
         completed = []
     sequence = [a for a in actions if a.route == route]
     start = _terminal_start(sequence)
+    # A leading visibility assertion names the context element, not the transient action target.
+    anchor = None
+    if (observe_interactions and row is not None and 1 < start < len(sequence)
+            and sequence[0].action == "expect_visible" and sequence[start - 1].action != "mouse_down"
+            and re.fullmatch(r"interaction:(?:i[1-9][0-9]*|trial)", sequence[0].value)):
+        anchor = page.locator(sequence[0].selector)
     track = (row is not None and not (start and sequence[start - 1].action == "mouse_down")
              and len({a.value for a in sequence[start:] if a.action == "expect_text"}) > 1)
     prior = {}
@@ -401,6 +425,10 @@ async def exercise(page, actions, route, completed=None, downloads=None, *, row=
             completed.append(step.model_dump())
             if downloads is not None:
                 await downloads.after_action(settle=not step.action.startswith("expect_"))
+            if anchor is not None and (index == 0 or index == len(sequence) - 1 or
+                                       not sequence[index + 1].action.startswith("expect_")):
+                trace = row.setdefault("interaction_trace", [])
+                trace.append(await _interaction_sample(anchor, index))
     return completed
 
 
@@ -655,7 +683,8 @@ async def _observe_prototype(directory, output, actions, results):
                                     observation_failure = "browser_navigation"
                             if 200 <= row["status"] < 400 and observation_failure is None:
                                 try:
-                                    await exercise(page, actions, route, completed, downloads, row=row)
+                                    await exercise(page, actions, route, completed, downloads, row=row,
+                                                   observe_interactions=True)
                                 except Exception as exc:
                                     prior_errors = len(errors)
                                     errors.append(scrub_text(str(exc)))

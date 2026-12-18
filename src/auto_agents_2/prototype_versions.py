@@ -175,6 +175,70 @@ class PrototypeGallery(ExitStack):
             lines.append("<p>未取得目录简介 · " + escape(study["catalog_description_gap"]) + "</p>")
         if materials["gaps"]:
             lines.append("<p>未取得的材料 · " + escape("、".join(map(gap_message, materials["gaps"]))) + "</p>")
+        if "interaction_scope" in study:
+            lines.append(self.interaction_details(study, pending))
+        return "".join(lines)
+
+    def interaction_details(self, study, pending):
+        from .design_availability import gap_message, label
+        from .interaction_design import observed
+
+        lines = ["<h3>关键交互</h3><p>" + escape(study["interaction_scope"]) + "</p>"]
+        review = pending.get("review") or {}
+        checks = {row["criterion_id"]: row for row in review.get("coverage", [])}
+        for key, item in study.get("interactions", {}).items():
+            lines.append("<details><summary>" + escape(item["scenario"]) + "</summary>")
+            lines.append("<p>约束 · " + escape(item["origin"]) + "　" + escape(item["constraint"]) + "</p>")
+            if item["prescribed_quote"]:
+                lines.append("<blockquote>" + escape(item["prescribed_quote"]) + "</blockquote>")
+            for index, option in enumerate(item["options"]):
+                status = "采用" if index == item["selected"] else "备选"
+                lines.append(f"<p><strong>{status}</strong>　桌面端 " + escape(option["desktop"])
+                             + "　手机端 " + escape(option["mobile"]) + "<br>" + escape(option["tradeoff"]) + "</p>")
+            lines.append("<p>初选依据 · " + escape(item["rationale"]) + "</p>")
+            trial = study.get("interaction_trial", {})
+            if trial.get("id") == key:
+                choice = trial["composition_choice"]
+                lines.append("<p>样稿实测 · " + escape(choice["observations"]) + " " + escape(choice["tradeoff"]) + "</p>")
+                for view in trial["comparison_views"]:
+                    picture = view["image_artifact"]
+                    name = picture["hash"] + ".png"
+                    atomic_write(self.root / name, self.engine.artifacts.bytes(picture))
+                    lines.append(f'<a href="{name}">{escape(view["page"])} · {view["viewport"]}px</a> ')
+            for citation in item["evidence"]:
+                source = study["interaction_sources"][citation["source"]]
+                body = source["document"]
+                name = body["hash"] + ".txt"
+                atomic_write(self.root / name, self.engine.artifacts.bytes(body))
+                lines.append(f'<p>文档依据 · <a href="{name}">{escape(label(source["url"]))}</a>　'
+                             + escape(citation["quote"]) + "<br>" + escape(citation["applicability"]) + "</p>")
+            if item["gap"]:
+                lines.append("<p>依据局限 · " + escape(item["gap"]) + "</p>")
+            lines.append("<p>验证重点 · " + escape("、".join(item["verification"])) + "</p>")
+            check = checks.get("interaction:" + key, {})
+            if observation := check.get("interaction"):
+                lines.append("<p>独立审查 · " + escape(check["rationale"]) + "</p><ul>")
+                for field, title in (("continuity", "上下文"), ("predictability", "可预期性"), ("effort", "操作成本"),
+                                     ("feedback", "状态反馈"), ("exit_recovery", "退出与恢复"), ("cross_device", "双端")):
+                    lines.append("<li>" + title + " · " + escape(observation[field]) + "</li>")
+                lines.append("</ul>")
+                for index, view in enumerate(pending.get("visuals", [])):
+                    if f"image:{index}:0" not in observation["image_refs"]:
+                        continue
+                    if not observed(view) or view["actions"][0]["value"] != "interaction:" + key:
+                        continue
+                    picture = view["image_artifact"]
+                    name = picture["hash"] + ".png"
+                    atomic_write(self.root / name, self.engine.artifacts.bytes(picture))
+                    positions = []
+                    for sample in view["interaction_trace"]:
+                        bounds = sample.get("bounds")
+                        positions.append(f"{bounds[1]:.0f}" if bounds else "未知")
+                    lines.append(f'<p><a href="{name}">{view["viewport"]}px · {escape(view["route"])}</a>'
+                                 "　参照元素距视口顶部（px） " + " → ".join(positions) + "</p>")
+            lines.append("</details>")
+        if study.get("interaction_gaps"):
+            lines.append("<p>未取得的交互参考 · " + escape("、".join(map(gap_message, study["interaction_gaps"]))) + "</p>")
         return "".join(lines)
 
     def section(self, name, row):

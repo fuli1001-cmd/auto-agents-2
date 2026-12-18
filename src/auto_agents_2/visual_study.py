@@ -8,6 +8,7 @@ from typing import Literal
 import httpx
 from pydantic import Field
 
+from . import interaction_design as interaction
 from .candidate_workspace import (
     CandidateSpec,
     WorkspaceAccess,
@@ -16,7 +17,7 @@ from .candidate_workspace import (
     source_identity_scope,
 )
 from .design import inspect_prototype
-from .design_availability import available_materials, required_urls
+from .design_availability import available_materials, interaction_guides, required_urls
 from .design_direction import (
     CHOOSE,
     PAIR,
@@ -29,7 +30,7 @@ from .design_direction import (
 from .design_references import DesignAcquisition, catalog_descriptions
 from .errors import AA2Error, InvalidStructuredResponse, PolicyViolation
 from .faults import HumanIntervention, StateConflict
-from .models import Record, WorkspaceMetadata
+from .models import BrowserAction, Record, WorkspaceMetadata
 from .progress import observe_activity
 from .util import digest
 
@@ -59,6 +60,8 @@ class Nomination(WorkspaceMetadata):
     public_examples: list[str] = Field(
         max_length=2, description="Public official demo or documentation pages for layout gaps."
     )
+    interaction_tasks: list[interaction.Task] = Field(default_factory=list)
+    interaction_guides: list[interaction.Text] = Field(default_factory=list, max_length=2)
     search_terms: str = Field(
         max_length=120, description="Generic public page type and task only; empty if unnecessary."
     )
@@ -150,7 +153,8 @@ async def _judgment(engine, rid, base, operation, purpose, filename, request, va
                        "correction": str(exc) + ". Return a complete corrected proposal for the same inputs."}
 
 
-async def prepare_study(engine, rid, work, base, specification, request, cfg, *, compare=False):
+async def prepare_study(engine, rid, work, base, specification, request, cfg, *, compare=False,
+                        inherited=None, analysis_gaps=()):
     baseline = request.get("design_baseline", "")
     choices = request.get("design_candidates", [])
     no_catalog = request.get("design_catalog_unavailable", False)
@@ -159,6 +163,8 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
         [2, base, specification, authority, None if no_catalog else choices, baseline,
          request.get("prototype_version"), request.get("feedback"), compare]
     )
+    if inherited:
+        key += "/" + digest([inherited, analysis_gaps])
     store = engine.store
     saved = store.get(rid, key, {})
     if saved.get("result"):
@@ -170,7 +176,10 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
         "feedback": request.get("feedback"),
         **({"prototype_version": request["prototype_version"]} if request.get("prototype_version") else {}),
     }
-    if not saved and baseline_required(common):
+    from .prototype_contract import source_context
+    source = source_context(store, engine.artifacts, rid)["prototype_requirement_source"]
+    origins = interaction.origins(specification, source, request.get("prototype_version") or {})
+    if baseline_required(common) and not inherited:
         result = {
             "version": 2,
             "primary": "project",
@@ -178,10 +187,18 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
             "materials": {"source_ids": ["project"], "sources": [], "images": [], "gaps": []},
             "instruction": DIRECTION,
         }
-        store.checkpoint(rid, key, {"result": engine.artifacts.put(result, "design-study")})
-        return result
-    from .prototype_contract import source_context
-    source = source_context(store, engine.artifacts, rid)["prototype_requirement_source"]
+        # An unchanged baseline without scoped requirements or version feedback needs no new study.
+        if not specification.get("requirements") and not request.get("prototype_version", {}).get("feedback"):
+            store.checkpoint(rid, key, {"result": engine.artifacts.put(result, "design-study")})
+            return result
+        inherited = result
+    if inherited:
+        choices = []
+        common["retained_design"] = inherited.get("selection", {"primary": inherited["primary"]})
+        common["prior_interactions"] = inherited.get("interactions", {})
+        common["interaction_feedback"] = list(analysis_gaps)
+        if inherited["materials"].get("original_requested"):
+            no_catalog = True
     user_texts = [source.get("raw_requirements", ""), *(a["answer"] for a in source.get("submitted_answers", [])),
                   (request.get("prototype_version") or {}).get("feedback", "")]
     acquisition = DesignAcquisition(engine, rid, cfg)
@@ -200,12 +217,17 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                 saved["catalog_description_gap"] = type(exc).__name__
         saved["catalog"] = catalog_descriptions(markdown, choices)
         store.checkpoint(rid, key, saved)
-    with observe_activity(store, rid, "选择视觉参考"):
+    with observe_activity(store, rid, "识别关键交互与设计参考"):
         if "nomination" not in saved:
             previous = store.get(rid, key + "/select/owner")
             def check_shortlist(value):
                 if not set(value.catalog_urls) <= {item["url"] for item in saved["catalog"]}:
                     raise InvalidStructuredResponse("Visual shortlist contains an unknown catalog document")
+                interaction.validate_tasks(value, origins)
+                if inherited and (value.public_examples or value.search_terms):
+                    raise InvalidStructuredResponse("Keep the existing visual design and study interactions only")
+                if no_catalog and value.interaction_guides:
+                    raise InvalidStructuredResponse("No optional discovery for the requested original design")
                 required_urls(value, user_texts)
                 return value.model_dump()
 
@@ -218,6 +240,7 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                     **({"catalog_gap": "The user elected original design after a catalog outage. Supply only "
                         "explicitly required public examples, no optional discovery."} if no_catalog else {}),
                     "user_inputs": [text for text in user_texts if text],
+                    "interaction_origins": list(origins),
                     "instruction": "Inspect project styles/assets, audience, main task, page type and desired density. Nominate "
                     "three to five distinct catalog entries where suitable and available. Treat profile keywords "
                     "as search hints only. Identify a representative page and explain the shortlist. No final "
@@ -225,7 +248,10 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                     "edits. Explore for new ambiguous styles or explicit redesign. Respect user_inputs including "
                     "prototype_version.feedback. Include every explicitly required site in required with an exact "
                     "user quote. Use a public example for an explicitly required site outside the catalog or a "
-                    "specific layout gap only. Return metadata only. No edits.",
+                    "specific layout gap only. Return metadata only. No edits." + interaction.NOMINATE
+                    + (" Keep retained_design. Return explore=false, empty visual lists and search_terms. "
+                       "Reassess all relevant interactions including prior decisions in light of feedback."
+                       if inherited else ""),
                 }, check_shortlist,
             )
             assets = {}
@@ -251,6 +277,8 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
             store.checkpoint(rid, key, saved)
         nomination = Nomination.model_validate(saved["nomination"])
         required = required_urls(nomination, user_texts)
+        if inherited:
+            saved["materials"] = inherited["materials"]
         if no_catalog and not required and "materials" not in saved:
             saved["materials"] = {"sources": [], "images": [], "source_ids": ["project"],
                                   "gaps": [], "original_requested": True}
@@ -265,22 +293,61 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
         "catalog_description_gap": "目录获取失败" if no_catalog else saved.get("catalog_description_gap"),
     }
     directions = []
-    if not materials.get("original_requested") and (materials["sources"] or materials["images"]):
-        table = source_table(engine, materials)
-        mandatory = [r for r, row in table.items() if row["url"] in required]
+    if inherited:
+        result = {k: v for k, v in inherited.items() if k not in {
+            "interactions", "interaction_trial", "interaction_sources", "interaction_gaps", "interaction_scope"}}
+        result["instruction"] = result["instruction"].removesuffix(interaction.APPLY)
+        if "nomination" in result:
+            result["nomination"] = {k: v for k, v in result["nomination"].items()
+                                    if k not in {"interaction_tasks", "interaction_guides"}}
+    table = source_table(engine, materials) if not materials.get("original_requested") else {}
+    visual = bool(table and not inherited)
+    tasks = nomination.interaction_tasks
+    documents = {}
+    if tasks:
+        documents = {k: {"url": v["url"], "document": v["document"]} for k, v in table.items() if "document" in v}
+        skipped = {g["source"] for g in materials["gaps"]}
+        urls = [] if materials.get("original_requested") else [
+            url for url in nomination.interaction_guides if url not in skipped]
+        guides, gaps = await interaction_guides(engine, rid, acquisition, urls)
+        documents.update(guides)
+        result.update(interaction_sources=documents, interaction_gaps=gaps)
+    if visual or tasks:
+        def validate(value):
+            if visual:
+                bound = bind_decision(engine.artifacts, table, value, required, nomination.explore)
+            elif value.comparisons or value.directions:
+                raise InvalidStructuredResponse("Keep the project style and return empty visual lists")
+            else:
+                bound = {}
+            if tasks or value.interaction_decisions:
+                bound["interactions"] = interaction.bind_choices(
+                    engine.artifacts, tasks, value.interaction_decisions, documents)
+            return bound
+
         if "decision" not in saved:
-            with observe_activity(store, rid, "比较已核验的设计参考"):
+            previous = store.get(rid, key + "/direction/owner")
+            query = {
+                **common, "references": table if visual else {},
+                "required_source_ids": [r for r, row in table.items() if row["url"] in required],
+                "explore": nomination.explore, "key_page": nomination.key_page,
+                "interaction_tasks": [t.model_dump() for t in tasks], "interaction_sources": documents,
+                "instruction": (SELECT_INSTRUCTION if visual else
+                    "Keep project styling. Return empty comparisons and directions. No edits.") + interaction.DECIDE}
+            with observe_activity(store, rid, "比较视觉与交互方案"):
                 saved["decision"], _ = await _judgment(
-                    engine, rid, base, key + "/direction", CHOOSE, "direction.md", {
-                        **common, "references": table, "required_source_ids": mandatory,
-                        "explore": nomination.explore, "key_page": nomination.key_page,
-                        "instruction": SELECT_INSTRUCTION},
-                    lambda value: bind_decision(engine.artifacts, table, value, required, nomination.explore))
+                    engine, rid, base, key + "/direction", CHOOSE, "direction.md",
+                    previous["request"] if previous else query, validate)
                 store.checkpoint(rid, key, saved)
-        result["decision"] = saved["decision"]
-        directions = saved["decision"]["directions"]
+        if visual:
+            result["decision"] = {k: saved["decision"][k] for k in ("comparisons", "directions")}
+            directions = result["decision"]["directions"]
+        if tasks:
+            result["interactions"] = saved["decision"]["interactions"]
+    if "interaction_tasks" in saved["nomination"]:
+        result["interaction_scope"] = nomination.reason
     paired = len(directions) == 2
-    if paired or (compare and nomination.explore and not baseline_required(common)):
+    if paired or (not inherited and compare and nomination.explore and not baseline_required(common)):
         result.update(await compositions(engine, rid, work, base, key, common, nomination,
                                          materials, saved.get("project_assets", {}), directions))
     if directions:
@@ -293,8 +360,18 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
             "deliberate departures. Cite all selected documents with their individual adaptations.")
     elif materials.get("original_requested"):
         result["reason"] = "外部参考未能获取，用户选择依据项目需求原创设计。"
-    else:
+    elif not inherited:
         result["reason"] = nomination.reason
+    if result.get("interactions"):
+        result["instruction"] += interaction.APPLY
+        for name, item in result["interactions"].items():
+            if item["trial"]:
+                trial = await compositions(engine, rid, work, base, key + "/interaction", common, nomination,
+                                           materials, saved.get("project_assets", {}),
+                                           trial=item, style=result.get("selection", {"primary": result["primary"]}))
+                selected = 0 if trial["composition_choice"]["winner"] == "a" else 1
+                result["interactions"] = {**result["interactions"], name: {**item, "selected": selected}}
+                result["interaction_trial"] = {"id": name, **trial}
     if engine.authority.identity(rid) != authority:
         raise StateConflict("Visual study authority changed before completion")
     saved["result"] = engine.artifacts.put(result, "design-study")
@@ -317,12 +394,13 @@ def materialize_pages(artifacts, preview, paths, entries, assets):
             destination.write_bytes(data)
 
 
-async def compositions(engine, rid, work, base, key, common, nomination, materials, project_assets, directions=()):
+async def compositions(engine, rid, work, base, key, common, nomination, materials, project_assets, directions=(),
+                       *, trial=None, style=None):
     from .candidate_workspace import CandidateRef
     from .engine import Replan
 
     candidates = engine.authoring.candidates
-    directory = "design/prototypes/aa2-study/" + key.rsplit("/", 1)[1][:16]
+    directory = "design/prototypes/aa2-study/" + (digest(key) if trial else key.rsplit("/", 1)[1])[:16]
     paths = [directory + "/" + label + ".html" for label in ("a", "b")]
     if any((work / path).exists() for path in paths):
         raise StateConflict("Visual study paths overlap project source")
@@ -339,8 +417,21 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
             "identical content, assets, time, state, core palette and type roles from ONE primary source. "
             "Use the supplied assets/ paths for existing project images. Vary composition, hierarchy, proportions or density substantially. No external resources.",
         }
-        paired = len(directions) == 2
-        if paired:
+        paired = len(directions) == 2 or bool(trial)
+        actions = []
+        if trial:
+            request.update(page_direction=style, scenario=trial["scenario"], constraint=trial["constraint"],
+                interaction_options=dict(zip(("a", "b"), trial["options"][:2], strict=True)),
+                instruction="Write two self-contained interactive key pages a.html and b.html with identical "
+                "content, starting state, task and visual style. Vary only the assigned interaction. The controller "
+                "will locate one visible stable context element [data-study-anchor], click [data-study-trigger] "
+                "and assert [data-study-result] visible in the resulting state. Implement using local HTML, JS "
+                "and CSS only. No downloads or external resources.")
+            actions = [BrowserAction(route="/" + path, action=action, selector=f"[data-study-{target}]",
+                                     value="interaction:trial" if target == "anchor" else "")
+                       for path in paths for action, target in (("expect_visible", "anchor"), ("click", "trigger"),
+                                                               ("expect_visible", "result"))]
+        elif paired:
             request.update(page_directions=dict(zip(("a", "b"), directions, strict=True)),
                 instruction="Write the two self-contained key pages at a.html and b.html using the corresponding "
                 "page_directions. Use identical realistic project content, assets, viewport states, task and time. "
@@ -380,7 +471,7 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                         await engine._ensure_browser(rid, Path(ref.source))
                         preview = scratch / "pages"
                         materialize_pages(engine.artifacts, preview, paths, seal.entries, project_assets)
-                        rows = await inspect_prototype(preview, scratch / "images", [])
+                        rows = await inspect_prototype(preview, scratch / "images", actions)
                         for row in rows:
                             if row["page"] not in paths:
                                 raise StateConflict("Visual study browser observed an unexpected page")
@@ -403,13 +494,23 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                 query = {
                     "study_views": views,
                     "directions": material_view(materials),
-                    **({"page_directions": request["page_directions"]} if paired else {}),
+                    **({"page_directions": request["page_directions"]} if paired and not trial else {}),
                     "brief": common["specification"],
                     "composition": metadata.model_dump(),
                     "instruction": "Inspect the actual desktop and mobile "
                     "images. Select the composition with stronger hierarchy, fit and responsive behavior. "
                     "Use revise when the fixture differs or only colors/copy change. Explain the tradeoff.",
                 }
+                if trial:
+                    if any(v.get("actions") != [a.model_dump() for a in actions if a.route == v.get("route")]
+                           or not interaction.observed(v) for v in views):
+                        raise Replan("prototype", "Both interaction samples need the executed action and state trace")
+                    query.update(interaction_options=request["interaction_options"], scenario=trial["scenario"],
+                        constraint=trial["constraint"], page_direction=style,
+                        instruction="Compare observed outcomes on both devices for the same task, including "
+                        "context movement, focus, effort and recovery. Select the better interaction and explain "
+                        "the costs. Flag unobserved behavior. Request revise for unequal fixtures, style changes "
+                        "or missing evidence. Use the user's language.")
                 producer = {
                     "candidate": ref.model_dump(),
                     "request": query,
@@ -442,6 +543,7 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                 "winning_source": seal.entries[directory + "/" + winner]["object"],
                 "winning_source_path": directory + "/" + winner,
                 "winning_views": [v for v in record["views"] if v["page"] == winner],
+                **({"comparison_views": record["views"]} if trial else {}),
             }
         feedback = choice.observations + " " + choice.tradeoff
     raise Replan("prototype", "Visual compositions need correction: " + feedback)

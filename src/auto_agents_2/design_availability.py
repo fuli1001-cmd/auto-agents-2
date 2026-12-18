@@ -147,6 +147,29 @@ async def documents(engine, rid, acquisition, nomination, catalog, previous):
     return sources, gaps
 
 
+async def interaction_guides(engine, rid, acquisition, urls):
+    """Optional references never change the visual shortlist or authorize retry of a refusal."""
+    guides, gaps = {}, []
+    for index, url in enumerate(urls, 1):
+        key = "ui_design/interaction-guide/" + digest(url)
+        saved = engine.store.get(rid, key)
+        if saved is None:
+            try:
+                saved = await acquisition.interaction_guide(url)
+            except (HumanIntervention, PolicyViolation):
+                raise
+            except (ValueError, httpx.HTTPError, TimeoutError, AA2Error) as exc:
+                saved = {"source": url, "status": type(exc).__name__}
+            engine.store.checkpoint(rid, key, saved)
+        if "status" in saved:
+            gaps.append(saved)
+        else:
+            if saved["url"] != url or not engine.artifacts.read(saved["document"]).strip():
+                raise StateConflict("Interaction guide differs from its acquisition")
+            guides[f"g{index}"] = saved
+    return guides, gaps
+
+
 async def acquire(engine, rid, acquisition, nomination, choices, baseline, workspace, required, previous=None):
     """Never repeat a successful or denied request during explicit recovery."""
     catalog = {row["url"]: row for row in choices}

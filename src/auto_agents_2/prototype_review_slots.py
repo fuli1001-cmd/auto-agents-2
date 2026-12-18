@@ -70,6 +70,19 @@ def provider_schema(schema, slots):
     coverage["required"].append("findings")
     schema["properties"]["answers"] = positions(slots["answers"], "PrototypeCoverage")
     schema["required"].append("answers")
+    interaction_slots = [s for s in slots["answers"] if slots["criteria"][s].startswith("interaction:")]
+    if interaction_slots:
+        from copy import deepcopy
+
+        from .interaction_design import Observation
+        from .models import strict_schema
+
+        check = deepcopy(coverage)
+        check["properties"]["interaction"] = {"anyOf": [strict_schema(Observation), {"type": "null"}]}
+        check["required"].append("interaction")
+        definitions["InteractionCoverage"] = check
+        schema["properties"]["answers"]["properties"].update(
+            positions(interaction_slots, "InteractionCoverage")["properties"])
 
     visual = definitions["VisualAssessment"]
     remove(visual, "criterion_ids")

@@ -199,6 +199,19 @@ class DesignAcquisition:
         self.engine.store.checkpoint(self.rid, key, {"final": final, "mime": mime, "body": body})
         return final, mime, raw
 
+    async def interaction_guide(self, url):
+        """Reuse public-only acquisition and the controller's document extractor, never run site code."""
+        from .research_sections import extract_sections
+
+        final, mime, raw = await self.fetch(url)
+        if mime not in {"text/html", "application/xhtml+xml", "text/plain", "text/markdown"}:
+            raise ValueError("Unsupported guidance content")
+        text, _, _ = extract_sections(raw, mime)
+        if not text.strip():
+            raise ValueError("No guidance text")
+        return {"url": url, "final_url": final, "raw_hash": digest(raw),
+                "document": self.engine.artifacts.put(text, "research_extracted")}
+
     async def _fetch(self, url):
         policy = ResearchDestinationPolicy(url, require_public=True)
         transport = PublicHTTPTransport(

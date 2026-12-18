@@ -318,6 +318,15 @@ class CandidatePrototype:
                         raise StateConflict("Inherited visual direction lost its candidate binding")
                     study_ref = prior_study
                     study = engine.artifacts.json(study_ref)
+                    analysis_gaps = [f for f in (previous.get("review") or {}).get("findings", [])
+                                     if f["kind"] == "evidence_gap" and f["owner"] == "prototype"
+                                     and (f["criterion_id"] == "stage:interaction_scope" or
+                                          (f["criterion_id"].startswith("interaction:")
+                                           and f["requested_capability"] == "source_inspection"))]
+                    if (starting and variant.get("feedback") or analysis_gaps) and not scenario_repair:
+                        study = await prepare_study(engine, rid, integration, base, assessment, request,
+                                                    cfg, inherited=study, analysis_gaps=analysis_gaps)
+                        study_ref = engine.artifacts.put(study, "design-study")
                 else:
                     study = await prepare_study(engine, rid, integration, base, assessment, request,
                                                 engine.config.load(), compare=defer_human)

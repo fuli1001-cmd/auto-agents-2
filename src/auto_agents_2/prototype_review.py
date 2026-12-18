@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import Field, ValidationError, model_serializer
 from pydantic.json_schema import SkipJsonSchema
 
-from . import acceptance_clauses, prototype_research
+from . import acceptance_clauses, interaction_design, prototype_research
 from .errors import InvalidStructuredResponse
 from .models import Finding, Record, ReviewResult
 from .prototype_contract import prototype_contract
@@ -29,6 +29,14 @@ class PrototypeCoverage(Record):
     status: Literal["satisfied", "violated", "unverified", "later_stage"]
     rationale: str = Field(min_length=1)
     evidence_refs: list[str] = Field(min_length=1)
+    interaction: SkipJsonSchema[interaction_design.Observation | None] = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy(self, handler):
+        data = handler(self)
+        if self.interaction is None:
+            data.pop("interaction", None)
+        return data
 
 
 class PrototypeFinding(Finding):
@@ -141,6 +149,8 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
         criteria.append({"id": "specification:visual_brief", "origin": "accepted_specification",
                          "statement": "Keep DESIGN.md and the prototype consistent with the accepted visual brief: "
                                       + json.dumps(specification["visual_brief"], ensure_ascii=False)})
+    study = (ui_design or {}).get("study", {})
+    interaction_design.schedule(study, criteria)
     images = {}
     for index, row in enumerate(visuals):
         for tile, image in enumerate([row, *row.get("tiles", [])]):
@@ -148,6 +158,8 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
             if isinstance(ref, dict) and ref.get("kind") == "screenshot":
                 images[f"image:{index}:{tile}"] = {"artifact": ref, "route": row.get("route", row.get("page")),
                                                  "viewport": row.get("viewport")}
+                if not tile and study.get("interactions") and interaction_design.observed(row):
+                    images[f"image:{index}:{tile}"]["interaction"] = row["actions"][0]["value"]
     body = {"version": REVIEW_VERSION, "authority": "prototype_review_only",
             "protocol_hash": prototype_contract()["hash"], "source_hash": digest(source),
             "specification_hash": digest(specification), "candidate_hash": binding["identity"],
@@ -237,6 +249,7 @@ def validate_review(value, basis, source, *, criterion_id=None):
 
     acceptance_clauses.check_timing(coverage, criteria, fail)
     for row in review.coverage:
+        interaction_design.validate_observation(row, basis["visual_evidence"], fail)
         fixed = prototype_research.coverage(criteria[row.criterion_id], source)
         if fixed:
             if row.model_dump() != fixed:
