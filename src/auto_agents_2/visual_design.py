@@ -280,6 +280,16 @@ class UIDesign:
 
                 direction = self.artifacts.json(study)
                 direction["materials"] = material_view(direction["materials"])
+                # Controlled samples have already been reviewed. Keep the decision and
+                # limitations in the author context without resending every trial image.
+                direction.pop("direction_candidates", None)
+                direction.pop("comparison_views", None)
+                if "parameters" in direction:
+                    params = direction["parameters"]
+                    params.pop("views", None)
+                    params.pop("defaults", None)
+                    params["selected_values"] = {k: f["options"][f["selected"]]["value"]
+                                                 for k, f in params["factors"].items()}
                 result["ui_design"].update(study=direction, study_hash=expected_study)
             layout = pending.get("layout_references")
             expected = pending.get("spec", {}).get("contracts", {}).get("layout_references")
@@ -290,6 +300,13 @@ class UIDesign:
         return result
 
 
+DESIGN_SCOPE = (
+    " Distinguish required outcomes and fixed interactions from open design questions. Do not invent a theme, "
+    "container, ratio, control or layout in requirements, acceptance or the brief. Preserve explicit UI instructions "
+    "and their exact scope. Media output dimensions do not prescribe a thumbnail frame."
+)
+
+
 def visual_instructions(purpose):
     if purpose in {"clarify", "coverage_review"}:
         return (
@@ -297,7 +314,8 @@ def visual_instructions(purpose):
             "components, plus design_update (required/unchanged) and its reason. Each intent item has text and source_refs chosen only from user:original, answer:<submitted ID>, "
             "requirement:<current requirement ID>. Interpret captured goals and the latest explicit feedback; do not "
             "import new product needs from design examples. The independent coverage reviewer must reject unsupported "
-            "interpretations and unresolved conflicts, not merely verify the cited IDs. Compare existing DESIGN.md with "
+            "interpretations and unresolved conflicts, not merely verify the cited IDs."
+            + DESIGN_SCOPE + " Compare existing DESIGN.md with "
             "the revised product/visual intent, including outdated interaction or copy promises. When that document "
             "needs synchronization, explicitly include DESIGN.md in narrow prototype_paths and justify it in the "
             "specification. The controller never adds this permission. Preserve unaffected behavior and documents. "

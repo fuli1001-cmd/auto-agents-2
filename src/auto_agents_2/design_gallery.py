@@ -1,0 +1,108 @@
+"""Display the archived alternatives separately from evidence for the complete prototype."""
+from html import escape
+
+from .design_choices import alternatives, groups
+from .util import atomic_write
+from .visual_parameters import LABELS
+
+STYLE = """
+.decisions{background:white;border:1px solid #d2e3e1;border-radius:10px;margin:1rem 0;padding:1.2rem}
+.decisions details{border-top:1px solid #e0e9e8;padding:.8rem 0}
+.decisions summary{display:flex;flex-wrap:wrap;gap:.4rem 1rem;align-items:baseline}
+.decisions summary:before{content:"＋"}.decisions details[open]>summary:before{content:"−"}
+.decisions summary b{margin-left:auto;font-size:.9rem}.decisions small{color:#4c6767}
+.decision-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:1rem}
+.decision-grid figure{margin:0;padding:.5rem;background:#f3f6f7;border-radius:.6rem}
+.decision-grid img{width:100%;max-height:26rem;object-fit:contain;object-position:top}
+.decision-grid figcaption{font-weight:600;margin:.2rem 0 .5rem}
+"""
+
+
+def pictures(gallery, views):
+    if not views:
+        return ""
+    output = ['<div class="decision-grid">']
+    for caption, row in views:
+        picture = row["image_artifact"]
+        filename = picture["hash"] + ".png"
+        target = gallery.root / filename
+        if not target.exists():
+            atomic_write(target, gallery.engine.artifacts.bytes(picture))
+        title = escape(caption)
+        output.append(f'<figure><figcaption>{title}</figcaption><a href="{filename}" target="_blank" rel="noopener">'
+                      f'<img loading="lazy" src="{filename}" alt="{title}"></a></figure>')
+    return "".join([*output, "</div>"])
+
+
+def decisions(gallery, study):
+    if not study.get("decision_protocol"):
+        return ""
+    lines = ['<div class="decisions"><h3>关键设计决策</h3>']
+    if scope := study.get("visual_scope"):
+        lines.append("<p>" + escape(scope) + "</p>")
+    for fixed in study.get("fixed_parameters", []):
+        lines.append(f'<p>{LABELS[fixed["kind"]]} · 需求指定　{escape(fixed["quote"])}'
+                     f'　<small>{escape(fixed["origin"])}</small></p>')
+    if study.get("parameter_gap"):
+        lines.append("<p>" + escape(study["parameter_gap"]) + "</p>")
+    if alternatives(study):
+        lines.append("<p>在验收菜单选择「改选设计方案」可生成新修订。对照截图来自选型阶段，"
+                     "本版实际效果请打开上方原型查看。</p>")
+    trial = study.get("interaction_trial", {})
+    params = study.get("parameters", {})
+    for key, title, selected, labels in groups(study):
+        factor = params.get("factors", {}).get(key)
+        item = study.get("interactions", {}).get(key)
+        owner = trial if key == trial.get("id") else study if key == "direction" else {}
+        status = "采用"
+        if key in study.get("user_choices", {}):
+            status = "用户选择"
+        elif owner.get("unresolved") or factor and factor["status"] == "provisional":
+            status = "暂选"
+        elif len(labels) == 1:
+            status = "需求指定"
+        value = " · " + escape(factor["options"][selected]["label"]) if factor else ""
+        lines.append(f'<details><summary>{escape(title)}<b>{status} {chr(65 + selected)}{value}</b></summary>')
+        if factor:
+            lines.append(f'<p>{escape(factor["rationale"])}　<small>{escape(factor["origin"])}</small></p>')
+        if item:
+            lines.append("<p>" + escape(item["rationale"]) + "</p>")
+            if not owner:
+                lines.append("<small>依据方案分析选型，未单独制作交互对照样稿。</small>")
+        for index, text in enumerate(labels):
+            prefix = "✓ " if index == selected else ""
+            lines.append(f"<p><strong>{prefix}{chr(65 + index)}</strong>　{escape(text)}")
+            if factor or item:
+                cost = (factor or item)["options"][index]["tradeoff"]
+                lines.append(f"<br><small>{escape(cost)}</small>")
+            lines.append("</p>")
+        if factor:
+            for judgment in factor["reviews"]:
+                preferred = judgment["preferred"]
+                recommendation = "未定" if preferred == "undecided" else preferred.upper()
+                detail = escape(judgment["observations"] + " " + judgment["tradeoff"])
+                lines.append(f"<p>原始评审 · {recommendation}　{detail}</p>")
+            if factor["gap"]:
+                lines.append(f'<p>局限 · {escape(factor["gap"])}</p>')
+            if params["views"]:
+                lines.append("<small>只切换本项，其他参数固定为各自的 A 方案。</small>")
+            for name, scene in params["scenes"].items():
+                if key not in scene["factors"]:
+                    continue
+                weight = "主要" if scene["importance"] == "primary" else "辅助"
+                lines.append(f'<p><strong>{weight}场景 · {escape(scene["name"])}</strong>　{escape(scene["state"])}</p>')
+                for width in dict.fromkeys(v["viewport"] for v in params["views"]):
+                    lines.append(pictures(gallery, [
+                        (f'{v["option"].upper()} · {width}px', v) for v in params["views"]
+                        if v["scene"] == name and v["kind"] in ("base", key) and v["viewport"] == width]))
+        if owner:
+            if choice := owner.get("composition_choice"):
+                lines.append("<p>原始评审 · " + escape(choice["observations"] + " " + choice["tradeoff"]) + "</p>")
+            views = owner.get("comparison_views", [])
+            for width in dict.fromkeys(v["viewport"] for v in views):
+                lines.append(pictures(gallery, [(f'{v["page"][0].upper()} · {width}px', v)
+                    for v in views if v["viewport"] == width and "?aa2-case=" not in v.get("route", "")]))
+        if item:
+            lines.append("<small>查看「关键交互」中的需求原文、退出路径和本版实测记录。</small>")
+        lines.append("</details>")
+    return "".join([*lines, "</div>"])

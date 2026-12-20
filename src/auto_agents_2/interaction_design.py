@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from math import isfinite
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints
 
@@ -26,8 +26,11 @@ NOMINATE = (
     " Identify the important interaction choices in the core tasks, especially entry/exit, context loss, "
     "interruptions, reversible vs destructive actions and mobile constraints. Group equivalent controls. "
     "In reason justify scope and omissions, including an empty list. Use only supplied interaction_origins. "
-    "For each task distinguish workflow requirements from a prescribed UI pattern. Copy prescribed_quote "
-    "verbatim from the text of that exact origin in interaction_origin_texts. user:original is the user "
+    "Separate each task into decisions. Always include presentation (the UI pattern or container), "
+    "and consider entry, exit, state changes and device adaptation independently. Copy a quote only "
+    "when it explicitly determines THAT decision. Use an empty quote for open choices. Read-only, "
+    "a single close action or a title entry point do not determine a dialog, panel or page. "
+    "Keep each quote verbatim from its own origin in interaction_origin_texts. user:original is the user "
     "input. requirement:<ID> contains ONLY the accepted description and acceptance items, which may rephrase "
     "the input. Never mix a user quote with a requirement ID. If the pattern is open, use an empty string. "
     "A workflow constraint such as keeping one editable form does not prescribe how that form opens. "
@@ -42,8 +45,8 @@ DECIDE = (
     "apply independently of the visual style. Compare feasible patterns for the same realistic task with "
     "the same criteria: continuity, predictability, effort, feedback, exit/recovery and device constraints. "
     "Give desktop and mobile behavior, costs, why the first option is preferable and observable checks. "
-    "When prescribed_quote is nonempty return exactly ONE option and trial=false. For an empty quote "
-    "supply at least TWO distinct options. "
+    "Follow interaction_options_rule for each position. Preserve all fixed decisions across alternatives. "
+    "Vary open decisions substantively, explaining their effect on the actual user task. "
     "Only request a trial for one consequential unresolved choice that can be distinguished by opening "
     "and up to three short follow-up cases on the first two options. Otherwise explain the tradeoff. "
     "For evidence cite exact consecutive passages of 12-360 characters using ONLY supplied interaction_sources "
@@ -74,6 +77,31 @@ class Task(Record):
     origin: Text
     constraint: Text
     prescribed_quote: str = Field(max_length=500, description="Exact explicit pattern constraint or empty.")
+
+
+class Aspect(Record):
+    kind: Literal["presentation", "entry", "exit", "device", "behavior", "other"]
+    name: Text = Field(description="A single design decision in the user's language, such as how details open.")
+    origin: Text
+    quote: str = Field(max_length=500, description="Exact text prescribing this decision alone. Empty when open.")
+
+
+class ScopedTask(Record):
+    scenario: Text
+    origin: Text
+    constraint: Text
+    decisions: list[Aspect] = Field(min_length=1)
+
+    @property
+    def prescribed_quote(self):
+        # A fixed entry or behavior alone must never close the presentation decision.
+        if not all(d.quote for d in self.decisions):
+            return ""
+        return next((d.quote for d in self.decisions if d.kind == "presentation"), "")
+
+
+def task_from(data):
+    return (ScopedTask if "decisions" in data else Task).model_validate(data)
 
 
 class Option(Record):
@@ -113,15 +141,19 @@ def origin_checks(tasks, inputs):
     """Match verbatim within one source. Other matches are hints, never a reassignment."""
     checks = []
     for index, task in enumerate(tasks, 1):
-        quote = task.prescribed_quote
-        matches = [key for key, text in inputs.items() if quote.strip() and quote in text]
-        if task.origin not in inputs:
-            status = "unknown_origin"
-        elif quote and task.origin not in matches:
-            status = "quote_mismatch"
-        else:
-            status = "matched" if quote else "open"
-        checks.append({"index": index, "status": status, "matching_origins": matches})
+        entries = [(task.origin, task.prescribed_quote if isinstance(task, Task) else "", "")]
+        if isinstance(task, ScopedTask):
+            entries.extend((d.origin, d.quote, d.name) for d in task.decisions)
+        for origin, quote, name in entries:
+            matches = [key for key, text in inputs.items() if quote.strip() and quote in text]
+            if origin not in inputs:
+                status = "unknown_origin"
+            elif quote and origin not in matches:
+                status = "quote_mismatch"
+            else:
+                status = "matched" if quote else "open"
+            checks.append({"index": index, "status": status, "matching_origins": matches,
+                           **({"decision": name} if name else {})})
     return checks
 
 
@@ -130,10 +162,14 @@ def validate_tasks(nomination, inputs):
     if len({t.scenario for t in tasks}) != len(tasks):
         raise InvalidStructuredResponse("Group duplicate interaction scenarios")
     errors = []
+    for index, task in enumerate(tasks, 1):
+        if isinstance(task, ScopedTask) and len({d.name for d in task.decisions}) != len(task.decisions):
+            errors.append(f"task {index} needs distinct decision names")
     for check in origin_checks(tasks, inputs):
         if check["status"] in {"unknown_origin", "quote_mismatch"}:
             matches = ", ".join(check["matching_origins"]) or "none"
-            errors.append(f"task {check['index']} {check['status']} (exact matches: {matches})")
+            decision = " " + check["decision"] if check.get("decision") else ""
+            errors.append(f"task {check['index']} {check['status']}{decision} (exact matches: {matches})")
     if errors:
         raise InvalidStructuredResponse(
             "Use a supplied interaction origin and quote its exact pattern constraint. "
@@ -177,7 +213,8 @@ def bind_choices(artifacts, tasks, choices, documents, lookup=None):
         raise InvalidStructuredResponse(". ".join(issues))
     decisions = {}
     for index, (task, choice) in enumerate(zip(tasks, choices, strict=True), 1):
-        decisions[f"i{index}"] = {**task.model_dump(), **choice.model_dump(), "selected": 0}
+        decisions[f"i{index}"] = {**task.model_dump(), **choice.model_dump(), "selected": 0,
+                                  "prescribed_quote": task.prescribed_quote}
     return decisions
 
 
@@ -231,6 +268,10 @@ def schedule(study, criteria):
         if "interaction_lookup" in study:
             guidance = ("Check that matched guidance applies to this task, screen and platform, or assess "
                         "the stated limitations. A catalog match alone never establishes behavior. ")
+        if item.get("decisions"):
+            guidance += ("Check each quote constrains that particular decision. A prescribed entry, read-only "
+                         "content or exit control cannot settle an open presentation choice. Check that options "
+                         "preserve fixed behavior while actually comparing the open choices. ")
         if study.get("interaction_trial", {}).get("id") == key and study["interaction_trial"].get("unresolved"):
             guidance += ("The trial was inconclusive. Check the recorded concerns against the full prototype "
                          "and its actual evidence. Do not infer approval from the provisional choice. ")

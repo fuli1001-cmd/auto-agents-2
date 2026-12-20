@@ -15,7 +15,7 @@ from .plan_proposals import EvidencePlanMetadata
 from .research_acquisition import ResearchRecoveryMetadata
 from .research_contract import RESEARCH_SOURCE_RULE
 from .util import digest, identifier
-from .visual_study import DRAW, SELECT, Compositions, Nomination
+from .visual_study import DRAW, SELECT, Compositions, Nomination, ScopedNomination
 
 # An explicit stage AND purpose are required. Design question reconciliation and
 # metadata corrections are intentionally absent from the writer registry.
@@ -48,6 +48,12 @@ def registered_author_schema(stage, purpose, spec):
     if hasattr(spec, "model_dump"):
         spec = spec.model_dump()
     schema = AUTHOR_SCHEMAS.get((stage, purpose))
+    if stage == "prototype" and spec["contracts"].get("design_decisions") == "1":
+        from .visual_parameters import ParameterDecision
+        if purpose == SELECT:
+            schema = ScopedNomination
+        elif purpose == CHOOSE:
+            schema = ParameterDecision
     if schema is PairedPages and spec["contracts"].get("study_steps") == "1":
         schema = InteractionPages
     if schema is IntakeMetadata and spec["contracts"].get("acceptance_schedule") == VERSION:

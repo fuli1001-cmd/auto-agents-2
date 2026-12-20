@@ -9,7 +9,8 @@ from .design_direction import CHOOSE, Decision
 from .faults import StateConflict
 from .prototype_contract import source_context
 from .util import digest
-from .visual_study import SELECT, Nomination
+from .visual_parameters import ParameterDecision
+from .visual_study import SELECT, nomination_from
 
 PROTOCOL = "visual-study-diagnosis-v1"
 _LEGACY = {
@@ -128,7 +129,7 @@ def _evidence(engine, rid, pending, guards):
         if (list(origins) != request["interaction_origins"] or request.get("interaction_origin_texts", origins) != origins
                 or request["user_inputs"] != user_inputs):
             raise StateConflict("Rejected study references no longer match its original inputs")
-        tasks = Nomination.model_validate(proposal).interaction_tasks
+        tasks = nomination_from(proposal).interaction_tasks
         checks = interaction_design.origin_checks(tasks, origins)
         if (pending["reason"] in _LEGACY
                 and not any(c["status"] in {"unknown_origin", "quote_mismatch"} for c in checks)):
@@ -136,8 +137,9 @@ def _evidence(engine, rid, pending, guards):
         value.update(interaction_origin_texts=origins, origin_checks=checks,
                      guide_keys=list(request.get("interaction_catalog", {}).get("entries", {})))
     else:
-        tasks = [interaction_design.Task.model_validate(t) for t in request["interaction_tasks"]]
-        choices = Decision.model_validate(proposal).interaction_decisions
+        tasks = [interaction_design.task_from(t) for t in request["interaction_tasks"]]
+        schema = ParameterDecision if request.get("parameter_brief") else Decision
+        choices = schema.model_validate(proposal).interaction_decisions
         if (pending["reason"] in _LEGACY and len(tasks) == len(choices) and sum(c.trial for c in choices) <= 1):
             raise StateConflict("Archived interaction decision rejection could not be reproduced")
         documents = request["interaction_sources"]

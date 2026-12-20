@@ -1,7 +1,7 @@
 """Same-source prototype authoring, observation, consent and stage publication."""
 from pathlib import Path
 
-from . import prototype_research
+from . import design_choices, prototype_research
 from . import prototype_versions as versions
 from .approvals import prototype_identity
 from .candidate_workspace import (
@@ -101,7 +101,9 @@ class CandidatePrototype:
         if variant_hash or variant:
             if not variant or digest(variant) != variant_hash:
                 raise StateConflict("Prototype version no longer matches its candidate contract")
-            if variant.get("feedback_question"):
+            if variant.get("design_choice"):
+                design_choices.require(self.engine, rid, variant)
+            elif variant.get("feedback_question"):
                 question = self.store.question(variant["feedback_question"])
                 if (not question or question["run_id"] != rid or question["superseded"]
                         or question["key"] != f"prototype-version/{variant['question']}/feedback"
@@ -223,6 +225,8 @@ class CandidatePrototype:
             if variant:
                 request["prototype_version"] = variant
             if starting:
+                if variant.get("design_choice"):
+                    design_choices.require(engine, rid, variant)
                 for field in ("feedback", "controller_feedback", "controller_prototype_reentry",
                               "previous_prototype", "controller_browser_report"):
                     request.pop(field, None)
@@ -313,6 +317,9 @@ class CandidatePrototype:
                                and previous.get("spec", {}).get("contracts", {}).get("specification") == digest(assessment))
                 if scenario_repair and prior_study and not same_inputs:
                     raise StateConflict("Prototype scenario repair lost its original visual inputs")
+                selected_option = variant.get("design_choice") if starting else None
+                if selected_option and (prior_study != selected_option["study"] or not same_inputs):
+                    raise StateConflict("原版本的设计方案或需求已变化，不能套用旧选择。")
                 if prior_study and same_inputs:
                     if previous["spec"]["contracts"].get("visual_study") != prior_study["hash"]:
                         raise StateConflict("Inherited visual direction lost its candidate binding")
@@ -323,7 +330,12 @@ class CandidatePrototype:
                                      and (f["criterion_id"] == "stage:interaction_scope" or
                                           (f["criterion_id"].startswith("interaction:")
                                            and f["requested_capability"] == "source_inspection"))]
-                    if (starting and variant.get("feedback") or analysis_gaps) and not scenario_repair:
+                    if selected_option:
+                        study = design_choices.apply(study, selected_option["selection"])
+                        study_ref = engine.artifacts.put(study, "design-study")
+                        if "direction_candidates" in study:
+                            request["design_candidates"] = study["direction_candidates"]
+                    elif (starting and variant.get("feedback") or analysis_gaps) and not scenario_repair:
                         study = await prepare_study(engine, rid, integration, base, assessment, request,
                                                     cfg, inherited=study, analysis_gaps=analysis_gaps)
                         study_ref = engine.artifacts.put(study, "design-study")

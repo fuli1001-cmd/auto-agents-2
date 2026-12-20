@@ -5,6 +5,7 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import quote
 
+from . import design_choices, design_gallery
 from .candidate_workspace import CandidateRef, execution_scope
 from .design import PreviewServer
 from .faults import StateConflict
@@ -137,7 +138,7 @@ class PrototypeGallery(ExitStack):
                        "adaptation": study.get("nomination", {}).get("reason", "")}]
         checks = {item["source"]: item for row in (pending.get("review", {}).get("visual_assessment") or [])
                   for item in row.get("reference_checks", [])}
-        lines = ["<h3>设计依据</h3>"]
+        lines = [design_gallery.decisions(self, study), "<h3>设计依据</h3>"]
         if not chosen:
             lines.append("<p><strong>项目自身设计</strong> · " + escape(study.get("reason") or
                          "此版本未采用外部主参考。") + "</p>")
@@ -219,7 +220,13 @@ class PrototypeGallery(ExitStack):
         for key, item in study.get("interactions", {}).items():
             lines.append("<details><summary>" + escape(item["scenario"]) + "</summary>")
             lines.append("<p>约束 · " + escape(item["origin"]) + "　" + escape(item["constraint"]) + "</p>")
-            if item["prescribed_quote"]:
+            if item.get("decisions"):
+                for decision in item["decisions"]:
+                    fixed = decision["quote"]
+                    text = "已指定 · " + fixed if fixed else "自主设计"
+                    lines.append("<p>" + escape(decision["name"] + "　" + text)
+                                 + "　<small>" + escape(decision["origin"]) + "</small></p>")
+            elif item["prescribed_quote"]:
                 lines.append("<blockquote>" + escape(item["prescribed_quote"]) + "</blockquote>")
             for index, option in enumerate(item["options"]):
                 status = "采用" if index == item["selected"] else "备选"
@@ -325,7 +332,7 @@ class PrototypeGallery(ExitStack):
             'img{max-width:100%;vertical-align:top}section{border-top:1px solid #bbc7c9;padding:1rem 0}'
             '.references{padding:1rem 1.25rem;border-radius:12px;background:#f2f6f6;overflow-wrap:anywhere}'
             '.references h3{margin:0}.references p,li{margin:.6rem 0}summary{cursor:pointer;font-weight:600}'
-            'a,summary{color:#09615e}a{text-underline-offset:3px}</style>'
+            'a,summary{color:#09615e}a{text-underline-offset:3px}' + design_gallery.STYLE + '</style>'
             f'<h1>原型版本</h1><p>当前答复目标 {escape(catalog["active"])}</p>' + "".join(sections), 0o600)
         return self.index.url
 
@@ -341,10 +348,17 @@ async def choose(engine, rid, pending, identity, gallery):
         values.append("switch")
     labels.append("变更所有版本适用的产品需求")
     values.append("requirements")
+    study_ref = pending.get("visual_study")
+    study = engine.artifacts.json(study_ref) if study_ref else {}
+    options = design_choices.alternatives(study)
+    if options:
+        labels.append(f"为 {label} 改选设计方案并生成修订")
+        values.append("design")
     receipt = {}
     url = gallery.show(catalog)
     action = await engine._ask(rid, APPROVAL, f"等待用户审核原型 · 操作目标 {label}\n版本目录与预览 {url}",
                                identity, {**choice_spec(labels, values), "prototype_version": label,
+                                          **({"design_study": study_ref["hash"]} if options else {}),
                                           "candidate": pending["candidate"]["id"],
                                           "review_basis": pending["review"]["basis_hash"]}, _receipt_out=receipt)
     if action == "approve":
@@ -360,6 +374,15 @@ async def choose(engine, rid, pending, identity, gallery):
                      diagnostic="prototype_user_feedback")
     note = ""
     feedback = {}
+    design_choice = None
+    if action == "design":
+        selection = await engine._ask(rid, key + "/design", f"请选择 {label} 的一个备选方案，修订后仍需验收\n对照与依据 {url}",
+                                      identity, design_choices.menu(study, study_ref, label), _receipt_out=feedback)
+        if selection == "back":
+            action, updates = "switch_back", {}
+        else:
+            design_choice = {"study": study_ref, "selection": selection}
+            note = design_choices.feedback(study, selection)
     if action in {"modify", "directed"}:
         prompt = f"请填写对 {label} 的修改意见" if action == "modify" else "请填写新原型的设计方向"
         note = await engine._ask(rid, key + "/feedback", prompt, identity, _receipt_out=feedback)
@@ -398,14 +421,16 @@ async def choose(engine, rid, pending, identity, gallery):
                    "ui_design/source-inheritance": snapshot.get("source_inheritance")}
         catalog = {**catalog, "active": target}
         catalog.pop("intent", None)
-    if action != "switch":
+    if action not in {"switch", "switch_back"}:
         if action != "reconcile":
-            parent = label if action == "modify" else None
+            parent = label if action in {"modify", "design"} else None
         target = next_version(versions, parent)
         intent = {"name": target, "parent": parent, "feedback": note, "question": question["id"],
                   "replans": store.run(rid)["data"].get("replans", 0)}
         if feedback:
             intent["feedback_question"] = feedback["question"]["id"]
+        if design_choice:
+            intent["design_choice"] = design_choice
         catalog = {**catalog, "active": target, "intent": intent}
         updates = {PENDING: {}, "prototype_browser_report": None}
         parent_snapshot = engine.artifacts.json(versions[parent]["snapshot"]) if parent else {}
@@ -424,6 +449,11 @@ async def choose(engine, rid, pending, identity, gallery):
         if (not original or original["active"] != label or original["versions"] != versions
                 or store.checkpoint_get_db(db, rid, PENDING) != pending):
             raise StateConflict("Prototype changed before version choice")
+        if design_choice:
+            answer = feedback["question"]
+            row = db.execute("SELECT * FROM questions WHERE id=?", (answer["id"],)).fetchone()
+            if not row or store._question(row) != answer or answer["superseded"]:
+                raise StateConflict("设计选项在创建修订前发生变化。")
         changed = db.execute("UPDATE questions SET key=key||'/history/'||id WHERE id=? AND run_id=? "
                              "AND key=? AND artifact_hash=? AND answer=? AND superseded=0",
                              (question["id"], rid, APPROVAL, identity, question["answer"]))

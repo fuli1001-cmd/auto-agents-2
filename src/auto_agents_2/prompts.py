@@ -8,7 +8,7 @@ from .prompt_rules import COMMON, REVIEW_RESPONSIBILITY, instructions, is_review
 from .prototype_contract import PROTOTYPE_OUTPUT_RULE
 from .research import request_documents
 from .research_contract import RESEARCH_PUBLICATION_RULE, RESEARCH_SOURCE_RULE, research_publication_rule
-from .visual_design import visual_instructions
+from .visual_design import DESIGN_SCOPE, visual_instructions
 
 INVOCATION_CONTRACT_VERSION = "2026-10-16.2"
 PROMPT_VERSION = "2026-12-16.prototype-interaction-evidence-v1"
@@ -167,7 +167,7 @@ class PromptCompiler:
             if intake_edits.KEY in contracts:
                 task += " " + intake_edits.INSTRUCTIONS
         if product_review:
-            task = intake_contract.REVIEW
+            task = intake_contract.REVIEW + DESIGN_SCOPE
             inspection = context["controller_review_basis"]["intake_contract"].get("inspection")
             if inspection:
                 from .intake_scope import CHECK, RECHECK

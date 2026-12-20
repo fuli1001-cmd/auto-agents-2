@@ -150,6 +150,11 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
                          "statement": "Keep DESIGN.md and the prototype consistent with the accepted visual brief: "
                                       + json.dumps(specification["visual_brief"], ensure_ascii=False)})
     study = (ui_design or {}).get("study", {})
+    if study.get("decision_protocol"):
+        criteria[0]["statement"] += (
+            " Check the chosen design against actual user tasks, representative content and both screen "
+            "sizes. Check user_choices and concrete version feedback. Treat preferences or inconclusive "
+            "comparisons as advisory. A whole layout comparison cannot prove a particular theme or ratio.")
     if study.get("unresolved"):
         criteria[0]["statement"] += (
             " The visual study was inconclusive. Assess its unresolved concerns on the full prototype "

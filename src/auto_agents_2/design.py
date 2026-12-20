@@ -567,7 +567,7 @@ class PreviewContext:
             await self.proxy.close()
 
 
-async def preview_context(browser, origin, errors, width, height):
+async def preview_context(browser, origin, errors, width, height, *, static=False):
     """Apply the same network boundary to every page, popup and socket."""
     expected = urlsplit(origin)
     def local(url):
@@ -579,6 +579,8 @@ async def preview_context(browser, origin, errors, width, height):
     context = None
     try:
         context = await browser.new_context(viewport={"width": width, "height": height}, service_workers="block",
+                                            **({"java_script_enabled": False, "accept_downloads": False,
+                                                "reduced_motion": "reduce"} if static else {}),
                                             proxy={"server": proxy.url, "bypass": "<-loopback>"})
         context.on("close", proxy.stop)
         async def route(request):
