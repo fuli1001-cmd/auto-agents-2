@@ -54,14 +54,23 @@ def feedback(study, selection):
     return f"将{name}改为封存方案 {chr(65 + index)}{value}，其他选择保持不变。"
 
 
+def bind_sample(study, key):
+    path, source = study["sample_sources"][key]
+    study.update(winning_source_path=path, winning_source=source,
+                 winning_views=[row for row in study["comparison_views"] if row["page"] == key + ".html"])
+
+
 def apply(study, selection):
     updated = deepcopy(study)
     _, key, index = alternatives(study)[selection]
     if key == "direction":
         updated["selection"] = updated["decision"]["directions"][index]
         updated["primary"] = updated["selection"]["references"][0]["url"]
-        for field in ("winning_source", "winning_source_path", "winning_views"):
-            updated.pop(field, None)
+        if updated.get("sample_sources"):
+            bind_sample(updated, ("a", "b")[index])
+        else:
+            for field in ("winning_source", "winning_source_path", "winning_views"):
+                updated.pop(field, None)
     elif key in LABELS:
         updated["parameters"]["factors"][key].update(selected=index, status="user")
     else:

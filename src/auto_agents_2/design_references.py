@@ -277,6 +277,38 @@ class DesignAcquisition:
     async def capture(self, url):
         public_url(url)
         final, mime, raw = await self.fetch(url)
+        return await self._render(url, final, mime, raw)
+
+    async def local_image(self, value, workspace):
+        """Import an explicitly supplied screenshot into this project's private artifacts."""
+        from .readview import sensitive
+        if re.match(r"^[A-Za-z]:[\\/]", value):
+            value = "/mnt/" + value[0].lower() + "/" + value[3:].replace("\\", "/")
+        if value.startswith("~") and not value.startswith("~/"):
+            raise ValueError("Use an absolute path or a path relative to your home directory")
+        path = Path(value).expanduser()
+        project = self.engine.store.root.parent
+        if not path.is_absolute():
+            path = project / path
+        extra = self.engine.config.load().sensitive_paths
+        if ({"..", ".git", ".aa2"} & set(path.parts) or sensitive(path, extra)
+                or path.is_relative_to(project) and sensitive(path.relative_to(project), extra)):
+            raise ValueError("Protected screenshot path")
+        mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(
+            path.suffix.lower())
+        if not mime:
+            raise ValueError("Unsupported screenshot format")
+        raw = read_regular(path, 16 * 1024**2)
+        if not ((mime == "image/png" and raw.startswith(b"\x89PNG\r\n\x1a\n"))
+                or (mime == "image/jpeg" and raw.startswith(b"\xff\xd8\xff"))
+                or (mime == "image/webp" and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")):
+            raise ValueError("Screenshot format mismatch")
+        await self.engine._ensure_browser(self.rid, workspace)
+        key = "user-image:" + digest(raw)
+        image = await self._render(key, key, mime, raw)
+        return {**image, "representation": "user-supplied screenshot"}
+
+    async def _render(self, url, final, mime, raw):
         artifacts = self.engine.artifacts
         row = {"source_url": url, "final_url": final, "content_hash": digest(raw)}
         if mime not in {"text/html", "image/png", "image/jpeg", "image/webp"}:
@@ -317,7 +349,7 @@ class DesignAcquisition:
                 (source / filename).write_bytes(raw)
                 (source / "index.html").write_text(
                     "<meta charset=utf-8><style>body{margin:0}img{width:100%;height:100vh;object-fit:contain}</style>"
-                    + f'<img src="{filename}" alt="">'
+                    + f'<img src="{filename}" alt="" onerror="throw Error(\'Invalid reference image\')">'
                 )
                 row["representation"] = "retrieved public image"
             results = await inspect_prototype(source, directory / "images")

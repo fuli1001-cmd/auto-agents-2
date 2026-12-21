@@ -150,7 +150,13 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
                          "statement": "Keep DESIGN.md and the prototype consistent with the accepted visual brief: "
                                       + json.dumps(specification["visual_brief"], ensure_ascii=False)})
     study = (ui_design or {}).get("study", {})
-    if study.get("decision_protocol"):
+    if study.get("design_input"):
+        criteria[0]["statement"] += (
+            " Independently check the user's explicit design_input choices, borrowed aspects, custom answers "
+            "and adjustments against both viewport screenshots and tasks. Later explicit version feedback "
+            "has priority. Report deviations and evidence gaps. Unchosen samples, provisional suggestions "
+            "and unrelated reference features do not create requirements.")
+    elif study.get("decision_protocol"):
         criteria[0]["statement"] += (
             " Check the chosen design against actual user tasks, representative content and both screen "
             "sizes. Check user_choices and concrete version feedback. Treat preferences or inconclusive "

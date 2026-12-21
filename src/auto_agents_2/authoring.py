@@ -48,7 +48,11 @@ def registered_author_schema(stage, purpose, spec):
     if hasattr(spec, "model_dump"):
         spec = spec.model_dump()
     schema = AUTHOR_SCHEMAS.get((stage, purpose))
-    if stage == "prototype" and spec["contracts"].get("design_decisions") == "1":
+    if stage == "prototype" and spec["contracts"].get("reference_design") == "1":
+        from .reference_plan import ReferencePlan
+        from .visual_study import ReferenceNomination
+        schema = {SELECT: ReferenceNomination, CHOOSE: ReferencePlan}[purpose]
+    elif stage == "prototype" and spec["contracts"].get("design_decisions") == "1":
         from .visual_parameters import ParameterDecision
         if purpose == SELECT:
             schema = ScopedNomination

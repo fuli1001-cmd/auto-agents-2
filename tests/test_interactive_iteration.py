@@ -298,16 +298,20 @@ async def test_submitted_text_and_answers_survive_restart(tmp_path, monkeypatch,
 async def test_unfinished_iteration_is_rechecked_under_lock_before_saving_or_switching(tmp_path, monkeypatch, race):
     workflow = engine(tmp_path, CodingAgent())
     if race:
+        from auto_agents_2.ordinary_managed_launch import controller_lock
+
         @contextmanager
         def locked(*args, **kwargs):
             workflow.store.admit("competing.md", {})
-            yield
-        monkeypatch.setattr("auto_agents_2.engine.file_lock", locked)
+            with controller_lock(*args, **kwargs):
+                yield
+        monkeypatch.setattr("auto_agents_2.ordinary_managed_launch.controller_lock", locked)
     else:
         workflow.store.admit("competing.md", {})
     with pytest.raises(IncompleteIteration):
-        await workflow.start(provider="not-configured", requirements_text="新需求")
+        await workflow.start(provider="not-configured", requirements_text="新需求", design_choice="reference")
     assert workflow.store.current()["data"]["source"] == "competing.md"
+    assert workflow.store.get(workflow.store.current()["id"], "ui_design/mode") is None
     assert not (workflow.store.root / "requirements").exists()
     assert workflow.config.load().active_provider == "codex"
     assert not workflow.agent.calls

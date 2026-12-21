@@ -284,6 +284,7 @@ class UIDesign:
                 # limitations in the author context without resending every trial image.
                 direction.pop("direction_candidates", None)
                 direction.pop("comparison_views", None)
+                direction.pop("sample_sources", None)
                 if "parameters" in direction:
                     params = direction["parameters"]
                     params.pop("views", None)

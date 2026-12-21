@@ -9,7 +9,14 @@ import httpx
 from pydantic import Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
-from . import interaction_catalog, parameter_capture, study_samples
+from . import (
+    design_choices,
+    design_dialogue,
+    interaction_catalog,
+    parameter_capture,
+    reference_plan,
+    study_samples,
+)
 from . import interaction_design as interaction
 from . import visual_parameters as parameters
 from .candidate_workspace import (
@@ -88,7 +95,14 @@ class ScopedNomination(Nomination):
         return self
 
 
+class ReferenceNomination(ScopedNomination):
+    public_examples: list[str] = Field(max_length=5)
+    reference_notes: list[reference_plan.PageNote] = Field(max_length=5)
+
+
 def nomination_from(data):
+    if "reference_notes" in data:
+        return ReferenceNomination.model_validate(data)
     return (ScopedNomination if "visual_scope" in data else Nomination).model_validate(data)
 
 
@@ -169,6 +183,8 @@ async def _author(engine, rid, base, operation, purpose, paths, request):
         if not interrupted:
             request = frozen
     contracts = {"visual_study": digest(request), "authority": digest(authority)}
+    if purpose in (SELECT, CHOOSE) and request.get("design_mode") == "reference":
+        contracts["reference_design"] = "1"
     if (purpose == SELECT and request.get("decision_scope") or purpose == CHOOSE and request.get("parameter_brief")):
         contracts["design_decisions"] = "1"
     if (purpose == PAIR and "interaction_options" in request
@@ -228,6 +244,18 @@ async def _judgment(engine, rid, base, operation, purpose, filename, request, va
 
 async def prepare_study(engine, rid, work, base, specification, request, cfg, *, compare=False,
                         inherited=None, analysis_gaps=()):
+    refresh = {}
+    while True:
+        result = await _prepare_study(engine, rid, work, base, specification, request, cfg, compare=compare,
+                                      inherited=inherited, analysis_gaps=analysis_gaps, refresh=refresh)
+        if "refresh" not in result:
+            design_dialogue.verify(engine.store, rid, result)
+            return result
+        refresh = result["refresh"]
+
+
+async def _prepare_study(engine, rid, work, base, specification, request, cfg, *, compare,
+                         inherited, analysis_gaps, refresh):
     baseline = request.get("design_baseline", "")
     choices = request.get("design_candidates", [])
     no_catalog = request.get("design_catalog_unavailable", False)
@@ -238,10 +266,15 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
     )
     if inherited:
         key += "/" + digest([inherited, analysis_gaps])
+        design_dialogue.verify(engine.store, rid, inherited)
+    elif refresh:
+        key += "/" + digest(refresh)
     store = engine.store
     saved = store.get(rid, key, {})
     if saved.get("result"):
         return engine.artifacts.json(saved["result"])
+    if "refresh" in saved:
+        return {"refresh": saved["refresh"]}
     common = {
         "specification": specification,
         "design_baseline": baseline,
@@ -271,6 +304,8 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
         common["prior_interactions"] = inherited.get("interactions", {})
         if inherited.get("user_choices"):
             common["prior_user_choices"] = inherited["user_choices"]
+        if inherited.get("design_input"):
+            common["prior_design_input"] = inherited["design_input"]
         common["interaction_feedback"] = list(analysis_gaps)
         if inherited["materials"].get("original_requested"):
             no_catalog = True
@@ -280,6 +315,13 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
     if cfg.design_reference_use_proxy and not cfg.download_proxy_url:
         store.event(rid, "design.network", {"label": "代理地址为空，本次直连"})
     if "catalog" not in saved:
+        mode = store.get(rid, "ui_design/mode") or getattr(cfg, "design_choice", "auto")
+        if inherited:
+            mode = inherited.get("design_input", {}).get("mode", "auto")
+        if refresh:
+            mode = "reference"
+        if mode != "auto":
+            saved["design_mode"] = mode
         markdown = ""
         if choices and not any(r.get("pinned_document") for r in choices):
             readme = choices[0]["url"].split("/design-md/")[0] + "/README.md"
@@ -290,11 +332,19 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                 raise
             except (ValueError, AA2Error, httpx.HTTPError, TimeoutError) as exc:
                 saved["catalog_description_gap"] = type(exc).__name__
-        saved["catalog"] = catalog_descriptions(markdown, choices)
+        saved["catalog"] = [row for row in catalog_descriptions(markdown, choices)
+                            if row["url"] not in refresh.get("exclude", [])]
         # Keep previously started studies on their original nomination and acquisition contract.
         if not no_catalog:
             saved["interaction_catalog"] = interaction_catalog.snapshot()
         store.checkpoint(rid, key, saved)
+    direct = saved.get("design_mode") == "reference"
+    show_samples = saved.get("design_mode") == "sample" and not inherited
+    if direct or show_samples:
+        common["design_mode"] = saved["design_mode"]
+    if refresh:
+        common["excluded_references"] = refresh["exclude"]
+    dialogue = design_dialogue.Dialogue(engine, rid, key, refresh.get("receipts", []))
     catalog = saved.get("interaction_catalog")
     catalog_index = interaction_catalog.index(catalog) if catalog else None
     with observe_activity(store, rid, "识别关键交互与设计参考"):
@@ -307,6 +357,14 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                 if unknown:
                     errors.append(f"Visual shortlist contains an unknown catalog document at {unknown}. "
                                   "Copy reference_catalog.url exactly, including /DESIGN.md")
+                if direct:
+                    urls = [*value.catalog_urls, *value.public_examples]
+                    if len(value.reference_notes) != len(urls) or len(urls) > 5:
+                        errors.append("Supply one reference_notes row per URL, at most five total")
+                    if set(urls).intersection(refresh.get("exclude", [])):
+                        errors.append("Omit previous optional references. Supply fewer if necessary")
+                    if value.explore or value.compare_parameters or not value.visual_scope.strip():
+                        errors.append("Describe visual_scope. Keep explore=false and compare_parameters=false")
                 try:
                     interaction.validate_tasks(value, origins)
                 except InvalidStructuredResponse as exc:
@@ -340,7 +398,8 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                     "interaction_origins": list(origins),
                     "interaction_origin_texts": origins,
                     **({"interaction_catalog": catalog_index} if catalog_index else {}),
-                    "instruction": "Inspect project styles/assets, audience, main task, page type and desired density. Nominate "
+                    "instruction": (reference_plan.NOMINATE if direct else
+                    "Inspect project styles/assets, audience, main task, page type and desired density. Nominate "
                     "three to five distinct catalog entries where suitable and available. Treat profile keywords "
                     "as search hints only. Identify a representative page and explain the shortlist. No final "
                     "ranking until the full documents have been acquired. Preserve an established style for local "
@@ -348,8 +407,11 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                     "prototype_version.feedback. Include every explicitly required site in required with an exact "
                     "user quote. Use a public example for an explicitly required site outside the catalog or a "
                     "specific layout gap only. Return metadata only. No edits. Name a single directly visible "
-                    "state for key_page. Put behavioral alternatives only in interaction_tasks."
-                    + interaction.NOMINATE + interaction.CAPABILITIES + parameters.NOMINATE
+                    "state for key_page. Put behavioral alternatives only in interaction_tasks.")
+                    + interaction.NOMINATE + interaction.CAPABILITIES
+                    + ("" if direct else parameters.NOMINATE)
+                    + (" Plan two visually distinct lightweight layouts for human selection. Set explore=true."
+                       if show_samples else "")
                     + (interaction_catalog.NOMINATE if catalog else "")
                     + (" Keep retained_design. Return explore=false, empty visual lists and search_terms. "
                        "Reassess all relevant interactions including prior decisions in light of feedback."
@@ -409,7 +471,21 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
             result["nomination"] = {k: v for k, v in result["nomination"].items()
                                     if k not in {"interaction_tasks", "interaction_guides"}}
     table = source_table(engine, materials) if not materials.get("original_requested") else {}
-    visual = bool(table and not inherited)
+    if direct and inherited:
+        by_url = {row["url"]: row for row in table.values()}
+        table = {ref["id"]: by_url[ref["url"]] for ref in result.get("selection", {}).get("references", [])}
+    if direct and not inherited:
+        selection = await dialogue.choose_reference(acquisition, work, table, materials, nomination, required)
+        if selection is None:
+            excluded = [*refresh.get("exclude", []), *nomination.catalog_urls, *nomination.public_examples]
+            saved["refresh"] = {"exclude": sorted(set(excluded) - set(required)), "receipts": dialogue.receipts}
+            store.checkpoint(rid, key, saved)
+            return {"refresh": saved["refresh"]}
+        table, materials, result["design_input"] = selection
+        result["materials"] = materials
+        # Do not steer the author toward rejected options or expose a supplied local path.
+        result["nomination"] = {"key_page": nomination.key_page}
+    visual = bool(table and not inherited and not direct)
     tasks = nomination.interaction_tasks
     documents = {}
     if tasks:
@@ -439,8 +515,18 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
     if isinstance(nomination, ScopedNomination) and not inherited:
         result["visual_scope"] = nomination.visual_scope
         result["fixed_parameters"] = [fixed.model_dump() for fixed in nomination.fixed_parameters]
-    if visual or tasks or assess:
+    if visual or tasks or assess or (direct and not inherited):
+        if direct:
+            targets = {} if inherited or result["design_input"]["delegated"] else reference_plan.open_preferences(
+                tasks, {f.kind for f in nomination.fixed_parameters})
+
         def validate(value):
+            if direct:
+                bound = reference_plan.bind(engine.artifacts, table, value, targets)
+                bound["interactions"] = interaction.bind_choices(
+                    engine.artifacts, tasks, [c.choice() for c in value.direct_interactions], documents,
+                    result.get("interaction_lookup"), direct=True)
+                return bound
             errors, bound = [], {}
             try:
                 if visual:
@@ -477,6 +563,11 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                     for i, task in enumerate(tasks, 1)},
                 "instruction": (SELECT_INSTRUCTION if visual else
                     "Keep project styling. Return empty comparisons and directions. No edits.") + interaction.DECIDE}
+            if direct:
+                query.pop("interaction_options_rule")
+                query.update(references=table, reference_choice=result["design_input"], open_preferences=targets,
+                             visual_scope=result.get("visual_scope"), fixed_parameters=result.get("fixed_parameters"),
+                             instruction=reference_plan.DIRECT + " " + interaction.EVIDENCE)
             if assess:
                 query.update(parameter_brief=nomination.visual_scope, parameter_origins=list(origins),
                              fixed_parameters=result["fixed_parameters"])
@@ -485,11 +576,23 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
                 query["interaction_lookup"] = result["interaction_lookup"]
                 query["interaction_gaps"] = result["interaction_gaps"]
                 query["instruction"] += interaction_catalog.DECIDE
-            with observe_activity(store, rid, "比较视觉与交互方案"):
+            with observe_activity(store, rid, "按所选参考拟定设计" if direct else "比较视觉与交互方案"):
                 saved["decision"], _ = await _judgment(
                     engine, rid, base, key + "/direction", CHOOSE, "direction.md",
                     previous["request"] if previous else query, validate)
                 store.checkpoint(rid, key, saved)
+        if direct and not inherited:
+            result["design_input"].update(preferences=await dialogue.preferences(saved["decision"]["preferences"]),
+                                          receipts=dialogue.receipts)
+            chosen = saved["decision"]["reference_plan"]
+            if table:
+                result["selection"] = chosen
+                result["primary"] = chosen["references"][0]["url"]
+                result["decision"] = {"directions": [], "comparisons": []}
+            else:
+                result["original_plan"] = chosen["plan"]
+            result["reason"] = chosen["plan"]["reason"]
+            result["instruction"] += reference_plan.APPLY
         if visual:
             result["decision"] = {k: saved["decision"][k] for k in ("comparisons", "directions")}
             directions = result["decision"]["directions"]
@@ -501,11 +604,15 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
     if "interaction_tasks" in saved["nomination"]:
         result["interaction_scope"] = nomination.reason
     paired = len(directions) == 2
-    whole = paired or (not inherited and compare and nomination.explore and not baseline_required(common))
+    whole = show_samples or paired or (not direct and not inherited and compare and nomination.explore
+                                       and not baseline_required(common))
     plan = saved.get("decision", {}).get("parameter_plan") if assess else None
     if assess and not plan:
         result["parameter_gap"] = saved["decision"].get("parameter_gap", "没有可用的专项对照")
-    if whole or plan:
+    if show_samples:
+        await choose_composition(engine, rid, work, base, key, common, nomination, materials,
+                                 saved.get("project_assets", {}), directions, plan, dialogue, result)
+    elif whole or plan:
         result.update(await compositions(engine, rid, work, base, key, common, nomination,
                                          materials, saved.get("project_assets", {}), directions,
                                          plan=plan, only=not whole))
@@ -513,15 +620,16 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
             result["instruction"] += parameters.APPLY
     if directions:
         winner = None if result.get("unresolved") else result.get("composition_choice", {}).get("winner")
+        winner = result.get("design_input", {}).get("sample") or winner
         result["selection"] = directions[1 if paired and winner == "b" else 0]
         result["primary"] = result["selection"]["references"][0]["url"]
         result["instruction"] += (
             " Follow selection.plan. The primary determines visual language. Adapt supporting references only "
             "for their assigned purposes. Other candidates were compared only. Explain adopted details and "
             "deliberate departures. Cite all selected documents with their individual adaptations.")
-    elif materials.get("original_requested"):
+    elif not direct and materials.get("original_requested"):
         result["reason"] = "外部参考未能获取，用户选择依据项目需求原创设计。"
-    elif not inherited:
+    elif not direct and not inherited:
         result["reason"] = nomination.reason
     if result.get("unresolved"):
         result["instruction"] += (
@@ -548,6 +656,34 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
     saved["result"] = engine.artifacts.put(result, "design-study")
     store.checkpoint(rid, key, saved)
     return result
+
+
+async def choose_composition(engine, rid, work, base, key, common, nomination, materials,
+                             assets, directions, plan, dialogue, result):
+    changes = []
+    draw_key = key
+    while True:
+        sample = await compositions(engine, rid, work, base, draw_key, common, nomination, materials,
+                                    assets, directions, plan=plan)
+        value = await dialogue.choose_sample({**result, **sample})
+        if value != "adjust":
+            break
+        changes.append(await dialogue.ask("请说明希望保留、组合或调整的地方，或输入新的方向"))
+        common = {**common, "sample_feedback": changes, "prior_views": sample["comparison_views"]}
+        draw_key = key + "/" + digest(dialogue.receipts)
+    if value != "auto":
+        design_choices.bind_sample(sample, value)
+        if len(directions) == 2:
+            result["user_choices"] = {"direction": int(value == "b")}
+    result.update(sample, design_input={"mode": "sample", "delegated": value == "auto",
+                                        "sample": None if value == "auto" else value,
+                                        "changes": changes, "receipts": dialogue.receipts})
+    result["instruction"] += (
+        " Use winning_views and the user's adjustments. Later explicit feedback and user_choices take "
+        "priority over the initial design_input.sample and tentative plans. The independent composition_choice "
+        "records the original recommendation only. Retain any unresolved observations.")
+    if plan:
+        result["instruction"] += parameters.APPLY
 
 
 def materialize_pages(artifacts, preview, paths, entries, assets):
@@ -611,6 +747,14 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
         request["instruction"] += study_samples.LIGHTWEIGHT
         if not trial and not only:
             request["instruction"] += study_samples.STATIC
+            if common.get("design_mode") == "sample" and not paired:
+                request["instruction"] += (
+                    " Prepare two visibly different layouts for human selection. Use the primary URL in "
+                    "page_direction.references, or project when no reference is supplied.")
+            if common.get("sample_feedback"):
+                request["instruction"] += (
+                    " Revise the two samples according to sample_feedback in order, using prior_views. "
+                    "Preserve product constraints. Make the requested adjustments visible on both devices.")
         if include_sheet:
             request["parameter_plan"] = plan
             request["instruction"] += parameters.DRAW
@@ -686,6 +830,9 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
         variations = [v for v in record["views"] if v["page"] == "parameters.html"]
         if pages and not study_samples.complete(views, actions):
             raise StateConflict("Sample comparison lost an exact page, viewport, action trace or screenshot")
+        if common.get("design_mode") == "sample" and not trial and pages:
+            extra["sample_sources"] = {Path(path).stem: [path, seal.entries[path]["object"]] for path in pages}
+            extra["project_assets"] = project_assets
         if only and not variations:
             return {"parameters": parameters.conclusions(plan, [], [], "缺少可比较的参数样稿")}
         compare = op + "/compare"
@@ -703,6 +850,9 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
                 if include_sheet:
                     query["parameter_plan"] = plan
                     query["instruction"] = ("" if only else study_samples.VISUAL_REVIEW) + parameters.REVIEW
+                if common.get("sample_feedback"):
+                    query["sample_feedback"] = common["sample_feedback"]
+                    query["instruction"] += " Check how each layout incorporates the user's requested adjustments."
                 if trial:
                     query.update(interaction_options=request["interaction_options"], scenario=trial["scenario"],
                         constraint=trial["constraint"], page_direction=style,
@@ -774,6 +924,8 @@ async def compositions(engine, rid, work, base, key, common, nomination, materia
     engine.store.event(rid, "study.inconclusive", {"study": key, "attempts": len(unresolved)})
     if plan and "parameters" not in extra:
         extra["parameters"] = parameters.conclusions(plan, [], [], "整体样稿未完成可核验的比较")
+    if "views" not in record:
+        extra.pop("sample_sources", None)
     return {
         **extra,
         "unresolved": unresolved,

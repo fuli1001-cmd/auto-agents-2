@@ -221,7 +221,10 @@ class WorkflowEngine:
         browser_environment(self.store.root / "cache/browsers")
 
     async def start(self, source: str | None = None, provider: str | None = None, run_id: str | None = None, *,
-                    allow_resume: bool = True, requirements_text: str | None = None, stop_after: str | None = None):
+                    allow_resume: bool = True, requirements_text: str | None = None, stop_after: str | None = None,
+                    design_choice: str | None = None):
+        if design_choice not in (None, "auto", "reference", "sample"):
+            raise AA2Error("设计模式可选 auto、reference 或 sample。")
         from . import coverage_rereview, research_rereview
         from .design_rejection import hold_unconsented_rejection, start_corrected_design
 
@@ -307,6 +310,8 @@ class WorkflowEngine:
                 if run["status"] in {"SUCCEEDED", "CANCELLED"}:
                     return run
             rid = run["id"]
+            if design_choice is not None:
+                self.store.checkpoint(rid, "ui_design/mode", design_choice)
             def stage_boundary_pending():
                 if not stop_after:
                     return False

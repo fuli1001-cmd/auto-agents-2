@@ -25,6 +25,8 @@ from .visual_design import UIDesign
 
 
 def label(url):
+    if url.startswith("user-image:"):
+        return "用户截图 " + url.split(":", 1)[1][:8]
     if url.startswith(RAW) and url.endswith("/DESIGN.md"):
         return url.split("/")[-2]
     try:
@@ -197,12 +199,16 @@ async def acquire(engine, rid, acquisition, nomination, choices, baseline, works
 
     async def capture_examples(examples):
         for url in dict.fromkeys(examples):
+            if (hasattr(nomination, "reference_notes") and url not in required
+                    and len(sources) + sum(i["purpose"] == "public page" for i in images) >= 5):
+                break
             if any(i["source_url"] == url for i in images):
                 continue
             if url in retained:
                 gaps.append(retained[url])
                 continue
-            if url not in required and any(i["purpose"] == "public page" for i in images):
+            if (url not in required and not hasattr(nomination, "reference_notes")
+                    and any(i["purpose"] == "public page" for i in images)):
                 continue
             try:
                 await engine._ensure_browser(rid, workspace)
@@ -242,7 +248,7 @@ async def available_materials(engine, rid, key, saved, nomination, required, bas
         missing = set(required).difference(attempt["source_ids"])
         no_documents = nomination.catalog_urls and not attempt["sources"]
         no_examples = nomination.public_examples and attempt["source_ids"] == ["project"] and not baseline
-        if missing or (not required and (no_documents or no_examples)):
+        if missing or (not required and not hasattr(nomination, "reference_notes") and (no_documents or no_examples)):
             blocked = missing or set(nomination.catalog_urls or nomination.public_examples)
             issues = [g for g in attempt["gaps"] if g["source"] in blocked]
             details = "、".join(gap_message(g) for g in issues)

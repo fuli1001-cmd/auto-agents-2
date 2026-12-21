@@ -96,6 +96,12 @@ class CandidatePrototype:
         return ref
 
     def require_inputs(self, rid, integration, pending):
+        if pending.get("visual_study"):
+            from . import design_dialogue
+            study = pending["visual_study"]
+            if study["hash"] != pending["spec"]["contracts"].get("visual_study"):
+                raise StateConflict("Prototype design study binding changed")
+            design_dialogue.verify(self.store, rid, self.engine.artifacts.json(study))
         variant = pending.get("variant")
         variant_hash = pending["spec"]["contracts"].get("prototype_version")
         if variant_hash or variant:

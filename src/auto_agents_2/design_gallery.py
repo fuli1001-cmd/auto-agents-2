@@ -34,10 +34,36 @@ def pictures(gallery, views):
     return "".join([*output, "</div>"])
 
 
+def design_input(study):
+    user = study.get("design_input")
+    if not user:
+        return ""
+    lines = ["<h3>制作原型前的选型</h3>"]
+    if user.get("delegated"):
+        lines.append("<p>已交给 AA2 决定。</p>")
+    if user.get("sample"):
+        lines.append("<p>用户选择样稿 " + escape(user["sample"].upper()) + "</p>")
+    for ref, aspect in user.get("use", {}).items():
+        lines.append("<p>" + escape(ref + " · " + aspect) + "</p>")
+    for note in [user.get("idea"), *user.get("changes", [])]:
+        if note:
+            lines.append("<p>" + escape(note) + "</p>")
+    for row in user.get("preferences", []):
+        lines.append("<p>" + escape(row["question"] + "　" + row["answer"]) + "</p>")
+    return "".join(lines)
+
+
 def decisions(gallery, study):
     if not study.get("decision_protocol"):
-        return ""
-    lines = ['<div class="decisions"><h3>关键设计决策</h3>']
+        return design_input(study)
+    lines = [design_input(study), '<div class="decisions"><h3>关键设计决策</h3>']
+    if study.get("sample_sources") and "direction_candidates" not in study:
+        lines.append("<details><summary>关键页样稿</summary>")
+        if choice := study.get("composition_choice"):
+            lines.append("<p>原始评审 · " + escape(choice["observations"] + " " + choice["tradeoff"]) + "</p>")
+        lines.append(pictures(gallery, [(f'{v["page"][0].upper()} · {v["viewport"]}px', v)
+                                       for v in study.get("comparison_views", [])]))
+        lines.append("</details>")
     if scope := study.get("visual_scope"):
         lines.append("<p>" + escape(scope) + "</p>")
     for fixed in study.get("fixed_parameters", []):
@@ -60,7 +86,7 @@ def decisions(gallery, study):
         elif owner.get("unresolved") or factor and factor["status"] == "provisional":
             status = "暂选"
         elif len(labels) == 1:
-            status = "需求指定"
+            status = "直接适配" if item and not item.get("prescribed_quote") else "需求指定"
         value = " · " + escape(factor["options"][selected]["label"]) if factor else ""
         lines.append(f'<details><summary>{escape(title)}<b>{status} {chr(65 + selected)}{value}</b></summary>')
         if factor:

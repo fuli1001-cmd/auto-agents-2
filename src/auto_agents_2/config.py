@@ -22,6 +22,7 @@ from .models import Command, Record
 from .util import digest, file_lock, redact, write_json
 
 DEFAULT_BROWSER_INSTALL_TIMEOUT_SECONDS = 900
+DesignChoice = Literal["auto", "reference", "sample"]
 
 DEFAULT_EFFORTS = {
     "clarify": "deep", "coverage_review": "balanced", "provider_research": "deep",
@@ -159,6 +160,7 @@ class Config(Record):
     attachment_capture: AttachmentCapture = AttachmentCapture()
     environment: EnvironmentConfig = EnvironmentConfig()
     download_proxy_url: str = ""
+    design_choice: DesignChoice = "auto"
     design_reference_use_proxy: bool = Field(default=False, strict=True)
     conda_download_use_proxy: bool = Field(default=False, strict=True)
     chromium_download_use_proxy: bool = Field(default=False, strict=True)
@@ -203,6 +205,8 @@ class Config(Record):
     @model_serializer(mode="wrap")
     def omit_inactive_settings(self, handler):
         value = handler(self)
+        if self.design_choice == "auto":
+            value.pop("design_choice", None)
         if self.research_resolver is None:
             value.pop("research_resolver", None)
         if not self.research_document_authorizations:
@@ -222,7 +226,7 @@ class Config(Record):
     def project_file(self, *, new_project: bool = False) -> dict:
         """Expose editable proxy settings on disk while preserving compact runtime records."""
         body = self.model_dump(mode="json")
-        body.update(design_reference_use_proxy=self.design_reference_use_proxy,
+        body.update(design_choice=self.design_choice, design_reference_use_proxy=self.design_reference_use_proxy,
                     conda_download_use_proxy=self.conda_download_use_proxy,
                     chromium_download_use_proxy=self.chromium_download_use_proxy,
                     download_proxy_url=self.download_proxy_url or ("http://proxy.example.test:8080" if new_project else ""))

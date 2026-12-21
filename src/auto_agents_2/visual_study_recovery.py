@@ -138,13 +138,18 @@ def _evidence(engine, rid, pending, guards):
                      guide_keys=list(request.get("interaction_catalog", {}).get("entries", {})))
     else:
         tasks = [interaction_design.task_from(t) for t in request["interaction_tasks"]]
-        schema = ParameterDecision if request.get("parameter_brief") else Decision
-        choices = schema.model_validate(proposal).interaction_decisions
+        direct = request.get("design_mode") == "reference"
+        if direct:
+            from .reference_plan import ReferencePlan
+            choices = [c.choice() for c in ReferencePlan.model_validate(proposal).direct_interactions]
+        else:
+            schema = ParameterDecision if request.get("parameter_brief") else Decision
+            choices = schema.model_validate(proposal).interaction_decisions
         if (pending["reason"] in _LEGACY and len(tasks) == len(choices) and sum(c.trial for c in choices) <= 1):
             raise StateConflict("Archived interaction decision rejection could not be reproduced")
         documents = request["interaction_sources"]
         issues = interaction_design.choice_issues(engine.artifacts, tasks, choices, documents,
-                                                  request.get("interaction_lookup"))
+                                                  request.get("interaction_lookup"), direct=direct)
         value.update(interaction_tasks=request["interaction_tasks"], interaction_sources=documents,
                      interaction_gaps=request.get("interaction_gaps", []), choice_issues=issues,
                      reference_ids=list(request["references"]))

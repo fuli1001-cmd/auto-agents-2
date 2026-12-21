@@ -14,7 +14,7 @@ from prompt_toolkit import PromptSession
 from rich.console import Console
 from rich.text import Text
 
-from .config import Config, ConfigStore, default_config
+from .config import Config, ConfigStore, DesignChoice, default_config
 from .display import ProgressDisplay, paused_reason, runtime_instructions
 from .engine import WorkflowEngine
 from .errors import (
@@ -39,6 +39,8 @@ provider_app = typer.Typer(help="配置中的 provider 实例")
 app.add_typer(provider_app, name="provider")
 console = Console()
 Project = Annotated[Path, typer.Option("--project", "-p", help="目标项目目录")]
+DesignOption = Annotated[DesignChoice | None, typer.Option("--design-choice",
+    help="本轮新设计的选型方式，auto 自动、reference 选参考、sample 选样稿")]
 
 
 def configuration(project: Path):
@@ -172,7 +174,8 @@ class ProgressDisplayError(AA2Error):
     """An unexpected renderer exit stops the workflow."""
 
 
-async def execute(project, requirements=None, provider=None, run_id=None, *, requirements_text=None, stop_after=None):
+async def execute(project, requirements=None, provider=None, run_id=None, *, requirements_text=None, stop_after=None,
+                  design_choice=None):
     if requirements_text is not None and (requirements is not None or run_id is not None):
         raise AA2Error("需求文本不能与需求文件或恢复迭代 ID 同时提供")
     config = configuration(project)
@@ -226,8 +229,12 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
             text_input = {"requirements_text": requirements_text} if requirements_text is not None else {}
             if stop_after is not None:
                 text_input["stop_after"] = stop_after
+            if design_choice is not None:
+                text_input["design_choice"] = design_choice
             result = await supervised_start(requirements, provider, run_id, **text_input)
         except BusyProject:
+            if design_choice is not None:
+                raise BusyProject("当前控制进程正在运行，请在下次启动时指定设计模式。")
             if stop_after is not None:
                 raise BusyProject("A stage stop cannot be attached to another running controller")
             if new_iteration:
@@ -286,14 +293,15 @@ async def execute(project, requirements=None, provider=None, run_id=None, *, req
     return result
 
 
-async def run_session(project, requirements=None, provider=None):
+async def run_session(project, requirements=None, provider=None, *, design_choice=None):
     """Offer one new iteration only when this interactive command began on a completed run."""
+    options = {"design_choice": design_choice} if design_choice is not None else {}
     if requirements is not None or not (sys.stdin.isatty() and sys.stdout.isatty()):
-        return await execute(project, requirements, provider)
+        return await execute(project, requirements, provider, **options)
     configuration(project)
     store = Store(project)
     initial = store.current()
-    result = await execute(project, provider=provider, run_id=initial["id"] if initial else None)
+    result = await execute(project, provider=provider, run_id=initial["id"] if initial else None, **options)
     current = store.current()
     if (not initial or initial["status"] != "SUCCEEDED" or not result or result["status"] != "SUCCEEDED"
             or result["id"] != initial["id"] or not current or current["id"] != initial["id"]):
@@ -319,7 +327,7 @@ async def run_session(project, requirements=None, provider=None):
     except (KeyboardInterrupt, asyncio.CancelledError, EOFError):
         console.print("已退出，未创建新迭代。")
         return result
-    return await execute(project, provider=provider, requirements_text=text)
+    return await execute(project, provider=provider, requirements_text=text, **options)
 
 
 
@@ -346,19 +354,22 @@ def workflow_command(project, pause_message):
 
 @app.command()
 def run(project: Project = Path("."), requirements: Annotated[str | None, typer.Option("--requirements")] = None,
-        provider: Annotated[str | None, typer.Option("--provider")] = None):
+        provider: Annotated[str | None, typer.Option("--provider")] = None, design_choice: DesignOption = None):
     """带 --requirements 开启新迭代；省略时续跑，已完成项目可交互输入新需求。"""
     with workflow_command(project, "已暂停，进度已保存｜本次运行被中断。再次运行同一项目即可继续。"):
-        asyncio.run(run_session(project.resolve(), requirements, provider))
+        options = {"design_choice": design_choice} if design_choice is not None else {}
+        asyncio.run(run_session(project.resolve(), requirements, provider, **options))
 
 
 @app.command()
 def resume(project: Project = Path("."), run_id: Annotated[str | None, typer.Option("--run")] = None,
            provider: Annotated[str | None, typer.Option("--provider")] = None,
+           design_choice: DesignOption = None,
            stop_after: Annotated[str | None, typer.Option("--stop-after", help="本次运行在 provider_research 或 prototype 发布后暂停；不保存为配置")] = None):
     """显式恢复入口，RUN_ID 可省略。"""
     with workflow_command(project, "已暂停，进度已保存｜本次运行被中断。"):
-        asyncio.run(execute(project.resolve(), provider=provider, run_id=run_id, stop_after=stop_after))
+        options = {"design_choice": design_choice} if design_choice is not None else {}
+        asyncio.run(execute(project.resolve(), provider=provider, run_id=run_id, stop_after=stop_after, **options))
 
 
 @app.command("admit-prototype")
