@@ -45,7 +45,8 @@ def gap_message(gap):
     if "Timeout" in status:
         reason = "获取超时"
     else:
-        reason = {"PreviewMissing": "缺少预览入口", "ResearchDestinationRejected": "目标地址未通过校验",
+        reason = {"PreviewMissing": "缺少预览入口", "NoInterfacePreview": "缺少可辨认的相关界面",
+                  "ResearchDestinationRejected": "目标地址未通过校验",
                   "ResearchResolverUnavailable": "域名解析失败", "DocumentAcquisitionUnavailable": "下载失败",
                   "HTTPStatusError": "页面不可用", "ConnectError": "无法连接"}.get(status, status)
     return f"{name}（{reason}）"

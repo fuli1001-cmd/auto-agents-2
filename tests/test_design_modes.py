@@ -14,7 +14,7 @@ from test_ordinary_provider_ticket import source as source
 from typer.testing import CliRunner
 from visual_design_fixtures import acquired_source, visual_brief
 
-from auto_agents_2 import cli, design_choices, design_dialogue, reference_plan
+from auto_agents_2 import cli, design_choices, design_dialogue, reference_plan, reference_previews
 from auto_agents_2.candidate_prototype import CandidatePrototype
 from auto_agents_2.config import ConfigStore
 from auto_agents_2.design_direction import CHOOSE, PAIR, Decision, PairedPages
@@ -51,7 +51,7 @@ def adapt(keys, questions=(), **extra):
         "direct_interactions": [], "questions": list(questions), **extra})
 
 
-@pytest.mark.parametrize("purpose", [SELECT, CHOOSE])
+@pytest.mark.parametrize("purpose", [SELECT, CHOOSE, "screens"])
 async def test_reference_operations_use_registered_schema(product, monkeypatch, purpose):
     from test_ordinary_dispatch import fixture_runtime
 
@@ -60,14 +60,22 @@ async def test_reference_operations_use_registered_schema(product, monkeypatch, 
 
     engine, project, alias, kind, _ = product
     result = recommend() if purpose == SELECT else adapt(["r1"])
+    request = {"instruction": "One plan", "design_mode": "reference"}
+    if purpose == "screens":
+        purpose = SELECT
+        ref = engine.artifacts.put(PNG, "design-reference-image")
+        path = engine.artifacts.root / ref["hash"][:2] / ref["hash"]
+        request = {"instruction": reference_previews.INSPECT, "reference_views": {
+            "r1-page": {"source": "r1", "image": {"image_artifact": ref, "screenshot": str(path)}}}}
+        result = reference_previews.ScreenReview(screens=[], replacement_urls=[])
     fixture_runtime(engine, alias, kind, monkeypatch, response=json.dumps(result.model_dump()), case="visual-study")
     with controller_lock(engine.store.root):
         outcome = await _author(engine, project.run, project.base, "ui_design/study/fixture/" + purpose,
-            purpose, ["design/prototypes/aa2-study/fixture.html"], {"instruction": "One plan", "design_mode": "reference"})
+            purpose, ["design/prototypes/aa2-study/fixture.html"], request)
     assert outcome.metadata == result
 
 
-def fixture(tmp_path, monkeypatch, mode, answers, propose):
+def fixture(tmp_path, monkeypatch, mode, answers, propose, *, review=None):
     engine, rid, work, spec, author, seen = setup(tmp_path, monkeypatch)
     spec.visual_brief = visual_brief()
     engine.store.checkpoints(rid, {"clarify": spec.model_dump(), "ui_design/mode": mode,
@@ -83,6 +91,11 @@ def fixture(tmp_path, monkeypatch, mode, answers, propose):
     async def pinned(self, row):
         return acquired_source(engine.artifacts, url=row["url"])
 
+    async def preview(self, row, workspace):
+        image = engine.artifacts.put(PNG + row["url"].encode(), "design-reference-image")
+        return {"purpose": "style preview", "catalog_url": row["url"], "source_url": row["entry"],
+                "image_artifact": image, "screenshot": str(engine.artifacts.root / image["hash"][:2] / image["hash"])}
+
     async def render(source, output, actions):
         return [{"page": next(source.rglob(name)).relative_to(source).as_posix(), "viewport": width,
                  "status": 200, "errors": [],
@@ -96,6 +109,13 @@ def fixture(tmp_path, monkeypatch, mode, answers, propose):
             writer = engine.authoring.candidates.record(access.candidate)["writer"]["attempt"]
             engine.store.checkpoint(rid, "candidate-cleanup/" + writer, {"version": 1, "status": "cleaned",
                                     "attempt": writer, "supervisor": "fixture", "lease": access.lease})
+            if schema is reference_previews.ScreenReview:
+                calls[-1] = "screens"
+                if review:
+                    return review(context)
+                return reference_previews.ScreenReview(screens=[
+                    {"view": key, "role": "main", "page": "编辑区", "features": "Compact <script>bad()</script>",
+                     "fit": "Browse", "limits": "Adapt"} for key in context["reference_views"]], replacement_urls=[])
             if purpose in (PAIR, DRAW):
                 if calls.count(PAIR) > 1:
                     assert context["sample_feedback"] and len(context["prior_views"]) == 4
@@ -146,9 +166,13 @@ def fixture(tmp_path, monkeypatch, mode, answers, propose):
     engine.question_handler = answer
     monkeypatch.setattr(author, "invoke", invoke)
     monkeypatch.setattr(DesignAcquisition, "pinned", pinned)
+    monkeypatch.setattr(DesignAcquisition, "catalog_preview", preview)
     monkeypatch.setattr(DesignAcquisition, "fetch", fetch)
     monkeypatch.setattr("auto_agents_2.visual_study.inspect_prototype", render)
     return engine, rid, work, spec, calls, pages
+
+
+PREVIEWS = [{**row, "entry": f"https://example.org/preview/{i}"} for i, row in enumerate(ROWS)]
 
 
 @pytest.mark.parametrize("mode", ["sample", "reference"])
@@ -167,7 +191,8 @@ async def test_select_before_full_prototype_and_independent_review(tmp_path, mon
     answers = (["adjust", "A 的标题与 B 的布局", "b"] if mode == "sample" else
                ["mix", "r2", "布局和信息层次", "r1", "配色和字体", "done", "custom", "跟随系统"])
     engine, rid, work, spec, calls, pages = fixture(tmp_path, monkeypatch, mode, answers, propose)
-    await engine._prepare_prototype(rid, work, spec, spec.model_dump(), {}, "Fixture UI", frozen_design_candidates=ROWS)
+    await engine._prepare_prototype(rid, work, spec, spec.model_dump(), {}, "Fixture UI",
+                                    frozen_design_candidates=PREVIEWS if mode == "reference" else ROWS)
     pending = engine.store.get(rid, "prototype/pending")
     study = engine.artifacts.json(pending["visual_study"])
     choice = study["design_input"]
@@ -185,7 +210,8 @@ async def test_select_before_full_prototype_and_independent_review(tmp_path, mon
         assert [r["page"] for r in revised["winning_views"]] == ["a.html", "a.html"]
         assert study["winning_source_path"].endswith("/b.html")
     else:
-        assert calls == [SELECT, CHOOSE, "prototype", "prototype_review"]
+        assert calls == [SELECT, "screens", CHOOSE, "prototype", "prototype_review"]
+        assert pages[0].count("<img ") == 3
         assert choice["preferences"][0]["answer"] == "跟随系统" and "跟随系统" in pages[-1]
         assert choice["use"] == {"r2": "布局和信息层次", "r1": "配色和字体"}
         assert "<script>bad()" not in pages[0] and "&lt;script&gt;" in pages[0]
@@ -206,18 +232,18 @@ async def test_refresh_pause_resume_preserves_selected_sources_and_questions(tmp
         return adapt(["r1"], [{"target": "density", "question": "间距？", "options": ["紧凑", "宽松"]}])
     answers = ["refresh", "r1", "pause", "1"]
     engine, rid, work, spec, calls, _ = fixture(tmp_path, monkeypatch, "reference", answers, propose)
-    args = engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(), {"design_candidates": ROWS}
+    args = engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(), {"design_candidates": PREVIEWS}
     with pytest.raises(asyncio.CancelledError):
         await prepare_study(*args, engine.config.load())
     engine.store.checkpoint(rid, "ui_design/mode", "sample")
     result = await prepare_study(*args, engine.config.load())
     assert result["design_input"]["preferences"][0]["answer"] == "宽松"
     assert result == await prepare_study(*args, engine.config.load())
-    assert not answers and calls == [SELECT, SELECT, CHOOSE]
+    assert not answers and calls == [SELECT, "screens", SELECT, "screens", CHOOSE]
     design_dialogue.verify(engine.store, rid, result)
     updated = await prepare_study(*args, engine.config.load(), inherited=result)
     assert updated["design_input"] == result["design_input"] and updated["primary"] == URLS[3]
-    assert calls == [SELECT, SELECT, CHOOSE, SELECT]
+    assert calls == [SELECT, "screens", SELECT, "screens", CHOOSE, SELECT]
 
 
 async def test_same_source_samples_pause_reuses_verified_views(tmp_path, monkeypatch):
@@ -274,6 +300,7 @@ async def test_direct_interactions_without_trials_or_fabricated_references(tmp_p
 
 async def test_private_screenshot_and_public_page_bound_to_answer(tmp_path, monkeypatch, browser_cache):
     cache = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
+    public_fetch = DesignAcquisition.fetch
     page = "https://example.org/dashboard"
     filename = tmp_path / "private-sample.png"
     filename.write_bytes(PNG)
@@ -293,7 +320,8 @@ async def test_private_screenshot_and_public_page_bound_to_answer(tmp_path, monk
     async def fetch(self, url):
         assert url == page
         return url, "text/html", b"<main><h1>Overview</h1><script>throw Error()</script></main>"
-    monkeypatch.setattr(DesignAcquisition, "fetch", fetch)
+    monkeypatch.setattr(DesignAcquisition, "fetch", public_fetch)
+    monkeypatch.setattr(DesignAcquisition, "_fetch", fetch)
     monkeypatch.setattr(engine, "_ensure_browser", ensure)
     args = engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(), {}, engine.config.load()
     study = await prepare_study(*args)
@@ -322,3 +350,161 @@ def test_selected_document_and_open_question_evidence(tmp_path, monkeypatch):
         reference_plan.bind(engine.artifacts, refs, adapt(["r1"], [question]), {})
     with pytest.raises(InvalidStructuredResponse, match="exactly once"):
         reference_plan.bind(engine.artifacts, refs, adapt(["r2"]), {})
+
+
+def screen(view, role="main"):
+    return {"view": view, "role": role, "page": "检索界面", "features": "右侧为搜索结果",
+            "fit": "检索资料", "limits": "工具栏可精简"}
+
+
+async def test_article_upgrade_extracts_real_screen_refills_once_and_reuses_choice(tmp_path, monkeypatch, browser_cache):
+    from playwright.async_api import async_playwright
+
+    cache = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
+    async with async_playwright() as pw:
+        chromium = await pw.chromium.launch()
+        tab = await chromium.new_page(viewport={"width": 900, "height": 600})
+        await tab.set_content("<nav>Library</nav><input placeholder='Search'><button>Search</button>")
+        raw = await tab.screenshot()
+        await chromium.close()
+
+    article = "https://example.org/guide"
+    public_fetch = DesignAcquisition.fetch
+    requested, stages = [], []
+    async def fetch(self, url):
+        requested.append(url)
+        if url == article:
+            return url, "text/html", (b"<article><h1>Instructions</h1><img src='/icon.png'>"
+                                      b"<p style='height:1000px'>Learn more</p><img src='/ui.png'></article>")
+        if url.endswith("README.md"):
+            return url, "text/plain", b""
+        assert url in {"https://example.org/ui.png", "https://example.org/icon.png"}
+        return url, "image/png", raw if url.endswith("/ui.png") else PNG
+
+    def propose(schema, context):
+        if schema is ReferenceNomination:
+            return recommend([], public_examples=[article], reference_notes=[{
+                "page": "帮助说明", "features": "待核实", "fit": "帮助", "limits": "未知"}])
+        assert list(context["references"]) == ["r3"]
+        assert context["references"]["r3"]["preview"]["purpose"] == "page illustration"
+        return adapt([], adaptations=[{"source": "r3", "quote": "", "adaptation": "reuse input layout"}])
+
+    def review(context):
+        views = context["reference_views"]
+        stages.append(views)
+        if context["allow_replacements"]:
+            assert set(views) == {"r1-page", "r1-image1"}
+            return reference_previews.ScreenReview(screens=[screen("r1-image1", "detail")],
+                replacement_urls=[article, "http://127.0.0.1/private", URLS[0], URLS[1]])
+        assert set(views) == {"r1-page", "r2-page"}
+        return reference_previews.ScreenReview(screens=[screen("bogus"), screen("r1-page"), screen("r2-page")],
+                                               replacement_urls=[URLS[2]])
+
+    answers = ["pause", "pause", "r3"]
+    engine, rid, work, spec, calls, pages = fixture(tmp_path, monkeypatch, "reference", answers, propose, review=review)
+    async def ensure(*_):
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", cache)
+    monkeypatch.setattr(engine, "_ensure_browser", ensure)
+    monkeypatch.setattr(DesignAcquisition, "fetch", public_fetch)
+    monkeypatch.setattr(DesignAcquisition, "_fetch", fetch)
+    args = engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(), {"design_candidates": PREVIEWS}
+    # Simulate a pre-upgrade pause after acquisition with no selection.
+    with monkeypatch.context() as previous:
+        previous.setattr(design_dialogue.Dialogue, "answered_shortlist", lambda *args: True)
+        with pytest.raises(asyncio.CancelledError):
+            await prepare_study(*args, engine.config.load())
+    assert calls == [SELECT]
+    with pytest.raises(asyncio.CancelledError):
+        await prepare_study(*args, engine.config.load())
+    result = await prepare_study(*args, engine.config.load())
+    assert calls == [SELECT, "screens", "screens", CHOOSE]
+    assert not answers and len(stages) == 2
+    assert requested.count(article) == requested.count("https://example.org/ui.png") == 1
+    assert pages[1] == pages[2] and pages[1].count("<img ") == 3
+    assert "整体界面" in pages[1] and "局部参考" in pages[1] and "待核实" not in pages[1]
+    assert stages[0]["r1-page"]["image"]["image_artifact"]["hash"] not in pages[1]
+    [selected] = result["materials"]["images"]
+    assert selected == stages[0]["r1-image1"]["image"]
+    assert selected["source_url"] == article and result["primary"] == article
+    assert selected["image_artifact"]["hash"] in pages[1]
+    assert result["design_input"]["use"] == {"r3": "仅借鉴图示局部"}
+
+
+async def test_text_only_documents_are_not_offered_as_visual_choices(tmp_path, monkeypatch):
+    def propose(schema, context):
+        if schema is ReferenceNomination:
+            return recommend()
+        assert not context["references"]
+        return adapt([])
+    def review(context):
+        assert not context["reference_views"]
+        return reference_previews.ScreenReview(screens=[screen("unknown")], replacement_urls=[])
+    engine, rid, work, spec, calls, pages = fixture(tmp_path, monkeypatch, "reference", ["auto"], propose, review=review)
+    result = await prepare_study(engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(),
+                                 {"design_candidates": ROWS}, engine.config.load())
+    assert result["primary"] == "project" and calls == [SELECT, "screens", CHOOSE]
+    assert "缺少能看清整体布局的界面" in pages[0] and "<article>" not in pages[0]
+    assert not result["materials"]["images"] and not result["materials"]["sources"]
+
+
+async def test_committed_legacy_answer_keeps_original_question_binding(tmp_path, monkeypatch):
+    engine, rid, work, *_ = setup(tmp_path, monkeypatch)
+    async def answer(q):
+        return q["interaction"]["options"][0]["key"]
+    engine.question_handler = answer
+    source = engine.artifacts.put(QUOTE, "research_extracted")
+    table = {"r1": {"document": source, "url": URLS[0]}}
+    materials = {"sources": [], "images": [], "gaps": []}
+    first = design_dialogue.Dialogue(engine, rid, "study")
+    args = table, materials, recommend(URLS[:1]), []
+    await first.choose_reference(None, work, *args, legacy=True)
+    resumed = design_dialogue.Dialogue(engine, rid, "study")
+    assert resumed.answered_shortlist(*args)
+    engine.question_handler = None
+    chosen, _, choice = await asyncio.wait_for(resumed.choose_reference(None, work, *args, legacy=True), 2)
+    assert chosen == table and choice["primary"] == "r1" and first.receipts == resumed.receipts
+
+
+async def test_manual_page_offers_illustration_and_binds_its_pixels(tmp_path, monkeypatch):
+    address = "https://example.org/help"
+    def propose(schema, context):
+        if schema is ReferenceNomination:
+            return recommend([])
+        assert context["references"]["r1"]["preview"] == embedded
+        return adapt([], adaptations=[{"source": "r1", "quote": "", "adaptation": "use toolbar spacing"}])
+
+    answers = ["url", address, "0", "r1"]
+    engine, rid, work, spec, _, pages = fixture(tmp_path, monkeypatch, "reference", answers, propose)
+    article = {"source_url": address, "image_artifact": engine.artifacts.put("Article", "design-reference-image")}
+    embedded = {**article, "purpose": "page illustration",
+                "image_artifact": engine.artifacts.put("Screen", "design-reference-image")}
+    async def ensure(*args):
+        pass
+    async def capture(self, value):
+        assert value == address
+        return article
+    async def illustrations(*args):
+        return [embedded]
+    monkeypatch.setattr(engine, "_ensure_browser", ensure)
+    monkeypatch.setattr(DesignAcquisition, "capture", capture)
+    monkeypatch.setattr(reference_previews, "illustrations", illustrations)
+    study = await prepare_study(engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(), {},
+                                engine.config.load())
+    assert not answers and len(pages) == 3
+    assert "网页配图 1" in pages[1] and "网页首屏" in pages[1]
+    assert embedded["image_artifact"]["hash"] in pages[2] and article["image_artifact"]["hash"] not in pages[2]
+    assert study["materials"]["images"] == [embedded]
+
+
+def test_screen_ids_are_bound_and_required_docs_survive_without_becoming_recommendations():
+    table = {"r1": {"url": URLS[0]}, "r2": {"url": URLS[1]}}
+    selected_image = {"image_artifact": {"hash": "same image"}}
+    views = {key: {"source": key, "image": selected_image} for key in table}
+    review = reference_previews.ScreenReview(screens=[screen("bogus"), screen("r2"), screen("r1")],
+                                             replacement_urls=[])
+    entries = reference_previews.select(review, views, table)
+    required = {"url": URLS[2], "required_only": True, "document": {}}
+    retained = reference_previews.arrange([*entries, required], [URLS[2]])
+    assert [r["url"] for r in retained.values()] == [URLS[1], URLS[2]]
+    _, _, options, mandatory = design_dialogue._menu(retained, {}, [URLS[2]], legacy=False)
+    assert [key for _, key in options] == ["r1"] and mandatory == {"r2"}

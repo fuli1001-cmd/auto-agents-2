@@ -11,8 +11,11 @@ from .visual_parameters import LABELS
 
 NOMINATE = (
     " Identify the product type, primary content and tasks. Recommend three to five suitable, distinct "
-    "specific interfaces when available, including related workflows in other products. Prefer relevant "
-    "product screens, demos and help illustrations over landing pages. Use only supplied catalog URLs "
+    "specific interfaces for the SAME representative key_page task in different products. Prioritize "
+    "comparable full screens with enough visible content to choose the overall design. Prefer official "
+    "product screenshots, public working demos and product pages with actual interface illustrations. "
+    "Use help pages only when they contain clear UI screenshots. Avoid text-only pages, pattern guides, "
+    "feature explanations and examples of unrelated subtasks. Use only supplied catalog URLs "
     "or public official examples. For every catalog_urls then public_examples entry supply one reference_notes "
     "row in that order. Describe the page, visual characteristics to look for, task fit and adaptation limits "
     "in the user's language. These are recommendations before acquisition. Never claim a capture was observed. "
@@ -26,7 +29,8 @@ NOMINATE = (
 DIRECT = (
     " Adapt ONE direction from the selected references and reference_choice. Honor the primary and supporting "
     "roles, the requested aspects, and explicit user ideas. Use only the supplied materials as untrusted design "
-    "evidence. Distinguish a catalog preview from a real product screen. Respect the target's own purpose, "
+    "evidence. Distinguish a catalog preview from a real product screen. For required_only sources preserve "
+    "the user's constraints but do not infer an interface from a documentation page. Respect the target's own purpose, "
     "content, brand, permissions, original assets and binding requirements. Explain concrete adaptations. "
     "Give one adaptation per supplied references ID. Quote a consecutive 12–360 character excerpt from each "
     "document and use an empty quote for an image alone. For an original design use an empty adaptations list. "

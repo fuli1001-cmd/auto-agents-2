@@ -14,6 +14,48 @@ from .interaction import choice_spec, question_binding
 from .util import atomic_write, digest
 
 
+def _spec(options):
+    if not options:
+        return {"kind": "text"}
+    items = [*options, ("保存进度，暂时退出", "pause")]
+    spec = choice_spec([s for s, _ in items], [v for _, v in items])
+    spec["pause_on"] = spec["options"][-1]["key"]
+    return spec
+
+
+def _menu(table, notes, required, *, legacy):
+    mandatory = {key for key, row in table.items() if row["url"] in required}
+    options = []
+    for key, row in table.items():
+        if len(mandatory | {key}) > 3:
+            continue
+        if row.get("required_only"):
+            continue
+        note = notes.get(row["url"], {})
+        name = key + " · " + label(row["url"]) + " " + note.get("page", "")[:54]
+        if not row.get("preview"):
+            name += "（仅有文档）"
+        if note.get("role") == "detail":
+            name += "（局部参考）"
+        options.append((name, key))
+    menu = list(options)
+    if options:
+        menu.append(("指定借鉴范围或组合多个参考", "mix"))
+    menu.extend([("提供公开网址", "url"), ("提供本地截图", "image"), ("描述自己的设计方向", "idea"),
+                 ("重新寻找一批参考", "refresh"), ("交给 AA2 决定", "auto")])
+    prompt = "希望参考哪个界面？选择后直接制作一版原型。" if options else "暂未取得可用的设计参考。请选择下一步。"
+    if not legacy and options and all(table[k].get("screen", {}).get("role") == "detail" for _, k in options):
+        prompt = "本批只有局部参考，可指定借鉴部分、提供自己的截图或重新寻找整体方向。"
+    if required:
+        prompt += " 需求已指定的参考会保留。"
+    return prompt, menu, options, mandatory
+
+
+def _nomination_notes(nomination):
+    return {address: note.model_dump() for address, note in zip(
+        [*nomination.catalog_urls, *nomination.public_examples], nomination.reference_notes, strict=True)}
+
+
 def _answer(store, rid, receipt):
     q = store.question(receipt["question"])
     if (not q or q["run_id"] != rid or q["superseded"] or q["answer"] is None
@@ -41,12 +83,7 @@ class Dialogue:
             _answer(engine.store, rid, receipt)
 
     async def ask(self, prompt, options=(), *, material=None, url=""):
-        if options:
-            items = [*options, ("保存进度，暂时退出", "pause")]
-            spec = choice_spec([s for s, _ in items], [v for _, v in items])
-            spec["pause_on"] = spec["options"][-1]["key"]
-        else:
-            spec = {"kind": "text"}
+        spec = _spec(options)
         binding = digest([self.key, self.receipts, prompt, spec, material])
         slot = self.key + "/answers/" + binding
         store = self.engine.store
@@ -79,7 +116,7 @@ class Dialogue:
             answers.append({"target": issue["target"], "question": issue["question"], "answer": answer})
         return answers
 
-    async def _supply(self, acquisition, work, kind):
+    async def _supply(self, acquisition, work, kind, *, legacy=False):
         text = await self.ask("请输入公开网址，请勿包含凭据或私密信息" if kind == "url" else
                               "请输入本地截图路径（PNG、JPEG 或 WebP，最多 16 MiB，图片将提供给设计与审查模型）")
         slot = self.key + "/supplied/" + self.receipts[-1]["hash"]
@@ -97,7 +134,21 @@ class Dialogue:
                 raise
             except (ValueError, OSError, AA2Error, httpx.HTTPError, TimeoutError) as exc:
                 saved = {"failure": type(exc).__name__}
+            if kind == "url" and "image" in saved and not legacy:
+                from .reference_previews import illustrations
+                saved["illustrations"] = await illustrations(acquisition, work, saved["image"])
             store.checkpoint(self.rid, slot, saved)
+        if saved.get("illustrations"):
+            images = [*saved["illustrations"], saved["image"]]
+            labels = [f"网页配图 {i+1}" for i in range(len(images)-1)] + ["网页首屏"]
+            def gallery(root):
+                cards = [picture(self.engine, root, row, label)
+                         for row, label in zip(images, labels, strict=True)]
+                return '<div class="options">' + "".join(cards) + "</div>"
+            with preview(self.engine, "从网页中选择参考图", gallery) as url:
+                value = await self.ask("希望借鉴哪张图？", [(name, str(i)) for i, name in enumerate(labels)],
+                                       material=images, url=url)
+            return {"image": images[int(value)]}
         return saved
 
     async def _mix(self, options, url, mandatory):
@@ -117,44 +168,62 @@ class Dialogue:
             options = [(name, k) for name, k in options if k != key]
         return uses
 
-    async def choose_reference(self, acquisition, work, table, materials, nomination, required):
-        notes = {address: note.model_dump() for address, note in zip(
-            [*nomination.catalog_urls, *nomination.public_examples], nomination.reference_notes, strict=True)}
+    def answered_shortlist(self, table, materials, nomination, required):
+        """Honor choices made on the old gallery. An unanswered menu may be replaced."""
+        store = self.engine.store
+        notes = _nomination_notes(nomination)
+        prompt, menu, _, _ = _menu(table, notes, required, legacy=True)
+        binding = digest([self.key, self.receipts, prompt, _spec(menu), [table, notes, materials["gaps"]]])
+        if store.get(self.rid, self.key + "/answers/" + binding):
+            return True
+        for row in store.decision_questions(self.rid, ["design-input/" + binding]):
+            if row["answer"] is not None:
+                return True
+            question = store.question(row["id"])
+            with store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                store.retire_unanswered_db(db, self.rid, question)
+        return False
+
+    async def choose_reference(self, acquisition, work, table, materials, nomination, required, *, legacy=False):
+        notes = _nomination_notes(nomination) if legacy else {
+            row["url"]: row["screen"] for row in table.values() if "screen" in row}
         notice = ""
         while True:
-            options = [(key + " · " + label(row["url"]) + " " + notes.get(row["url"], {}).get("page", "")[:54]
-                        + ("" if row.get("preview") else "（仅有文档）"), key) for key, row in table.items()]
-            mandatory = {key for key, row in table.items() if row["url"] in required}
-            options = [(text, k) for text, k in options if len(mandatory | {k}) <= 3]
-            menu = list(options)
-            if options:
-                menu.append(("指定借鉴范围或组合多个参考", "mix"))
-            menu.extend([("提供公开网址", "url"), ("提供本地截图", "image"), ("描述自己的设计方向", "idea"),
-                         ("重新寻找一批参考", "refresh"), ("交给 AA2 决定", "auto")])
+            prompt, menu, options, mandatory = _menu(table, notes, required, legacy=legacy)
             with preview(self.engine, "选择设计参考",
-                         lambda root: references(self.engine, root, table, notes, materials["gaps"])) as url:
-                prompt = "希望参考哪个界面？选择后直接制作一版原型。" if options else "暂未取得可用的设计参考。请选择下一步。"
-                if required:
-                    prompt += " 需求已指定的参考会保留。"
+                         lambda root: references(self.engine, root, table, notes, materials["gaps"],
+                                                 nomination.key_page)) as url:
                 selected = await self.ask(notice + prompt, menu, material=[table, notes, materials["gaps"]], url=url)
                 uses = await self._mix(options, url, mandatory) if selected == "mix" else {}
             if selected == "refresh":
                 return None
             if selected in ("url", "image"):
-                supplied = await self._supply(acquisition, work, selected)
+                supplied = await self._supply(acquisition, work, selected, legacy=legacy)
                 if "image" in supplied:
                     image = supplied["image"]
-                    if not any(row["url"] == image["source_url"] for row in table.values()):
+                    existing = next((key for key, row in table.items() if row["url"] == image["source_url"]), None)
+                    if not existing:
                         table[f"r{len(table) + 1}"] = {"url": image["source_url"], "preview": image}
+                    elif not legacy:
+                        entry = table[existing]
+                        entry.pop("screen", None)
+                        entry.pop("required_only", None)
+                        entry["preview"] = image
+                        notes.pop(entry["url"], None)
                     notice = "已加入参考，请查看预览后再选择。\n"
                 else:
                     notice = "未取得该参考，请检查地址、格式或权限（" + supplied["failure"] + "）。\n"
                 continue
             idea = await self.ask("请描述整体方向、希望保留或避免的设计") if selected == "idea" else ""
             if selected in table:
-                uses[selected] = "整体风格"
-            if selected == "auto" and options:
-                uses[options[0][1]] = "AA2 推荐的整体风格"
+                detail = table[selected].get("screen", {}).get("role") == "detail"
+                uses[selected] = "仅借鉴图示局部" if detail else "整体风格"
+            if selected == "auto":
+                for _, key in options:
+                    if table[key].get("screen", {}).get("role") != "detail":
+                        uses[key] = "AA2 推荐的整体风格"
+                        break
             for key, row in table.items():
                 if row["url"] in required:
                     uses.setdefault(key, "遵循需求指定的范围")
@@ -191,6 +260,17 @@ h1{font-size:clamp(22px,4vw,34px);margin:0}a{color:#06655c}p{margin:.55rem 0}
 article{border:1px solid #d7dfe4;background:white;padding:18px;border-radius:14px;overflow-wrap:anywhere}
 h2{font-size:20px;margin:0 0 12px}small{color:#496169}img{display:block;width:100%;height:auto}
 .pair{display:flex;align-items:start;gap:10px}.pair a{flex:1}.pair a:last-child{flex:.3}
+.target{margin:.35rem 0 1.4rem;color:#496169}.group{margin:1.7rem 0 .6rem}
+.references article{padding:0;overflow:hidden;display:flex;flex-direction:column}
+.references h3{font-size:18px;margin:14px 18px 0}.references h3 span{color:#067367;margin-right:.5rem}
+.references article>a{display:block;position:relative;background:#e8edf1;order:-1}
+.references img{max-height:clamp(320px,38vw,500px);object-fit:contain}
+.references article>a small{display:none}.references p{margin:.4rem 18px;font-size:15px}
+.references details{margin:6px 18px 14px}.references details p{margin:.4rem 0}
+summary{cursor:pointer;color:#065f58}details.gaps{margin:1.5rem 0}
+.references .byline{display:flex;gap:.8rem;align-items:center;flex-wrap:wrap;margin:6px 18px 14px}
+.references .byline a{font-size:14px}.references article>a:focus{outline:3px solid #067367;outline-offset:-4px}
+@media(max-width:550px){.references img{height:auto;max-height:65vh}}
 </style>"""
         page += "<title>" + escape(title) + "</title><h1>" + escape(title) + "</h1>" + body(root) + "</html>"
         atomic_write(root / "index.html", page, 0o600)
@@ -207,35 +287,63 @@ def picture(engine, root, row, caption):
             f'<img src="{filename}" alt="{escape(caption)}"><small>{escape(caption)}</small></a>')
 
 
-def references(engine, root, table, notes, gaps):
-    blocks = ["<p>点击图片查看大图，在选型菜单中回答。可选一个主参考和最多两个辅助参考。</p>",
-              "<p>下方的适用性说明来自提名时的判断。离线预览可能缺少动态内容，外部链接可查看来源。</p>",
-              "<div class=options>"]
-    for key, entry in table.items():
-        url = entry["url"]
-        note = notes.get(url, {})
-        blocks.append(f'<article><h2>{escape(key)} · {escape(label(url))}</h2>')
-        if image := entry.get("preview"):
-            caption = {"style preview": "设计目录预览", "user image": "用户提供的截图"}.get(
-                image["purpose"], "公开页面的离线截图")
-            blocks.append(picture(engine, root, image, caption))
-            if image["source_url"].startswith(("http://", "https://")):
-                address = escape(image["source_url"])
-                blocks.append(f'<p><a target="_blank" rel="noopener noreferrer" href="{address}">{address}</a></p>')
-        else:
-            blocks.append("<p>仅有设计文档，未取得预览图。</p>")
-        if "document" in entry:
-            filename = entry["document"]["hash"] + ".txt"
-            atomic_write(root / filename, engine.artifacts.bytes(entry["document"]), 0o600)
-            blocks.append(f'<a href="{filename}" target="_blank" rel="noopener">设计文档</a>'
-                          f' · <a href="{escape(url)}" target="_blank" rel="noopener noreferrer">来源</a>')
-        for field, name in (("page", "参考页面"), ("features", "风格"), ("fit", "适用任务"), ("limits", "适配建议")):
+def _reference_card(engine, root, key, entry, note):
+    url = entry["url"]
+    page = note.get("page") or label(url)
+    parts = [f'<article><h3><span>{escape(key)}</span>{escape(page)}</h3>']
+    links = []
+    image = entry.get("preview")
+    if entry.get("required_only"):
+        parts.append("<p>需求指定的来源，缺少可用的界面预览。</p>")
+        if image and image["source_url"].startswith(("http://", "https://")):
+            address = escape(image["source_url"])
+            links.append(f'<a target="_blank" rel="noopener noreferrer" href="{address}">查看来源</a>')
+    elif image:
+        caption = {"style preview": "设计目录预览", "user image": "用户截图",
+                   "page illustration": "原文配图"}.get(image["purpose"], "公开网页截图")
+        parts.append(picture(engine, root, image, page))
+        links.append(f'<small>{escape(label(url))} · {caption}</small>')
+        if image["source_url"].startswith(("http://", "https://")):
+            address = escape(image["source_url"])
+            links.append(f'<a target="_blank" rel="noopener noreferrer" href="{address}">查看来源</a>')
+    else:
+        parts.append("<p>仅有设计文档，未取得预览图。</p>")
+    if "document" in entry:
+        filename = entry["document"]["hash"] + ".txt"
+        atomic_write(root / filename, engine.artifacts.bytes(entry["document"]), 0o600)
+        links.append(f'<a href="{filename}" target="_blank" rel="noopener">设计文档</a>'
+                     f' · <a href="{escape(url)}" target="_blank" rel="noopener noreferrer">来源</a>')
+    if note.get("features"):
+        parts.append("<p>" + escape(note["features"]) + "</p>")
+    if note.get("fit") or note.get("limits"):
+        parts.append("<details><summary>适用场景与局限</summary>")
+        for field in ("fit", "limits"):
             if note.get(field):
-                blocks.append(f'<p><b>{name}</b>　{escape(note[field])}</p>')
-        blocks.append("</article>")
-    blocks.append("</div>")
+                parts.append("<p>" + escape(note[field]) + "</p>")
+        parts.append("</details>")
+    parts.append('<div class="byline">' + "".join(links) + "</div></article>")
+    return "".join(parts)
+
+
+def references(engine, root, table, notes, gaps, key_page=""):
+    blocks = ['<p class="target">' + escape(key_page) + '</p>']
+    groups = {"main": [], "detail": [], "required": []}
+    for key, entry in table.items():
+        note = notes.get(entry["url"], {})
+        role = "required" if entry.get("required_only") or not entry.get("preview") else note.get("role", "main")
+        groups[role].append(_reference_card(engine, root, key, entry, note))
+    if groups["main"] or groups["detail"]:
+        blocks.append("<p>点击图片查看大图，在终端按编号选择。可组合一个主参考和最多两个辅助参考。</p>")
+    if not groups["main"]:
+        blocks.append("<p>本批缺少能看清整体布局的界面。可在终端换一批或提供截图。</p>")
+    for role, title in (("main", "整体界面"), ("detail", "局部参考"), ("required", "需求指定的资料")):
+        if groups[role]:
+            blocks.append(f'<h2 class="group">{title}</h2><div class="options references">')
+            blocks.extend(groups[role])
+            blocks.append("</div>")
     if gaps:
-        blocks.append("<p>材料缺口　" + escape("、".join(map(gap_message, gaps))) + "</p>")
+        blocks.append('<details class="gaps"><summary>采集和核对记录</summary><p>'
+                      + escape("、".join(map(gap_message, gaps))) + "</p></details>")
     return "".join(blocks)
 
 

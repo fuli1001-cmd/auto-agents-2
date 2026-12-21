@@ -17,8 +17,8 @@ import httpx
 
 from .design import inspect_prototype
 from .design_index import cache_directory, checked_document, publish
-from .errors import AA2Error
-from .faults import StateConflict
+from .errors import AA2Error, PolicyViolation
+from .faults import HumanIntervention, StateConflict
 from .http_body import read_body
 from .network import PublicHTTPTransport
 from .network_proxy import ProxySettings
@@ -56,6 +56,7 @@ class StaticPage(HTMLParser):
         super().__init__()
         self.url = url
         self.parts, self.assets, self.links = [], {}, []
+        self.illustrations = []
         self.catalog_preview = None
         self.hidden = 0
         self.style = False
@@ -72,6 +73,15 @@ class StaticPage(HTMLParser):
         if self.hidden or tag not in self.tags:
             return
         attrs = dict(attrs)
+        if tag == "img" and len(self.illustrations) < 12:
+            # Count images separately so stylesheets cannot exhaust the illustration budget.
+            address = attrs.get("data-src") or attrs.get("data-original") or attrs.get("src")
+            if not address and attrs.get("srcset"):
+                address = attrs["srcset"].split(",")[0].strip().partition(" ")[0]
+            if address and not address.startswith("data:"):
+                target = urljoin(self.url, address)
+                if target.startswith(("https://", "http://")) and target not in self.illustrations:
+                    self.illustrations.append(target)
         kept = {k: v for k, v in attrs.items() if k in {"id", "class", "style", "alt"} and v}
         if tag == "a" and attrs.get("href"):
             self.links.append(urljoin(self.url, attrs["href"]))
@@ -183,7 +193,7 @@ class DesignAcquisition:
                 publish(cache, name, json.dumps({"info": info, "binding": digest([name, info])}).encode())
         return result
 
-    async def fetch(self, url):
+    def downloaded(self, url):
         public_url(url)
         self.service.admit(url)
         key = "ui_design/public-document/" + digest(url)
@@ -194,10 +204,41 @@ class DesignAcquisition:
             if len(raw) != saved["body"]["bytes"]:
                 raise StateConflict("Cached visual reference size differs from its frozen descriptor")
             return saved["final"], saved["mime"], raw
+        return None
+
+    async def fetch(self, url):
+        if saved := self.downloaded(url):
+            return saved
+        key = "ui_design/public-document/" + digest(url)
         final, mime, raw = await self._fetch(url)
         body = self.engine.artifacts.put(raw, "design-reference-download")
         self.engine.store.checkpoint(self.rid, key, {"final": final, "mime": mime, "body": body})
         return final, mime, raw
+
+    async def illustrations(self, image):
+        """Read the actual page behind a frozen preview, including after an upgrade."""
+        if image.get("representation") != "offline static rendering of retrieved HTML":
+            return
+        page_source = self.downloaded(image["source_url"])
+        if not page_source:
+            raise StateConflict("The captured page is missing its download record")
+        final, mime, raw = page_source
+        if mime != "text/html" or final != image["final_url"] or digest(raw) != image["content_hash"]:
+            raise StateConflict("The reference preview belongs to a different page")
+        page = StaticPage(final)
+        page.feed(raw.decode("utf-8", errors="replace"))
+        page.close()
+        attempted = {url for url, _ in page.assets.values()}
+        for url in page.illustrations:
+            try:
+                # A missing download for a previously attempted URL may be a refusal.
+                result = self.downloaded(url) if url in attempted else await self.fetch(url)
+            except (StateConflict, HumanIntervention, PolicyViolation):
+                raise
+            except (AA2Error, httpx.HTTPError, ValueError, TimeoutError):
+                continue
+            if result and result[1] in {"image/png", "image/jpeg", "image/webp"}:
+                yield url, result
 
     async def interaction_guide(self, url):
         """Reuse public-only acquisition and the controller's document extractor, never run site code."""
