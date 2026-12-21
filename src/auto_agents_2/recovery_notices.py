@@ -155,6 +155,10 @@ def _native_outage(artifacts, rid, refs):
     try:
         fact = artifacts.json(refs[0])
         if fact.get("run_id") == rid and routing_timeout(fact):
+            if fact.get("stage") == "review" and re.fullmatch(
+                    r"prototype-review(?:/(?:candidate|reassess)/[0-9a-f]{64})?", fact.get("operation", "")):
+                return ("原型自动审查遇到 Codex 工作区路由超时。已保留原型与失败记录。"
+                        "续跑时将核对是否可以单独发起新的只读审查。")
             return "Codex 工作区路由发现超时，可能是临时的外部服务中断。未能确认可安全重试，已保留原调用。"
         if (fact["authority"] != "provider_failure_observation" or fact["version"] != 1 or fact["run_id"] != rid
                 or fact["projection_complete"] is not True or fact["terminal_count"] != 1

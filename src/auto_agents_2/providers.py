@@ -1348,6 +1348,20 @@ class ProviderRouter:
                     nonlocal failure_ref
                     record = failure_record()
                     if routing_timeout(record):
+                        if shared is not None and shared.purpose == "prototype_review":
+                            # Older observations combined protocol anomalies and any -o file
+                            # into one flag. Keep new conflicts distinguishable on resume.
+                            record["routing_review_activity"] = "clean"
+                            if record.get("unresolved_activity") or decoder.messages:
+                                record["routing_review_activity"] = "conflict"
+                            elif os.path.lexists(out / "result.json"):
+                                from .safe_files import read_regular
+                                try:
+                                    read_regular(out / "result.json", 0)
+                                except (ValueError, OSError):
+                                    record["routing_review_activity"] = "conflict"
+                                else:
+                                    record["routing_review_activity"] = "empty_file"
                         if decoder.messages or os.path.lexists(out / "result.json"):
                             record["unresolved_activity"] = True
                         decoder.failure_diagnostic = CODEX_ROUTING_TIMEOUT

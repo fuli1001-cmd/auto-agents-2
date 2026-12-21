@@ -61,7 +61,7 @@ def _events(store, db, rid, claim, artifact):
     _require(list(events) == ["agent.started", "agent.spawned", "agent.failure", "agent.finished"])
     start, end = events["agent.started"], events["agent.finished"]
     _require(events["agent.failure"] == {"attempt": attempt, "operation": operation,
-                                         "stage": "prototype", "artifact": artifact}
+                                         "stage": claim["stage"], "artifact": artifact}
              and end.get("outcome") == "error" and end.get("complete") is False
              and end.get("failure_observation_status") == "saved" and end["failure_observation"] == artifact)
     cleanup = require_cleanup(store, rid, start, db=db)

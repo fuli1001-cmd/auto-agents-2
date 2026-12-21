@@ -362,14 +362,14 @@ def routing_timeout(fact):
             and fact.get("terminal_failures") == [terminal])
 
 
-def verified_routing_timeout(fact):
-    """Reject mixed failures. Reconstruct all stderr bytes including line endings."""
+def routing_failure_events(fact, *, review=False):
+    """Validate the complete failed turn and reconnect order, independently of stderr."""
     if (not routing_timeout(fact) or fact.get("returncode") != 1 or fact.get("os_errno") is not None
             or fact.get("result_seen") is not True or fact.get("decoder_finished") is not False
             or fact.get("decoder_error_present") is not True or fact.get("tool_errors") != []
             or fact.get("tool_error_count") != 0 or fact.get("tool_errors_truncated") is not False
             or fact.get("errors_truncated") is not False or fact.get("stdout_counts")
-            or fact.get("result_agreement") or fact.get("unresolved_activity")):
+            or fact.get("result_agreement") or (not review and fact.get("unresolved_activity"))):
         return False
     errors = fact.get("errors")
     if not isinstance(errors, list) or not 1 <= len(errors) == fact.get("error_count") <= LIMIT:
@@ -379,8 +379,20 @@ def verified_routing_timeout(fact):
                for n in range(1, 6)]
     # Codex may omit the first notice, or restart the counter after reconnecting.
     sequence = retries * (LIMIT // len(retries) + 1)
-    if errors[-1] != last or (len(errors) > 1 and errors[:-1] != sequence[1 - len(errors):]):
+    if errors[-1] != last:
         return False
+    for i, row in enumerate(errors[:-1], 1 - len(errors)):
+        if row != sequence[i] and not (review and routing_retry(row) == i % 5 + 1):
+            return False
+    return True
+
+
+def verified_routing_timeout(fact):
+    """Reject mixed failures. Reconstruct all stderr bytes including line endings."""
+    return routing_failure_events(fact) and verified_routing_diagnostics(fact)
+
+
+def verified_routing_diagnostics(fact):
     sources = ["controller.terminal_validation", "error", "turn.failed"]
     streams = fact.get("streams")
     if not streams:

@@ -349,7 +349,7 @@ def _prototype_review_owner(router, get, rows, context, schema, operation, acces
     spec = data["spec"]
     if (source is None or source.state != router.store.root or source.ref != digest(ref.model_dump())
             or source.pending != digest(pending) or source.prepared_request != request_hash
-            or operation != prototype_review_operation(ref, pending) or schema is not PrototypeReview
+            or source.operation != operation or schema is not PrototypeReview
             or access.mode != "read_only" or data["status"] != "EXECUTION_AUTHORIZED"
             or (spec["stage"], spec["purpose"], spec["operation"]) != ("prototype", "prototype", "prototype")
             or pending.get("output_protocol") != "workspace-files-v1" or pending.get("phase") != "sealed"
@@ -359,6 +359,9 @@ def _prototype_review_owner(router, get, rows, context, schema, operation, acces
             or context.get("review_kind") != "prototype"
             or "controller_review_basis" in context or "controller_review_reading" in context):
         raise PolicyViolation("Ordinary prototype review requires its exact current candidate producer")
+    if operation != prototype_review_operation(ref, pending):
+        from .prototype_rereview import bind
+        bind(router, get, rows, ref, operation, request_hash)
 
     document = pending.get("document") or {}
     actions_hash = digest(document.get("browser_actions", []))
