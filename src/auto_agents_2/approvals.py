@@ -5,6 +5,7 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
+from . import browser_checks
 from .errors import AA2Error
 from .faults import StateConflict
 from .models import BrowserAction
@@ -41,7 +42,7 @@ def exact_actions(actions: list[dict], visuals: list[dict], *, expected_routes: 
             sequence = expected[route]
             rows = [row for row in visuals if row.get("viewport") == width
                     and (row.get("route") or "/" + row.get("page", "")) == route]
-            if len(rows) != 1 or rows[0].get("actions") != sequence:
+            if len(rows) != 1 or not browser_checks.matches(rows[0], sequence):
                 return False
     return not any(row.get("actions") and (row.get("route") or "/" + row.get("page", "")) not in expected
                    for row in visuals)

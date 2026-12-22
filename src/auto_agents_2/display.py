@@ -83,6 +83,7 @@ FAILURE_REASONS = {
     "prototype_route": "需要检查的原型页面找不到或无法确定",
     "prototype_ambiguous_action": "一个检查动作同时找到了多个页面元素",
     "prototype_text_mismatch": "页面显示的文字与检查预期不一致",
+    "prototype_ui_mismatch": "页面布局或控件状态与检查预期不一致",
     "prototype_terminal_mismatch": "截图复核时，页面已不再满足刚通过的检查",
     "prototype_page_error": "原型页面运行时出错",
     **PROTOTYPE_BROWSER_INTERRUPTED,

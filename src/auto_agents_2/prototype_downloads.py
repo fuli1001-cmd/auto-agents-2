@@ -11,6 +11,7 @@ import math
 import re
 from urllib.parse import urlsplit
 
+from .browser_checks import steps_for
 from .cleanup import finalize_async
 from .safe_files import directory_fd, regular_file
 from .util import digest, identifier, scrub_text
@@ -323,7 +324,7 @@ def valid_downloads(rows, artifacts, binding, actions, browser_version):
                     or len(capture["events"]) > MAX_ROW_FILES
                     or (capture["status"] == "none") != (not capture["events"] and not capture["overflow"])):
                 return False
-            sequence = [action for action in actions if action["route"] == row["route"]]
+            sequence = steps_for([action for action in actions if action["route"] == row["route"]], row["viewport"])
             total_files += len(capture["events"])
             for index, event in enumerate(capture["events"]):
                 if event["index"] != index:

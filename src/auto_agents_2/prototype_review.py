@@ -150,6 +150,12 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
                          "statement": "Keep DESIGN.md and the prototype consistent with the accepted visual brief: "
                                       + json.dumps(specification["visual_brief"], ensure_ascii=False)})
     study = (ui_design or {}).get("study", {})
+    extended = any("ui_checks" in row for row in visuals)
+    if extended:
+        criteria[0]["statement"] += (
+            " Check ui_checks observations against explicit layout and device requirements. "
+            "Match each measurement to its route, viewport and executed step. Inspect actual screenshots "
+            "for clipping, hierarchy and use of the selected references. Assess omitted states and controls.")
     if study.get("design_input"):
         criteria[0]["statement"] += (
             " Independently check the user's explicit design_input choices, borrowed aspects, custom answers "
@@ -176,7 +182,7 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
                 if not tile and study.get("interactions") and interaction_design.observed(row):
                     images[f"image:{index}:{tile}"]["interaction"] = row["actions"][0]["value"]
     body = {"version": REVIEW_VERSION, "authority": "prototype_review_only",
-            "protocol_hash": prototype_contract()["hash"], "source_hash": digest(source),
+            "protocol_hash": prototype_contract(extended=extended)["hash"], "source_hash": digest(source),
             "specification_hash": digest(specification), "candidate_hash": binding["identity"],
             "observations_hash": digest(visuals), "criteria": criteria,
             "visual_design_hash": digest(visual_binding(ui_design)), "visual_evidence": images,
@@ -205,7 +211,7 @@ def valid_basis(basis):
             and basis.get("version") == REVIEW_VERSION
             and basis.get("authority") == "prototype_review_only"
             and isinstance(basis.get("visual_evidence"), dict)
-            and basis.get("protocol_hash") == prototype_contract()["hash"]
+            and basis.get("protocol_hash") in (prototype_contract()["hash"], prototype_contract(extended=False)["hash"])
             and basis.get("hash") == digest({k: v for k, v in basis.items() if k != "hash"}))
 
 
@@ -468,7 +474,15 @@ def review_instructions(*, slots=False):
         "findings; approved=true requires every current criterion satisfied and no unresolved facts. No schema field grants "
         "permissions, proves arbitrary semantic equivalence, runs a helper or replaces human approval. "
         "Return visual_assessment for hierarchy, density, plain_language and consistency, each with a concrete "
-        "screenshot observation and exact image_refs from visual_evidence. Compare current DESIGN.md, the brief "
+        "screenshot observation and exact image_refs from visual_evidence. For density, identify which persistent "
+        "labels, controls and repeated explanations earn their space for the main task. For hierarchy, describe "
+        "what dominates and whether the relative area and placement fit the intended content. For consistency, "
+        "compare repeated elements across states, lengths, empty data and viewport sizes. For explicitly requested "
+        "geometry, input or motion behavior check the relevant ui_checks measurements and executed actions; "
+        "a still image cannot establish a transition, a narrow viewport alone cannot establish touch. "
+        "Require missing evidence under the applicable original criterion. Compare actual visible traits to the "
+        "selected reference and user-specified scope. Preserve intentional differences and avoid treating taste "
+        "or incidental source details as requirements. Compare current DESIGN.md, the brief "
         "and latest accepted intent. supports_goal/advisory/requirement_defect require actual images. Use "
         "not_observable only to disclose absent or insufficient observations; do not claim visual success from DOM "
         "or action passes alone. A required missing observation still needs the existing grounded evidence-gap "

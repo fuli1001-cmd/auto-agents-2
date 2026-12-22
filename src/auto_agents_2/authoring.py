@@ -757,7 +757,11 @@ def author_instructions(stage, purpose=None, *, controlled_fields=False, product
         roles["prototype"] = "Follow the scoped visual study instruction and return the supplied metadata schema."
     elif stage == "prototype":
         from .prototype_contract import SIMULATION_AUTHOR
-        roles[stage] += SIMULATION_AUTHOR
+        from .visual_design import VISUAL_FOCUS
+        roles[stage] += SIMULATION_AUTHOR + VISUAL_FOCUS
+    elif stage in {"plan", "plan_patch"}:
+        from .browser_checks import GUIDE
+        roles[stage] += GUIDE
     if stage not in roles:
         raise StateConflict("Unknown direct author stage")
     from .acceptance_clauses import REPAIR_INSTRUCTIONS, REPAIR_SEMANTICS, timing_instructions

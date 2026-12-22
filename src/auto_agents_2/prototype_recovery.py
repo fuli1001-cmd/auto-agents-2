@@ -1,6 +1,7 @@
 """Source-bound observations for corrections to an unaccepted prototype."""
 from pathlib import Path
 
+from .browser_checks import steps_for
 from .candidate_workspace import CandidateRef
 from .faults import StateConflict
 from .ui_comparison import ScenarioDeclarationError, document_text, scenario_declarations
@@ -9,7 +10,7 @@ from .util import digest, scrub_text
 PENDING = "prototype/pending"
 REPORT = "docs/aa2/prototype.md"
 BROWSER_FAILURES = {"prototype_route", "prototype_ambiguous_action", "prototype_text_mismatch", "prototype_page_error",
-                    "prototype_terminal_mismatch"}
+                    "prototype_terminal_mismatch", "prototype_ui_mismatch"}
 
 
 def declarations(engine, phase, requirements):
@@ -46,10 +47,11 @@ def browser_failure(phase, report):
     failed = row.get("failed_action") or {}
     if code != "prototype_route" and not row:
         return None
-    if code in {"prototype_text_mismatch", "prototype_ambiguous_action"} and not failed:
+    if code in {"prototype_text_mismatch", "prototype_ambiguous_action", "prototype_ui_mismatch"} and not failed:
         return None
+    sequence = steps_for([a for a in document["browser_actions"] if a["route"] == row.get("route")],
+                         row.get("viewport"))
     if code == "prototype_terminal_mismatch":
-        sequence = [a for a in document["browser_actions"] if a["route"] == row.get("route")]
         recheck = row.get("failed_recheck") or {}
         index = recheck.get("index")
         if (failed or not row.get("screenshot") or row.get("actions") != sequence
@@ -60,7 +62,6 @@ def browser_failure(phase, report):
             raise StateConflict("Prototype terminal check lost its original completed action")
         failed = recheck
     elif failed:
-        sequence = [action for action in document["browser_actions"] if action["route"] == row.get("route")]
         completed = row.get("actions", [])
         if sequence[:len(completed) + 1] != [*completed, failed]:
             raise StateConflict("Prototype browser failure lost its original action")

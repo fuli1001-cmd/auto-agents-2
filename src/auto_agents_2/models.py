@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, create_model, model_serializer, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
+from . import browser_checks
 from .acceptance_clauses import AcceptanceClause
 
 
@@ -105,22 +106,41 @@ class SourceEvidence(Record):
 
 class BrowserAction(Record):
     route: str = "/"
-    action: Literal["click", "fill", "press", "check", "mouse_down", "expect_visible", "expect_text"] = Field(
+    action: browser_checks.Action = Field(
         description="mouse_down hovers the selector then holds the real left mouse button through screenshot capture. "
         "It must be the last interaction on that route; only expect_visible/expect_text may follow. "
         "Use an explicit selector:active assertion when active-state evidence is required; down alone is not proof.")
     selector: str = Field(min_length=1)
     value: str = ""
+    device: Literal["both", "mouse", "touch"] = Field(default="both",
+        description="Apply to both profiles or only the mouse or touch viewport. Hover and leave are mouse-only, tap is touch-only.")
+
+    @model_serializer(mode="wrap")
+    def preserve_shared_step(self, handler):
+        record = handler(self)
+        if self.device == "both":
+            record.pop("device", None)
+        return record
 
 
-def validate_browser_actions(actions):
+def validate_browser_actions(actions, *, recheck=False):
     held_routes = set()
+    measured = set()
     for step in actions:
-        if step.route in held_routes and step.action not in {"expect_visible", "expect_text"}:
-            raise ValueError(f"Invalid {step.action} after mouse_down on route {step.route}: "
-                             "only expect_visible/expect_text may follow the final interaction")
-        if step.action == "mouse_down":
-            held_routes.add(step.route)
+        browser_checks.validate(step)
+        scope = browser_checks.scope(step)
+        devices = ("mouse", "touch") if scope == "both" else (scope,)
+        for device in devices:
+            key = step.route, device
+            if key in held_routes and step.action not in {"expect_visible", "expect_text"}:
+                raise ValueError(f"Invalid {step.action} after mouse_down on route {step.route}: "
+                                 "only expect_visible/expect_text may follow the final interaction")
+            if step.action == "mouse_down":
+                held_routes.add(key)
+            if step.action == "measure_layout":
+                measured.add((key, step.selector))
+            if step.action == "expect_stable" and not recheck and (key, step.selector) not in measured:
+                raise ValueError("expect_stable requires an earlier measure_layout with the same route, device and selector")
 
 
 class DocumentResult(Record):
@@ -500,9 +520,18 @@ class Usage(Record):
 
 def strict_schema(model: type[BaseModel]) -> dict:
     schema = model.model_json_schema()
+    # Native strict schemas require every declared key. Preserve the four-field
+    # shape of shared steps and expose the device scope only in the other shape.
+    definitions = schema.get("$defs", {})
+    if "BrowserAction" in definitions:
+        action = definitions["BrowserAction"]
+        shared = {k: v for k, v in action["properties"].items() if k != "device"}
+        definitions["SharedBrowserAction"] = {**action, "properties": shared}
 
     def visit(item):
         if isinstance(item, dict):
+            if item.get("items") == {"$ref": "#/$defs/BrowserAction"}:
+                item["items"] = {"anyOf": [{"$ref": "#/$defs/SharedBrowserAction"}, item["items"]]}
             if item.get("type") == "object":
                 if item.get("additionalProperties") not in (None, False):
                     from .errors import ConfigurationError

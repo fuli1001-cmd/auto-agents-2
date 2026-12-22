@@ -10,6 +10,7 @@ from collections import Counter
 from typing import get_args
 from urllib.parse import urlsplit
 
+from . import browser_checks
 from .models import BrowserAction
 from .util import digest
 
@@ -105,12 +106,12 @@ def design_selection_feedback(expected_urls, selections, public_candidate_urls):
             "\n" + PROTOTYPE_DESIGN_SELECTION_RULE)
 
 
-def prototype_contract():
+def prototype_contract(*, extended=True):
     body = {
         "version": 1,
         "producer": "inspect_prototype",
         "stage": "prototype",
-        "actions": list(get_args(BrowserAction.model_fields["action"].annotation)),
+        "actions": list(get_args(BrowserAction.model_fields["action"].annotation) if extended else browser_checks.BASE),
         "viewports": [{"width": width, "height": height} for width, height in PROTOTYPE_VIEWPORTS],
         "records": ["route/status/errors", "completed_actions/failed_action", "viewport_png/scroll_tiles",
                     "capture_origin/page_dimensions"],
@@ -136,11 +137,16 @@ def prototype_contract():
                       "a user requirement or treat a prior review suggestion as new authority. An explicit user requirement "
                       "for unsupported evidence at this stage remains unresolved; it needs an authorized solution, not a waiver.",
     }
+    if extended:
+        body["ui_checks"] = {"version": browser_checks.VERSION, "guide": browser_checks.GUIDE,
+            "evidence": "Only routes with extended actions or device scopes record input and measurements. "
+                        "Indexes in evidence are relative to that route and device. Other routes retain the "
+                        "two existing viewport checks. The original action list keeps global indexes."}
     return {**body, "hash": digest(body)}
 
 
 def current_prototype_contract(value):
-    return value == prototype_contract()
+    return value == prototype_contract() or value == prototype_contract(extended=False)
 
 
 def source_context(store, artifacts, rid, specification=None):

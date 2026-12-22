@@ -8,6 +8,7 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import Field, ValidationError
 
+from . import browser_checks
 from .errors import AA2Error
 from .faults import StateConflict
 from .models import PreviewSpec, Record
@@ -35,7 +36,7 @@ framework and components, adapting them to the approved experience. In docs/aa2/
 aa2-ui-mapping block containing a JSON object with first_task and scenarios. Each scenario has id (from the
 reference), route (its exact production preview route including any isolated demo state), actions (zero-based
 indexes into preview.actions, one for each original action in order), and task (the UI task implementing it).
-Route names and selectors can change. Preserve the user inputs, operations and assertion values, including
+Route names and selectors can change. Preserve device scopes, user inputs, operations and assertion values, including
 fixture text checks. Equivalent click/check controls may use the appropriate operation. Use the same synthetic data and clock. Additional production setup steps are allowed. At least
 one scenario belongs to first_task, the first comparable UI slice. Its authorized checks must build everything
 its preview consumes. Other mapped UI tasks depend on it. Independent work can run in parallel. A
@@ -104,10 +105,13 @@ def _views(rows, route, sequence):
     result = []
     for size in PROTOTYPE_VIEWPORTS:
         row = by_viewport[size]
-        if (row.get("errors") or not 200 <= row.get("status", 0) < 400 or row.get("actions") != sequence
+        if (row.get("errors") or not 200 <= row.get("status", 0) < 400 or not browser_checks.matches(row, sequence)
                 or not row.get("image_artifact") or not row.get("screenshot")):
             raise AA2Error(f"Unverified UI comparison observation for {route}")
-        result.append({k: row[k] for k in ("viewport", "viewport_height", "image_artifact", "screenshot")})
+        view = {k: row[k] for k in ("viewport", "viewport_height", "image_artifact", "screenshot")}
+        if "ui_checks" in row:
+            view["ui_checks"] = row["ui_checks"]
+        result.append(view)
     return result
 
 
@@ -156,6 +160,11 @@ def scenario_declarations(text, actions, requirements, *, routes=None):
                 target=f"{case.id}/fixture_actions",
                 document_only=bool(fixture_actions) and not case.fixture.strip() and not invalid_indexes)
         sequence = [actions[i] for i in indexes]
+        if fixture_actions and any(not browser_checks.steps_for([actions[i] for i in fixture_actions], width)
+                                   for width, _ in PROTOTYPE_VIEWPORTS):
+            raise ScenarioDeclarationError("scenario_fixture_actions",
+                f"UI scenario {case.id} needs fixture text evidence on each input device.",
+                target=f"{case.id}/fixture_actions")
         result.append({**case.model_dump(), "actions": sequence})
     return result
 
@@ -171,7 +180,7 @@ def observed_reference(text, actions, visuals, requirements, identity):
 
 def _action_values(action):
     verb = action["action"]
-    return ("activate" if verb in {"click", "check"} else verb), action["value"]
+    return ("activate" if verb in {"click", "check"} else verb), action["value"], browser_checks.scope(action)
 
 
 def validate_mapping(mapping, reference, plan):

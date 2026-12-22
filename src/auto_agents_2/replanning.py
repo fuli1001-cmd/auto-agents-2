@@ -6,6 +6,7 @@ The historical best is monotone, so regression/recovery cycles get no repeat cre
 """
 from __future__ import annotations
 
+from .browser_checks import steps_for
 from .evidence import CHECKER_VERSION
 from .util import digest
 
@@ -82,7 +83,7 @@ def browser_criteria(actions, results, *, failure_kind=None) -> dict[str, bool |
     criteria = {}
     for width in (1440, 390):
         by_route = {}
-        for action in actions:
+        for action in steps_for(actions, width):
             by_route.setdefault(action.route, []).append(action.model_dump())
         executed_assertion = False
         observed_failure = False
@@ -91,11 +92,11 @@ def browser_criteria(actions, results, *, failure_kind=None) -> dict[str, bool |
                         and (r.get("route") or "/" + r.get("page", "")) == route), {})
             valid_page = 200 <= row.get("status", 0) < 400
             action_failure = bool(row.get("failed_action") and failure_kind in {
-                "prototype_ambiguous_action", "prototype_text_mismatch"})
+                "prototype_ambiguous_action", "prototype_text_mismatch", "prototype_ui_mismatch"})
             recheck = row.get("failed_recheck") or {}
             completed = row.get("actions", []) if valid_page and (not row.get("errors") or action_failure) else []
             for index, action in enumerate(sequence):
-                if action["action"] not in {"expect_visible", "expect_text"}:
+                if not action["action"].startswith("expect_"):
                     continue
                 prefix = sequence[:index + 1]
                 success = completed[:index + 1] == prefix

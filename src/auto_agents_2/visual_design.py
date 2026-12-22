@@ -308,7 +308,18 @@ DESIGN_SCOPE = (
 )
 
 
+VISUAL_FOCUS = (
+    " For minimal or content-first designs, justify persistent controls and text by the tasks users need "
+    "at a glance. Remove redundant explanations. Keep primary information prominent, essential actions "
+    "discoverable and details reachable. Compare actual visual hierarchy, density and repeated elements "
+    "across realistic states against the assigned aspects of the chosen references. Preserve intentional "
+    "variation. Ground visual requirements in accepted intent and distinguish preferences from defects."
+)
+
+
 def visual_instructions(purpose):
+    from .browser_checks import GUIDE
+
     if purpose in {"clarify", "coverage_review"}:
         return (
             "\nFor UI changes, produce a short visual_brief: audience, primary_task, hierarchy, density, language, "
@@ -317,7 +328,9 @@ def visual_instructions(purpose):
             "import new product needs from design examples. The independent coverage reviewer must reject unsupported "
             "interpretations and unresolved conflicts, not merely verify the cited IDs."
             + DESIGN_SCOPE + " Compare existing DESIGN.md with "
-            "the revised product/visual intent, including outdated interaction or copy promises. When that document "
+            "the revised product/visual intent, including outdated interaction or copy promises. Keep explicit "
+            "layout invariants, input-specific behavior, motion preferences and visual exclusions testable in "
+            "the accepted criteria. When that document "
             "needs synchronization, explicitly include DESIGN.md in narrow prototype_paths and justify it in the "
             "specification. The controller never adds this permission. Preserve unaffected behavior and documents. "
             "Use null for backend-only or unchanged UI; historical missing briefs are not fabricated.\n")
@@ -334,5 +347,6 @@ def visual_instructions(purpose):
             "screenshot observations: hierarchy, density, plain language and component consistency. Machine-checked "
             "evidence bindings do not certify beauty. Aesthetic preferences stay advisory; requirement defects must "
             "cite an accepted criterion and an observed violation. Preserve actions, accessibility, approval, budgets "
-            "and stage boundaries while refining.\n")
+            "and stage boundaries while refining." + VISUAL_FOCUS
+            + (GUIDE if purpose in {'plan', 'plan_patch'} else '') + "\n")
     return ""

@@ -11,8 +11,9 @@ from .util import digest
 
 KEY = "prototype_action_guide"
 STEPS = (
-    "Actions sharing a local route run in order in a fresh context per route and viewport. Use one "
-    "unambiguous selector. click activates, check checks a checkbox or radio, fill replaces input text "
+    "Actions sharing a local route run in order in a fresh context per route and viewport. Use unique "
+    "targets except for multi-element layout checks. Follow controller_prototype_contract.ui_checks "
+    "for new checks and device scopes. click activates, check checks a checkbox or radio, fill replaces input text "
     "with value and press sends the key or shortcut in value. expect_visible waits for visibility. "
     "Keep value empty for actions without a value except the assigned interaction marker on a leading "
     "expect_visible. mouse_down holds the left button and can only be followed by assertions."
@@ -32,7 +33,11 @@ PATHS = (
     "cancel from that form, reopen and check original values. Check stale actions after invalidation. "
     "Use separate routes for distinct terminal states. End each with stable visible assertions; terminal "
     "assertions are rechecked through capture. Keep fixture indexes in the complete expanded list. "
-    "Keep large synthetic media separate from code when scope permits. Do not add out-of-scope files."
+    "Keep large synthetic media separate from code when scope permits. Do not add out-of-scope files. "
+    "When required, check repeated components together with contrasting lengths, states, missing media "
+    "and real transitions. Assert explicit size, truncation and area constraints. Compare positions before "
+    "and after revealing controls. Exercise mouse enter/leave, keyboard focus, real touch and reduced "
+    "motion where relevant. Keep these checks tied to user requirements. Avoid invented numeric thresholds."
 )
 EDIT = (
     "For a local repair you may explicitly encode browser_actions as {mode:'patch', edits, append} "
@@ -123,7 +128,7 @@ def wire_schema(schema, context, frozen, artifacts):
     if not expected or expected != frozen:
         raise StateConflict("Prototype action guide differs from its frozen inputs")
     props = schema["$defs"]["BrowserAction"]["properties"]
-    props["value"]["description"] = TEXT
+    props["value"]["description"] = TEXT + " For layout and motion values follow the ui_checks guide."
     if actions is not None:
         original = schema["properties"]["browser_actions"]
         edit = object_schema({"index": {"type": "integer", "minimum": 0, "maximum": len(actions) - 1},

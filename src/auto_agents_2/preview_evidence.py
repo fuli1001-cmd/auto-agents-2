@@ -5,6 +5,7 @@ import json
 
 from pydantic import Field
 
+from . import browser_checks
 from .builds import verification_commands
 from .design import APPLICATION_VIEWPORTS, inspect_application
 from .errors import PrototypeBrowserError
@@ -124,7 +125,7 @@ class PreviewEvidence:
         return (not report.get("error") and len(rows) == len(expected)
                 and {(row.get("route"), row.get("viewport"), row.get("viewport_height")) for row in rows} == expected
                 and all(not row.get("errors") and 200 <= row.get("status", 0) < 400
-                        and row.get("actions") == [a.model_dump() for a in spec.actions if a.route == row["route"]]
+                        and browser_checks.matches(row, [a.model_dump() for a in spec.actions if a.route == row["route"]])
                         and row.get("image_artifact") and row.get("cleanup") == {
                             "process_stopped": True, "scratch_removed": True} for row in rows))
 
