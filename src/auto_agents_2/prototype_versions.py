@@ -337,10 +337,7 @@ class PrototypeGallery(ExitStack):
         return self.index.url
 
 
-async def choose(engine, rid, pending, identity, gallery):
-    store = engine.store
-    catalog = archive(engine, rid, pending, identity)
-    label, versions = catalog["active"], catalog["versions"]
+def _version_menu(label, versions, pending, study):
     labels = [f"采用 {label} 并继续开发", f"修改 {label}", "按现有需求重新设计", "按指定方向重新设计"]
     values = ["approve", "modify", "redesign", "directed"]
     if len(versions) > 1:
@@ -349,18 +346,78 @@ async def choose(engine, rid, pending, identity, gallery):
     labels.append("变更所有版本适用的产品需求")
     values.append("requirements")
     study_ref = pending.get("visual_study")
-    study = engine.artifacts.json(study_ref) if study_ref else {}
     options = design_choices.alternatives(study)
     if options:
         labels.append(f"为 {label} 改选设计方案并生成修订")
         values.append("design")
+    return {**choice_spec(labels, values), "prototype_version": label,
+            **({"design_study": study_ref["hash"]} if options else {}),
+            "candidate": pending["candidate"]["id"], "review_basis": pending["review"]["basis_hash"]}
+
+
+def revision_parent(store, db, rid, catalog, pending, replans):
+    """Resolve a user-requested fork from the menu and answers in this transaction."""
+    from .artifacts import ArtifactStore
+
+    variant = pending.get("variant") or {}
+    parent = variant.get("parent")
+    versions = catalog.get("versions", {})
+    if (not parent or parent not in versions or catalog.get("selected")
+            or catalog.get("intent") != variant or variant.get("replans") != replans
+            or catalog.get("active") != variant.get("name") or variant["name"] != next_version(versions, parent)
+            or pending["spec"]["contracts"].get("prototype_version") != digest(variant)
+            or pending["request"].get("prototype_version") != variant):
+        return None
+    entry = versions[parent]
+    artifacts = ArtifactStore(store.root, store=store)
+    snapshot = entry["snapshot"]
+    if snapshot["kind"] != "prototype-version":
+        return None
+    archived = artifacts.json(snapshot)["pending"]
+    identity = digest([archived["fingerprint"], digest(archived["document"]["browser_actions"])])
+    if (entry["identity"] != identity or entry["candidate"] != archived["candidate"]["id"]
+            or archived["review"]["approved"] is not True or archived["review"]["candidate_hash"] != identity
+            or pending["request"].get("previous_prototype") != archived["document"]
+            or any(archived[k] != pending[k] for k in ("integration", "baseline_hash", "authority_sources",
+                                                       "brief", "research"))
+            or any(archived["spec"][k] != pending["spec"][k] for k in ("allowed_paths", "sensitive_paths"))):
+        return None
+
+    def answer(qid):
+        row = db.execute("SELECT * FROM questions WHERE id=? AND run_id=? AND artifact_hash=? "
+                         "AND superseded=0 AND answer IS NOT NULL", (qid, rid, identity)).fetchone()
+        return store._question(row) if row else None
+
+    main, feedback = answer(variant["question"]), answer(variant["feedback_question"])
+    study_ref = archived.get("visual_study")
+    study = artifacts.json(study_ref) if study_ref else {}
+    menu = _version_menu(parent, versions, archived, study)
+    if (not main or not feedback or main["key"] != f"{APPROVAL}/history/{main['id']}"
+            or main["interaction"] != menu):
+        return None
+    action = next((o["value"] for o in menu["options"] if o["key"] == main["answer"]), None)
+    if action == "modify" and "design_choice" not in variant:
+        if (feedback["key"] != f"prototype-version/{main['id']}/feedback"
+                or feedback["interaction"] != {"kind": "text"} or not feedback["answer"].strip()
+                or feedback["answer"] != variant["feedback"]):
+            return None
+    elif action == "design" and variant["design_choice"]["study"] == study_ref:
+        design_choices.require_answers(rid, variant, study, main, feedback)
+    else:
+        return None
+    return archived
+
+
+async def choose(engine, rid, pending, identity, gallery):
+    store = engine.store
+    catalog = archive(engine, rid, pending, identity)
+    label, versions = catalog["active"], catalog["versions"]
+    study_ref = pending.get("visual_study")
+    study = engine.artifacts.json(study_ref) if study_ref else {}
     receipt = {}
     url = gallery.show(catalog)
     action = await engine._ask(rid, APPROVAL, f"等待用户审核原型 · 操作目标 {label}\n版本目录与预览 {url}",
-                               identity, {**choice_spec(labels, values), "prototype_version": label,
-                                          **({"design_study": study_ref["hash"]} if options else {}),
-                                          "candidate": pending["candidate"]["id"],
-                                          "review_basis": pending["review"]["basis_hash"]}, _receipt_out=receipt)
+                               identity, _version_menu(label, versions, pending, study), _receipt_out=receipt)
     if action == "approve":
         return
     question = receipt["question"]

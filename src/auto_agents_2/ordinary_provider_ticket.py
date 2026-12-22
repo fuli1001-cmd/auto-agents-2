@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import research_acquisition
+from . import prototype_versions, research_acquisition
 from .artifacts import ArtifactStore
 from .authoring import registered_author_schema
 from .candidate_workspace import CandidateWorkspace
@@ -94,6 +94,11 @@ class OrdinaryTicket:
             from .design_rejection import require_ticket_source
 
             owned = require_ticket_source(store, db, self)
+        if owned and any(key == prototype_versions.CATALOG for key, _ in self.guards):
+            # Questions live outside checkpoint_records. Recheck them at both
+            # reservation and publication, even when the catalog hash still matches.
+            owned = _revision_parent(store, db, self.run, get(prototype_versions.CATALOG),
+                                     get("prototype/pending"), _replans(db, self.run)) is not None
         return owned and (not self.review_sources
                           or _review_sources(store, db, self.run, get) == self.review_sources)
 
@@ -676,12 +681,20 @@ def _bind_clarification_parent(store, db, get, rows, ref, data, candidates):
     raise PolicyViolation("Ordinary provider request lost its archived clarification parent")
 
 
-def _bind_prototype_reentry_parent(db, get, rows, ref, data, candidates):
-    """Bind a normal rollback successor to the original authorized prototype."""
-    pending = rows["prototype/pending"]
-    parent = data["parent"]
-    run_data, = db.execute("SELECT data FROM runs WHERE id = ?", (ref.run,)).fetchone()
-    generation = json.loads(run_data).get("replans", 0) - 1
+def _replans(db, run):
+    run_data, = db.execute("SELECT data FROM runs WHERE id=?", (run,)).fetchone()
+    return json.loads(run_data).get("replans", 0)
+
+
+def _revision_parent(store, db, run, catalog, pending, replans):
+    try:
+        return prototype_versions.revision_parent(store, db, run, catalog or {}, pending, replans)
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, StateConflict):
+        return None
+
+
+def _rollback_parent(get, rows, pending, generation):
+    """Resolve an automatic repair only through its completed gate reset."""
     history_key = f"recovery/gate-history/{generation}"
     history = get(history_key) or {}
     reset = history.get("pending") or {}
@@ -700,8 +713,25 @@ def _bind_prototype_reentry_parent(db, get, rows, ref, data, candidates):
             or permit.get("outcome_hash") != digest(outcome)
             or permit.get("action", {}).get("action") != "prototype"
             or source != {"workspace": pending.get("integration"), "hash": pending.get("baseline_hash")}
-            or permit.get("source_hash") != source["hash"]
-            or pending.get("followup") != 0 or pending.get("refreshed_question_hash")
+            or permit.get("source_hash") != source["hash"]):
+        raise PolicyViolation("Ordinary prototype successor lost its authorized rollback and parent")
+    rows.update({history_key: history, permit_key: permit, "replan_feedback": feedback})
+    return archived
+
+
+def _bind_prototype_reentry_parent(db, get, rows, ref, data, candidates):
+    """Use the same parent selection as CandidatePrototype for author and review."""
+    pending = rows["prototype/pending"]
+    parent = data["parent"]
+    replans = _replans(db, ref.run)
+    if (pending.get("variant") or {}).get("replans") == replans:
+        catalog = rows[prototype_versions.CATALOG] = get(prototype_versions.CATALOG)
+        archived = _revision_parent(candidates.store, db, ref.run, catalog, pending, replans)
+        if not archived:
+            raise PolicyViolation("Prototype revision lost its selected version or original user answers")
+    else:
+        archived = _rollback_parent(get, rows, pending, replans - 1)
+    if (pending.get("followup") != 0 or pending.get("refreshed_question_hash")
             or pending.get("parent") != parent or parent.get("run") != ref.run
             or archived.get("candidate") != parent or archived.get("phase") != "sealed"
             or archived.get("base") != pending.get("base") or pending["base"] != data["baseline_commit"]
@@ -718,7 +748,7 @@ def _bind_prototype_reentry_parent(db, get, rows, ref, data, candidates):
             or initial.get("origin") != "baseline" or initial.get("candidate") != ref.id
             or initial.get("predecessor") != parent.get("seal")):
         raise PolicyViolation("Ordinary prototype successor lost its exact inherited seal")
-    rows.update({history_key: history, permit_key: permit, parent_key: previous, "replan_feedback": feedback})
+    rows[parent_key] = previous
 
 
 def issue(router, stage, context, schema, workspace, run, operation, fresh, access):

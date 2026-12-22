@@ -83,11 +83,15 @@ def apply(study, selection):
 
 def require(engine, rid, variant):
     """Re-derive the selected option from the exact answered menu, including on restart."""
-    binding = variant["design_choice"]
-    ref, selection = binding["study"], binding["selection"]
-    study = engine.artifacts.json(ref)
+    study = engine.artifacts.json(variant["design_choice"]["study"])
     question = engine.store.question(variant["feedback_question"])
     main = engine.store.question(variant["question"])
+    require_answers(rid, variant, study, main, question)
+
+
+def require_answers(rid, variant, study, main, question):
+    binding = variant["design_choice"]
+    ref, selection = binding["study"], binding["selection"]
     parent = variant["parent"]
     expected = menu(study, ref, parent)
     if (not main or not question or not parent or main["superseded"] or question["superseded"]
