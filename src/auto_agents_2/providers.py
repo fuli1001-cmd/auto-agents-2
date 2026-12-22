@@ -46,14 +46,13 @@ from .provider_admission import (
     select_provider,
 )
 from .provider_failure import (
-    CODEX_ROUTING_TIMEOUT,
     COMMAND_DENIAL_DIAGNOSTIC,
     NativeProtocolIncompatible,
     NativeStdoutRejected,
     ProviderFailureFacts,
     denial_diagnostic,
     failure_evidence,
-    routing_timeout,
+    routing_terminal,
     verified_websocket_reconnect,
 )
 from .readview import VIEW_VERSION, create_artifact_view, create_view
@@ -1347,24 +1346,27 @@ class ProviderRouter:
                 def save_failure():
                     nonlocal failure_ref
                     record = failure_record()
-                    if routing_timeout(record):
-                        if shared is not None and shared.purpose == "prototype_review":
+                    if terminal := routing_terminal(record):
+                        if shared is not None and (shared.purpose == "prototype_review" or
+                                shared.purpose == "visual_nomination" and "reference_views" in semantic_context):
                             # Older observations combined protocol anomalies and any -o file
                             # into one flag. Keep new conflicts distinguishable on resume.
-                            record["routing_review_activity"] = "clean"
+                            field = ("routing_review_activity" if shared.purpose == "prototype_review"
+                                     else "routing_screen_activity")
+                            record[field] = "clean"
                             if record.get("unresolved_activity") or decoder.messages:
-                                record["routing_review_activity"] = "conflict"
+                                record[field] = "conflict"
                             elif os.path.lexists(out / "result.json"):
                                 from .safe_files import read_regular
                                 try:
                                     read_regular(out / "result.json", 0)
                                 except (ValueError, OSError):
-                                    record["routing_review_activity"] = "conflict"
+                                    record[field] = "conflict"
                                 else:
-                                    record["routing_review_activity"] = "empty_file"
+                                    record[field] = "empty_file"
                         if decoder.messages or os.path.lexists(out / "result.json"):
                             record["unresolved_activity"] = True
-                        decoder.failure_diagnostic = CODEX_ROUTING_TIMEOUT
+                        decoder.failure_diagnostic = terminal
                     ref = artifact_store.put(record, "provider_failure")
                     retained = {f"provider-failure/{aid}": ref}
                     if shared_launch is not None and isinstance(failure_error, InvalidStructuredResponse):

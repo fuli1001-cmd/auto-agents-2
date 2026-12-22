@@ -72,10 +72,19 @@ def _events(store, db, rid, claim, artifact):
 
 
 def _inspect(engine, db, rid, pending, writer_key, author, cleanup, artifact, request_hash, schema_hash):
+    _require(engine.store.checkpoint_get_db(db, rid, SEQUENCE) == pending["spec"]["generation"])
+    proof, fact = inspect_writer(engine, db, rid, KEY, pending, writer_key, author, cleanup, artifact,
+                                 request_hash, schema_hash, base=pending["base"], parent=pending["parent"])
+    _require(verified_routing_timeout(fact))
+    return proof
+
+
+def inspect_writer(engine, db, rid, owner_key, pending, writer_key, author, cleanup, artifact,
+                   request_hash, schema_hash, *, base, parent):
+    """Verify the original launch and both cleanups. The caller owns terminal eligibility."""
     store, candidates = engine.store, engine.authoring.candidates
     spec = pending["spec"]
-    generation = spec["generation"]
-    operation = f"prototype/workspace/{generation}"
+    operation = f"{spec['operation']}/workspace/{spec['generation']}"
     cfg = engine.config.load()
     selected = engine.config.resolve_ordinary("prototype", config=cfg)
     provider = selected["provider"]
@@ -88,10 +97,10 @@ def _inspect(engine, db, rid, pending, writer_key, author, cleanup, artifact, re
     access = WorkspaceAccess.model_validate(author["access"])
     ref = access.candidate
     _require(selected["kind"] == "codex" and ref and ref.run == rid and access.mode == "candidate_write"
-             and access.purpose == "prototype" and ref.model_dump() == author["candidate"]
+             and access.purpose == spec["purpose"] and ref.model_dump() == author["candidate"]
              and access.input_seal == ref.seal and author["status"] == "dispatched" and "metadata" not in author
              and spec["sensitive_paths"] == cfg.sensitive_paths and get(writer_key) == author
-             and get(KEY) == pending and get(SEQUENCE) == generation and not get("control/cancel")
+             and get(owner_key) == pending and not get("control/cancel")
              and not get("replanning/pending") and not get("recovery/active")
              and source_identity(lambda k: store._submitted_answers(db, rid)
                                  if k == "authority/submitted-answers" else get(k)) == pending["authority_sources"]
@@ -110,7 +119,7 @@ def _inspect(engine, db, rid, pending, writer_key, author, cleanup, artifact, re
              and cleanup["supervisor"] == claim["process_record"])
     transport = _events(store, db, rid, claim, artifact)
     fact = engine.artifacts.json(artifact)
-    _require(verified_routing_timeout(fact) and fact["run_id"] == rid and fact["attempt"] == attempt
+    _require(fact["run_id"] == rid and fact["attempt"] == attempt
              and transport["config_hash"] == selected["fingerprint"]
              and all(fact[k] == transport[k] == claim[k] for k in ("stage", "operation", "provider"))
              and fact["input_identity"] == transport["input_identity"]
@@ -118,7 +127,7 @@ def _inspect(engine, db, rid, pending, writer_key, author, cleanup, artifact, re
     candidate_key = candidates._key(ref.id)
     data = get(candidate_key)
     _require(data and data["status"] == "WRITING" and data["spec"] == spec and data["ref"] == ref.model_dump()
-             and data["baseline_commit"] == pending["base"] and data["parent"] == pending["parent"]
+             and data["baseline_commit"] == base and data["parent"] == parent
              and data["input_seal"] == ref.seal and data["skill_policy_ref"] == get("skills/policy")
              and data["writer"] == {"lease": access.lease, "attempt": author["attempt"], "status": "reserved"})
     candidates.verify_seal(ref, ref.seal)
@@ -128,19 +137,19 @@ def _inspect(engine, db, rid, pending, writer_key, author, cleanup, artifact, re
     # Reconstruct the public pre-launch digest only. The original reservation
     # stays occupied and the normal dispatch path never accepts this as a ticket.
     rows = {candidate_key: data, "skills/policy": get("skills/policy"), "control/cancel": get("control/cancel"),
-            writer_key: author, KEY: pending, slot: None}
+            writer_key: author, owner_key: pending, slot: None}
     if data["parent"]:
         _bind_prototype_reentry_parent(db, get, rows, ref, data, candidates)
     for key in ("invocation/" + operation, "provider-result/" + operation, "candidate-dispatch/" + access.lease):
         _require(get(key) is None)
         rows[key] = None
-    original = OrdinaryTicket(1, store.root, rid, "prototype", operation, "author", "prototype", Path(ref.source),
+    original = OrdinaryTicket(1, store.root, rid, "prototype", operation, "author", spec["purpose"], Path(ref.source),
         provider, selected["kind"], selected["fingerprint"], author["attempt"], digest(access.model_dump()),
         digest(ref.seal), schema_hash, request_hash, writer_key,
         tuple((key, digest(value)) for key, value in sorted(rows.items())), ())
     _require(digest(original.public_record()) == claim["owner"])
     return {"owner": pending, "author": author, "candidate": data, "claim_key": slot, "claim": claim,
-            "cleanup": cleanup, "provider_cleanup": transport, "failure": artifact}
+            "cleanup": cleanup, "provider_cleanup": transport, "failure": artifact}, fact
 
 
 async def recover(controller, rid, pending):

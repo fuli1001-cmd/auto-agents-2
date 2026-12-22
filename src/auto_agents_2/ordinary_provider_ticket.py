@@ -486,6 +486,9 @@ def _phase_owner(router, get, rows, stage, context, schema, workspace, run, oper
                 or writer.get("context") != context or writer.get("candidate") != ref.model_dump()
                 or writer.get("access") != access.model_dump() or writer.get("status") != "dispatched"):
             raise PolicyViolation("Visual study lost its registered author input")
+        if "reference_screens" in spec["contracts"] and spec["generation"] > 1:
+            from .screen_interruption import require_successor
+            require_successor(router, get, pending, data["baseline_commit"])
         rows.update({owner: pending, slot: writer})
         return slot, writer["attempt"]
     if author:

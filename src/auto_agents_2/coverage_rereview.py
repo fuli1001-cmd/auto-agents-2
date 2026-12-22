@@ -87,8 +87,13 @@ def _material_identity(row, store, run, attempt, workspace, candidate):
     """Compare retained inputs by file role; attempt scratch has already been released."""
     from .review_materials import ReviewMaterials
 
+    return material_identity(row, store, run, attempt, ReviewMaterials.for_candidate(store, candidate, workspace))
+
+
+def material_identity(row, store, run, attempt, inputs):
+    """Check the same immutable mounts for readers and a writer's public Git view."""
     manifest = row["review_inputs"]
-    _require(manifest["version"] == candidate.version and manifest["workspace"] == str(workspace)
+    _require(manifest["version"] == inputs.comparison and manifest["workspace"] == str(inputs.workspace)
              and manifest["hash"] == digest({k: v for k, v in manifest.items() if k != "hash"}),
              "Coverage review material manifest changed")
     attempt_root = store.root / "attempts" / run / attempt
@@ -105,14 +110,14 @@ def _material_identity(row, store, run, attempt, workspace, candidate):
         relative = path.relative_to(artifacts)
         _require(len(relative.parts) == 2 and re.fullmatch("[0-9a-f]{64}", path.name)
                  and relative.parts[0] == path.name[:2] and entry["sha256"] == path.name
-                 and _file(path, candidate.version, store.root, archive=True) == entry,
+                 and _file(path, inputs.comparison, store.root, archive=True) == entry,
                  "Admitted coverage attachment changed")
         projection[relative.as_posix()] = entry
-        if candidate.version == 2:
+        if inputs.comparison == 2:
             # v2 normalizes public Git modes. Operator approval still binds exact attachment access.
             modes[relative.as_posix()] = path.lstat().st_mode
     _require(manifest["projections"] == ({str(attempt_root / "artifact-view"): projection} if files else {})
-             and ReviewMaterials.for_candidate(store, candidate, workspace).snapshot == manifest["snapshot"],
+             and inputs.snapshot == manifest["snapshot"],
              "Coverage artifact projection or source snapshot changed")
     bundle = {k: v for k, v in row.items() if k not in {"review_inputs", "input", "materials"}}
     if modes:

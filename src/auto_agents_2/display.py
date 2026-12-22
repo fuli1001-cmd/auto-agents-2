@@ -42,6 +42,8 @@ def runtime_instructions(project, preview=None, *, runtime_ready=True):
 def agent_label(data):
     stage, operation = data["stage"], data.get("operation", "")
     label = STAGE_LABELS.get(stage, "正在处理项目")
+    if stage == "prototype" and operation.startswith("ui_design/study/") and "/screens/workspace/" in operation:
+        label = "核对补充参考截图" if "/more/screens/" in operation else "核对参考截图"
     if stage == "implement":
         label = {"dependencies": "修复依赖清单", "checks": "修复检查问题"}.get(data.get("repair_kind"), label)
     for key, value in (("prototype-review", "原型自动审查"), ("reintegration-prototype", "集成后原型审查"),
@@ -60,6 +62,7 @@ def agent_label(data):
 
 
 FAILURE_REASONS = {
+    "workspace routing discovery failed": "Codex 工作区路由发现失败，未取得模型回复",
     "workspace routing discovery timed out": "Codex 工作区路由发现超时，未取得模型回复",
     "provider response incomplete (max_output_tokens)": "模型回复过长，未能完整返回",
     "provider 限流或容量不足": "模型服务当前繁忙",

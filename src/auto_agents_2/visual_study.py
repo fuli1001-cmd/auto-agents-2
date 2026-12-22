@@ -215,6 +215,9 @@ async def _author(engine, rid, base, operation, purpose, paths, request):
         study_interruption.publish(engine, rid, base, interrupted, owner)
     elif previous != owner:
         raise StateConflict("Visual author input changed during a frozen operation")
+    if "reference_screens" in contracts:
+        from . import screen_interruption
+        return await screen_interruption.generate(engine, owner, base)
     return await engine.authoring.generate(spec, base, request)
 
 

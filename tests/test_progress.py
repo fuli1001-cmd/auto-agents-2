@@ -184,6 +184,7 @@ def test_timeout_keyword_is_not_a_provider_timeout_verdict():
 @pytest.mark.parametrize("diagnostic, reason", [
     ("provider 连接异常", "与模型服务的连接出现问题"),
     ("workspace routing discovery timed out", "Codex 工作区路由发现超时"),
+    ("workspace routing discovery failed", "Codex 工作区路由发现失败"),
     ("EXAMPLE_PRIVATE_DETAIL", "具体原因尚未确认"),
 ])
 def test_provider_switch_and_failure_message(diagnostic, reason):

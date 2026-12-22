@@ -1,4 +1,4 @@
-"""Corroborate an interrupted read-only Codex review without resuming its CLI session."""
+"""Corroborate a failed Codex turn without resuming its CLI session."""
 from __future__ import annotations
 
 import json
@@ -15,6 +15,7 @@ from .provider_failure import (
     CODEX_ROUTING_TIMEOUT,
     native_signals,
     routing_failure_events,
+    routing_terminal,
     stderr_classification,
     verified_routing_diagnostics,
     verified_routing_timeout,
@@ -39,7 +40,7 @@ def _open(home, name):
     return db
 
 
-def _native_failure(work, start, end, material, profile):
+def _native_failure(work, start, end, material, profile, *, message=CODEX_ROUTING_TIMEOUT, before_input=None):
     """Match exactly one exec, one failed turn and just its input, never other conversations."""
     home = _configured_codex_home(_linux_login()[1])
     with closing(_open(home, "state_5.sqlite")) as state:
@@ -61,7 +62,7 @@ def _native_failure(work, start, end, material, profile):
             turn, root, status, error, started, finished, first, last, offset = turns[0]
             _require(turn == root and status == "failed" and last is None and first
                      and created // 1000 <= started <= finished <= updated // 1000
-                     and json.loads(error) == {"message": CODEX_ROUTING_TIMEOUT, "codexErrorInfo": "other",
+                     and json.loads(error) == {"message": message, "codexErrorInfo": "other",
                                                "additionalDetails": None, "misalignment": None})
             _require(offset and history.execute(
                 "SELECT next_rollout_byte_offset FROM thread_history_projection_state WHERE thread_id=?",
@@ -70,15 +71,21 @@ def _native_failure(work, start, end, material, profile):
                 "SELECT turn_id,item_id,item_type,item_json FROM thread_items WHERE thread_id=? LIMIT 2",
                 (thread,)).fetchall()
             _require(len(items) == 1 and items[0][:3] == (turn, first, "userMessage"))
+            timing = []
+            if before_input is not None:
+                created_ms, = history.execute(
+                    "SELECT created_at_ms FROM thread_items WHERE thread_id=?", (thread,)).fetchone()
+                _require(before_input * 1000 < created_ms <= updated and started <= created_ms // 1000 <= finished)
+                timing.append(created_ms)
             item = json.loads(items[0][3])
             expected = [{"type": "localImage", "detail": None, "path": m["location"]}
                         for m in material["materials"] if m["purpose"] == "image"]
             expected.append({"type": "text", "text": prompt, "text_elements": []})
             _require(item["type"] == "userMessage" and item["id"] == first and item["content"] == expected)
-            return digest([thread, turn, created, updated, model, effort, error, started, finished, offset, item])
+            return digest([thread, turn, created, updated, model, effort, error, started, finished, offset, item, *timing])
 
 
-def _startup_diagnostics(fact, outputs, start, end):
+def _startup_diagnostics(fact, outputs, start, end, *, screen=False):
     """An unclassified startup line stays unknown. It cannot prove a failed turn."""
     lines = fact.get("stderr_lines", [])
     stream = fact.get("streams", {}).get("stderr", {})
@@ -92,10 +99,36 @@ def _startup_diagnostics(fact, outputs, start, end):
     _require(stderr_classification("codex", lines[0], timestamp=lines[0]["timestamp"]) == CODEX_MODEL_REFRESH_TIMEOUT)
     diagnostics = [when for when, row in outputs if row["stream"] == "stderr"]
     first_error = next((when for when, row in outputs if row["detail"] == "provider 报错"), None)
-    _require(len(diagnostics) == 2 and first_error and diagnostics[-1] < first_error < end)
-    for line, received in zip(lines, diagnostics, strict=True):
-        stamp = datetime.strptime(line["timestamp"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
-        _require(start <= stamp.timestamp() <= received < first_error)
+    stamps = [datetime.strptime(line["timestamp"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+        tzinfo=timezone.utc).timestamp() for line in lines]
+    _require(first_error and first_error < end)
+    if screen:
+        _require(start <= stamps[0] <= stamps[1] < first_error)
+    if screen and len(diagnostics) == 1:
+        # Progress coalesces stderr for one second after turn.started. The second
+        # timestamp must also predate the sole input in the native history.
+        waiting = [when for when, row in outputs if row["detail"] == "等待模型响应"]
+        _require(len(waiting) == 1 and stamps[0] <= diagnostics[0] < waiting[0] <= stamps[1] < waiting[0] + 1)
+    else:
+        _require(len(diagnostics) == 2 and all(start <= stamp <= received < first_error
+                                               for stamp, received in zip(stamps, diagnostics, strict=True)))
+    return stamps[1]
+
+
+def corroborate_screens(fact, work, material, profile, start, end, outputs):
+    """A screen writer always needs independent evidence, even for a clean error stream."""
+    terminal = routing_terminal(fact)
+    activity = fact.get("routing_screen_activity", "clean")
+    _require(fact["stage"] == "prototype" and activity in {"clean", "empty_file"}
+             and (activity == "empty_file") == bool(fact.get("unresolved_activity"))
+             and routing_failure_events(fact, screen=True))
+    unknown = not verified_routing_diagnostics(fact)
+    before_input = _startup_diagnostics(fact, outputs, start, end, screen=True) if unknown else None
+    # Explicit launch arguments take precedence. Display fields cover native profile defaults.
+    effective = {"display_" + key: profile.get(key) or profile.get("display_" + key)
+                 for key in ("model", "effort")}
+    proof = _native_failure(work, start, end, material, effective, message=terminal, before_input=before_input)
+    return {"message": terminal, "native_proof": proof, "unclassified_startup": unknown}
 
 
 def corroborate(fact, work, material, profile, start, end, outputs):
