@@ -2,6 +2,8 @@
 from html import escape
 
 from .design_choices import alternatives, groups
+from .reference_options import SECTIONS
+from .reference_plan import EXTRA_LABELS
 from .util import atomic_write
 from .visual_parameters import LABELS
 
@@ -45,11 +47,16 @@ def design_input(study):
         lines.append("<p>用户选择样稿 " + escape(user["sample"].upper()) + "</p>")
     for ref, aspect in user.get("use", {}).items():
         lines.append("<p>" + escape(ref + " · " + aspect) + "</p>")
+    if user.get("confirmation"):
+        lines.append("<h4>已确认的适配方案</h4>")
+        for field, heading in SECTIONS.items():
+            lines.append(f"<p><strong>{heading}</strong>　{escape(user['summary'][field])}</p>")
     for note in [user.get("idea"), *user.get("changes", [])]:
         if note:
             lines.append("<p>" + escape(note) + "</p>")
-    for row in user.get("preferences", []):
-        lines.append("<p>" + escape(row["question"] + "　" + row["answer"]) + "</p>")
+    for row in [*user.get("prior_preferences", []), *user.get("preferences", [])]:
+        value = row.get("value", "")
+        lines.append("<p>" + escape(row["question"] + "　" + row["answer"] + (" · " + value if value else "")) + "</p>")
     return "".join(lines)
 
 
@@ -67,7 +74,8 @@ def decisions(gallery, study):
     if scope := study.get("visual_scope"):
         lines.append("<p>" + escape(scope) + "</p>")
     for fixed in study.get("fixed_parameters", []):
-        lines.append(f'<p>{LABELS[fixed["kind"]]} · 需求指定　{escape(fixed["quote"])}'
+        heading = EXTRA_LABELS.get(fixed["kind"]) or LABELS[fixed["kind"]]
+        lines.append(f'<p>{heading} · 需求指定　{escape(fixed["quote"])}'
                      f'　<small>{escape(fixed["origin"])}</small></p>')
     if study.get("parameter_gap"):
         lines.append("<p>" + escape(study["parameter_gap"]) + "</p>")

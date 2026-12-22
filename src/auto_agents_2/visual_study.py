@@ -101,9 +101,13 @@ class ReferenceNomination(ScopedNomination):
     reference_notes: list[reference_plan.PageNote] = Field(max_length=5)
 
 
+class GuidedNomination(ReferenceNomination):
+    fixed_parameters: list[reference_plan.FixedPreference] = Field(default_factory=list)
+
+
 def nomination_from(data):
     if "reference_notes" in data:
-        return ReferenceNomination.model_validate(data)
+        return GuidedNomination.model_validate(data)
     return (ScopedNomination if "visual_scope" in data else Nomination).model_validate(data)
 
 
@@ -185,9 +189,9 @@ async def _author(engine, rid, base, operation, purpose, paths, request):
             request = frozen
     contracts = {"visual_study": digest(request), "authority": digest(authority)}
     if purpose == SELECT and "reference_views" in request:
-        contracts["reference_screens"] = "1"
+        contracts["reference_screens"] = "2" if "design_constraints" in request else "1"
     elif purpose in (SELECT, CHOOSE) and request.get("design_mode") == "reference":
-        contracts["reference_design"] = "1"
+        contracts["reference_design"] = "2" if request.get("guided_selection") else "1"
     if (purpose == SELECT and request.get("decision_scope") or purpose == CHOOSE and request.get("parameter_brief")):
         contracts["design_decisions"] = "1"
     if (purpose == PAIR and "interaction_options" in request
@@ -245,11 +249,15 @@ async def _judgment(engine, rid, base, operation, purpose, filename, request, va
                 request = {**retry, "correction": str(exc) + ". Return a complete corrected proposal for the same inputs."}
 
 
-async def inspect_screens(engine, rid, work, base, key, nomination, acquisition, table, catalog, exclude):
+async def inspect_screens(engine, rid, work, base, key, nomination, acquisition, table, catalog, exclude,
+                          constraints, earlier=()):
     """Freeze the images before asking the visual author to identify what they show."""
     slot = key + "/screens"
     saved = engine.store.get(rid, slot, {})
-    binding = digest([table, nomination.key_page, nomination.visual_scope, sorted(exclude)])
+    inputs = [table, nomination.key_page, nomination.visual_scope, sorted(exclude)]
+    if "request" not in saved or "design_constraints" in saved["request"]:
+        inputs.extend([constraints, earlier])
+    binding = digest(inputs)
     if "request" not in saved:
         views = await reference_previews.collect(acquisition, work, table)
         saved["binding"] = binding
@@ -262,7 +270,9 @@ async def inspect_screens(engine, rid, work, base, key, nomination, acquisition,
                                   for row in catalog if row["url"] not in exclude],
             "allow_replacements": bool(exclude),
             "already_tried": sorted(exclude),
-            "instruction": reference_previews.INSPECT,
+            "design_constraints": constraints,
+            "earlier_families": list(earlier),
+            "instruction": reference_previews.INSPECT + reference_previews.MATCH,
         }
         engine.store.checkpoint(rid, slot, saved)
     request = saved["request"]
@@ -274,19 +284,19 @@ async def inspect_screens(engine, rid, work, base, key, nomination, acquisition,
         saved["review"], _ = await _judgment(engine, rid, base, slot, SELECT, "screens.md", request,
                                               lambda proposal: proposal.model_dump())
         engine.store.checkpoint(rid, slot, saved)
-    review = reference_previews.ScreenReview.model_validate(saved["review"])
+    review = reference_previews.review_schema(request).model_validate(saved["review"])
     return reference_previews.select(review, request["reference_views"], table), review.replacement_urls
 
 
 async def reference_screens(engine, rid, work, base, key, acquisition, table, materials, nomination, required,
-                            catalog, excluded, *, allow_replacements):
+                            catalog, excluded, *, allow_replacements, constraints):
     if not table and not (nomination.catalog_urls or nomination.public_examples):
         return table, materials, []
     candidates = list(table.values())
     tried = {*excluded, *nomination.catalog_urls, *nomination.public_examples,
              *(row["url"] for row in table.values()), *(g["source"] for g in materials["gaps"])}
     entries, proposed = await inspect_screens(engine, rid, work, base, key, nomination, acquisition,
-                                              table, catalog, tried if allow_replacements else set())
+                                              table, catalog, tried if allow_replacements else set(), constraints)
     extra_urls = []
     initial = reference_previews.arrange(entries, required)
     if allow_replacements and sum(row["screen"]["role"] == "main" for row in initial.values()) < 3:
@@ -300,8 +310,10 @@ async def reference_screens(engine, rid, work, base, key, acquisition, table, ma
                 engine.store.checkpoint(rid, slot, batch)
             additional = source_table(engine, batch)
             if additional:
+                earlier = [row["screen"]["family"] for row in initial.values()
+                           if row.get("screen", {}).get("family")]
                 more, _ = await inspect_screens(engine, rid, work, base, slot, nomination, acquisition,
-                                                 additional, [], set())
+                                                 additional, [], set(), constraints, earlier)
                 entries.extend(more)
             materials = {**materials, "sources": materials["sources"] + batch["sources"],
                          "gaps": materials["gaps"] + batch["gaps"]}
@@ -314,6 +326,57 @@ async def reference_screens(engine, rid, work, base, key, acquisition, table, ma
             if item["url"] in required:
                 entries.append({**item, "required_only": True})
     return reference_previews.arrange(entries, required), {**materials, "gaps": gaps}, extra_urls
+
+
+def _documents(table):
+    return {k: {"url": v["url"], "document": v["document"]} for k, v in table.items() if "document" in v}
+
+
+async def _reference_decision(engine, rid, base, key, common, nomination, required, table, choice,
+                              result, inherited, interactive, prior):
+    store = engine.store
+    saved = store.get(rid, key, {})
+    if "decision" in saved:
+        return saved["decision"]
+    tasks = nomination.interaction_tasks
+    documents = result.get("interaction_sources", {})
+    targets = {}
+    if not inherited and not choice["delegated"]:
+        targets = reference_plan.open_preferences(tasks, {f.kind for f in nomination.fixed_parameters},
+                                                   guided=interactive)
+        for item in choice.get("prior_preferences", []):
+            targets.pop(item["target"], None)
+
+    def validate(value):
+        bound = reference_plan.bind(engine.artifacts, table, value, targets)
+        bound["interactions"] = interaction.bind_choices(
+            engine.artifacts, tasks, [c.choice() for c in value.direct_interactions], documents,
+            result.get("interaction_lookup"), direct=True)
+        return bound
+
+    previous = store.get(rid, key + "/direction/owner")
+    query = {
+        **common, "references": table, "reference_choice": choice, "open_preferences": targets,
+        "required_source_ids": [r for r, row in table.items() if row["url"] in required],
+        "explore": nomination.explore, "key_page": nomination.key_page,
+        "interaction_tasks": [t.model_dump() for t in tasks], "interaction_sources": documents,
+        "visual_scope": result.get("visual_scope"), "fixed_parameters": result.get("fixed_parameters"),
+        "instruction": reference_plan.DIRECT + " " + interaction.EVIDENCE}
+    if interactive:
+        query["guided_selection"] = True
+        query["instruction"] += reference_plan.GUIDE
+        if prior:
+            query["prior_plan"] = prior
+    if "interaction_lookup" in result:
+        query["interaction_lookup"] = result["interaction_lookup"]
+        query["interaction_gaps"] = result["interaction_gaps"]
+        query["instruction"] += interaction_catalog.DECIDE
+    with observe_activity(store, rid, "按所选参考拟定设计"):
+        saved["decision"], _ = await _judgment(
+            engine, rid, base, key + "/direction", CHOOSE, "direction.md",
+            previous["request"] if previous else query, validate)
+        store.checkpoint(rid, key, saved)
+    return saved["decision"]
 
 
 async def prepare_study(engine, rid, work, base, specification, request, cfg, *, compare=False,
@@ -464,6 +527,7 @@ async def _prepare_study(engine, rid, work, base, specification, request, cfg, *
                 engine, rid, base, key + "/select", SELECT, "selection.md",
                 previous["request"] if previous else {
                     **common, "decision_scope": 1,
+                    **({"guided_selection": True} if direct and not inherited else {}),
                     "reference_catalog": [{k: v for k, v in row.items() if k not in {"pinned_document", "revision"}}
                                           for row in saved["catalog"]],
                     **({"catalog_gap": "The user elected original design after a catalog outage. Supply only "
@@ -548,34 +612,50 @@ async def _prepare_study(engine, rid, work, base, specification, request, cfg, *
     if direct and inherited:
         by_url = {row["url"]: row for row in table.values()}
         table = {ref["id"]: by_url[ref["url"]] for ref in result.get("selection", {}).get("references", [])}
+    guided = False
     if direct and not inherited:
-        extra_urls = []
         legacy = "gallery_version" not in saved and dialogue.answered_shortlist(table, materials, nomination, required)
+        extra_urls = []
         if not legacy:
             if "gallery_version" not in saved:
-                saved["gallery_version"] = 1
+                saved["gallery_version"] = 2
                 store.checkpoint(rid, key, saved)
+            constraints = {"brief": specification.get("visual_brief"),
+                           "fixed": [f.model_dump() for f in nomination.fixed_parameters],
+                           "feedback": (common.get("prototype_version") or {}).get("feedback")}
             with observe_activity(store, rid, "核对关键页面截图并补充设计参考"):
                 table, materials, extra_urls = await reference_screens(
                     engine, rid, work, base, key, acquisition, table, materials, nomination, required,
-                    saved["catalog"], refresh.get("exclude", []),
+                    saved["catalog"], refresh.get("exclude", []), constraints=constraints,
                     allow_replacements=not no_catalog and not materials.get("original_requested"))
-        selection = await dialogue.choose_reference(acquisition, work, table, materials, nomination, required,
-                                                    legacy=legacy)
+            # Upgrade an unanswered gallery without fetching or renumbering its frozen images.
+            if saved["gallery_version"] == 1 and not dialogue.answered_shortlist(
+                    table, materials, nomination, required, legacy=False):
+                saved["gallery_version"] = 2
+                store.checkpoint(rid, key, saved)
+            guided = saved["gallery_version"] == 2
+
+        gallery, available = table, materials
+
+        async def pick_reference():
+            selection = await dialogue.choose_reference(acquisition, work, gallery, available, nomination, required,
+                                                        legacy=legacy, guided=guided)
+            if selection is None:
+                excluded = [*refresh.get("exclude", []), *nomination.catalog_urls, *nomination.public_examples, *extra_urls]
+                saved["refresh"] = {"exclude": sorted(set(excluded) - set(required)), "receipts": dialogue.receipts}
+                store.checkpoint(rid, key, saved)
+            return selection
+
+        selection = await pick_reference()
         if selection is None:
-            excluded = [*refresh.get("exclude", []), *nomination.catalog_urls, *nomination.public_examples, *extra_urls]
-            saved["refresh"] = {"exclude": sorted(set(excluded) - set(required)), "receipts": dialogue.receipts}
-            store.checkpoint(rid, key, saved)
             return {"refresh": saved["refresh"]}
         table, materials, result["design_input"] = selection
-        result["materials"] = materials
-        # Do not steer the author toward rejected options or expose a supplied local path.
         result["nomination"] = {"key_page": nomination.key_page}
     visual = bool(table and not inherited and not direct)
     tasks = nomination.interaction_tasks
     documents = {}
     if tasks:
-        documents = {k: {"url": v["url"], "document": v["document"]} for k, v in table.items() if "document" in v}
+        documents = _documents(table)
         skipped = {g["source"] for g in materials["gaps"]}
         if no_catalog or materials.get("original_requested"):
             urls = []
@@ -601,18 +681,54 @@ async def _prepare_study(engine, rid, work, base, specification, request, cfg, *
     if isinstance(nomination, ScopedNomination) and not inherited:
         result["visual_scope"] = nomination.visual_scope
         result["fixed_parameters"] = [fixed.model_dump() for fixed in nomination.fixed_parameters]
-    if visual or tasks or assess or (direct and not inherited):
-        if direct:
-            targets = {} if inherited or result["design_input"]["delegated"] else reference_plan.open_preferences(
-                tasks, {f.kind for f in nomination.fixed_parameters})
-
+    if direct and (tasks or not inherited):
+        choice = result["design_input"]
+        prior = None
+        while True:
+            interactive = guided and not choice["delegated"]
+            # Keep each draft and its correction bound to the exact sequence of earlier answers.
+            draft_key = key + "/" + digest(dialogue.receipts) if guided else key
+            decision = await _reference_decision(engine, rid, base, draft_key, common, nomination, required,
+                                                 table, choice, result, inherited, interactive, prior)
+            if not interactive:
+                if not guided:
+                    saved["decision"] = decision
+                if not inherited:
+                    choice["preferences"] = await dialogue.preferences(decision["preferences"])
+                break
+            action, updated = await dialogue.confirm_plan(decision, choice, gallery, required)
+            if action == "accept":
+                choice = updated
+                result["instruction"] += reference_plan.CONFIRMED
+                break
+            if action == "reselect":
+                selection = await pick_reference()
+                if selection is None:
+                    return {"refresh": saved["refresh"]}
+                table, materials, choice = selection
+                prior = None
+            else:
+                choice = updated
+                table, materials = design_dialogue.selected_materials(gallery, available, choice["use"])
+                prior = {"plan": decision["reference_plan"]["plan"], "summary": decision["summary"]}
+            if tasks:
+                result["interaction_sources"] = {**_documents(table), **guides}
+        if not inherited:
+            result["materials"] = materials
+            result["design_input"] = {**choice, "receipts": dialogue.receipts}
+            chosen = decision["reference_plan"]
+            if table:
+                result["selection"] = chosen
+                result["primary"] = chosen["references"][0]["url"]
+                result["decision"] = {"directions": [], "comparisons": []}
+            else:
+                result["original_plan"] = chosen["plan"]
+            result["reason"] = chosen["plan"]["reason"]
+            result["instruction"] += reference_plan.APPLY
+        if tasks:
+            result["interactions"] = decision["interactions"]
+    elif visual or tasks or assess:
         def validate(value):
-            if direct:
-                bound = reference_plan.bind(engine.artifacts, table, value, targets)
-                bound["interactions"] = interaction.bind_choices(
-                    engine.artifacts, tasks, [c.choice() for c in value.direct_interactions], documents,
-                    result.get("interaction_lookup"), direct=True)
-                return bound
             errors, bound = [], {}
             try:
                 if visual:
@@ -649,11 +765,6 @@ async def _prepare_study(engine, rid, work, base, specification, request, cfg, *
                     for i, task in enumerate(tasks, 1)},
                 "instruction": (SELECT_INSTRUCTION if visual else
                     "Keep project styling. Return empty comparisons and directions. No edits.") + interaction.DECIDE}
-            if direct:
-                query.pop("interaction_options_rule")
-                query.update(references=table, reference_choice=result["design_input"], open_preferences=targets,
-                             visual_scope=result.get("visual_scope"), fixed_parameters=result.get("fixed_parameters"),
-                             instruction=reference_plan.DIRECT + " " + interaction.EVIDENCE)
             if assess:
                 query.update(parameter_brief=nomination.visual_scope, parameter_origins=list(origins),
                              fixed_parameters=result["fixed_parameters"])
@@ -662,23 +773,11 @@ async def _prepare_study(engine, rid, work, base, specification, request, cfg, *
                 query["interaction_lookup"] = result["interaction_lookup"]
                 query["interaction_gaps"] = result["interaction_gaps"]
                 query["instruction"] += interaction_catalog.DECIDE
-            with observe_activity(store, rid, "按所选参考拟定设计" if direct else "比较视觉与交互方案"):
+            with observe_activity(store, rid, "比较视觉与交互方案"):
                 saved["decision"], _ = await _judgment(
                     engine, rid, base, key + "/direction", CHOOSE, "direction.md",
                     previous["request"] if previous else query, validate)
                 store.checkpoint(rid, key, saved)
-        if direct and not inherited:
-            result["design_input"].update(preferences=await dialogue.preferences(saved["decision"]["preferences"]),
-                                          receipts=dialogue.receipts)
-            chosen = saved["decision"]["reference_plan"]
-            if table:
-                result["selection"] = chosen
-                result["primary"] = chosen["references"][0]["url"]
-                result["decision"] = {"directions": [], "comparisons": []}
-            else:
-                result["original_plan"] = chosen["plan"]
-            result["reason"] = chosen["plan"]["reason"]
-            result["instruction"] += reference_plan.APPLY
         if visual:
             result["decision"] = {k: saved["decision"][k] for k in ("comparisons", "directions")}
             directions = result["decision"]["directions"]

@@ -1,16 +1,22 @@
 """A single design brief bound to the reference pages selected by the user."""
 from __future__ import annotations
 
-from pydantic import Field
+import re
+from typing import Annotated, Literal
+
+from pydantic import Field, StringConstraints
 
 from . import interaction_design as interaction
 from .design_direction import Text
 from .errors import InvalidStructuredResponse
 from .models import Record, WorkspaceMetadata
-from .visual_parameters import LABELS
+from .visual_parameters import LABELS, FixedParameter, Kind, tokens
+
+EXTRA_LABELS = {"layout": "主要内容组织", "hierarchy": "信息及操作主次", "typography": "文字风格",
+                "navigation": "导航方式", "radius": "圆角"}
 
 NOMINATE = (
-    " Identify the product type, primary content and tasks. Recommend three to five suitable, distinct "
+    " Identify the product type, primary content and tasks. Recommend up to five suitable, distinct "
     "specific interfaces for the SAME representative key_page task in different products. Prioritize "
     "comparable full screens with enough visible content to choose the overall design. Prefer official "
     "product screenshots, public working demos and product pages with actual interface illustrations. "
@@ -19,12 +25,35 @@ NOMINATE = (
     "or public official examples. For every catalog_urls then public_examples entry supply one reference_notes "
     "row in that order. Describe the page, visual characteristics to look for, task fit and adaptation limits "
     "in the user's language. These are recommendations before acquisition. Never claim a capture was observed. "
-    "Rank recommendations in descending order of fit. Respect the product's stated design intent. "
+    "Rank recommendations by fit to required layout, visual emphasis, content proportions and density. "
+    "Seek alternative looks within those constraints. Do not fill slots with generic industry examples. "
+    "Preserve fixed aspects and open questions separately in visual_scope, including responsive behavior. "
     "Include every explicitly required site in required with an exact user quote. Exclude all "
     "excluded_references. Supply fewer options if needed and explain omissions. Name a representative "
     "key_page. In visual_scope identify consequential open visual choices based on content, devices and tasks. "
-    "Record only explicit fixed_parameters with verbatim quotes at their own origins. Leave compare_parameters "
+    "Record only explicit fixed_parameters with verbatim quotes at their own origins. Density here "
+    "means spacing, emphasis means action accent color, media_ratio means container aspect ratio. "
+    "Do not infer fixed spacing from a text line count, or color from content priority. Leave compare_parameters "
     "and explore false. Do not edit files."
+)
+GUIDE = (
+    " In the same answer give a short user-facing summary: borrow (what to keep), omit (what to leave "
+    "out), adjust (how to fit this product). Avoid jargon, URLs and new requirements. For an original "
+    "direction explain the intended emphasis instead of inventing a reference. Incorporate changes in "
+    "order, latest explicit feedback first in priority. Keep earlier explicit choices unless superseded. "
+    "Only ask zero to three consequential, unresolved preferences. Never reopen fixed requirements, "
+    "settled choices or the same decision under another key. Give distinct, short option labels. "
+    "Put the recommended option FIRST, consistent with the plan, and give one short reason per question. "
+    "For visual options provide value for a schematic preview: theme = four space-separated #RRGGBB "
+    "colors (canvas, surface, ink, muted), emphasis = two (accent, on-accent), media_ratio = W:H, "
+    "columns = 1..12, density = gap in px, content_width = width in px, radius = corner radius in px, "
+    "navigation = top/side/bottom, layout = grid/list/split/stack. Use empty values for other questions "
+    "and describe the behavior in the labels. No markup. Do not request a second prototype."
+)
+CONFIRMED = (
+    " Apply the confirmed design_input.summary and preferences. Each preference's answer and optional "
+    "value supersede the draft plan for that aspect. Respect custom answers, user changes and later "
+    "version feedback. Delegated defaults are design judgments, not additional user requirements."
 )
 DIRECT = (
     " Adapt ONE direction from the selected references and reference_choice. Honor the primary and supporting "
@@ -57,6 +86,10 @@ class PageNote(Record):
     features: Text
     fit: Text
     limits: Text
+
+
+class FixedPreference(FixedParameter):
+    kind: Literal[Kind, "layout", "hierarchy", "typography", "navigation", "radius"]
 
 
 class Adaptation(Record):
@@ -97,9 +130,55 @@ class ReferencePlan(WorkspaceMetadata):
     questions: list[Preference] = Field(max_length=3)
 
 
-def open_preferences(tasks, fixed):
-    keys = {key: text for key, text in LABELS.items() if key not in fixed}
-    keys.update(layout="主要内容组织", hierarchy="信息及操作主次", typography="文字风格", navigation="导航方式")
+Brief = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+
+
+class Summary(Record):
+    borrow: Brief
+    omit: Brief
+    adjust: Brief
+
+
+class Option(Record):
+    label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+    value: Annotated[str, StringConstraints(strip_whitespace=True, max_length=80)]
+
+
+class GuidedPreference(Preference):
+    options: list[Option] = Field(min_length=2, max_length=4)
+    reason: Brief
+
+
+class GuidedPlan(ReferencePlan):
+    summary: Summary
+    questions: list[GuidedPreference] = Field(max_length=3)
+
+
+def plan_schema(request):
+    return GuidedPlan if request.get("guided_selection") else ReferencePlan
+
+
+def preview_value(kind, value):
+    """Only return values that the controller can draw safely on the local page."""
+    if kind in LABELS:
+        if kind == "content_width" and value == "0px":
+            raise ValueError
+        return tokens(kind, value)
+    if kind == "radius" and re.fullmatch(r"(?:0|[1-9][0-9]{0,2})px", value):
+        return {"radius": value}
+    if kind == "navigation" and value in {"top", "side", "bottom"}:
+        return {"navigation": value}
+    if kind == "layout" and value in {"grid", "list", "split", "stack"}:
+        return {"layout": value}
+    if kind not in {"radius", "navigation", "layout"} and not value:
+        return {}
+    raise ValueError
+
+
+def open_preferences(tasks, fixed, *, guided=False):
+    keys = {key: text for key, text in {**LABELS, **EXTRA_LABELS}.items() if key not in fixed}
+    if not guided:
+        keys.pop("radius", None)
     for index, task in enumerate(tasks, 1):
         for pos, decision in enumerate(task.decisions, 1):
             if not decision.quote:
@@ -125,9 +204,19 @@ def bind(artifacts, references, plan, targets):
                          "kind": "document" if "document" in row else "image"})
     seen = set()
     for question in plan.questions:
+        labels = question.options
+        if isinstance(question, GuidedPreference):
+            labels = [option.label for option in question.options]
+            try:
+                values = [preview_value(question.target, option.value) for option in question.options]
+            except ValueError as exc:
+                raise InvalidStructuredResponse(f"Invalid preview values for {question.target}. Follow the visual option formats.") from exc
+            if values[0] and len({tuple(v.values()) for v in values}) != len(values):
+                raise InvalidStructuredResponse("Use visually distinct values for each option")
         if (question.target not in targets or question.target in seen or not question.question.strip()
-                or len(set(question.options)) != len(question.options)):
+                or len(set(labels)) != len(labels)):
             raise InvalidStructuredResponse("Use unique, open preference targets and distinct options")
         seen.add(question.target)
     return {"reference_plan": {"plan": plan.plan.model_dump(), "references": selected},
+            **({"summary": plan.summary.model_dump()} if isinstance(plan, GuidedPlan) else {}),
             "preferences": [q.model_dump() for q in plan.questions]}

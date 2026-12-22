@@ -162,6 +162,12 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
             "and adjustments against both viewport screenshots and tasks. Later explicit version feedback "
             "has priority. Report deviations and evidence gaps. Unchosen samples, provisional suggestions "
             "and unrelated reference features do not create requirements.")
+        if study["design_input"].get("confirmation"):
+            criteria[0]["statement"] += (
+                " Compare the confirmed borrow, omit and adjust summary, prior_preferences, changes and "
+                "final preference values against the actual desktop and mobile views. Explicit overrides "
+                "take precedence over draft options. Distinguish delegated decisions from user answers. "
+                "Do not treat option illustrations as implementation evidence.")
     elif study.get("decision_protocol"):
         criteria[0]["statement"] += (
             " Check the chosen design against actual user tasks, representative content and both screen "

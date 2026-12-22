@@ -6,6 +6,7 @@ from html import escape
 
 import httpx
 
+from . import reference_options
 from .design import PreviewServer
 from .design_availability import gap_message, label
 from .errors import AA2Error, PolicyViolation
@@ -23,7 +24,7 @@ def _spec(options):
     return spec
 
 
-def _menu(table, notes, required, *, legacy):
+def _menu(table, notes, required, *, legacy, guided=False):
     mandatory = {key for key, row in table.items() if row["url"] in required}
     options = []
     for key, row in table.items():
@@ -44,6 +45,8 @@ def _menu(table, notes, required, *, legacy):
     menu.extend([("提供公开网址", "url"), ("提供本地截图", "image"), ("描述自己的设计方向", "idea"),
                  ("重新寻找一批参考", "refresh"), ("交给 AA2 决定", "auto")])
     prompt = "希望参考哪个界面？选择后直接制作一版原型。" if options else "暂未取得可用的设计参考。请选择下一步。"
+    if guided and options:
+        prompt = "请选择主参考。AA2 会先展示建议借鉴、舍弃和调整的内容，确认后再制作原型。"
     if not legacy and options and all(table[k].get("screen", {}).get("role") == "detail" for _, k in options):
         prompt = "本批只有局部参考，可指定借鉴部分、提供自己的截图或重新寻找整体方向。"
     if required:
@@ -71,8 +74,49 @@ def _answer(store, rid, receipt):
 
 
 def verify(store, rid, study):
-    for receipt in study.get("design_input", {}).get("receipts", []):
-        _answer(store, rid, receipt)
+    choice = study.get("design_input", {})
+    receipts = choice.get("receipts", [])
+    last = None
+    for receipt in receipts:
+        last = _answer(store, rid, receipt)
+    if "confirmation" in choice:
+        if last != "accept":
+            raise StateConflict("缺少参考方案确认记录。")
+        record = choice["confirmation"]
+        selected = study.get("selection") or {"plan": study.get("original_plan"), "references": []}
+        data = {k: v for k, v in choice.items() if k not in {"receipts", "confirmation"}}
+        images = [image["image_artifact"] for image in study["materials"]["images"]]
+        material = [selected, images, record["options_hash"], data]
+        menu = store.question(receipts[-1]["question"])["interaction"]
+        if receipts[-1]["binding"] != digest([record["key"], receipts[:-1], _summary(data), menu, material]):
+            raise StateConflict("参考方案与用户确认的内容不一致。")
+
+
+def _summary(choice):
+    lines = ["参考适配方案" + ("　主参考 " + choice["primary"] if choice["use"] else "")]
+    for key, heading in reference_options.SECTIONS.items():
+        lines.append(heading + "　" + choice["summary"][key])
+    for answer in [*choice.get("prior_preferences", []), *choice["preferences"]]:
+        title = {"recommended": "推荐", "delegated": "交由 AA2 决定"}.get(answer["source"], "已选")
+        lines.append(answer["question"] + "　" + title + " · " + answer["answer"])
+    return "\n".join(lines)
+
+
+def _option(issue, index, source):
+    option = issue["options"][index]
+    return {"target": issue["target"], "question": issue["question"], "answer": option["label"],
+            "value": option["value"], "index": index, "source": source}
+
+
+def selected_materials(table, materials, uses):
+    chosen = {key: table[key] for key in uses}
+    urls = [row["url"] for row in chosen.values()]
+    filtered = {**materials, "source_ids": urls or ["project"],
+                "sources": [doc for doc in materials["sources"] if doc["url"] in urls],
+                "images": [row["preview"] for row in chosen.values() if "preview" in row]}
+    if chosen:
+        filtered.pop("original_requested", None)
+    return chosen, filtered
 
 
 class Dialogue:
@@ -151,8 +195,8 @@ class Dialogue:
             return {"image": images[int(value)]}
         return saved
 
-    async def _mix(self, options, url, mandatory):
-        uses = {}
+    async def _mix(self, options, url, mandatory, *, initial=None):
+        uses = dict(initial or {})
         while options:
             options = [(text, k) for text, k in options if len(mandatory | uses.keys() | {k}) <= 3]
             if not options:
@@ -162,17 +206,20 @@ class Dialogue:
             if key == "done":
                 break
             aspects = ["整体风格", "配色和字体", "布局和信息层次", "内容展示方式", "操作与反馈"]
+            if initial:
+                aspects[0] = "由 AA2 建议借鉴范围"
             use = await self.ask("希望借鉴 " + key + " 的哪些方面？",
                                  [(x, x) for x in aspects] + [("输入自己的想法", "custom")])
             uses[key] = await self.ask("请说明借鉴范围和希望调整的地方") if use == "custom" else use
             options = [(name, k) for name, k in options if k != key]
         return uses
 
-    def answered_shortlist(self, table, materials, nomination, required):
+    def answered_shortlist(self, table, materials, nomination, required, *, legacy=True):
         """Honor choices made on the old gallery. An unanswered menu may be replaced."""
         store = self.engine.store
-        notes = _nomination_notes(nomination)
-        prompt, menu, _, _ = _menu(table, notes, required, legacy=True)
+        notes = _nomination_notes(nomination) if legacy else {
+            row["url"]: row["screen"] for row in table.values() if "screen" in row}
+        prompt, menu, _, _ = _menu(table, notes, required, legacy=legacy)
         binding = digest([self.key, self.receipts, prompt, _spec(menu), [table, notes, materials["gaps"]]])
         if store.get(self.rid, self.key + "/answers/" + binding):
             return True
@@ -185,12 +232,13 @@ class Dialogue:
                 store.retire_unanswered_db(db, self.rid, question)
         return False
 
-    async def choose_reference(self, acquisition, work, table, materials, nomination, required, *, legacy=False):
+    async def choose_reference(self, acquisition, work, table, materials, nomination, required, *, legacy=False,
+                               guided=False):
         notes = _nomination_notes(nomination) if legacy else {
             row["url"]: row["screen"] for row in table.values() if "screen" in row}
         notice = ""
         while True:
-            prompt, menu, options, mandatory = _menu(table, notes, required, legacy=legacy)
+            prompt, menu, options, mandatory = _menu(table, notes, required, legacy=legacy, guided=guided)
             with preview(self.engine, "选择设计参考",
                          lambda root: references(self.engine, root, table, notes, materials["gaps"],
                                                  nomination.key_page)) as url:
@@ -227,15 +275,75 @@ class Dialogue:
             for key, row in table.items():
                 if row["url"] in required:
                     uses.setdefault(key, "遵循需求指定的范围")
-            chosen = {key: table[key] for key in uses}
-            urls = [row["url"] for row in chosen.values()]
-            filtered = {**materials, "source_ids": urls or ["project"],
-                        "sources": [doc for doc in materials["sources"] if doc["url"] in urls],
-                        "images": [row["preview"] for row in chosen.values() if "preview" in row]}
-            if chosen:
-                filtered.pop("original_requested", None)
+            chosen, filtered = selected_materials(table, materials, uses)
             return chosen, filtered, {"mode": "reference", "delegated": selected == "auto", "idea": idea,
                                       "primary": next(iter(uses), "project"), "use": uses}
+
+    async def _preference(self, issue, url):
+        options = [(o["label"] + ("（推荐）" if i == 0 else ""), str(i))
+                   for i, o in enumerate(issue["options"])]
+        options += [("由 AA2 决定", "auto"), ("输入自己的想法", "custom")]
+        value = await self.ask(issue["question"] + "\n推荐理由　" + issue["reason"], options,
+                               material=issue, url=url)
+        if value == "custom":
+            answer = await self.ask("请填写你的想法", material=issue)
+            return {"target": issue["target"], "question": issue["question"], "answer": answer,
+                    "source": "custom"}
+        return _option(issue, 0, "delegated") if value == "auto" else _option(issue, int(value), "selected")
+
+    async def confirm_plan(self, decision, choice, table, required):
+        """One confirmation covers the displayed defaults or explicit overrides."""
+        issues = decision["preferences"]
+        selected = decision["reference_plan"]
+        answers = [_option(issue, 0, "recommended") for issue in issues]
+        notes = {row["url"]: row["screen"] for row in table.values() if "screen" in row}
+        _, _, options, mandatory = _menu(table, notes, required, legacy=False)
+        extra = [(name, k) for name, k in options if k not in choice["use"]]
+        images = [table[k]["preview"]["image_artifact"] for k in choice["use"] if table[k].get("preview")]
+
+        def gallery(root):
+            sources = []
+            for key in choice["use"]:
+                row = table[key]
+                title = ("主参考" if key == choice["primary"] else "辅助参考") + " · " + key
+                image = picture(self.engine, root, row["preview"], title) if row.get("preview") else ""
+                name = row.get("screen", {}).get("page") or label(row["url"])
+                sources.append(f'<figure>{image}<figcaption>{title}　{escape(name)}</figcaption></figure>')
+            return reference_options.proposal(decision, answers, sources, choice)
+
+        while True:
+            menu = [("采用推荐方案" if all(a["source"] == "recommended" for a in answers)
+                     else "采用当前方案", "accept")]
+            if issues:
+                menu.append(("调整设计偏好", "adjust"))
+            if extra and choice["use"] and len(choice["use"]) < 3:
+                menu.append(("添加辅助参考", "add"))
+            menu.extend([("补充自己的想法", "change"), ("重新选择参考", "reselect")])
+            data = {**choice, "summary": decision["summary"], "preferences": answers}
+            with preview(self.engine, "参考适配方案", gallery, guided=True) as url:
+                action = await self.ask(_summary(data), menu, material=[selected, images, digest(issues), data], url=url)
+                if action == "adjust":
+                    answers = [await self._preference(issue, url) for issue in issues]
+                    continue
+            if action == "accept":
+                data["confirmation"] = {"key": self.key, "options_hash": digest(issues)}
+                return action, data
+            if action == "reselect":
+                return action, None
+            if action == "add":
+                with preview(self.engine, "添加辅助参考",
+                             lambda root: references(self.engine, root, table, notes, [])) as url:
+                    uses = await self._mix(extra, url, mandatory, initial=choice["use"])
+                if uses == choice["use"]:
+                    continue
+                choice = {**choice, "use": uses}
+            if action == "change":
+                change = await self.ask("简短说明希望保留或改变的地方")
+                choice = {**choice, "changes": [*choice.get("changes", []), change]}
+            explicit = [a for a in answers if a["source"] in {"selected", "custom"}]
+            if explicit:
+                choice = {**choice, "prior_preferences": [*choice.get("prior_preferences", []), *explicit]}
+            return action, choice
 
     async def choose_sample(self, study):
         valid = study.get("sample_sources")
@@ -247,7 +355,7 @@ class Dialogue:
 
 
 @contextmanager
-def preview(engine, title, body):
+def preview(engine, title, body, *, guided=False):
     with engine.resources.temporary("design-options") as root:
         page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -272,7 +380,10 @@ summary{cursor:pointer;color:#065f58}details.gaps{margin:1.5rem 0}
 .references .byline a{font-size:14px}.references article>a:focus{outline:3px solid #067367;outline-offset:-4px}
 @media(max-width:550px){.references img{height:auto;max-height:65vh}}
 </style>"""
-        page += "<title>" + escape(title) + "</title><h1>" + escape(title) + "</h1>" + body(root) + "</html>"
+        page += "<title>" + escape(title) + "</title>"
+        if guided:
+            page += '<body class="guide">'
+        page += "<h1>" + escape(title) + "</h1>" + body(root) + "</html>"
         atomic_write(root / "index.html", page, 0o600)
         with PreviewServer(root) as server:
             yield server.url
@@ -315,6 +426,11 @@ def _reference_card(engine, root, key, entry, note):
                      f' · <a href="{escape(url)}" target="_blank" rel="noopener noreferrer">来源</a>')
     if note.get("features"):
         parts.append("<p>" + escape(note["features"]) + "</p>")
+    if note.get("family"):
+        labels = {"match": "吻合", "partial": "需调整", "unknown": "图中未明", "conflict": "不符"}
+        dimensions = [("布局", "layout"), ("内容主次", "hierarchy"), ("信息密度", "density")]
+        matches = " · ".join(name + " " + labels[note[key]] for name, key in dimensions)
+        parts.append(f'<p><small>{matches}</small></p>')
     if note.get("fit") or note.get("limits"):
         parts.append("<details><summary>适用场景与局限</summary>")
         for field in ("fit", "limits"):

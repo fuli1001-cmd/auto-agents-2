@@ -4,9 +4,9 @@ from __future__ import annotations
 import asyncio
 import base64
 from contextlib import AsyncExitStack
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, StringConstraints
 
 from .design_index import RAW
 from .errors import PrototypeBrowserError, ResearchURLRejected
@@ -32,6 +32,18 @@ INSPECT = (
     "URL. Exclude already tried URLs. Otherwise return [] for replacement_urls."
 )
 
+MATCH = (
+    " Compare the visible layout, hierarchy of primary content and density of persistent controls/text "
+    "separately against design_constraints and visual_scope. Rate match, partial (small adaptation), "
+    "conflict (contradicts an explicit constraint or would require a different composition), or unknown "
+    "(insufficient evidence). A shared industry or task alone is insufficient. Describe the actual "
+    "differences in fit and limits. Omit mismatches unless a specific detail transfers independently. "
+    "Choose distinct visual approaches within the constraints. Give each a short descriptive family "
+    "based on organization, palette and density, independent of brand. Use the same family for near "
+    "duplicates, including earlier_families. Prefer fewer good matches. In replacements seek missing "
+    "directions that preserve the required structure and visual emphasis."
+)
+
 
 class Screen(PageNote):
     view: str = Field(min_length=1)
@@ -41,6 +53,24 @@ class Screen(PageNote):
 class ScreenReview(WorkspaceMetadata):
     screens: list[Screen] = Field(max_length=5)
     replacement_urls: list[str] = Field(max_length=5)
+
+
+Match = Literal["match", "partial", "conflict", "unknown"]
+
+
+class MatchedScreen(Screen):
+    layout: Match
+    hierarchy: Match
+    density: Match
+    family: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+
+
+class MatchedScreenReview(ScreenReview):
+    screens: list[MatchedScreen] = Field(max_length=5)
+
+
+def review_schema(request):
+    return MatchedScreenReview if "design_constraints" in request else ScreenReview
 
 
 # The browser sees a local data URL only. Decode the whole illustration, independently
@@ -119,26 +149,41 @@ def select(review, views, table):
         if not view or view["source"] in selected:
             continue
         source = view["source"]
-        selected[source] = {**table[source], "preview": view["image"],
-                            "screen": screen.model_dump(exclude={"view"})}
+        note = screen.model_dump(exclude={"view"})
+        if isinstance(screen, MatchedScreen) and screen.role == "main":
+            ratings = {screen.layout, screen.hierarchy, screen.density}
+            if "conflict" in ratings:
+                continue
+            if "unknown" in ratings:
+                note["role"] = "detail"
+        selected[source] = {**table[source], "preview": view["image"], "screen": note}
     return list(selected.values())
 
 
 def arrange(entries, required):
     """Put comparable screens first. Keep mandatory sources even without an eligible view."""
-    ordered = sorted(entries, key=lambda row: row.get("screen", {}).get("role") != "main")
-    result, seen = {}, set()
+    def priority(row):
+        screen = row.get("screen", {})
+        changes = sum(screen.get(field) == "partial" for field in ("layout", "hierarchy", "density"))
+        return screen.get("role") != "main", changes
+
+    ordered = sorted(entries, key=priority)
+    result, seen, families = {}, set(), set()
     reserved = set(required)
     for row in ordered:
         image = row.get("preview")
         identity = image["image_artifact"]["hash"] if image else None
-        if row["url"] not in required and (identity in seen or not row.get("screen")):
+        screen = row.get("screen", {})
+        family = " ".join(screen.get("family", "").casefold().split()) if screen.get("role") == "main" else ""
+        if row["url"] not in required and (identity in seen or not screen or family in families):
             continue
         reserved.discard(row["url"])
         if row["url"] not in required and len(result) + len(reserved) >= 5:
             continue
         if identity:
             seen.add(identity)
+        if family:
+            families.add(family)
         result[f"r{len(result) + 1}"] = row
     return result
 

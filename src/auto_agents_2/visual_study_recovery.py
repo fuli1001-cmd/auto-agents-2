@@ -17,7 +17,7 @@ _LEGACY = {
     "Use a supplied interaction origin and quote its exact pattern constraint": "select",
     "Answer each interaction task once in order and request at most one trial": "direction",
 }
-_OPERATION = re.compile(r"ui_design/study/[0-9a-f]{64}(?:/[0-9a-f]{64})?/(select|direction)/correction")
+_OPERATION = re.compile(r"ui_design/study/[0-9a-f]{64}(?:/[0-9a-f]{64}){0,2}/(select|direction)/correction")
 
 
 def _operation(store, rid, pending, guards):
@@ -140,8 +140,8 @@ def _evidence(engine, rid, pending, guards):
         tasks = [interaction_design.task_from(t) for t in request["interaction_tasks"]]
         direct = request.get("design_mode") == "reference"
         if direct:
-            from .reference_plan import ReferencePlan
-            choices = [c.choice() for c in ReferencePlan.model_validate(proposal).direct_interactions]
+            from .reference_plan import plan_schema
+            choices = [c.choice() for c in plan_schema(request).model_validate(proposal).direct_interactions]
         else:
             schema = ParameterDecision if request.get("parameter_brief") else Decision
             choices = schema.model_validate(proposal).interaction_decisions

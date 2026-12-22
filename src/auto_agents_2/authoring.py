@@ -48,13 +48,15 @@ def registered_author_schema(stage, purpose, spec):
     if hasattr(spec, "model_dump"):
         spec = spec.model_dump()
     schema = AUTHOR_SCHEMAS.get((stage, purpose))
-    if stage == "prototype" and purpose == SELECT and spec["contracts"].get("reference_screens") == "1":
-        from .reference_previews import ScreenReview
-        schema = ScreenReview
-    elif stage == "prototype" and spec["contracts"].get("reference_design") == "1":
-        from .reference_plan import ReferencePlan
-        from .visual_study import ReferenceNomination
-        schema = {SELECT: ReferenceNomination, CHOOSE: ReferencePlan}[purpose]
+    if stage == "prototype" and purpose == SELECT and spec["contracts"].get("reference_screens") in {"1", "2"}:
+        from .reference_previews import MatchedScreenReview, ScreenReview
+        schema = MatchedScreenReview if spec["contracts"]["reference_screens"] == "2" else ScreenReview
+    elif stage == "prototype" and spec["contracts"].get("reference_design") in {"1", "2"}:
+        from .reference_plan import GuidedPlan, ReferencePlan
+        from .visual_study import GuidedNomination, ReferenceNomination
+        guided = spec["contracts"]["reference_design"] == "2"
+        schema = {SELECT: GuidedNomination if guided else ReferenceNomination,
+                  CHOOSE: GuidedPlan if guided else ReferencePlan}[purpose]
     elif stage == "prototype" and spec["contracts"].get("design_decisions") == "1":
         from .visual_parameters import ParameterDecision
         if purpose == SELECT:
