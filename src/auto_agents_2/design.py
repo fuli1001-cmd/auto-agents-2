@@ -18,15 +18,20 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
-from . import browser_checks
+from . import browser_checks, prototype_schedule
 from .cleanup import finalize_async
 from .design_index import INDEX_VERSION, RAW, REPOSITORY, index_documents, search_order
-from .errors import AA2Error, PrototypeBrowserError, PrototypeBrowserStartupError
+from .errors import (
+    PROTOTYPE_BROWSER_INTERRUPTED,
+    AA2Error,
+    PrototypeBrowserError,
+    PrototypeBrowserStartupError,
+)
 from .evidence import NODE_RUNTIME_CACHES
 from .models import validate_browser_actions
 from .network import OWNERSHIP_FAILURE, PreviewProxy, preview_owner
-from .process_ownership import PreviewOwnershipError
 from .preview_command import PORT, preview_argv_template
+from .process_ownership import PreviewOwnershipError
 from .progress import capture_output, current_activity
 from .prototype_contract import PROTOTYPE_VIEWPORTS
 from .prototype_downloads import DownloadBudget, PassiveDownloads
@@ -337,13 +342,6 @@ async def _expect_rendered_text(locator, expected, *, targets=None):
         raise failure(f"Expected visible rendered text {expected!r}; last observation: {observation}") from None
 
 
-def _terminal_start(sequence):
-    index = len(sequence)
-    while index and sequence[index - 1].action.startswith("expect_"):
-        index -= 1
-    return index
-
-
 async def _record_transition(row, prior, index, target, label):
     """Retire only a proven earlier label of the very same control, before any capture."""
     frame = await target.owner_frame()
@@ -395,7 +393,7 @@ async def exercise(page, actions, route, completed=None, downloads=None, *, row=
             row["ui_checks"] = await browser_checks.input_profile(page, width)
     if baselines is None:
         baselines = {}
-    start = _terminal_start(sequence)
+    start = browser_checks.terminal_start(sequence)
     # A leading visibility assertion names the context element, not the transient action target.
     anchor = None
     if (observe_interactions and row is not None and 1 < start < len(sequence)
@@ -474,7 +472,7 @@ async def capture_page(page, image, row, actions=()):
         return
     sequence = browser_checks.steps_for([a for a in actions if a.route == row["route"]], initial["width"])
     intermediate = {r["index"] for r in row.get("intermediate_assertions", [])}
-    indexes = [i for i in range(_terminal_start(sequence), len(sequence)) if i not in intermediate]
+    indexes = [i for i in range(browser_checks.terminal_start(sequence), len(sequence)) if i not in intermediate]
     terminal = [sequence[i] for i in indexes]
     baselines = {sequence[item["index"]].selector: item["rects"]
                  for item in row.get("ui_checks", {}).get("measurements", [])
@@ -655,9 +653,103 @@ async def inspect_prototype(directory: Path, output: Path, actions=()) -> list[d
                                     failure_kind="browser_setup") from exc
 
 
+async def _observe_viewport(browser, server, output, spool, budget, source_tree, actions_hash,
+                            declared, row, height):
+    from playwright.async_api import Error as PlaywrightError
+
+    route, resolved, width = row["route"], row["resolved_route"], row["viewport"]
+    errors, completed = row["errors"], row["actions"]
+    enhanced = browser_checks.enhanced(declared)
+    context, page, downloads = None, None, None
+    observation_failure = check_failure = None
+    page_errors = []
+
+    def page_error(error):
+        detail = scrub_text(str(error))
+        page_errors.append(detail)
+        errors.append(detail)
+
+    try:
+        try:
+            context = await preview_context(browser, server.url, errors, width, height,
+                touch=enhanced and browser_checks.device_for(width) == "touch")
+            downloads = PassiveDownloads(browser, context, output, Path(spool), row,
+                actions_hash, source_tree, budget)
+            page = await context.new_page()
+            if enhanced:
+                row["ui_checks"] = await browser_checks.input_profile(page, width)
+            page.on("pageerror", page_error)
+        except Exception as exc:
+            errors.append(scrub_text(str(exc)))
+            observation_failure = "browser_setup"
+        if page is not None and observation_failure is None:
+            try:
+                response = await page.goto(server.url.rstrip("/") + resolved, wait_until="networkidle")
+                row["status"] = response.status if response else 0
+            except Exception as exc:
+                errors.append(scrub_text(str(exc)))
+                observation_failure = "browser_navigation"
+        if 200 <= row["status"] < 400 and observation_failure is None:
+            try:
+                await exercise(page, declared, route, completed, downloads, row=row,
+                               observe_interactions=True)
+            except Exception as exc:
+                prior_errors = len(errors)
+                errors.append(scrub_text(str(exc)))
+                sequence = browser_checks.steps_for(declared, width)
+                if len(completed) < len(sequence):
+                    row["failed_action"] = sequence[len(completed)].model_dump()
+                if isinstance(exc, RenderedTextMismatch):
+                    check_failure = "prototype_text_mismatch"
+                elif isinstance(exc, browser_checks.UIMismatch):
+                    check_failure = "prototype_ui_mismatch"
+                elif isinstance(exc, PlaywrightError) and re.match(
+                        r"^Locator\.\w+: (?:Error: )?strict mode violation:", exc.message):
+                    check_failure = "prototype_ambiguous_action"
+                elif prior_errors == len(page_errors) and page_errors:
+                    check_failure = "prototype_page_error"
+                else:
+                    observation_failure = "browser_observation_unconfirmed"
+        image = output / f"route-{digest(route)[:16]}-{width}.png"
+        try:
+            if page is not None:
+                if downloads is not None:
+                    downloads.window = {"phase": "capture", "action_index": None, "action": None}
+                await capture_page(page, image, row, declared)
+            else:
+                raise AA2Error("Prototype page creation failed")
+            row["screenshot"] = str(image)
+        except Exception as exc:
+            errors.append(scrub_text(str(exc)))
+            kind = _capture_failure(row)
+            if kind == "prototype_terminal_mismatch":
+                check_failure = kind
+            else:
+                observation_failure = observation_failure or kind
+    finally:
+        if downloads is not None:
+            try:
+                downloads.window = {"phase": "post_actions", "action_index": None, "action": None}
+                await finalize_async(downloads.finish, original=sys.exception())
+            except Exception as exc:
+                errors.append("Download observation cleanup failed: " + scrub_text(str(exc)))
+                observation_failure = observation_failure or "browser_cleanup"
+        if context is not None:
+            try:
+                await finalize_async(context.close, original=sys.exception())
+            except Exception as exc:
+                errors.append("Browser context cleanup failed: " + scrub_text(str(exc)))
+                observation_failure = observation_failure or "browser_cleanup"
+    if errors or not 200 <= row["status"] < 400:
+        if errors and errors == page_errors:
+            check_failure = "prototype_page_error"
+        return observation_failure or check_failure or "browser_observation_unconfirmed"
+    return None
+
+
 async def _observe_prototype(directory, output, actions, results):
     try:
-        from playwright.async_api import Error as PlaywrightError, async_playwright
+        from playwright.async_api import async_playwright
     except ImportError as exc:
         raise PrototypeBrowserStartupError("Install aa2[browser] in the aa2 environment for prototype verification", []) from exc
     try:
@@ -671,6 +763,9 @@ async def _observe_prototype(directory, output, actions, results):
     from .workspace import tree_hash
     source_tree = tree_hash(directory)
     budget = DownloadBudget()
+    encoded = [a.model_dump() for a in actions]
+    actions_hash = digest(encoded)
+    original_order = {route: i for i, (route, _) in enumerate(routes)}
     with PreviewServer(directory) as server, tempfile.TemporaryDirectory(prefix="aa2-prototype-download-") as spool:
         async with AsyncExitStack() as stack:
             try:
@@ -679,106 +774,35 @@ async def _observe_prototype(directory, output, actions, results):
             except Exception as exc:
                 raise PrototypeBrowserStartupError("Prototype browser startup failed: " + scrub_text(str(exc)), []) from exc
             try:
-                for route, resolved in routes:
+                for route, resolved in prototype_schedule.ordered(routes, encoded):
                     declared = [a for a in actions if a.route == route]
-                    enhanced = browser_checks.enhanced(declared)
-                    for width, height in PROTOTYPE_VIEWPORTS:
-                        errors = []
-                        completed = []
-                        row = {"page": unquote(urlsplit(resolved).path).lstrip("/"), "route": route,
-                               "resolved_route": resolved, "viewport": width, "status": 0,
-                               "errors": errors, "actions": completed, "browser_runtime": dict(BROWSER_RUNTIME),
-                               "actual_browser_version": browser.version}
-                        results.append(row)
-                        context, page, downloads = None, None, None
-                        observation_failure = check_failure = None
-                        page_errors = []
-
-                        def page_error(error):
-                            detail = scrub_text(str(error))
-                            page_errors.append(detail)
-                            errors.append(detail)
-
-                        try:
-                            try:
-                                context = await preview_context(browser, server.url, errors, width, height,
-                                    touch=enhanced and browser_checks.device_for(width) == "touch")
-                                downloads = PassiveDownloads(browser, context, output, Path(spool), row,
-                                    digest([a.model_dump() for a in actions]), source_tree, budget)
-                                page = await context.new_page()
-                                if enhanced:
-                                    row["ui_checks"] = await browser_checks.input_profile(page, width)
-                                page.on("pageerror", page_error)
-                            except Exception as exc:
-                                errors.append(scrub_text(str(exc)))
-                                observation_failure = "browser_setup"
-                            if page is not None and observation_failure is None:
-                                try:
-                                    response = await page.goto(server.url.rstrip("/") + resolved, wait_until="networkidle")
-                                    row["status"] = response.status if response else 0
-                                except Exception as exc:
-                                    errors.append(scrub_text(str(exc)))
-                                    observation_failure = "browser_navigation"
-                            if 200 <= row["status"] < 400 and observation_failure is None:
-                                try:
-                                    await exercise(page, declared, route, completed, downloads, row=row,
-                                                   observe_interactions=True)
-                                except Exception as exc:
-                                    prior_errors = len(errors)
-                                    errors.append(scrub_text(str(exc)))
-                                    sequence = browser_checks.steps_for(declared, width)
-                                    if len(completed) < len(sequence):
-                                        row["failed_action"] = sequence[len(completed)].model_dump()
-                                    if isinstance(exc, RenderedTextMismatch):
-                                        check_failure = "prototype_text_mismatch"
-                                    elif isinstance(exc, browser_checks.UIMismatch):
-                                        check_failure = "prototype_ui_mismatch"
-                                    elif isinstance(exc, PlaywrightError) and re.match(
-                                            r"^Locator\.\w+: (?:Error: )?strict mode violation:", exc.message):
-                                        check_failure = "prototype_ambiguous_action"
-                                    elif prior_errors == len(page_errors) and page_errors:
-                                        check_failure = "prototype_page_error"
-                                    else:
-                                        observation_failure = "browser_observation_unconfirmed"
-                            image = output / f"route-{digest(route)[:16]}-{width}.png"
-                            try:
-                                if page is not None:
-                                    if downloads is not None:
-                                        downloads.window = {"phase": "capture", "action_index": None, "action": None}
-                                    await capture_page(page, image, row, declared)
-                                else:
-                                    raise AA2Error("Prototype page creation failed")
-                                row["screenshot"] = str(image)
-                            except Exception as exc:
-                                errors.append(scrub_text(str(exc)))
-                                kind = _capture_failure(row)
-                                if kind == "prototype_terminal_mismatch":
-                                    check_failure = kind
-                                else:
-                                    observation_failure = observation_failure or kind
-                            if activity:
-                                activity.output()
-                                activity.progress(len(results), len(routes) * 2)
-                        finally:
-                            if downloads is not None:
-                                try:
-                                    downloads.window = {"phase": "post_actions", "action_index": None, "action": None}
-                                    await finalize_async(downloads.finish, original=sys.exception())
-                                except Exception as exc:
-                                    errors.append("Download observation cleanup failed: " + scrub_text(str(exc)))
-                                    observation_failure = observation_failure or "browser_cleanup"
-                            if context is not None:
-                                try:
-                                    await finalize_async(context.close, original=sys.exception())
-                                except Exception as exc:
-                                    errors.append("Browser context cleanup failed: " + scrub_text(str(exc)))
-                                    observation_failure = observation_failure or "browser_cleanup"
-                        if errors or not 200 <= row["status"] < 400:
-                            if errors and errors == page_errors:
-                                check_failure = "prototype_page_error"
-                            kind = observation_failure or check_failure or "browser_observation_unconfirmed"
-                            raise PrototypeBrowserError("Prototype browser checks failed: " + json.dumps(row), results,
-                                                        failure_kind=kind)
+                    for batch in prototype_schedule.batches(PROTOTYPE_VIEWPORTS):
+                        rows = [{"page": unquote(urlsplit(resolved).path).lstrip("/"), "route": route,
+                                 "resolved_route": resolved, "viewport": width, "status": 0,
+                                 "errors": [], "actions": [], "browser_runtime": dict(BROWSER_RUNTIME),
+                                 "actual_browser_version": browser.version} for width, _ in batch]
+                        results.extend(rows)
+                        # Both contexts and their downloads must settle before browser teardown.
+                        outcomes = await asyncio.gather(*(
+                            _observe_viewport(browser, server, output, spool, budget, source_tree,
+                                              actions_hash, declared, row, height)
+                            for row, (_, height) in zip(rows, batch, strict=True)
+                        ), return_exceptions=True)
+                        if activity:
+                            activity.output()
+                            activity.progress(len(results), len(routes) * len(PROTOTYPE_VIEWPORTS))
+                        for outcome in outcomes:
+                            if isinstance(outcome, BaseException):
+                                raise outcome
+                        failures = [(row, kind) for row, kind in zip(rows, outcomes, strict=True) if kind]
+                        if failures:
+                            # Never mask incomplete observation. Recovery reads the last failed
+                            # row in declaration order for confirmed product failures.
+                            row, kind = next((f for f in failures if f[1] in PROTOTYPE_BROWSER_INTERRUPTED),
+                                             failures[-1])
+                            raise PrototypeBrowserError("Prototype browser checks failed: " + json.dumps(row),
+                                                        results, failure_kind=kind)
+                results.sort(key=lambda row: original_order[row["route"]])
             except PrototypeBrowserError:
                 raise
             except Exception as exc:

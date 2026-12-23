@@ -95,6 +95,7 @@ FAILURE_REASONS = {
     "prototype_text_mismatch": "页面显示的文字与检查预期不一致",
     "prototype_ui_mismatch": "页面布局或控件状态与检查预期不一致",
     "prototype_terminal_mismatch": "截图复核时，页面已不再满足刚通过的检查",
+    "prototype_terminal_conflict": "同一控件的截图检查要求互相矛盾",
     "prototype_page_error": "原型页面运行时出错",
     **PROTOTYPE_BROWSER_INTERRUPTED,
 }

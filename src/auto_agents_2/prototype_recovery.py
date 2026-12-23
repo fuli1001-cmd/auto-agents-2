@@ -1,9 +1,10 @@
 """Source-bound observations for corrections to an unaccepted prototype."""
 from pathlib import Path
 
-from .browser_checks import steps_for
+from .browser_checks import steps_for, terminal_start
 from .candidate_workspace import CandidateRef
 from .faults import StateConflict
+from .prototype_contract import PROTOTYPE_VIEWPORTS
 from .ui_comparison import ScenarioDeclarationError, document_text, scenario_declarations
 from .util import digest, scrub_text
 
@@ -29,6 +30,35 @@ def _observation(phase, kind, code, target, detail):
 def declaration_failure(phase, error):
     return {**_observation(phase, "declaration", error.code, f"{REPORT}/{error.target}", str(error)),
             "document_only": error.document_only}
+
+
+def terminal_failure(phase):
+    """Check only mutually exclusive measurements of the same selector in the capture suffix."""
+    routes = {}
+    for step in phase["document"]["browser_actions"]:
+        routes.setdefault(step["route"], []).append(step)
+    for route, steps in routes.items():
+        for width, _ in PROTOTYPE_VIEWPORTS:
+            sequence = steps_for(steps, width)
+            seen = {}
+            start = terminal_start(sequence)
+            for index, step in enumerate(sequence[start:], start):
+                action = step["action"]
+                if action in ("expect_shown", "expect_hidden"):
+                    kind, state = "visibility", action
+                elif action == "expect_motion":
+                    kind, state = "motion", step["value"]
+                else:
+                    continue
+                key = step["selector"], kind
+                prior, position = seen.setdefault(key, (state, index))
+                if prior != state:
+                    detail = (f"Conflicting terminal {kind} assertions on {route} at {width}px, "
+                              f"device steps {position} and {index} (zero-based): {prior} and {state}. "
+                              "Keep the transition check before the final interaction or use separate scenarios.")
+                    return _observation(phase, "terminal", "prototype_terminal_conflict",
+                                        "prototype-terminal/" + digest([route, width, key]), detail)
+    return None
 
 
 def browser_failure(phase, report):
@@ -83,7 +113,9 @@ def require_observation(engine, rid, pending, phase, specification):
     ref = CandidateRef.model_validate(phase["candidate"])
     engine.authoring.candidates.verify_seal(ref, ref.seal)
     actual = None
-    if fact.get("kind") == "declaration":
+    if fact.get("kind") == "terminal" and not phase.get("browser_started") and not phase.get("report"):
+        actual = terminal_failure(phase)
+    elif fact.get("kind") == "declaration":
         try:
             declarations(engine, phase, [row["id"] for row in specification["requirements"]])
         except ScenarioDeclarationError as error:

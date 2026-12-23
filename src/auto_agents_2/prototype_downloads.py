@@ -9,6 +9,7 @@ import asyncio
 import base64
 import math
 import re
+import stat
 from urllib.parse import urlsplit
 
 from .browser_checks import steps_for
@@ -190,7 +191,15 @@ class PassiveDownloads:
                 while not saving.done():
                     # Playwright's own private spool uses generated identities,
                     # never the candidate filename. No arbitrary paths are read.
-                    sizes = [item.stat().st_size for item in self.spool.iterdir() if item.is_file()]
+                    sizes = []
+                    for item in self.spool.iterdir():
+                        try:
+                            info = item.stat()
+                        except FileNotFoundError:
+                            # A sibling viewport can finish and delete its private spool file.
+                            continue
+                        if stat.S_ISREG(info.st_mode):
+                            sizes.append(info.st_size)
                     if (any(size > MAX_FILE_BYTES for size in sizes)
                             or self.budget.bytes + sum(sizes) > MAX_TOTAL_BYTES):
                         event.update(status="limit_exceeded", reason="Download byte budget exceeded")

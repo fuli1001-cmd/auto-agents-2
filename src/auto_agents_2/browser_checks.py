@@ -57,6 +57,15 @@ def steps_for(sequence, width):
     return [step for step in sequence if scope(step) in ("both", device_for(width))]
 
 
+def terminal_start(sequence):
+    """The trailing assertions of one route on one device are rechecked during capture."""
+    for index in range(len(sequence) - 1, -1, -1):
+        step = sequence[index]
+        if not (step["action"] if isinstance(step, dict) else step.action).startswith("expect_"):
+            return index + 1
+    return 0
+
+
 def enhanced(sequence):
     for step in sequence:
         action = step["action"] if isinstance(step, dict) else step.action

@@ -30,6 +30,7 @@ def deferred_coverage(cid, due):
 def contract(context, *, version=None):
     """Derive slots from the full, controller-owned basis, before any projection."""
     basis = context["prototype_review_basis"]
+    fresh = version is None
     if version is None:
         # Scope-specific restrictions need an accepted schedule. Keep the original protocol
         # for unallocated legacy reviews and saved before-upgrade presentations.
@@ -66,6 +67,19 @@ def contract(context, *, version=None):
         result["due_by_requirement"] = {
             slot: due.get(cid.split(":", 2)[2], []) for slot, cid in criteria.items()
             if cid.startswith("requirement:") and slot in answers}
+        if fresh:
+            # Index only the supplied images. These hints never establish coverage.
+            groups = {}
+            if supplement is None:
+                for index, row in enumerate(context.get("browser_evidence", [])):
+                    if row.get("tiles"):
+                        groups.setdefault(row.get("page") or row.get("route", ""), []).append(index)
+            result["observations"] = {
+                "version": 1, "browser": basis["browser_available"],
+                "browser_on_pass": [s for s in answers
+                                    if rows[criteria[s]].get("clause", {}).get("evidence") == "interaction"],
+                "scroll_rows_by_page": groups,
+            }
         if findings:
             from .prototype_review_completion import disposition_scope
             targets = {}
@@ -88,9 +102,33 @@ def _rule(cid, rows):
     return "current"
 
 
+def _evidence_schema(available, required):
+    """A single citation must itself suffice. Mixed citations may include requirements.
+
+    The authority validator still checks uniqueness and the actual observations.
+    """
+    from itertools import combinations
+
+    variants = []
+    for size in range(1, len(available) + 1):
+        for group in combinations(available, size):
+            if required.intersection(group):
+                variants.append({"type": "array", "items": {"type": "string", "enum": list(group)},
+                                 "minItems": size, "maxItems": size})
+    return {"anyOf": variants}
+
+
 def _restrict(schema, slots):
     """Use shared definitions per role, keeping answer positions nullable for partial reviews."""
     definitions = schema["$defs"]
+    observations = slots.get("observations")
+    if observations:
+        sources = ["candidate", "browser"] if observations["browser"] else ["candidate"]
+        available = [*sources, "requirements"]
+        definitions["ObservedEvidence"] = _evidence_schema(available, set(sources))
+        definitions["DeferredEvidence"] = _evidence_schema(available, {"requirements"})
+        if observations["browser"]:
+            definitions["BrowserEvidence"] = _evidence_schema(available, {"browser"})
     kinds = {
         "Advice": ("advisory", "prototype", ["none"]),
         "Defect": ("defect", "prototype", ["none"]),
@@ -105,11 +143,14 @@ def _restrict(schema, slots):
         fields["owner"]["enum"] = [owner]
         fields["severity"]["enum"] = ["minor"] if kind == "advisory" else ["major", "blocking"]
         fields["requested_capability"]["enum"] = capability
+        if observations:
+            fields["evidence_refs"] = {"$ref": "#/$defs/ObservedEvidence"}
         definitions[name] = finding
     for slot, rule in slots["rules"].items():
         branch = schema["properties"]["answers"]["properties"][slot]["anyOf"][0]
         base = branch["$ref"].rsplit("/", 1)[-1]
-        name = base + "_" + rule
+        needs_browser = observations and slot in observations["browser_on_pass"]
+        name = base + "_" + rule + ("_browser" if needs_browser else "")
         branch["$ref"] = "#/$defs/" + name
         if name in definitions:
             continue
@@ -129,6 +170,20 @@ def _restrict(schema, slots):
         check["properties"]["status"]["enum"] = statuses
         check["properties"]["findings"]["items"] = {
             "anyOf": [{"$ref": "#/$defs/" + key} for key in allowed]}
+        if observations:
+            choices = []
+            for status, evidence in (("later_stage", "DeferredEvidence"), ("satisfied", "BrowserEvidence")):
+                if status not in statuses or status == "satisfied" and not needs_browser:
+                    continue
+                statuses.remove(status)
+                if evidence in definitions:
+                    variant = deepcopy(check)
+                    variant["properties"]["status"]["enum"] = [status]
+                    variant["properties"]["evidence_refs"] = {"$ref": "#/$defs/" + evidence}
+                    choices.append(variant)
+            check["properties"]["evidence_refs"] = {"$ref": "#/$defs/ObservedEvidence"}
+            if choices:
+                definitions[name] = {"anyOf": [check, *choices]}
     for slot, targets in slots.get("eligible_targets", {}).items():
         branch = schema["properties"]["dispositions"]["properties"][slot]["anyOf"]
         row = deepcopy(definitions["Disposition"])
@@ -231,6 +286,18 @@ def request_view(slots, supplement):
             + (" The controller carries accepted_research from the verified upstream review. "
                "Keep any contradictory UI behavior or unmet current requirement visible in its own answer."
                if slots.get("accepted_research") else "")
+            + (" Cite candidate or browser for every current answer (including source and specification) "
+               "and every finding. Use actual observations, never requirements alone. Cite browser for "
+               "satisfied browser_on_pass positions. Cite requirements for later_stage. Leave missing "
+               "answers null; never invent evidence. Report each distinct cause once, including multiple "
+               "findings under one due clause. Keep all pending concerns."
+               if "observations" in slots else "")
+            + (" Before concluding, compare related controls across pages and both input profiles. "
+               "Use scroll_rows_by_page as row indices into browser_evidence and image:<row>:<tile>. "
+               "Inspect the actual initial and scrolled screenshots for detached menus and messages "
+               "covering titles, actions or pagination. Check mixed card states, focus, async transitions "
+               "and shared components together. Distinguish witnessed defects from source-only inferences."
+               if "observations" in slots and supplement is None else "")
         ),
         **({"disposition_targets": {
             pos: [slot for slot, cid in slots["criteria"].items() if cid in targets]

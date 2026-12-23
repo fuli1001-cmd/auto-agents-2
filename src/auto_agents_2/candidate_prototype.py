@@ -1,7 +1,7 @@
 """Same-source prototype authoring, observation, consent and stage publication."""
 from pathlib import Path
 
-from . import design_choices, prototype_research
+from . import design_choices, prototype_actions, prototype_research, prototype_schedule
 from . import prototype_versions as versions
 from .approvals import prototype_identity
 from .candidate_workspace import (
@@ -15,12 +15,19 @@ from .design import DesignCatalog
 from .design_availability import load_catalog
 from .design_direction import selected_documents
 from .design_references import selected_proxy
-from .errors import AA2Error, PROTOTYPE_BROWSER_INTERRUPTED, ProviderError
+from .errors import PROTOTYPE_BROWSER_INTERRUPTED, AA2Error, ProviderError
 from .faults import StateConflict
 from .models import DocumentMetadata, ReviewResult
 from .prototype_contract import design_selection_feedback
 from .prototype_recovery import PENDING as KEY
-from .prototype_recovery import REPORT, browser_failure, declaration_failure, declarations, require_observation
+from .prototype_recovery import (
+    REPORT,
+    browser_failure,
+    declaration_failure,
+    declarations,
+    require_observation,
+    terminal_failure,
+)
 from .prototype_review import review_valid
 from .ui_comparison import PROTOTYPE_WIRE, REFERENCE, ScenarioDeclarationError, bind_scenario_views, enabled
 from .util import digest
@@ -207,6 +214,7 @@ class CandidatePrototype:
             if specification.visual_brief and specification.visual_brief.design_update == "required" and "DESIGN.md" not in paths:
                 raise Replan("clarify", "Required DESIGN.md synchronization needs formal prototype_paths revision")
             request = dict(context)
+            request.pop("controller_prototype_repair", None)
             cfg = engine.config.load()
             if enabled(self.store, rid):
                 request["controller_ui_scenarios"] = PROTOTYPE_WIRE
@@ -353,6 +361,10 @@ class CandidatePrototype:
                            for row in request.get("design_candidates", []) if row["url"] == url]
                 request["design_candidates"] = choices
             sequence = self.store.get(rid, "author-sequence/prototype", 0) + 1
+            if parent and not starting and not scenario_repair and history["pending"]["stage"] == "prototype":
+                focus = prototype_actions.repair_focus(previous, history["pending"]["reason"], engine.artifacts)
+                if focus:
+                    request["controller_prototype_repair"] = focus
             spec = CandidateSpec.for_run(self.store, run=rid, operation="prototype", stage="prototype", purpose="prototype",
                 generation=sequence, allowed_paths=[*paths, REPORT], sensitive_paths=engine.config.load().sensitive_paths,
                 contracts={"specification": digest(assessment), "authority": digest(engine.authority.identity(rid)),
@@ -372,6 +384,8 @@ class CandidatePrototype:
                 **({"version_initialization": initialization} if initialization else {}),
                 **({"scenario_repair": scenario_repair} if scenario_repair is not None else {}),
                 "refreshed_question_hash": self.store.get(rid, "prototype/legacy-successor", {}).get("refresh_hash")}
+            if parent:
+                pending["browser_baseline"] = prototype_schedule.route_digests(previous["document"]["browser_actions"])
             self.store.checkpoints(rid, {KEY: pending, "author-sequence/prototype": sequence,
                                          **({versions.CATALOG: catalog} if variant else {})})
         if change := versions.answered_requirement_change(self.store, rid, pending):
@@ -496,8 +510,13 @@ class CandidatePrototype:
                 self.store.checkpoints(rid, {KEY: pending, "prototype_browser_report": None,
                     "recovery/prototype-observation/" + retained["hash"]: retained})
             scenarios = None
-            if "controller_ui_scenarios" in pending["request"] and "report" not in pending and not pending.get("browser_started"):
-                scenarios = self._scenario_declarations(pending, specification)
+            if "report" not in pending and not pending.get("browser_started"):
+                if "controller_ui_scenarios" in pending["request"]:
+                    scenarios = self._scenario_declarations(pending, specification)
+                if issue := terminal_failure(pending):
+                    engine._replan_evidence(rid, "prototype-browser", {}, comparable=False,
+                                            source_hash=pending["fingerprint"])
+                    raise Replan("prototype", issue["detail"], diagnostic=issue["code"], prototype_failure=issue)
             if "report" not in pending:
                 report = None
                 if pending.get("browser_started"):
@@ -516,7 +535,8 @@ class CandidatePrototype:
                             self.store.checkpoints(rid, {KEY: pending, "prototype_browser_report": None})
                         else:
                             self.store.checkpoint(rid, KEY, pending)
-                    with execution_scope(binding, candidates):
+                    delta = engine.artifacts.json(ref.seal)["author_delta"]
+                    with execution_scope(binding, candidates), prototype_schedule.for_candidate(pending, delta):
                         report = await engine._prototype_browser_report(rid, work, document, before_observation=start_observation)
                 self.require_inputs(rid, integration, pending)
                 pending.update(report=engine.artifacts.put(report, "prototype-browser"),

@@ -795,9 +795,10 @@ class ProviderRouter:
                     raise StateConflict("Prototype action edits require the exact authorized parent")
             slots = None
             if shared.purpose == "prototype_review" and prototype_review_slots.KEY in context:
+                frozen_slots = context[prototype_review_slots.KEY]
                 slots = prototype_review_slots.contract(
-                    semantic_context, version=context[prototype_review_slots.KEY]["version"])
-                if context[prototype_review_slots.KEY] != prototype_review_slots.request_view(
+                    semantic_context, version=None if "observations" in frozen_slots else frozen_slots["version"])
+                if frozen_slots != prototype_review_slots.request_view(
                         slots, semantic_context.get("prototype_review_completion")):
                     raise StateConflict("Frozen prototype answer positions changed")
                 wire_schema = prototype_review_slots.provider_schema(wire_schema, slots)
