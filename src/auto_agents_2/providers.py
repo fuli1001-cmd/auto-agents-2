@@ -247,6 +247,9 @@ class ProviderRouter:
         incident = Incident(self.store, run_id)
         if incident.active():
             raise incident.stop("retry_grant_outside_explicit_correction")
+        from .provider_recovery import _key
+        if self.store.get(run_id, _key(run_id, operation) + "state") is not None:
+            raise PolicyViolation("An ordinary model request cannot receive a legacy retry grant")
         cfg = self.config.load()
         for candidate in cfg.providers:
             key = f"infra/{operation}/{candidate}"
@@ -993,6 +996,8 @@ class ProviderRouter:
             decoder_type = EventDecoder if shared_launch is not None else self.decoders.get(eff["kind"], EventDecoder)
             decoder, errors = decoder_type(eff["kind"]), []
             failure_facts = ProviderFailureFacts(eff["kind"])
+            from .provider_outage import NativeActivity, blocking_reason
+            activity = NativeActivity(eff["kind"])
             failure_error = failure_ref = failure_errno = None
             failure_phase = "launch"
             process = None
@@ -1023,6 +1028,7 @@ class ProviderRouter:
                 try:
                     try:
                         failure_facts.event(event)
+                        activity.observe(event)
                     except (ValueError, TypeError, RecursionError):
                         failure_facts.projection_complete = False
                     decoder.feed(event)
@@ -1116,6 +1122,10 @@ class ProviderRouter:
                                                        discover_git=scope is not None,
                                                        **({"_incident_launch": managed_launch} if scope is not None else {}))
                 self.store.event(run_id, "agent.spawned", {"attempt": aid, "pid": process.pid})
+                from .provider_recovery import current
+                recovery = current(self.store, run_id, operation)
+                if recovery:
+                    recovery.progress(aid, "running")
                 failure_phase = "transport"
 
                 async def stdout():
@@ -1346,7 +1356,20 @@ class ProviderRouter:
                 def save_failure():
                     nonlocal failure_ref
                     record = failure_record()
-                    if terminal := routing_terminal(record):
+                    output = "absent"
+                    if os.path.lexists(out / "result.json"):
+                        from .safe_files import read_regular
+                        try:
+                            read_regular(out / "result.json", 0)
+                        except (ValueError, OSError):
+                            output = "conflict"
+                        else:
+                            output = "empty_file"
+                    record["activity"] = activity.record(record, output=output, messages=any(decoder.messages))
+                    blocked = blocking_reason(record)
+                    if blocked:
+                        decoder.failure_diagnostic = "provider." + blocked
+                    elif terminal := routing_terminal(record):
                         if shared is not None and (shared.purpose == "prototype_review" or
                                 shared.purpose == "visual_nomination" and "reference_views" in semantic_context):
                             # Older observations combined protocol anomalies and any -o file
@@ -1356,17 +1379,13 @@ class ProviderRouter:
                             record[field] = "clean"
                             if record.get("unresolved_activity") or decoder.messages:
                                 record[field] = "conflict"
-                            elif os.path.lexists(out / "result.json"):
-                                from .safe_files import read_regular
-                                try:
-                                    read_regular(out / "result.json", 0)
-                                except (ValueError, OSError):
-                                    record[field] = "conflict"
-                                else:
-                                    record[field] = "empty_file"
+                            elif output != "absent":
+                                record[field] = output
                         if decoder.messages or os.path.lexists(out / "result.json"):
                             record["unresolved_activity"] = True
                         decoder.failure_diagnostic = terminal
+                    elif record["activity"].get("category"):
+                        decoder.failure_diagnostic = "provider." + record["activity"]["category"]
                     ref = artifact_store.put(record, "provider_failure")
                     retained = {f"provider-failure/{aid}": ref}
                     if shared_launch is not None and isinstance(failure_error, InvalidStructuredResponse):
@@ -1385,9 +1404,23 @@ class ProviderRouter:
                     failure_ref = ref
                     if isinstance(failure_error, ProviderError):
                         failure_error.evidence = failure_evidence([ref])
+                    from .provider_recovery import current
+                    recovery = current(self.store, run_id, operation)
+                    if recovery:
+                        if isinstance(failure_error, InvalidStructuredResponse):
+                            recovery.progress(aid, "reconciling", reason="invalid_structured_response")
+                        elif record["activity"]["status"] == "failed_without_writes":
+                            recovery.progress(aid, "failed")
+                        else:
+                            recovery.progress(aid, "blocked", reason=blocked or record["activity"]["status"])
 
                 def save_candidate_cleanup():
                     from .provider_cleanup import retain
+                    if outcome == "interrupted":
+                        from .provider_recovery import current
+                        recovery = current(self.store, run_id, operation)
+                        if recovery:
+                            recovery.progress(aid, "reconciling", reason="interrupted")
                     if shared_launch is None or self.store.get(run_id, "provider-cleanup/" + aid) is None:
                         retain(self.store, run_id, aid, operation=operation, stage=stage, provider=eff["provider"],
                             config_hash=eff["fingerprint"], input_identity=input_identity, process=process, outcome=outcome)

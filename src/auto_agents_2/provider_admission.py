@@ -29,7 +29,8 @@ def require_supported_ordinary_selection(selection):
     if sys.platform != "linux" or selection.kind not in {"codex", "antigravity"}:
         raise SharedProviderUnqualified("Ordinary provider startup requires a supported Linux adapter")
 
-def reserve_owned_attempt(store, run, operation, provider, claim, *, frozen_policy, owns=None, owns_db=None):
+def reserve_owned_attempt(store, run, operation, provider, claim, *, frozen_policy, owns=None, owns_db=None,
+                          launch=None):
     """Commit the existing ordinary attempt slot; this does not authorize spawn."""
     from .store import Store
 
@@ -57,12 +58,17 @@ def reserve_owned_attempt(store, run, operation, provider, claim, *, frozen_poli
                     return True
             return False
 
+        from .provider_recovery import current, replacing
+        recovery = current(store, run, operation) if launch else None
+        occupied = get(key)
         if (get("control/cancel") or get("skills/policy") != frozen_policy
-                or any(get(name) is not None for name in
-                       (key, "invocation/" + operation, "provider-result/" + operation))
+                or (occupied is not None and not (recovery and replacing(store, run, operation, occupied)))
+                or any(get(name) is not None for name in ("invocation/" + operation, "provider-result/" + operation))
                 or another_provider_occupied()
                 or not (owns_db(db) if owns_db is not None else owns(get))):
             raise PolicyViolation("Ordinary provider ownership changed or its launch is occupied")
+        if recovery:
+            recovery.reserve(db, launch, claim)
         store._put(db, run, key, claim)
     if Store(store.root.parent, readonly=True).get(run, key) != claim:
         raise PolicyViolation("Ordinary provider attempt reservation did not commit")

@@ -936,8 +936,10 @@ def issue(router, stage, context, schema, workspace, run, operation, fresh, acce
                     "provider-result/" + operation]
         if access.mode == "candidate_write":
             occupied.append("candidate-dispatch/" + access.lease)
+        from .provider_recovery import replacing
         for key in occupied:
-            if get(key) is not None:
+            value = get(key)
+            if value is not None and not (key == occupied[0] and replacing(store, run, operation, value)):
                 raise PolicyViolation("Ordinary provider attempt is occupied; use its existing recovery owner")
             rows[key] = None
         if not task_action:

@@ -137,5 +137,9 @@ def publication(store, launch, process, *, transport_identity, engine_identity, 
                 or any(get(key) is not None for key in owned if key != attempt_key)):
             raise StateConflict("Ordinary shared result lost its managed attempt or exact controller owner")
         materials.verify()
+        from .provider_recovery import current
+        recovery = current(store, ticket.run, ticket.operation)
+        if recovery:
+            recovery.complete(db, claim, receipt)
         return owned
     return receipt, commit

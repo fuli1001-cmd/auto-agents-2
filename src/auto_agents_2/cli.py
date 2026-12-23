@@ -510,7 +510,9 @@ def status(project: Project = Path("."), run_id: Annotated[str | None, typer.Opt
                                                         **({"progress": repair["progress"]} if "progress" in repair else {})}
         pending = store.pending(current["id"]) if current else []
         retained = [{k: q[k] for k in ("id", "key", "artifact_hash")} for q in pending if not interactive_question(q)]
+        from .provider_recovery import status as provider_status
         console.print_json(data={"review_completion": reviews, "run": current,
+                                "provider_recovery": provider_status(store, current["id"] if current else None),
                                 "questions": [q for q in pending if interactive_question(q)],
                                 **({"recovery_records": retained} if retained else {}),
                                 **prototype, **intake_status,

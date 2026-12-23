@@ -207,9 +207,16 @@ class Store:
             self._event(db, rid, "recovery.dispatched", {"pending_issues_retained": True})
 
     def _put(self, db, rid, key, value, *, frontend_recovery=False, clarify_anchor_recovery=False,
-             coverage_rereview=False, research_rereview=False, prototype_admission=False, corrected_design_reentry=False):
+             coverage_rereview=False, research_rereview=False, prototype_admission=False, corrected_design_reentry=False,
+             provider_recovery=False):
         from .state_codec import _transaction
         _transaction(db, write=True)
+        if key.startswith("provider-recovery/"):
+            from .faults import StateConflict
+            from .ordinary_managed_launch import require_controller_lock
+            if not provider_recovery or (not key.endswith("/state") and self.checkpoint_get_db(db, rid, key) is not None):
+                raise StateConflict("Model recovery evidence requires its original controller transaction")
+            require_controller_lock(self.root)
         if key.startswith("recovery/corrected-design-reentry/"):
             missing = object()
             if not corrected_design_reentry or self.checkpoint_get_db(db, rid, key, missing) is not missing:

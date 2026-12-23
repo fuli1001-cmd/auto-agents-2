@@ -101,8 +101,12 @@ class OrdinaryManagedLaunch:
             self.materials.verify()
         _require_projection(self.projection, self.router.sandbox, self.command, self.paths)
         frozen_policy = store.get(ticket.run, "skills/policy")
+        from .provider_recovery import current
+        recovery = current(store, ticket.run, ticket.operation)
+        prior = recovery.previous["claim"] if recovery and recovery.previous else None
         reserve_owned_attempt(store, ticket.run, ticket.operation, ticket.provider, self.reservation(record),
-                              frozen_policy=frozen_policy, owns_db=lambda db: ticket.owns_db(store, db)
+                              frozen_policy=frozen_policy, launch=self,
+                              owns_db=lambda db: ticket.owns_db(store, db, claim=prior)
                               and require_corrected_claim(self, db, record))
 
     def require_current_owner(self):
@@ -110,7 +114,10 @@ class OrdinaryManagedLaunch:
             raise PolicyViolation("Ordinary managed launch controller identity changed")
 
     def reservation(self, record):
+        from .provider_recovery import current
         ticket = self.ticket
+        recovery = current(self.router.store, ticket.run, ticket.operation)
+        parent = recovery.previous if recovery else None
         issuance = ticket.issuance
         return {"version": 1, "kind": "ordinary_shared_provider", "status": "reserved", "pending": True,
                  "run": ticket.run, "stage": ticket.stage, "operation": ticket.operation,
@@ -118,6 +125,7 @@ class OrdinaryManagedLaunch:
                  "logical_attempt": ticket.logical_attempt, "owner": digest(ticket.public_record()),
                  "process_record": str(record), "command_hash": digest(list(self.command)),
                  "controller": dict(self.controller),
+                 **({"retry_of": parent["claim"]["attempt"]} if parent else {}),
                  **({"issuance": {"revision": issuance[0], "selection": ticket.selection,
                                   "engine_identity": issuance[1], "transport_identity": issuance[2]}}
                     if issuance is not None else {})}
