@@ -677,7 +677,7 @@ class CandidateWorkspace:
         return observation
 
     def create(self, spec: CandidateSpec, commit: str, *, parent: CandidateRef | None = None, initialization=None,
-               edit_authority=None, preparation=None, comparison=None):
+               edit_authority=None, preparation=None, comparison=None, retry=None):
         """Materialize a baseline before dispatch. Never apply a response to a checkout."""
         from .candidate_environment_prerequisite import forbid_readiness_mutation
         forbid_readiness_mutation()
@@ -730,7 +730,7 @@ class CandidateWorkspace:
         creation = None
         if skill_policy is not None:
             cid, new, creation = reserve_candidate(self, spec, commit, parent, initialization, cid, edit_authority,
-                                         preparation=preparation)
+                                         preparation=preparation, retry=retry)
             if not new:
                 retained = self.store.get(spec.run, self._key(cid), {})
                 if retained.get("status") != "PREPARED" or not retained.get("ref"):
@@ -994,7 +994,7 @@ class CandidateWorkspace:
                                publication=publish)
         return updated
 
-    def begin_write(self, ref, *, attempt):
+    def begin_write(self, ref, *, attempt, retry_publication=None):
         from .candidate_environment_prerequisite import forbid_readiness_mutation
         forbid_readiness_mutation()
         data = self.record(ref)
@@ -1045,9 +1045,14 @@ class CandidateWorkspace:
                 require_authority(self, CandidateSpec.model_validate(data["spec"]), data["skill_policy_ref"], binding["edit_authority"])
         lease = identifier("writer")
         data.update(status="WRITING", writer={"lease": lease, "attempt": attempt, "status": "reserved"})
-        self._save(ref, data)
-        return WorkspaceAccess(mode="candidate_write", purpose=data["spec"]["purpose"], candidate=ref,
-                               lease=lease, input_seal=ref.seal)
+        access = WorkspaceAccess(mode="candidate_write", purpose=data["spec"]["purpose"], candidate=ref,
+                                 lease=lease, input_seal=ref.seal)
+        if retry_publication is None:
+            self._save(ref, data)
+        else:
+            self.store.checkpoints(ref.run, {self._key(ref.id): data},
+                                   publication=lambda db, values: retry_publication(db, values, access))
+        return access
 
     def quiesce(self, access, cleanup):
         ref = access.candidate

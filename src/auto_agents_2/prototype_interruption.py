@@ -155,6 +155,9 @@ def inspect_writer(engine, db, rid, owner_key, pending, writer_key, author, clea
 async def recover(controller, rid, pending):
     engine, store = controller.engine, controller.store
     generation = pending["spec"]["generation"]
+    from .provider_recovery import pending as pending_retry
+    if pending_retry(store, rid, f"prototype/workspace/{generation}"):
+        return pending
     key = "authoring/" + digest(["prototype", generation])
     author = store.get(rid, key) or {}
     if author.get("status") != "dispatched" or pending.get("version_initialization"):

@@ -131,6 +131,9 @@ async def recover(engine, owner, base):
     store = engine.store
     spec = owner["spec"]
     rid, op, generation = spec["run"], spec["operation"], spec["generation"]
+    from .provider_recovery import pending
+    if pending(store, rid, f"{op}/workspace/{generation}"):
+        return owner
     key = "authoring/" + digest([op, generation])
     author = store.get(rid, key) or {}
     if author.get("status") != "dispatched":

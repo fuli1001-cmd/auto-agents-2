@@ -71,12 +71,18 @@ def reservation_value(spec, commit, cid, edit_authority):
             "edit_authority": edit_authority}
 
 
-def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edit_authority=None, *, preparation=None):
+def reserve_candidate(candidates, spec, commit, parent, initialization, cid, edit_authority=None, *, preparation=None,
+                      retry=None):
     from .candidate_preparation import ordinary_source
 
     key, legacy_key, guard, request = reservation_inputs(spec, commit, parent, initialization, edit_authority)
     with candidates.store.connect() as db:
         db.execute("BEGIN IMMEDIATE")
+        if retry is not None:
+            from .provider_recovery import ProviderRecovery
+            if type(retry) is not ProviderRecovery or preparation is not None or initialization is not None:
+                raise StateConflict("Invalid model retry reservation")
+            return retry.reserve_candidate(candidates, db, spec, request, cid)
         if preparation is not None:
             preparation.require(candidates.store, spec)
             if preparation.admit is not None:

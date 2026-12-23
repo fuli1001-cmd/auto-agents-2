@@ -423,6 +423,25 @@ class AuthoringService:
 
     async def generate(self, spec: CandidateSpec, commit: str, context: dict, *, parent=None, initialization=None,
                        single_attempt=False, preparation=None):
+        from functools import partial
+
+        from .provider_recovery import ProviderRecovery
+        from .providers import ProviderRouter
+        invoke = partial(self._generate, spec, commit, context, parent=parent, initialization=initialization,
+                         single_attempt=single_attempt, preparation=preparation)
+        if (isinstance(self.agent, EngineAuthorAgent) and isinstance(self.agent.engine.agent, ProviderRouter)
+                and not single_attempt and initialization is None and preparation is None
+                and spec.purpose not in {"delivery_repair", "final_task_repair", "merge_repair"}
+                and not ({"delivery_plan_reentry", "delivery_scope_successor", "corrected_design_reentry"}
+                         & spec.contracts.keys())
+                and not ("reference_screens" in spec.contracts and spec.generation > 1)
+                and not (spec.purpose == "prototype" and
+                         self.store.get(spec.run, "prototype/pending", {}).get("timeout_retry"))):
+            op = f"{spec.operation}/workspace/{spec.generation}"
+            return await ProviderRecovery(self.agent.engine, spec.run, op, writer=(spec, commit, parent)).invoke(invoke)
+        return await invoke()
+
+    async def _generate(self, spec, commit, context, *, parent, initialization, single_attempt, preparation):
         schema = registered_author_schema(spec.stage, spec.purpose, spec)
         design_plan = (spec.contracts.get("delivery_plan_reentry")
                        or context.get("controller_plan_proposal", {}).get("version") == 3)
