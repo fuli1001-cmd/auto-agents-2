@@ -353,7 +353,8 @@ async def test_real_review_slots_bind_handoff_and_protect_replay(product, monkey
 
 
 @pytest.mark.parametrize("progress", [True, False])
-async def test_managed_supplement_resumes_without_new_calls(product, monkeypatch, progress):  # noqa: F811
+@pytest.mark.parametrize("reselect", [False, True])
+async def test_managed_supplement_resumes_without_new_calls(product, monkeypatch, progress, reselect):  # noqa: F811
     engine, fixture, alias, kind, _ = product
     store, run = engine.store, fixture.run
     candidates = engine.authoring.candidates
@@ -375,7 +376,14 @@ async def test_managed_supplement_resumes_without_new_calls(product, monkeypatch
         difference="Observe authorization") if progress else None})
     fixture_runtime(engine, alias, kind, monkeypatch, response=json.dumps(response), case="binding")
     with ordinary_managed_launch.controller_lock(store.root):
-        for _ in range(2):
+        for replay in range(2):
+            if replay and reselect:
+                from auto_agents_2.util import write_json
+
+                cfg = engine.config.load()
+                cfg.efforts["recovery_diagnosis"] = "balanced"
+                cfg.providers[alias].extra_args = ["-m", "new-diagnosis-model"]
+                write_json(engine.config.path, cfg.model_dump(mode="json"))
             guards = {"candidate/clarify": pending}
             call = intake_repair._complete(engine, run, pending, basis, gaps, guards, {})
             if progress:

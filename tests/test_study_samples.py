@@ -175,7 +175,8 @@ async def test_local_sample_budget_keeps_selection_and_objections(tmp_path, monk
 
 
 @pytest.mark.parametrize("product", ["codex"], indirect=True)
-async def test_paused_sample_retires_only_confirmed_unchanged_writer(product, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("reselect", [False, True])
+async def test_paused_sample_retires_only_confirmed_unchanged_writer(product, monkeypatch, reselect):  # noqa: F811
     engine, project, alias, kind, _ = product
     store, rid = engine.store, project.run
     store.update(rid, stage="prototype")
@@ -212,6 +213,12 @@ async def test_paused_sample_retires_only_confirmed_unchanged_writer(product, mo
     receipt = "candidate-cleanup/" + writer["attempt"]
     original = store.get(rid, receipt)
     assert original["clean_interruption"]
+    if reselect:
+        from auto_agents_2.util import write_json
+
+        cfg = engine.config.load()
+        cfg.providers[alias].extra_args = ["--model=sample-recovery", "--effort=high"]
+        write_json(engine.config.path, cfg.model_dump(mode="json"))
     with controller_lock(store.root):
         store.update(rid, status="RUNNING")
         with pytest.raises(StateConflict):

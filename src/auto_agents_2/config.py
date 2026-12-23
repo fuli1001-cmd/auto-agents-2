@@ -487,6 +487,27 @@ class ConfigStore:
         return {**public, "binary": binary, "environment": environment, "args": extra}
 
 
+def split_model_args(args: list[str]):
+    """Keep every non-model option in order, including billing and routing settings."""
+    fixed, choices = [], []
+    index = 0
+    while index < len(args):
+        end = index + (1 if "=" in args[index] else 2)
+        option = args[index:end]
+        try:
+            validate_extra_args(option, model_selection_only=True)
+        except ConfigurationError:
+            fixed.extend(option)
+        else:
+            choices.append([index, option])
+        index = end
+    return fixed, choices
+
+
+def fixed_arguments(args):
+    return split_model_args(args)[0]
+
+
 def _argument_selection(profile: Profile, extra: list[str]) -> tuple[str, str]:
     model = profile.model
     effort = profile.effort

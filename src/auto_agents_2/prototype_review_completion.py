@@ -6,6 +6,7 @@ from . import completion_dispatch
 from . import ordinary_coverage_recovery as ordinary
 from . import review_completion as completion
 from .faults import StateConflict
+from .model_selection import progress_binding
 from .models import Record
 from .prototype_review import (
     DIMENSIONS,
@@ -434,7 +435,7 @@ def replay_first_round(source, key, current, binding, validations):
     return updated
 
 
-def _retained_round(source, child, wire, selection, source_hash, db, get):
+def _retained_round(source, child, wire, source_hash, db, get):
     engine, access = source.engine, source.access
     invocation = "invocation/" + child
     saved = get(invocation)
@@ -445,7 +446,7 @@ def _retained_round(source, child, wire, selection, source_hash, db, get):
         saved, require_retired_cleanup=True, db=db)
     receipt = saved.get("provider_receipt") or {}
     transport = receipt.get("ordinary_transport", {})
-    if (completed is None or completed[4] or transport.get("selection") != selection
+    if (completed is None or completed[4]
             or transport.get("logical_attempt") != digest([child, access.input_seal])):
         raise StateConflict("原型补审失去可核验的历史回执。")
     provider = engine.config.load().active_provider
@@ -475,7 +476,7 @@ def retry_legacy_dispositions(source, key, current, binding, validations):
 
         while replay["round"] < current["round"] and not replay.get("stopped") and not replay.get("result"):
             wire = _request(source, replay)
-            retained = _retained_round(source, _child(key, replay), wire, current["selection"], source_hash, db, get)
+            retained = _retained_round(source, _child(key, replay), wire, source_hash, db, get)
             if retained is None:
                 return None
             part, seen = retained
@@ -618,7 +619,7 @@ def complete_scheduled(source, key, current, binding, validations, parent_guards
         while replay["round"] < current["round"] and not replay.get("result") and not replay.get("stopped"):
             previous = _round(source, key, replay, parent_guards, engine.authority.identity(rid))
             wire = previous.context
-            retained = _retained_round(source, previous.operation, wire, binding["selection"], work_hash, db, get)
+            retained = _retained_round(source, previous.operation, wire, work_hash, db, get)
             if retained is None:
                 seen = completion_dispatch.rejected_round(previous, db, get, provider, work_hash)
                 part = None
@@ -655,8 +656,9 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
     basis = request["prototype_review_basis"]
     ids = [row["id"] for row in basis["criteria"]]
     key = "prototype-review-completion/" + rejection_key.rsplit("/", 1)[-1]
+    state = store.get(rid, key)
     binding = {"version": 1, "basis": basis["hash"], "rejection": digest(rejection),
-               "selection": engine.config.resolve_ordinary("review")["fingerprint"]}
+               **progress_binding(engine, rid, "review", state)}
     def evidence():
         rows = {}
         with store.connect() as db:
@@ -670,7 +672,6 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
 
     authority = engine.authority.identity(rid)
     validations, parent_guards = evidence()
-    state = store.get(rid, key)
     if state is None:
         if not engine.config.load().automation.enabled:
             raise completion.ReviewCompletionStopped("原型需补审，当前已关闭自动补审。")

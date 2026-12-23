@@ -41,6 +41,24 @@ class CLITransport(Protocol):
              prompt: str, previous: str | None, images: list[Path], context_files=(), *, access=None) -> list[str]: ...
 
 
+def ordinary_cli_options(selected):
+    """Emit the resolved model and effort once, leaving the selection receipt intact."""
+    from .config import fixed_arguments
+    from .errors import ConfigurationError
+
+    args = fixed_arguments(selected["args"])
+    model, effort = selected["model"], selected["effort"]
+    if model.startswith("-") or effort.startswith("-"):
+        raise ConfigurationError("Invalid model or reasoning option")
+    if selected["native_profile"]:
+        # A native profile is issued with -p. Explicit overrides must still reach Codex.
+        if model:
+            args.extend(["--model", model])
+        if effort:
+            args.extend(["-c", "model_reasoning_effort=" + effort])
+    return {**selected, "args": args}
+
+
 class CodexTransport:
     stdin_prompt = True
     auth_patterns = ("*.toml", "auth.json", "*.config.toml")
@@ -205,7 +223,7 @@ class CodexTransport:
             args += ["-p", effective["native_profile"]]
         else:
             if effective["model"]:
-                args += ["-m", effective["model"]]
+                args += ["--model" if sandbox_mode is None else "-m", effective["model"]]
             if effective["effort"]:
                 args += ["-c", f"model_reasoning_effort={effective['effort']}"]
         if sandbox_mode is not None:

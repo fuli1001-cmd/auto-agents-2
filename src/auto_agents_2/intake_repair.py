@@ -15,6 +15,7 @@ from .intake_evidence import (
     previous_receipt,
     related_rows,
 )
+from .model_selection import progress_binding
 from .models import Record
 from .review_completion import ReviewCompletionStopped
 from .util import digest
@@ -284,12 +285,11 @@ async def _complete(engine, rid, pending, basis, gaps, guards, history):
     authority = engine.authority.identity(rid)
     if authority != pending["authority_sources"]:
         raise StateConflict("需求补证期间提交的答复或需求已变化。")
-    selected = engine.config.resolve_ordinary("recovery_diagnosis")
+    state = store.get(rid, key)
     frozen = {name: digest(value) for name, value in guards.items()}
     binding = {"version": VERSION, "input": digest([ref.model_dump(), basis, gaps, frozen]),
-               "selection": selected["fingerprint"]}
+               **progress_binding(engine, rid, "recovery_diagnosis", state)}
     session = review_completion.Session(engine, rid, key, access, binding, frozen, authority, "clarify", len(gaps))
-    state = store.get(rid, key)
     if state is None:
         state = {**binding, "archive_bound": True, "items": {}, "round": 1, "no_progress": 0, "observations": {}, "errors": {}}
         session.save(None, state)

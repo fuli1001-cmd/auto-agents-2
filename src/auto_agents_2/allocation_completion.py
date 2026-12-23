@@ -3,6 +3,7 @@ from . import clause_migration as allocation
 from . import completion_dispatch, review_completion
 from .acceptance_clauses import validate_schedule
 from .faults import StateConflict
+from .model_selection import progress_binding
 from .providers import ProviderRouter
 from .util import digest
 from .workspace import tree_hash
@@ -35,7 +36,6 @@ async def resume(engine, rid, base, operation, request, schema, ref, access, own
         raise StateConflict("历史验收安排的自动补审需要原受管调用回执。")
     work = Path(ref.source)
     cfg = engine.config.load()
-    selection = engine.config.resolve_ordinary("coverage_review")["fingerprint"]
     key = base + "/completion"
     ids = [r["id"] for r in request["requirements"]]
     state = store.get(rid, key)
@@ -67,7 +67,7 @@ async def resume(engine, rid, base, operation, request, schema, ref, access, own
                          "infra/" + operation + "/" + cfg.active_provider, "provider-cleanup/" + receipt["attempt"]):
                 rows[name] = get(name)
     guards = {name: digest(value) for name, value in rows.items()}
-    binding = {"selection": selection, "parent": digest(guards), "request": digest(request),
+    binding = {**progress_binding(engine, rid, "coverage_review", state), "parent": digest(guards), "request": digest(request),
                "operation": operation, "schema": schema.__name__}
 
     session = review_completion.Session(engine, rid, key, access, binding, guards, owner["authority_sources"],

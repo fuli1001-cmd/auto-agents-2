@@ -60,7 +60,7 @@ from .resources import ResourceManager
 from .review_materials import ReviewMaterialChanged, ReviewMaterials
 from .sandbox import SandboxRunner
 from .store import Store
-from .transports import BUILTIN_TRANSPORTS, CLITransport, CodexTransport
+from .transports import BUILTIN_TRANSPORTS, CLITransport, CodexTransport, ordinary_cli_options
 from .util import atomic_write, digest, identifier, scrub_text, write_json
 from .workspace import file_digest
 
@@ -953,9 +953,10 @@ class ProviderRouter:
             shared_launch = None
             if shared is not None:
                 from . import ordinary_dispatch
-                argv = (transport.ordinary_argv(eff, workspace, schema_file, out / "result.json", assets)
+                options = ordinary_cli_options(eff)
+                argv = (transport.ordinary_argv(options, workspace, schema_file, out / "result.json", assets)
                         if eff["kind"] == "codex" else
-                        transport.ordinary_argv(eff, workspace, schema_file, delivery.text, assets, context_files))
+                        transport.ordinary_argv(options, workspace, schema_file, delivery.text, assets, context_files))
                 shared_launch = await ordinary_dispatch.prepare(
                     self, shared, eff, (stage, semantic_context, schema, workspace, run_id, operation, fresh, selected_access),
                     attempt=aid, attempt_root=root, materials=review_materials, argv=argv, resources=resource_manager)

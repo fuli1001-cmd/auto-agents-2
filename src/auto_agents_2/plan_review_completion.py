@@ -8,6 +8,7 @@ from . import review_completion as completion
 from .contract_reentry import RevisionDisposition
 from .errors import InvalidStructuredResponse, RecoveryPathExhausted
 from .faults import StateConflict
+from .model_selection import progress_binding
 from .models import EvidenceAssessment, Finding, Record
 from .review_authority import (
     AmendmentAssessment,
@@ -360,8 +361,9 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
     generation = store.run(rid)["data"].get("replans", 0)
     key = _key(rejection_key)
     selection = engine.config.resolve_ordinary("review")["fingerprint"]
-    binding = {"basis": basis["hash"], "generation": generation, "selection": selection, "legacy": digest(legacy)}
     state = store.get(rid, key)
+    binding = {"basis": basis["hash"], "generation": generation, "legacy": digest(legacy),
+               **progress_binding(engine, rid, "review", state)}
     def checkpoint(previous, updated):
         completion.save(store, rid, key, previous, updated, stage="plan", total=len(basis["criteria"]),
                         guards=updated["observations"], authority=basis["source_identity"])

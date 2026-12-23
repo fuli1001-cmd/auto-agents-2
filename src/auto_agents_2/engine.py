@@ -1960,6 +1960,13 @@ class WorkflowEngine:
 
                 cfg = retained_config(cfg, stage, key, access, claim, transport, receipt,
                                       design_correction=design_correction)
+            from .model_selection import historical_config
+
+            if (isinstance(claim, dict) and claim.get("run") == rid
+                    and claim.get("operation") == key and claim.get("stage") == stage):
+                cfg = historical_config(self.config, cfg, db, get, claim, transport["selection"],
+                    lambda prior: invocation_identity(stage, context, schema, workspace, prior, source, execution)
+                    == transport["engine_identity"])
             identity = invocation_identity(stage, context, schema, workspace, cfg, source, execution)
             before = cfg.config_revision - 1
             if (cached_original_design and transport["version"] == 1 and not raw

@@ -795,7 +795,8 @@ def fixture_runtime(engine, alias, kind, monkeypatch, *, response, case):
     monkeypatch.setattr(engine.sandbox, "binary", str(substitute))
 
 
-@pytest.mark.parametrize("scenario", ["successor", "acquisition", "native-denial", "stalled"])
+@pytest.mark.parametrize("scenario", ["successor", "acquisition", "native-denial", "stalled",
+                                      "reselect", "legacy-reselect", "native-denial-reselect"])
 async def test_research_review_completion_resumes_without_rechecking_verified_items(tmp_path, monkeypatch, scenario):
     import asyncio
     import base64
@@ -824,6 +825,11 @@ async def test_research_review_completion_resumes_without_rechecking_verified_it
     if scenario == "stalled":
         case += "-stalled"
     fixture_runtime(engine, "codex", "codex", monkeypatch, response="{}", case=case)
+    if scenario == "legacy-reselect":
+        monkeypatch.setattr("auto_agents_2.model_selection.record_selection", lambda *_: None)
+        cfg = engine.config.load()
+        cfg.providers["codex"].extra_args = []
+        write_json(engine.config.path, cfg.model_dump(mode="json"))
     captures = []
 
     async def offline_capture(service, url):
@@ -876,7 +882,24 @@ async def test_research_review_completion_resumes_without_rechecking_verified_it
     captured = list(captures)
     assert len(captured) == (2 if acquisition else 1) and store.get(run, "provider_research") is None
 
-    if scenario == "native-denial":
+    if scenario == "legacy-reselect":
+        # Ctrl+C after the materials have been prepared but before reservation.
+        async def interrupt_prepared(*args, **kwargs):
+            raise asyncio.CancelledError("prepared first supplement")
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(dispatch, "prepare", interrupt_prepared)
+            with pytest.raises(asyncio.CancelledError, match="prepared first supplement"):
+                await engine.start(run_id=run, stop_after="provider_research")
+        assert store.get(run, "materials/" + child)["review_inputs"]
+        assert not store.get(run, "infra/" + child + "/codex")
+
+    if scenario.endswith("reselect"):
+        cfg = engine.config.load()
+        cfg.providers["codex"].extra_args = ["--model", "new-review-fixture"]
+        write_json(engine.config.path, cfg.model_dump(mode="json"))
+        selected = engine.config.resolve_ordinary("review")["fingerprint"]
+
+    if scenario.startswith("native-denial"):
         failure_key = "provider-failure/" + original["attempt"]
         evidence = engine.artifacts.json(store.get(run, failure_key))
         evidence["errors"].append({"code": {"value": "ACCESS_DENIED"}})
@@ -913,6 +936,13 @@ async def test_research_review_completion_resumes_without_rechecking_verified_it
         await engine.start(run_id=run, stop_after="provider_research")
     assert store.get(run, "provider_research") is None
     child_receipt = store.get(run, "provider-result/" + child)
+    if scenario.endswith("reselect"):
+        assert child_receipt["ordinary_transport"]["selection"] == selected
+    if scenario == "reselect":
+        cfg.providers["codex"].extra_args += ["-c", "model_reasoning_effort=high"]
+        cfg.efforts["review"] = "deep"
+        write_json(engine.config.path, cfg.model_dump(mode="json"))
+        assert engine.config.resolve_ordinary("review")["fingerprint"] != selected
     with pytest.raises(asyncio.CancelledError, match="research correction normalized"):
         await engine.start(run_id=run, stop_after="provider_research")
     assert store.get(run, "provider_research") is None
@@ -921,6 +951,9 @@ async def test_research_review_completion_resumes_without_rechecking_verified_it
     assert store.get(run, "provider-result/" + parent) is None
     assert store.get(run, "provider-result/" + child) == child_receipt
     assert store.get(run, "provider-result/" + second)
+    if scenario.endswith("reselect"):
+        assert (store.get(run, "provider-result/" + second)["ordinary_transport"]["selection"]
+                == engine.config.resolve_ordinary("review")["fingerprint"])
     assert store.get(run, "research-review-completed/" + parent)["result"]["approved"]
     assert store.get(run, "candidate/provider_research")["candidate"] == pending["candidate"]
     assert store.get(run, "candidate/provider_research")["retrieved"] == pending["retrieved"]
@@ -1723,7 +1756,10 @@ async def test_ordinary_coverage_collects_only_missing_rows_and_replays(product,
             await review()
 
 
-async def test_architecture_completion_replays_after_sealed_phase_records_review(product, monkeypatch):
+@pytest.mark.parametrize("reselect", [False, True])
+async def test_architecture_completion_replays_after_sealed_phase_records_review(product, monkeypatch, reselect):
+    import asyncio
+
     from test_candidate_workspace import sealed
 
     from auto_agents_2.candidate_workspace import CandidateSpec, source_identity_scope
@@ -1751,11 +1787,32 @@ async def test_architecture_completion_replays_after_sealed_phase_records_review
     fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="authority-completion")
     with (launch.controller_lock(store.root),
           source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"])):
+        if reselect:
+            save = store.checkpoints
+            def pause(rid, updates, **kwargs):
+                save(rid, updates, **kwargs)
+                if any(name.startswith("provider-result/authority-review-completion/") for name in updates):
+                    raise asyncio.CancelledError("raw architecture contribution")
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "checkpoints", pause)
+                with pytest.raises(asyncio.CancelledError, match="raw architecture contribution"):
+                    await engine._independent_design_review(run, ref, document, {}, operation)
+            cfg = engine.config.load()
+            cfg.providers[alias].extra_args = ["--model", "next-architecture-model"]
+            write_json(engine.config.path, cfg.model_dump(mode="json"))
         result = await engine._independent_design_review(run, ref, document, {}, operation)
         assert result.approved
         saved = store.get(run, "invocation/" + operation)
         pending = {**phase, "review": result.model_dump(), "review_artifact": saved["artifact"]}
         store.checkpoint(run, "candidate/design", pending)
+        if reselect:
+            cfg.efforts["review"] = "deep"
+            write_json(engine.config.path, cfg.model_dump(mode="json"))
+            state = store.get(run, saved["completion"])
+            starts = [event["data"] for event in store.events(run) if event["kind"] == "agent.started"]
+            assert len(starts) == state["round"]
+            for event in starts[1:]:
+                assert state["round_selections"][event["operation"]]["selection"] == event["config_hash"]
         assert verify_cached_design(engine, run, ref, document, pending) is None
         candidates.retain_gate(ref, "design_review", [saved["artifact"]], passed=True)
         assert verify_cached_design(engine, run, ref, document, pending)
@@ -1869,7 +1926,8 @@ async def test_historical_allocation_supplements_proposal_and_independent_assess
             assert store.get(run, "provider-result/" + original)["attempt"]
 
 
-async def test_author_metadata_resumes_with_two_separately_verified_fields(product, monkeypatch):
+@pytest.mark.parametrize("reselect", [False, True])
+async def test_author_metadata_resumes_with_two_separately_verified_fields(product, monkeypatch, reselect):
     import asyncio
 
     engine, source, alias, kind, _ = product
@@ -1899,6 +1957,11 @@ async def test_author_metadata_resumes_with_two_separately_verified_fields(produ
         first = store.get(run, "infra/" + key + "/round/1/" + alias)
         assert first["role"] == "read_only" and first["pending"]
         assert store.get(run, "provider-result/" + key + "/round/1") is None
+        if reselect:
+            config = engine.config.load()
+            config.providers[alias].extra_args = ["--model", "new-metadata-fixture"]
+            config.efforts["clarify"] = "balanced"
+            write_json(engine.config.path, config.model_dump(mode="json"))
         metadata = await engine._candidate_intake(run, work, context)
         assert metadata.summary == progress["items"]["summary"] and len(metadata.acceptance_schedule) == 1
         assert (await engine._candidate_intake(run, work, context)) == metadata
@@ -2123,13 +2186,15 @@ async def test_native_plan_review_recovers_its_rejected_response(product, monkey
             assert len(launched) == 6 and len(set(launched)) == 6
 
 
-@pytest.mark.parametrize("case", ["plan-response-progress", "plan-response-stalled"])
+@pytest.mark.parametrize("case", ["plan-response-progress", "plan-response-stalled", "plan-response-reselect"])
 async def test_plan_review_only_rechecks_unverified_criteria(product, monkeypatch, case):
     import asyncio
 
     from auto_agents_2.plan_review_completion import INVOCATION, PREFIX, PlanReviewStopped
 
-    engine, store, run, ref, candidate_state, scope, review = plan_review_case(product, monkeypatch, case)
+    reselect = case == "plan-response-reselect"
+    engine, store, run, ref, candidate_state, scope, review = plan_review_case(
+        product, monkeypatch, "plan-response-progress" if reselect else case)
     with launch.controller_lock(store.root), scope:
         if case.endswith("-stalled"):
             for _ in range(2):
@@ -2148,6 +2213,10 @@ async def test_plan_review_only_rechecks_unverified_criteria(product, monkeypatc
                 interrupted.setattr(store, "checkpoints", interrupt_after_raw_review)
                 with pytest.raises(asyncio.CancelledError, match="durable provider result"):
                     await review()
+            if reselect:
+                config = engine.config.load()
+                config.providers[config.active_provider].extra_args = ["--model", "new-plan-fixture", "--effort", "high"]
+                write_json(engine.config.path, config.model_dump(mode="json"))
             result = await review()
             assert not result.approved and len(result.findings) == 1
             assert result.authority.findings[0].finding_index == 0
@@ -2157,6 +2226,9 @@ async def test_plan_review_only_rechecks_unverified_criteria(product, monkeypatc
         saved = store.get(run, key)
         operations = [event["data"]["operation"] for event in store.events(run) if event["kind"] == "agent.started"]
         assert all(operation.startswith("plan-review/completion/") for operation in operations)
+        if reselect:
+            choices = [e["data"]["model"] for e in store.events(run) if e["kind"] == "agent.started"]
+            assert choices == ["synthetic-selected-model"] + ["new-plan-fixture"] * (len(operations) - 1)
         # A retained blocker determines the aggregate; no extra verdict-only round.
         assert len(operations) == (3 if case.endswith("-stalled") else len(saved["items"]))
         assert engine.authoring.candidates.record(ref) == candidate_state and store.get(run, "plan") is None
@@ -2606,7 +2678,7 @@ async def test_managed_prototype_coverage_correction_preserves_the_candidate(pro
     assert store.get(run, "provider-result/" + operation) is None
 
 
-@pytest.mark.parametrize("mode", ["new", "legacy", "legacy-refails"])
+@pytest.mark.parametrize("mode", ["new", "legacy", "legacy-refails", "legacy-reselect"])
 async def test_prototype_disposition_feedback_and_resume_preserve_rejection(product, monkeypatch, mode):
     from browser_fixtures import prototype_rows
 
@@ -2660,6 +2732,10 @@ async def test_prototype_disposition_feedback_and_resume_preserve_rejection(prod
             assert len(stopped["disputed"]) == 1 and not stopped["dispositions"]
             assert len(stopped["items"]) == 4 and len(stopped["visuals"]) == 4
 
+        if mode == "legacy-reselect":
+            config = engine.config.load()
+            config.providers[alias].extra_args = ["--model", "new-prototype-fixture"]
+            write_json(engine.config.path, config.model_dump(mode="json"))
         if mode.endswith("-refails"):
             for _ in range(2):
                 with pytest.raises(ReviewCompletionStopped):
@@ -2904,5 +2980,11 @@ async def test_coverage_supplement_honors_user_selection(product, monkeypatch, c
                                                   "selection": selected["fingerprint"]}
         if change == "between_rounds":
             assert state["round_selections"][logical["completion"] + "/round/1"]["selection"] == original
+        if change in {"profile", "model", "between_rounds"}:
+            assert (await review()) == result
+            following = engine.config.load()
+            following.providers[following.active_provider].extra_args = ["--model", "next-fixture-model"]
+            write_json(engine.config.path, following.model_dump(mode="json"))
         assert (await review()) == result
+        assert store.get(run, "invocation/" + operation) == logical
         assert len([e for e in store.events(run) if e["kind"] == "agent.started"]) == state["round"]

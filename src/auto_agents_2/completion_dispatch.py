@@ -2,12 +2,12 @@
 import json
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .errors import InvalidStructuredResponse, ProviderError
-from .evidence import invocation_identity
 from .faults import StateConflict
+from .model_selection import rejected_input
 from .models import strict_schema
 from .ordinary_coverage_recovery import _managed_rejection
 from .provider_failure import (
@@ -144,6 +144,7 @@ class Round:
     guards: dict
     authority: dict
     logical_attempt: str | None = None
+    selection: str | None = None
 
     @property
     def work(self):
@@ -176,7 +177,7 @@ def _require_reconnect_receipt(current, db, get, rows, fact):
     guards.update(dict.fromkeys((slot, "invocation/" + child, "provider-result/" + child), digest(None)))
     wire = strict_schema(current.schema)
     ticket = OrdinaryTicket(1, store.root, run, current.stage, child, "read_only", current.access.purpose,
-        current.work, provider, "codex", current.state["selection"], current.attempt,
+        current.work, provider, "codex", cleanup["config_hash"], current.attempt,
         digest(current.access.model_dump()), digest(current.access.input_seal), digest(wire),
         digest([current.context, wire]), current.key, tuple(sorted(guards.items())), tuple(sorted(current.authority.items())))
     if claim.get("owner") != digest(ticket.public_record()):
@@ -216,9 +217,8 @@ def _require_reconnect_receipt(current, db, get, rows, fact):
 
 def rejected_round(current, db, get, provider, source_hash):
     engine, access = current.engine, current.access
-    selection = current.state["selection"]
-    identity = invocation_identity(current.stage, current.context, current.schema, current.work, engine.config.load(),
-        source_hash, digest(["ordinary-shared-transport-v1", provider, selection]))
+    _, selection, identity = rejected_input(engine, db, get, current.stage, current.operation, current.context,
+                                            current.schema, current.work, source_hash)
     prototype = (current.stage == "review" and access.purpose == "prototype_review"
                  and "prototype_review_completion" in current.context)
     rows, fact = rejected_parent(engine.store, engine.artifacts, db, get, run=current.run, stage=current.stage,
@@ -244,7 +244,7 @@ def owner(router, db, get, rows, stage, context, schema, work, run, operation, a
             (current.stage, current.context, current.schema, current.work, current.run, current.operation, current.access)
             or access.mode != "read_only" or access.lease or get(current.key) != current.state
             or current.state.get("stopped") or current.state.get("result") or not router.config.load().automation.enabled
-            or router.config.resolve_ordinary(stage)["fingerprint"] != current.state["selection"]):
+            or router.config.resolve_ordinary(stage)["fingerprint"] != current.selection):
         raise StateConflict("补审派发已失去原登记的只读范围。")
     rows[current.key] = current.state
     for key, identity in {**current.guards, **current.state["observations"]}.items():
@@ -303,7 +303,7 @@ async def _run_round(current):
     claim_key = "infra/" + child + "/" + provider
     invocation = "invocation/" + child
     result = None
-    token = _CURRENT.set(current)
+    token = _CURRENT.set(replace(current, selection=engine.config.resolve_ordinary(stage)["fingerprint"]))
     try:
         from .provider_recovery import pending
         if not reserved_without_result(store, run, child, provider) or pending(store, run, child):
@@ -327,7 +327,7 @@ async def _run_round(current):
             if (saved.get("result") != result.model_dump() or not receipt.get("attempt")
                     or transport.get("logical_attempt") != current.attempt
                     or transport.get("request") != digest([current.context, strict_schema(current.schema)])
-                    or transport.get("selection") != current.state["selection"]):
+                    or transport.get("selection") != (get("provider-cleanup/" + receipt["attempt"]) or {}).get("config_hash")):
                 raise StateConflict("补审缺少对应的受管调用回执。")
             rows = {name: get(name) for name in
                     (invocation, claim_key, "provider-result/" + child, "provider-cleanup/" + receipt["attempt"])}

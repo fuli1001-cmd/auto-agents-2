@@ -14,6 +14,7 @@ from .candidate_workspace import CandidateRef, WorkspaceAccess
 from .errors import InvalidStructuredResponse, ProviderError, RecoveryStopped
 from .faults import StateConflict
 from .interaction import external_retry_choices, question_binding
+from .model_selection import execution_scope, fixed_config, legacy_matches, restore
 from .ordinary_managed_launch import require_controller_lock
 from .provider_cleanup import require as require_cleanup
 from .provider_outage import LABELS, classify
@@ -113,9 +114,12 @@ def _defaults(selection):
     return {}
 
 
-def _delivery(material):
+def _delivery(material, original_selection=None):
     # Scratch locations are unique to a process. Compare content, role and order.
-    return digest([material["capability"], material["prompt_hash"], material["schema_hash"],
+    capability = material["capability"]
+    if original_selection is not None:
+        capability = {**capability, "profile": original_selection}
+    return digest([capability, material["prompt_hash"], material["schema_hash"],
                    material["presentation"], material["context_version"], material["omitted_mandatory_content"],
                    [(m["purpose"], m["hash"], m["required"]) for m in material["materials"]]])
 
@@ -133,12 +137,10 @@ def _controls(store, db, run):
     return require_controller_lock(store.root)
 
 
-def _binding(launch, material, store, db, config):
+def _binding(launch, material, store, db, cfg, selected, *, original_selection=None):
     from .evidence import invocation_identity
     ticket = launch.ticket
     stage, context, schema, workspace, _, _, _, access = launch.request
-    cfg = config.load()
-    selected = config.resolve_ordinary(ticket.stage, config=cfg)
     _require(ticket.selection == selected["fingerprint"])
     projection = launch.projection
     # Freeze public execution constraints. Never copy the native account, environment
@@ -146,7 +148,7 @@ def _binding(launch, material, store, db, config):
     runtime = digest([asdict(projection.executable), asdict(projection.sandbox),
                       str(projection.opaque_app), bool(projection.review_mode)])
     logical = invocation_identity(stage, context, schema, workspace, cfg, source_hash="sealed",
-                                  execution=ticket.selection)
+                                  execution=original_selection or ticket.selection)
     ref = access.candidate
     omitted = set()
     if ticket.role == "author":
@@ -157,12 +159,12 @@ def _binding(launch, material, store, db, config):
         screen = digest(store.checkpoint_get_db(db, ticket.run, ticket.operation.rsplit("/workspace/", 1)[0]))
     return {"operation": ticket.operation, "stage": ticket.stage, "purpose": ticket.purpose, "screen": screen,
             "provider": ticket.provider, "kind": ticket.kind, "role": ticket.role, "producer": ticket.producer,
-            "selection": ticket.selection, "defaults": _defaults(selected),
+            "selection": original_selection or ticket.selection, "defaults": _defaults(selected),
             "revision": cfg.config_revision, "schema": ticket.schema_hash, "logical": logical,
             "runtime": runtime, "review_sources": digest(ticket.review_sources),
             "reader": None if omitted else ticket.logical_attempt,
             "request": ticket.request_hash, "sources": _source(store, db, ticket.run),
-            "access": None if omitted else ticket.access_hash, "delivery": _delivery(material),
+            "access": None if omitted else ticket.access_hash, "delivery": _delivery(material, original_selection),
             "guards": {k: v for k, v in ticket.guards if k not in omitted}}
 
 
@@ -193,7 +195,7 @@ class ProviderRecovery:
     def put(self, db, name, value):
         self.store._put(db, self.run, self.prefix + name, value, provider_recovery=True)
 
-    def reserve(self, db, launch, claim):
+    def reserve(self, db, launch, claim, cfg, selected):
         """Same IMMEDIATE transaction as the managed launcher, before subprocess creation."""
         ticket = launch.ticket
         if (ticket.producer == "replanning/pending" or any(
@@ -203,8 +205,9 @@ class ProviderRecovery:
             return  # Explicitly bounded operator authorizations keep their own protocol.
         access = launch.request[-1]
         material = self.store.checkpoint_get_db(db, self.run, "materials/" + self.operation)
-        _require(material["review_inputs"]["hash"] == launch.materials_hash)
-        binding = _binding(launch, material, self.store, db, self.engine.config)
+        _require(material["review_inputs"]["hash"] == launch.materials_hash
+                 and material["capability"]["profile"] == ticket.selection)
+
         state = self.get(db, "state")
         if self.previous:
             self.check_ready(db)
@@ -213,12 +216,28 @@ class ProviderRecovery:
                 replaced = self.get(db, f"writers/{state['number']+1}")
                 _require(replaced and replaced["successor"] == dict(ticket.guards)[ticket.producer]
                          and access.candidate.id != self.previous["access"]["candidate"]["id"])
-            _require(self.get(db, "request") == binding, "模型、权限、冻结请求或附件已变化")
+            request = self.get(db, "request")
+            first = self.get(db, "attempts/0")
+            original_model = self.get(db, "models/" + first["claim"]["attempt"])
+            if original_model:
+                originals = [restore(cfg, original_model["choices"])]
+            else:
+                originals = legacy_matches(self.engine.config, db, self.run, cfg, ticket.stage,
+                                           first["claim"]["attempt"], request["selection"])
+
+            def matches(original):
+                # Compare using the first attempt's model only. Each actual attempt
+                # keeps its own ticket, settings, materials, cleanup and usage.
+                frozen = _binding(launch, material, self.store, db, original, selected,
+                                  original_selection=request["selection"])
+                return request == {**frozen, "defaults": request["defaults"]}
+
+            _require(any(map(matches, originals)), "权限、冻结请求或附件已变化")
             number = state["number"] + 1
             _require(self.authorization["number"] == number)
         else:
             _require(state is None, "原调用已占用")
-            self.put(db, "request", binding)
+            self.put(db, "request", _binding(launch, material, self.store, db, cfg, selected))
             number = 0
         row = {"claim": claim, "ticket": ticket.public_record(), "access": access.model_dump(),
                "material": material, "number": number}
@@ -291,8 +310,17 @@ class ProviderRecovery:
                  and not any(get(k) is not None for k in ("provider-result/" + operation, "invocation/" + operation)))
         cfg = self.engine.config.load()
         selected = self.engine.config.resolve_ordinary(ticket["stage"], config=cfg)
-        _require(cfg.config_revision == request["revision"] and selected["fingerprint"] == request["selection"]
-                 and _defaults(selected) == request["defaults"], "模型配置或推理强度发生变化")
+        model = self.get(db, "models/" + attempt)
+        if model:
+            _require(selected["provider"] == request["provider"] and model["selection"] == ticket["selection"]
+                     and model["owner"] == claim["owner"] and model["scope"] == execution_scope(selected)
+                     and model["settings"] == digest(fixed_config(cfg).model_dump(mode="json")),
+                     "服务、权限或非模型设置已变化")
+        else:
+            _require(cfg.config_revision == request["revision"] and selected["provider"] == request["provider"]
+                     and ticket["selection"] == request["selection"]
+                     and any(legacy_matches(self.engine.config, db, run, cfg, ticket["stage"], attempt,
+                                            request["selection"])), "无法核对旧版调用的原模型选择")
         _require((ticket["role"] == "author") == bool(self.writer)
                  and request["operation"] == operation and ticket["request_hash"] == request["request"]
                  and digest(row["access"]) == ticket["access_hash"] and digest(ref.seal) == ticket["source_seal"])
@@ -338,7 +366,8 @@ class ProviderRecovery:
         material = row["material"]
         if not switched and not self.previous:
             _require(get("materials/" + operation) == material, "原模型材料已变化")
-        _require(not material["omitted_mandatory_content"] and _delivery(material) == request["delivery"])
+        _require(not material["omitted_mandatory_content"] and material["capability"]["profile"] == ticket["selection"]
+                 and _delivery(material, request["selection"]) == request["delivery"])
         manifest = material_identity(material, store, run, attempt, inputs)
         presentation = get(f"presentation/{operation}/" + fact["input_identity"])
         _require(presentation and presentation["identity"] == fact["input_identity"])

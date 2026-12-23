@@ -5,10 +5,10 @@ from pathlib import Path
 from pydantic import ValidationError, create_model
 
 from . import completion_dispatch, intake_plan, intake_relink, review_completion
-from .config import Profile, validate_extra_args
-from .errors import ConfigurationError
+from .config import fixed_arguments
 from .evidence import invocation_identity
 from .faults import StateConflict
+from .model_selection import choices, fixed_config, legacy_configs, restore
 from .models import Record, ReviewResult, strict_schema
 from .provider_failure import verified_routing_errors
 from .research_review_completion import _items, _reopen_items
@@ -161,43 +161,17 @@ def _revalidate_original(engine, rid, request, schema, evidence):
     return result
 
 
-def _model_only(args):
-    try:
-        validate_extra_args(args, model_selection_only=True)
-    except ConfigurationError:
-        return False
-    return True
-
-
-def _fixed_arguments(args):
-    """Keep billing, transport and other non-model options in their original order."""
-    fixed = []
-    index = 0
-    while index < len(args):
-        end = index + (1 if "=" in args[index] else 2)
-        option = args[index:end]
-        if not _model_only(option):
-            fixed.extend(option)
-        index = end
-    return fixed
-
-
-def review_scope(config, stage, selection, identity, source):
-    """Bind the original transport to settings independent of the next review's model choice."""
-    frozen = config.model_copy(deep=True)
+def review_scope(config, stage, selection, identity, source, *, legacy=False):
+    """Bind the old receipt to all settings independent of the next model choice."""
+    frozen = fixed_config(config)
     frozen.active_provider = selection["provider"]
     frozen.config_revision = 0
-    frozen.efforts.pop(stage, None)
-    for spec in frozen.providers.values():
-        spec.extra_args = _fixed_arguments(spec.extra_args)
-        for profile in spec.profile_map.values():
-            if isinstance(profile, Profile):
-                profile.model = profile.effort = ""
-                profile.extra_args = _fixed_arguments(profile.extra_args)
+    if legacy:
+        frozen.efforts = {k: v for k, v in config.efforts.items() if k != stage}
     binary = selection["binary"]
-    return digest(["review-scope-v1", stage, identity, source, frozen.model_dump(mode="json"),
-                   binary, str(Path(binary).resolve(strict=True)), selection["prompt_profile"],
-                   _fixed_arguments(selection["args"])])
+    return digest(["review-scope-v1" if legacy else "review-scope-v2", stage, identity, source,
+                   frozen.model_dump(mode="json"), binary, str(Path(binary).resolve(strict=True)),
+                   selection["prompt_profile"], fixed_arguments(selection["args"])])
 
 
 def _original_identity(engine, db, cfg, evidence, request, schema, work):
@@ -215,7 +189,8 @@ def _original_identity(engine, db, cfg, evidence, request, schema, work):
             and invocation_identity(stage, request, schema, work, cfg, source, execution) == recorded):
         return recorded
     if "review_scope" in evidence:
-        if evidence["review_scope"] != review_scope(cfg, stage, selection, recorded, source):
+        if not any(evidence["review_scope"] == review_scope(cfg, stage, selection, recorded, source, legacy=old)
+                   for old in (False, True)):
             raise StateConflict("原审查的执行配置或权限范围已变化。")
         return recorded
 
@@ -236,22 +211,12 @@ def _original_identity(engine, db, cfg, evidence, request, schema, work):
                               "AND json_extract(data,'$.reason')='explicit'", (seq,)).fetchone()[0]
         if 0 < switches <= cfg.config_revision:
             revisions.add(cfg.config_revision - switches)
-    spec = original.providers[provider]
-    options = [spec.extra_args]
-    if _model_only(spec.extra_args):
-        initial = engine.store.run(ticket["run"])["data"].get("config", {})
-        args = initial.get("providers", {}).get(provider, {}).get("extra_args")
-        if isinstance(args, list) and _model_only(args) and args not in options:
-            options.append(args)
-        if [] not in options:
-            options.append([])
-    for args in options:
-        spec.extra_args = args
-        if engine.config.resolve_ordinary(stage, provider, config=original)["fingerprint"] != ticket["selection"]:
+    for prior in legacy_configs(db, ticket["run"], original, stage, attempt):
+        if engine.config.resolve_ordinary(stage, provider, config=prior)["fingerprint"] != ticket["selection"]:
             continue
         for revision in revisions:
-            original.config_revision = revision
-            if invocation_identity(stage, request, schema, work, original, source, execution) == recorded:
+            prior.config_revision = revision
+            if invocation_identity(stage, request, schema, work, prior, source, execution) == recorded:
                 return recorded
     raise StateConflict("无法核对原审查所用的服务、模型及调用配置。")
 
@@ -355,7 +320,8 @@ def _saved_contribution(session, state, stage, request, schema, work, number, ve
     retained = engine._retained_ordinary_completion(
         stage, context, schema, work, rid, child, session.access, tree_hash(work),
         saved, require_retired_cleanup=True)
-    if (not retained or retained[4] or transport["selection"] != state["selection"]
+    issued = state.get("round_selections", {}).get(child, {}).get("selection", state["selection"])
+    if (not retained or retained[4] or transport["selection"] != issued
             or transport["logical_attempt"] != digest([child, session.access.input_seal, key])):
         raise StateConflict("旧意见补审缺少对应的受管回执。")
     return retained[3], task, {presentation: digest(ref)}
@@ -500,7 +466,7 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                      "items": items, "no_progress": 0, "observations": {slot: guards[slot]},
                      "result": engine.artifacts.put(linked.model_dump(), stage)}
             session.save(None, state)
-        if (not state.get("result") or state.get("selection") != selection or state.get("round") != 1
+        if (not state.get("result") or state.get("round") != 1
                 or state.get("source") != slot or state.get("guards") != guards or state.get("stopped")
                 or state.get("observations") != {slot: guards[slot]}
                 or engine.artifacts.json(state["result"]) != linked.model_dump()):
@@ -576,7 +542,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
         session.save(None, state)
     elif evidence.get("legacy_stderr") != state.get("legacy_stderr"):
         raise StateConflict("原始审查的诊断记录与已保存的恢复依据不符。")
-    elif state["selection"] != selection:
+    elif (state["selection"] != selection and not state.get("result") and not state.get("stopped")
+          and not store.get(rid, f"infra/{key}/round/{state['round']}/{selected['provider']}")):
         from .design_rejection import _claims
         session.prepare(state)
         child = key + "/round/" + str(state["round"])
@@ -596,7 +563,6 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
                           event=("review.reselected", {"operation": child, "from": state["selection"],
                                                         "to": selection, "provider": selected["provider"]}))
         state = updated
-    binding["selection"] = selection
     if planned:
         intake_plan.verify_sections(basis["intake_plan"], key, state, evidence["retained"])
         if state.get("stopped"):
@@ -693,8 +659,14 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
         progress = review_completion.advance_progress(state, items, closed=set(state["corrections"]).intersection(items) | set(mapping_items) | set(resolved))
         updated = {**state, **progress, "round": state["round"] + 1, "items": items, "feedback": feedback,
                    "corrections": corrections, "dispositions": resolved, "mappings": mapping_items, "observations": {**state["observations"], **observations}}
+        # A result committed before a pause can be consumed under a later model choice.
+        cleanup_key, = (name for name in observations if name.startswith("provider-cleanup/"))
+        cleanup = store.get(rid, cleanup_key)
+        if digest(cleanup) != observations[cleanup_key] or cleanup["operation"] != round_.operation:
+            raise StateConflict("补审模型选择与原始回执不符。")
+        updated["selection"] = selection
         updated["round_selections"] = {**state.get("round_selections", {}), round_.operation: {
-            "provider": selected["provider"], "selection": selection}}
+            "provider": cleanup["provider"], "selection": cleanup["config_hash"]}}
         if section:
             updated.update(disputed=disputed, sections=[*state["sections"], {
                 **section, "round":state["round"], "receipts":sorted(observations),
@@ -728,7 +700,8 @@ async def resume(engine, rid, stage, operation, request, schema, work, access, s
         engine.authority.record(rid, result, request, operation)
         result_key = "invocation/" + operation
         record = {"identity": invocation_identity(stage, request, schema, work, config, tree_hash(work),
-                      digest([ORDINARY_EXECUTION_PROTOCOL, stage, selection])),
+                      digest([ORDINARY_EXECUTION_PROTOCOL, stage, state["selection"]])),
+                  "model_choices": choices(config),
                   "workspace_access": digest(access.model_dump()), "candidate_seal": access.input_seal,
                   "completion": key, "result": result.model_dump(), "artifact": state["result"],
                   "execution_provider": config.active_provider, "execution_protocol": ORDINARY_EXECUTION_PROTOCOL}
@@ -763,7 +736,6 @@ def replay(engine, rid, stage, operation, request, schema, work, access, rejecti
 
     key = "authority-review-completion/" + rejection_key.rsplit("/", 1)[-1]
     basis = request["controller_review_basis"]
-    selection = engine.config.resolve_ordinary(stage)["fingerprint"]
     with (engine.store.connect() if db is None else nullcontext(db)) as connection:
         if db is None:
             connection.execute("BEGIN")
@@ -791,13 +763,26 @@ def replay(engine, rid, stage, operation, request, schema, work, access, rejecti
         guards = state.get("guards") or {}
         if (not guards or digest(guards) != state.get("parent") or not state.get("observations")
                 or get(rejection_key) != completed or completed.get("completion") != key
-                or state.get("result") != completed.get("result") or state.get("selection") != selection
+                or state.get("result") != completed.get("result") or not state.get("selection")
                 or state.get("basis") != basis["hash"] or engine.authority.identity(rid) != basis["source_identity"]
                 or any(digest(historical[name] if name in historical else get(name)) != v for name, v in guards.items())
                 or any(digest(get(name)) != v for name, v in state["observations"].items())):
             raise StateConflict("已完成的补审缺少原始调用或逐轮回执。")
-        expected = invocation_identity(stage, request, schema, work, engine.config.load(), tree_hash(work),
-                                      digest([ORDINARY_EXECUTION_PROTOCOL, stage, selection]))
+        cfg = engine.config.load()
+        selection = state["selection"]
+        execution = digest([ORDINARY_EXECUTION_PROTOCOL, stage, selection])
+        source = tree_hash(work)
+        model_fields = {}
+        if "model_choices" in logical:
+            cfg = restore(cfg, logical["model_choices"])
+            model_fields["model_choices"] = logical["model_choices"]
+        expected = invocation_identity(stage, request, schema, work, cfg, source, execution)
+        if not model_fields and expected != logical.get("identity"):
+            for prior in legacy_configs(connection, rid, cfg, stage, ""):
+                if engine.config.resolve_ordinary(stage, config=prior)["fingerprint"] == selection:
+                    expected = invocation_identity(stage, request, schema, work, prior, source, execution)
+                    if expected == logical.get("identity"):
+                        break
         result = schema.model_validate(engine.artifacts.json(state["result"]))
         if state.get("local_relink"):
             slot = state["source"]
@@ -812,7 +797,7 @@ def replay(engine, rid, stage, operation, request, schema, work, access, rejecti
             if (state["observations"] != {slot: guards[slot]} or state["round"] != 1
                     or result != _revalidate_original(engine, rid, request, schema, engine.artifacts.json(get(slot)))):
                 raise StateConflict("复用的审查答复缺少原始凭据。")
-        if logical != {"identity": expected, "workspace_access": digest(access.model_dump()), "candidate_seal": access.input_seal,
+        if logical != {**model_fields, "identity": expected, "workspace_access": digest(access.model_dump()), "candidate_seal": access.input_seal,
                        "completion": key, "result": result.model_dump(), "artifact": state["result"],
                        "execution_provider": engine.config.load().active_provider, "execution_protocol": ORDINARY_EXECUTION_PROTOCOL}:
             raise StateConflict("已完成的补审与当前调用不匹配。")

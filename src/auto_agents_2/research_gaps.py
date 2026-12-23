@@ -10,6 +10,7 @@ from .acceptance_clauses import ORDER
 from .authoring import author_context
 from .candidate_workspace import CandidateSpec, WorkspaceAccess
 from .faults import StateConflict
+from .model_selection import progress_binding
 from .models import Record
 from .util import digest
 from .workspace import git, tree_hash
@@ -171,12 +172,12 @@ async def classify(engine, rid, recovery, pending, ref, document):
     guards = {**writer, PENDING: digest(pending), acquisition.PREFIX + record["id"]: digest(record),
               acquisition.CURRENT: digest(store.get(rid, acquisition.CURRENT)),
               "workspace-candidate/" + ref.id: digest(engine.authoring.candidates.record(ref))}
+    state = store.get(rid, key)
     binding = {"episode": record["id"], "authority": authority, "proposal": digest(pending["document"]),
                "writer": writer, "parent": digest(guards),
-               "selection": engine.config.resolve_ordinary(STAGE)["fingerprint"]}
+               **progress_binding(engine, rid, STAGE, state)}
     access = WorkspaceAccess(mode="read_only", purpose="metadata_correction", candidate=ref, input_seal=ref.seal)
     session = review_completion.Session(engine, rid, key, access, binding, guards, authority, "metadata", len(gaps))
-    state = store.get(rid, key)
     if state is None:
         state = {**binding, "round": 1, "items": {}, "observations": {}, "no_progress": 0,
                  "original": engine.artifacts.put(pending["document"], "research_gap_proposal")}

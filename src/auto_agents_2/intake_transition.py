@@ -3,8 +3,8 @@
 from types import SimpleNamespace
 
 from . import intake_contract, intake_plan
-from .evidence import invocation_identity
 from .faults import StateConflict
+from .model_selection import rejected_input
 from .models import ReviewResult
 from .review_completion import require_sources
 from .util import digest
@@ -69,7 +69,6 @@ def _retire_child(engine, rid, key, state, request, work, access, schema):
         provider = engine.config.load().active_provider
         name = "infra/" + child + "/" + provider
         claim = claims.get(name) or {}
-        selection = state["selection"]
         if (
             len(claims) != 1
             or not claim.get("attempt")
@@ -110,14 +109,8 @@ def _retire_child(engine, rid, key, state, request, work, access, schema):
         ):
             raise StateConflict("旧调用不属于当前未完成的原文批次。")
         context = {**request, "authority_completion": task}
-        identity = invocation_identity(
-            "coverage_review",
-            context,
-            schema,
-            work,
-            engine.config.load(),
-            tree_hash(work),
-            digest(["ordinary-shared-transport-v1", provider, selection]),
+        _, selection, identity = rejected_input(
+            engine, db, get, "coverage_review", child, context, schema, work, tree_hash(work)
         )
         rows = _managed_rejection(
             store,
@@ -191,7 +184,6 @@ def prepare(engine, rid, pending, raw, work, operation, access):
     if (
         not state["sections"]
         or any(section["scope"] != "source" for section in state["sections"])
-        or state["selection"] != engine.config.resolve_ordinary("coverage_review")["fingerprint"]
         or state["basis"] != basis["hash"]
         or state["parent"] != digest(state["guards"])
         or state.get("reused_count")

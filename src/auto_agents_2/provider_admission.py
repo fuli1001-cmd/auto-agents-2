@@ -67,8 +67,13 @@ def reserve_owned_attempt(store, run, operation, provider, claim, *, frozen_poli
                 or another_provider_occupied()
                 or not (owns_db(db) if owns_db is not None else owns(get))):
             raise PolicyViolation("Ordinary provider ownership changed or its launch is occupied")
-        if recovery:
-            recovery.reserve(db, launch, claim)
+        if launch is not None:
+            from .model_selection import record_selection
+            cfg = launch.router.config.load()
+            selected = launch.router.config.resolve_ordinary(launch.ticket.stage, config=cfg)
+            record_selection(store, db, launch, claim, cfg, selected)
+            if recovery:
+                recovery.reserve(db, launch, claim, cfg, selected)
         store._put(db, run, key, claim)
     if Store(store.root.parent, readonly=True).get(run, key) != claim:
         raise PolicyViolation("Ordinary provider attempt reservation did not commit")

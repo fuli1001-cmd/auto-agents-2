@@ -11,6 +11,7 @@ from .delivery_review_correction import retry_request, state_key
 from .errors import ConfigurationError
 from .evidence import invocation_identity
 from .faults import StateConflict
+from .model_selection import historical_config, rejected_input
 from .provider_cleanup import require as require_cleanup
 from .research_review_operation import LEGACY, SUCCESSOR, scope as research_scope
 from .util import digest
@@ -182,36 +183,37 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
                 "role": "read_only", "logical_attempt": logical_attempt}.items())
             or not claim.get("attempt")):
         raise StateConflict("Ordinary review correction lost its failed managed attempt")
-    attempt = claim["attempt"]
     design = design_review(source.engine, stage, operation, source.access)
     if design:
         from .design_rejection import issued_config
         from .ordinary_provider_ticket import legacy_design_owner
 
-        selected = router.config.resolve_ordinary(stage, config=cfg)
-        current_selection = selected["fingerprint"]
-        if selection is not None and selection != current_selection:
+        if selection is not None and selection != router.config.resolve_ordinary(stage, config=alias_config)["fingerprint"]:
             raise StateConflict("Ordinary design correction changed its issued provider selection")
-        selection = current_selection
         if "issuance" in claim:
             cfg = issued_config(cfg, claim)
-        elif (source.route != "retry" or not design_review(source.engine, stage, operation, source.access)
+            issued = claim["issuance"]
+            cfg = historical_config(router.config, cfg, db, get, claim, issued.get("selection"),
+                lambda prior: invocation_identity(stage, source.request, source.schema, source.work, prior, work_hash,
+                    digest([ORDINARY_EXECUTION_PROTOCOL, stage, issued.get("selection")])) == issued.get("engine_identity"))
+        selected = router.config.resolve_ordinary(stage, config=cfg)
+        selection = selected["fingerprint"]
+        if "issuance" not in claim and (source.route != "retry" or not design_review(source.engine, stage, operation, source.access)
                 or claim.get("owner") != legacy_design_owner(store, db, get, run, operation, source.request,
                     source.schema, source.work, source.access, selected, cached_owner_rows=cached_owner_rows)):
             raise StateConflict("Ordinary design correction lost its exact pre-issuance review owner")
-    elif source.access.purpose in {"research_review", "plan_review", "prototype_review"}:
-        # Bind the retry to the actual selected profile, including on replay.
-        selection = router.config.resolve_ordinary(stage, config=cfg)["fingerprint"]
-        prefix = "infra/" + operation + "/"
-        parent_claims = [key for key in store.checkpoint_keys_db(db, run, prefix=prefix)
-                         if "/" not in key.removeprefix(prefix)]
-        if parent_claims != [claim_key] or "issuance" in claim:
-            raise StateConflict("Review correction lost its single original transport claim")
+        identity = invocation_identity(stage, source.request, source.schema, source.work, cfg, work_hash,
+                                        digest(["ordinary-shared-transport-v1", provider, selection]))
     else:
-        selection = selection or ((get("provider-cleanup/" + attempt) or {}).get("config_hash") if persisted else
-                                 router.config.resolve_ordinary(stage, config=cfg)["fingerprint"])
-    identity = invocation_identity(stage, source.request, source.schema, source.work, cfg, work_hash,
-                                    digest(["ordinary-shared-transport-v1", provider, selection]))
+        from .design_rejection import _claims
+
+        if set(_claims(store, db, run, operation)) != {claim_key} or "issuance" in claim:
+            raise StateConflict("Review correction lost its single original transport claim")
+        cfg, issued, identity = rejected_input(source.engine, db, get, stage, operation, source.request,
+                                               source.schema, source.work, work_hash)
+        if selection is not None and selection != issued:
+            raise StateConflict("Explicit review authorization changed its issued selection")
+        selection = issued
     execution = digest([ORDINARY_EXECUTION_PROTOCOL, stage, selection])
     original_identity = invocation_identity(stage, source.request, source.schema, source.work, cfg, work_hash,
                                             execution)
@@ -228,15 +230,27 @@ def _rejected_transport(source, router, db, get, rows, logical_attempt, work_has
         # child, but that alias is never a second physical provider result.
         retry = f"{operation}/response-retry/{_observation(source)}"
         corrected = get("invocation/" + retry)
-        # A design alias was normalized with the child's issued configuration.
-        alias_identity = (original_identity if alias_config is None else invocation_identity(
-            stage, source.request, source.schema, source.work, alias_config, work_hash, execution))
+        # The alias was normalized with the child's actual model, even if the
+        # parent and the current session used two other selections.
+        child = get("infra/" + retry + "/" + provider) or {}
+        transport = ((corrected or {}).get("provider_receipt") or {}).get("ordinary_transport") or {}
+        if not transport.get("selection") or child.get("operation") != retry:
+            raise StateConflict("Completed ordinary review correction lost its physical selection")
+        child_execution = digest([ORDINARY_EXECUTION_PROTOCOL, stage, transport["selection"]])
+
+        def link(config):
+            return invocation_identity(stage, source.request, source.schema, source.work, config, work_hash, child_execution)
+
+        if alias_config is None:
+            alias_config = historical_config(router.config, router.config.load(), db, get, child, transport["selection"],
+                                             lambda prior: link(prior) == (alias or {}).get("identity"))
+        alias_identity = link(alias_config)
         if (not isinstance(corrected, dict) or alias != {**corrected, "recovered_from": retry,
                                                          "identity": alias_identity}):
             raise StateConflict("Completed ordinary review correction lost its exact logical link")
     rows.update({claim_key: claim, "invocation/" + operation: alias if allow_alias else None,
                  "provider-result/" + operation: None})
-    return identity, attempt
+    return identity, claim["attempt"]
 
 
 def _managed_rejection(store, artifacts, db, get, claim, selection, identity, *, reject_refusal,

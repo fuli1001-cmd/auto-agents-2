@@ -19,7 +19,7 @@ from auto_agents_2.models import IntakeMetadata, ReviewResult
 from auto_agents_2.ordinary_managed_launch import controller_lock
 from auto_agents_2.ordinary_provider_ticket import coverage_source
 from auto_agents_2.task_batch import collect_batch
-from auto_agents_2.util import digest
+from auto_agents_2.util import digest, write_json
 
 
 def inject(engine, alias, kind, monkeypatch, response, count, *, extra=""):
@@ -112,7 +112,8 @@ async def test_ordinary_writer_durable_backoff_and_separate_candidates(product, 
         assert store.usage_summary(run)["total_tokens"] == 4 * 12 + 2
 
 
-async def test_ordinary_read_retry_reuses_candidate_and_committed_result(product, monkeypatch):
+@pytest.mark.parametrize("change", [False, True])
+async def test_ordinary_read_retry_reuses_candidate_and_committed_result(product, monkeypatch, change):
     engine, project, alias, kind, _ = product
     store, run = engine.store, project.run
     candidates, spec = engine.authoring.candidates, make_spec(project)
@@ -131,27 +132,47 @@ async def test_ordinary_read_retry_reuses_candidate_and_committed_result(product
             {"assessment": metadata, "candidate_seal": ref.seal}, ReviewResult, work, run, operation, access)
         response = authority_review(context).model_dump(mode="json")
         calls, waits = inject(engine, alias, kind, monkeypatch, response, 1)
-        for _ in range(2):
+        if change:
+            async def reselect(until):
+                waits.append(round(until - time.time()))
+                cfg = engine.config.load()
+                cfg.providers[alias].extra_args = ["--model", "after-service-failure"]
+                write_json(engine.config.path, cfg.model_dump(mode="json"))
+            monkeypatch.setattr(recovery, "wait_until", reselect)
+        for number in range(2):
+            if number and change:
+                cfg = engine.config.load()
+                cfg.efforts["coverage_review"] = "deep"
+                write_json(engine.config.path, cfg.model_dump(mode="json"))
             result = await engine._invoke_once(stage, context, schema, work, run, operation, fresh=True,
                                                workspace_access=access, interactive_retry=False)
             assert result.approved
         assert calls.read_text().splitlines() == [str(work), str(work)]
         assert waits == [15]
+        if change:
+            started = [e["data"] for e in store.events(run) if e["kind"] == "agent.started"]
+            assert [e["model"] for e in started] == ["synthetic-selected-model", "after-service-failure"]
 
 
 @pytest.mark.parametrize("product", ["codex"], indirect=True)
-@pytest.mark.parametrize("breakpoint", ["wait", "edited", "cleanup", "claim", "materials", "authorized"])
+@pytest.mark.parametrize("breakpoint", ["wait", "edited", "cleanup", "claim", "materials", "authorized", "model", "legacy-model", "billing"])
 async def test_resume_after_pause_or_drift(product, monkeypatch, breakpoint):
     engine, project, alias, _, _ = product
     store, run = engine.store, project.run
     generate, calls, waits = writer(product, monkeypatch, 1)
     deadline = []
+    if breakpoint == "legacy-model":
+        cfg = engine.config.load()
+        cfg.providers[alias].extra_args = []
+        write_json(engine.config.path, cfg.model_dump(mode="json"))
 
     async def interrupt(until):
         deadline.append(until)
         raise asyncio.CancelledError()
 
     with monkeypatch.context() as patch:
+        if breakpoint == "legacy-model":
+            patch.setattr("auto_agents_2.model_selection.record_selection", lambda *_: None)
         if breakpoint == "authorized":
             patch.setattr(recovery.ProviderRecovery, "_new_writer", lambda _: (_ for _ in ()).throw(asyncio.CancelledError()))
         else:
@@ -160,11 +181,21 @@ async def test_resume_after_pause_or_drift(product, monkeypatch, breakpoint):
             await generate()
     state, = recovery.status(store, run)
     assert state["automatic_retries_used"] == 0
-    if breakpoint in {"wait", "authorized"}:
+    if breakpoint in {"model", "legacy-model", "billing"}:
+        cfg = engine.config.load()
+        cfg.providers[alias].extra_args = ["--model", "changed-writer", "--effort", "high"]
+        if breakpoint == "billing":
+            cfg.providers[alias].extra_args.extend(["-c", "service_tier=fast"])
+        write_json(engine.config.path, cfg.model_dump(mode="json"))
+    if breakpoint in {"wait", "authorized", "model", "legacy-model"}:
         if deadline:
             assert state["next_retry_at"] == deadline[0]
         assert (await generate()).metadata.summary == "fixture"
         assert len(calls.read_text().splitlines()) == 2
+        if breakpoint in {"model", "legacy-model"}:
+            root = recovery._key(run, "clarify/workspace/1")
+            assert store.get(run, root+"attempts/1")["ticket"]["selection"] == engine.config.resolve_ordinary("clarify")["fingerprint"]
+            assert store.get(run, root+"state")["automatic_retries_used"] == 1
         return
     if breakpoint == "edited":
         (Path(calls.read_text().strip()) / "README.md").write_text("preserve operator changes")

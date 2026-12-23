@@ -1,6 +1,10 @@
 """Resume an unfinished study pair only after a provable pause with an unchanged source."""
+from pathlib import Path
+
+from .authoring import registered_author_schema
 from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
 from .faults import StateConflict
+from .model_selection import rejected_input
 from .ordinary_managed_launch import require_controller_lock
 from .review_authority import source_identity
 from .util import digest
@@ -36,8 +40,11 @@ def inspect(engine, rid, base, owner, db):
              and not db.execute("SELECT 1 FROM questions WHERE run_id=? AND answer IS NULL AND superseded=0",
                                 (rid,)).fetchone())
     evidence = inspect_writer(engine, db, get, spec, owner, author, cleanup, base=base, parent=None)
-    _require(evidence["provider_cleanup"]["config_hash"] == engine.config.resolve_ordinary("prototype")["fingerprint"])
     ref = CandidateRef.model_validate(author["candidate"])
+    schema = registered_author_schema(spec.stage, spec.purpose, spec)
+    _, _, identity = rejected_input(engine, db, get, spec.stage, evidence["claim"]["operation"],
+                                    author["context"], schema, Path(ref.source), digest(ref.seal))
+    _require(identity == evidence["provider_cleanup"]["input_identity"])
     with source_identity_scope(ref, spec.sensitive_paths, evidence["candidate"]["placeholders"]):
         engine.authoring.candidates.verify_seal(ref, ref.seal)
     return evidence

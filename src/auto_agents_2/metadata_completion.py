@@ -10,8 +10,8 @@ from .authoring import author_context, registered_author_schema, require_repair_
 from .candidate_workspace import WorkspaceAccess
 from .context_plan import remap_references
 from .errors import ControllerContractError, InvalidEvidenceReference, InvalidStructuredResponse
-from .evidence import invocation_identity
 from .faults import StateConflict
+from .model_selection import progress_binding, rejected_input
 from .models import Record, strict_schema
 from .util import digest
 
@@ -61,7 +61,6 @@ def author_evidence(engine, spec, context, schema, ref, invalid):
     store, rid, work = engine.store, spec.run, Path(ref.source)
     operation = spec.operation + "/workspace/" + str(spec.generation)
     provider = engine.config.load().active_provider
-    selected = engine.config.resolve_ordinary(spec.stage)["fingerprint"]
     writer_key = "authoring/" + digest([spec.operation, spec.generation])
     candidate_key = "workspace-candidate/" + ref.id
     phase_key = ("develop/task/" + spec.task if spec.stage == "implement" else
@@ -102,10 +101,10 @@ def author_evidence(engine, spec, context, schema, ref, invalid):
                 or cleanup.get("lease") != original.lease or cleanup.get("status") != "cleaned"):
             raise StateConflict("候选元数据缺少对应作者的拒绝和清理回执。")
         prepared, exact = engine._prepare_invocation_context(spec.stage, context, schema, work, rid, operation, original)
-        identity = invocation_identity(spec.stage, prepared, exact, work, engine.config.load(), digest(original.input_seal),
-                                      digest(["ordinary-shared-transport-v1", provider, selected]))
+        _, issued, identity = rejected_input(engine, db, get, spec.stage, operation, prepared, exact, work,
+                                              digest(original.input_seal))
         rows = completion_dispatch.rejected(store, engine.artifacts, db, get, run=rid, stage=spec.stage,
-            operation=operation, provider=provider, selection=selected, attempt=writer["attempt"],
+            operation=operation, provider=provider, selection=issued, attempt=writer["attempt"],
             identity=identity, role="author")
         if "research_edits" in spec.contracts:
             from .research_edits import bind_parent
@@ -136,7 +135,7 @@ def author_evidence(engine, spec, context, schema, ref, invalid):
             if str(task.get("revision")) != spec.revision or task.get("implementation") != "in_progress":
                 raise StateConflict("元数据修订需要原任务仍在当前代次。")
             rows[task_key] = task
-    return prepared, selected, identity, {name: digest(value) for name, value in rows.items()}
+    return prepared, identity, {name: digest(value) for name, value in rows.items()}
 
 
 async def resume(engine, spec, context, schema, ref, invalid, rejection_key, rejection):
@@ -149,7 +148,7 @@ async def resume(engine, spec, context, schema, ref, invalid, rejection_key, rej
     if (rejection.get("permit") or rejection["phase"] != "rejected"
             or store.get(rid, "recovery/request-snapshots/" + digest([cycle, "candidate-metadata"]))):
         raise StateConflict("元数据纠错已有独立许可，须按原许可恢复。")
-    prepared, selection, identity, guards = author_evidence(engine, spec, context, schema, ref, invalid)
+    prepared, identity, guards = author_evidence(engine, spec, context, schema, ref, invalid)
     authority = engine.authority.identity(rid)
     operation = spec.operation + "/workspace/" + str(spec.generation)
     view, presentation_guards = presentation(engine, rid, operation, identity)
@@ -158,13 +157,14 @@ async def resume(engine, spec, context, schema, ref, invalid, rejection_key, rej
     key = "metadata-completion/" + digest([operation, rejection["identity"]])
     wire = strict_schema(schema)
     names = list(wire["properties"])
-    binding = {"selection": selection, "parent": digest(guards), "authority": authority, "rejection": digest(rejection)}
+    state = store.get(rid, key)
+    binding = {**progress_binding(engine, rid, spec.stage, state), "parent": digest(guards),
+               "authority": authority, "rejection": digest(rejection)}
     guards[rejection_key] = digest(rejection)
 
     session = review_completion.Session(engine, rid, key, access, binding, guards, authority,
                                         "metadata", len(names))
 
-    state = store.get(rid, key)
     if state is None:
         raw = engine.artifacts.json(invalid["response"])
         items = verified_fields(raw, wire, names, view, schema=schema, context=prepared) if view else {}
@@ -252,7 +252,7 @@ def replay(engine, spec, schema, state):
     rejected["phase"] = "rejected"
     if (saved.get("rejection") != digest(rejected) or saved.get("result") != state["result"]
             or not saved.get("observations") or saved.get("authority") != engine.authority.identity(spec.run)
-            or saved.get("selection") != engine.config.resolve_ordinary(spec.stage)["fingerprint"]
+            or any(saved.get(k) != v for k, v in progress_binding(engine, spec.run, spec.stage, saved).items())
             or any(digest(engine.store.get(spec.run, k)) != v for k, v in saved["observations"].items())):
         raise StateConflict("原作者的元数据补正记录发生变化。")
     return schema.model_validate(engine.artifacts.json(saved["result"]))
