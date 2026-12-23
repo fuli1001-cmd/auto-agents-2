@@ -26,7 +26,7 @@ def _short(value):
     return text if len(text) <= 180 else text[:179] + "…"
 
 
-def repair_notes(failure, observed, prior, assessment, guards):
+def repair_notes(failure, observed, prior, assessment, guards, *, blocked=False, separate=None):
     """Display each issue with its matched method. Several issues can share a strategy."""
     pending = failure.evidence.get("pending", {})
     review_id = pending.get("repair_review")
@@ -54,7 +54,16 @@ def repair_notes(failure, observed, prior, assessment, guards):
                 if not old:
                     old = next((m["method"] for m in reversed(attempt.get("methods_tried", []))
                                 if m["strategy"] == row.strategy and m["target"] == row.target), row.previous_method)
-                lines.extend(["旧修法　" + _short(old), "拟用修法　" + _short(row.next_method)])
+                lines.append("旧修法　" + _short(old))
+                if blocked:
+                    from .repair_history import trial_key
+                    trials = (separate or {}).get(row.current_id) or {trial_key(topic, assessment.action, row)}
+                    owners = {guards.get(key) for key in trials}
+                    matches = {m["method"] for m in attempt.get("methods_tried", [])
+                               if m["permit"] in owners and m["target"] == row.target and m["strategy"] == row.strategy}
+                    for matched in sorted(matches - {old}):
+                        lines.append("触发重复检查的历史修法　" + _short(matched))
+                lines.append("拟用修法　" + _short(row.next_method))
             groups.append(lines)
     lines = [line for group in groups[:9] for line in group]
     if len(groups) > 9:

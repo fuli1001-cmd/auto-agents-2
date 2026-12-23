@@ -716,7 +716,8 @@ class RecoveryPolicy:
         if manual and exclusions and result_key is not None and not answered and not human_cycle:
             self.progress.stop(rid, failure, work, plan, cid, operation, exclusions,
                 "同证据的无效恢复路径已停止；决策未找到有效替代动作：" + result.reason, author_materials=author_materials)
-        notes = (repair_notes(failure, observed, previous_attempts, assessment or rejected, guards)
+        notes = (repair_notes(failure, observed, previous_attempts, assessment or rejected, guards,
+                              blocked=bool(trial_block and assessment), separate=separate)
                  if manual or separate else [])
         if manual and not answered:
             reason_code = "decision_unavailable" if result_key else routing.reason_code

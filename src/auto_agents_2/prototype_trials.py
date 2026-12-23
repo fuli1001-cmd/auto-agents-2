@@ -5,6 +5,7 @@ import re
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from .browser_checks import device_for, scope
 from .candidate_workspace import SourceSeal
 from .errors import AA2Error
 from .faults import StateConflict
@@ -25,6 +26,17 @@ class _ReviewedCases(NamedTuple):
     basis: dict
     actions: list
     scenarios: list
+
+
+class _ControlPath(NamedTuple):
+    commands: tuple
+    states: list
+
+
+class _ReviewedControl(NamedTuple):
+    case: dict
+    path: _ControlPath
+    cited: set
 
 
 def _trigger(value):
@@ -91,7 +103,7 @@ def finding_refs(finding, catalog):
     return refs
 
 
-def cited_source(engine, cases, location, get):
+def cited_source(engine, cases, location, get, *, outside=None):
     """Resolve a review location against the sealed page, including material admission."""
     match = _LOCATION.match(location)
     if not match:
@@ -118,6 +130,14 @@ def cited_source(engine, cases, location, get):
         if not 1 <= start <= end <= len(lines):
             return None
         cited.update(range(start - 1, end))
+    if outside is not None:
+        # A later diagnosis can only distinguish code that already existed outside
+        # this finding. Moving a line, renaming a route or adding new code cannot do so.
+        if not outside.strip() or text.count(outside) != 1:
+            return None
+        start = text[:text.index(outside)].count("\n")
+        if cited.intersection(range(start, start + outside.count("\n") + 1)):
+            return None
     return path, "\n".join(lines[i] for i in sorted(cited))
 
 
@@ -202,14 +222,18 @@ def _cited_inputs(engine, cases, comparison, *, get=None, linked=None):
     for case, index in eligible:
         if routes is not None and case["route"] not in routes:
             continue
-        for view in case["views"]:
-            ref = view["image_artifact"]
-            raw = engine.artifacts.bytes(ref)
-            if len(raw) != ref["bytes"] or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise StateConflict("用于比较修法的原型截图不完整。")
+        _verify_images(engine, case)
         # Appending an assertion cannot renew a trial.
         inputs[case["route"]] = _trigger(actions[index]["value"])
     return inputs
+
+
+def _verify_images(engine, case):
+    for view in case["views"]:
+        ref = view["image_artifact"]
+        raw = engine.artifacts.bytes(ref)
+        if len(raw) != ref["bytes"] or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise StateConflict("用于比较修法的原型截图不完整。")
 
 
 def _other_scenario(engine, row, method, old, current, cited_inputs, reused):
@@ -239,6 +263,135 @@ def _other_scenario(engine, row, method, old, current, cited_inputs, reused):
 
     controls = {sequence(c) for c in old.scenarios if c["route"] not in reviewed and c["fixture_actions"]}
     return all(sequence(c) in controls for c in current.scenarios if cited_inputs.get(c["route"]) in reused)
+
+
+def _control_path(cases, case):
+    """Per-device user actions and witnessed fixture text bracketing the last activation."""
+    if any(a["action"] == "fill" for a in case["actions"]):
+        return None
+    fixture = set(case["fixture_actions"])
+    steps = [(i, a) for i, a in enumerate(cases.actions) if a["route"] == case["route"]]
+    commands, states = [], []
+    for view in case["views"]:
+        device = device_for(view["viewport"])
+        events, before, after = [], set(), set()
+        for index, action in steps:
+            if scope(action) not in ("both", device):
+                continue
+            verb = action["action"]
+            if verb in ("click", "tap", "press", "check", "mouse_down"):
+                events.append(("activate" if verb in ("click", "tap") else verb,
+                               action["value"] if verb == "press" else ""))
+                before, after = after, set()
+            elif index in fixture and action["value"].strip():
+                after.add(_trigger(action["value"]))
+        if not events or not after:
+            return None
+        commands.append(tuple(events))
+        states.append((before, after))
+    return _ControlPath(tuple(commands), states)
+
+
+def _reviewed_control(engine, cases, comparison, get, *, outside=None):
+    """Bind the selected non-form control and account for every other directly cited view."""
+    boundary = comparison.get("boundary") or {}
+    cid = comparison["target"].removeprefix("criterion/")
+    finding = cases.findings.get(comparison["current_id"])
+    quote = comparison.get("current_fact")
+    criterion = next((c for c in cases.basis["criteria"] if c["id"] == cid), {})
+    clause = criterion.get("clause", {})
+    if (boundary.get("kind") != "required_interaction" or not finding
+            or clause.get("owner") != "prototype" or clause.get("due") != "prototype"
+            or clause.get("evidence") != "interaction" or finding["criterion_id"] != cid
+            or finding["owner"] != "prototype" or finding["kind"] != "defect"
+            or not {"browser", "candidate"} <= set(finding["evidence_refs"])
+            or not quote or quote not in finding["observation"]
+            or not boundary["prototype_quote"].strip() or boundary["prototype_quote"] not in criterion["statement"]):
+        return None
+    catalog = cases.basis["visual_evidence"]
+    refs = finding_refs(finding, catalog)
+    if not refs:
+        return None
+    images = [catalog[key] for key in _image_refs(quote, catalog)]
+    cited = {catalog[key]["route"] for key in refs}
+    paths, selected = {}, None
+    for case in cases.scenarios:
+        route = case["route"]
+        if route not in cited:
+            continue
+        path = _control_path(cases, case)
+        if not path:
+            return None
+        _verify_images(engine, case)
+        paths[route] = path
+        if case["id"] == boundary["scenario"]:
+            # Only a pair in the exact quote can support the selected control.
+            # Even one cited view elsewhere protects its full path against reuse.
+            if not all(any(img["route"] == route and img["viewport"] == view["viewport"]
+                           and img["artifact"] == view["image_artifact"] for img in images)
+                       for view in case["views"]):
+                return None
+            selected = case
+    if not selected or paths.keys() != cited or clause["requirement_id"] not in selected["requirements"]:
+        return None
+    source = cited_source(engine, cases, finding["location"], get, outside=outside)
+    if (not source or "design/prototypes" + urlsplit(selected["route"]).path != source[0]
+            or not boundary["source_quote"].strip() or boundary["source_quote"] not in source[1]):
+        return None
+    return _ReviewedControl(selected, paths[selected["route"]], {seq for p in paths.values() for seq in p.commands})
+
+
+def _other_control(engine, row, owner, method, prior, old, current, get):
+    """A different issue can have consumed the same clause/strategy before the last repair."""
+    if (row.target == _STAGE or row.strategy == "isolate_simulation" or not getattr(row, "boundary", None)
+            or not prior.get("permit") or prior["permit"] == owner
+            or row.previous_strategy == row.strategy or row.previous_target != row.target):
+        return None
+    # Compare against the actual owner of the occupied strategy. The diagnosis
+    # may instead be comparing to a more recent repair on a different lineage.
+    latest = prior.get("method")
+    permit = get(prior["permit"]) or {}
+    if (not isinstance(latest, dict) or permit.get("phase") != "completed"
+            or permit.get("outcome") != {"status": "gate_reset", "stage": "prototype"}
+            or (permit.get("method_trial") or {}).get("version") != 2
+            or (permit.get("method_trial") or {}).get("method") != digest(latest)
+            or get("repair/method/" + prior["permit"]) != latest or not any(
+                m["current_id"] == row.previous_id and m["strategy"] == row.previous_strategy
+                and m["target"] == row.target for m in latest["comparisons"])):
+        return None
+    occupied = [m for m in method["comparisons"] if m["target"] == row.target and m["strategy"] == row.strategy]
+    observations = {o["id"]: o for o in prior["observations"]}
+
+    def lineage(key, identity):
+        observation = get("repair/observations/" + digest([key, identity]))
+        if observation and observation == observations.get(identity):
+            return observation.get("lineage")
+
+    previous_lineage = lineage(prior["permit"], row.previous_id)
+    if not previous_lineage or any(lineage(owner, m["current_id"]) in (None, previous_lineage) for m in occupied):
+        return None
+    control = _reviewed_control(engine, current, row.model_dump(), get)
+    if not control:
+        return None
+    selected = control.case
+    for attempt in occupied:
+        previous = _reviewed_control(engine, old, attempt, get, outside=row.boundary.source_quote)
+        if (not previous or not previous.cited.isdisjoint(control.cited)
+                or urlsplit(previous.case["route"]).path != urlsplit(selected["route"]).path):
+            return None
+    # Require a pre-existing, independently executed control outside the occupied finding.
+    # A newly appended click, changed selector or extra assertion is insufficient.
+    for case in old.scenarios:
+        if (urlsplit(case["route"]).path != urlsplit(selected["route"]).path
+                or set(case["requirements"]) != set(selected["requirements"])):
+            continue
+        record = _control_path(old, case)
+        if (record and record.commands == control.path.commands and all(
+                (left & before) - right - after and (right & after) - left - before
+                for (left, right), (before, after) in zip(record.states, control.path.states, strict=True))):
+            _verify_images(engine, case)
+            return record.commands
+    return None
 
 
 def distinctions(engine, rid, failure, result, observed, prior, guards):
@@ -324,4 +477,6 @@ def _distinctions(engine, rid, failure, result, observed, prior, guards):
         if inputs and (not reused or _other_scenario(engine, row, method, old_cases, cases, cited, reused)):
             separate[row.current_id] = {"repair/trial/" + digest(["prototype-input-v1", coarse, value])
                                         for value in inputs}
+        elif not inputs and (path := _other_control(engine, row, owner, method, prior[topic], old_cases, cases, get)):
+            separate[row.current_id] = {"repair/trial/" + digest(["prototype-control-v1", coarse, path])}
     return separate
