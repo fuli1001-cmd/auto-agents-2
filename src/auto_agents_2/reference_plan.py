@@ -14,6 +14,7 @@ from .visual_parameters import LABELS, FixedParameter, Kind, tokens
 
 EXTRA_LABELS = {"layout": "主要内容组织", "hierarchy": "信息及操作主次", "typography": "文字风格",
                 "navigation": "导航方式", "radius": "圆角"}
+SUGGEST_SCOPE = "由 AA2 建议借鉴范围"
 
 NOMINATE = (
     " Identify the product type, primary content and tasks. Recommend up to five suitable, distinct "
@@ -41,7 +42,10 @@ NOMINATE = (
 )
 GUIDE = (
     " In the same answer give a short user-facing summary: borrow (what to keep), omit (what to leave "
-    "out), adjust (how to fit this product). Avoid jargon, URLs and new requirements. For an original "
+    "out), adjust (how to fit this product). Avoid jargon, URLs and new requirements. "
+    f"When reference_choice.use says '{SUGGEST_SCOPE}', choose what to borrow based on each screen's "
+    "strengths, limits and role. Explain the combination by reference ID in summary.borrow. Respect "
+    "explicit scopes and resolve the rest without asking the user to describe it. For an original "
     "direction explain the intended emphasis instead of inventing a reference. Incorporate changes in "
     "order, latest explicit feedback first in priority. Keep earlier explicit choices unless superseded. "
     "Only ask zero to three consequential, unresolved preferences. Never reopen fixed requirements, "

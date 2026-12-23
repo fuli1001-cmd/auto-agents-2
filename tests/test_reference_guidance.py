@@ -209,6 +209,116 @@ async def test_accept_recommendation_once_and_catch_changed_preferences(tmp_path
             design_dialogue.verify(engine.store, rid, altered)
 
 
+async def test_mix_recommends_scopes_by_number_and_keeps_confirmation(tmp_path, monkeypatch):
+    def review(context):
+        return reference_previews.MatchedScreenReview(screens=[
+            matched_screen("r1-page"), matched_screen("r2-page"), matched_screen("r3-page", density="conflict")
+        ], replacement_urls=[])
+
+    def propose(schema, context):
+        if schema is GuidedNomination:
+            return recommend()
+        assert list(context["references"]) == ["r1", "r3"]
+        assert context["references"]["r3"]["screen"]["role"] == "detail"
+        choice = context["reference_choice"]
+        assert choice["primary"] == "r1" and not choice["delegated"]
+        assert choice["use"] == {"r1": "由 AA2 建议借鉴范围", "r3": "由 AA2 建议借鉴范围"}
+        result = guided(["r1", "r3"], [THEME])
+        result.summary.borrow = "r1 的简洁顶栏和 r3 的封面间距"
+        return result
+
+    engine, rid, work, spec, calls, _ = fixture(tmp_path, monkeypatch, "reference", [], propose, review=review)
+    # Mix, r1, recommend, r3 (second remaining), recommend, done, accept.
+    keys = iter(["4", "1", "1", "2", "1", "2", "1"])
+
+    async def select(q):
+        assert q["interaction"]["kind"] == "choice"
+        if q["prompt"].startswith("希望借鉴"):
+            assert q["interaction"]["options"][0]["label"] == "由 AA2 建议借鉴范围（推荐）"
+        if q["prompt"].startswith("参考适配方案"):
+            assert "r1 的简洁顶栏和 r3 的封面间距" in q["prompt"]
+            assert q["interaction"]["options"][0]["value"] == "accept"
+        return next(keys)
+
+    engine.question_handler = select
+    args = engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(), {"design_candidates": PREVIEWS}
+    study = await prepare_study(*args, engine.config.load())
+    assert study == await prepare_study(*args, engine.config.load())
+    assert not list(keys) and calls == [SELECT, "screens", CHOOSE]
+    assert "confirmation" in study["design_input"]
+    assert study["design_input"]["preferences"][0]["source"] == "recommended"
+    assert study["materials"]["source_ids"] == [URLS[0], URLS[2]]
+
+
+async def test_add_recommended_scope_keeps_manual_scopes_on_resume(tmp_path, monkeypatch):
+    manual = {"r1": "整体风格", "r2": "只借鉴封面间距"}
+    combined = {**manual, "r3": "由 AA2 建议借鉴范围"}
+
+    def propose(schema, context):
+        if schema is GuidedNomination:
+            return recommend()
+        expected = combined if "prior_plan" in context else manual
+        assert context["reference_choice"]["use"] == expected
+        return guided(list(expected))
+
+    answers = ["mix", "r1", "整体风格", "r2", "custom", "只借鉴封面间距", "done",
+               "add", "r3", "由 AA2 建议借鉴范围", "pause", "accept"]
+    engine, rid, work, spec, calls, _ = fixture(tmp_path, monkeypatch, "reference", answers, propose)
+    args = engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(), {"design_candidates": PREVIEWS}
+    with pytest.raises(asyncio.CancelledError):
+        await prepare_study(*args, engine.config.load())
+    study = await prepare_study(*args, engine.config.load())
+    assert not answers and calls == [SELECT, "screens", CHOOSE, CHOOSE]
+    assert study["design_input"]["use"] == combined
+
+
+@pytest.mark.parametrize("adding", [False, True])
+@pytest.mark.parametrize("stop", ["pending", "submitted", "recorded"])
+async def test_scope_upgrade_preserves_the_original_numbered_answer(tmp_path, monkeypatch, adding, stop):
+    initial = {"r1": "配色和字体"} if adding else {}
+    first = "由 AA2 建议借鉴范围" if adding else "整体风格"
+    previous = [(x, x) for x in [first, "配色和字体", "布局和信息层次", "内容展示方式", "操作与反馈"]]
+    previous.append(("输入自己的想法", "custom"))
+    options = [("作品库", "r2")]
+    answers = ["r2"]
+    engine, rid, *_ = fixture(tmp_path, monkeypatch, "reference", answers, None)
+    old = design_dialogue.Dialogue(engine, rid, "study")
+    if adding:
+        await old.ask("添加辅助参考，或完成选择", [*options, ("完成选择", "done")])
+    else:
+        await old.ask("选择主要参考", options)
+
+    async def interrupt(q):
+        raise asyncio.CancelledError
+
+    if stop == "recorded":
+        answers.append(first)
+        await old.ask("希望借鉴 r2 的哪些方面？", previous)
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "question_handler", interrupt)
+            with pytest.raises(asyncio.CancelledError):
+                await old.ask("希望借鉴 r2 的哪些方面？", previous)
+        [question] = engine.store.pending(rid)
+        if stop == "submitted":
+            engine.store.answer(question["id"], "1", question["artifact_hash"])
+        else:
+            answers.append("由 AA2 建议借鉴范围")
+
+    resumed = design_dialogue.Dialogue(engine, rid, "study")
+    uses = await resumed._mix(options, "", set(), initial=initial)
+    scope = engine.store.question(resumed.receipts[-1]["question"])
+    assert not answers and not engine.store.pending(rid)
+    assert uses == {**initial, "r2": "由 AA2 建议借鉴范围" if stop == "pending" else first}
+    if stop == "pending":
+        assert engine.store.question(question["id"])["superseded"]
+        assert scope["interaction"]["options"][0]["label"] == "由 AA2 建议借鉴范围（推荐）"
+    elif stop == "submitted":
+        assert scope["id"] == question["id"]
+    else:
+        assert resumed.receipts == old.receipts
+
+
 async def test_supporting_reference_and_short_feedback_update_plan_then_resume(tmp_path, monkeypatch):
     def propose(schema, context):
         if schema is GuidedNomination:

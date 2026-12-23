@@ -6,7 +6,7 @@ from html import escape
 
 import httpx
 
-from . import reference_options
+from . import reference_options, reference_plan
 from .design import PreviewServer
 from .design_availability import SCREEN_DIMENSIONS, gap_message, label
 from .errors import AA2Error, PolicyViolation
@@ -235,6 +235,18 @@ class Dialogue:
             return {"image": images[int(value)]}
         return saved
 
+    def _scope_menu(self, prompt, *, adding):
+        suggest = reference_plan.SUGGEST_SCOPE
+        aspects = ["配色和字体", "布局和信息层次", "内容展示方式", "操作与反馈"]
+        if not adding:
+            aspects.insert(0, "整体风格")
+        manual = [(x, x) for x in aspects] + [("输入自己的想法", "custom")]
+        # The old first option differed between initial selection and adding to a proposal.
+        previous = [(suggest, suggest), *manual] if adding else manual
+        if self._answered(prompt, previous, None):
+            return previous
+        return [(suggest + "（推荐）", suggest), *manual]
+
     async def _mix(self, options, url, mandatory, *, initial=None):
         uses = dict(initial or {})
         while options:
@@ -245,11 +257,8 @@ class Dialogue:
                                  options + ([("完成选择", "done")] if uses else []), url=url)
             if key == "done":
                 break
-            aspects = ["整体风格", "配色和字体", "布局和信息层次", "内容展示方式", "操作与反馈"]
-            if initial:
-                aspects[0] = "由 AA2 建议借鉴范围"
-            use = await self.ask("希望借鉴 " + key + " 的哪些方面？",
-                                 [(x, x) for x in aspects] + [("输入自己的想法", "custom")])
+            prompt = f"希望借鉴 {key} 的哪些方面？"
+            use = await self.ask(prompt, self._scope_menu(prompt, adding=bool(initial)))
             uses[key] = await self.ask("请说明借鉴范围和希望调整的地方") if use == "custom" else use
             options = [(name, k) for name, k in options if k != key]
         return uses
@@ -491,7 +500,8 @@ def references(engine, root, table, notes, gaps, key_page=""):
         role = "required" if entry.get("required_only") or not entry.get("preview") else note.get("role", "main")
         groups[role].append(_reference_card(engine, root, key, entry, note))
     if groups["main"] or groups["detail"]:
-        blocks.append("<p>点击图片查看大图，在终端按编号选择。可组合一个主参考和最多两个辅助参考。</p>")
+        blocks.append("<p>点击图片查看大图，在终端按编号选择。可组合一个主参考和最多两个辅助参考。"
+                      "每个参考的借鉴范围可由 AA2 建议，也可自行指定。</p>")
     if groups["detail"] and not groups["main"]:
         blocks.append("<p>本批仅供局部借鉴。请选择可沿用的部分，有冲突的地方按项目需求调整。</p>")
     elif not groups["main"] and any(g["status"] in ("ScreenConflict", "ScreenNotSelected") for g in gaps):
