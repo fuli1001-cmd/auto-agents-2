@@ -1,0 +1,276 @@
+{
+  "scope": "One fresh Codex run per model and commit on the same Python fixture, through provider_research only.",
+  "launcher": "tests/manual_prompt_comparison.py",
+  "launcher_sha256": "3627c188374dbcb5448d15a969180b9e074e6c4397601b76cf2165d3c0e117eb",
+  "original": "4ec4a3baee55245688fcacbd3730e46128612da0",
+  "updated": "9c25965cc29695cbeef89ce72014ae9f178ad77b",
+  "fixture_commit": "a903a91e5dd0c64214cdc1c0f6ff6ced0ecb8fd1",
+  "requirements_sha256": "14ee377961040c9d6b1db9fbe78d926757e03ac89c16b6b1c33200e25ef59e8e",
+  "notes": [
+    "Shared external effects such as caches and the selected research claims vary across runs.",
+    "Token totals include failures and supplements. Cache hits and reasoning are reported within provider usage.",
+    "The original Sol run stopped during research review. Cross-version intake comparisons end after accepted coverage."
+  ],
+  "observations": [
+    {
+      "arm": "original",
+      "report_sha256": "84c5ccde388627fdbf090168531e141b57534306a1d6a9274c47740ad4f8d022",
+      "model": "gpt-6.2-sol",
+      "python": "3.11.15",
+      "passed": false,
+      "status": "PAUSED",
+      "stage": "review",
+      "elapsed_seconds": 581.7,
+      "usage": {
+        "input_tokens": 1068491,
+        "output_tokens": 18177,
+        "cached_tokens": 735940,
+        "reasoning_tokens": 4627,
+        "total_tokens": 1086668,
+        "complete": true
+      },
+      "checks": {
+        "requested_pause": false,
+        "model": true,
+        "intake": true,
+        "research": false,
+        "backend": true,
+        "unmet": true,
+        "acceptance": true
+      },
+      "intake_total_tokens": 168412,
+      "calls": [
+        {
+          "stage": "clarify",
+          "effort": "high",
+          "outcome": "success",
+          "total_tokens": 50977
+        },
+        {
+          "stage": "coverage_review",
+          "effort": "medium",
+          "outcome": "success",
+          "total_tokens": 29634,
+          "approved": false
+        },
+        {
+          "stage": "clarify",
+          "effort": "high",
+          "outcome": "success",
+          "total_tokens": 54155
+        },
+        {
+          "stage": "coverage_review",
+          "effort": "medium",
+          "outcome": "success",
+          "total_tokens": 33646,
+          "approved": true
+        },
+        {
+          "stage": "provider_research",
+          "effort": "high",
+          "outcome": "success",
+          "total_tokens": 418963,
+          "source_rows": 13
+        },
+        {
+          "stage": "review",
+          "effort": "medium",
+          "outcome": "error",
+          "total_tokens": 298448
+        },
+        {
+          "stage": "review",
+          "effort": "medium",
+          "outcome": "error",
+          "total_tokens": 200845
+        }
+      ],
+      "stop": "invalid_research_date_citation followed by rejected supplement at terminal validation. No manual retry."
+    },
+    {
+      "arm": "updated",
+      "report_sha256": "2292d7b2b313b51dc54b134c001f26548f1869aefa0b7020e97f66608cfa7a18",
+      "model": "gpt-6.2-sol",
+      "python": "3.11.15",
+      "passed": true,
+      "status": "PAUSED",
+      "stage": "provider_research",
+      "elapsed_seconds": 224.44,
+      "usage": {
+        "input_tokens": 215242,
+        "output_tokens": 4937,
+        "cached_tokens": 120998,
+        "reasoning_tokens": 1713,
+        "total_tokens": 220179,
+        "complete": true
+      },
+      "checks": {
+        "requested_pause": true,
+        "model": true,
+        "intake": true,
+        "research": true,
+        "backend": true,
+        "unmet": true,
+        "acceptance": true
+      },
+      "intake_total_tokens": 78101,
+      "calls": [
+        {
+          "stage": "clarify",
+          "effort": "high",
+          "outcome": "success",
+          "total_tokens": 47523
+        },
+        {
+          "stage": "coverage_review",
+          "effort": "medium",
+          "outcome": "success",
+          "total_tokens": 30578,
+          "approved": true
+        },
+        {
+          "stage": "provider_research",
+          "effort": "high",
+          "outcome": "success",
+          "total_tokens": 50814,
+          "source_rows": 0
+        },
+        {
+          "stage": "review",
+          "effort": "medium",
+          "outcome": "success",
+          "total_tokens": 91264,
+          "approved": true
+        }
+      ]
+    },
+    {
+      "arm": "original",
+      "report_sha256": "eda985cb5aad85230c5c02c44b85732ddc6425881a1e7e1d3564f4e6451d49b7",
+      "model": "gpt-6.3-astra",
+      "python": "3.11.15",
+      "passed": true,
+      "status": "PAUSED",
+      "stage": "provider_research",
+      "elapsed_seconds": 257.21,
+      "usage": {
+        "input_tokens": 451863,
+        "output_tokens": 5938,
+        "cached_tokens": 265394,
+        "reasoning_tokens": 298,
+        "total_tokens": 457801,
+        "complete": true
+      },
+      "checks": {
+        "requested_pause": true,
+        "model": true,
+        "intake": true,
+        "research": true,
+        "backend": true,
+        "unmet": true,
+        "acceptance": true
+      },
+      "intake_total_tokens": 189771,
+      "calls": [
+        {
+          "stage": "clarify",
+          "effort": "high",
+          "outcome": "success",
+          "total_tokens": 46383
+        },
+        {
+          "stage": "coverage_review",
+          "effort": "medium",
+          "outcome": "success",
+          "total_tokens": 30834,
+          "approved": false
+        },
+        {
+          "stage": "clarify",
+          "effort": "high",
+          "outcome": "success",
+          "total_tokens": 50922
+        },
+        {
+          "stage": "coverage_review",
+          "effort": "medium",
+          "outcome": "success",
+          "total_tokens": 61632,
+          "approved": true
+        },
+        {
+          "stage": "provider_research",
+          "effort": "high",
+          "outcome": "success",
+          "total_tokens": 153234,
+          "source_rows": 4
+        },
+        {
+          "stage": "review",
+          "effort": "medium",
+          "outcome": "success",
+          "total_tokens": 114796,
+          "approved": true
+        }
+      ]
+    },
+    {
+      "arm": "updated",
+      "report_sha256": "3904775b5f45272fd3dfaa1d3182d85aec22f47e0845a75c0357aef830e598ae",
+      "model": "gpt-6.3-astra",
+      "python": "3.11.15",
+      "passed": true,
+      "status": "PAUSED",
+      "stage": "provider_research",
+      "elapsed_seconds": 202.27,
+      "usage": {
+        "input_tokens": 180085,
+        "output_tokens": 3423,
+        "cached_tokens": 73556,
+        "reasoning_tokens": 370,
+        "total_tokens": 183508,
+        "complete": true
+      },
+      "checks": {
+        "requested_pause": true,
+        "model": true,
+        "intake": true,
+        "research": true,
+        "backend": true,
+        "unmet": true,
+        "acceptance": true
+      },
+      "intake_total_tokens": 76389,
+      "calls": [
+        {
+          "stage": "clarify",
+          "effort": "high",
+          "outcome": "success",
+          "total_tokens": 46235
+        },
+        {
+          "stage": "coverage_review",
+          "effort": "medium",
+          "outcome": "success",
+          "total_tokens": 30154,
+          "approved": true
+        },
+        {
+          "stage": "provider_research",
+          "effort": "high",
+          "outcome": "success",
+          "total_tokens": 46060,
+          "source_rows": 0
+        },
+        {
+          "stage": "review",
+          "effort": "medium",
+          "outcome": "success",
+          "total_tokens": 61059,
+          "approved": true
+        }
+      ]
+    }
+  ]
+}
