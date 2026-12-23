@@ -2,7 +2,7 @@
 from html import escape
 
 from .design_choices import alternatives, groups
-from .reference_options import SECTIONS
+from .reference_options import layout_details, sections
 from .reference_plan import EXTRA_LABELS
 from .util import atomic_write
 from .visual_parameters import LABELS
@@ -49,8 +49,11 @@ def design_input(study):
         lines.append("<p>" + escape(ref + " · " + aspect) + "</p>")
     if user.get("confirmation"):
         lines.append("<h4>已确认的适配方案</h4>")
-        for field, heading in SECTIONS.items():
+        for field, heading in sections(user["summary"]):
             lines.append(f"<p><strong>{heading}</strong>　{escape(user['summary'][field])}</p>")
+    plan = study.get("selection", {}).get("plan") or study.get("original_plan") or {}
+    if review := plan.get("layout_review"):
+        lines.append("<details><summary>布局推荐依据</summary>" + layout_details(review) + "</details>")
     for note in [user.get("idea"), *user.get("changes", [])]:
         if note:
             lines.append("<p>" + escape(note) + "</p>")

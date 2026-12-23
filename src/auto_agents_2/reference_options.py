@@ -7,6 +7,30 @@ SECTIONS = {"borrow": "借鉴", "omit": "舍弃", "adjust": "针对本项目调�
 DETAILS = {"palette_type": "色彩与文字", "layout_spacing": "布局与间距",
            "components": "组件和操作", "responsive_language": "多端适配"}
 
+
+def sections(summary):
+    yield from SECTIONS.items()
+    if "desktop" in summary:
+        yield "desktop", "桌面布局"
+    if "reason" in summary:
+        yield "reason", "推荐理由"
+
+
+def layout_details(review):
+    if not review:
+        return ""
+    parts = []
+    if review["destinations"]:
+        parts.append("<p>主要入口　" + escape("、".join(review["destinations"])) + "</p>")
+    parts.append("<p>" + escape(review["usage"]) + "</p>")
+    for key, title in (("desktop", "推荐布局"), ("alternative", "比较过的布局")):
+        item = review[key]
+        parts.append(f'<p><strong>{title}</strong>　{escape(item["composition"])}<br>{escape(item["space"])}</p>')
+    parts.append("<p>窄屏适配　" + escape(review["mobile"]) + "</p>")
+    parts.append("<small>以上为设计取舍，实际效果以原型检查为准。</small>")
+    return "".join(parts)
+
+
 STYLE = """
 body.guide{max-width:1120px;margin-inline:auto;background:#f7f8fa;color:#182535;
   font-family:system-ui,"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif}
@@ -104,13 +128,17 @@ def proposal(decision, answers, sources, choice):
     if sources:
         items.append('<div class="sources">' + "".join(sources) + '</div>')
     items.append('<section class="proposal">')
-    for field, title in SECTIONS.items():
+    for field, title in sections(decision["summary"]):
         items.append(f'<h3>{title}</h3><p>{escape(decision["summary"][field])}</p>')
     for answer in choice.get("prior_preferences", []):
         items.append(f'<p>已选　{escape(answer["question"])}　{escape(answer["answer"])}</p>')
-    items.append(f'<details><summary>查看方案依据和细节</summary><p>{escape(plan["reason"])}</p>')
+    items.append('<details><summary>查看方案依据和细节</summary>')
+    items.append(layout_details(plan.get("layout_review")) or f'<p>{escape(plan["reason"])}</p>')
     for ref in decision["reference_plan"]["references"]:
-        items.append(f'<p>{escape(ref["id"])}　{escape(ref["adaptation"])}</p>')
+        scope = "（仅局部借鉴）" if ref.get("use_structure") is False else ""
+        items.append(f'<p>{escape(ref["id"])}{scope}　{escape(ref["adaptation"])}</p>')
+        if "structure_reason" in ref:
+            items.append(f'<p>结构取舍　{escape(ref["structure_reason"])}</p>')
     for note in [choice.get("idea"), *choice.get("changes", [])]:
         if note:
             items.append(f'<p>你的补充　{escape(note)}</p>')

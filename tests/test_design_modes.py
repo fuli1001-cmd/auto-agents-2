@@ -52,10 +52,19 @@ def adapt(keys, questions=(), **extra):
         "direct_interactions": [], "questions": list(questions), **extra})
 
 
-def guided(keys, questions=(), **extra):
-    return reference_plan.GuidedPlan(**{**adapt(keys, **extra).model_dump(),
+def guided(keys, questions=(), *, legacy=False, **extra):
+    old = reference_plan.GuidedPlan(**{**adapt(keys, **extra).model_dump(),
         "summary": {"borrow": "清晰的主操作", "omit": "多余工具", "adjust": "小屏改用单栏"},
         "questions": list(questions)})
+    if legacy:
+        return old
+    return reference_plan.ProductPlan(**{**old.model_dump(), "constraint_checks": [],
+        "adaptations": [{**item.model_dump(), "use_structure": False, "structure_reason": "入口层级不同"}
+                        for item in old.adaptations],
+        "layout_review": {"destinations": ["作品库", "回收站"], "usage": "主要浏览作品，偶尔还原",
+                          "placement_quote": "", "mobile": "入口放在第二行",
+                          "desktop": {"navigation": "top", "composition": "共用顶栏", "space": "保留网格宽度"},
+                          "alternative": {"navigation": "side", "composition": "左侧栏", "space": "缩小封面"}}})
 
 
 THEME = {"target": "theme", "question": "界面主题？", "reason": "暗色便于查看图片",
@@ -63,7 +72,7 @@ THEME = {"target": "theme", "question": "界面主题？", "reason": "暗色便�
                      {"label": "浅色", "value": "#ffffff #eeeeee #111111 #333333"}]}
 
 
-@pytest.mark.parametrize("purpose", [SELECT, CHOOSE, "screens", "guided", "matched", "guided_select"])
+@pytest.mark.parametrize("purpose", [SELECT, CHOOSE, "screens", "guided", "matched", "guided_select", "layout"])
 async def test_reference_operations_use_registered_schema(product, monkeypatch, purpose):
     from test_ordinary_dispatch import fixture_runtime
 
@@ -77,10 +86,12 @@ async def test_reference_operations_use_registered_schema(product, monkeypatch, 
         purpose = SELECT
         request["guided_selection"] = True
         result = GuidedNomination.model_validate(recommend().model_dump())
-    if purpose == "guided":
-        purpose = CHOOSE
+    if purpose in ("guided", "layout"):
+        if purpose == "layout":
+            request["product_layout"] = True
         request["guided_selection"] = True
-        result = guided(["r1"], [THEME])
+        result = guided(["r1"], [THEME], legacy=purpose == "guided")
+        purpose = CHOOSE
     if purpose in {"screens", "matched"}:
         matched = purpose == "matched"
         purpose = SELECT
@@ -168,6 +179,7 @@ def fixture(tmp_path, monkeypatch, mode, answers, propose, *, review=None):
             basis = context["prototype_review_basis"]
             assert "design_input" in basis["criteria"][0]["statement"]
             assert ("confirmed borrow" in basis["criteria"][0]["statement"]) == (mode == "reference")
+            assert ("actual content space" in basis["criteria"][0]["statement"]) == (mode == "reference")
             assert basis["reference_ids"] == ["r2", "r1"]
             consistency = next(r for r in proposal.visual_assessment if r.dimension == "consistency")
             consistency.reference_checks = [ReferenceCheck(source=k, inherited="Controls", adaptation="Labels")
@@ -209,7 +221,7 @@ async def test_select_before_full_prototype_and_independent_review(tmp_path, mon
             return ScopedNomination(**nomination().model_dump(), visual_scope="Compare layouts")
         if schema is Decision:
             return decision(pair=True)
-        assert schema is reference_plan.GuidedPlan and set(context["references"]) == {"r2", "r1"}
+        assert schema is reference_plan.ProductPlan and set(context["references"]) == {"r2", "r1"}
         assert context["reference_choice"]["primary"] == "r2"
         return guided(["r1", "r2"], [THEME])
 
@@ -313,8 +325,8 @@ async def test_direct_interactions_without_trials_or_fabricated_references(tmp_p
         assert not context["references"] and not context["reference_choice"]["use"]
         assert bool(context["open_preferences"]) == (action == "idea")
         assert "interaction_options_rule" not in context
-        propose_plan = guided if action == "idea" else adapt
-        return propose_plan([], direct_interactions=[{"approach": {"desktop": "panel", "mobile": "page", "tradeoff": "space"},
+        assert schema is reference_plan.ProductPlan
+        return guided([], direct_interactions=[{"approach": {"desktop": "panel", "mobile": "page", "tradeoff": "space"},
             "rationale": "Keep stop", "evidence": [], "gap": "No guide", "verification": ["Preserve draft"]}])
     answers = ["idea", "以地图为主", "accept"] if action == "idea" else ["auto"]
     engine, rid, work, spec, calls, _ = fixture(tmp_path, monkeypatch, "reference", answers, propose)
@@ -469,7 +481,7 @@ async def test_text_only_documents_are_not_offered_as_visual_choices(tmp_path, m
         if issubclass(schema, ReferenceNomination):
             return recommend()
         assert not context["references"]
-        return adapt([])
+        return guided([])
     def review(context):
         assert not context["reference_views"]
         return reference_previews.MatchedScreenReview(screens=[matched_screen("unknown")], replacement_urls=[])

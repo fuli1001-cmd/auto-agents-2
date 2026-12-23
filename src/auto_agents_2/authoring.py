@@ -51,6 +51,9 @@ def registered_author_schema(stage, purpose, spec):
     if stage == "prototype" and purpose == SELECT and spec["contracts"].get("reference_screens") in {"1", "2"}:
         from .reference_previews import MatchedScreenReview, ScreenReview
         schema = MatchedScreenReview if spec["contracts"]["reference_screens"] == "2" else ScreenReview
+    elif stage == "prototype" and purpose == CHOOSE and spec["contracts"].get("reference_design") == "3":
+        from .reference_plan import ProductPlan
+        schema = ProductPlan
     elif stage == "prototype" and spec["contracts"].get("reference_design") in {"1", "2"}:
         from .reference_plan import GuidedPlan, ReferencePlan
         from .visual_study import GuidedNomination, ReferenceNomination

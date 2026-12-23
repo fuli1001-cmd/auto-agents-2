@@ -8,7 +8,7 @@ from rich.console import Console
 from test_runtime import configured
 
 from auto_agents_2 import cli
-from auto_agents_2.display import ProgressDisplay
+from auto_agents_2.display import ProgressDisplay, agent_label
 from auto_agents_2.models import ReviewResult
 from auto_agents_2.providers import ProviderRouter, diagnostic_summary
 from auto_agents_2.sandbox import SandboxRunner
@@ -18,6 +18,14 @@ from auto_agents_2.util import write_json
 
 def event(kind, when, **data):
     return {"kind": kind, "time": when, "data": data}
+
+
+def test_design_proposal_is_distinct_from_prototype_authoring():
+    stage = {"stage": "prototype"}
+    for suffix in ("workspace/1", "correction/workspace/1"):
+        op = "ui_design/study/run/draft/direction/" + suffix
+        assert agent_label({**stage, "operation": op}).startswith("拟定界面设计方案｜")
+    assert agent_label({**stage, "operation": "prototype/workspace/1"}).startswith("生成界面原型｜")
 
 
 def test_live_steps_keep_history_and_isolate_parallel_output(monkeypatch):

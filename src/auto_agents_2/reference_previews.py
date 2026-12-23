@@ -34,7 +34,10 @@ INSPECT = (
 
 MATCH = (
     " Compare the visible layout, hierarchy of primary content and density of persistent controls/text "
-    "separately against design_constraints and visual_scope. Rate match, partial (small adaptation), "
+    "separately against design_constraints and visual_scope. Distinguish the page structure from local "
+    "constraints. A route or a click target does not fix navigation placement. In fit and limits separate "
+    "transferable visual qualities from navigation or tools serving another product's tasks. "
+    "Rate match, partial (small adaptation), "
     "conflict (contradicts an explicit constraint or would require a different composition), or unknown "
     "(insufficient evidence). A shared industry or task alone is insufficient. Describe the actual "
     "differences in fit and limits. When only density conflicts, keep a transferable layout as a detail, "

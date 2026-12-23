@@ -162,6 +162,12 @@ def review_basis(source, specification, binding, visuals, ui_design=None, *, doc
             "and adjustments against both viewport screenshots and tasks. Later explicit version feedback "
             "has priority. Report deviations and evidence gaps. Unchosen samples, provisional suggestions "
             "and unrelated reference features do not create requirements.")
+        plan = study.get("selection", {}).get("plan") or study.get("original_plan") or {}
+        if plan.get("layout_review"):
+            criteria[0]["statement"] += (
+                " Check navigation, hierarchy and actual content space against the recommended arrangement "
+                "and mobile guidance, subject to user overrides. A reference with use_structure=false "
+                "does not prescribe page structure. The alternative and space estimates are not requirements.")
         if study["design_input"].get("confirmation"):
             criteria[0]["statement"] += (
                 " Compare the confirmed borrow, omit and adjust summary, prior_preferences, changes and "

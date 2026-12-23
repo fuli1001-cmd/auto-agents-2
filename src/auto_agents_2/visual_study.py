@@ -192,6 +192,8 @@ async def _author(engine, rid, base, operation, purpose, paths, request):
         contracts["reference_screens"] = "2" if "design_constraints" in request else "1"
     elif purpose in (SELECT, CHOOSE) and request.get("design_mode") == "reference":
         contracts["reference_design"] = "2" if request.get("guided_selection") else "1"
+        if purpose == CHOOSE and request.get("product_layout"):
+            contracts["reference_design"] = "3"
     if (purpose == SELECT and request.get("decision_scope") or purpose == CHOOSE and request.get("parameter_brief")):
         contracts["design_decisions"] = "1"
     if (purpose == PAIR and "interaction_options" in request
@@ -328,7 +330,7 @@ def _documents(table):
 
 
 async def _reference_decision(engine, rid, base, key, common, nomination, required, table, choice,
-                              result, inherited, interactive, prior):
+                              result, inherited, guided, prior):
     store = engine.store
     saved = store.get(rid, key, {})
     if "decision" in saved:
@@ -337,13 +339,13 @@ async def _reference_decision(engine, rid, base, key, common, nomination, requir
     documents = result.get("interaction_sources", {})
     targets = {}
     if not inherited and not choice["delegated"]:
-        targets = reference_plan.open_preferences(tasks, {f.kind for f in nomination.fixed_parameters},
-                                                   guided=interactive)
+        fixed = set() if guided else {f.kind for f in nomination.fixed_parameters}
+        targets = reference_plan.open_preferences(tasks, fixed, guided=guided)
         for item in choice.get("prior_preferences", []):
             targets.pop(item["target"], None)
 
     def validate(value):
-        bound = reference_plan.bind(engine.artifacts, table, value, targets)
+        bound = reference_plan.bind(engine.artifacts, table, value, query["open_preferences"], request=query)
         bound["interactions"] = interaction.bind_choices(
             engine.artifacts, tasks, [c.choice() for c in value.direct_interactions], documents,
             result.get("interaction_lookup"), direct=True)
@@ -357,19 +359,24 @@ async def _reference_decision(engine, rid, base, key, common, nomination, requir
         "interaction_tasks": [t.model_dump() for t in tasks], "interaction_sources": documents,
         "visual_scope": result.get("visual_scope"), "fixed_parameters": result.get("fixed_parameters"),
         "instruction": reference_plan.DIRECT + " " + interaction.EVIDENCE}
-    if interactive:
-        query["guided_selection"] = True
-        query["instruction"] += reference_plan.GUIDE
+    if guided:
+        query["product_layout"] = True
+        query["constraint_candidates"] = query.pop("fixed_parameters") or []
+        if not choice["delegated"]:
+            query["guided_selection"] = True
+        query["instruction"] += reference_plan.PRODUCT + reference_plan.GUIDE
         if prior:
             query["prior_plan"] = prior
     if "interaction_lookup" in result:
         query["interaction_lookup"] = result["interaction_lookup"]
         query["interaction_gaps"] = result["interaction_gaps"]
         query["instruction"] += interaction_catalog.DECIDE
+    if previous:
+        query = previous["request"]
     with observe_activity(store, rid, "按所选参考拟定设计"):
         saved["decision"], _ = await _judgment(
             engine, rid, base, key + "/direction", CHOOSE, "direction.md",
-            previous["request"] if previous else query, validate)
+            query, validate)
         store.checkpoint(rid, key, saved)
     return saved["decision"]
 
@@ -689,8 +696,15 @@ async def _prepare_study(engine, rid, work, base, specification, request, cfg, *
             interactive = guided and not choice["delegated"]
             # Keep each draft and its correction bound to the exact sequence of earlier answers.
             draft_key = key + "/" + digest(dialogue.receipts) if guided else key
+            if interactive:
+                old = store.get(rid, draft_key, {}).get("decision")
+                if (old and "layout_review" not in old["reference_plan"]["plan"]
+                        and not dialogue.answered_plan(old, choice, gallery, required)):
+                    # Preserve the original draft, its writer and any recovery history. Only the
+                    # unconfirmed proposal is superseded, never the selection or captured screens.
+                    draft_key = key + "/" + digest(["product-layout-v1", dialogue.receipts, old])
             decision = await _reference_decision(engine, rid, base, draft_key, common, nomination, required,
-                                                 table, choice, result, inherited, interactive, prior)
+                                                 table, choice, result, inherited, guided, prior)
             if not interactive:
                 if not guided:
                     saved["decision"] = decision
@@ -718,6 +732,9 @@ async def _prepare_study(engine, rid, work, base, specification, request, cfg, *
             result["materials"] = materials
             result["design_input"] = {**choice, "receipts": dialogue.receipts}
             chosen = decision["reference_plan"]
+            if layout := chosen["plan"].get("layout_review"):
+                result["fixed_parameters"] = [c["candidate"] for c in layout["constraints"] if c["scope"] == "fixed"]
+                result["instruction"] += reference_plan.PRODUCT_APPLY
             if table:
                 result["selection"] = chosen
                 result["primary"] = chosen["references"][0]["url"]

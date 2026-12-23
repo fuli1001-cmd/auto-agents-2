@@ -76,7 +76,7 @@ async def test_delegation_does_not_promote_a_density_conflict(tmp_path, monkeypa
         if schema is GuidedNomination:
             return recommend(URLS[:1])
         assert not context["references"] and not context["reference_choice"]["use"]
-        return adapt([])
+        return guided([])
 
     engine, rid, work, spec, calls, pages = fixture(tmp_path, monkeypatch, "reference", ["auto"], propose, review=review)
     study = await prepare_study(engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(),
@@ -99,7 +99,7 @@ async def test_two_frozen_reviews_upgrade_only_before_a_reference_choice(tmp_pat
     def propose(schema, context):
         if schema is GuidedNomination:
             return recommend(URLS[:1])
-        assert schema is reference_plan.GuidedPlan
+        assert schema is reference_plan.ProductPlan
         if stop != "answered":
             assert "信息密度按项目需求调整" in context["reference_choice"]["use"]["r2"]
             assert context["references"]["r2"]["screen"]["role"] == "detail"
@@ -180,7 +180,7 @@ async def test_accept_recommendation_once_and_catch_changed_preferences(tmp_path
     def propose(schema, context):
         if schema is GuidedNomination:
             return recommend()
-        assert schema is reference_plan.GuidedPlan and list(context["references"]) == ["r2"]
+        assert schema is reference_plan.ProductPlan and list(context["references"]) == ["r2"]
         return guided(["r2"], [THEME])
 
     answers = ["r2", "accept"]
@@ -270,7 +270,7 @@ async def test_existing_gallery_upgrades_only_before_first_answer(tmp_path, monk
         if answered:
             assert schema is reference_plan.ReferencePlan
             return adapt(["r2"])
-        assert schema is reference_plan.GuidedPlan
+        assert schema is reference_plan.ProductPlan
         return guided(["r2"])
 
     answers = ["r2", "accept"] if not answered else ["r2"]

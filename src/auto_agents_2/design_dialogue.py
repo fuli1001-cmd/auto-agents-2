@@ -118,7 +118,7 @@ def verify(store, rid, study):
 
 def _summary(choice):
     lines = ["参考适配方案" + ("　主参考 " + choice["primary"] if choice["use"] else "")]
-    for key, heading in reference_options.SECTIONS.items():
+    for key, heading in reference_options.sections(choice["summary"]):
         lines.append(heading + "　" + choice["summary"][key])
     for answer in [*choice.get("prior_preferences", []), *choice["preferences"]]:
         title = {"recommended": "推荐", "delegated": "交由 AA2 决定"}.get(answer["source"], "已选")
@@ -130,6 +130,22 @@ def _option(issue, index, source):
     option = issue["options"][index]
     return {"target": issue["target"], "question": issue["question"], "answer": option["label"],
             "value": option["value"], "index": index, "source": source}
+
+
+def _proposal(decision, choice, table, required, answers):
+    issues = decision["preferences"]
+    notes = {row["url"]: row["screen"] for row in table.values() if "screen" in row}
+    _, _, options, mandatory = _menu(table, notes, required, legacy=False)
+    extra = [(name, k) for name, k in options if k not in choice["use"]]
+    images = [table[k]["preview"]["image_artifact"] for k in choice["use"] if table[k].get("preview")]
+    menu = [("采用推荐方案" if all(a["source"] == "recommended" for a in answers) else "采用当前方案", "accept")]
+    if issues:
+        menu.append(("调整设计偏好", "adjust"))
+    if extra and choice["use"] and len(choice["use"]) < 3:
+        menu.append(("添加辅助参考", "add"))
+    menu.extend([("补充自己的想法", "change"), ("重新选择参考", "reselect")])
+    data = {**choice, "summary": decision["summary"], "preferences": answers}
+    return menu, [decision["reference_plan"], images, digest(issues), data], extra, mandatory, notes
 
 
 def selected_materials(table, materials, uses):
@@ -240,11 +256,20 @@ class Dialogue:
 
     def answered_shortlist(self, table, materials, nomination, required, *, legacy=True, guided=False):
         """Honor choices made on the old gallery. An unanswered menu may be replaced."""
-        store = self.engine.store
         notes = _nomination_notes(nomination) if legacy else {
             row["url"]: row["screen"] for row in table.values() if "screen" in row}
         prompt, menu, _, _ = _menu(table, notes, required, legacy=legacy, guided=guided)
-        binding = digest([self.key, self.receipts, prompt, _spec(menu), [table, notes, materials["gaps"]]])
+        return self._answered(prompt, menu, [table, notes, materials["gaps"]])
+
+    def answered_plan(self, decision, choice, table, required):
+        """An answer to the first menu also protects any subsequent preference dialogue."""
+        answers = [_option(issue, 0, "recommended") for issue in decision["preferences"]]
+        menu, material, *_ = _proposal(decision, choice, table, required, answers)
+        return self._answered(_summary(material[-1]), menu, material)
+
+    def _answered(self, prompt, menu, material):
+        store = self.engine.store
+        binding = digest([self.key, self.receipts, prompt, _spec(menu), material])
         if store.get(self.rid, self.key + "/answers/" + binding):
             return True
         for row in store.decision_questions(self.rid, ["design-input/" + binding]):
@@ -321,12 +346,7 @@ class Dialogue:
     async def confirm_plan(self, decision, choice, table, required):
         """One confirmation covers the displayed defaults or explicit overrides."""
         issues = decision["preferences"]
-        selected = decision["reference_plan"]
         answers = [_option(issue, 0, "recommended") for issue in issues]
-        notes = {row["url"]: row["screen"] for row in table.values() if "screen" in row}
-        _, _, options, mandatory = _menu(table, notes, required, legacy=False)
-        extra = [(name, k) for name, k in options if k not in choice["use"]]
-        images = [table[k]["preview"]["image_artifact"] for k in choice["use"] if table[k].get("preview")]
 
         def gallery(root):
             sources = []
@@ -339,16 +359,10 @@ class Dialogue:
             return reference_options.proposal(decision, answers, sources, choice)
 
         while True:
-            menu = [("采用推荐方案" if all(a["source"] == "recommended" for a in answers)
-                     else "采用当前方案", "accept")]
-            if issues:
-                menu.append(("调整设计偏好", "adjust"))
-            if extra and choice["use"] and len(choice["use"]) < 3:
-                menu.append(("添加辅助参考", "add"))
-            menu.extend([("补充自己的想法", "change"), ("重新选择参考", "reselect")])
-            data = {**choice, "summary": decision["summary"], "preferences": answers}
+            menu, material, extra, mandatory, notes = _proposal(decision, choice, table, required, answers)
+            data = material[-1]
             with preview(self.engine, "参考适配方案", gallery, guided=True) as url:
-                action = await self.ask(_summary(data), menu, material=[selected, images, digest(issues), data], url=url)
+                action = await self.ask(_summary(data), menu, material=material, url=url)
                 if action == "adjust":
                     answers = [await self._preference(issue, url) for issue in issues]
                     continue
