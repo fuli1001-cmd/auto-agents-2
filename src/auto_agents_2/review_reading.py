@@ -5,6 +5,7 @@ import json
 
 REVIEW_READING_VERSION = 1
 REVIEW_INLINE = 64000
+RESPONSE_IDENTITY = "copy those exact identities into authority and never recompute them from the view. "
 
 
 def reading_contract(basis):
@@ -17,8 +18,9 @@ def reading_contract(basis):
         "candidate_hash": basis["candidate_hash"],
         "instruction": (
             "The controller supplies a lossless reading view of the complete immutable review basis. "
-            "Its hash and candidate_hash identify the ORIGINAL record, not this presentation; copy those "
-            "exact identities into authority and never recompute them from the view. Read every criterion "
+            "Its hash and candidate_hash identify the ORIGINAL record, not this presentation; "
+            + RESPONSE_IDENTITY +
+            "Read every criterion "
             "and all required_read materials before deciding. Large top-level inputs and criteria are "
             "complete mounted materials, not summaries. The sources material is a lookup catalogue: "
             "inspect the exact source keys and full clauses relevant to your assessment or quotations; "

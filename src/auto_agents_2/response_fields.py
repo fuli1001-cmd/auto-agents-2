@@ -348,6 +348,9 @@ class ResponseFields:
             remove(proof, "finding_index", "criterion_id")
             select_lines = self.version >= 2 and basis["scope"] == "coverage_review"
             if select_lines:
+                self.guide["quotation_fields"] = (
+                    "Select source_lines and method_lines as specified in the schema. "
+                    "The controller reconstructs the exact quotations from the original texts.")
                 feedback = supplement.get("revision_feedback") or {}
                 if ("intake_contract" not in basis and "previous_dispositions" in feedback
                         and "revision_dispositions" in owner["properties"]):

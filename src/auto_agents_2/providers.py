@@ -39,7 +39,7 @@ from .ordinary_provider_ticket import OrdinaryTicket
 from .output_limit_recovery import CALL, CORRECTION, Incident, current_call
 from .progress import capture_output
 from .prompt_rules import is_review
-from .prompts import PROMPT_VERSION, PromptCompiler
+from .prompts import PROMPT_VERSION, PromptCompiler, response_instructions
 from .provider_admission import (
     SharedProviderUnqualified,
     require_supported_ordinary_selection,
@@ -855,22 +855,13 @@ class ProviderRouter:
                           + json.dumps(prompt_context, ensure_ascii=False))
                 family = "visual-comparison-v1"
             elif access:
-                from .authoring import author_instructions
-                from .intake_contract import VERSION as PRODUCT_CONTRACT
-                contracts = semantic_context.get("workspace_authoring", {}).get("contracts", {})
-                prompt = author_instructions(stage, access.purpose, controlled_fields=fields is not None,
-                    product_contract=contracts.get("intake_evidence") == PRODUCT_CONTRACT,
+                prompt, family = self.compiler.compile_author(
+                    stage, access.purpose, prompt_context, eff["model"], eff["prompt_profile"],
                     action_patch=action_base is not None)
-                prompt += "\n<context>\n" + json.dumps(prompt_context, ensure_ascii=False) + "\n</context>"
-                family = "workspace-files-v1"
             else:
                 prompt, family = self.compiler.compile(stage, prompt_context, eff["model"], eff["prompt_profile"])
             if fields is not None or slots is not None and prepared.response_fields_version:
-                prompt += ("\nUse the supplied response schema for this request. The controller fills omitted identity "
-                           "and schedule fields. Answer named positions using controller_answer_positions or "
-                           "prototype_review_slots. Use null for an unanswered position. Select witnesses by short key. "
-                           "Place each finding and its proof inside its answer. In open_concern describe any unresolved "
-                           "overall objection, otherwise return an empty string. All semantic review rules still apply.")
+                prompt += response_instructions(fields.guide if fields else None, prototype=slots is not None)
             if scope is not None and scope.role == "correction":
                 prompt += "\n\n" + CORRECTION
             prompt_file = root / "prompt.txt"

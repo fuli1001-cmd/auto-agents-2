@@ -3,15 +3,15 @@ from __future__ import annotations
 import json
 
 from .context_plan import purpose_for
-from .execution_stages import stage_instructions
-from .prompt_rules import COMMON, REVIEW_RESPONSIBILITY, instructions, is_review
+from .execution_stages import stage_instructions, workspace_candidate
+from .prompt_rules import COMMON, REVIEW_RESPONSIBILITY, instructions, is_review, needs_ui_guidance
 from .prototype_contract import PROTOTYPE_OUTPUT_RULE
 from .research import request_documents
 from .research_contract import RESEARCH_PUBLICATION_RULE, RESEARCH_SOURCE_RULE, research_publication_rule
 from .visual_design import DESIGN_SCOPE, visual_instructions
 
 INVOCATION_CONTRACT_VERSION = "2026-10-16.2"
-PROMPT_VERSION = "2026-12-16.prototype-interaction-evidence-v1"
+PROMPT_VERSION = "2026-12-24.stage-guidance-v1"
 CORE = COMMON
 SOURCES = {
     "openai": "https://developers.openai.com/api/docs/guides/latest-model#prompting-best-practices",
@@ -53,6 +53,15 @@ DIAGNOSIS_ACTIONS = (
     "missing test evidence alone is not a human prerequisite. Never fabricate consent or passing evidence."
 )
 
+COVERAGE_VERIFICATION = (
+    " Coverage 'changed' includes unmet new requirements. Use 'unknown' only for uncertain existing behavior. "
+    "The verification field checks current coverage. Only propose checks runnable against existing files, "
+    "tools and test cases. Test discovery must already collect the declared minimum. Use verification=[] "
+    "for a known change or regression with no unknown coverage. Keep future tests and all required outcomes "
+    "in the acceptance schedule for planning and later verification. Satisfied coverage still needs executable "
+    "evidence. For uncertain coverage propose a current check when possible, otherwise report the gap."
+)
+
 REQUIREMENT_REVISION_RULE = (
     " When a submitted answer revises the accepted specification, interpret the requested behaviour in context. "
     "Infer replacements and retirements, including dependent acceptance criteria, verification and UI. "
@@ -82,37 +91,94 @@ ROLES = {
 LOGIN_CREDENTIAL_REMINDER = "不得读取、输出或复制登录凭据。"
 
 
+def _present_review(documents, *, positions):
+    """Translate only controller instructions in the private rendering copy."""
+    from .review_authority import APPROVAL_RULE, COVERAGE_RULE, DISPUTE_RULE, REFERENCE_RULE
+    from .review_reading import RESPONSE_IDENTITY
+
+    contract = documents["controller_review_basis"]["response_contract"]
+    assignment = ("Return one answer per requested position." if positions else
+                  "Return one criteria item for each pending criterion.")
+    substitutions = {COVERAGE_RULE: assignment + (
+        " Include findings and proofs in that answer. Non-advisory findings must be major/blocking. "
+        "Advisory findings are minor.")}
+    if positions:
+        substitutions[REFERENCE_RULE] = (
+            "The IDs describe the original records. Use the schema's short keys for fields with mapped "
+            "choices and the original IDs elsewhere. Material paths do not create evidence IDs.")
+        substitutions[APPROVAL_RULE] = (
+            "Approval requires complete coverage, preserved requirements, complete choices and no blockers "
+            "or open concerns. A stage criterion cannot be later_stage. Final verification cannot defer criteria.")
+        if "quotation_fields" in documents["controller_answer_positions"]:
+            substitutions[DISPUTE_RULE] = (
+                "For a source_dispute select the exact source key and method_lines for its quotation, "
+                "with the actual owner. Select the complete text for a contract_target. Otherwise use "
+                "empty method_source and null method_lines. Explicit input methods require clarification.")
+        reading = documents.get("controller_review_reading")
+        if reading and "instruction" in reading:
+            reading["instruction"] = reading["instruction"].replace(
+                RESPONSE_IDENTITY, "the controller binds both identities to the completed response. ")
+        supplement = documents.get("research_review_completion")
+        if supplement and "instruction" in supplement:
+            supplement["instruction"] = supplement["instruction"].replace(
+                "Preserve the exact original basis and candidate hashes.", "The controller binds the hashes."
+            ).replace("Use an empty coverage and findings list", "Use coverage={}")
+    contract["rules"] = [substitutions.get(rule, rule) for rule in contract["rules"]]
+
+
+def response_instructions(guide, *, prototype=False):
+    """A projected author/decision schema does not necessarily contain a review."""
+    text = "\nReturn only the supplied schema. The controller restores omitted identity and schedule fields."
+    if prototype:
+        text += " Follow prototype_review_slots. Use null for unanswered positions."
+    elif guide:
+        text += " Follow controller_answer_positions. Use null for unanswered positions that allow it."
+        if guide.get("execution_witnesses"):
+            text += " Select witnesses by short key."
+    if prototype or (guide is not None and "criteria" in guide):
+        text += (" Record unresolved overall objections in open_concern, otherwise use an empty string. "
+                 "All semantic review rules still apply.")
+    return text
+
+
 class PromptCompiler:
-    def compile(self, stage: str, context: dict, model: str = "", override: str = "auto", *,
-                isolated_codex_text: str | None = None) -> tuple[str, str]:
-        purpose = context.get("input_contract", {}).get("purpose") or purpose_for(stage, context)
+    @staticmethod
+    def _style(model, override):
         family = override
         if family == "auto":
             family = ("openai" if model.startswith(("gpt-", "o3", "o4")) else
                       "gemini" if "gemini" in model.lower() else
                       "claude" if "claude" in model.lower() else "generic")
         style = {
-            "openai": "Persist within the explicit task scope until its acceptance conditions are met. Read only relevant context. Once sufficient evidence exists, finish without repetitive checking.",
-            "gemini": "Use the supplied context precisely. Treat screenshots and specifications as evidence. Follow the requested schema; concise fields must still contain all required details.",
+            "openai": "Complete this assignment within its scope. Report supported conclusions and remaining gaps without repetitive checking.",
+            "gemini": "Ground each answer in the supplied sources. Follow the schema and include all required details.",
             "claude": "Follow the explicit success criteria and scope. When ordering matters, respect prerequisites. Do not add unrequested features or broaden the verification beyond meaningful checks.",
             "generic": "Use clear, direct decisions backed by the provided evidence.",
         }.get(family, "Follow the task contract precisely.")
+        return style, family
+
+    def compile_author(self, stage, purpose, context, model="", override="auto", *, action_patch=False):
+        from .authoring import author_instructions
+        from .intake_contract import VERSION as PRODUCT_CONTRACT
+
+        style, family = self._style(model, override)
+        contracts = context.get("workspace_authoring", {}).get("contracts", {})
+        rules = author_instructions(stage, purpose, controlled_fields="controller_answer_positions" in context,
+            product_contract=contracts.get("intake_evidence") == PRODUCT_CONTRACT,
+            action_patch=action_patch, context=context)
+        data = json.dumps(context, ensure_ascii=False)
+        return f'{rules}\n<context>\n{data}\n</context>\n<task stage="{stage}">\n{style}\n</task>', family
+
+    def compile(self, stage: str, context: dict, model: str = "", override: str = "auto", *,
+                isolated_codex_text: str | None = None) -> tuple[str, str]:
+        purpose = context.get("input_contract", {}).get("purpose") or purpose_for(stage, context)
+        style, family = self._style(model, override)
         documents = request_documents(context)
         controlled = "controller_answer_positions" in context
+        positions = "criteria" in context.get("controller_answer_positions", {})
         joined_plan = bool(context.get("plan_review_completion"))
-        if joined_plan:
-            basis = documents["controller_review_basis"]
-            contract = basis["response_contract"]
-            rules = [
-                ("Return one criteria item for each pending criterion. Put each finding and its proof in the "
-                 "same item; the criterion ID comes from the enclosing criteria item. "
-                 "Non-advisory findings must be major/blocking; advisory is minor.")
-                if rule.startswith("coverage contains every criterion_id") else rule
-                for rule in contract["rules"]
-            ]
-            documents = {**documents, "controller_review_basis": {
-                **basis, "response_contract": {**contract, "rules": rules},
-            }}
+        if (positions or joined_plan) and documents.get("controller_review_basis"):
+            _present_review(documents, positions=positions)
         data = json.dumps(documents, ensure_ascii=False, indent=2)
         def render(task):
             if stage == "coverage_review" and context.get("submitted_answers"):
@@ -156,7 +222,9 @@ class PromptCompiler:
                     history_rule + "\nCompare the completed previous attempt with the current observation. Map each current observation in a repeated topic to its previous observation ID. "
                     "Identify a genuinely different cause or a changed, testable method. Return "
                     "insufficient_evidence when a safe justified correction cannot be identified.")
-        task = ROLES[stage] + visual_instructions(purpose)
+        task = ROLES[stage]
+        if needs_ui_guidance(context, purpose):
+            task += visual_instructions(purpose)
         workspace_contract = context.get("workspace_authoring") or {}
         contracts = workspace_contract.get("contracts", {}) if isinstance(workspace_contract, dict) else {}
         from . import intake_contract, intake_edits
@@ -303,10 +371,7 @@ class PromptCompiler:
                      "it does not authorize executing tests or applying files. Missing internal evidence or a response-format "
                      "error alone is not a human prerequisite; consider the supplied repair/observation action first.")
         if stage in {"clarify", "coverage_review"}:
-            task += (" Coverage 'changed' includes new unmet requirements with no existing implementation. "
-                     "'unknown' means uncertainty about existing behaviour, not the absence of a new feature. "
-                     "For an empty/new project, use changed and verification=[]; executable future acceptance belongs in the plan. "
-                     "Coverage verification commands must work against files and tools already present, not proposed future files.")
+            task += COVERAGE_VERIFICATION
         if stage == "implement":
             task += (" Request recovery with recovery_request (reason, suggested_action, evidence_refs) when blocked. "
                      "The controller adjudicates it; a suggestion never authorizes rollback or scope expansion. "
@@ -322,7 +387,10 @@ class PromptCompiler:
                     "Address the selected recovery_decision using the supplied design and source_history. Restore evidenced "
                     "missing check contracts in structured fields; a prose promise to restore them is not that repair. "
                     "Archived proposals and prior checks do not establish current implementation acceptance.")
-        if stage == "design" or stage == "review" and context.get("review_kind") == "design":
+        if stage == "review" and purpose == "design" and workspace_candidate(context, purpose):
+            task += (" Review the sealed docs/aa2/design.md entry and its scoped companion documents. "
+                     "Check that incremental changes preserve unaffected architecture and contracts.")
+        elif stage == "design" or stage == "review" and purpose == "design":
             task += (" The design gate applies and independently reviews architecture Markdown before planning. "
                      "Use document for docs/aa2/design.md; optional files may change that entry or companion "
                      "docs/aa2/design-*.md and docs/aa2/design/**/*.md files. If files explicitly changes design.md, "
@@ -341,9 +409,9 @@ class PromptCompiler:
                      "source_history provides exact public files and diffs from recorded "
                      "baselines and recovery snapshots, plus filtered archived proposals when present. These proposals "
                      "are not applied source or approvals; prior checks do not verify a proposed repair. Reconcile their "
-                     "exact changes with the snapshots and submit through normal review and verification. "
+                     "exact changes with the snapshots. Repairs require normal review and verification. "
                      "The mounted Git repository is only a filtered current snapshot: "
-                     "read those history artifacts for test-change audits. A no-op implementation.changes does not prove "
+                     "read those history artifacts for test-change audits. An empty current delta does not prove "
                      "historical tests were unchanged. Missing comparison evidence still blocks an audit that requires it.")
         if context.get("source_history"):
             task += (" Read the versioned source_history coverage contract. Where supplied, each public_tree is a "
@@ -427,14 +495,15 @@ class PromptCompiler:
             task += REVIEW_RESPONSIBILITY
         if context.get("controller_review_basis"):
             from .review_authority import instructions as authority_instructions
-            task += authority_instructions(joined_plan=joined_plan, controlled_fields=controlled)
+            task += authority_instructions(joined_plan=joined_plan, controlled_fields=positions)
         if joined_plan:
             task += (
                 "\nUse plan_review_completion.pending_criterion_ids to choose which criteria to return. "
                 "Use retained_criteria in the overall verdict and preserve their evidence. Put the overall "
                 "assessment, obligations, amendments, revision dispositions and evidence_assessment under verdict. "
                 "Use verdict=null if a complete overall assessment is premature. When only the verdict remains, "
-                "return criteria=[]. A retained blocking finding prevents approval."
+                + ("return criteria={}." if positions else "return criteria=[].") +
+                " A retained blocking finding prevents approval."
             )
         assignment = context.get("controller_review_reading") or context.get("authority_completion") or {}
         section = assignment.get("section")

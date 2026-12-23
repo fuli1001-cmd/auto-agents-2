@@ -316,8 +316,25 @@ def evidence_instructions(purpose, context=None):
     if purpose not in {"design", "plan", "plan_patch", "implement", "implementation", "test_changes", "verify", "recovery_diagnosis", "decision"}:
         return ""
     from .plan_proposals import instructions
-    proposal_instructions = instructions(context or {}) if purpose == "plan_patch" else ""
-    controlled = "controller_answer_positions" in (context or {})
+    from .prompt_rules import needs_ui_guidance
+
+    context = context or {}
+    attachments = (
+        "For Playwright file evidence, verify actual PNG/JSON/download bytes in the controller output directory. "
+        "Respect controller_attachment_capture budgets. Preserve an adopted testInfo.outputPath and "
+        "testInfo.attach(path) method and count physical copies. Metadata alone cannot prove capture. "
+        "Never drop evidence or change adopted methods to fit limits. Never attach credentials/private data.")
+    if purpose not in {"plan", "plan_patch"}:
+        if (purpose in {"implementation", "test_changes", "verify"}
+                and not needs_ui_guidance(context, purpose) and not context.get("controller_recording_recovery")):
+            attachments = (
+                "For required attachments check actual bytes and the capture policy, including physical copies. "
+                "Retain required evidence and methods. Never attach credentials/private data.")
+        return ("\nUse controller_evidence_capabilities when supplied. Availability does not prove production. "
+                "Preserve actual command, file and evidence obligations. Missing required evidence prevents approval. "
+                "Keep lock changes under protected review. " + attachments)
+    proposal_instructions = instructions(context) if purpose == "plan_patch" else ""
+    controlled = "controller_answer_positions" in context
     mapping_rule = ("Select the check indexes which support each named acceptance position. " if controlled else
                     "Use zero-based indexes and complete command snapshots. ")
     contract_binding = (" using the frozen capability catalog, mapping every controller evidence " if controlled else
@@ -341,10 +358,4 @@ def evidence_instructions(purpose, context=None):
             f"Do not mislabel a requirement as model-derived. {review_binding}"
             "check mapping completeness, origins, capability sufficiency and substantive preservation. Capability availability "
             "does not prove installability or successful evidence collection. EnvironmentManager consumes frozen product locks; "
-            "the task author proposes lock edits through protected review.\n"
-            "Playwright required file evidence: write real required PNG/JSON/download bytes under the controller-selected "
-            "output directory. Use controller_attachment_capture for actual per-command budgets and physical-path counting. "
-            "If the accepted method requires testInfo.outputPath then testInfo.attach(path), preserve it: attach(path) can make a physical copy "
-            "and both paths count. Do not drop assertions/evidence or silently replace an adopted method to fit the budget; "
-            "request its owner's formal correction. Memory-only body metadata does not guarantee archived originals. "
-            "Verify actual captured content, not counts/complete status. Never attach credentials/private data.")
+            "the task author proposes lock edits through protected review.\n" + attachments)

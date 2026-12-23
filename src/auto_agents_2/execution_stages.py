@@ -50,13 +50,43 @@ def current_stage_contract(value):
     return value == stage_contract()
 
 
+def workspace_candidate(context, purpose):
+    if context.get("candidate_protocol") == "workspace-files-v1":
+        return True
+    for key in {"implementation": ("implementation",), "plan": ("plan",), "verify": ("plan",), "design": ("design",),
+                "plan_patch": ("patch", "controller_plan_proposal")}.get(purpose, ()):
+        record = context.get(key)
+        if isinstance(record, dict) and record.get("output_protocol") == "workspace-files-v1":
+            return True
+    return False
+
+
 def stage_instructions(stage, context, purpose):
     if purpose not in {'plan', 'plan_patch', 'implement', 'implementation', 'test_changes',
                        'recovery_diagnosis', 'decision', 'verify'}:
         return ''
     if stage not in {'plan', 'implement', 'review', 'recovery_diagnosis', 'decision', 'verify'}:
         return ''
-    text = STAGE_CONTRACT
+    evidence = context.get("decision_request", {}).get("evidence", {}) if stage == "decision" else context
+    supplied = current_stage_contract(evidence.get("controller_stage_contract"))
+    if supplied:
+        text = ("\nUse the supplied timing contract. For workspace-files-v1 the author edits an isolated "
+                "candidate before sealing. Application refers to admitting it to formal execution after "
+                "precheck and any required protected review. There is no second file patch.\n")
+    elif workspace_candidate(evidence, purpose):
+        text = """
+In workspace-files-v1, candidate_generation edits the isolated source directly within approved paths.
+The controller seals and prechecks those files. For protected changes, protected_review examines the
+actual sealed delta and historical evidence before formal execution. In older timing language,
+application here means allowing the sealed candidate into execution. There is no second file patch.
+Reject weakened assertions, collection changes that lose coverage, or unauthorized dependencies.
+Environment preparation, controller checks, independent acceptance, integration and delivery still
+follow in order. Missing necessary source material blocks the affected assessment. Human approval
+and original prerequisites still apply. Preserve all obligations and request a formal plan_patch
+for a proven conflict with the accepted schedule.
+"""
+    else:
+        text = STAGE_CONTRACT
     text += """
 When controller_stage_contract is supplied in the controller context (inside evidence for a
 decision), cite that record or its supplied hash for workflow timing only. It cannot prove

@@ -750,7 +750,11 @@ def protection_context(ref, context, seal, precheck, *, recording_binding=None):
     return request
 
 
-def author_instructions(stage, purpose=None, *, controlled_fields=False, product_contract=False, action_patch=False):
+def author_instructions(stage, purpose=None, *, controlled_fields=False, product_contract=False, action_patch=False,
+                        context=None):
+    from .prompt_rules import needs_ui_guidance
+
+    context = context or {}
     roles = {
         "clarify": "Write the complete requirement document at the exact controller path. Preserve stable requirement IDs, "
                    "unaffected acceptance criteria and submitted answers; report coverage and genuine product questions in metadata.",
@@ -769,9 +773,14 @@ def author_instructions(stage, purpose=None, *, controlled_fields=False, product
                 "references, preview, runtime and evidence contracts. Preserve task origins and cumulative budgets. "
                 "Do not assign upstream stage-owned documents to implementation tasks.",
         "implement": "Directly edit the scoped implementation and appropriate tests. Preserve historical assertions and "
-                     "accepted contracts. Return a recovery_request when a repair needs a different owner or permission.",
+                     "accepted contracts. Check the result against task.acceptance and the verification_contract. "
+                     "Report completed work and remaining gaps in summary. Return a recovery_request for a blocker "
+                     "that needs a different owner, permission or missing prerequisite. Give the reason and evidence.",
         "readme": "Edit scoped project documentation and placeholder configuration examples, with reproducible local "
-                  "environment setup, locked dependencies, startup and checks. Preserve upstream contracts and product code.",
+                  "environment setup, locked dependencies, startup and checks. Write for users and maintainers in "
+                  "the project's language. A fresh clone must work without aa2. The controller adds its prepared "
+                  "runtime instructions. Omit internal review transcripts, task IDs and retry history. "
+                  "Preserve upstream contracts and product code.",
     }
     if action_patch:
         roles["prototype"] += (
@@ -783,7 +792,7 @@ def author_instructions(stage, purpose=None, *, controlled_fields=False, product
         from .prototype_contract import SIMULATION_AUTHOR
         from .visual_design import VISUAL_FOCUS
         roles[stage] += SIMULATION_AUTHOR + VISUAL_FOCUS
-    elif stage in {"plan", "plan_patch"}:
+    elif stage == "plan" and needs_ui_guidance(context, stage):
         from .browser_checks import GUIDE
         roles[stage] += GUIDE
     if stage not in roles:
@@ -791,16 +800,19 @@ def author_instructions(stage, purpose=None, *, controlled_fields=False, product
     from .acceptance_clauses import REPAIR_INSTRUCTIONS, REPAIR_SEMANTICS, timing_instructions
     if stage == "clarify" and product_contract:
         from .intake_contract import AUTHOR
-        roles[stage] += "\n" + AUTHOR
-    elif purpose not in (DRAW, PAIR):
+        if not context.get("schedule_instructions", "").startswith(AUTHOR):
+            roles[stage] += "\n" + AUTHOR
+    elif purpose not in (SELECT, CHOOSE, DRAW, PAIR) and (
+            context.get("workspace_authoring", {}).get("repair_basis") or context.get("feedback")
+            or purpose in {"task_repair", "merge_repair", "delivery_repair", "final_task_repair"}):
         roles[stage] += "\n" + (REPAIR_SEMANTICS if controlled_fields else REPAIR_INSTRUCTIONS)
     if stage == "clarify":
         if not product_contract:
             roles[stage] += "\n" + timing_instructions(controlled_fields)
-        from .prompts import ROLES
+        from .prompts import COVERAGE_VERIFICATION, ROLES
         from .visual_design import visual_instructions
 
-        roles[stage] += "\n" + ROLES[stage] + visual_instructions(stage)
+        roles[stage] += "\n" + ROLES[stage] + COVERAGE_VERIFICATION + visual_instructions(stage)
     if (stage, purpose) == ("implement", "implementation"):
         from .prompts import LOGIN_CREDENTIAL_REMINDER
 
@@ -811,10 +823,20 @@ def author_instructions(stage, purpose=None, *, controlled_fields=False, product
             "including complete changed TaskSpecs and the closed evidence_update contract. Preserve existing "
             "task origins, cumulative budgets, substantive assertions and all unaffected obligations. "
             "The controller materializes the complete DAG for independent review and transactional activation.")
-    return ("You are a worker in aa2. Edit the supplied isolated candidate source directly, within the controller's "
+    if purpose in (SELECT, CHOOSE):
+        assignment = ("Inspect the supplied design materials and return the requested judgment. Do not edit files, "
+                      "including any path listed in allowed_paths. ")
+    else:
+        assignment = (
+            "Edit the supplied isolated candidate source directly, within the controller's "
             "allowed_paths and stage ownership. Before a large edit batch, a rename, or an edit with unclear scope, "
             "check the intended paths against allowed_paths (both ends of a rename); during long attempts, "
-            "recheck your changed paths at natural milestones. Return ONLY metadata matching the supplied schema; never transport "
+            "recheck your changed paths at natural milestones. "
+            "Check feedback against the original requirements and current evidence. Explain disagreements. "
+            "For technical obstacles other than denials, try another permitted approach in scope. Finish independent "
+            "work where safe. Report remaining blockers without substituting a different outcome or assuming consent. ")
+    return ("You are a worker in aa2. " + assignment +
+            "Return ONLY metadata matching the supplied schema; never transport "
             "file bodies through document/files/changes/content/old_text fields. The controller completely enumerates "
             "actual files, including ignored and untracked files. Your file list and success statements are not evidence. "
             "Git metadata, materials, other projects and controller state are read-only or hidden. Do not change "

@@ -313,7 +313,9 @@ VISUAL_FOCUS = (
     "at a glance. Remove redundant explanations. Keep primary information prominent, essential actions "
     "discoverable and details reachable. Compare actual visual hierarchy, density and repeated elements "
     "across realistic states against the assigned aspects of the chosen references. Preserve intentional "
-    "variation. Ground visual requirements in accepted intent and distinguish preferences from defects."
+    "variation. Ground visual requirements in accepted intent and distinguish preferences from defects. "
+    "For required animation, specify the intended motion and check continuity between frames when sequence "
+    "evidence is available. A single screenshot or running animation clock cannot establish motion quality."
 )
 
 

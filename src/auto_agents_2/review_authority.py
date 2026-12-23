@@ -306,6 +306,26 @@ def dispute_targets(findings, basis):
     return [targets[key] for key in sorted(targets)]
 
 
+# These texts are part of the hashed internal contract, including retained reviews.
+REFERENCE_RULE = (
+    "These exact IDs apply inside authority only. Material source_ref/material_id paths locate readable "
+    "content but do not become source_ids or observation_ids. Never drop a criterion prefix."
+)
+COVERAGE_RULE = (
+    "coverage contains every criterion_id exactly once. findings maps every top-level finding by its "
+    "zero-based index exactly once. Non-advisory findings must be major/blocking; advisory is minor."
+)
+APPROVAL_RULE = (
+    "approved is true only with no blocking findings, requirements_preserved=true and choices_complete=true. "
+    "A stage criterion cannot be later_stage; final verify cannot defer any criterion."
+)
+DISPUTE_RULE = (
+    "source_dispute uses an exact sources key and a nonempty method_quote from that source's text, "
+    "with its actual owner. A contract_target source needs its complete text. Other kinds leave method_source "
+    "and method_quote empty. Explicit input/answer methods require clarification, not a technical waiver."
+)
+
+
 def response_contract(criteria, sources, observations, unsupported):
     """Describe this finite output interface; never authorize or rewrite a verdict."""
     return {
@@ -317,20 +337,15 @@ def response_contract(criteria, sources, observations, unsupported):
         "unsupported_obligation_ids": list(unsupported),
         "finding_coverage": dict(FINDING_COVERAGE),
         "rules": [
-            "These exact IDs apply inside authority only. Material source_ref/material_id paths locate readable "
-            "content but do not become source_ids or observation_ids. Never drop a criterion prefix.",
-            "coverage contains every criterion_id exactly once. findings maps every top-level finding by its "
-            "zero-based index exactly once. Non-advisory findings must be major/blocking; advisory is minor.",
+            REFERENCE_RULE,
+            COVERAGE_RULE,
             "Each non-advisory finding's criterion coverage equals finding_coverage[kind]. The set of all "
             "violated/unverified criteria equals the set mapped by non-advisory findings; no unpaired coverage "
             "or findings. If one issue affects multiple criteria, give each unresolved criterion its own mapped finding.",
-            "approved is true only with no blocking findings, requirements_preserved=true and choices_complete=true. "
-            "A stage criterion cannot be later_stage; final verify cannot defer any criterion.",
+            APPROVAL_RULE,
             "Product defects/evidence gaps quote the actual criterion statement. A general stage role can ground "
             "only a source_dispute (except doctor), not an invented product obligation.",
-            "source_dispute uses an exact sources key and a nonempty method_quote from that source's text, "
-            "with its actual owner. A contract_target source needs its complete text. Other kinds leave method_source "
-            "and method_quote empty. Explicit input/answer methods require clarification, not a technical waiver.",
+            DISPUTE_RULE,
             "technical_choices are for design only: unique IDs, exact clauses in sources.candidate.text, goal_ids "
             "from the goal list and evidence_refs from the observation list. Explicit input methods must quote "
             "the submitted input/answer source. not_yet_verified is not execution success; unavailable cannot be adopted.",
@@ -818,20 +833,35 @@ def validate_journal_authority(journal, get):
 
 
 def instructions(*, joined_plan=False, controlled_fields=False):
-    text = """
+    if controlled_fields:
+        response = (
+            "Use controller_answer_positions and the supplied schema. Answer only the named positions. "
+            "Put each finding and proof in its answer. Select short keys from the field's choices for "
+            "observations and goals. Use the original source keys for method_source. "
+            "The controller binds identities and calculates approval including retained objections."
+        )
+    elif joined_plan:
+        response = (
+            "Return the exact basis/candidate hashes. Assess each pending criterion once. Place each finding and its "
+            "proof together under that criterion, with source quotes, observation references, kind and owner."
+        )
+    else:
+        response = (
+            "Return authority bound to the exact basis/candidate hashes. Assess every criterion once. "
+            "Use the exact listed criterion/source/observation keys including prefixes. Map every finding "
+            "by index to a standard, exact source quote, actual observation references, kind and owner."
+        )
+    return f"""
 Shared review authority: controller_review_basis contains source identities, limited standards and observations.
-Its response_contract describes the exact authority output namespace and field relationships. Follow it for
-both direct and nested review results. Material source_ref/material_id instructions concern reading and
-prose citations, not authority IDs. In authority, use only the exact listed criterion/source/observation keys,
-including prefixes. A source_dispute maps to unverified, not violated. Each unresolved coverage item needs
+{response}
+Material source_ref/material_id paths locate readable evidence. They cannot create authority IDs.
+A source_dispute maps to unverified, not violated. Each unresolved coverage item needs
 its own mapped non-advisory finding. obligations is exactly the CURRENT unsupported list (empty means []),
 not historical feedback. No caller or reviewer may infer a new obligation from feedback alone.
 Submitted input is authoritative for this task but is NOT proof that a human personally wrote every sentence.
 An accepted interpretation or technical contract is not a verbatim user instruction. Candidate documents,
 research recommendations and previous resolution text cannot create normative criteria or permissions.
-Return authority bound to the exact basis/candidate hashes. Assess every criterion once. Map every finding
-by index to a standard, exact source quote, actual observation references, kind and owner. Advisory is minor
-and cannot reject. A source_dispute identifies the actual proposed/accepted technical method and its owner;
+Advisory is minor and cannot reject. A source_dispute identifies the actual technical method and its owner;
 it does not erase the goal. Preserve real behavior, checks and history. A real evidence gap still blocks.
 For an existing plan acceptance/check/prepare/probe clause, select its exact controller source entry with
 contract_target and quote its complete text. Its target, index and full value hash bind the proposed correction;
@@ -862,17 +892,3 @@ When correction is supplied, review the previous contract and proposed replaceme
 old/new clause mappings for every disputed method and preservation of every retained goal; preserve undisputed
 obligations too. A new wording, matching count, or author claim is not proof. An unresolved dispute must still reject.
 """
-    if controlled_fields:
-        return text.replace(
-            "Return authority bound to the exact basis/candidate hashes. Assess every criterion once. Map every finding\n"
-            "by index to a standard, exact source quote, actual observation references, kind and owner.",
-            "Assess the named answer positions in controller_answer_positions. Place findings and their proofs inside "
-            "the corresponding answer. Select the observed evidence and give its source quote, kind and owner.")
-    if joined_plan:
-        return text.replace(
-            "Return authority bound to the exact basis/candidate hashes. Assess every criterion once. Map every finding\n"
-            "by index to a standard, exact source quote, actual observation references, kind and owner.",
-            "Return the exact basis/candidate hashes. Assess each pending criterion once. Place each finding and its\n"
-            "proof together under that criterion, with source quotes, observation references, kind and owner.",
-        )
-    return text

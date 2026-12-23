@@ -41,6 +41,11 @@ PROTOTYPE_INSPECTION = (
 )
 
 RULES = {
+    "data_behavior": (
+        "For required persistence check state after reload. For import/export compare all required fields "
+        "using actual files. Check that cancellation and invalid input preserve existing data when required. "
+        "Inspect assertions and observations independently. Keep the accepted scope and do not add unrequested features.\n"
+    ),
     "visible_behavior": (
         "User-visible behavior must be observed, not inferred from DOM text presence or a green test count. "
         "For required success/error feedback assert both visibility and the expected message after the actual action; "
@@ -52,8 +57,8 @@ RULES = {
         "business assertions with screenshots. Review source state transitions, actual assertions and supplied "
         "browser/state evidence independently; passing checks alone do not prove the user's behavior.\n"
     ),
-    "approval": 'The controller requests prototype approval AFTER applying files, running browser checks\nand an independent review, and starting a usable preview. Do not ask the user to approve\nprototypes in questions, do not wait for approval before proposing prototype files, and\ndo not implement production UI before that gate. When context.prototype_approval.status\nis approved, the controller has verified the recorded human decision against the current\nprototype content and action contract, separately from browser checks and independent review.\nUse its human question_id and artifact_hash as approval evidence. A generation-time\n"pending approval" label in DESIGN.md does not override that receipt. Do not edit the\napproved design merely to change that label. A task dispatch or a provider review alone\nis never human approval. For controller_approval_recheck feedback, reassess the complete\nprevious_request with this receipt; retain every other unresolved concern and request\nreplanning again if warranted. For genuine missing information use\n',
-    "questions": "structured questions with prompt, options (empty for free text), and purpose=clarification.\nUse options for finite decisions; do not embed options or internal requirement IDs in prose.\n",
+    "approval": 'The controller requests prototype approval AFTER applying files, running browser checks\nand an independent review, and starting a usable preview. Do not ask the user to approve\nprototypes in questions, do not wait for approval before proposing prototype files, and\ndo not implement production UI before that gate. When context.prototype_approval.status\nis approved, the controller has verified the recorded human decision against the current\nprototype content and action contract, separately from browser checks and independent review.\nUse its human question_id and artifact_hash as approval evidence. A generation-time\n"pending approval" label in DESIGN.md does not override that receipt. Do not edit the\napproved design merely to change that label. A task dispatch or a provider review alone\nis never human approval. For controller_approval_recheck feedback, reassess the complete\nprevious_request with this receipt; retain every other unresolved concern and request\nreplanning again if warranted.\n',
+    "questions": "For missing information use structured questions with prompt, options (empty for free text), and purpose=clarification.\nUse options for finite decisions; do not embed options or internal requirement IDs in prose.\n",
     "research": "Research rows with document_id refer to the complete matching body in research_document_bodies\nin this same request. Each claim retains its own source and version; review every claim separately.\n",
     "planning": "For planning, task_origins and task_budgets are current controller records. When both are\nempty, initial tasks may register their own IDs as origins; an old feedback error is not proof\nof a missing historical registry. With existing origins, replacements must inherit them.\nFor plan review, task_origin_validation records the controller's completed registration check;\nuse its current mapping and budget evidence to assess old origin findings. This validates only\nlineage, not plan quality. Independently review every other obligation and unresolved finding.\n",
     "commands": "Use relative paths, structured argv (no shell wrappers), and stable requirement/task IDs.\nEvery command includes inputs: workspace-root-relative execution input references; use []\nwhen no additional inputs are known. This declaration cannot grant permissions or prove completeness.\nEvery command also includes outputs: workspace-root-relative generated directories, or []\nfor non-build checks. Supported writable build roots are the command cwd's dist and .next;\nsource files, tracked files and locks remain read-only. Declare consumed generated paths\nin inputs. runtime_prepare supplies build prerequisites in each consuming task workspace,\nbefore final acceptance and in the primary checkout. Generated outputs are not transferred\nby Git task integration. The controller's verification_contract gives the effective ordered\ncommands; use it to assess preparation order, including older plans with stale prose.\nBuilds run with fresh output directories, publish only after success and retain output\nfingerprints. A previous successful build is insufficient if its outputs disappeared or changed. When supplied, verification_observation is the controller's current deterministic gate-entry check, bound to the full commands, checks, source and environment; generated_outputs records the fingerprints verified in the real consuming workspace. It does not mount those outputs in the source view or prove business correctness. Review source, assertions and actual reports independently; required browser or artifact-content evidence still must be supplied. If that observation is absent, do not invent it. Ask for a relevant controller check when actual execution evidence is missing or stale, not solely because an excluded directory is absent in the source view. The controller checks real evidence again before acceptance; a review cannot waive drift.\nNever fake an output, skip a missing-build test, or make a read-only preview implicitly build.\n",
@@ -66,15 +71,32 @@ RULES = {
 }
 
 
+def needs_ui_guidance(context, purpose):
+    """Omit optional UI advice only for an explicit non-frontend specification."""
+    spec = context.get("specification")
+    if purpose in {"clarify", "coverage_review", "prototype", "preview_contract"}:
+        return True
+    if not isinstance(spec, dict) or spec.get("frontend") is not False:
+        return True
+    plan = context.get("plan")
+    return bool(spec.get("prototype_paths") or spec.get("visual_brief")
+                or isinstance(plan, dict) and plan.get("preview")
+                or any(context.get(key) for key in (
+                    "ui_design", "ui_comparison", "prototype", "prototype_approval", "preview_contracts",
+                    "preview_evidence", "browser_evidence", "approved_prototype_visuals", "implemented_visuals")))
+
+
 def instructions(stage, context, purpose):
     selected = []
     if purpose not in {"material_probe", "provider_probe"}:
-        selected.append("questions")
+        ui = needs_ui_guidance(context, purpose)
+        if not is_review(stage) and purpose not in {"decision", "patch_repair"}:
+            selected.append("questions")
         if purpose in {"clarify", "coverage_review"}:
             selected += ["requirements", "frameworks"]
         if purpose in {"provider_research", "research", "prototype", "design", "plan", "plan_patch"}:
             selected.append("research")
-        if purpose in {
+        if ui and purpose in {
             "prototype",
             "design",
             "plan",
@@ -90,7 +112,7 @@ def instructions(stage, context, purpose):
             selected.append("planning")
         if purpose in {"prototype", "plan", "plan_patch", "implement", "implementation", "test_changes",
                        "preview_contract", "verify", "recovery_diagnosis"}:
-            selected.append("visible_behavior")
+            selected.append("visible_behavior" if ui else "data_behavior")
         if purpose in {
             "clarify",
             "coverage_review",
@@ -106,7 +128,7 @@ def instructions(stage, context, purpose):
             selected += ["commands", "checks"]
         if purpose in {"implement", "implementation", "test_changes", "recovery_diagnosis"}:
             selected.append("dependencies")
-        if purpose in {"prototype", "design", "implement", "implementation", "test_changes", "patch_repair", "readme"}:
+        if purpose == "patch_repair" or stage in {"prototype", "design", "implement", "readme"}:
             selected.append("patches")
         if purpose == "prototype":
             selected.append("catalogue")
@@ -132,6 +154,8 @@ def instructions(stage, context, purpose):
 REVIEW_RESPONSIBILITY = (
     "\nReview responsibility: inspect and evaluate the supplied candidate, requirements and actual evidence; "
     "report conclusions, actionable findings, locations, evidence gaps and the responsible stage. "
+    "Reassess earlier claims against the current evidence. Explain a disagreement or correction with "
+    "specific evidence. Preserve every unresolved objection. "
     "Do not modify the reviewed source, design, plan, tests, reports, screenshots, approvals or controller state. "
     "Do not execute proposed checks, install dependencies, generate substitute evidence or perform repairs. "
     "Repair advice remains a proposal for the owning author stage, followed by the existing controller gates. "
