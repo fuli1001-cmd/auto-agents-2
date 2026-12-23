@@ -40,7 +40,8 @@ def _open(home, name):
     return db
 
 
-def _native_failure(work, start, end, material, profile, *, message=CODEX_ROUTING_TIMEOUT, before_input=None):
+def _native_failure(work, start, end, material, profile, *, message=CODEX_ROUTING_TIMEOUT, before_input=None,
+                    session=None):
     """Match exactly one exec, one failed turn and just its input, never other conversations."""
     home = _configured_codex_home(_linux_login()[1])
     with closing(_open(home, "state_5.sqlite")) as state:
@@ -50,7 +51,13 @@ def _native_failure(work, start, end, material, profile, *, message=CODEX_ROUTIN
             (str(work), int(start * 1000), int(end * 1000))).fetchall()
         _require(len(matches) == 1)
         thread, created, updated, model, effort, tokens, prompt = matches[0]
-        _require(created <= updated <= int(end * 1000) and tokens == 0
+        # Legacy observations need the zero-token corroboration. A new complete,
+        # independently matched event stream already binds the exact failed session.
+        if session is not None:
+            _require(digest(thread) == session and (tokens is None or type(tokens) is int and tokens >= 0))
+        else:
+            _require(tokens == 0)
+        _require(created <= updated <= int(end * 1000)
                  and (model, effort) == (profile.get("display_model"), profile.get("display_effort"))
                  and model and effort and digest(prompt) == material["prompt_hash"])
         with closing(_open(home, "thread_history_1.sqlite")) as history:
@@ -127,7 +134,10 @@ def corroborate_screens(fact, work, material, profile, start, end, outputs):
     # Explicit launch arguments take precedence. Display fields cover native profile defaults.
     effective = {"display_" + key: profile.get(key) or profile.get("display_" + key)
                  for key in ("model", "effort")}
-    proof = _native_failure(work, start, end, material, effective, message=terminal, before_input=before_input)
+    activity_record = fact.get("activity", {})
+    session = (activity_record["session"] if activity_record.get("status") == "failed_without_writes" else None)
+    proof = _native_failure(work, start, end, material, effective, message=terminal, before_input=before_input,
+                            session=session)
     return {"message": terminal, "native_proof": proof, "unclassified_startup": unknown}
 
 

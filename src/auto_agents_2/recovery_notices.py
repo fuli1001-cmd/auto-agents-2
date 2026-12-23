@@ -154,6 +154,10 @@ def _native_outage(artifacts, rid, refs):
         return None
     try:
         fact = artifacts.json(refs[0])
+        from .provider_outage import BLOCKED, blocking_reason
+        if (fact.get("run_id") == rid and fact.get("authority") == "provider_failure_observation"
+                and fact.get("activity") and (reason := blocking_reason(fact))):
+            return BLOCKED[reason] + "。未重新派发，请核对原调用。"
         terminal = routing_terminal(fact) if fact.get("run_id") == rid else None
         if terminal == CODEX_ROUTING_FAILED:
             return "Codex 工作区路由发现失败。原调用记录已保留，尚未授权重试。"

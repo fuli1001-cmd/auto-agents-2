@@ -12,6 +12,8 @@ from rich.text import Text
 
 from .errors import PROTOTYPE_BROWSER_INTERRUPTED
 from .interaction import question_for_display, user_text
+from .provider_outage import BLOCKED as PROVIDER_BLOCKS
+from .provider_outage import LABELS as OUTAGES
 
 STAGE_LABELS = {"clarify": "需求澄清", "coverage_review": "需求覆盖审查", "provider_research": "外部服务研究",
                 "prototype": "生成界面原型", "design": "架构设计", "plan": "任务规划", "implement": "开发实现",
@@ -62,6 +64,8 @@ def agent_label(data):
 
 
 FAILURE_REASONS = {
+    **{"provider." + code: label for code, label in OUTAGES.items()},
+    **{"provider." + code: label for code, label in PROVIDER_BLOCKS.items()},
     "workspace routing discovery failed": "Codex 工作区路由发现失败，未取得模型回复",
     "workspace routing discovery timed out": "Codex 工作区路由发现超时，未取得模型回复",
     "provider response incomplete (max_output_tokens)": "模型回复过长，未能完整返回",
@@ -260,6 +264,17 @@ class ProgressDisplay:
             elif outcome == "unpassed":
                 reason = FAILURE_REASONS.get(data.get("diagnostic"))
             self.finish(key, when, outcome, reason)
+        elif kind == "provider.retry_scheduled":
+            reason = OUTAGES.get(data["last_failure"], "模型服务暂时不可用")
+            if data.get("unclassified_startup"):
+                self.message("本机记录中有一条输入前的未分类启动诊断，已独立核实没有模型答复或工具调用。")
+            self.message(f"{STAGE_LABELS.get(data['stage'], '模型调用')}遇到{reason}，已连续出现 {data['same_failures']} 次。"
+                         + (f"{data['delay']} 秒后自动重试 {data['number']+1}/{data['automatic_retries_limit']}。"
+                            if data["status"] == "retry_wait" else "自动重试已用完，等待确认。"))
+        elif kind == "provider.retry_started" and data["manual_retries_used"]:
+            self.message(f"已按确认再次请求模型，本次为第 {data['manual_retries_used']} 次人工追加。")
+        elif kind == "provider.retry_succeeded":
+            self.message("模型服务调用已恢复，继续核验原请求。")
         elif kind == "agent.retrying":
             reason = FAILURE_REASONS.get(data.get("diagnostic"), "刚才未能取得可用结果")
             self.message(f"{reason}，{data['delay']} 秒后自动重试。")
