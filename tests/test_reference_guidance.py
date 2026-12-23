@@ -29,6 +29,123 @@ def test_screen_order_respects_layout_content_density_and_distinct_looks():
     assert "source-1" in [v["url"] for v in reference_previews.arrange(entries, ["source-1"]).values()]
 
 
+def test_screen_gaps_distinguish_failed_missing_omitted_and_conflicting_screens(tmp_path):
+    table = {str(i): {"url": url, "preview": {"image_artifact": {"hash": str(i)}}}
+             for i, url in enumerate(URLS)}
+    views = {k: {"source": k, "image": row["preview"]} for k, row in table.items()}
+    del table["4"]["preview"], views["4"]
+    review = reference_previews.MatchedScreenReview(screens=[
+        matched_screen("0", layout="conflict", limits="<script>wrong layout</script>"),
+        matched_screen("1", hierarchy="conflict", density="conflict"),
+        matched_screen("2", layout="unknown", density="conflict"),
+        matched_screen("unknown-view", density="conflict"),
+    ], replacement_urls=[])
+    materials = {"gaps": [{"source": "https://example.org/", "status": "HTTPStatusError"}]}
+    gallery, result = reference_previews.gallery([(review, views, table)], materials, [URLS[1]])
+    assert len(gallery) == 1 and gallery["r1"]["required_only"]
+    gaps = result["gaps"]
+    assert [g["status"] for g in gaps] == ["HTTPStatusError", "ScreenConflict", "ScreenConflict",
+                                           "ScreenConflict", "ScreenNotSelected", "NoInterfacePreview"]
+    prompt, _, options, _ = design_dialogue._menu(gallery, {}, [URLS[1]], legacy=False, gaps=gaps)
+    assert not options and "已取得截图" in prompt and "布局、内容主次、信息密度" in prompt
+    assert "2 项材料或预览未取得" in prompt and "<script>" not in prompt
+    gallery["r1"]["preview"]["source_url"] = URLS[1]
+    html = design_dialogue.references(None, tmp_path, gallery, {}, gaps)
+    assert "已取得截图，布局与需求冲突" in html and "内容主次、信息密度与需求冲突" in html
+    assert "页面不可用" in html and "核对后未推荐" in html
+    assert "<script>" not in html and "&lt;script&gt;" in html
+
+
+def test_density_fallback_never_displaces_a_better_view_or_becomes_a_main():
+    table = {"a": {"url": URLS[0]}, "b": {"url": URLS[1]}}
+    views = {k: {"source": k[0], "image": {"image_artifact": {"hash": k}}} for k in ("a1", "a2", "b1")}
+    review = reference_previews.MatchedScreenReview(screens=[
+        matched_screen("a1", density="conflict"), matched_screen("b1", density="conflict"),
+        matched_screen("a2", layout="partial")], replacement_urls=[])
+    result = reference_previews.arrange(reference_previews.select(review, views, table), [])
+    assert result["r1"]["preview"] == views["a2"]["image"]
+    assert result["r2"]["screen"]["role"] == "detail" and result["r2"]["screen"]["density"] == "conflict"
+
+
+async def test_delegation_does_not_promote_a_density_conflict(tmp_path, monkeypatch):
+    def review(context):
+        return reference_previews.MatchedScreenReview(
+            screens=[matched_screen("r1-page", density="conflict")], replacement_urls=[])
+
+    def propose(schema, context):
+        if schema is GuidedNomination:
+            return recommend(URLS[:1])
+        assert not context["references"] and not context["reference_choice"]["use"]
+        return adapt([])
+
+    engine, rid, work, spec, calls, pages = fixture(tmp_path, monkeypatch, "reference", ["auto"], propose, review=review)
+    study = await prepare_study(engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(),
+                                {"design_candidates": PREVIEWS}, engine.config.load())
+    first = engine.store.question(study["design_input"]["receipts"][0]["question"])
+    assert "直接按项目需求设计" in first["prompt"] and "局部参考" in pages[0]
+    assert calls == [SELECT, "screens", CHOOSE] and study["primary"] == "project"
+
+
+@pytest.mark.parametrize("stop", ["pause", "pending", "answered"])
+async def test_two_frozen_reviews_upgrade_only_before_a_reference_choice(tmp_path, monkeypatch, stop):
+    def review(context):
+        first = context["allow_replacements"]
+        screens = [matched_screen(k, density="conflict", hierarchy="partial", limits="封面下有多行文字")
+                   for k in context["reference_views"]]
+        if stop == "answered" and first:
+            screens[0]["density"] = "match"
+        return reference_previews.MatchedScreenReview(screens=screens, replacement_urls=URLS[1:3] if first else [])
+
+    def propose(schema, context):
+        if schema is GuidedNomination:
+            return recommend(URLS[:1])
+        assert schema is reference_plan.GuidedPlan
+        if stop != "answered":
+            assert "信息密度按项目需求调整" in context["reference_choice"]["use"]["r2"]
+            assert context["references"]["r2"]["screen"]["role"] == "detail"
+        return guided(list(context["references"]))
+
+    answers = {"pause": ["pause", "r2", "accept"], "pending": ["r2", "accept"],
+               "answered": ["r1", "accept"]}[stop]
+    engine, rid, work, spec, calls, pages = fixture(tmp_path, monkeypatch, "reference", answers, propose, review=review)
+    args = engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(), {"design_candidates": PREVIEWS}
+    original = design_dialogue.Dialogue.choose_reference
+    gallery = reference_previews.gallery
+
+    async def old_menu(self, *args, **kwargs):
+        saved = engine.store.get(rid, self.key)
+        engine.store.checkpoint(rid, self.key, {**saved, "gallery_version": 2})
+        await original(self, *args, **{**kwargs, "explain": False})
+        raise asyncio.CancelledError
+
+    async def interrupt(q):
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reference_previews, "gallery", lambda *args: gallery(*args, previous=True))
+        patch.setattr(design_dialogue.Dialogue, "choose_reference", old_menu)
+        if stop == "pending":
+            patch.setattr(engine, "question_handler", interrupt)
+        with pytest.raises(asyncio.CancelledError):
+            await prepare_study(*args, engine.config.load())
+    if stop == "pending":
+        [old] = engine.store.pending(rid)
+    elif stop == "pause":
+        assert "<img " not in pages[0]
+    result = await prepare_study(*args, engine.config.load())
+    assert not answers and not engine.store.pending(rid) and calls == [SELECT, "screens", "screens", CHOOSE]
+    first = engine.store.question(result["design_input"]["receipts"][0]["question"])
+    if stop == "answered":
+        assert result["primary"] == URLS[0] and len(pages) == 2
+        assert [g["status"] for g in result["materials"]["gaps"]] == ["NoInterfacePreview"] * 2
+    else:
+        assert result["primary"] == URLS[1] and not result["materials"]["gaps"]
+        assert "本批只有局部参考" in first["prompt"] and "信息密度需调整" in first["interaction"]["options"][0]["label"]
+        assert pages[-2].count("<img ") == 3 and "封面下有多行文字" in pages[-2]
+        if stop == "pending":
+            assert engine.store.question(old["id"])["superseded"]
+
+
 def test_only_open_preferences_with_safe_distinct_illustrations():
     targets = reference_plan.open_preferences([], {"navigation", "layout", "media_ratio"}, guided=True)
     assert {"navigation", "layout", "media_ratio"}.isdisjoint(targets)

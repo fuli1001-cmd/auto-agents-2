@@ -177,7 +177,7 @@ class PrototypeGallery(ExitStack):
         if study.get("catalog_description_gap"):
             lines.append("<p>未取得目录简介 · " + escape(study["catalog_description_gap"]) + "</p>")
         if materials["gaps"]:
-            lines.append("<p>未取得的材料 · " + escape("、".join(map(gap_message, materials["gaps"]))) + "</p>")
+            lines.append("<p>采集和核对记录 · " + escape("、".join(map(gap_message, materials["gaps"]))) + "</p>")
         if "interaction_scope" in study:
             lines.append(self.interaction_details(study, pending))
         return "".join(lines)

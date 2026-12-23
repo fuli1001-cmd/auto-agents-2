@@ -282,28 +282,29 @@ async def inspect_screens(engine, rid, work, base, key, nomination, acquisition,
     if saved.get("binding") != binding:
         raise StateConflict("The reference screen inspection belongs to a different shortlist")
     if not request["reference_views"] and not request["allow_replacements"]:
-        return [], []
+        return reference_previews.ScreenReview(screens=[], replacement_urls=[]), {}, table
     if "review" not in saved:
         saved["review"], _ = await _judgment(engine, rid, base, slot, SELECT, "screens.md", request,
                                               lambda proposal: proposal.model_dump())
         engine.store.checkpoint(rid, slot, saved)
     review = reference_previews.review_schema(request).model_validate(saved["review"])
-    return reference_previews.select(review, request["reference_views"], table), review.replacement_urls
+    return review, request["reference_views"], table
 
 
-async def reference_screens(engine, rid, work, base, key, acquisition, table, materials, nomination, required,
-                            catalog, excluded, *, allow_replacements, constraints):
+async def screen_batches(engine, rid, work, base, key, acquisition, table, materials, nomination, required,
+                         catalog, excluded, *, allow_replacements, constraints):
     if not table and not (nomination.catalog_urls or nomination.public_examples):
-        return table, materials, []
-    candidates = list(table.values())
+        return [], materials, []
     tried = {*excluded, *nomination.catalog_urls, *nomination.public_examples,
              *(row["url"] for row in table.values()), *(g["source"] for g in materials["gaps"])}
-    entries, proposed = await inspect_screens(engine, rid, work, base, key, nomination, acquisition,
-                                              table, catalog, tried if allow_replacements else set(), constraints)
+    first = await inspect_screens(engine, rid, work, base, key, nomination, acquisition,
+                                  table, catalog, tried if allow_replacements else set(), constraints)
+    batches = [first]
     extra_urls = []
-    initial = reference_previews.arrange(entries, required)
+    # Only main screens count towards refilling. Keep the original inputs to a frozen second review.
+    initial = reference_previews.arrange(reference_previews.select(*first, previous=True), required, previous=True)
     if allow_replacements and sum(row["screen"]["role"] == "main" for row in initial.values()) < 3:
-        extra = reference_previews.replacements(nomination, proposed, catalog, tried)
+        extra = reference_previews.replacements(nomination, first[0].replacement_urls, catalog, tried)
         extra_urls = extra.catalog_urls + extra.public_examples
         if extra_urls:
             slot = key + "/more"
@@ -315,20 +316,11 @@ async def reference_screens(engine, rid, work, base, key, acquisition, table, ma
             if additional:
                 earlier = [row["screen"]["family"] for row in initial.values()
                            if row.get("screen", {}).get("family")]
-                more, _ = await inspect_screens(engine, rid, work, base, slot, nomination, acquisition,
-                                                 additional, [], set(), constraints, earlier)
-                entries.extend(more)
+                batches.append(await inspect_screens(engine, rid, work, base, slot, nomination, acquisition,
+                                                     additional, [], set(), constraints, earlier))
             materials = {**materials, "sources": materials["sources"] + batch["sources"],
                          "gaps": materials["gaps"] + batch["gaps"]}
-            candidates.extend(additional.values())
-    selected = {entry["url"] for entry in entries}
-    gaps = list(materials["gaps"])
-    for item in candidates:
-        if item["url"] not in selected:
-            gaps.append({"source": item["url"], "status": "NoInterfacePreview"})
-            if item["url"] in required:
-                entries.append({**item, "required_only": True})
-    return reference_previews.arrange(entries, required), {**materials, "gaps": gaps}, extra_urls
+    return batches, materials, extra_urls
 
 
 def _documents(table):
@@ -621,28 +613,34 @@ async def _prepare_study(engine, rid, work, base, specification, request, cfg, *
         extra_urls = []
         if not legacy:
             if "gallery_version" not in saved:
-                saved["gallery_version"] = 2
+                saved["gallery_version"] = 3
                 store.checkpoint(rid, key, saved)
+            elif saved["gallery_version"] not in (1, 2, 3):
+                raise StateConflict("无法识别已保存的参考选型版本，已保留原记录。")
             constraints = {"brief": specification.get("visual_brief"),
                            "fixed": [f.model_dump() for f in nomination.fixed_parameters],
                            "feedback": (common.get("prototype_version") or {}).get("feedback")}
             with observe_activity(store, rid, "核对关键页面截图并补充设计参考"):
-                table, materials, extra_urls = await reference_screens(
+                batches, collected, extra_urls = await screen_batches(
                     engine, rid, work, base, key, acquisition, table, materials, nomination, required,
                     saved["catalog"], refresh.get("exclude", []), constraints=constraints,
                     allow_replacements=not no_catalog and not materials.get("original_requested"))
-            # Upgrade an unanswered gallery without fetching or renumbering its frozen images.
-            if saved["gallery_version"] == 1 and not dialogue.answered_shortlist(
-                    table, materials, nomination, required, legacy=False):
-                saved["gallery_version"] = 2
-                store.checkpoint(rid, key, saved)
-            guided = saved["gallery_version"] == 2
+            if saved["gallery_version"] in (1, 2):
+                table, materials = reference_previews.gallery(batches, collected, required, previous=True)
+                if not dialogue.answered_shortlist(table, materials, nomination, required, legacy=False,
+                                                   guided=saved["gallery_version"] == 2):
+                    saved["gallery_version"] = 3
+                    store.checkpoint(rid, key, saved)
+            if saved["gallery_version"] == 3:
+                table, materials = reference_previews.gallery(batches, collected, required)
+            guided = saved["gallery_version"] in (2, 3)
 
         gallery, available = table, materials
 
         async def pick_reference():
             selection = await dialogue.choose_reference(acquisition, work, gallery, available, nomination, required,
-                                                        legacy=legacy, guided=guided)
+                                                        legacy=legacy, guided=guided,
+                                                        explain=saved.get("gallery_version") == 3)
             if selection is None:
                 excluded = [*refresh.get("exclude", []), *nomination.catalog_urls, *nomination.public_examples, *extra_urls]
                 saved["refresh"] = {"exclude": sorted(set(excluded) - set(required)), "receipts": dialogue.receipts}

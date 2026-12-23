@@ -37,7 +37,9 @@ MATCH = (
     "separately against design_constraints and visual_scope. Rate match, partial (small adaptation), "
     "conflict (contradicts an explicit constraint or would require a different composition), or unknown "
     "(insufficient evidence). A shared industry or task alone is insufficient. Describe the actual "
-    "differences in fit and limits. Omit mismatches unless a specific detail transfers independently. "
+    "differences in fit and limits. When only density conflicts, keep a transferable layout as a detail, "
+    "describe what to borrow and what to change, and retain the conflict rating. "
+    "Omit other mismatches unless a specific detail transfers independently. "
     "Choose distinct visual approaches within the constraints. Give each a short descriptive family "
     "based on organization, palette and density, independent of brand. Use the same family for near "
     "duplicates, including earlier_families. Prefer fewer good matches. In replacements seek missing "
@@ -141,31 +143,42 @@ async def collect(acquisition, work, table):
     return views
 
 
-def select(review, views, table):
+def select(review, views, table, *, previous=False, rejected=None):
     """Retain only known pixels. The provider cannot reassign an image to a URL."""
-    selected = {}
+    selected, details = {}, {}
     for screen in review.screens:
         view = views.get(screen.view)
         if not view or view["source"] in selected:
             continue
         source = view["source"]
         note = screen.model_dump(exclude={"view"})
+        entry = {**table[source], "preview": view["image"], "screen": note}
         if isinstance(screen, MatchedScreen) and screen.role == "main":
             ratings = {screen.layout, screen.hierarchy, screen.density}
             if "conflict" in ratings:
+                conflicts = [k for k in ("layout", "hierarchy", "density") if note[k] == "conflict"]
+                if not previous and conflicts == ["density"] and "unknown" not in ratings:
+                    # A later, fully eligible view of this source still takes precedence.
+                    note["role"] = "detail"
+                    details.setdefault(source, entry)
+                elif rejected is not None:
+                    rejected.setdefault(entry["url"], {"source": entry["url"], "status": "ScreenConflict",
+                                                        "dimensions": conflicts, "limits": screen.limits})
                 continue
             if "unknown" in ratings:
                 note["role"] = "detail"
-        selected[source] = {**table[source], "preview": view["image"], "screen": note}
+        selected[source] = entry
+    for source, entry in details.items():
+        selected.setdefault(source, entry)
     return list(selected.values())
 
 
-def arrange(entries, required):
+def arrange(entries, required, *, previous=False):
     """Put comparable screens first. Keep mandatory sources even without an eligible view."""
     def priority(row):
         screen = row.get("screen", {})
         changes = sum(screen.get(field) == "partial" for field in ("layout", "hierarchy", "density"))
-        return screen.get("role") != "main", changes
+        return screen.get("role") != "main", not previous and screen.get("density") == "conflict", changes
 
     ordered = sorted(entries, key=priority)
     result, seen, families = {}, set(), set()
@@ -186,6 +199,27 @@ def arrange(entries, required):
             families.add(family)
         result[f"r{len(result) + 1}"] = row
     return result
+
+
+def gallery(batches, materials, required, *, previous=False):
+    """Project both batches from the same frozen reviews, including the pre-upgrade menu if needed."""
+    entries, rejected, candidates = [], {}, []
+    for review, views, table in batches:
+        entries.extend(select(review, views, table, previous=previous, rejected=rejected))
+        candidates.extend(table.values())
+    selected = {entry["url"] for entry in entries}
+    gaps = list(materials["gaps"])
+    for item in candidates:
+        url = item["url"]
+        if url in selected:
+            continue
+        if previous or not item.get("preview"):
+            gaps.append({"source": url, "status": "NoInterfacePreview"})
+        else:
+            gaps.append(rejected.get(url, {"source": url, "status": "ScreenNotSelected"}))
+        if url in required:
+            entries.append({**item, "required_only": True})
+    return arrange(entries, required, previous=previous), {**materials, "gaps": gaps}
 
 
 def replacements(nomination, urls, catalog, tried):

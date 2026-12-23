@@ -8,7 +8,7 @@ import httpx
 
 from . import reference_options
 from .design import PreviewServer
-from .design_availability import gap_message, label
+from .design_availability import SCREEN_DIMENSIONS, gap_message, label
 from .errors import AA2Error, PolicyViolation
 from .faults import HumanIntervention, StateConflict
 from .interaction import choice_spec, question_binding
@@ -24,7 +24,23 @@ def _spec(options):
     return spec
 
 
-def _menu(table, notes, required, *, legacy, guided=False):
+def _screen_summary(gaps):
+    conflicts = [gap for gap in gaps if gap["status"] == "ScreenConflict"]
+    omitted = sum(gap["status"] == "ScreenNotSelected" for gap in gaps)
+    missing = len(gaps) - len(conflicts) - omitted
+    reasons = []
+    if conflicts:
+        fields = "、".join(name for key, name in SCREEN_DIMENSIONS.items()
+                          if any(key in gap["dimensions"] for gap in conflicts))
+        reasons.append(f"{len(conflicts)} 个来源的截图与需求冲突（{fields}）")
+    if omitted:
+        reasons.append(f"{omitted} 个来源已取得截图，核对后未推荐")
+    if missing:
+        reasons.append(f"{missing} 项材料或预览未取得")
+    return "。".join(reasons) + "。详见预览页的采集和核对记录。" if reasons else ""
+
+
+def _menu(table, notes, required, *, legacy, guided=False, gaps=None):
     mandatory = {key for key, row in table.items() if row["url"] in required}
     options = []
     for key, row in table.items():
@@ -37,7 +53,8 @@ def _menu(table, notes, required, *, legacy, guided=False):
         if not row.get("preview"):
             name += "（仅有文档）"
         if note.get("role") == "detail":
-            name += "（局部参考）"
+            name += ("（局部参考，信息密度需调整）" if gaps is not None and note.get("density") == "conflict"
+                     else "（局部参考）")
         options.append((name, key))
     menu = list(options)
     if options:
@@ -49,6 +66,13 @@ def _menu(table, notes, required, *, legacy, guided=False):
         prompt = "请选择主参考。AA2 会先展示建议借鉴、舍弃和调整的内容，确认后再制作原型。"
     if not legacy and options and all(table[k].get("screen", {}).get("role") == "detail" for _, k in options):
         prompt = "本批只有局部参考，可指定借鉴部分、提供自己的截图或重新寻找整体方向。"
+        if gaps is not None and not required:
+            prompt += "选择「交给 AA2 决定」将直接按项目需求设计。"
+    if gaps is not None:
+        if not options:
+            prompt = "本批没有可选的界面参考。请选择下一步。"
+        if gaps:
+            prompt += "\n" + _screen_summary(gaps)
     if required:
         prompt += " 需求已指定的参考会保留。"
     return prompt, menu, options, mandatory
@@ -214,12 +238,12 @@ class Dialogue:
             options = [(name, k) for name, k in options if k != key]
         return uses
 
-    def answered_shortlist(self, table, materials, nomination, required, *, legacy=True):
+    def answered_shortlist(self, table, materials, nomination, required, *, legacy=True, guided=False):
         """Honor choices made on the old gallery. An unanswered menu may be replaced."""
         store = self.engine.store
         notes = _nomination_notes(nomination) if legacy else {
             row["url"]: row["screen"] for row in table.values() if "screen" in row}
-        prompt, menu, _, _ = _menu(table, notes, required, legacy=legacy)
+        prompt, menu, _, _ = _menu(table, notes, required, legacy=legacy, guided=guided)
         binding = digest([self.key, self.receipts, prompt, _spec(menu), [table, notes, materials["gaps"]]])
         if store.get(self.rid, self.key + "/answers/" + binding):
             return True
@@ -233,12 +257,13 @@ class Dialogue:
         return False
 
     async def choose_reference(self, acquisition, work, table, materials, nomination, required, *, legacy=False,
-                               guided=False):
+                               guided=False, explain=False):
         notes = _nomination_notes(nomination) if legacy else {
             row["url"]: row["screen"] for row in table.values() if "screen" in row}
         notice = ""
         while True:
-            prompt, menu, options, mandatory = _menu(table, notes, required, legacy=legacy, guided=guided)
+            prompt, menu, options, mandatory = _menu(table, notes, required, legacy=legacy, guided=guided,
+                                                    gaps=materials["gaps"] if explain else None)
             with preview(self.engine, "选择设计参考",
                          lambda root: references(self.engine, root, table, notes, materials["gaps"],
                                                  nomination.key_page)) as url:
@@ -265,8 +290,10 @@ class Dialogue:
                 continue
             idea = await self.ask("请描述整体方向、希望保留或避免的设计") if selected == "idea" else ""
             if selected in table:
-                detail = table[selected].get("screen", {}).get("role") == "detail"
-                uses[selected] = "仅借鉴图示局部" if detail else "整体风格"
+                screen = table[selected].get("screen", {})
+                uses[selected] = "仅借鉴图示局部" if screen.get("role") == "detail" else "整体风格"
+                if explain and screen.get("density") == "conflict":
+                    uses[selected] = "仅借鉴适用的局部设计，信息密度按项目需求调整"
             if selected == "auto":
                 for _, key in options:
                     if table[key].get("screen", {}).get("role") != "detail":
@@ -405,7 +432,8 @@ def _reference_card(engine, root, key, entry, note):
     links = []
     image = entry.get("preview")
     if entry.get("required_only"):
-        parts.append("<p>需求指定的来源，缺少可用的界面预览。</p>")
+        parts.append("<p>需求指定的来源，已取得截图，核对后未列为可选界面。</p>" if image else
+                     "<p>需求指定的来源，缺少可用的界面预览。</p>")
         if image and image["source_url"].startswith(("http://", "https://")):
             address = escape(image["source_url"])
             links.append(f'<a target="_blank" rel="noopener noreferrer" href="{address}">查看来源</a>')
@@ -428,11 +456,11 @@ def _reference_card(engine, root, key, entry, note):
         parts.append("<p>" + escape(note["features"]) + "</p>")
     if note.get("family"):
         labels = {"match": "吻合", "partial": "需调整", "unknown": "图中未明", "conflict": "不符"}
-        dimensions = [("布局", "layout"), ("内容主次", "hierarchy"), ("信息密度", "density")]
-        matches = " · ".join(name + " " + labels[note[key]] for name, key in dimensions)
+        matches = " · ".join(name + " " + labels[note[key]] for key, name in SCREEN_DIMENSIONS.items())
         parts.append(f'<p><small>{matches}</small></p>')
     if note.get("fit") or note.get("limits"):
-        parts.append("<details><summary>适用场景与局限</summary>")
+        expand = " open" if note.get("density") == "conflict" else ""
+        parts.append(f"<details{expand}><summary>适用场景与局限</summary>")
         for field in ("fit", "limits"):
             if note.get(field):
                 parts.append("<p>" + escape(note[field]) + "</p>")
@@ -450,7 +478,11 @@ def references(engine, root, table, notes, gaps, key_page=""):
         groups[role].append(_reference_card(engine, root, key, entry, note))
     if groups["main"] or groups["detail"]:
         blocks.append("<p>点击图片查看大图，在终端按编号选择。可组合一个主参考和最多两个辅助参考。</p>")
-    if not groups["main"]:
+    if groups["detail"] and not groups["main"]:
+        blocks.append("<p>本批仅供局部借鉴。请选择可沿用的部分，有冲突的地方按项目需求调整。</p>")
+    elif not groups["main"] and any(g["status"] in ("ScreenConflict", "ScreenNotSelected") for g in gaps):
+        blocks.append("<p>本批已取得截图，核对后没有可选的界面。请查看下方记录。</p>")
+    elif not groups["main"]:
         blocks.append("<p>本批缺少能看清整体布局的界面。可在终端换一批或提供截图。</p>")
     for role, title in (("main", "整体界面"), ("detail", "局部参考"), ("required", "需求指定的资料")):
         if groups[role]:
@@ -458,8 +490,9 @@ def references(engine, root, table, notes, gaps, key_page=""):
             blocks.extend(groups[role])
             blocks.append("</div>")
     if gaps:
-        blocks.append('<details class="gaps"><summary>采集和核对记录</summary><p>'
-                      + escape("、".join(map(gap_message, gaps))) + "</p></details>")
+        expand = "" if groups["main"] else " open"
+        blocks.append(f'<details class="gaps"{expand}><summary>采集和核对记录</summary><ul>'
+                      + "".join(f"<li>{escape(gap_message(g))}</li>" for g in gaps) + "</ul></details>")
     return "".join(blocks)
 
 

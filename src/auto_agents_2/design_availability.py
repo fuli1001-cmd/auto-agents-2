@@ -23,6 +23,8 @@ from .research_acquisition import failure_observation
 from .util import digest
 from .visual_design import UIDesign
 
+SCREEN_DIMENSIONS = {"layout": "布局", "hierarchy": "内容主次", "density": "信息密度"}
+
 
 def label(url):
     if url.startswith("user-image:"):
@@ -42,7 +44,12 @@ def gap_message(gap):
     else:
         name = label(url) if url else "公开示例"
     status = gap["status"]
-    if "Timeout" in status:
+    if status == "ScreenConflict":
+        fields = "、".join(SCREEN_DIMENSIONS[key] for key in gap["dimensions"])
+        reason = f"已取得截图，{fields}与需求冲突。{gap['limits']}"
+    elif status == "ScreenNotSelected":
+        reason = "已取得截图，核对后未推荐"
+    elif "Timeout" in status:
         reason = "获取超时"
     else:
         reason = {"PreviewMissing": "缺少预览入口", "NoInterfacePreview": "缺少可辨认的相关界面",
