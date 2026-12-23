@@ -173,6 +173,9 @@ async def operation_for(controller, pending, raw, access):
     operation = tickets.prototype_review_operation(ref, pending)
     slot = _slot(operation)
     record = store.get(run, slot)
+    from .provider_recovery import pending as pending_retry
+    if not record and pending_retry(store, run, operation):
+        return operation
     if not record and (store.get(run, "invocation/" + operation) or store.get(run, "provider-result/" + operation)):
         return operation
     with store.connect() as db:

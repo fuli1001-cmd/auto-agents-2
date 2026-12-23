@@ -1700,6 +1700,22 @@ class WorkflowEngine:
 
     async def _invoke_once(self, stage, context, schema, workspace, rid, key, fresh=False, *, interactive_retry=True,
                            logical_operation=None, logical_context=None, workspace_access=None, _persisted_only=False):
+        from functools import partial
+
+        from .provider_recovery import ProviderRecovery
+        invoke = partial(self._invoke_physical, stage, context, schema, workspace, rid, key, fresh,
+                         interactive_retry=interactive_retry, logical_operation=logical_operation,
+                         logical_context=logical_context, workspace_access=workspace_access,
+                         _persisted_only=_persisted_only)
+        if (isinstance(self.agent, ProviderRouter) and fresh and not _persisted_only
+                and workspace_access and workspace_access.candidate and workspace_access.mode == "read_only"
+                and not key.startswith(("prototype-review/reassess/", "prototype-admission-review/"))
+                and "/operator-rereview/" not in key and "/response-retry/" not in key):
+            return await ProviderRecovery(self, rid, key, reader=(context, schema, workspace_access)).invoke(invoke)
+        return await invoke()
+
+    async def _invoke_physical(self, stage, context, schema, workspace, rid, key, fresh, *, interactive_retry,
+                               logical_operation, logical_context, workspace_access, _persisted_only):
         from .coverage_rereview import require_only_child
 
         require_only_child(key)
@@ -1912,8 +1928,10 @@ class WorkflowEngine:
             published = get(result_key)
             cfg = self.config.load()
             if not (has_receipt or isinstance(published, dict) and "ordinary_transport" in published):
+                from .provider_recovery import replacing
                 if any(isinstance(prior := get("infra/" + key + "/" + provider), dict)
-                       and prior.get("kind") == "ordinary_shared_provider" for provider in cfg.providers):
+                       and prior.get("kind") == "ordinary_shared_provider"
+                       and not replacing(self.store, rid, key, prior) for provider in cfg.providers):
                     raise StateConflict("Retained ordinary provider claim has no exact committed result; no redispatch")
                 return None
             provider = saved.get("provider") if raw else saved.get("execution_provider")
@@ -1982,6 +2000,8 @@ class WorkflowEngine:
             if (not isinstance(claim, dict) or ("issuance" in claim) != (transport["version"] == 2) or any(
                     claim.get(field) != value for field, value in expected_claim.items())):
                 raise StateConflict("Retained ordinary provider completion lost its completed managed claim")
+            from .provider_recovery import require_completion
+            require_completion(self.store, db, rid, key, claim, transport)
             cleanup = require_cleanup(self.store, rid, {"attempt": attempt, "operation": key, "stage": stage,
                 "provider": provider, "config_hash": transport["selection"]}, db=db)
             if (cleanup["outcome"] != "success" or cleanup["supervisor"] != supervisor

@@ -395,7 +395,9 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
         cfg = engine.config.load()
         claim_key = "infra/" + child + "/" + cfg.active_provider
         part = None
-        if store.get(rid, claim_key) and not store.get(rid, "invocation/" + child):
+        from .provider_recovery import pending as pending_retry
+        if (store.get(rid, claim_key) and not store.get(rid, "invocation/" + child)
+                and not pending_retry(store, rid, child)):
             evidence = _rejection_evidence(source, child, context)
         else:
             token = _CURRENT.set((source, key, state, selection))

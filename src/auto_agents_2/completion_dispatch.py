@@ -305,7 +305,8 @@ async def _run_round(current):
     result = None
     token = _CURRENT.set(current)
     try:
-        if not reserved_without_result(store, run, child, provider):
+        from .provider_recovery import pending
+        if not reserved_without_result(store, run, child, provider) or pending(store, run, child):
             try:
                 result = await engine._invoke_once(stage, current.context, current.schema, current.work, run, child,
                                                   fresh=True, workspace_access=access, interactive_retry=False)

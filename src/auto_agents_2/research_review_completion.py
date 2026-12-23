@@ -453,7 +453,9 @@ async def resume(engine, run, operation, request, schema, work, access, rejectio
         context = _request(source, state, pending)
         part = None
         try:
-            if store.get(run, "infra/" + child + "/" + provider) and not store.get(run, "invocation/" + child):
+            from .provider_recovery import pending as pending_retry
+            if (store.get(run, "infra/" + child + "/" + provider) and not store.get(run, "invocation/" + child)
+                    and not pending_retry(store, run, child)):
                 _check_rejected_part(source, child, context)
             else:
                 try:
