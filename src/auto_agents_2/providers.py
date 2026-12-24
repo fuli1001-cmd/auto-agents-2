@@ -799,11 +799,12 @@ class ProviderRouter:
                 slots = prototype_review_slots.contract(
                     semantic_context, version=None if "observations" in frozen_slots else frozen_slots["version"])
                 if frozen_slots != prototype_review_slots.request_view(
-                        slots, semantic_context.get("prototype_review_completion")):
+                        slots, semantic_context.get("prototype_review_completion"),
+                        visual_defect_rule="visual_defect_rule" in frozen_slots):
                     raise StateConflict("Frozen prototype answer positions changed")
                 wire_schema = prototype_review_slots.provider_schema(wire_schema, slots)
                 if prepared.response_fields_version:
-                    prototype_review_slots.verdict_schema(wire_schema, semantic_context)
+                    prototype_review_slots.verdict_schema(wire_schema, semantic_context, slots=slots)
             write_json(schema_file, wire_schema)
             load_json = (prototype_review_slots.load_json if slots is not None or fields is not None
                          or action_base is not None else json.loads)

@@ -58,6 +58,10 @@ def save(store, run, key, previous, state, *, stage, total, guards=None, authori
         summary["round"] = state["replayed_round"]
     if "disputed" in state:
         summary["pending_findings"] = len(state["disputed"].keys() - state.get("dispositions", {}).keys())
+    if stage == "prototype" and state.get("visual_feedback"):
+        summary["pending_visuals"] = {dim: error["code"] for dim, error in state["visual_feedback"].items()}
+        if previous and previous.get("stopped") and state.get("visual_retry_round") == state["round"]:
+            summary["resuming_visuals"] = True
     if stage == "prototype" and summary["complete"]:
         summary["unresolved_criteria"] = sum(
             item["coverage"]["status"] in {"violated", "unverified"} for item in state["items"].values())

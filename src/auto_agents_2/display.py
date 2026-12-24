@@ -231,11 +231,19 @@ class ProgressDisplay:
                 progress = f"按验收计划补齐 {data['scheduled_deferrals']} 项后续核验记录"
             if data.get("resuming_dispositions"):
                 progress = "恢复待处置意见的核验"
+            if data.get("resuming_visuals"):
+                progress = "已核对原回执，恢复视觉补审"
             if data.get("resuming_sources"):
                 progress = "已核对原回执，继续检查未完成的原文和后续答复关联"
             if data.get("resuming_research_evidence"):
                 progress = "已核对原审查和采集资料，继续核验剩余条款"
             pending = f"，待处置旧意见 {data['pending_findings']} 条" if data.get("pending_findings") else ""
+            if visuals := data.get("pending_visuals"):
+                names = {"hierarchy": "视觉主次", "density": "信息密度", "plain_language": "用户文案",
+                         "consistency": "组件一致性"}
+                pending += "，待核验" + "、".join(names[dim] for dim in visuals)
+                if "visual_defect_requires_grounded_finding" in visuals.values():
+                    pending += "（部分引用条款缺少对应的缺陷记录）"
             if data.get("unresolved_criteria"):
                 pending += f"。审查未通过，仍有 {data['unresolved_criteria']} 项不符合要求或缺少证据"
             if data.get("section"):

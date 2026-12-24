@@ -56,6 +56,16 @@ def contract(context, *, version=None):
             **({"reference_ids": basis["reference_ids"]} if basis.get("reference_ids")
                and "consistency" in visual_dimensions(context) else {}),
             **({"accepted_research": fixed} if fixed else {})}
+    if supplement is not None and "visual_feedback" in supplement:
+        # Project from the complete request even when the retained items are a mounted material.
+        defects = {f["criterion_id"] for item in supplement["retained_items"].values()
+                   for f in item["findings"] if f["kind"] == "defect"}
+        defects.difference_update(row["id"] for row in basis["criteria"] if row["origin"] == "controller_stage")
+        result["retained_defect_slots"] = [s for s, cid in criteria.items() if cid in defects]
+        result["visual_feedback"] = {
+            dim: {"code": error["code"], "unmatched_slots": [
+                s for s, cid in criteria.items() if cid in error.get("unmatched_criterion_ids", [])]}
+            for dim, error in supplement["visual_feedback"].items()}
     if version == 2:
         rows = {row["id"]: row for row in basis["criteria"]}
         result["rules"] = {s: _rule(criteria[s], rows) for s in answers}
@@ -258,10 +268,15 @@ def check_rejected_shape(value, slots, context, *, derived_verdict):
     validate(value, shape)
 
 
-def request_view(slots, supplement):
+def request_view(slots, supplement, *, visual_defect_rule=True):
     """Expose the exact binding without changing the frozen authority basis."""
     return {
         **slots,
+        **({"visual_defect_rule": (
+            "For requirement_defect, each entry in criterion_slots must have a defect finding under that "
+            "exact answer. Cite each affected position once, even for multiple defects. Describe contextual "
+            "comparisons such as a satisfied visual brief in observation or reference_checks."
+        )} if supplement is None and visual_defect_rule else {}),
         "instruction": (
             "Use answers keyed by the listed answer positions. criteria maps each short position to the exact "
             "criterion in the supplied basis. Each answer contains only the judgment, rationale, observed evidence "
@@ -269,6 +284,11 @@ def request_view(slots, supplement):
             "from the accepted schedule. Keep any conflict with a current user requirement visible under the exact "
             "current source criterion. Use short positions in visual_assessment.criterion_slots. "
             "Follow these response fields when reading historical or retained records."
+            + (" Reassess only the pending visual dimensions. For requirement_defect, every entry in criterion_slots "
+               "must have its own defect finding. Use retained_defect_slots or a pending answer with a new "
+               "defect. The unmatched_slots in visual_feedback lacked such findings. Describe contextual "
+               "comparisons in observation and reference_checks. Keep all retained defects and report any "
+               "additional unresolved concerns in open_concern." if "visual_feedback" in slots else "")
             + (" Follow rules per answer. source rows preserve goals and timing. Report interpretation conflicts "
                "or unavailable capabilities there, but put prototype defects and missing observations ONLY on "
                "the corresponding due clause, once. due_by_requirement maps broad slots to current clause "
@@ -380,7 +400,7 @@ def visual_dimensions(context):
     return context.get("prototype_review_completion", {}).get("pending_dimensions", DIMENSIONS)
 
 
-def verdict_schema(schema, context):
+def verdict_schema(schema, context, *, slots=None):
     del schema["properties"]["approved"]
     schema["required"].remove("approved")
     schema["properties"]["open_concern"] = {"type": "string"}
@@ -395,8 +415,6 @@ def verdict_schema(schema, context):
     }
     ids = context["prototype_review_basis"].get("reference_ids")
     if ids and "consistency" in dims:
-        from copy import deepcopy
-
         from .models import strict_schema
         from .prototype_review import ReferenceCheck
 
@@ -410,6 +428,17 @@ def verdict_schema(schema, context):
         }
         consistency["required"].append("reference_checks")
         schema["properties"]["visual_assessment"]["properties"]["consistency"]["anyOf"][0] = consistency
+    if slots and slots.get("retained_defect_slots") and not slots["answers"]:
+        # Coverage is frozen. Only the defect branch requires a matching formal finding.
+        for entry in schema["properties"]["visual_assessment"]["properties"].values():
+            variants = entry["anyOf"]
+            ordinary = deepcopy(visual) if "$ref" in variants[0] else variants[0]
+            defect = deepcopy(ordinary)
+            ordinary["properties"]["judgment"]["enum"].remove("requirement_defect")
+            defect["properties"]["judgment"]["enum"] = ["requirement_defect"]
+            defect["properties"]["criterion_slots"].update(
+                minItems=1, items={"type": "string", "enum": slots["retained_defect_slots"]})
+            variants[:1] = [ordinary, defect]
 
 
 def verdict(value, context):

@@ -187,7 +187,7 @@ def resolve_dispositions(replies, asked, findings, basis, *, feedback=None):
     return resolved
 
 
-def visual_rows(rows, basis, pending, approved, findings):
+def visual_rows(rows, basis, pending, approved, findings, *, feedback=None):
     criteria = {row["id"]: row for row in basis["criteria"]}
     observed = defaultdict(list)
     for row in rows:
@@ -199,11 +199,20 @@ def visual_rows(rows, basis, pending, approved, findings):
     verified = {}
     for dimension in pending:
         if len(observed[dimension]) != 1:
+            if feedback is not None:
+                feedback[dimension] = {"code": "duplicate_visual_assessment" if observed[dimension]
+                                       else "missing_visual_assessment"}
             continue
         row, = observed[dimension]
         try:
             validate_visual_row(row, basis, criteria, approved, findings, fail)
-        except InvalidPrototypeReview:
+        except InvalidPrototypeReview as exc:
+            if feedback is not None:
+                code = exc.details["code"]
+                feedback[dimension] = {"code": code}
+                if code == "visual_defect_requires_grounded_finding":
+                    defects = {f.criterion_id for f in findings if f.kind == "defect"}
+                    feedback[dimension]["unmatched_criterion_ids"] = sorted(set(row.criterion_ids) - defects)
             continue
         verified[dimension] = row.model_dump()
     return verified
@@ -220,6 +229,8 @@ def _request(source, state):
     if "visuals" in state:
         task.update(pending_dimensions=[dim for dim in DIMENSIONS if dim not in state["visuals"]],
                     retained_visuals=state["visuals"])
+        if task["pending_dimensions"] and "visual_feedback" in state:
+            task["visual_feedback"] = state["visual_feedback"]
         task["instruction"] += ("If every mapped acceptance clause is due later, the requirements reference can "
                                 "support an explicit deferral. Return the pending visual dimensions and the overall "
                                 "verdict consistent with retained and new items.")
@@ -267,20 +278,22 @@ def rejected_responses(engine, request, validations):
     return responses
 
 
-def initial_state(engine, request, binding, validations):
-    return _initial_state(request, binding, rejected_responses(engine, request, validations))
+def initial_state(engine, request, binding, validations, *, with_visual_feedback=False):
+    return _initial_state(request, binding, rejected_responses(engine, request, validations),
+                          with_visual_feedback=with_visual_feedback)
 
 
-def _initial_state(request, binding, responses):
+def _initial_state(request, binding, responses, *, with_visual_feedback=False):
     basis = request["prototype_review_basis"]
     items, errors, disputed = seed(request, responses)
     visuals, conflicts = {}, set()
+    feedback = {} if with_visual_feedback else None
     findings = [PrototypeFinding.model_validate(f) for item in items.values() for f in item["findings"]]
     for body in responses:
         if (body.get("basis_hash"), body.get("candidate_hash")) != (basis["hash"], basis["candidate_hash"]):
             continue
         rows = [VisualAssessment.model_validate(r) for r in (body.get("visual_assessment") or [])]
-        for dim, row in visual_rows(rows, basis, DIMENSIONS, body["approved"], findings).items():
+        for dim, row in visual_rows(rows, basis, DIMENSIONS, body["approved"], findings, feedback=feedback).items():
             old = visuals.get(dim)
             if old and (old["judgment"], old["criterion_ids"]) != (row["judgment"], row["criterion_ids"]):
                 conflicts.add(dim)
@@ -290,10 +303,12 @@ def _initial_state(request, binding, responses):
              "visuals": {dim: row for dim, row in visuals.items() if dim not in conflicts}, "errors": errors, "disputed": disputed,
              "observations": {}, "no_progress": 0}
     state["resolved_conflicts"] = sorted(state["visuals"])
+    if feedback is not None:
+        state["visual_feedback"] = {dim: error for dim, error in feedback.items() if dim not in state["visuals"]}
     return state
 
 
-def evaluate(request, current, context, part, seen):
+def evaluate(request, current, context, part, seen, *, visual_feedback=None):
     basis = request["prototype_review_basis"]
     ids = [row["id"] for row in basis["criteria"]]
     observations = {**current["observations"], **seen}
@@ -313,11 +328,13 @@ def evaluate(request, current, context, part, seen):
         disposition_feedback = {}
         dispositions.update(resolve_dispositions(part.dispositions, asked, findings, basis, feedback=disposition_feedback))
     visuals = dict(current.get("visuals", {}))
+    if visual_feedback is None and "visual_feedback" in current:
+        visual_feedback = dict(current["visual_feedback"])
     if part:
         pending_dims = context["prototype_review_completion"].get("pending_dimensions", DIMENSIONS)
         if all(row.dimension in pending_dims for row in part.visual_assessment):
             visuals.update(visual_rows(part.visual_assessment, basis, pending_dims, part.approved,
-                [PrototypeFinding.model_validate(f) for f in findings]))
+                [PrototypeFinding.model_validate(f) for f in findings], feedback=visual_feedback))
         else:
             part = None
     if part and set(items) == set(ids):
@@ -329,6 +346,8 @@ def evaluate(request, current, context, part, seen):
                "errors": {**current["errors"], **errors}}
     if "disposition_feedback" in current:
         updated["disposition_feedback"] = disposition_feedback
+    if "visual_feedback" in current:
+        updated["visual_feedback"] = {dim: error for dim, error in visual_feedback.items() if dim not in visuals}
     if part and set(items) == set(ids) and set(visuals) == set(DIMENSIONS):
         if dispositions.keys() == current["disputed"].keys():
             full = {**part.model_dump(exclude={"dispositions"}), "findings": findings,
@@ -343,7 +362,9 @@ def evaluate(request, current, context, part, seen):
         else:
             updated["errors"]["overall"] = "resolve_each_prior_finding_with_evidence"
     if not updated.get("result"):
-        if current.get("disposition_retry_round") == current["round"]:
+        if current.get("visual_retry_round") == current["round"]:
+            updated["stopped"] = "原型补审未能完成视觉判断的核验，进度已保存。"
+        elif current.get("disposition_retry_round") == current["round"]:
             updated["stopped"] = "原型补审未能完成待处置意见的核验，进度已保存。"
         elif completion.stalled(updated):
             updated["stopped"] = "原型补审连续两轮无进展，进度已保存。"
@@ -383,7 +404,7 @@ def replay_first_round(source, key, current, binding, validations):
         return None
     engine, store, rid = source.engine, source.engine.store, source.run
     request, access = source.request, source.access
-    initial = initial_state(engine, request, binding, validations)
+    initial = initial_state(engine, request, binding, validations, with_visual_feedback="visual_feedback" in current)
     if "disposition_feedback" in current:
         initial["disposition_feedback"] = {}
     first, second = _child(key, initial), _child(key, current)
@@ -456,18 +477,14 @@ def _retained_round(source, child, wire, source_hash, db, get):
     return normalize_observations(completed[3], source.request), seen
 
 
-def retry_legacy_dispositions(source, key, current, binding, validations):
-    """Reopen a settled legacy stop once, with the exact disposition rejection as feedback."""
+def _replay_stopped(source, key, current, binding, validations):
+    """Reproduce the saved stop using each round's original request and verified receipt."""
     request = source.request
-    basis = request["prototype_review_basis"]
-    if (not current.get("stopped") or current.get("result") or "disposition_feedback" in current
-            or current["errors"].get("overall") != "resolve_each_prior_finding_with_evidence"
-            or set(current["visuals"]) != set(DIMENSIONS)
-            or set(current["items"]) != {row["id"] for row in basis["criteria"]}):
-        return None
     engine, store, rid = source.engine, source.engine.store, source.run
     source_hash = tree_hash(source.work)
-    replay = initial_state(engine, request, binding, validations)
+    replay = initial_state(engine, request, binding, validations, with_visual_feedback="visual_feedback" in current)
+    if "disposition_feedback" in current:
+        replay["disposition_feedback"] = {}
     with store.connect() as db:
         db.execute("BEGIN")
 
@@ -480,25 +497,64 @@ def retry_legacy_dispositions(source, key, current, binding, validations):
             if retained is None:
                 return None
             part, seen = retained
-            replay = evaluate(request, replay, wire, part, seen)
+            feedback = {}
+            replay = evaluate(request, replay, wire, part, seen, visual_feedback=feedback)
         if replay != current:
             return None
-        pending = _request(source, current)["prototype_review_completion"]["prior_findings"]
-        findings = [f for item in current["items"].values() for f in item["findings"]]
-        feedback = {}
-        resolve_dispositions(part.dispositions, pending, findings, basis, feedback=feedback)
-        if not any(row["code"] == "ineligible_disposition_target" for row in feedback.values()):
-            return None
-
-        child = _child(key, current)
-        unused = ["invocation/" + child, "provider-result/" + child]
-        unused.extend("infra/" + child + "/" + name for name in engine.config.load().providers)
-        if any(get(name) is not None for name in unused):
+        if db.execute("SELECT 1 FROM events WHERE run_id=? AND kind='agent.started' "
+                      "AND json_extract(data,'$.operation')=? LIMIT 1", (rid, _child(key, current))).fetchone():
             raise StateConflict("原型补审后续轮次已有调用记录。")
+    return part, feedback
 
+
+def retry_legacy_dispositions(source, key, current, binding, validations):
+    """Reopen a settled legacy stop once, with the exact disposition rejection as feedback."""
+    basis = source.request["prototype_review_basis"]
+    if (not current.get("stopped") or current.get("result") or "disposition_feedback" in current
+            or current["errors"].get("overall") != "resolve_each_prior_finding_with_evidence"
+            or set(current["visuals"]) != set(DIMENSIONS)
+            or set(current["items"]) != {row["id"] for row in basis["criteria"]}):
+        return None
+    replay = _replay_stopped(source, key, current, binding, validations)
+    if replay is None:
+        return None
+    part, _ = replay
+    pending = _request(source, current)["prototype_review_completion"]["prior_findings"]
+    findings = [f for item in current["items"].values() for f in item["findings"]]
+    feedback = {}
+    resolve_dispositions(part.dispositions, pending, findings, basis, feedback=feedback)
+    if not any(row["code"] == "ineligible_disposition_target" for row in feedback.values()):
+        return None
     updated = {**current, "disposition_feedback": feedback, "disposition_retry_round": current["round"]}
     del updated["stopped"]
-    return updated, dict.fromkeys(unused, digest(None))
+    return updated
+
+
+def retry_legacy_visuals(source, key, current, binding, validations):
+    """Allow one informed supplement for a rejected mix of grounded and unsupported defect citations."""
+    if (not current.get("stopped") or current.get("result") or "visual_feedback" in current
+            or current["no_progress"] != 2 or current.get("disposition_retry_round")
+            or current["disputed"].keys() != current.get("dispositions", {}).keys()
+            or set(current["items"]) != {row["id"] for row in source.request["prototype_review_basis"]["criteria"]}):
+        return None
+    missing = set(DIMENSIONS) - current.get("visuals", {}).keys()
+    if not missing:
+        return None
+    replay = _replay_stopped(source, key, current, binding, validations)
+    if replay is None:
+        return None
+    part, feedback = replay
+    if (part.approved or part.coverage or part.findings or part.dispositions or feedback.keys() != missing
+            or {row.dimension for row in part.visual_assessment} != missing):
+        return None
+    for row in part.visual_assessment:
+        error = feedback[row.dimension]
+        if (error["code"] != "visual_defect_requires_grounded_finding"
+                or not set(row.criterion_ids).difference(error["unmatched_criterion_ids"])):
+            return None
+    updated = {**current, "visual_feedback": feedback, "visual_retry_round": current["round"]}
+    del updated["stopped"]
+    return updated
 
 
 def _scheduled_review(request, current, bodies, missing):
@@ -605,7 +661,7 @@ def complete_scheduled(source, key, current, binding, validations, parent_guards
     bodies = rejected_responses(engine, request, validations)
     if not bodies or len(bodies) != len(validations):
         return None
-    replay = _initial_state(request, binding, bodies)
+    replay = _initial_state(request, binding, bodies, with_visual_feedback="visual_feedback" in current)
     if "disposition_feedback" in current:
         replay["disposition_feedback"] = {}
     provider = engine.config.load().active_provider
@@ -675,7 +731,7 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
     if state is None:
         if not engine.config.load().automation.enabled:
             raise completion.ReviewCompletionStopped("原型需补审，当前已关闭自动补审。")
-        state = initial_state(engine, request, binding, validations)
+        state = initial_state(engine, request, binding, validations, with_visual_feedback=True)
         state["disposition_feedback"] = {}
         completion.save(store, rid, key, None, state, stage="prototype", total=len(ids), guards=parent_guards, authority=authority)
 
@@ -696,10 +752,10 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
             repaired["result"] = engine.artifacts.put(repaired["result"], "completed_prototype_review")
             checkpoint(current, repaired)
             return repaired
-        if retry := retry_legacy_dispositions(source, key, current, binding, validations):
-            updated, guards = retry
-            checkpoint(current, updated, guards)
-            return updated
+        for retry in (retry_legacy_dispositions, retry_legacy_visuals):
+            if updated := retry(source, key, current, binding, validations):
+                checkpoint(current, updated, unused_operation=_child(key, current))
+                return updated
         return current
 
     def publish(current):
@@ -721,9 +777,10 @@ async def resume(engine, rid, operation, request, schema, work, access, rejectio
             updated["result"] = engine.artifacts.put(updated["result"], "completed_prototype_review")
         return updated
 
-    def checkpoint(previous, updated, guards=None):
+    def checkpoint(previous, updated, *, unused_operation=None):
         completion.save(store, rid, key, previous, updated, stage="prototype", total=len(ids),
-                        guards={**parent_guards, **updated["observations"], **(guards or {})}, authority=authority)
+                        guards={**parent_guards, **updated["observations"]}, authority=authority,
+                        unused_operation=unused_operation)
 
     return await completion.drive(state, prepare=prepare, step=step, publish=publish, checkpoint=checkpoint,
                                   stopped=lambda s: completion.ReviewCompletionStopped(s["stopped"]))
