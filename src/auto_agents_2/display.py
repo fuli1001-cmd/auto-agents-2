@@ -47,6 +47,8 @@ def agent_label(data):
     if stage == "prototype" and operation.startswith("ui_design/study/"):
         if "/screens/workspace/" in operation:
             label = "核对补充参考截图" if "/more/screens/" in operation else "核对参考截图"
+        elif "/refill/workspace/" in operation:
+            label = "根据核对结果寻找补充参考"
         elif "/direction/" in operation:
             label = "拟定界面设计方案"
     if stage == "implement":

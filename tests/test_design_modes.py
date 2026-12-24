@@ -72,7 +72,8 @@ THEME = {"target": "theme", "question": "界面主题？", "reason": "暗色便�
                      {"label": "浅色", "value": "#ffffff #eeeeee #111111 #333333"}]}
 
 
-@pytest.mark.parametrize("purpose", [SELECT, CHOOSE, "screens", "guided", "matched", "guided_select", "layout"])
+@pytest.mark.parametrize("purpose", [SELECT, CHOOSE, "screens", "guided", "matched", "guided_select", "layout",
+                                     "assessment", "refill"])
 async def test_reference_operations_use_registered_schema(product, monkeypatch, purpose):
     from test_ordinary_dispatch import fixture_runtime
 
@@ -92,7 +93,12 @@ async def test_reference_operations_use_registered_schema(product, monkeypatch, 
         request["guided_selection"] = True
         result = guided(["r1"], [THEME], legacy=purpose == "guided")
         purpose = CHOOSE
-    if purpose in {"screens", "matched"}:
+    if purpose == "refill":
+        purpose = SELECT
+        request = {"instruction": reference_previews.REFILL, "reference_refill": True}
+        result = reference_previews.ReplacementSearch(replacement_urls=[])
+    if purpose in {"screens", "matched", "assessment"}:
+        assessment = purpose == "assessment"
         matched = purpose == "matched"
         purpose = SELECT
         ref = engine.artifacts.put(PNG, "design-reference-image")
@@ -101,7 +107,11 @@ async def test_reference_operations_use_registered_schema(product, monkeypatch, 
             "r1-page": {"source": "r1", "image": {"image_artifact": ref, "screenshot": str(path)}}}}
         if matched:
             request["design_constraints"] = {"brief": "按图片浏览"}
-        result = reference_previews.review_schema(request)(screens=[], replacement_urls=[])
+        if assessment:
+            request.update(screen_assessment=True, design_constraints={"brief": "按图片浏览"})
+            result = reference_previews.AssessmentReview(screens=[assessed_screen("r1-page")])
+        else:
+            result = reference_previews.review_schema(request)(screens=[], replacement_urls=[])
     fixture_runtime(engine, alias, kind, monkeypatch, response=json.dumps(result.model_dump()), case="visual-study")
     with controller_lock(engine.store.root):
         outcome = await _author(engine, project.run, project.base, "ui_design/study/fixture/" + purpose,
@@ -109,7 +119,7 @@ async def test_reference_operations_use_registered_schema(product, monkeypatch, 
     assert outcome.metadata == result
 
 
-def fixture(tmp_path, monkeypatch, mode, answers, propose, *, review=None):
+def fixture(tmp_path, monkeypatch, mode, answers, propose, *, review=None, refill=None):
     engine, rid, work, spec, author, seen = setup(tmp_path, monkeypatch)
     spec.visual_brief = visual_brief()
     engine.store.checkpoints(rid, {"clarify": spec.model_dump(), "ui_design/mode": mode,
@@ -143,14 +153,20 @@ def fixture(tmp_path, monkeypatch, mode, answers, propose, *, review=None):
             writer = engine.authoring.candidates.record(access.candidate)["writer"]["attempt"]
             engine.store.checkpoint(rid, "candidate-cleanup/" + writer, {"version": 1, "status": "cleaned",
                                     "attempt": writer, "supervisor": "fixture", "lease": access.lease})
-            if issubclass(schema, reference_previews.ScreenReview):
+            if schema is reference_previews.ReplacementSearch:
+                calls[-1] = "refill"
+                assert "reference_views" not in context and "image_artifact" not in str(context)
+                return schema(replacement_urls=refill(context) if refill else [])
+            if schema is reference_previews.AssessmentReview or issubclass(schema, reference_previews.ScreenReview):
                 calls[-1] = "screens"
+                if schema is reference_previews.AssessmentReview:
+                    assert context["allow_replacements"] is False and "reference_catalog" not in context
                 if review:
                     return review(context)
-                assert schema is reference_previews.MatchedScreenReview
+                assert schema is reference_previews.AssessmentReview
                 assert context["design_constraints"]["brief"]["hierarchy"]
-                return schema(screens=[{**matched_screen(key), "features": "Compact <script>bad()</script>"}
-                                       for key in context["reference_views"]], replacement_urls=[])
+                return schema(screens=[{**assessed_screen(key), "features": "Compact <script>bad()</script>"}
+                                       for key in context["reference_views"]])
             if purpose in (PAIR, DRAW):
                 if calls.count(PAIR) > 1:
                     assert context["sample_feedback"] and len(context["prior_views"]) == 4
@@ -278,11 +294,11 @@ async def test_refresh_pause_resume_preserves_selected_sources_and_questions(tmp
     result = await prepare_study(*args, engine.config.load())
     assert result["design_input"]["preferences"][0]["answer"] == "宽松"
     assert result == await prepare_study(*args, engine.config.load())
-    assert not answers and calls == [SELECT, "screens", SELECT, "screens", CHOOSE]
+    assert not answers and calls == [SELECT, "screens", SELECT, "screens", "refill", CHOOSE]
     design_dialogue.verify(engine.store, rid, result)
     updated = await prepare_study(*args, engine.config.load(), inherited=result)
     assert updated["design_input"] == result["design_input"] and updated["primary"] == URLS[3]
-    assert calls == [SELECT, "screens", SELECT, "screens", CHOOSE, SELECT]
+    assert calls == [SELECT, "screens", SELECT, "screens", "refill", CHOOSE, SELECT]
 
 
 async def test_same_source_samples_pause_reuses_verified_views(tmp_path, monkeypatch):
@@ -403,6 +419,12 @@ def matched_screen(view, role="main", **extra):
             "hierarchy": "match", **extra}
 
 
+def assessed_screen(view, **extra):
+    note = matched_screen(view)
+    del note["role"]
+    return {**note, "task": "same", "coverage": "page", "local_detail": "输入框", **extra}
+
+
 async def test_article_upgrade_extracts_real_screen_refills_once_and_reuses_choice(tmp_path, monkeypatch, browser_cache):
     from playwright.async_api import async_playwright
 
@@ -438,16 +460,20 @@ async def test_article_upgrade_extracts_real_screen_refills_once_and_reuses_choi
     def review(context):
         views = context["reference_views"]
         stages.append(views)
-        if context["allow_replacements"]:
+        if len(stages) == 1:
             assert set(views) == {"r1-page", "r1-image1"}
-            return reference_previews.MatchedScreenReview(screens=[matched_screen("r1-image1", "detail")],
-                replacement_urls=[article, "http://127.0.0.1/private", URLS[0], URLS[1]])
+            return reference_previews.AssessmentReview(screens=[assessed_screen("r1-image1", coverage="fragment")])
         assert set(views) == {"r1-page", "r2-page"}
-        return reference_previews.MatchedScreenReview(screens=[matched_screen(k) for k in ("bogus", "r1-page", "r2-page")],
-                                               replacement_urls=[URLS[2]])
+        return reference_previews.AssessmentReview(screens=[assessed_screen(k) for k in ("bogus", "r1-page", "r2-page")])
+
+    def refill(context):
+        assert context["findings"][0]["coverage"] == "fragment"
+        assert context["findings"][0]["url"] == article and article in context["already_tried"]
+        return [article, "http://127.0.0.1/private", URLS[0], URLS[1]]
 
     answers = ["pause", "pause", "r3", "accept"]
-    engine, rid, work, spec, calls, pages = fixture(tmp_path, monkeypatch, "reference", answers, propose, review=review)
+    engine, rid, work, spec, calls, pages = fixture(tmp_path, monkeypatch, "reference", answers, propose,
+                                                  review=review, refill=refill)
     async def ensure(*_):
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", cache)
     monkeypatch.setattr(engine, "_ensure_browser", ensure)
@@ -463,11 +489,12 @@ async def test_article_upgrade_extracts_real_screen_refills_once_and_reuses_choi
     with pytest.raises(asyncio.CancelledError):
         await prepare_study(*args, engine.config.load())
     result = await prepare_study(*args, engine.config.load())
-    assert calls == [SELECT, "screens", "screens", CHOOSE]
+    assert calls == [SELECT, "screens", "refill", "screens", CHOOSE]
     assert not answers and len(stages) == 2
     assert requested.count(article) == requested.count("https://example.org/ui.png") == 1
     assert pages[1] == pages[2] and pages[1].count("<img ") == 3
     assert "整体界面" in pages[1] and "局部参考" in pages[1] and "待核实" not in pages[1]
+    assert "只展示部分界面" in pages[1] and "可借鉴　输入框" in pages[1]
     assert stages[0]["r1-page"]["image"]["image_artifact"]["hash"] not in pages[1]
     [selected] = result["materials"]["images"]
     assert selected == stages[0]["r1-image1"]["image"]
@@ -482,13 +509,14 @@ async def test_text_only_documents_are_not_offered_as_visual_choices(tmp_path, m
             return recommend()
         assert not context["references"]
         return guided([])
-    def review(context):
-        assert not context["reference_views"]
-        return reference_previews.MatchedScreenReview(screens=[matched_screen("unknown")], replacement_urls=[])
-    engine, rid, work, spec, calls, pages = fixture(tmp_path, monkeypatch, "reference", ["auto"], propose, review=review)
+    def refill(context):
+        assert len(context["findings"]) == 3
+        assert all(row["status"] == "no_preview" for row in context["findings"])
+        return []
+    engine, rid, work, spec, calls, pages = fixture(tmp_path, monkeypatch, "reference", ["auto"], propose, refill=refill)
     result = await prepare_study(engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(),
                                  {"design_candidates": ROWS}, engine.config.load())
-    assert result["primary"] == "project" and calls == [SELECT, "screens", CHOOSE]
+    assert result["primary"] == "project" and calls == [SELECT, "refill", CHOOSE]
     assert "缺少能看清整体布局的界面" in pages[0] and "<article>" not in pages[0]
     assert not result["materials"]["images"] and not result["materials"]["sources"]
 

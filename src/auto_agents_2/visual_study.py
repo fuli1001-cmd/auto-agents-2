@@ -189,7 +189,9 @@ async def _author(engine, rid, base, operation, purpose, paths, request):
             request = frozen
     contracts = {"visual_study": digest(request), "authority": digest(authority)}
     if purpose == SELECT and "reference_views" in request:
-        contracts["reference_screens"] = "2" if "design_constraints" in request else "1"
+        contracts["reference_screens"] = reference_previews.review_version(request)
+    elif purpose == SELECT and request.get("reference_refill"):
+        contracts["reference_refill"] = "1"
     elif purpose in (SELECT, CHOOSE) and request.get("design_mode") == "reference":
         contracts["reference_design"] = "2" if request.get("guided_selection") else "1"
         if purpose == CHOOSE and request.get("product_layout"):
@@ -254,7 +256,7 @@ async def _judgment(engine, rid, base, operation, purpose, filename, request, va
                 request = {**retry, "correction": str(exc) + ". Return a complete corrected proposal for the same inputs."}
 
 
-async def inspect_screens(engine, rid, work, base, key, nomination, acquisition, table, catalog, exclude,
+async def inspect_screens(engine, rid, work, base, key, nomination, acquisition, table, exclude,
                           constraints, earlier=()):
     """Freeze the images before asking the visual author to identify what they show."""
     slot = key + "/screens"
@@ -266,31 +268,46 @@ async def inspect_screens(engine, rid, work, base, key, nomination, acquisition,
     if "request" not in saved:
         views = await reference_previews.collect(acquisition, work, table)
         saved["binding"] = binding
-        saved["request"] = {
-            "key_page": nomination.key_page,
-            "visual_scope": nomination.visual_scope,
-            "reference_views": views,
-            "source_urls": {key: row["url"] for key, row in table.items()},
-            "reference_catalog": [{"url": row["url"], "title": row.get("title", "")}
-                                  for row in catalog if row["url"] not in exclude],
-            "allow_replacements": bool(exclude),
-            "already_tried": sorted(exclude),
-            "design_constraints": constraints,
-            "earlier_families": list(earlier),
-            "instruction": reference_previews.INSPECT + reference_previews.MATCH,
-        }
+        saved["request"] = reference_previews.assessment_request(nomination, views, table, constraints, earlier)
         engine.store.checkpoint(rid, slot, saved)
     request = saved["request"]
     if saved.get("binding") != binding:
         raise StateConflict("The reference screen inspection belongs to a different shortlist")
+    schema = reference_previews.review_schema(request)
     if not request["reference_views"] and not request["allow_replacements"]:
-        return reference_previews.ScreenReview(screens=[], replacement_urls=[]), {}, table
+        empty = {"screens": []}
+        if schema is not reference_previews.AssessmentReview:
+            empty["replacement_urls"] = []
+        return schema.model_validate(empty), {}, table
     if "review" not in saved:
         saved["review"], _ = await _judgment(engine, rid, base, slot, SELECT, "screens.md", request,
                                               lambda proposal: proposal.model_dump())
         engine.store.checkpoint(rid, slot, saved)
-    review = reference_previews.review_schema(request).model_validate(saved["review"])
+    review = schema.model_validate(saved["review"])
     return review, request["reference_views"], table
+
+
+async def _replacement_urls(engine, rid, base, key, first, initial, catalog, tried, gaps):
+    """Keep the single search separate from both pixel judgments, even across restarts."""
+    review, _, table = first
+    if not isinstance(review, reference_previews.AssessmentReview):
+        # Old reviews already made the search decision, including an empty answer.
+        return review.replacement_urls
+    slot = key + "/refill"
+    frozen = engine.store.get(rid, key + "/screens")
+    binding = digest([frozen, sorted(tried), gaps, catalog, [row["url"] for row in initial.values()]])
+    saved = engine.store.get(rid, slot)
+    if saved is None:
+        request = reference_previews.refill_request(frozen["request"], review, table, initial, catalog, tried, gaps)
+        saved = {"binding": binding, "request": request}
+        engine.store.checkpoint(rid, slot, saved)
+    if saved["binding"] != binding:
+        raise StateConflict("The supplemental reference search lost its original screen evidence")
+    if "result" not in saved:
+        saved["result"], _ = await _judgment(engine, rid, base, slot, SELECT, "refill.md", saved["request"],
+                                            lambda proposal: proposal.model_dump())
+        engine.store.checkpoint(rid, slot, saved)
+    return reference_previews.ReplacementSearch.model_validate(saved["result"]).replacement_urls
 
 
 async def screen_batches(engine, rid, work, base, key, acquisition, table, materials, nomination, required,
@@ -300,13 +317,16 @@ async def screen_batches(engine, rid, work, base, key, acquisition, table, mater
     tried = {*excluded, *nomination.catalog_urls, *nomination.public_examples,
              *(row["url"] for row in table.values()), *(g["source"] for g in materials["gaps"])}
     first = await inspect_screens(engine, rid, work, base, key, nomination, acquisition,
-                                  table, catalog, tried if allow_replacements else set(), constraints)
+                                  table, tried if allow_replacements else set(), constraints)
     batches = [first]
     extra_urls = []
     # Only main screens count towards refilling. Keep the original inputs to a frozen second review.
-    initial = reference_previews.arrange(reference_previews.select(*first, previous=True), required, previous=True)
+    legacy = not isinstance(first[0], reference_previews.AssessmentReview)
+    initial = reference_previews.arrange(reference_previews.select(*first, previous=legacy), required,
+                                         previous=legacy)
     if allow_replacements and sum(row["screen"]["role"] == "main" for row in initial.values()) < 3:
-        extra = reference_previews.replacements(nomination, first[0].replacement_urls, catalog, tried)
+        urls = await _replacement_urls(engine, rid, base, key, first, initial, catalog, tried, materials["gaps"])
+        extra = reference_previews.replacements(nomination, urls, catalog, tried)
         extra_urls = extra.catalog_urls + extra.public_examples
         if extra_urls:
             slot = key + "/more"
@@ -319,7 +339,7 @@ async def screen_batches(engine, rid, work, base, key, acquisition, table, mater
                 earlier = [row["screen"]["family"] for row in initial.values()
                            if row.get("screen", {}).get("family")]
                 batches.append(await inspect_screens(engine, rid, work, base, slot, nomination, acquisition,
-                                                     additional, [], set(), constraints, earlier))
+                                                     additional, set(), constraints, earlier))
             materials = {**materials, "sources": materials["sources"] + batch["sources"],
                          "gaps": materials["gaps"] + batch["gaps"]}
     return batches, materials, extra_urls

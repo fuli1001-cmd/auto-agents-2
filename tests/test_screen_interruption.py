@@ -101,7 +101,8 @@ def test_failed_routing_needs_exact_independent_pre_input_evidence(tmp_path, mon
 
 
 @pytest.mark.parametrize("product", ["codex"], indirect=True)
-@pytest.mark.parametrize("mode", ["resume", "pause", "edited", "claim", "profile", "effort", "answer", "denied", "cleanup"])
+@pytest.mark.parametrize("mode", ["resume", "pause", "edited", "claim", "profile", "effort", "answer", "denied",
+                                  "cleanup", "assessment"])
 async def test_screens_preserve_original_and_require_explicit_new_writer(product, monkeypatch, mode):
     engine, project, alias, kind, _ = product
     store, rid = engine.store, project.run
@@ -110,6 +111,8 @@ async def test_screens_preserve_original_and_require_explicit_new_writer(product
     image = str(engine.artifacts.root / ref["hash"][:2] / ref["hash"])
     request = {"instruction": reference_previews.INSPECT, "design_constraints": {},
                "reference_views": {"v": {"source": "r1", "image": {"image_artifact": ref, "screenshot": image}}}}
+    if mode == "assessment":
+        request.update(screen_assessment=True, allow_replacements=False)
     store.checkpoint(rid, op, {"request": request, "binding": digest("fixture")})
     prompt_file = engine.project.parent / "fixture-prompt"
     events = [{"type": "thread.started", "thread_id": "fixture"}, {"type": "turn.started"}]
@@ -127,8 +130,8 @@ if not target.exists():
 """
     monkeypatch.setattr(driver, "_INERT_PROCESS", failure + driver._INERT_PROCESS)
     monkeypatch.setattr(CodexTransport, "display_profile_settings", lambda *_: {"display_effort": "max"})
-    driver.fixture_runtime(engine, alias, kind, monkeypatch, case="visual-study",
-                           response=json.dumps({"screens": [], "replacement_urls": []}))
+    response = {"screens": []} if mode == "assessment" else {"screens": [], "replacement_urls": []}
+    driver.fixture_runtime(engine, alias, kind, monkeypatch, case="visual-study", response=json.dumps(response))
     prompts = []
     invocation = op + "/workspace/1"
     claim_key = f"infra/{invocation}/{alias}"
@@ -180,7 +183,7 @@ if not target.exists():
         assert store.get(rid, claim_key)["pending"] and not store.get(rid, archive)
         assert not store.get(rid, "authoring/" + digest([op, 2]))
         return
-    if mode in {"profile", "resume", "answer"}:
+    if mode in {"profile", "resume", "answer", "assessment"}:
         save = store.checkpoints
 
         def crash(*args, **kwargs):

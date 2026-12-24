@@ -48,9 +48,12 @@ def registered_author_schema(stage, purpose, spec):
     if hasattr(spec, "model_dump"):
         spec = spec.model_dump()
     schema = AUTHOR_SCHEMAS.get((stage, purpose))
-    if stage == "prototype" and purpose == SELECT and spec["contracts"].get("reference_screens") in {"1", "2"}:
-        from .reference_previews import MatchedScreenReview, ScreenReview
-        schema = MatchedScreenReview if spec["contracts"]["reference_screens"] == "2" else ScreenReview
+    if stage == "prototype" and purpose == SELECT and "reference_screens" in spec["contracts"]:
+        from .reference_previews import REVIEW_SCHEMAS
+        schema = REVIEW_SCHEMAS.get(spec["contracts"]["reference_screens"])
+    elif stage == "prototype" and purpose == SELECT and spec["contracts"].get("reference_refill") == "1":
+        from .reference_previews import ReplacementSearch
+        schema = ReplacementSearch
     elif stage == "prototype" and purpose == CHOOSE and spec["contracts"].get("reference_design") == "3":
         from .reference_plan import ProductPlan
         schema = ProductPlan

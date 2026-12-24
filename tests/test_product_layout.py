@@ -3,7 +3,7 @@ import asyncio
 from copy import deepcopy
 
 import pytest
-from test_design_modes import PREVIEWS, THEME, URLS, fixture, guided, matched_screen, recommend
+from test_design_modes import PREVIEWS, THEME, URLS, assessed_screen, fixture, guided, recommend
 
 from auto_agents_2 import design_dialogue, reference_plan, reference_previews, visual_study
 from auto_agents_2.design_direction import CHOOSE
@@ -77,8 +77,8 @@ def test_sidebar_needs_a_comparison_unless_explicitly_chosen():
 @pytest.mark.parametrize("detail", [True, False])
 async def test_reject_unrequested_structure_then_accept_one_bound_recommendation(tmp_path, monkeypatch, detail):
     def review(context):
-        return reference_previews.MatchedScreenReview(screens=[
-            matched_screen("r1-page", density="conflict" if detail else "match")], replacement_urls=[])
+        return reference_previews.AssessmentReview(screens=[
+            assessed_screen("r1-page", density="conflict" if detail else "match")])
 
     def propose(schema, context):
         if schema is GuidedNomination:
@@ -97,7 +97,7 @@ async def test_reject_unrequested_structure_then_accept_one_bound_recommendation
     engine, rid, work, spec, calls, pages = fixture(tmp_path, monkeypatch, "reference", answers, propose, review=review)
     args = engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(), {"design_candidates": PREVIEWS}
     result = await prepare_study(*args, engine.config.load())
-    assert calls == [SELECT, "screens", CHOOSE, CHOOSE] and not answers
+    assert calls == [SELECT, "screens", "refill", CHOOSE, CHOOSE] and not answers
     assert sum("<title>参考适配方案</title>" in page for page in pages) == 1
     assert "推荐理由" in pages[-1] and "比较过的布局" in pages[-1]
     assert "手机单行&lt;script&gt;" in pages[-1] and "结构取舍" in pages[-1]
@@ -159,7 +159,7 @@ async def test_upgrade_unanswered_draft_once_preserving_selection_and_prior_acti
         answers.extend(["1", "accept"])
     study = await prepare_study(*args, engine.config.load())
     assert ("layout_review" in study["selection"]["plan"]) == upgrade
-    assert calls == [SELECT, "screens"] + ([CHOOSE] if upgrade else [])
+    assert calls == [SELECT, "screens", "refill"] + ([CHOOSE] if upgrade else [])
     assert study["primary"] == URLS[0] and not answers and not engine.store.pending(rid)
     [original] = owner
     assert engine.store.get(rid, original) == owner[original]

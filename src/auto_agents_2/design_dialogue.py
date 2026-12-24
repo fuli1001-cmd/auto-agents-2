@@ -481,6 +481,12 @@ def _reference_card(engine, root, key, entry, note):
         labels = {"match": "吻合", "partial": "需调整", "unknown": "图中未明", "conflict": "不符"}
         matches = " · ".join(name + " " + labels[note[key]] for key, name in SCREEN_DIMENSIONS.items())
         parts.append(f'<p><small>{matches}</small></p>')
+    if note.get("role") == "detail" and note.get("local_detail"):
+        reason = {"other": "主要任务不同", "unknown": "无法判断主要任务"}.get(note["task"])
+        reason = reason or {"fragment": "只展示部分界面", "unknown": "无法判断整页结构"}.get(note["coverage"])
+        if reason:
+            parts.append("<p>" + reason + "，仅供局部借鉴。</p>")
+        parts.append("<p>可借鉴　" + escape(note["local_detail"]) + "</p>")
     if note.get("fit") or note.get("limits"):
         expand = " open" if note.get("density") == "conflict" else ""
         parts.append(f"<details{expand}><summary>适用场景与局限</summary>")

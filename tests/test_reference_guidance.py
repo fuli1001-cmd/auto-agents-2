@@ -3,7 +3,17 @@ import asyncio
 from copy import deepcopy
 
 import pytest
-from test_design_modes import PREVIEWS, THEME, URLS, adapt, fixture, guided, matched_screen, recommend
+from test_design_modes import (
+    PREVIEWS,
+    THEME,
+    URLS,
+    adapt,
+    assessed_screen,
+    fixture,
+    guided,
+    matched_screen,
+    recommend,
+)
 
 from auto_agents_2 import design_dialogue, reference_options, reference_plan, reference_previews
 from auto_agents_2.design_direction import CHOOSE
@@ -69,8 +79,7 @@ def test_density_fallback_never_displaces_a_better_view_or_becomes_a_main():
 
 async def test_delegation_does_not_promote_a_density_conflict(tmp_path, monkeypatch):
     def review(context):
-        return reference_previews.MatchedScreenReview(
-            screens=[matched_screen("r1-page", density="conflict")], replacement_urls=[])
+        return reference_previews.AssessmentReview(screens=[assessed_screen("r1-page", density="conflict")])
 
     def propose(schema, context):
         if schema is GuidedNomination:
@@ -83,11 +92,16 @@ async def test_delegation_does_not_promote_a_density_conflict(tmp_path, monkeypa
                                 {"design_candidates": PREVIEWS}, engine.config.load())
     first = engine.store.question(study["design_input"]["receipts"][0]["question"])
     assert "直接按项目需求设计" in first["prompt"] and "局部参考" in pages[0]
-    assert calls == [SELECT, "screens", CHOOSE] and study["primary"] == "project"
+    assert calls == [SELECT, "screens", "refill", CHOOSE] and study["primary"] == "project"
 
 
 @pytest.mark.parametrize("stop", ["pause", "pending", "answered"])
 async def test_two_frozen_reviews_upgrade_only_before_a_reference_choice(tmp_path, monkeypatch, stop):
+    # Build an actual pre-split request. Resume without this patch must use its combined result.
+    def combined_request(nomination, views, table, constraints, earlier):
+        return {"key_page": nomination.key_page, "reference_views": views, "design_constraints": constraints,
+                "allow_replacements": table["r1"]["url"] == URLS[0], "instruction": "Legacy combined review"}
+
     def review(context):
         first = context["allow_replacements"]
         screens = [matched_screen(k, density="conflict", hierarchy="partial", limits="封面下有多行文字")
@@ -122,6 +136,7 @@ async def test_two_frozen_reviews_upgrade_only_before_a_reference_choice(tmp_pat
         raise asyncio.CancelledError
 
     with monkeypatch.context() as patch:
+        patch.setattr(reference_previews, "assessment_request", combined_request)
         patch.setattr(reference_previews, "gallery", lambda *args: gallery(*args, previous=True))
         patch.setattr(design_dialogue.Dialogue, "choose_reference", old_menu)
         if stop == "pending":
@@ -211,9 +226,9 @@ async def test_accept_recommendation_once_and_catch_changed_preferences(tmp_path
 
 async def test_mix_recommends_scopes_by_number_and_keeps_confirmation(tmp_path, monkeypatch):
     def review(context):
-        return reference_previews.MatchedScreenReview(screens=[
-            matched_screen("r1-page"), matched_screen("r2-page"), matched_screen("r3-page", density="conflict")
-        ], replacement_urls=[])
+        return reference_previews.AssessmentReview(screens=[
+            assessed_screen("r1-page"), assessed_screen("r2-page"), assessed_screen("r3-page", density="conflict")
+        ])
 
     def propose(schema, context):
         if schema is GuidedNomination:
@@ -244,7 +259,7 @@ async def test_mix_recommends_scopes_by_number_and_keeps_confirmation(tmp_path, 
     args = engine, rid, work, engine.store.get(rid, "baseline"), spec.model_dump(), {"design_candidates": PREVIEWS}
     study = await prepare_study(*args, engine.config.load())
     assert study == await prepare_study(*args, engine.config.load())
-    assert not list(keys) and calls == [SELECT, "screens", CHOOSE]
+    assert not list(keys) and calls == [SELECT, "screens", "refill", CHOOSE]
     assert "confirmation" in study["design_input"]
     assert study["design_input"]["preferences"][0]["source"] == "recommended"
     assert study["materials"]["source_ids"] == [URLS[0], URLS[2]]
