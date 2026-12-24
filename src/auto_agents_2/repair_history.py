@@ -851,8 +851,8 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
                                              key, METHOD_PROTOCOL, context, guards)
         if study and pending.get("repair_review"):
             from . import prototype_simulation as simulation
-            version = simulation.PROTOCOL
-            operation = "repair/diagnosis/" + digest([version, permit_key, comparison])
+            operation = "repair/diagnosis/" + digest([simulation.PROTOCOL, permit_key, comparison])
+            bound = "repair/diagnosis/" + digest([simulation.TARGET_PROTOCOL, permit_key, comparison])
             retained = store.get(rid, operation)
             # Older controllers diagnosed from the intake workspace alone. Never replace a
             # successful unspent method, an unfinished call or an unresolved prerequisite.
@@ -865,11 +865,9 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
                                "instruction": context["instruction"] + simulation.INSTRUCTIONS}
                     if occupied:
                         request["occupied_method"] = result.model_dump()
-                    result = await _method_diagnosis(engine, rid, ref, intake, False, permit_key,
-                                                     operation, version, request, guards, schema=InteractionAssessment)
-                    if result.prerequisite == "in_scope":
-                        simulation.validate(result, inputs["prototype_interactions"])
-            if retained and not isinstance(result, InteractionAssessment):
+                    result = await _interaction_diagnosis(engine, rid, ref, intake, permit_key, operation, bound,
+                                                          retained, request, guards)
+            if (retained or store.get(rid, bound)) and not isinstance(result, InteractionAssessment):
                 raise StateConflict("原型交互诊断失去了原有的审查和场景绑定。")
         # A completed legacy missing-evidence diagnosis keeps its original receipt.
         # The same repair attempt can use a new read-only request with verified study material.
@@ -903,6 +901,67 @@ async def diagnose(engine, rid, failure, observed, prior, permit_key, choices, g
                                      intake_key, INTAKE_METHOD_PROTOCOL, enriched, guards)
     validate(result, validation, changed)
     guards.update(validation_guards)
+    return result
+
+
+async def _interaction_diagnosis(engine, rid, ref, intake, permit, operation, bound, retained, request, guards):
+    from . import prototype_simulation as simulation
+
+    async def assess(key, version, context):
+        result = await _method_diagnosis(engine, rid, ref, intake, False, permit, key, version, context, guards,
+                                        schema=InteractionAssessment)
+        if result.prerequisite == "in_scope":
+            simulation.validate(result, context["prototype_interactions"])
+        return result
+
+    target = simulation.shared_target(request)
+    if not target and engine.store.get(rid, bound) is not None:
+        raise StateConflict("原型交互诊断失去了已绑定的修订目标。")
+    rejected = None
+    if retained is not None or not target:
+        original = await assess(operation, simulation.PROTOCOL, request)
+        if target and original.action == "prototype" and original.prerequisite == "in_scope":
+            # Only an exact source location from the sole previous observation can explain this old stop.
+            (topic, prior), = request["previous"].items()
+            fact, = prior["observations"]
+            facts = {item["id"]: item for item in request["current"][topic]}
+            try:
+                validate(original, request)
+            except UnboundPreviousTarget:
+                if all(row.previous_id == fact["id"] and row.target == target and row.change_supported
+                       and row.relationship != "insufficient_evidence"
+                       and row.previous_target in {target, fact["location"]}
+                       and _quotes_fact(row.current_fact, facts[row.current_id]) and _quotes_fact(row.previous_fact, fact)
+                       for row in original.comparisons):
+                    rejected = original
+            except RecoveryPathExhausted:
+                pass  # The normal validator below owns all other decisions, including occupied trials.
+        if rejected is None:
+            if engine.store.get(rid, bound) is not None:
+                raise StateConflict("原型交互诊断无法复核先前的目标引用错误。")
+            return original
+    else:
+        # A missing registration never frees an already used legacy operation.
+        from .design_rejection import _claims
+        store = engine.store
+        with store.connect() as db:
+            db.execute("BEGIN")
+            if (_claims(store, db, rid, operation)
+                    or any(store.checkpoint_get_db(db, rid, key) is not None
+                           for key in ("invocation/" + operation, "provider-result/" + operation))
+                    or db.execute("SELECT 1 FROM events WHERE run_id=? AND kind='agent.started' "
+                                  "AND json_extract(data,'$.operation')=? LIMIT 1", (rid, operation)).fetchone()):
+                raise StateConflict("原型交互诊断失去了原派发记录。")
+        guards[operation] = None
+    result = await assess(bound, simulation.TARGET_PROTOCOL, simulation.target_request(request, target, rejected))
+    if result.prerequisite == "in_scope" and rejected:
+        old = {row.current_id: row for row in rejected.comparisons}
+        for row in result.comparisons:
+            prior = old.get(row.current_id)
+            if (not prior or row.previous_strategy != prior.previous_strategy
+                    or row.strategy != prior.strategy and row.next_method.strip() == prior.next_method.strip()):
+                raise RecoveryPathExhausted({"comparison": result.comparison_hash},
+                                            "原型交互诊断改变了历史策略或只改写了修法分类。")
     return result
 
 
@@ -953,12 +1012,16 @@ def ticket(store, db, get, rows, stage, context, schema, run, operation, access,
         raise StateConflict("Repair diagnosis lost its accepted source")
     version = METHOD_PROTOCOL if schema is MethodAssessment else VERSION
     if schema is InteractionAssessment or "prototype_interactions" in context:
-        from .prototype_simulation import PROTOCOL
+        from .prototype_simulation import PROTOCOL, TARGET_PROTOCOL, shared_target
         if (schema is not InteractionAssessment or rejected or not context.get("prototype_interactions")
                 or not {"prototype/pending", "prototype_browser_report", "replanning/pending", "clarify"}
                 <= record.get("guards", {}).keys()):
             raise StateConflict("原型交互诊断缺少封存的审查依据。")
         version = PROTOCOL
+        if "prototype_method_target" in context:
+            if not context["prototype_method_target"] or shared_target(context) != context["prototype_method_target"]:
+                raise StateConflict("原型交互诊断的条款归属已变化。")
+            version = TARGET_PROTOCOL
     elif rejected and schema is MethodAssessment and context.get("previous_method_targets"):
         version = INTAKE_METHOD_PROTOCOL
     elif not rejected and schema is MethodAssessment and context.get("visual_study_evidence"):

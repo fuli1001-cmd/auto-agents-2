@@ -733,6 +733,8 @@ class ResponseFields:
                 ref = props["comparisons"]["items"]["$ref"].split("/")[-1]
                 item = deepcopy(self.defs[ref])
                 remove(item, "current_id")
+                if ref == "InteractionComparison" and (target := ctx.get("prototype_method_target")):
+                    self.fixed(item, target=target, previous_target=target)
                 previous = {f"p{i}": identity for i, identity in enumerate(sorted({
                     r["id"] for topic in ctx["previous"].values() for r in topic["observations"]}), 1)}
                 self.guide["previous_observations"] = previous

@@ -9,6 +9,7 @@ from .prototype_contract import SIMULATION_SCOPE, source_context
 from .util import digest
 
 PROTOCOL = "prototype-interaction-method-v1"
+TARGET_PROTOCOL = "prototype-interaction-method-v2"
 INSTRUCTIONS = SIMULATION_SCOPE + (
     " For each current_id in prototype_interactions give a boundary judgment. Other comparisons require "
     "boundary=null. Read the supplied sealed excerpts and executed controls. The working directory holds "
@@ -27,6 +28,37 @@ INSTRUCTIONS = SIMULATION_SCOPE + (
     "blocked. Preserve its evidence and do not repeat it. Leave uncertainty explicit. An unavailable "
     "or already tried remedy cannot be made new by changing the input or the strategy label."
 )
+
+
+def shared_target(request):
+    """One reviewed clause on both sides leaves no target selection to the reviewer."""
+    if len(request["previous"]) != 1 or "occupied_method" in request:
+        return None
+    topic, prior = next(iter(request["previous"].items()))
+    current = request["current"][topic]
+    targets = request["method_targets"][topic]
+    if (len(targets) != 1 or prior.get("action") != "prototype" or prior.get("methods_tried")
+            or len(prior["observations"]) != 1 or not current
+            or not all(row["id"] in request["prototype_interactions"] for row in current)):
+        return None
+    target = next(iter(targets))
+    if target.startswith("criterion/clause:") and all(
+            row.get("review") and "criterion/" + row.get("clause", "") == target
+            for row in [*current, *prior["observations"]]):
+        return target
+
+
+def target_request(request, target, rejected=None):
+    rule = (" The controller binds target and previous_target to prototype_method_target for all comparisons. "
+            "File locations identify observations. Compare strategies on the same clause. A different cause "
+            "alone does not authorize repeating a strategy. Preserve uncertainty and report insufficient "
+            "evidence if no materially different, testable approach is supported.")
+    if rejected:
+        request = {**request, "rejected_method": rejected.model_dump()}
+        rule += (" The earlier diagnosis cited a file location as previous_target and was rejected. Preserve "
+                 "its previous_strategy for each comparison. Reassess the proposed methods against the "
+                 "executed controls and sealed source. Do not relabel an unchanged method.")
+    return {**request, "prototype_method_target": target, "instruction": request["instruction"] + rule}
 
 
 def author_repair(basis, feedback):
