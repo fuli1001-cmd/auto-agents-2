@@ -1,0 +1,94 @@
+{
+  "before": "6b44f094b08d8112aef749e783f71bed0bcf1f5b",
+  "after": "dd732baebb7134d93007957d2acb907c73c100dc",
+  "stage": "reference screenshot assessment, no replacement search",
+  "models": {
+    "sol": "gpt-6.2-sol",
+    "astra": "gpt-6.3-astra"
+  },
+  "effort": "max",
+  "target": "iMovie projects, 872x436 illustration (part) or 1440x900 screenshot (full)",
+  "other_controls": [
+    "Synthesia library",
+    "Frame.io review",
+    "article first view"
+  ],
+  "input_sets": {
+    "part": "be089f6d47c4709839e32c39c11728918e9d3b05c84525751e23ed0826b45c09",
+    "full": "bebb9ddf340e5aed82553250a6a593675dee14abb74a6b68569c0b87d0912cdc"
+  },
+  "order": [
+    "sol-part-1",
+    "astra-full-1",
+    "astra-part-1",
+    "sol-full-1",
+    "sol-full-2",
+    "astra-part-2",
+    "astra-full-2",
+    "sol-part-2",
+    "astra-part-3",
+    "sol-part-3",
+    "sol-full-3",
+    "astra-full-3"
+  ],
+  "fields": [
+    "iMovie",
+    "layout",
+    "hierarchy",
+    "density",
+    "task",
+    "coverage",
+    "Synthesia",
+    "Frame.io",
+    "article",
+    "main_count",
+    "detail_count",
+    "tokens"
+  ],
+  "runs": {
+    "before": {
+      "schema": "d1353f58e88d8eb0d2c87e26dcc57c4f6d3af333c55bd7f6b7f012b8d4c53c43",
+      "review_instructions": "1c5daa1d92407b96fbd846c70e5d422b398444a64745f3b6007693c1b9461f41",
+      "prompts": {
+        "part": "e644ff285fa3a323d489dff63b6080af8db19ff84b116c38542a1a020e16c97e",
+        "full": "b45561a29466a3a254db9fe429f7b0a6ed75f5c37d8b58fcac5e68265a0c9e8c"
+      },
+      "observations": [
+        ["detail", "conflict", "partial", "partial", null, null, "detail", "detail", "omitted", 0, 3, 48673],
+        ["detail", "conflict", "partial", "partial", null, null, "main", "detail", "omitted", 1, 2, 42642],
+        ["detail", "match", "partial", "partial", null, null, "detail", "detail", "omitted", 0, 3, 41818],
+        ["detail", "conflict", "partial", "partial", null, null, "detail", "detail", "omitted", 0, 3, 46811],
+        ["main", "match", "partial", "partial", null, null, "detail", "detail", "omitted", 1, 2, 50126],
+        ["detail", "conflict", "partial", "partial", null, null, "detail", "detail", "omitted", 0, 3, 42602],
+        ["detail", "conflict", "partial", "partial", null, null, "detail", "detail", "omitted", 0, 3, 42777],
+        ["detail", "conflict", "partial", "partial", null, null, "detail", "detail", "omitted", 0, 3, 48209],
+        ["main", "match", "partial", "match", null, null, "detail", "detail", "omitted", 1, 2, 43435],
+        ["detail", "match", "partial", "conflict", null, null, "detail", "detail", "omitted", 0, 3, 46684],
+        ["detail", "conflict", "partial", "conflict", null, null, "detail", "detail", "omitted", 0, 3, 50656],
+        ["detail", "partial", "conflict", "partial", null, null, "main", "detail", "omitted", 1, 2, 42164]
+      ]
+    },
+    "after": {
+      "schema": "587e7ec702df5ccd7268e2e33dff60653b9debe0ea68bb36eaca77ea4fec848d",
+      "review_instructions": "e3774d88d42b94f6117b949649fb172d88cc888a27fe5317005badaec7335e2d",
+      "prompts": {
+        "part": "22201cb61c0701d167e5ba8b206d1e6576d129c5432e18dd62b610cd01382a1d",
+        "full": "dba0ba4ff16a519afde44c8e8401405f82e4fb2554f9d249c8738920bdfc4c2f"
+      },
+      "observations": [
+        ["main", "match", "match", "partial", "same", "page", "main", "detail", "omitted", 2, 1, 42181],
+        ["main", "match", "match", "partial", "same", "page", "main", "detail", "omitted", 2, 1, 35221],
+        ["main", "match", "match", "partial", "same", "page", "main", "detail", "omitted", 2, 1, 34544],
+        ["main", "match", "match", "partial", "same", "page", "main", "detail", "omitted", 2, 1, 40512],
+        ["main", "match", "match", "partial", "same", "page", "main", "detail", "omitted", 2, 1, 42104],
+        ["detail", "match", "match", "partial", "same", "fragment", "main", "detail", "omitted", 1, 2, 33529],
+        ["main", "match", "match", "partial", "same", "page", "main", "detail", "omitted", 2, 1, 34613],
+        ["main", "match", "match", "partial", "same", "page", "main", "detail", "omitted", 2, 1, 38875],
+        ["main", "match", "match", "partial", "same", "page", "main", "detail", "omitted", 2, 1, 33879],
+        ["detail", "match", "match", "partial", "unknown", "page", "main", "detail", "omitted", 1, 2, 41645],
+        ["main", "match", "match", "partial", "same", "page", "main", "detail", "omitted", 2, 1, 40955],
+        ["main", "match", "match", "partial", "same", "page", "main", "detail", "omitted", 2, 1, 35183]
+      ]
+    }
+  }
+}
