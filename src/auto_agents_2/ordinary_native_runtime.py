@@ -214,8 +214,8 @@ def prepare_adapter_inputs(ticket, effective, business, argv):
     # with the outer review-only projection without weakening either boundary.
     argv = _codex_review_argv(ticket, effective, app, argv)
     if business.purpose == "metadata_correction" and business.stage == "provider_research":
-        from .research_interruption import CHILD
-        if business.operation == CHILD:
+        from .research_interruption import CHILD, classification_operation
+        if business.operation == CHILD or classification_operation(business.operation):
             if ticket.kind != "codex" or ticket.role != "read_only" or argv[-1] != "-":
                 raise PolicyViolation("Interrupted research indexing requires a read-only Codex request")
             argv = (*argv[:-1], "-c", 'web_search="disabled"', "-")

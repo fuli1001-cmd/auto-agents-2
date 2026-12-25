@@ -155,10 +155,26 @@ class Round:
         return self.logical_attempt or digest([self.operation, self.access.input_seal, self.key])
 
 
+def codex_ticket(current, get, provider, selection):
+    """Rebuild the original public read-only ticket with its pre-dispatch slots vacant."""
+    from .ordinary_provider_ticket import OrdinaryTicket
+
+    store, run, child = current.engine.store, current.run, current.operation
+    slot = "infra/" + child + "/" + provider
+    guards = {**current.guards, **current.state["observations"], current.key: digest(current.state)}
+    for name in ("skills/policy", "control/cancel", "workspace-candidate/" + current.access.candidate.id):
+        guards[name] = digest(get(name))
+    guards.update(dict.fromkeys((slot, "invocation/" + child, "provider-result/" + child), digest(None)))
+    wire = strict_schema(current.schema)
+    return OrdinaryTicket(1, store.root, run, current.stage, child, "read_only", current.access.purpose,
+        current.work, provider, "codex", selection, current.attempt,
+        digest(current.access.model_dump()), digest(current.access.input_seal), digest(wire),
+        digest([current.context, wire]), current.key, tuple(sorted(guards.items())), tuple(sorted(current.authority.items())))
+
+
 def _require_reconnect_receipt(current, db, get, rows, fact):
     """Bind the discarded reply to its original ticket. Never reopen that attempt."""
     from .design_rejection import _claims
-    from .ordinary_provider_ticket import OrdinaryTicket
 
     store, run, child = current.engine.store, current.run, current.operation
     provider, attempt = fact["provider"], fact["attempt"]
@@ -169,17 +185,7 @@ def _require_reconnect_receipt(current, db, get, rows, fact):
     if (not verified_websocket_reconnect(fact) or current.access.mode != "read_only" or current.access.lease
             or _claims(store, db, run, child) != {slot: claim}):
         raise StateConflict("补审的重连记录无法核实。")
-
-    # Reconstruct only the public ownership digest, with the three pre-dispatch slots vacant.
-    guards = {**current.guards, **current.state["observations"], current.key: digest(current.state)}
-    for name in ("skills/policy", "control/cancel", "workspace-candidate/" + current.access.candidate.id):
-        guards[name] = digest(get(name))
-    guards.update(dict.fromkeys((slot, "invocation/" + child, "provider-result/" + child), digest(None)))
-    wire = strict_schema(current.schema)
-    ticket = OrdinaryTicket(1, store.root, run, current.stage, child, "read_only", current.access.purpose,
-        current.work, provider, "codex", cleanup["config_hash"], current.attempt,
-        digest(current.access.model_dump()), digest(current.access.input_seal), digest(wire),
-        digest([current.context, wire]), current.key, tuple(sorted(guards.items())), tuple(sorted(current.authority.items())))
+    ticket = codex_ticket(current, get, provider, cleanup["config_hash"])
     if claim.get("owner") != digest(ticket.public_record()):
         raise StateConflict("补审的原始派发依据已变化。")
 

@@ -78,6 +78,14 @@ class ResearchFollowup(Record):
     reason: str = Field(min_length=1)
 
 
+class ClassifiedDraftMetadata(DocumentMetadata):
+    research_followup: list[ResearchFollowup] = Field(min_length=1)
+
+
+class ClassifiedScopedDraft(ClassifiedDraftMetadata):
+    research_operations: ResearchChecklist
+
+
 class ClassifiedRecoveryMetadata(ResearchRecoveryMetadata):
     """Controller materialization only. Never offered as an author schema."""
     research_followup: list[ResearchFollowup] = Field(min_length=1)
@@ -136,10 +144,21 @@ def origin(url):
     return f"{value.scheme.lower()}://{host}:{value.port or (443 if value.scheme.lower() == 'https' else 80)}"
 
 
+def _followup_criteria(body, context):
+    for i, gap in enumerate(context.get("research", {}).get("research_followup", []), 1):
+        body["criteria"].append({"id": f"stage:research-gap:{i}", "kind": "research_evidence",
+            "owner": "provider_research", "source": "candidate", "statement": gap["information"],
+            "instruction": "Independently check this proposed classification and its exact scheduled evidence "
+                "in research.research_followup. Reject missing required research, unsupported source substitutions, "
+                "unsafe route or cost assumptions and unsupported deferral. Require an explicit unknown in the "
+                "report for undocumented limits. A later check is mandatory and has not yet passed."})
+
+
 def extend_basis(body, context):
     """Use the existing independent authority assessment, with finite claim criteria."""
     recovery = context.get(CONTEXT)
     if not recovery:
+        _followup_criteria(body, context)
         return
     body["observations"][CONTEXT] = digest(recovery)
     text = "\n".join(row["source"]["claim"] for row in recovery["claims"])
@@ -155,13 +174,7 @@ def extend_basis(body, context):
                 "goal and explicit source constraint. Do not defer this assessment, infer success from acquisition, "
                 "or accept blocked/missing facts. Use an evidence_gap/defect finding for an unresolved disposition, "
                 "quoting the original claim. failed_research is historical evidence, not a source_dispute target."})
-    for i, gap in enumerate(context.get("research", {}).get("research_followup", []), 1):
-        body["criteria"].append({"id": f"stage:research-gap:{i}", "kind": "research_evidence",
-            "owner": "provider_research", "source": "candidate", "statement": gap["information"],
-            "instruction": "Independently check this proposed classification and its exact scheduled evidence "
-                "in research.research_followup. Reject missing required research, unsupported source substitutions, "
-                "unsafe route or cost assumptions and unsupported deferral. Require an explicit unknown in the "
-                "report for undocumented limits. A later check is mandatory and has not yet passed."})
+    _followup_criteria(body, context)
     replacement = recovery.get("source_replacement")
     if replacement:
         requirements = replacement["original_requirements"]["requirements"]

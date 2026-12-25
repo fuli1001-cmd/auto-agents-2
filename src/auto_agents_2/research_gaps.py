@@ -9,7 +9,7 @@ from . import research_acquisition as acquisition
 from .acceptance_clauses import ORDER
 from .authoring import author_context
 from .candidate_workspace import CandidateSpec, WorkspaceAccess
-from .faults import StateConflict
+from .faults import HumanIntervention, HumanRequirement, StateConflict
 from .model_selection import progress_binding
 from .models import Record
 from .util import digest
@@ -28,6 +28,17 @@ INSTRUCTION = (
     "from schedule for nonblocking items. Include the research row for documented_unknown and later rows for "
     "any later evidence. If any part blocks, the whole item blocks. Explain what is unverified, why and how "
     "to check it. Preserve original claims and explicit concerns. Independent review remains mandatory."
+)
+INDEX_INSTRUCTION = (
+    "Classify every original concern about the indexed draft, including all parts of compound questions. "
+    "The report and index are unverified proposals. Source collection and independent review are still pending. "
+    "Do not use web search, open URLs, run commands or edit files. Select required_now for a missing product "
+    "choice, an unsupported fact essential to route selection, cost or safety, or an unclear obligation. "
+    "Only use documented_unknown when the research clause explicitly allows recording this uncertainty "
+    "and the draft makes it clear. Select its research schedule row. Use later_verification only for evidence "
+    "due later, such as actual account access, runtime tests or observed media quality. Select the relevant "
+    "later schedule rows. Explain which evidence remains missing and how to verify it. If any part blocks, "
+    "mark the entire item required_now. Never turn a missing observation into a pass."
 )
 
 
@@ -60,13 +71,8 @@ def _valid_target(choice, schedule):
             and (STAGE in due) == (choice.disposition == "documented_unknown"))
 
 
-def materialize(original, decisions, schedule):
-    """Only the controller moves exact gap text to existing obligations, never to a verified fact."""
-    resolution = original["acquisition_resolution"]
-    gaps = resolution["missing_information"]
-    _require(gaps and resolution["status"] == "blocked"
-             and all(c["disposition"] != "blocked" for c in resolution["claims"])
-             and set(decisions) == {f"g{i}" for i in range(1, len(gaps) + 1)})
+def _followup(gaps, decisions, schedule):
+    _require(gaps and set(decisions) == {f"g{i}" for i in range(1, len(gaps) + 1)})
     followup = []
     for i, information in enumerate(gaps, 1):
         choice = GapChoice.model_validate(decisions[f"g{i}"])
@@ -74,10 +80,24 @@ def materialize(original, decisions, schedule):
         rows = [schedule[key] for key in choice.schedule_rows]
         followup.append({"information": information, "disposition": choice.disposition,
                          "reason": choice.reason, "evidence_rows": rows})
+    return followup
+
+
+def materialize(original, decisions, schedule):
+    """Only the controller moves exact gap text to existing obligations, never to a verified fact."""
+    resolution = original["acquisition_resolution"]
+    _require(resolution["status"] == "blocked" and all(c["disposition"] != "blocked" for c in resolution["claims"]))
+    followup = _followup(resolution["missing_information"], decisions, schedule)
     schema = acquisition.recovery_schema(scoped="research_operations" in original, classified=True)
     return schema.model_validate({
         **original, "research_followup": followup,
         "acquisition_resolution": {**resolution, "status": "ready", "missing_information": []}})
+
+
+def indexed_document(original, decisions, schedule):
+    followup = _followup(original["questions"], decisions, schedule)
+    schema = acquisition.ClassifiedScopedDraft if "research_operations" in original else acquisition.ClassifiedDraftMetadata
+    return schema.model_validate({**original, "questions": [], "research_followup": followup})
 
 
 def _writer(engine, rid, pending, ref, record):
@@ -166,33 +186,90 @@ async def classify(engine, rid, recovery, pending, ref, document):
     writer = _writer(engine, rid, pending, ref, record)
     key = PREFIX + digest([record["id"], pending["candidate"]])
     authority = pending["authority_sources"]
-    spec = store.get(rid, "clarify")
-    schedule = _schedule(spec)
-    gaps = {f"g{i}": text for i, text in enumerate(resolution.missing_information, 1)}
     guards = {**writer, PENDING: digest(pending), acquisition.PREFIX + record["id"]: digest(record),
               acquisition.CURRENT: digest(store.get(rid, acquisition.CURRENT)),
               "workspace-candidate/" + ref.id: digest(engine.authoring.candidates.record(ref))}
-    state = store.get(rid, key)
-    binding = {"episode": record["id"], "authority": authority, "proposal": digest(pending["document"]),
-               "writer": writer, "parent": digest(guards),
-               **progress_binding(engine, rid, STAGE, state)}
     access = WorkspaceAccess(mode="read_only", purpose="metadata_correction", candidate=ref, input_seal=ref.seal)
+    saved, schedule = await _classify(engine, rid, key, access, authority, guards, pending["document"], writer=writer)
+    if saved.get("blocked"):
+        recovery.block(rid, "调研阶段仍缺少必要依据。", pending["document"],
+                       gap_review={"receipt": key, "items": saved["items"]})
+    result = materialize(pending["document"], saved["items"], schedule)
+    _require(engine.artifacts.json(saved["result"]) == result.model_dump())
+    updated = {**pending, "document": result.model_dump(), "gap_review": digest(saved)}
+
+    def guard(db, _):
+        review_completion.require_sources(store, db, rid, authority)
+        get = store.checkpoint_get_db
+        _require(get(db, rid, key) == saved and not get(db, rid, "control/cancel")
+                 and all(digest(get(db, rid, name)) == sha for name, sha in
+                         {**guards, **saved["observations"]}.items()))
+        return {}
+
+    store.checkpoints(rid, {PENDING: updated}, publication=guard,
+                      event=("research.gaps_classified", {"count": len(resolution.missing_information), "receipt": key}))
+    return updated, result
+
+
+async def classify_index(engine, rid, access, pending, original, report, guards):
+    from .research_interruption import GAPS
+
+    saved, schedule = await _classify(engine, rid, GAPS, access, pending["authority_sources"], guards,
+                                      original, draft=report)
+    _require(saved["observations"] and engine.artifacts.json(saved["original"]) == original)
+    if saved.get("blocked"):
+        raise HumanIntervention(HumanRequirement(kind="external_input",
+            reason="调研草稿仍缺少当前阶段必须核实的依据。", action="核对标为 required_now 的原始问题及理由。",
+            resume_condition="缺口有了新依据并通过调研核验和独立审查。", evidence_refs=[GAPS],
+            evidence={"missing_information": original["questions"], "gap_review": {
+                "receipt": GAPS, "items": saved["items"]}}), reason_code="research_acquisition_blocked", phase=STAGE)
+    result = indexed_document(original, saved["items"], schedule).model_dump()
+    _require(engine.artifacts.json(saved["result"]) == result)
+    return result, {GAPS: digest(saved), **saved["observations"]}
+
+
+async def _classify(engine, rid, key, access, authority, guards, original, *, draft=None, writer=None):
+    from . import research_index_recovery
+
+    ref = access.candidate
+    spec = engine.store.get(rid, "clarify")
+    schedule = _schedule(spec)
+    state = engine.store.get(rid, key)
+    binding = {"authority": authority, "proposal": digest(original), "parent": digest(guards),
+               **progress_binding(engine, rid, STAGE, state)}
+    if draft is not None:
+        questions = original["questions"]
+        _require(draft and schedule and questions and all(q.strip() for q in questions))
+        binding.update(draft=digest(draft), schedule=digest(schedule))
+        inputs = {"draft": draft, "instruction": INDEX_INSTRUCTION}
+        run_round = research_index_recovery.run_round
+        assemble = indexed_document
+    else:
+        resolution = original["acquisition_resolution"]
+        questions = resolution["missing_information"]
+        binding.update(episode=resolution["episode_id"], writer=writer)
+        inputs = {"original_resolution": resolution, "instruction": INSTRUCTION}
+        run_round = completion_dispatch.run_round
+        assemble = materialize
+    gaps = {f"g{i}": text for i, text in enumerate(questions, 1)}
     session = review_completion.Session(engine, rid, key, access, binding, guards, authority, "metadata", len(gaps))
     if state is None:
         state = {**binding, "round": 1, "items": {}, "observations": {}, "no_progress": 0,
-                 "original": engine.artifacts.put(pending["document"], "research_gap_proposal")}
+                 "original": engine.artifacts.put(original, "research_gap_proposal")}
         session.save(None, state)
 
     async def step(old):
         missing = {k: v for k, v in gaps.items() if k not in old["items"]}
         request = {"specification": spec, "workspace_metadata_correction": {
-            "candidate_seal": ref.seal, "report": research_report.PATH, "instruction": INSTRUCTION,
+            "candidate_seal": ref.seal, "report": research_report.PATH,
             "research_gaps": missing, "schedule": schedule, "retained_decisions": old["items"],
-            "original_resolution": resolution.model_dump(), "sources": pending["document"]["sources"],
+            **inputs, "sources": original["sources"],
             "corrections": old.get("corrections", {})}}
         op = key + "/round/" + str(old["round"])
         request, schema = engine._prepare_invocation_context(STAGE, request, GapAnswers, Path(ref.source), rid, op, access)
-        part, evidence = await completion_dispatch.run_round(completion_dispatch.Round(
+        if draft is not None:
+            request["controller_research_output"] = {"mode": "read_only_classification", "report_path": research_report.PATH}
+        part, evidence = await run_round(completion_dispatch.Round(
             engine, rid, STAGE, op, access, request, schema, key, old, guards, authority))
         items = dict(old["items"])
         errors = {}
@@ -213,30 +290,10 @@ async def classify(engine, rid, recovery, pending, ref, document):
             updated["blocked"] = True
             updated["result"] = old["original"]
         elif items.keys() == gaps.keys():
-            result = materialize(pending["document"], items, schedule)
+            result = assemble(original, items, schedule)
             updated["result"] = engine.artifacts.put(result.model_dump(), "research_gap_resolution")
         elif review_completion.stalled(updated):
             updated["stopped"] = "调研缺口连续两轮没有补齐，未判断的事项仍待核实。"
         return updated
 
-    def publish(saved):
-        if saved.get("blocked"):
-            recovery.block(rid, "调研阶段仍缺少必要依据。", pending["document"],
-                           gap_review={"receipt": key, "items": saved["items"]})
-        result = materialize(pending["document"], saved["items"], schedule)
-        _require(engine.artifacts.json(saved["result"]) == result.model_dump())
-        updated = {**pending, "document": result.model_dump(), "gap_review": digest(saved)}
-
-        def guard(db, _):
-            review_completion.require_sources(store, db, rid, authority)
-            get = store.checkpoint_get_db
-            _require(get(db, rid, key) == saved and not get(db, rid, "control/cancel")
-                     and all(digest(get(db, rid, name)) == sha for name, sha in
-                             {**guards, **saved["observations"]}.items()))
-            return {}
-
-        store.checkpoints(rid, {PENDING: updated}, publication=guard,
-                          event=("research.gaps_classified", {"count": len(gaps), "receipt": key}))
-        return updated, result
-
-    return await session.run_to_completion(state, step, publish)
+    return await session.run_to_completion(state, step, lambda saved: (saved, schedule))

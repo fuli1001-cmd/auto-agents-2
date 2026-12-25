@@ -45,7 +45,8 @@ def agent_label(data):
     stage, operation = data["stage"], data.get("operation", "")
     label = STAGE_LABELS.get(stage, "正在处理项目")
     if stage == "provider_research" and operation.startswith("research-interruption/"):
-        label = "只读整理调研草稿的来源和接口规则"
+        label = ("按验收阶段核对调研待确认事项" if "/classification/" in operation
+                 else "只读整理调研草稿的来源和接口规则")
     if stage == "prototype" and operation.startswith("ui_design/study/"):
         if "/screens/workspace/" in operation:
             label = "核对补充参考截图" if "/more/screens/" in operation else "核对参考截图"
@@ -277,6 +278,8 @@ class ProgressDisplay:
                 fallback = ("未取得可用的模型结果，具体原因尚未确认" if kind == "agent.finished"
                             else "操作未能完成，具体原因尚未确认")
                 reason = FAILURE_REASONS.get(data.get("diagnostic"), fallback)
+                if kind == "agent.finished" and data.get("complete") and data.get("diagnostic") == "provider 正在重试或重连":
+                    reason = "模型已返回答复，重连记录尚未通过核对"
             elif outcome == "unpassed":
                 reason = FAILURE_REASONS.get(data.get("diagnostic"))
             self.finish(key, when, outcome, reason)
@@ -346,6 +349,8 @@ class ProgressDisplay:
                 self.message("原调用曾提示认证或权限异常，原因未核实。只读补全将禁用网页搜索。")
         elif kind == "research.draft_indexed":
             self.message("已整理草稿的来源清单，仍需核实原文并独立审查。")
+        elif kind == "research.local_proposal_recovered":
+            self.message("已从本机完成记录核对并保留调研答复，未重发原请求。原始诊断仍保留，答复仍须核验。")
         elif kind == "clarify.review_scope":
             if data.get("global_recheck"):
                 self.message(f"全局约定有变化，先核对 {data['changed']} 项改动和 {data['affected']} 项关联要求，"

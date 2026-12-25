@@ -255,6 +255,10 @@ _WEBSOCKET_RECONNECTS = tuple(
         "websocket closed by server before response.completed)")}
     for index in range(1, 6)
 )
+_STREAM_RECONNECTS = _WEBSOCKET_RECONNECTS + tuple(
+    {"source": "error", **native_error(f"Reconnecting... {index}/5 (request timed out)")}
+    for index in range(1, 6)
+)
 
 
 def routing_retry(row):
@@ -313,8 +317,8 @@ def verified_refresh_lines(fact):
             and native_signals(payload.decode("ascii")) == fact.get("stderr_signals"))
 
 
-def verified_websocket_reconnect(fact):
-    """Recognize only recovered Codex disconnects, never a verdict or a retry grant."""
+def _completed_stream(fact):
+    """Require a complete reply after the last error and a single successful terminal."""
     errors = fact.get("errors")
     if (fact.get("version") != 1 or fact.get("authority") != "provider_failure_observation"
             or fact.get("kind") != "codex" or fact.get("category") != "controller_rejected"
@@ -329,8 +333,7 @@ def verified_websocket_reconnect(fact):
             or fact.get("tool_errors_truncated") is not False or fact.get("result_agreement")
             or fact.get("unverified_lines") or fact.get("stdout_lines_truncated")
             or type(fact.get("error_count")) is not int or not isinstance(errors, list)
-            or not 0 < len(errors) == fact["error_count"] <= LIMIT or fact.get("errors_truncated") is not False
-            or any(row not in _WEBSOCKET_RECONNECTS for row in errors)):
+            or not 0 < len(errors) == fact["error_count"] <= LIMIT or fact.get("errors_truncated") is not False):
         return False
     sources = ["controller." + fact["phase"], "error"]
     streams = fact.get("streams")
@@ -344,12 +347,48 @@ def verified_websocket_reconnect(fact):
     if (type(stream.get("chunks")) is not int or type(stream.get("bytes")) is not int
             or not 0 < stream["chunks"] <= stream["bytes"]):
         return False
+    return True
+
+
+def verified_websocket_reconnect(fact):
+    """Recognize only recovered Codex disconnects, never a verdict or a retry grant."""
+    if not _completed_stream(fact) or any(row not in _STREAM_RECONNECTS for row in fact["errors"]):
+        return False
+    if not fact["streams"]:
+        return True
+    stream = fact["streams"]["stderr"]
     if verified_refresh_lines(fact):
         return True
     if verified_refresh_timeout(fact):
         payload = fact["stderr_timestamp"].encode("ascii") + _REFRESH_SUFFIX
         return fact.get("stderr_lines") == _diagnostic_lines("codex", payload, False)["stderr_lines"]
     return stderr_classification("codex", stream) == fact.get("stderr_classification") == "codex_stdin_notice"
+
+
+def completed_reconnect_candidate(fact):
+    """Only a reason to inspect an independent transcript. Never authorize a retry or a result."""
+    errors = fact.get("errors")
+    if (not _completed_stream(fact) or fact["phase"] != "terminal_validation"
+            or not any(row in _STREAM_RECONNECTS for row in errors)):
+        return False
+
+    def neutral(signals, codes=()):
+        return (signals.get("authority") == "native_text_or_field_markers_only"
+                and signals.get("truncated") is False and signals.get("http_status_markers") == []
+                and signals.get("retry_after_markers") == [] and set(signals["public_codes"]) <= set(codes)
+                and set(signals["keyword_signals"]) <= {"connection", "timeout"})
+
+    for row in errors:
+        if (row.get("source") != "error" or row.get("code") != {"value": "unknown", **row["fingerprint"]}
+                or row["fingerprint"]["type"] != "str" or not neutral(row["observed_signals"])):
+            return False
+    if not fact["streams"]:
+        return True
+    lines = fact.get("stderr_lines") or []
+    return (0 < len(lines) <= LIMIT
+        and sum(row["bytes"] for row in lines) == fact["streams"]["stderr"]["bytes"]
+        and all(neutral(row["signals"], {"ERROR"}) for row in lines)
+        and neutral(fact["stderr_signals"], {"ERROR"}))
 
 
 def routing_terminal(fact):
@@ -731,7 +770,7 @@ class ProviderFailureFacts:
         streams = {source: {"bytes": state["bytes"], "chunks": state["chunks"], "sha256": state["digest"].hexdigest()}
                    for source, state in self.streams.items()}
         diagnostic = {}
-        reconnect = self.errors and self.errors[0] in _WEBSOCKET_RECONNECTS
+        reconnect = any(row in _STREAM_RECONNECTS for row in self.errors)
         if self.kind == "codex" and (self.failure_count or reconnect) and (
                 self._interrupted_tool_failure or self._protocol_session_drift or self._unclassified_error
                 or reconnect and self._awaiting_reconnect_reply):

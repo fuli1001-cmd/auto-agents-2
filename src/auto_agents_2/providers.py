@@ -976,6 +976,11 @@ class ProviderRouter:
             research_draft = (shared_launch is not None and access is not None and eff["kind"] == "codex"
                               and access.mode == "candidate_write" and access.purpose == "research"
                               and stage == "provider_research" and operation == "provider_research/workspace/1")
+            index_completion = False
+            if shared_launch and metadata_correction and stage == "provider_research" and eff["kind"] == "codex":
+                from .research_interruption import CHILD, classification_operation
+                index_completion = operation == CHILD or classification_operation(operation)
+            completion_binding = None
             if stage == "coverage_review" and not semantic_context.get("authority_completion"):
                 contract = (semantic_context.get("controller_review_basis") or {}).get("intake_contract", {})
                 if inspection := contract.get("inspection"):
@@ -987,6 +992,7 @@ class ProviderRouter:
             self.store.event(run_id, "agent.started", {"attempt": aid, "operation": operation, "stage": stage,
                              **({"pause_evidence": 1} if resumable_writer else {}),
                              **({"draft_evidence": 1} if research_draft else {}),
+                             **({"completion_evidence": 1} if index_completion else {}),
                              **display_settings,
                              "provider": eff["provider"], "level": eff["level"], "model": eff["model"],
                              "effort": eff["effort"],
@@ -1169,6 +1175,15 @@ class ProviderRouter:
                     if (failure_facts.tool_error_count or not failure_facts.projection_complete
                             or failure_facts.error_count and not verified_websocket_reconnect(failure_record())
                             or "result.denied_actions" in failure_facts.sources):
+                        if index_completion and decoder.finished and process.returncode == 0:
+                            # A terminal rejection stays a rejection. Bind the live file
+                            # and stream before cleanup for an independent local check.
+                            from .provider_failure import completed_reconnect_candidate
+                            if completed_reconnect_candidate(failure_record()):
+                                await self.sandbox.stop(process)
+                                ordinary_dispatch.native_result(eff["kind"], decoder, failure_facts, process,
+                                                               out / "result.json", load_json=prototype_review_slots.load_json)
+                                completion_binding = {"session": digest(decoder.session), "reply": digest(decoder.messages[0])}
                         raise ProviderError("补审调用包含工具拒绝或未核实的错误，已保留原操作。")
                 if (access or read_access) and ("result.denied_actions" in failure_facts.sources or not failure_facts.projection_complete):
                     raise ProviderError("Candidate native refusal or incomplete failure observation; preserve the operation")
@@ -1355,6 +1370,8 @@ class ProviderRouter:
                 def save_failure():
                     nonlocal failure_ref
                     record = failure_record()
+                    if index_completion:
+                        record["completion_binding"] = completion_binding
                     output = "absent"
                     if os.path.lexists(out / "result.json"):
                         from .safe_files import read_regular
@@ -1544,7 +1561,8 @@ class ProviderRouter:
                                      "controller_evidence_capabilities", "controller_research_acquisition",
                                      "delivery_design_input", "delivery_design_transition", "comparison_hash",
                                      "recording_review_binding"} or (context.get("workspace_authoring") or {}).get("repair_basis")
-                                     or (context.get("workspace_authoring") or {}).get("contracts", {}).get("research_workflow"))):
+                                     or (context.get("workspace_authoring") or {}).get("contracts", {}).get("research_workflow")
+                                     or (context.get("workspace_metadata_correction") or {}).get("research_gaps"))):
             coverage = (context.get("controller_review_basis") or {}).get("scope") == "coverage_review"
             dispositions = (context.get("authority_completion") or {}).get("prior_findings")
             prepared.response_fields_version = VERSION if dispositions else min(VERSION, 2 if coverage else 1)

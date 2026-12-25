@@ -34,6 +34,7 @@ WRITER = STAGE + "/workspace/1"
 AUTHOR = "authoring/" + digest([STAGE, 1])
 KEY = "research-interruption/v1/1"
 CHILD = KEY + "/metadata"
+GAPS = KEY + "/classification"
 REPORT = research_report.PATH
 UNVERIFIED = "首次调研中断，无法核实原请求、草稿或进程清理记录。已保留现场，未重新派发编写任务。"
 INCOMPLETE = "调研草稿的只读补全仍有疑问或缺少有效来源、核对清单。已保留草稿和补全记录，未重新派发。"
@@ -54,6 +55,10 @@ class Index(Record):
 
 class ScopedIndex(Index):
     research_operations: research_operations.ResearchChecklist
+
+
+def classification_operation(operation):
+    return re.fullmatch(re.escape(GAPS) + r"/round/[1-9][0-9]*", operation) is not None
 
 
 def _require(ok, reason=UNVERIFIED):
@@ -241,9 +246,9 @@ def _request(engine, rid, pending, ref, report, access):
     return context, schema
 
 
-def _document(pending, index, report, document_ref):
+def _document(pending, index, report, document_ref, *, for_classification=False):
     links = _links(report)
-    _require(index and index.summary.strip() and not index.questions and index.sources
+    _require(index and index.summary.strip() and (for_classification or not index.questions) and index.sources
              and all(1 <= row.link <= len(links) and row.claim.strip() for row in index.sources), INCOMPLETE)
     sources = [{**row.model_dump(exclude={"link"}), "url": links[row.link - 1]} for row in index.sources]
     proposal = index.model_dump()
@@ -265,6 +270,8 @@ def _document(pending, index, report, document_ref):
 
 
 async def _complete(engine, rid, integration, pending, state):
+    from . import research_gaps, research_index_recovery
+
     store, candidates = engine.store, engine.authoring.candidates
     ref = CandidateRef.model_validate(state["candidate"])
     proof = state["proof"]
@@ -293,9 +300,13 @@ async def _complete(engine, rid, integration, pending, state):
     access = WorkspaceAccess(mode="read_only", purpose="metadata_correction", candidate=ref, input_seal=ref.seal)
     with source_identity_scope(ref, data["spec"]["sensitive_paths"], data["placeholders"]):
         context, schema = _request(engine, rid, pending, ref, report, access)
-        index, observations = await completion_dispatch.run_round(completion_dispatch.Round(
+        index, observations = await research_index_recovery.run_round(completion_dispatch.Round(
             engine, rid, STAGE, CHILD, access, context, schema, KEY, state, guards, pending["authority_sources"]))
-    document = _document(pending, index, report, document_ref)
+        document = _document(pending, index, report, document_ref, for_classification=True)
+        if document["questions"]:
+            document, decisions = await research_gaps.classify_index(
+                engine, rid, access, pending, document, report, {**guards, **observations, KEY: digest(state)})
+            observations.update(decisions)
     completed = {**state, "observations": observations, "result": digest(document)}
     updated = {**pending, "candidate": state["candidate"], "phase": "sealed", "document": document,
                "interrupted_draft": digest(completed)}

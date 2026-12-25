@@ -4372,6 +4372,9 @@ class WorkflowEngine:
                 raise StateConflict("调研补正记录与报告不匹配，已保留封存候选。", phase="provider_research")
             schema = recovery_schema(scoped=bool(research_operations.checked_scope(pending)),
                                      classified="research_followup" in pending.get("document", {}))
+        elif pending.get("interrupted_draft") and "research_followup" in pending.get("document", {}):
+            from .research_acquisition import ClassifiedDraftMetadata, ClassifiedScopedDraft
+            schema = ClassifiedScopedDraft if research_operations.checked_scope(pending) else ClassifiedDraftMetadata
         elif research_operations.checked_scope(pending):
             schema = research_operations.ResearchOperationsMetadata
         if not pending.get("document"):
