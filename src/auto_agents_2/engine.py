@@ -4293,7 +4293,15 @@ class WorkflowEngine:
                 raise StateConflict("Accepted specification checkout changed; preserve user edits")
 
     async def _candidate_research(self, rid, integration, context):
-        from . import research_capture_resume, research_dates, research_edits, research_gate, research_operations, research_report
+        from . import (
+            research_capture_resume,
+            research_dates,
+            research_edits,
+            research_gate,
+            research_interruption,
+            research_operations,
+            research_report,
+        )
         from .candidate_workspace import CandidateRef, CandidateSpec, source_identity_scope
         from .clause_migration import schedule
         from .models import DocumentMetadata
@@ -4304,6 +4312,7 @@ class WorkflowEngine:
         sources = self.authority.identity(rid)
         upstream = {name: sources[name] for name in ("capture", "clarify", "clarify_context", "authority/submitted-answers")}
         pending = research_capture_resume.resume(self, rid, integration, pending)
+        pending = await research_interruption.resume(self, rid, integration, pending)
         parent, followup = None, 0
         if pending.get("phase") == "answered":
             if pending.get("followup", 0) >= 1:

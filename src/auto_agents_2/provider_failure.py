@@ -668,6 +668,20 @@ class ProviderFailureFacts:
                 and (not stderr or stderr_classification(self.kind, {
                     "bytes": stderr["bytes"], "sha256": stderr["digest"].hexdigest()}) == "codex_stdin_notice"))
 
+    def interrupted_draft_session(self):
+        """Bind an unfinished turn for a local draft comparison. Never authorize a retry."""
+        if (self.kind != "codex" or not self._protocol_session or self._protocol_session_drift
+                or not self.projection_complete or self.result_seen or self.terminal_count
+                or self._interrupted_tool_failure or self.tool_error_count or self._unclassified_error
+                or self.sources - {"stderr", "error"} or self.error_count != len(self.errors)
+                or any(row not in _WEBSOCKET_RECONNECTS for row in self.errors)):
+            return None
+        signals = native_signals(self._stderr_prefix.decode(errors="replace"))
+        if ({"permission", "authentication"} & set(signals["keyword_signals"])
+                or {401, 403} & set(signals["http_status_markers"])):
+            return None
+        return digest(self._protocol_session)
+
     def _observe_protocol_session(self, session):
         if type(session) is not str:
             self._protocol_session_drift = True

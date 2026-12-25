@@ -194,6 +194,11 @@ def _native_outage(artifacts, rid, refs):
 def prerequisite_reason(error, *, artifacts=None, rid=None):
     from .interaction import prerequisite_detail
 
+    if error.phase == "provider_research" and error.reason_code == "state_conflict":
+        from . import codex_research_draft, research_interruption
+        if error.requirement.reason in {codex_research_draft.UNVERIFIED, research_interruption.UNVERIFIED,
+                                        research_interruption.INCOMPLETE}:
+            return error.requirement.reason
     if error.requirement._native_denial_diagnostic:
         return error.requirement._native_denial_diagnostic + "。请先核对原调用及拒绝记录。"
     evidence = error.requirement.evidence

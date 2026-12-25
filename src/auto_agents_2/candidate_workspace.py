@@ -1055,6 +1055,9 @@ class CandidateWorkspace:
         return access
 
     def quiesce(self, access, cleanup):
+        self._save(access.candidate, self._quiescent_record(access, cleanup))
+
+    def _quiescent_record(self, access, cleanup):
         ref = access.candidate
         data = self.record(ref)
         writer = data.get("writer", {})
@@ -1067,10 +1070,21 @@ class CandidateWorkspace:
                 or cleanup.get("lease") != access.lease):
             raise StateConflict("Candidate writer cleanup is unknown; retain the lease and source")
         data.update(status="QUIESCENT", cleanup=cleanup, writer={**writer, "status": "cleaned"})
-        self._save(ref, data)
+        return data
 
     def seal_author(self, ref):
-        data = self.record(ref)
+        updated, data = self._author_seal(ref, self.record(ref))
+        self._save(updated, data)
+        return updated
+
+    def interrupted_document_seal(self, access, cleanup, tree):
+        """Prepare the exact observed draft for atomic publication by its stage owner."""
+        data = self._quiescent_record(access, cleanup)
+        if cleanup.get("outcome") != "interrupted" or access.input_seal != data["input_seal"]:
+            raise StateConflict("Interrupted document lost its writer cleanup or input")
+        return self._author_seal(access.candidate, data, expected_tree=tree)
+
+    def _author_seal(self, ref, data, *, expected_tree=None):
         from .candidate_initial_repair import refuse_unadmitted
         refuse_unadmitted(self, ref, data)
         if data["status"] != "QUIESCENT":
@@ -1078,6 +1092,8 @@ class CandidateWorkspace:
         entries = collect(Path(ref.source), self.artifacts, sensitive_paths=data["spec"]["sensitive_paths"],
                           placeholders=data["placeholders"], expected_root=[*ref.directory_identity, ref.directory_mode],
                           comparison=ref.version, private_root=self.store.root)
+        if expected_tree is not None and digest(_shape(entries)) != expected_tree:
+            raise StateConflict("Interrupted document changed during collection")
         start = self.artifacts.json(data["input_seal"])
         seal = SourceSeal(version=ref.version, candidate=ref.id, source=ref.source, directory_identity=ref.directory_identity,
             root_mode=ref.directory_mode,
@@ -1087,8 +1103,7 @@ class CandidateWorkspace:
         updated = ref.model_copy(update={"seal": new_seal})
         data.update(status="AUTHOR_SEALED", ref=updated.model_dump(), author_seal=new_seal,
                     seals=[*data["seals"], new_seal])
-        self._save(updated, data)
-        return updated
+        return updated, data
 
     def _completed_generated_paths(self, ref, data, seal, spec):
         """Only an owned, pre-reserved and completed generator can extend source scope."""

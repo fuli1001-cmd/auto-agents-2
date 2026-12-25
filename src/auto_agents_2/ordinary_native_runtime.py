@@ -213,6 +213,12 @@ def prepare_adapter_inputs(ticket, effective, business, argv):
     # Keep approvals and writer settings; align a known Codex writable default
     # with the outer review-only projection without weakening either boundary.
     argv = _codex_review_argv(ticket, effective, app, argv)
+    if business.purpose == "metadata_correction" and business.stage == "provider_research":
+        from .research_interruption import CHILD
+        if business.operation == CHILD:
+            if ticket.kind != "codex" or ticket.role != "read_only" or argv[-1] != "-":
+                raise PolicyViolation("Interrupted research indexing requires a read-only Codex request")
+            argv = (*argv[:-1], "-c", 'web_search="disabled"', "-")
     mounts = [*business.mounts, *system, *(ProviderMount(source=str(p), target=str(p), permission="read",
                        purpose="runtime") for p in runtime)]
     return (str(target), *argv[1:]), env, business.model_copy(update={

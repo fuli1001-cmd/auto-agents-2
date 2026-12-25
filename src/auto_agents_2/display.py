@@ -44,6 +44,8 @@ def runtime_instructions(project, preview=None, *, runtime_ready=True):
 def agent_label(data):
     stage, operation = data["stage"], data.get("operation", "")
     label = STAGE_LABELS.get(stage, "正在处理项目")
+    if stage == "provider_research" and operation.startswith("research-interruption/"):
+        label = "只读整理调研草稿的来源和接口规则"
     if stage == "prototype" and operation.startswith("ui_design/study/"):
         if "/screens/workspace/" in operation:
             label = "核对补充参考截图" if "/more/screens/" in operation else "核对参考截图"
@@ -338,6 +340,12 @@ class ProgressDisplay:
             self.message("上次的回复未能通过核对，正在重新获取需求验收范围。")
         elif kind == "research.html_budget_resumed":
             self.message(f"已保留调研报告及已核实的资料。正在按新的正文上限重新采集 {len(data['outcomes'])} 份资料。")
+        elif kind == "research.interrupted_draft_sealed":
+            self.message("已核对并封存中断前写入的调研草稿。原调用和未核实的诊断记录已保留，编写任务不会重发。")
+            if data["diagnostics"]["auth_hint"]:
+                self.message("原调用曾提示认证或权限异常，原因未核实。只读补全将禁用网页搜索。")
+        elif kind == "research.draft_indexed":
+            self.message("已整理草稿的来源清单，仍需核实原文并独立审查。")
         elif kind == "clarify.review_scope":
             if data.get("global_recheck"):
                 self.message(f"全局约定有变化，先核对 {data['changed']} 项改动和 {data['affected']} 项关联要求，"

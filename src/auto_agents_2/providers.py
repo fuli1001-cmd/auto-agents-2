@@ -973,6 +973,9 @@ class ProviderRouter:
             resumable_writer = (shared_launch is not None and access is not None and access.mode == "candidate_write"
                                 and (stage, access.purpose) in {("clarify", "specification"),
                                     ("prototype", "visual_compositions"), ("prototype", "visual_alternatives")})
+            research_draft = (shared_launch is not None and access is not None and eff["kind"] == "codex"
+                              and access.mode == "candidate_write" and access.purpose == "research"
+                              and stage == "provider_research" and operation == "provider_research/workspace/1")
             if stage == "coverage_review" and not semantic_context.get("authority_completion"):
                 contract = (semantic_context.get("controller_review_basis") or {}).get("intake_contract", {})
                 if inspection := contract.get("inspection"):
@@ -983,6 +986,7 @@ class ProviderRouter:
                         "eligible": len(inspection["reusable"])})
             self.store.event(run_id, "agent.started", {"attempt": aid, "operation": operation, "stage": stage,
                              **({"pause_evidence": 1} if resumable_writer else {}),
+                             **({"draft_evidence": 1} if research_draft else {}),
                              **display_settings,
                              "provider": eff["provider"], "level": eff["level"], "model": eff["model"],
                              "effort": eff["effort"],
@@ -1436,6 +1440,11 @@ class ProviderRouter:
                             cancellation is not None and not getattr(cancellation, "__notes__", ())
                             and not decoder.finished and not decoder.error and not getattr(decoder, "stream_error", "")
                             and not os.path.lexists(out / "result.json") and failure_facts.clean_interruption())
+                    if research_draft and outcome == "interrupted":
+                        unfinished = (cancellation is not None and not getattr(cancellation, "__notes__", ())
+                                      and not decoder.finished and not decoder.error
+                                      and not os.path.lexists(out / "result.json"))
+                        interruption["draft_session"] = failure_facts.interrupted_draft_session() if unfinished else None
                     self.store.checkpoint(run_id, "candidate-cleanup/" + data["writer"]["attempt"], {
                         "version": 1, "attempt": data["writer"]["attempt"], "transport_attempt": aid,
                         "status": "cleaned", "supervisor": str(process.record), "lease": access.lease,
