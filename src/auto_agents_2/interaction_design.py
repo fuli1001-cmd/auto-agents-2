@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from pydantic import Field, StringConstraints
 
 from .errors import InvalidStructuredResponse
-from .models import Record
+from .models import Record, WorkspaceMetadata
 from .prototype_contract import PROTOTYPE_VIEWPORTS
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
@@ -79,6 +79,50 @@ TRIAL_LIMITS = (
     " When interaction_trial.unresolved is present the initial recommendation remains provisional. "
     "Address those concerns with full prototype evidence and explain any limitations." + AUTHOR_CAPABILITIES
 )
+
+REVISION = (
+    "Assess only prototype_version.feedback against the selected parent and prior_interactions. "
+    "Use local only for a localized presentation change within the existing tasks and interaction "
+    "patterns, such as redistributing space within one form. Account for each prior ID exactly once "
+    "in unchanged or affected, including shared entry points. For affected IDs describe only the "
+    "desktop and mobile adjustments, tradeoffs and observable checks. Keep the user's other choices, "
+    "controls, focus behavior, navigation, data and unrelated pages unchanged. Use reassess for "
+    "new or removed tasks, different flows or interaction patterns, broad redesign, new references, "
+    "conflicting constraints or any uncertainty. Explain scope in the user's language. No file edits. "
+    "Earlier version:feedback quotes belong to their original version. No past observation proves "
+    "the result of this revision."
+)
+
+
+class PresentationChange(Record):
+    interaction: Text
+    desktop: Text
+    mobile: Text
+    tradeoff: Text
+    verification: Text
+
+
+class RevisionScope(WorkspaceMetadata):
+    mode: Literal["local", "reassess"]
+    reason: Text
+    unchanged: list[Text]
+    affected: list[PresentationChange]
+
+
+def local_revision(study, variant, parent, proposal):
+    """A presentation change can refine a choice, never drop or renumber a task."""
+    keys = proposal.unchanged + [item.interaction for item in proposal.affected]
+    if (proposal.mode != "local" or not proposal.affected or len(keys) != len(set(keys))
+            or set(keys) != set(study["interactions"])):
+        return None
+    entry = {"name": variant["name"], "parent": parent, "feedback": variant["feedback"],
+             "feedback_question": variant["feedback_question"], "reason": proposal.reason,
+             "affected": {row.interaction: row.model_dump(exclude={"interaction"}) for row in proposal.affected}}
+    return {**study, "presentation_revisions": [*study.get("presentation_revisions", []), entry],
+            "revision_instruction": (
+                "Apply presentation_revisions in order to the original interaction choices. Later explicit "
+                "feedback takes precedence. Retain interaction IDs and check all relevant entry points. "
+                "Preserve unrelated behavior. Treat verification suggestions as advisory.")}
 
 
 class Task(Record):
@@ -274,6 +318,11 @@ def schedule(study, criteria):
             "Independently check interaction_scope against user tasks, including omitted choices and "
             "claims of prescribed behavior. Use unverified with a prototype source_inspection evidence_gap "
             "for an omitted key decision or missing justification. Personal preferences remain advisory.")})
+        if study.get("presentation_revisions"):
+            criteria[-1]["statement"] += (
+                " Check presentation_revisions against their original feedback and later user choices. "
+                "Inspect the affected IDs and shared entry points. Check for unintended changes to "
+                "other behavior. Request source_inspection if the inherited choices need new analysis.")
     for key, item in study.get("interactions", {}).items():
         direct = study.get("design_input", {}).get("mode") == "reference"
         guidance = ""

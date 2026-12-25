@@ -319,6 +319,8 @@ class CandidatePrototype:
                 else:
                     request["design_candidates"] = await DesignCatalog.project_candidates(
                         engine.environments.shared, engine.resources, engine.sandbox, rid, original, proxy=selected_proxy(cfg))
+            user_revision = (starting and parent and not initialization and variant.get("question")
+                             and variant.get("feedback_question") and (previous.get("review") or {}).get("approved") is True)
             study_ref = None
             if specification.frontend and specification.ui_changes and specification.visual_brief:
                 # A full-page correction inherits the already selected direction when its
@@ -350,8 +352,15 @@ class CandidatePrototype:
                         if "direction_candidates" in study:
                             request["design_candidates"] = study["direction_candidates"]
                     elif (starting and variant.get("feedback") or analysis_gaps) and not scenario_repair:
+                        revision_parent = None
+                        if user_revision and not analysis_gaps:
+                            prior = previous.get("variant") or {}
+                            revision_parent = {"name": variant["parent"], "study_hash": prior_study["hash"],
+                                               "feedback": prior.get("feedback", ""),
+                                               "feedback_question": prior.get("feedback_question")}
                         study = await prepare_study(engine, rid, integration, base, assessment, request,
-                                                    cfg, inherited=study, analysis_gaps=analysis_gaps)
+                                                    cfg, inherited=study, analysis_gaps=analysis_gaps,
+                                                    revision_parent=revision_parent)
                         study_ref = engine.artifacts.put(study, "design-study")
                 else:
                     study = await prepare_study(engine, rid, integration, base, assessment, request,
@@ -361,6 +370,12 @@ class CandidatePrototype:
                            for row in request.get("design_candidates", []) if row["url"] == url]
                 request["design_candidates"] = choices
             sequence = self.store.get(rid, "author-sequence/prototype", 0) + 1
+            # A selected version is a different authority from an automatic gate return.
+            # The ordinary ticket rechecks the snapshot, both answers and inherited seal.
+            action_parent = {}
+            if (user_revision and previous["document"].get("browser_actions")
+                    and previous["document"].get("document_refs")):
+                action_parent["prototype_action_parent"] = digest(previous["document"])
             if parent and not starting and not scenario_repair and history["pending"]["stage"] == "prototype":
                 focus = prototype_actions.repair_focus(previous, history["pending"]["reason"], engine.artifacts)
                 if focus:
@@ -368,6 +383,7 @@ class CandidatePrototype:
             spec = CandidateSpec.for_run(self.store, run=rid, operation="prototype", stage="prototype", purpose="prototype",
                 generation=sequence, allowed_paths=[*paths, REPORT], sensitive_paths=engine.config.load().sensitive_paths,
                 contracts={"specification": digest(assessment), "authority": digest(engine.authority.identity(rid)),
+                           **action_parent,
                            **({"prototype_version": digest(variant)} if variant else {}),
                            **({"prototype_scenario_repair": digest(scenario_repair)} if scenario_repair else {}),
                            **({"visual_study": study_ref["hash"]} if study_ref else {})})

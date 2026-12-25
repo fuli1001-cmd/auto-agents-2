@@ -54,6 +54,9 @@ def registered_author_schema(stage, purpose, spec):
     elif stage == "prototype" and purpose == SELECT and spec["contracts"].get("reference_refill") == "1":
         from .reference_previews import ReplacementSearch
         schema = ReplacementSearch
+    elif stage == "prototype" and purpose == SELECT and spec["contracts"].get("revision_scope") == "1":
+        from .interaction_design import RevisionScope
+        schema = RevisionScope
     elif stage == "prototype" and purpose == CHOOSE and spec["contracts"].get("reference_design") == "3":
         from .reference_plan import ProductPlan
         schema = ProductPlan

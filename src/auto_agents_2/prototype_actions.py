@@ -74,8 +74,19 @@ LOCAL_EDIT = (
 def _base(context, artifacts):
     history = context.get("controller_prototype_reentry") or {}
     contracts = context["workspace_authoring"].get("contracts", {})
-    if (history.get("status") != "historical_reentry" or "prototype_scenario_repair" in contracts
-            or "previous_prototype" in context or "prototype_answer" in context):
+    if "prototype_scenario_repair" in contracts or "prototype_answer" in context:
+        return None
+    if "prototype_action_parent" in contracts:
+        version = context.get("prototype_version") or {}
+        proposal = context.get("previous_prototype") or {}
+        refs = proposal.get("document_refs", [])
+        if (history or not version.get("parent") or not version.get("question")
+                or not version.get("feedback_question") or contracts.get("prototype_version") != digest(version)
+                or contracts["prototype_action_parent"] != digest(proposal)
+                or len(refs) != 1 or not refs[0].get("seal")):
+            raise StateConflict("Prototype action edits lost the selected parent version")
+        return {"proposal_field": "previous_prototype", "candidate_seal": refs[0]["seal"]}, proposal, ""
+    if history.get("status") != "historical_reentry" or "previous_prototype" in context:
         return None
     prior = [row for row in history.get("candidates", []) if "previous" in row.get("roles", [])]
     if len(prior) != 1:
@@ -91,14 +102,7 @@ def _base(context, artifacts):
     proposal = artifacts.json(ref)
     if ref["kind"] != "prototype-reentry-proposal" or digest(proposal) != row["proposal_hash"]:
         raise StateConflict("Prototype action base lost its original proposal")
-    actions = proposal.get("browser_actions")
-    if not actions:
-        return None
-    parsed = [BrowserAction.model_validate(action) for action in actions]
-    validate_browser_actions(parsed)
-    if [action.model_dump() for action in parsed] != actions:
-        raise StateConflict("Prototype action base is not a complete canonical list")
-    return row, actions
+    return {"proposal": ref, "candidate_seal": row["candidate"]["seal"]}, proposal, row.get("reason") or ""
 
 
 def repair_focus(previous, reason, artifacts):
@@ -150,11 +154,17 @@ def guide(context, artifacts, *, version=2):
     base = _base(context, artifacts)
     if not base:
         return result, None
-    row, actions = base
+    binding, proposal, reason = base
+    actions = proposal.get("browser_actions")
+    if not actions:
+        return result, None
+    parsed = [BrowserAction.model_validate(action) for action in actions]
+    validate_browser_actions(parsed)
+    if [action.model_dump() for action in parsed] != actions:
+        raise StateConflict("Prototype action base is not a complete canonical list")
     starts = {}
     for index, action in enumerate(actions):
         starts.setdefault(action["route"], index)
-    reason = row.get("reason") or ""
     failed = {}
     if reason.startswith("Prototype browser checks failed: "):
         try:
@@ -172,8 +182,18 @@ def guide(context, artifacts, *, version=2):
     related = [i for i, action in enumerate(actions) if action == failed
                or (failed and action["selector"] == failed.get("selector"))
                or (not failed and action["route"] != "/" and action["route"] in reason)]
-    result["patch"] = {"instruction": LOCAL_EDIT if version == 2 else EDIT, "proposal": row["proposal"]["artifact"],
-                       "candidate_seal": row["candidate"]["seal"], "actions_hash": digest(actions),
+    instruction = LOCAL_EDIT if version == 2 else EDIT
+    if "proposal_field" in binding:
+        revisions = context.get("ui_design", {}).get("study", {}).get("presentation_revisions", [])
+        if revisions and revisions[-1]["feedback_question"] == context["prototype_version"]["feedback_question"]:
+            markers = {"interaction:" + key for key in revisions[-1]["affected"]}
+            related = [i for i, step in enumerate(actions) if step["action"] == "expect_visible"
+                       and step["value"] in markers]
+        instruction = ("Revise previous_prototype.browser_actions for the selected version. Prefer reuse, "
+                       "patch or routes over repeating unchanged steps. Inspect suggested_indexes_to_inspect "
+                       "first and check shared entry points. Preserve unrelated pages, behavior and interaction "
+                       "markers. " + instruction)
+    result["patch"] = {"instruction": instruction, **binding, "actions_hash": digest(actions),
                        "count": len(actions), "first_index_by_route": starts,
                        "suggested_indexes_to_inspect": related}
     return result, actions

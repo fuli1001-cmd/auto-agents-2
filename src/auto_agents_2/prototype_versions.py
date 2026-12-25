@@ -197,6 +197,12 @@ class PrototypeGallery(ExitStack):
         from .interaction_design import observed
 
         lines = ["<h3>关键交互</h3><p>" + escape(study["interaction_scope"]) + "</p>"]
+        for revision in study.get("presentation_revisions", []):
+            lines.append("<h4>" + escape(revision["name"]) + " 局部修订</h4><p>" + escape(revision["reason"]) + "</p>")
+            for key, change in revision["affected"].items():
+                lines.append("<p><strong>" + escape(study["interactions"][key]["scenario"]) + "</strong><br>"
+                             "桌面端 " + escape(change["desktop"]) + "　手机端 " + escape(change["mobile"])
+                             + "<br>" + escape(change["tradeoff"]) + "　核对 " + escape(change["verification"]) + "</p>")
         catalog = study.get("interaction_lookup", {}).get("candidates", {})
         if catalog:
             lines.append("<details><summary>交互参考目录 · 本版检索结果</summary><ul>")

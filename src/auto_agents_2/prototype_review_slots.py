@@ -27,7 +27,7 @@ def deferred_coverage(cid, due):
             "rationale": f"The accepted schedule assigns this entire clause to {due}."}
 
 
-def contract(context, *, version=None):
+def contract(context, *, version=None, image_ids=True):
     """Derive slots from the full, controller-owned basis, before any projection."""
     basis = context["prototype_review_basis"]
     fresh = version is None
@@ -90,6 +90,9 @@ def contract(context, *, version=None):
                                     if rows[criteria[s]].get("clause", {}).get("evidence") == "interaction"],
                 "scroll_rows_by_page": groups,
             }
+            if image_ids and basis.get("visual_evidence"):
+                # Tile counts can differ even between two views of the same page.
+                result["observations"]["image_ids"] = sorted(basis["visual_evidence"])
         if findings:
             from .prototype_review_completion import disposition_scope
             targets = {}
@@ -223,13 +226,23 @@ def provider_schema(schema, slots):
     coverage["required"].append("findings")
     schema["properties"]["answers"] = positions(slots["answers"], "PrototypeCoverage")
     schema["required"].append("answers")
+    # Restrict new scheduled reviews to this candidate's actual tiles. An older
+    # frozen presentation or a partial supplement keeps its original decoder.
+    images = slots.get("observations", {}).get("image_ids")
+    restrict_images = slots["version"] == 2 and images and "Disposition" not in definitions
+    if restrict_images:
+        definitions["PrototypeImageID"] = {"type": "string", "enum": images}
+        definitions["VisualAssessment"]["properties"]["image_refs"]["items"] = {"$ref": "#/$defs/PrototypeImageID"}
     interaction_slots = [s for s in slots["answers"] if slots["criteria"][s].startswith("interaction:")]
     if interaction_slots:
         from .interaction_design import Observation
         from .models import strict_schema
 
         check = deepcopy(coverage)
-        check["properties"]["interaction"] = {"anyOf": [strict_schema(Observation), {"type": "null"}]}
+        observation = strict_schema(Observation)
+        if restrict_images:
+            observation["properties"]["image_refs"]["items"] = {"$ref": "#/$defs/PrototypeImageID"}
+        check["properties"]["interaction"] = {"anyOf": [observation, {"type": "null"}]}
         check["required"].append("interaction")
         definitions["InteractionCoverage"] = check
         schema["properties"]["answers"]["properties"].update(
@@ -312,6 +325,9 @@ def request_view(slots, supplement, *, visual_defect_rule=True):
                "answers null; never invent evidence. Report each distinct cause once, including multiple "
                "findings under one due clause. Keep all pending concerns."
                if "observations" in slots else "")
+            + (" In image_refs select distinct IDs only from observations.image_ids for screenshots you "
+               "actually inspected. Never infer tile numbers from another row or viewport."
+               if "image_ids" in slots.get("observations", {}) else "")
             + (" Before concluding, compare related controls across pages and both input profiles. "
                "Use scroll_rows_by_page as row indices into browser_evidence and image:<row>:<tile>. "
                "Inspect the actual initial and scrolled screenshots for detached menus and messages "

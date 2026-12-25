@@ -3,6 +3,7 @@ import asyncio
 from copy import deepcopy
 
 import pytest
+import test_ordinary_dispatch as offline
 from browser_fixtures import prototype_rows
 from test_ordinary_dispatch import fixture_runtime
 from test_ordinary_provider_ticket import product as product
@@ -39,11 +40,25 @@ async def test_user_revision_resumes_reserved_writer_and_reaches_independent_rev
     if spec.visual_brief:
         UIDesign(store, engine.artifacts).bind_brief(
             rid, spec.model_dump(), source_context(store, engine.artifacts, rid)["prototype_requirement_source"])
+    script = offline._PROTOTYPE_RESPONSE.replace('elif "decision_request" in context', '''
+    if "previous_prototype" in context:
+        patch = context["prototype_action_guide"]["patch"]
+        assert patch["count"] == 1 and patch["proposal_field"] == "previous_prototype"
+        assert patch["candidate_seal"] == context["previous_prototype"]["document_refs"][0]["seal"]
+        if "design_choice" not in context["prototype_version"]:
+            result["browser_actions"] = dict(mode="patch", edits=[], append=[
+                dict(route="/index.html?toolbar", action="expect_text", selector="h1", value="Fixture")])
+    else:
+        assert "patch" not in context["prototype_action_guide"]
+elif "decision_request" in context''')
+    monkeypatch.setattr(offline, "_PROTOTYPE_RESPONSE", script)
     fixture_runtime(engine, alias, kind, monkeypatch, response="{}", case="prototype")
     observed, prompts, renders, reserved = [], [], [], []
     invoke = engine.agent.invoke
 
     async def browser(directory, output, actions):
+        if revision == "modify" and renders:
+            assert [a.route for a in actions] == ["/index.html", "/index.html?toolbar"]
         renders.append(directory)
         return prototype_rows(directory, actions, engine.artifacts)
 
@@ -115,6 +130,10 @@ async def test_user_revision_resumes_reserved_writer_and_reaches_independent_rev
     assert len(prompts) == 3 and store.get(rid, "prototype_approval")["human"]["question_id"] == prompts[2]
     assert store.get(rid, CATALOG)["selected"] == "A2"
     assert store.get(rid, PENDING)["candidate"]["id"] == reserved[0].candidate.id
+    original_actions = store.get(rid, "invocation/prototype/workspace/1")["result"]["browser_actions"]
+    expanded = store.get(rid, "invocation/prototype/workspace/2")["result"]["browser_actions"]
+    assert len(original_actions) == 1 and expanded[:1] == original_actions
+    assert expanded == store.get(rid, PENDING)["document"]["browser_actions"]
 
 
 def check_drift(engine, ticket, args):

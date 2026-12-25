@@ -192,6 +192,8 @@ async def _author(engine, rid, base, operation, purpose, paths, request):
         contracts["reference_screens"] = reference_previews.review_version(request)
     elif purpose == SELECT and request.get("reference_refill"):
         contracts["reference_refill"] = "1"
+    elif purpose == SELECT and request.get("revision_scope") == 1:
+        contracts["revision_scope"] = "1"
     elif purpose in (SELECT, CHOOSE) and request.get("design_mode") == "reference":
         contracts["reference_design"] = "2" if request.get("guided_selection") else "1"
         if purpose == CHOOSE and request.get("product_layout"):
@@ -402,11 +404,12 @@ async def _reference_decision(engine, rid, base, key, common, nomination, requir
 
 
 async def prepare_study(engine, rid, work, base, specification, request, cfg, *, compare=False,
-                        inherited=None, analysis_gaps=()):
+                        inherited=None, analysis_gaps=(), revision_parent=None):
     refresh = {}
     while True:
         result = await _prepare_study(engine, rid, work, base, specification, request, cfg, compare=compare,
-                                      inherited=inherited, analysis_gaps=analysis_gaps, refresh=refresh)
+                                      inherited=inherited, analysis_gaps=analysis_gaps, refresh=refresh,
+                                      revision_parent=revision_parent)
         if "refresh" not in result:
             design_dialogue.verify(engine.store, rid, result)
             return result
@@ -414,7 +417,7 @@ async def prepare_study(engine, rid, work, base, specification, request, cfg, *,
 
 
 async def _prepare_study(engine, rid, work, base, specification, request, cfg, *, compare,
-                         inherited, analysis_gaps, refresh):
+                         inherited, analysis_gaps, refresh, revision_parent):
     baseline = request.get("design_baseline", "")
     choices = request.get("design_candidates", [])
     no_catalog = request.get("design_catalog_unavailable", False)
@@ -430,6 +433,8 @@ async def _prepare_study(engine, rid, work, base, specification, request, cfg, *
         key += "/" + digest(refresh)
     store = engine.store
     saved = store.get(rid, key, {})
+    if "revision_parent" in saved and saved["revision_parent"] != revision_parent:
+        raise StateConflict("The selected prototype revision parent changed during the design study")
     if saved.get("result"):
         return engine.artifacts.json(saved["result"])
     if "refresh" in saved:
@@ -466,8 +471,32 @@ async def _prepare_study(engine, rid, work, base, specification, request, cfg, *
         if inherited.get("design_input"):
             common["prior_design_input"] = inherited["design_input"]
         common["interaction_feedback"] = list(analysis_gaps)
+        if inherited.get("presentation_revisions"):
+            common["prior_presentation_revisions"] = inherited["presentation_revisions"]
         if inherited["materials"].get("original_requested"):
             no_catalog = True
+        # Older studies have already reserved a full nomination. Never switch
+        # their protocol or retry a provider failure through a different operation.
+        if (revision_parent and not analysis_gaps and not saved and inherited.get("interaction_scope")
+                and inherited.get("interactions") and not inherited.get("unresolved")
+                and not inherited.get("interaction_trial", {}).get("unresolved")):
+            variant = common["prototype_version"]
+            query = {**common, "revision_scope": 1, "revision_parent": revision_parent,
+                     "prior_scope": inherited["interaction_scope"], "instruction": interaction.REVISION}
+            with observe_activity(store, rid, "核对本次修改影响的交互"):
+                proposal, _ = await _judgment(engine, rid, base, key + "/revision", SELECT, "revision.md",
+                                               query, lambda value: value)
+            if engine.authority.identity(rid) != authority:
+                raise StateConflict("Prototype inputs changed while assessing the revision")
+            saved.update(revision_parent=revision_parent, revision_scope=proposal.model_dump())
+            revised = interaction.local_revision(inherited, variant, revision_parent, proposal)
+            if revised:
+                saved["result"] = engine.artifacts.put(revised, "design-study")
+            store.checkpoint(rid, key, saved)
+            if revised:
+                return revised
+        if "revision_scope" in saved:
+            common["scope_requiring_reassessment"] = saved["revision_scope"]
     user_texts = [source.get("raw_requirements", ""), *(a["answer"] for a in source.get("submitted_answers", [])),
                   (request.get("prototype_version") or {}).get("feedback", "")]
     acquisition = DesignAcquisition(engine, rid, cfg)
@@ -620,7 +649,7 @@ async def _prepare_study(engine, rid, work, base, specification, request, cfg, *
     if inherited:
         result = {k: v for k, v in inherited.items() if k not in {
             "interactions", "interaction_trial", "interaction_sources", "interaction_gaps", "interaction_scope",
-            "interaction_lookup"}}
+            "interaction_lookup", "presentation_revisions", "revision_instruction"}}
         result["instruction"] = result["instruction"].removesuffix(interaction.TRIAL_LIMITS).removesuffix(interaction.APPLY)
         if "user_choices" in result:
             # An interaction ID is positional within its original study. Reassessment

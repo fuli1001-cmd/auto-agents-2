@@ -797,7 +797,8 @@ class ProviderRouter:
             if shared.purpose == "prototype_review" and prototype_review_slots.KEY in context:
                 frozen_slots = context[prototype_review_slots.KEY]
                 slots = prototype_review_slots.contract(
-                    semantic_context, version=None if "observations" in frozen_slots else frozen_slots["version"])
+                    semantic_context, version=None if "observations" in frozen_slots else frozen_slots["version"],
+                    image_ids="image_ids" in frozen_slots.get("observations", {}))
                 if frozen_slots != prototype_review_slots.request_view(
                         slots, semantic_context.get("prototype_review_completion"),
                         visual_defect_rule="visual_defect_rule" in frozen_slots):
